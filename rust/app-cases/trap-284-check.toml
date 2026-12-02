@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["check", ".", "--before", "BEFORE", "--after", "héllo wörld", "--neutral", "NEUTRAL", "--neutral-reason", "raison explicite du contrôle", "--test", "tests/regression.test.js", "--base-test", "tests/base.test.js", "--out", ".assertledger/evidence", "--allow-unsafe-execution"]
+status.code = 4
+fs.sandbox = true

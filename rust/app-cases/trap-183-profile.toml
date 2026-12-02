@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["profile", "👍🏽 thumbs", "--json"]
+status.code = 5
+fs.sandbox = true

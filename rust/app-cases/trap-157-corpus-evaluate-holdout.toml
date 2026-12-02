@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["corpus-evaluate-holdout", "héllo wörld"]
+status.code = 3
+fs.sandbox = true
+fs.base = "trap-157-corpus-evaluate-holdout.in"

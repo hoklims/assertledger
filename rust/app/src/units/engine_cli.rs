@@ -1,0 +1,4263 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use clap::ArgMatches;
+use contracts_rs::parsers::agentic::parse_agentic_benchmark_acquisition_request;
+use contracts_rs::parsers::verification::{
+    parse_verification_request, parse_verification_request_v2, parse_verification_request_v3,
+    parse_verification_request_v4, parse_verification_request_v5,
+    parse_versioned_witness_import_request,
+};
+use contracts_rs::port::is_repository_exclude_name;
+use diagnostics_rs::{
+    quote_repository_entry_str, render_diagnostics_slice, render_repository_link_refusal,
+};
+use engine_rs::common::{
+    canonicalize, compare_ordinal, json_stringify_string, node_realpath, portable_path_key,
+    sha256_bytes, sha256_canonical, sha256_str,
+};
+use engine_rs::connection::{
+    ClientConnectionArtifact, ClientConnectionArtifactState, ClientConnectionResult,
+};
+use engine_rs::container::{parse_container_runtime_command, parse_container_transport};
+use engine_rs::engine::{
+    RepositoryAuditOptions, RepositoryLinkAssessment, analyze_repository, assess_repository_links,
+    audit_repository, effective_excludes, walk_files,
+};
+use engine_rs::git_regression::{
+    GitRegressionContainerOptions, GitRegressionOptions, render_git_regression_summary,
+};
+use engine_rs::runtime_doctor::RuntimeDoctorResult;
+use engine_rs::setup::{RepositorySetupArtifact, RepositorySetupResult, RepositorySetupRollback};
+use engine_rs::test_closure::init_javascript_module_specifiers;
+use engine_rs::witness_import::{
+    DEFAULT_WITNESS_ENVIRONMENT_ALLOWLIST, WitnessImportIsolation, WitnessImportOptions,
+};
+use engine_runtime_rs::demo::run_fixture_demo;
+use engine_runtime_rs::git_regression::{qualify_git_regression, qualify_git_regression_v2};
+use engine_runtime_rs::qualification::qualify_orchestration;
+use engine_runtime_rs::runtime_doctor::doctor_repository_runtime;
+use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
+use engine_runtime_rs::witness_import::import_witness;
+use serde_json::{Map, Value, json};
+
+use crate::units::cli_misc::{
+    AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS, QUALIFICATION_EXECUTION_REQUEST_FIELDS,
+    format_v8_json_parse_error, format_zod_issues_json_object_error,
+    format_zod_pretty_object_error,
+};
+use crate::units::usage::USAGE;
+
+/// Matches `MAXIMUM_JSON_INPUT_BYTES` in `src/cli.ts:134`.
+const MAXIMUM_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
+const REPO_ROOT: &str = match option_env!("RUST_ANYTHING_REPO") {
+    Some(root) => root,
+    None => concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
+};
+
+const DEFAULT_EXCLUDES: &[&str] = &[".git", ".testforge", "node_modules"];
+const INIT_CONFIG_FILE: &str = "assertledger.config.json";
+const INIT_LOCK_FILE: &str = "assertledger.lock.json";
+const INIT_MANAGED_FILES: &[&str] = &[INIT_CONFIG_FILE, INIT_LOCK_FILE];
+
+const SETUP_LIMITATIONS: &[&str] = &[
+    "Setup configures static initialization and a read-only client connection only.",
+    "It does not authorize UNSANDBOXED execution, reload the client, or prove repository behavior.",
+    "Setup has no cross-process filesystem lock. Concurrent edits can be overwritten during lock regeneration or removed between a rollback byte check and unlink; run only while the trusted repository tree is stable.",
+];
+
+static INIT_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_engine_command(name: &str) -> bool {
+    matches!(
+        name,
+        "doctor"
+            | "setup"
+            | "demo"
+            | "connect"
+            | "disconnect"
+            | "analyze"
+            | "init"
+            | "audit"
+            | "check"
+            | "import-witness"
+            | "verify"
+            | "qualify"
+            | "benchmark-acquire"
+    )
+}
+
+/// Resolves top-level command identically to `src/cli.ts:759-762`.
+fn resolve_command(argv: &[OsString]) -> Option<String> {
+    let first = argv.first().and_then(|arg| arg.to_str());
+    if matches!(first, Some("--help" | "-h" | "--version" | "-v")) {
+        return None;
+    }
+    argv.iter()
+        .find(|arg| !arg.to_str().is_some_and(|text| text.starts_with("--")))
+        .and_then(|arg| arg.to_str())
+        .map(ToOwned::to_owned)
+}
+
+fn argv_strings(argv: &[OsString]) -> Option<Vec<String>> {
+    argv.iter()
+        .map(|arg| arg.to_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn positional_arguments(argv: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let argument = &argv[index];
+        if value_flags.contains(&argument.as_str()) {
+            index += 2;
+        } else {
+            if !argument.starts_with("--") {
+                values.push(argument.clone());
+            }
+            index += 1;
+        }
+    }
+    values
+}
+
+fn optional_flag(
+    argv: &[String],
+    name: &str,
+    missing_code: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(index) = argv.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    match argv.get(index + 1) {
+        Some(v) if !v.starts_with("--") => Ok(Some(v.clone())),
+        _ => {
+            if let Some(code) = missing_code {
+                Err(code.to_string())
+            } else {
+                let suffix = name
+                    .trim_start_matches("--")
+                    .to_ascii_uppercase()
+                    .replace('-', "_");
+                Err(format!("MISSING_{suffix}"))
+            }
+        }
+    }
+}
+
+fn repeated_flag_values(argv: &[String], name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for (index, argument) in argv.iter().enumerate() {
+        if argument == name
+            && let Some(val) = argv.get(index + 1)
+        {
+            values.push(val.clone());
+        }
+    }
+    values
+}
+
+/// Lexical path resolution matching Node's `path.resolve(cwd, argument)`.
+fn resolve_path_like_node(cwd: &Path, argument: &str) -> PathBuf {
+    let input = Path::new(argument);
+    let mut resolved = if input.is_absolute() {
+        PathBuf::new()
+    } else {
+        cwd.to_path_buf()
+    };
+
+    for component in input.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix.as_os_str());
+            }
+            Component::RootDir => {
+                resolved.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+            }
+        }
+    }
+    resolved
+}
+
+fn explicit_assertledger_bin() -> Option<String> {
+    std::env::var("ASSERTLEDGER_BIN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn is_connect_entry_built(cli_entry: &Path) -> bool {
+    if let Some(bin) = explicit_assertledger_bin() {
+        return Path::new(&bin).is_file();
+    }
+    cli_entry.is_file()
+        && cli_entry.file_name().and_then(|n| n.to_str()) == Some("cli.js")
+        && cli_entry
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("dist")
+}
+
+fn resolve_built_cli_entry() -> PathBuf {
+    if let Some(base) = std::env::var_os("RUST_ANYTHING_ORIGINAL_BASE") {
+        let candidate = Path::new(&base).join("dist").join("cli.js");
+        if candidate.is_file() {
+            return node_realpath(&candidate).unwrap_or(candidate);
+        }
+    }
+    let candidate = Path::new(REPO_ROOT).join("dist").join("cli.js");
+    node_realpath(&candidate).unwrap_or(candidate)
+}
+
+fn resolve_node_exec_path() -> String {
+    let binary_name = if cfg!(windows) { "node.exe" } else { "node" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(binary_name);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| binary_name.to_string())
+}
+
+fn block_on_future<F: Future>(future: F) -> Option<F::Output> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    Some(rt.block_on(future))
+}
+
+enum InputOutcome {
+    Value(Value),
+    Exit(ExitCode),
+}
+
+fn read_json_input(
+    argument: Option<&str>,
+    cwd: &Path,
+    stdin_cache: &mut Option<Vec<u8>>,
+    stderr: &mut impl Write,
+) -> InputOutcome {
+    let raw_bytes = match argument {
+        None | Some("-") => {
+            if let Some(cached) = stdin_cache.as_ref() {
+                cached.clone()
+            } else {
+                let mut buf = Vec::new();
+                let mut limited = io::stdin()
+                    .lock()
+                    .take((MAXIMUM_JSON_INPUT_BYTES + 1) as u64);
+                if let Err(err) = limited.read_to_end(&mut buf) {
+                    let _ = writeln!(stderr, "{err}");
+                    return InputOutcome::Exit(ExitCode::from(5));
+                }
+                *stdin_cache = Some(buf.clone());
+                buf
+            }
+        }
+        Some(path_arg) => {
+            let resolved = resolve_path_like_node(cwd, path_arg);
+            match fs::metadata(&resolved) {
+                Ok(meta) => {
+                    if meta.is_dir() {
+                        let _ = writeln!(
+                            stderr,
+                            "EISDIR: illegal operation on a directory, read '{}'",
+                            resolved.display()
+                        );
+                        return InputOutcome::Exit(ExitCode::from(5));
+                    }
+                    if meta.len() > MAXIMUM_JSON_INPUT_BYTES as u64 {
+                        let _ = writeln!(stderr, "JSON_INPUT_TOO_LARGE");
+                        return InputOutcome::Exit(ExitCode::from(4));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let _ = writeln!(
+                        stderr,
+                        "ENOENT: no such file or directory, stat '{}'",
+                        resolved.display()
+                    );
+                    return InputOutcome::Exit(ExitCode::from(5));
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return InputOutcome::Exit(ExitCode::from(5));
+                }
+            }
+            match fs::read(&resolved) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{err}");
+                    return InputOutcome::Exit(ExitCode::from(5));
+                }
+            }
+        }
+    };
+
+    if raw_bytes.len() > MAXIMUM_JSON_INPUT_BYTES {
+        let _ = writeln!(stderr, "JSON_INPUT_TOO_LARGE");
+        return InputOutcome::Exit(ExitCode::from(4));
+    }
+
+    let text = match String::from_utf8(raw_bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            let _ = writeln!(stderr, "{err}");
+            return InputOutcome::Exit(ExitCode::from(4));
+        }
+    };
+    if text.trim().is_empty() {
+        let _ = writeln!(stderr, "JSON input is required");
+        return InputOutcome::Exit(ExitCode::from(4));
+    }
+
+    match serde_json::from_str::<Value>(&text) {
+        Ok(value) => InputOutcome::Value(value),
+        Err(err) => {
+            if let Some(message) = format_v8_json_parse_error(&text) {
+                let _ = writeln!(stderr, "{message}");
+            } else {
+                let _ = writeln!(stderr, "{err}");
+            }
+            InputOutcome::Exit(ExitCode::from(4))
+        }
+    }
+}
+
+/// Normalizes integral `f64` JSON numbers so `serde_json::to_string` matches JS `JSON.stringify`.
+fn normalize_js_numbers(value: &mut Value) {
+    match value {
+        Value::Number(num) => {
+            if let Some(f) = num.as_f64()
+                && f.is_finite()
+                && f.fract() == 0.0
+                && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
+            {
+                let int = if f == 0.0 { 0i64 } else { f as i64 };
+                *num = serde_json::Number::from(int);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_js_numbers(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                normalize_js_numbers(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn write_json_value(stdout: &mut impl Write, value: &Value) -> ExitCode {
+    let mut normalized = value.clone();
+    normalize_js_numbers(&mut normalized);
+    match serde_json::to_string(&normalized) {
+        Ok(serialized) => {
+            let _ = writeln!(stdout, "{serialized}");
+            ExitCode::SUCCESS
+        }
+        Err(_) => ExitCode::from(5),
+    }
+}
+
+fn decision_status_exit_code(status: Option<&str>) -> ExitCode {
+    match status {
+        Some("VERIFIED") => ExitCode::SUCCESS,
+        Some("REJECTED") => ExitCode::from(2),
+        Some("INCONCLUSIVE") => ExitCode::from(3),
+        _ => ExitCode::from(5),
+    }
+}
+
+fn decision_exit_code(result: &Value) -> ExitCode {
+    let status = result
+        .get("decision")
+        .and_then(|d| d.get("status"))
+        .and_then(Value::as_str);
+    decision_status_exit_code(status)
+}
+
+fn is_container_or_isolation_code(message: &str) -> bool {
+    let rest = if let Some(r) = message.strip_prefix("CONTAINER_") {
+        r
+    } else if let Some(r) = message.strip_prefix("ISOLATION_") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+}
+
+fn is_validation_error_code(message: &str) -> bool {
+    matches!(
+        message,
+        "DIAGNOSTIC_CODES_INVALID"
+            | "CANDIDATE_BUDGET_EXCEEDED"
+            | "CANDIDATE_BYTES_EXCEEDED"
+            | "DUPLICATE_BASE_TEST_FILE"
+            | "DUPLICATE_CANDIDATE_FILE_PATH"
+            | "DUPLICATE_CANDIDATE_ID"
+            | "DUPLICATE_CANDIDATE_ROOT"
+            | "DUPLICATE_ENVIRONMENT_ALLOWLIST_ENTRY"
+            | "DUPLICATE_WORLD_FILE_PATH"
+            | "DUPLICATE_WORLD_ID"
+            | "EXECUTION_BUDGET_EXCEEDED"
+            | "FORBIDDEN_CANDIDATE_PATH"
+            | "FORBIDDEN_WORLD_PATH"
+            | "INVALID_ACCEPTED_TARGET_OUTCOMES"
+            | "INVALID_ADAPTER"
+            | "INVALID_ADAPTER_ARGUMENTS"
+            | "INVALID_ADAPTER_EXECUTABLE"
+            | "INVALID_BASE_TEST_FILES"
+            | "INVALID_BUDGETS"
+            | "INVALID_CANDIDATE"
+            | "INVALID_CAMPAIGN_COLLECTIONS"
+            | "INVALID_CANDIDATE_FILES"
+            | "INVALID_CANDIDATE_ID"
+            | "INVALID_CANDIDATE_ROOTS"
+            | "INVALID_ENVIRONMENT_ALLOWLIST"
+            | "INVALID_ENVIRONMENT_ALLOWLIST_ENTRY"
+            | "INVALID_FILE_OVERLAY"
+            | "INVALID_ISOLATION"
+            | "INVALID_MAXIMUM_CANDIDATE_BYTES"
+            | "INVALID_MAXIMUM_CANDIDATES"
+            | "INVALID_MAXIMUM_EXECUTIONS"
+            | "INVALID_MAXIMUM_OUTPUT_BYTES"
+            | "INVALID_MAXIMUM_REPOSITORY_BYTES"
+            | "INVALID_MAXIMUM_REPOSITORY_FILES"
+            | "INVALID_MAXIMUM_SELECTED_CANDIDATES"
+            | "INVALID_MAXIMUM_TOTAL_CANDIDATE_BYTES"
+            | "INVALID_MAXIMUM_WORLD_OVERLAY_BYTES"
+            | "INVALID_MAXIMUM_WORLDS"
+            | "INVALID_MINIMUM_TARGET_WEIGHT_PERMILLE"
+            | "INVALID_OVERLAY_CONTENT"
+            | "INVALID_OVERLAY_PATH"
+            | "INVALID_POLICY"
+            | "INVALID_POLICY_VERSION"
+            | "INVALID_REPOSITORY"
+            | "INVALID_REPOSITORY_EXCLUDE"
+            | "INVALID_REPOSITORY_ROOT"
+            | "INVALID_REQUIRED_ATTEMPTS"
+            | "INVALID_SCHEMA_VERSION"
+            | "INVALID_TIMEOUT_MS_PER_EXECUTION"
+            | "INVALID_WORLD"
+            | "INVALID_WORLD_FILES"
+            | "INVALID_WORLD_ID"
+            | "INVALID_WORLD_KIND"
+            | "INVALID_WORLD_REQUIRED"
+            | "INVALID_WORLD_WEIGHT"
+            | "INVALID_WORLDS"
+            | "JSON_INPUT_TOO_LARGE"
+            | "AGENTIC_PROFILE_SOURCE_INVALID"
+            | "EVIDENCE_EXPORT_SOURCE_INVALID"
+            | "AGENTIC_BENCHMARK_REFERENCE_WORLD_INVALID"
+            | "AGENTIC_BENCHMARK_SOURCE_INVALID"
+            | "AGENTIC_BENCHMARK_SOURCE_BINDING_INVALID"
+            | "AGENTIC_BENCHMARK_ACQUISITION_REQUEST_INVALID"
+            | "AGENTIC_BENCHMARK_ACQUISITION_IDENTITY_INVALID"
+            | "BENCHMARK_PHASE_ACQUISITION_UNSUPPORTED_NODE_TEST"
+            | "AGENTIC_PROFILE_V2_BENCHMARK_INVALID"
+            | "AGENTIC_PROFILE_V2_COHORT_INVALID"
+            | "NODE_TEST_EXECUTABLE_PROBE_FAILED"
+            | "NODE_TEST_VERSION_UNSUPPORTED"
+            | "BUN_TEST_EXECUTABLE_PROBE_FAILED"
+            | "BUN_TEST_VERSION_UNSUPPORTED"
+            | "BUN_TEST_PROFILE_PREFLIGHT_FAILED"
+            | "BUN_TEST_CONTAINER_UNSUPPORTED"
+            | "BUN_TEST_ASSET_CHANGED_DURING_CAMPAIGN"
+            | "PORTABLE_PATH_COLLISION"
+            | "REPOSITORY_BYTES_BUDGET_EXCEEDED"
+            | "REPOSITORY_FILE_BUDGET_EXCEEDED"
+            | "RESERVED_ENVIRONMENT_VARIABLE"
+            | "SYMLINK_OVERLAY_PATH"
+            | "TOTAL_CANDIDATE_BYTES_EXCEEDED"
+            | "UNSAFE_LOCAL_EXECUTION_NOT_ACKNOWLEDGED"
+            | "UNSAFE_NODE_TEST_ARGUMENT"
+            | "UNSUPPORTED_ADAPTER"
+            | "UNSUPPORTED_ISOLATION"
+            | "UNSUPPORTED_REPOSITORY_SYMLINK"
+            | "REPOSITORY_LINK_IN_TEST_CLOSURE"
+            | "REPOSITORY_LINK_ESCAPES_ROOT"
+            | "TEST_CLOSURE_UNBOUNDED"
+            | "TEST_CLOSURE_PACKAGE_IMPORT_UNSUPPORTED"
+            | "TEST_CLOSURE_TSCONFIG_EXTENDS_UNSUPPORTED"
+            | "TEST_CLOSURE_BUNFIG_JSX_UNSUPPORTED"
+            | "WINDOWS_NATIVE_HOST_REQUIRED"
+            | "WINDOWS_NATIVE_EXECUTION_NOT_ACKNOWLEDGED"
+            | "DESIGNATED_TEST_OVERLAID"
+            | "DESIGNATED_TEST_FILE_MISSING"
+            | "REPOSITORY_DEPENDENCIES_EXCLUDED"
+            | "WITNESS_REPOSITORY_INVALID"
+            | "WITNESS_TARGET_PATH_INVALID"
+            | "WITNESS_TARGET_BASE_MISMATCH"
+            | "WITNESS_TARGET_UNCHANGED"
+            | "WITNESS_OUTPUT_INSIDE_REPOSITORY"
+            | "WITNESS_OUTPUT_EXISTS"
+            | "VERIFICATION_REQUEST_REPOSITORY_MISMATCH"
+            | "WORLD_BUDGET_EXCEEDED"
+            | "WORLD_OVERLAY_BYTES_EXCEEDED"
+            | "EVIDENCE_CONTENTS_INVALID"
+            | "SUBJECT_EVIDENCE_INVALID"
+            | "Absolute paths and Windows ADS are forbidden"
+            | "Ambiguous Unicode path segment must use NFC"
+            | "Ambiguous Windows path segment"
+            | "At least one safe root is required"
+            | "Control or Windows-forbidden filename character"
+            | "Path escapes the allowed roots"
+            | "Path must be a non-empty relative path"
+            | "Path traversal or ambiguous segments are forbidden"
+            | "Reserved Windows device name"
+            | "Safe roots must be strings"
+    ) || message.starts_with("MISSING_")
+        || message.starts_with("GIT_")
+        || message.starts_with("CONTAINER_")
+        || message.starts_with("ISOLATION_")
+}
+
+fn emit_engine_error(message: &str, stderr: &mut impl Write) -> ExitCode {
+    let cleaned = message
+        .strip_prefix("TypeError: ")
+        .or_else(|| message.strip_prefix("Error: "))
+        .unwrap_or(message);
+    let _ = writeln!(stderr, "{cleaned}");
+    if is_container_or_isolation_code(cleaned)
+        && let Ok(rendered) = render_diagnostics_slice(&[cleaned])
+    {
+        let _ = writeln!(stderr, "{rendered}");
+    }
+    if let Some(link_refusal) = render_repository_link_refusal(cleaned, None) {
+        let _ = writeln!(stderr, "{link_refusal}");
+    }
+    if is_validation_error_code(cleaned) {
+        ExitCode::from(4)
+    } else {
+        ExitCode::from(5)
+    }
+}
+
+fn render_link_assessment(assessment: Option<&RepositoryLinkAssessment>) -> Option<String> {
+    let assessment = assessment?;
+    if let Some((path, code)) = &assessment.refused {
+        return Some(format!(
+            "Link detail: {} ({code})",
+            quote_repository_entry_str(path)
+        ));
+    }
+    let mut lines = vec![format!(
+        "Links outside every test closure: {}",
+        assessment.omitted.len()
+    )];
+    for edge in assessment.unbounded.iter().take(20) {
+        lines.push(format!(
+            "Unbounded closure: {} ({})",
+            quote_repository_entry_str(&edge.file),
+            edge.reason
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+// ---- STATIC REPOSITORY INIT / DOCTOR (full parity with `src/engine/index.ts:initializeRepository`) ----
+
+const INIT_PACKAGE_MANAGERS: &[&str] = &["pnpm", "npm", "yarn", "bun", "uv", "poetry", "pip"];
+const INIT_FRAMEWORKS: &[&str] = &["node:test", "vitest", "jest", "bun:test", "pytest"];
+
+#[derive(Debug, Clone, Default)]
+struct CliInitOptions {
+    dry_run: bool,
+    exclude: Option<Vec<String>>,
+    framework: Option<String>,
+    package_manager: Option<String>,
+    adapter_config_path: Option<String>,
+    test_command: Option<Value>,
+}
+
+fn is_init_package_manager(value: &str) -> bool {
+    INIT_PACKAGE_MANAGERS.contains(&value)
+}
+
+fn is_init_framework(value: &str) -> bool {
+    INIT_FRAMEWORKS.contains(&value)
+}
+
+fn init_empty_detections(reason_codes: &[&str]) -> Value {
+    let mut sorted: Vec<&str> = reason_codes.to_vec();
+    sorted.sort_unstable();
+    json!({
+        "packageManager": Value::Null,
+        "framework": Value::Null,
+        "testCommand": Value::Null,
+        "ciProviders": [],
+        "adapterRecommendation": "unavailable",
+        "reasonCodes": sorted,
+    })
+}
+
+fn init_terminal_result(status: &str, detections: Value, reason_codes: &[String]) -> Value {
+    let bun_built_in = detections
+        .get("adapterRecommendation")
+        .and_then(Value::as_str)
+        == Some("bun-test");
+    let mut dedup_reasons: Vec<String> = reason_codes.to_vec();
+    dedup_reasons.sort_by(|a, b| compare_ordinal(a, b));
+    dedup_reasons.dedup();
+
+    let mut det = detections;
+    if let Some(arr) = det.get_mut("reasonCodes").and_then(Value::as_array_mut) {
+        let mut codes: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        codes.sort_by(|a, b| compare_ordinal(a, b));
+        codes.dedup();
+        *arr = codes.into_iter().map(Value::String).collect();
+    }
+
+    json!({
+        "schemaVersion": if bun_built_in { "2.0.0" } else { "1.0.0" },
+        "status": status,
+        "reasonCodes": dedup_reasons,
+        "detections": det,
+        "actions": [],
+        "files": [],
+        "requiredOperatorInputs": ["worlds", "candidates"],
+        "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+    })
+}
+
+fn init_ci_provider(file: &str) -> Option<&'static str> {
+    if file.starts_with(".github/workflows/") {
+        Some("github-actions")
+    } else if file == ".gitlab-ci.yml" {
+        Some("gitlab-ci")
+    } else if file == "azure-pipelines.yml" {
+        Some("azure-pipelines")
+    } else if file == ".circleci/config.yml" {
+        Some("circleci")
+    } else {
+        None
+    }
+}
+
+fn is_js_ts_ext(ext: &str) -> bool {
+    matches!(ext, "js" | "cjs" | "mjs" | "ts" | "cts" | "mts" | "tsx")
+}
+
+fn is_js_ts_test_source(file: &str) -> bool {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    if !is_js_ts_ext(ext) && ext != "py" {
+        return false;
+    }
+    stem.starts_with("test") || stem.ends_with(".test") || stem.ends_with(".spec")
+}
+
+fn init_node_test_source(file: &str) -> bool {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext, "js" | "cjs" | "mjs" | "ts" | "cts" | "mts")
+        && stem.ends_with(".test")
+        && stem.len() > ".test".len()
+}
+
+fn init_bun_test_source(file: &str) -> bool {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
+    ) && ((stem.ends_with(".test") && stem.len() > ".test".len())
+        || (stem.ends_with(".spec") && stem.len() > ".spec".len()))
+}
+
+fn init_evidence_kind(file: &str) -> Option<&'static str> {
+    if matches!(file, "package.json" | "pyproject.toml" | "requirements.txt") {
+        return Some("PACKAGE_MANIFEST");
+    }
+    if matches!(
+        file,
+        "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "uv.lock"
+            | "poetry.lock"
+            | "Pipfile.lock"
+    ) {
+        return Some("LOCKFILE");
+    }
+    if init_ci_provider(file).is_some() {
+        return Some("CI_CONFIG");
+    }
+    if is_js_ts_test_source(file) {
+        return Some("TEST_SOURCE");
+    }
+    None
+}
+
+fn safe_init_command(value: &Value) -> Option<(String, Vec<String>)> {
+    let obj = value.as_object()?;
+    let executable = obj.get("executable")?.as_str()?;
+    let args_arr = obj.get("arguments")?.as_array()?;
+    let mut args = Vec::with_capacity(args_arr.len());
+    for item in args_arr {
+        args.push(item.as_str()?.to_string());
+    }
+    if executable.is_empty()
+        || executable.len() > 512
+        || args.len() > 100
+        || args.iter().any(|a| a.len() > 1_024)
+        || is_unsafe_command_token(executable, true)
+        || args.iter().any(|a| is_unsafe_command_token(a, false))
+    {
+        return None;
+    }
+    Some((executable.to_string(), args))
+}
+
+fn is_unsafe_command_token(token: &str, check_shell_chars: bool) -> bool {
+    let bytes = token.as_bytes();
+    let starts_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let starts_slash = matches!(bytes.first(), Some(b'\\' | b'/'));
+    if starts_drive || starts_slash || Path::new(token).is_absolute() {
+        return true;
+    }
+    if check_shell_chars
+        && token
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '`'))
+    {
+        return true;
+    }
+    token.chars().any(|c| {
+        let cp = c as u32;
+        cp <= 0x1F || cp == 0x7F
+    })
+}
+
+fn parse_init_script(script: &str) -> Option<(String, Vec<String>)> {
+    if script.trim() != script
+        || script.is_empty()
+        || script.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '&' | '|' | '<' | '>' | '`' | '\r' | '\n' | '\'' | '"'
+            )
+        })
+    {
+        return None;
+    }
+    let mut parts = script.split_whitespace();
+    let executable = parts.next()?;
+    let arguments: Vec<Value> = parts.map(|p| Value::String(p.to_string())).collect();
+    safe_init_command(&json!({ "executable": executable, "arguments": arguments }))
+}
+
+fn configured_repository_excludes(root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(root.join(INIT_CONFIG_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    parsed
+        .get("repository")
+        .and_then(|r| r.get("exclude"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn configured_repository_framework(root: &Path) -> Option<String> {
+    let text = fs::read_to_string(root.join(INIT_CONFIG_FILE)).ok()?;
+    let parsed = serde_json::from_str::<Value>(&text).ok()?;
+    parsed
+        .get("framework")
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+fn init_json_bytes(value: &Value) -> Result<String, String> {
+    Ok(format!("{}\n", canonicalize(value)?))
+}
+
+fn compare_portable_paths(left: &str, right: &str) -> std::cmp::Ordering {
+    let lk = portable_path_key(left).unwrap_or_else(|_| left.to_string());
+    let rk = portable_path_key(right).unwrap_or_else(|_| right.to_string());
+    compare_ordinal(&lk, &rk)
+}
+
+fn read_managed_file(root: &Path, file: &str) -> Result<ManagedFileState, String> {
+    let p = root.join(file);
+    match fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ManagedFileState::Absent),
+        Err(e) => Err(e.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                Ok(ManagedFileState::Unsafe)
+            } else {
+                let text = fs::read_to_string(&p).map_err(|e| e.to_string())?;
+                Ok(ManagedFileState::File(text))
+            }
+        }
+    }
+}
+
+enum ManagedFileState {
+    Absent,
+    File(String),
+    Unsafe,
+}
+
+fn initialize_repository_cli(
+    requested_root: &str,
+    options: &CliInitOptions,
+) -> Result<(Value, Option<RepositoryLinkAssessment>), String> {
+    let root = match node_realpath(Path::new(requested_root)) {
+        Ok(p) if fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) => p,
+        _ => {
+            return Ok((
+                init_terminal_result(
+                    "CONFLICT",
+                    init_empty_detections(&["REPOSITORY_ROOT_INVALID"]),
+                    &["REPOSITORY_ROOT_INVALID".to_string()],
+                ),
+                None,
+            ));
+        }
+    };
+
+    let declared_excludes = match &options.exclude {
+        Some(ex) => ex.clone(),
+        None => configured_repository_excludes(&root),
+    };
+    if let Some(ex) = &options.exclude
+        && ex
+            .iter()
+            .any(|entry| !is_repository_exclude_name(entry.clone()).unwrap_or(false))
+    {
+        return Ok((
+            init_terminal_result(
+                "CONFLICT",
+                init_empty_detections(&["INVALID_REPOSITORY_EXCLUDE"]),
+                &["INVALID_REPOSITORY_EXCLUDE".to_string()],
+            ),
+            None,
+        ));
+    }
+    let mut repo_exclude_set: BTreeSet<String> =
+        DEFAULT_EXCLUDES.iter().map(|s| (*s).to_string()).collect();
+    for entry in &declared_excludes {
+        repo_exclude_set.insert(entry.clone());
+    }
+    let mut repository_exclude: Vec<String> = repo_exclude_set.into_iter().collect();
+    repository_exclude.sort_by(|a, b| compare_ordinal(a, b));
+    if repository_exclude.len() > 1_000 {
+        return Ok((
+            init_terminal_result(
+                "CONFLICT",
+                init_empty_detections(&["INVALID_REPOSITORY_EXCLUDE"]),
+                &["INVALID_REPOSITORY_EXCLUDE".to_string()],
+            ),
+            None,
+        ));
+    }
+
+    let mut inv_exclude_list: Vec<String> = INIT_MANAGED_FILES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    inv_exclude_list.extend(repository_exclude.iter().cloned());
+    let inv_excludes = effective_excludes(&inv_exclude_list)?;
+    let inventory = walk_files(&root, &inv_excludes, true, None)?;
+
+    let candidate_roots = ["tests/candidates"];
+    let outside_candidate_roots = |file: &str| -> bool {
+        let file_key = portable_path_key(file).unwrap_or_else(|_| file.to_lowercase());
+        !candidate_roots.iter().any(|cr| {
+            let root_key = portable_path_key(cr).unwrap_or_else(|_| cr.to_lowercase());
+            file_key == root_key || file_key.starts_with(&format!("{root_key}/"))
+        })
+    };
+
+    let in_scope_files: Vec<String> = inventory
+        .files
+        .iter()
+        .filter(|f| outside_candidate_roots(f))
+        .cloned()
+        .collect();
+
+    let mut contents: HashMap<String, String> = HashMap::new();
+    let mut evidence_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    for file in &in_scope_files {
+        if init_evidence_kind(file).is_some() || file == "package.json" || file == "pyproject.toml"
+        {
+            let bytes = fs::read(root.join(file)).map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            evidence_bytes.insert(file.clone(), bytes);
+            contents.insert(file.clone(), text);
+        }
+    }
+
+    let package_doc: Option<Map<String, Value>> = match contents.get("package.json") {
+        None => None,
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(obj)) => Some(obj),
+            _ => {
+                return Ok((
+                    init_terminal_result(
+                        "CONFLICT",
+                        init_empty_detections(&["PACKAGE_MANIFEST_INVALID"]),
+                        &["PACKAGE_MANIFEST_INVALID".to_string()],
+                    ),
+                    None,
+                ));
+            }
+        },
+    };
+
+    let mut manager_facts: BTreeSet<String> = BTreeSet::new();
+    if let Some(pm_val) = package_doc.as_ref().and_then(|d| d.get("packageManager")) {
+        if let Some(pm_str) = pm_val.as_str() {
+            let id = pm_str.split('@').next().unwrap_or("");
+            if !is_init_package_manager(id) {
+                return Ok((
+                    init_terminal_result(
+                        "CONFLICT",
+                        init_empty_detections(&["PACKAGE_MANAGER_INVALID"]),
+                        &["PACKAGE_MANAGER_INVALID".to_string()],
+                    ),
+                    None,
+                ));
+            }
+            manager_facts.insert(id.to_string());
+        } else {
+            return Ok((
+                init_terminal_result(
+                    "CONFLICT",
+                    init_empty_detections(&["PACKAGE_MANAGER_INVALID"]),
+                    &["PACKAGE_MANAGER_INVALID".to_string()],
+                ),
+                None,
+            ));
+        }
+    }
+
+    let lockfile_table: &[(&str, &[&str])] = &[
+        ("pnpm", &["pnpm-lock.yaml"]),
+        ("npm", &["package-lock.json", "npm-shrinkwrap.json"]),
+        ("yarn", &["yarn.lock"]),
+        ("bun", &["bun.lock", "bun.lockb"]),
+        ("uv", &["uv.lock"]),
+        ("poetry", &["poetry.lock"]),
+        ("pip", &["Pipfile.lock", "requirements.txt"]),
+    ];
+    for &(manager, files) in lockfile_table {
+        if files
+            .iter()
+            .any(|lf| in_scope_files.iter().any(|f| f == lf))
+        {
+            manager_facts.insert(manager.to_string());
+        }
+    }
+    if let Some(pyproject) = contents.get("pyproject.toml") {
+        if pyproject.contains("[tool.uv]") {
+            manager_facts.insert("uv".to_string());
+        }
+        if pyproject.contains("[tool.poetry]") {
+            manager_facts.insert("poetry".to_string());
+        }
+    }
+
+    if let Some(override_pm) = &options.package_manager
+        && !is_init_package_manager(override_pm)
+    {
+        return Ok((
+            init_terminal_result(
+                "CONFLICT",
+                init_empty_detections(&["PACKAGE_MANAGER_OVERRIDE_INVALID"]),
+                &["PACKAGE_MANAGER_OVERRIDE_INVALID".to_string()],
+            ),
+            None,
+        ));
+    }
+
+    if manager_facts.len() > 1
+        || (options.package_manager.is_some()
+            && manager_facts.len() == 1
+            && options
+                .package_manager
+                .as_ref()
+                .is_some_and(|pm| !manager_facts.contains(pm)))
+    {
+        return Ok((
+            init_terminal_result(
+                "CONFLICT",
+                init_empty_detections(&["PACKAGE_MANAGER_AMBIGUOUS"]),
+                &["PACKAGE_MANAGER_AMBIGUOUS".to_string()],
+            ),
+            None,
+        ));
+    }
+
+    let package_manager = options
+        .package_manager
+        .clone()
+        .or_else(|| manager_facts.iter().next().cloned());
+
+    let Some(package_manager) = package_manager else {
+        return Ok((
+            init_terminal_result(
+                "CONFLICT",
+                init_empty_detections(&["PACKAGE_MANAGER_UNDETECTED"]),
+                &["PACKAGE_MANAGER_UNDETECTED".to_string()],
+            ),
+            None,
+        ));
+    };
+
+    let mut framework_facts: BTreeSet<String> = BTreeSet::new();
+    let mut framework_evidence: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut record_fw = |fw: &str, file: &str| {
+        framework_facts.insert(fw.to_string());
+        framework_evidence
+            .entry(fw.to_string())
+            .or_default()
+            .insert(file.to_string());
+    };
+
+    if let Some(doc) = &package_doc {
+        for field in ["dependencies", "devDependencies", "peerDependencies"] {
+            if let Some(deps) = doc.get(field).and_then(Value::as_object) {
+                if deps.contains_key("vitest") {
+                    record_fw("vitest", "package.json");
+                }
+                if deps.contains_key("jest") || deps.contains_key("@jest/globals") {
+                    record_fw("jest", "package.json");
+                }
+                if deps.contains_key("pytest") {
+                    record_fw("pytest", "package.json");
+                }
+            }
+        }
+    }
+
+    for (file, content) in &contents {
+        if init_evidence_kind(file) != Some("TEST_SOURCE")
+            && file != "pyproject.toml"
+            && file != "requirements.txt"
+        {
+            continue;
+        }
+        let lower = file.to_ascii_lowercase();
+        let is_js = matches!(
+            Path::new(&lower).extension().and_then(|e| e.to_str()),
+            Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
+        );
+        if is_js {
+            if let Ok(specs) = init_javascript_module_specifiers(content, file) {
+                if specs.iter().any(|s| s == "node:test") {
+                    record_fw("node:test", file);
+                }
+                if specs
+                    .iter()
+                    .any(|s| s == "vitest" || s.starts_with("@vitest/"))
+                {
+                    record_fw("vitest", file);
+                }
+                if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
+                    record_fw("jest", file);
+                }
+                if specs.iter().any(|s| s == "bun:test") {
+                    record_fw("bun:test", file);
+                }
+            }
+        } else if lower.ends_with(".py") {
+            let base = lower.rsplit('/').next().unwrap_or(&lower);
+            if base.starts_with("test") {
+                record_fw("pytest", file);
+            }
+        }
+    }
+
+    let test_script = package_doc
+        .as_ref()
+        .and_then(|d| d.get("scripts"))
+        .and_then(Value::as_object)
+        .and_then(|s| s.get("test"))
+        .and_then(Value::as_str);
+
+    if let Some(script) = test_script {
+        if script.contains("node --test") {
+            record_fw("node:test", "package.json");
+        }
+        if script.contains("vitest") {
+            record_fw("vitest", "package.json");
+        }
+        if script.contains("jest") {
+            record_fw("jest", "package.json");
+        }
+        if script.contains("bun test") {
+            record_fw("bun:test", "package.json");
+        }
+        if script.contains("pytest") {
+            record_fw("pytest", "package.json");
+        }
+    }
+    if let Some(pyproject) = contents.get("pyproject.toml")
+        && (pyproject.contains("[tool.pytest.") || pyproject.contains("[tool.pytest]"))
+    {
+        record_fw("pytest", "pyproject.toml");
+    }
+
+    let framework_override = options
+        .framework
+        .clone()
+        .or_else(|| configured_repository_framework(&root));
+    if let Some(fw_ov) = &framework_override
+        && !is_init_framework(fw_ov)
+    {
+        let mut det = init_empty_detections(&["FRAMEWORK_OVERRIDE_INVALID"]);
+        if let Some(obj) = det.as_object_mut() {
+            obj.insert(
+                "packageManager".to_string(),
+                Value::String(package_manager.clone()),
+            );
+        }
+        return Ok((
+            init_terminal_result("CONFLICT", det, &["FRAMEWORK_OVERRIDE_INVALID".to_string()]),
+            None,
+        ));
+    }
+
+    if (framework_facts.len() > 1 && framework_override.is_none())
+        || (framework_override.is_some()
+            && !framework_facts.is_empty()
+            && framework_override
+                .as_ref()
+                .is_some_and(|fw| !framework_facts.contains(fw)))
+    {
+        let mut det = init_empty_detections(&["FRAMEWORK_AMBIGUOUS"]);
+        if let Some(obj) = det.as_object_mut() {
+            obj.insert(
+                "packageManager".to_string(),
+                Value::String(package_manager.clone()),
+            );
+        }
+        let mut res = init_terminal_result("CONFLICT", det, &["FRAMEWORK_AMBIGUOUS".to_string()]);
+        let detected_arr: Vec<Value> = framework_evidence
+            .into_iter()
+            .map(|(fw, files)| {
+                let mut fvec: Vec<String> = files.into_iter().collect();
+                fvec.sort_by(|a, b| compare_ordinal(a, b));
+                json!({ "framework": fw, "files": fvec })
+            })
+            .collect();
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert(
+                "schemaVersion".to_string(),
+                Value::String("3.0.0".to_string()),
+            );
+            obj.insert("detectedFrameworks".to_string(), Value::Array(detected_arr));
+        }
+        return Ok((res, None));
+    }
+
+    let framework = framework_override.or_else(|| framework_facts.iter().next().cloned());
+    let Some(framework) = framework else {
+        let mut det = init_empty_detections(&["FRAMEWORK_UNDETECTED"]);
+        if let Some(obj) = det.as_object_mut() {
+            obj.insert(
+                "packageManager".to_string(),
+                Value::String(package_manager.clone()),
+            );
+        }
+        return Ok((
+            init_terminal_result("CONFLICT", det, &["FRAMEWORK_UNDETECTED".to_string()]),
+            None,
+        ));
+    };
+
+    let mut link_assessment: Option<RepositoryLinkAssessment> = None;
+    let mut link_reason_codes: Vec<String> = Vec::new();
+    if !inventory.links.is_empty() {
+        let closure_roots: Option<Vec<String>> = match framework.as_str() {
+            "node:test" => Some(
+                in_scope_files
+                    .iter()
+                    .filter(|f| init_node_test_source(f))
+                    .cloned()
+                    .collect(),
+            ),
+            "bun:test" => Some(
+                in_scope_files
+                    .iter()
+                    .filter(|f| init_bun_test_source(f))
+                    .cloned()
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let assessment = assess_repository_links(
+            &root,
+            &in_scope_files,
+            &inventory.links,
+            closure_roots.as_deref(),
+            false,
+        )?;
+        if let Some((_, ref refused_code)) = assessment.refused {
+            let mut codes = vec!["UNSUPPORTED_REPOSITORY_SYMLINK".to_string()];
+            if refused_code != "TEST_CLOSURE_UNSUPPORTED" {
+                codes.push(refused_code.clone());
+            }
+            let mut det = init_empty_detections(&[]);
+            if let Some(obj) = det.as_object_mut() {
+                obj.insert(
+                    "packageManager".to_string(),
+                    Value::String(package_manager.clone()),
+                );
+                obj.insert("framework".to_string(), Value::String(framework.clone()));
+                obj.insert(
+                    "reasonCodes".to_string(),
+                    Value::Array(codes.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            return Ok((
+                init_terminal_result("CONFLICT", det, &codes),
+                Some(assessment),
+            ));
+        }
+        link_reason_codes.push("REPOSITORY_LINK_OUTSIDE_TEST_CLOSURE".to_string());
+        if !assessment.unbounded.is_empty() {
+            link_reason_codes.push("TEST_CLOSURE_UNBOUNDED".to_string());
+        }
+        link_assessment = Some(assessment);
+    }
+
+    let mut test_command: Option<(String, Vec<String>)> = match &options.test_command {
+        None => None,
+        Some(raw_cmd) => match safe_init_command(raw_cmd) {
+            Some(cmd) => Some(cmd),
+            None => {
+                let mut det = init_empty_detections(&["TEST_COMMAND_INVALID"]);
+                if let Some(obj) = det.as_object_mut() {
+                    obj.insert(
+                        "packageManager".to_string(),
+                        Value::String(package_manager.clone()),
+                    );
+                    obj.insert("framework".to_string(), Value::String(framework.clone()));
+                }
+                return Ok((
+                    init_terminal_result("CONFLICT", det, &["TEST_COMMAND_INVALID".to_string()]),
+                    link_assessment,
+                ));
+            }
+        },
+    };
+    if test_command.is_none()
+        && let Some(script) = test_script
+    {
+        match parse_init_script(script) {
+            Some(parsed) => test_command = Some(parsed),
+            None => {
+                let mut det = init_empty_detections(&["TEST_COMMAND_UNSAFE_OR_AMBIGUOUS"]);
+                if let Some(obj) = det.as_object_mut() {
+                    obj.insert(
+                        "packageManager".to_string(),
+                        Value::String(package_manager.clone()),
+                    );
+                    obj.insert("framework".to_string(), Value::String(framework.clone()));
+                }
+                return Ok((
+                    init_terminal_result(
+                        "CONFLICT",
+                        det,
+                        &["TEST_COMMAND_UNSAFE_OR_AMBIGUOUS".to_string()],
+                    ),
+                    link_assessment,
+                ));
+            }
+        }
+    }
+    let (tc_exec, tc_args) = test_command.unwrap_or_else(|| match framework.as_str() {
+        "pytest" => match package_manager.as_str() {
+            "uv" => (
+                "uv".to_string(),
+                vec!["run".to_string(), "pytest".to_string()],
+            ),
+            "poetry" => (
+                "poetry".to_string(),
+                vec!["run".to_string(), "pytest".to_string()],
+            ),
+            _ => (
+                "python".to_string(),
+                vec!["-m".to_string(), "pytest".to_string()],
+            ),
+        },
+        "bun:test" => ("bun".to_string(), vec!["test".to_string()]),
+        "vitest" => ("vitest".to_string(), vec!["run".to_string()]),
+        "jest" => ("jest".to_string(), Vec::new()),
+        _ => ("node".to_string(), vec!["--test".to_string()]),
+    });
+    let test_command_json = json!({ "executable": tc_exec, "arguments": tc_args });
+
+    let mut ci_providers: Vec<String> = in_scope_files
+        .iter()
+        .filter_map(|f| init_ci_provider(f).map(String::from))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    ci_providers.sort_by(|a, b| compare_ordinal(a, b));
+
+    let mut adapter: Option<Value> = None;
+    let mut adapter_recommendation = "unavailable";
+    let mut adapter_evidence_path: Option<String> = None;
+
+    if let Some(adapter_path) = &options.adapter_config_path {
+        let resolved = node_realpath(&resolve_path_like_node(&root, adapter_path));
+        let parsed_adapter: Result<(Value, String, Vec<u8>), &'static str> = (|| {
+            let abs = resolved.map_err(|_| "ADAPTER_CONFIG_INVALID")?;
+            let rel_path = abs
+                .strip_prefix(&root)
+                .map_err(|_| "ADAPTER_CONFIG_INVALID")?;
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if rel.is_empty() || rel.starts_with("../") {
+                return Err("ADAPTER_CONFIG_INVALID");
+            }
+            let bytes = fs::read(&abs).map_err(|_| "ADAPTER_CONFIG_INVALID")?;
+            let val: Value =
+                serde_json::from_slice(&bytes).map_err(|_| "ADAPTER_CONFIG_INVALID")?;
+            let obj = val.as_object().ok_or("ADAPTER_CONFIG_INVALID")?;
+            let kind = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or("ADAPTER_CONFIG_INVALID")?;
+            let exec = obj
+                .get("executable")
+                .and_then(Value::as_str)
+                .ok_or("ADAPTER_CONFIG_INVALID")?;
+            let cmd_args = if kind == "testforge-command" {
+                obj.get("arguments")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or("ADAPTER_CONFIG_INVALID")?
+            } else {
+                Vec::new()
+            };
+            if safe_init_command(&json!({ "executable": exec, "arguments": cmd_args })).is_none() {
+                return Err("ADAPTER_CONFIG_INVALID");
+            }
+            if kind == "node-test" && framework != "node:test" {
+                return Err("ADAPTER_FRAMEWORK_INCOMPATIBLE");
+            }
+            Ok((val, rel, bytes))
+        })();
+        match parsed_adapter {
+            Ok((val, rel, bytes)) => {
+                adapter = Some(val);
+                adapter_recommendation = "operator-supplied";
+                adapter_evidence_path = Some(rel.clone());
+                evidence_bytes.insert(rel, bytes);
+            }
+            Err(code) => {
+                let det = json!({
+                    "packageManager": package_manager,
+                    "framework": framework,
+                    "testCommand": test_command_json,
+                    "ciProviders": ci_providers,
+                    "adapterRecommendation": "unavailable",
+                    "reasonCodes": [code],
+                });
+                return Ok((
+                    init_terminal_result("CONFLICT", det, &[code.to_string()]),
+                    link_assessment,
+                ));
+            }
+        }
+    } else if framework == "node:test" {
+        let base_test_files: Vec<String> = in_scope_files
+            .iter()
+            .filter(|f| init_node_test_source(f))
+            .cloned()
+            .collect();
+        if !base_test_files.is_empty() {
+            adapter = Some(json!({
+                "kind": "node-test",
+                "executable": "node",
+                "baseTestFiles": base_test_files,
+            }));
+            adapter_recommendation = "node-test";
+        }
+    } else if framework == "bun:test" {
+        let base_test_files: Vec<String> = in_scope_files
+            .iter()
+            .filter(|f| {
+                if !init_bun_test_source(f) {
+                    return false;
+                }
+                let content = contents.get(*f).map(String::as_str).unwrap_or("");
+                init_javascript_module_specifiers(content, f)
+                    .map(|specs| {
+                        specs
+                            .iter()
+                            .any(|s| matches!(s.as_str(), "bun:test" | "vitest" | "@jest/globals"))
+                    })
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if !base_test_files.is_empty() {
+            adapter = Some(json!({
+                "kind": "bun-test",
+                "executable": "bun",
+                "baseTestFiles": base_test_files,
+            }));
+            adapter_recommendation = "bun-test";
+        }
+    }
+
+    let mut reason_codes: Vec<String> = Vec::new();
+    if adapter.is_none() {
+        let code = if framework == "node:test" || framework == "bun:test" {
+            "BASE_TEST_FILES_UNAVAILABLE"
+        } else {
+            "OFFICIAL_ADAPTER_UNAVAILABLE"
+        };
+        reason_codes.push(code.to_string());
+    }
+    reason_codes.extend(link_reason_codes);
+    reason_codes.sort_by(|a, b| compare_ordinal(a, b));
+
+    let detections = json!({
+        "packageManager": package_manager,
+        "framework": framework,
+        "testCommand": test_command_json,
+        "ciProviders": ci_providers,
+        "adapterRecommendation": adapter_recommendation,
+        "reasonCodes": reason_codes,
+    });
+
+    let Some(adapter_val) = adapter else {
+        return Ok((
+            init_terminal_result("BLOCKED", detections, &reason_codes),
+            link_assessment,
+        ));
+    };
+
+    let bun_built_in = adapter_val.get("kind").and_then(Value::as_str) == Some("bun-test");
+    let schema_ver = if bun_built_in { "2.0.0" } else { "1.0.0" };
+    let config_val = json!({
+        "schemaVersion": schema_ver,
+        "repository": { "root": ".", "exclude": repository_exclude },
+        "packageManager": package_manager,
+        "framework": framework,
+        "testCommand": test_command_json,
+        "adapter": adapter_val,
+        "candidateRoots": candidate_roots,
+    });
+    let config_content = init_json_bytes(&config_val)?;
+    let config_digest = sha256_canonical(&config_val)?;
+
+    let mut evidence_files: Vec<String> = in_scope_files
+        .iter()
+        .filter(|f| init_evidence_kind(f).is_some())
+        .cloned()
+        .collect();
+    if let Some(ref aep) = adapter_evidence_path
+        && !evidence_files.contains(aep)
+    {
+        evidence_files.push(aep.clone());
+    }
+    evidence_files.sort_by(|a, b| compare_portable_paths(a, b));
+
+    let mut evidence = Vec::with_capacity(evidence_files.len());
+    for file in &evidence_files {
+        let bytes = evidence_bytes
+            .get(file)
+            .ok_or_else(|| "INIT_EVIDENCE_SNAPSHOT_INCONSISTENT".to_string())?;
+        let kind = if adapter_evidence_path.as_deref() == Some(file.as_str()) {
+            "ADAPTER_CONFIG"
+        } else {
+            init_evidence_kind(file).unwrap_or("ADAPTER_CONFIG")
+        };
+        evidence.push(json!({
+            "path": file,
+            "digest": sha256_bytes(bytes),
+            "kind": kind,
+        }));
+    }
+
+    let lock_base = json!({
+        "schemaVersion": schema_ver,
+        "configDigest": config_digest,
+        "detector": { "name": "assertledger-init", "version": schema_ver },
+        "evidence": evidence,
+        "detections": detections,
+    });
+    let lock_digest = sha256_canonical(&lock_base)?;
+    let mut lock_val = lock_base;
+    if let Some(obj) = lock_val.as_object_mut() {
+        obj.insert("lockDigest".to_string(), Value::String(lock_digest));
+    }
+    let lock_content = init_json_bytes(&lock_val)?;
+
+    let planned_files = vec![
+        json!({
+            "path": INIT_CONFIG_FILE,
+            "digest": sha256_str(&config_content),
+            "content": config_content,
+        }),
+        json!({
+            "path": INIT_LOCK_FILE,
+            "digest": sha256_str(&lock_content),
+            "content": lock_content,
+        }),
+    ];
+
+    let config_state = read_managed_file(&root, INIT_CONFIG_FILE)?;
+    let lock_state = read_managed_file(&root, INIT_LOCK_FILE)?;
+    if matches!(config_state, ManagedFileState::Unsafe)
+        || matches!(lock_state, ManagedFileState::Unsafe)
+    {
+        let mut det = detections;
+        if let Some(obj) = det.as_object_mut() {
+            obj.insert(
+                "reasonCodes".to_string(),
+                json!(["INIT_MANAGED_PATH_UNSAFE"]),
+            );
+        }
+        return Ok((
+            init_terminal_result("CONFLICT", det, &["INIT_MANAGED_PATH_UNSAFE".to_string()]),
+            link_assessment,
+        ));
+    }
+    let existing_config = match config_state {
+        ManagedFileState::File(s) => Some(s),
+        _ => None,
+    };
+    let existing_lock = match lock_state {
+        ManagedFileState::File(s) => Some(s),
+        _ => None,
+    };
+
+    if existing_config
+        .as_deref()
+        .is_some_and(|c| c != config_content.as_str())
+    {
+        let mut det = detections;
+        if let Some(obj) = det.as_object_mut() {
+            obj.insert("reasonCodes".to_string(), json!(["CONFIG_CONFLICT"]));
+        }
+        return Ok((
+            init_terminal_result("CONFLICT", det, &["CONFIG_CONFLICT".to_string()]),
+            link_assessment,
+        ));
+    }
+
+    if let Some(ref lock_raw) = existing_lock {
+        let parsed_lock: Result<Value, _> = serde_json::from_str(lock_raw);
+        let existing_cfg_digest = parsed_lock.ok().and_then(|v| {
+            v.get("configDigest")
+                .and_then(Value::as_str)
+                .map(String::from)
+        });
+        match existing_cfg_digest {
+            None => {
+                let mut det = detections;
+                if let Some(obj) = det.as_object_mut() {
+                    obj.insert("reasonCodes".to_string(), json!(["LOCK_INVALID"]));
+                }
+                return Ok((
+                    init_terminal_result("CONFLICT", det, &["LOCK_INVALID".to_string()]),
+                    link_assessment,
+                ));
+            }
+            Some(d) if d != config_digest => {
+                let mut det = detections;
+                if let Some(obj) = det.as_object_mut() {
+                    obj.insert("reasonCodes".to_string(), json!(["LOCK_CONFIG_MISMATCH"]));
+                }
+                return Ok((
+                    init_terminal_result("CONFLICT", det, &["LOCK_CONFIG_MISMATCH".to_string()]),
+                    link_assessment,
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if existing_config.as_deref() == Some(config_content.as_str())
+        && existing_lock.as_deref() == Some(lock_content.as_str())
+    {
+        return Ok((
+            json!({
+                "schemaVersion": schema_ver,
+                "status": "UNCHANGED",
+                "reasonCodes": reason_codes,
+                "detections": detections,
+                "actions": [],
+                "files": planned_files,
+                "requiredOperatorInputs": ["worlds", "candidates"],
+                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+            }),
+            link_assessment,
+        ));
+    }
+
+    let mut actions = Vec::new();
+    if existing_config.is_none() {
+        actions.push(json!({ "kind": "CREATE", "path": INIT_CONFIG_FILE }));
+    }
+    if existing_lock.is_none() {
+        actions.push(json!({ "kind": "CREATE", "path": INIT_LOCK_FILE }));
+    } else if existing_lock.as_deref() != Some(lock_content.as_str()) {
+        actions.push(json!({ "kind": "REGENERATE", "path": INIT_LOCK_FILE }));
+    }
+
+    if !options.dry_run {
+        if existing_config.is_none() {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(root.join(INIT_CONFIG_FILE))
+                .map_err(|e| e.to_string())?;
+            f.write_all(config_content.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        if existing_lock.as_deref() != Some(lock_content.as_str()) {
+            let tmp = root.join(format!(
+                ".assertledger-lock-{}-{}.tmp",
+                std::process::id(),
+                INIT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::write(&tmp, lock_content.as_bytes()).map_err(|e| e.to_string())?;
+            fs::rename(&tmp, root.join(INIT_LOCK_FILE)).map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok((
+        json!({
+            "schemaVersion": schema_ver,
+            "status": if options.dry_run { "WOULD_CREATE" } else { "CREATED" },
+            "reasonCodes": reason_codes,
+            "detections": detections,
+            "actions": actions,
+            "files": planned_files,
+            "requiredOperatorInputs": ["worlds", "candidates"],
+            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+        }),
+        link_assessment,
+    ))
+}
+
+// ---- CLIENT CONNECT / DISCONNECT / SETUP (matching Node's `process.execPath` + `dist/cli.js`) ----
+
+fn toml_string(value: &str) -> String {
+    json_stringify_string(value)
+}
+
+fn resolve_client_launch<'a>(
+    node_executable: &'a str,
+    cli_entry: &'a str,
+    root: &'a str,
+) -> (String, Vec<String>) {
+    if let Some(bin) = explicit_assertledger_bin() {
+        (
+            bin,
+            vec!["mcp".to_string(), "--root".to_string(), root.to_string()],
+        )
+    } else {
+        (
+            node_executable.to_string(),
+            vec![
+                cli_entry.to_string(),
+                "mcp".to_string(),
+                "--root".to_string(),
+                root.to_string(),
+            ],
+        )
+    }
+}
+
+fn codex_config(node_executable: &str, cli_entry: &str, root: &str) -> String {
+    let (command, args) = resolve_client_launch(node_executable, cli_entry, root);
+    let args_toml = args
+        .iter()
+        .map(|s| toml_string(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "[mcp_servers.assertledger]\ncommand = {}\nargs = [{}]\ncwd = {}\n",
+        toml_string(&command),
+        args_toml,
+        toml_string(root),
+    )
+}
+
+fn mcp_descriptor(node_executable: &str, cli_entry: &str, root: &str) -> String {
+    let (command, args) = resolve_client_launch(node_executable, cli_entry, root);
+    let val = json!({
+        "transport": "stdio",
+        "command": command,
+        "args": args,
+        "cwd": root,
+    });
+    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+    format!("{text}\n")
+}
+
+fn claude_code_config(node_executable: &str, cli_entry: &str, root: &str) -> String {
+    let (command, args) = resolve_client_launch(node_executable, cli_entry, root);
+    let val = json!({
+        "mcpServers": {
+            "assertledger": {
+                "type": "stdio",
+                "command": command,
+                "args": args,
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+    format!("{text}\n")
+}
+
+fn packaged_skill(cli_entry: &Path) -> Result<String, String> {
+    let fallback_embedded = explicit_assertledger_bin().is_some();
+    let Some(pkg_root) = cli_entry.parent().and_then(Path::parent) else {
+        return if fallback_embedded {
+            Ok(engine_rs::assets::PACKAGED_SKILL_MD.to_string())
+        } else {
+            Err("CONNECT_SKILL_REQUIRED".to_string())
+        };
+    };
+    let skill_path = pkg_root.join("integrations").join("skill").join("SKILL.md");
+    let meta = match fs::symlink_metadata(&skill_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return if fallback_embedded {
+                Ok(engine_rs::assets::PACKAGED_SKILL_MD.to_string())
+            } else {
+                Err("CONNECT_SKILL_REQUIRED".to_string())
+            };
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return Err("CONNECT_SKILL_PATH_UNSAFE".to_string());
+    }
+    fs::read_to_string(&skill_path).map_err(|e| e.to_string())
+}
+
+fn build_client_artifacts(
+    client: &str,
+    root: &Path,
+    cli_entry: &Path,
+    node_exec: &str,
+    skill: Option<String>,
+) -> Result<Vec<ClientConnectionArtifact>, String> {
+    let root_str = root.to_string_lossy().into_owned();
+    let cli_str = cli_entry.to_string_lossy().into_owned();
+    if client == "mcp" {
+        return Ok(vec![ClientConnectionArtifact {
+            kind: "descriptor".to_string(),
+            path: None,
+            content: mcp_descriptor(node_exec, &cli_str, &root_str),
+        }]);
+    }
+    let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
+    if client == "codex" {
+        return Ok(vec![
+            ClientConnectionArtifact {
+                kind: "configuration".to_string(),
+                path: Some(
+                    root.join(".codex")
+                        .join("config.toml")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                content: codex_config(node_exec, &cli_str, &root_str),
+            },
+            ClientConnectionArtifact {
+                kind: "skill".to_string(),
+                path: Some(
+                    root.join(".agents")
+                        .join("skills")
+                        .join("assertledger")
+                        .join("SKILL.md")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                content: skill,
+            },
+        ]);
+    }
+    Ok(vec![
+        ClientConnectionArtifact {
+            kind: "configuration".to_string(),
+            path: Some(root.join(".mcp.json").to_string_lossy().into_owned()),
+            content: claude_code_config(node_exec, &cli_str, &root_str),
+        },
+        ClientConnectionArtifact {
+            kind: "skill".to_string(),
+            path: Some(
+                root.join(".claude")
+                    .join("skills")
+                    .join("assertledger")
+                    .join("SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            content: skill,
+        },
+    ])
+}
+
+fn validate_client_parent(root: &Path, target_path: &Path, error_code: &str) -> Result<(), String> {
+    let parent = target_path.parent().ok_or_else(|| error_code.to_string())?;
+    let rel = parent
+        .strip_prefix(root)
+        .map_err(|_| error_code.to_string())?;
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                current.push(part);
+                match fs::symlink_metadata(&current) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.to_string()),
+                    Ok(meta) => {
+                        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                            return Err(error_code.to_string());
+                        }
+                        let resolved = node_realpath(&current).map_err(|e| e.to_string())?;
+                        if resolved != current {
+                            return Err(error_code.to_string());
+                        }
+                    }
+                }
+            }
+            _ => return Err(error_code.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn inspect_client_artifact(
+    artifact: &ClientConnectionArtifact,
+    error_code: &str,
+) -> Result<ClientConnectionArtifactState, String> {
+    let Some(ref p) = artifact.path else {
+        return Ok(ClientConnectionArtifactState::Absent);
+    };
+    let path = Path::new(p);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ClientConnectionArtifactState::Absent),
+        Err(e) => Err(e.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(error_code.to_string());
+            }
+            let bytes = fs::read(path).map_err(|e| e.to_string())?;
+            if bytes == artifact.content.as_bytes() {
+                Ok(ClientConnectionArtifactState::Unchanged)
+            } else {
+                Ok(ClientConnectionArtifactState::Conflict)
+            }
+        }
+    }
+}
+
+fn create_safe_client_parents(root: &Path, target_path: &Path) -> Result<(), String> {
+    let parent = target_path
+        .parent()
+        .ok_or_else(|| "CONNECT_CONFIG_PATH_UNSAFE".to_string())?;
+    let rel = parent
+        .strip_prefix(root)
+        .map_err(|_| "CONNECT_CONFIG_PATH_UNSAFE".to_string())?;
+    let mut current = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(part) = comp else {
+            return Err("CONNECT_CONFIG_PATH_UNSAFE".to_string());
+        };
+        current.push(part);
+        match fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let meta = fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
+        let resolved = node_realpath(&current).map_err(|e| e.to_string())?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() || resolved != current {
+            return Err("CONNECT_CONFIG_PATH_UNSAFE".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn resolve_root_or_node_enoent(requested_root: &Path) -> Result<PathBuf, String> {
+    let root = match node_realpath(requested_root) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "ENOENT: no such file or directory, realpath '{}'",
+                requested_root.display()
+            ));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+    Ok(root)
+}
+
+struct CliConnectionPlan {
+    result: ClientConnectionResult,
+    states: Vec<ClientConnectionArtifactState>,
+    reason_codes: Option<Vec<String>>,
+    diagnostic_paths: Option<Vec<String>>,
+}
+
+fn plan_client_connection_cli(
+    requested_root: &Path,
+    cli_entry: &Path,
+    node_exec: &str,
+    client: &str,
+) -> Result<CliConnectionPlan, String> {
+    let root = resolve_root_or_node_enoent(requested_root)?;
+    if client == "mcp" {
+        let artifacts = build_client_artifacts(client, &root, cli_entry, node_exec, None)?;
+        return Ok(CliConnectionPlan {
+            result: ClientConnectionResult {
+                client: client.to_string(),
+                status: "EMITTED".to_string(),
+                artifacts,
+                reason_codes: None,
+                diagnostic_paths: None,
+            },
+            states: vec![ClientConnectionArtifactState::Absent],
+            reason_codes: None,
+            diagnostic_paths: None,
+        });
+    }
+    let skill = packaged_skill(cli_entry)?;
+    let artifacts = build_client_artifacts(client, &root, cli_entry, node_exec, Some(skill))?;
+    let mut states = Vec::with_capacity(artifacts.len());
+    let mut unsafe_paths = Vec::new();
+    let mut conflict_paths = Vec::new();
+    for artifact in &artifacts {
+        let Some(ref path_str) = artifact.path else {
+            continue;
+        };
+        match validate_client_parent(&root, Path::new(path_str), "CONNECT_CONFIG_PATH_UNSAFE")
+            .and_then(|()| inspect_client_artifact(artifact, "CONNECT_CONFIG_PATH_UNSAFE"))
+        {
+            Ok(state) => {
+                states.push(state);
+                if state == ClientConnectionArtifactState::Conflict {
+                    conflict_paths.push(path_str.clone());
+                }
+            }
+            Err(e) if e == "CONNECT_CONFIG_PATH_UNSAFE" => {
+                states.push(ClientConnectionArtifactState::Conflict);
+                unsafe_paths.push(path_str.clone());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut reason_codes = Vec::new();
+    if !unsafe_paths.is_empty() {
+        reason_codes.push("CONNECTION_TARGET_PATH_UNSAFE".to_string());
+    }
+    if !conflict_paths.is_empty() {
+        reason_codes.push("CONNECTION_CONTENT_CONFLICT".to_string());
+    }
+    let mut diagnostic_paths = Vec::new();
+    diagnostic_paths.extend(unsafe_paths);
+    diagnostic_paths.extend(conflict_paths);
+    diagnostic_paths.sort();
+
+    let has_conflict = states.contains(&ClientConnectionArtifactState::Conflict);
+    let rc_opt = if reason_codes.is_empty() {
+        None
+    } else {
+        Some(reason_codes)
+    };
+    let dp_opt = if rc_opt.is_none() {
+        None
+    } else {
+        Some(diagnostic_paths)
+    };
+    Ok(CliConnectionPlan {
+        result: ClientConnectionResult {
+            client: client.to_string(),
+            status: if has_conflict { "CONFLICT" } else { "EMITTED" }.to_string(),
+            artifacts,
+            reason_codes: rc_opt.clone(),
+            diagnostic_paths: dp_opt.clone(),
+        },
+        states,
+        reason_codes: rc_opt,
+        diagnostic_paths: dp_opt,
+    })
+}
+
+fn connect_client_cli(
+    requested_root: &Path,
+    cli_entry: &Path,
+    node_exec: &str,
+    client: &str,
+    write: bool,
+) -> Result<ClientConnectionResult, String> {
+    let plan = plan_client_connection_cli(requested_root, cli_entry, node_exec, client)?;
+    if plan.result.status == "CONFLICT" || client == "mcp" || !write {
+        return Ok(plan.result);
+    }
+    let root = resolve_root_or_node_enoent(requested_root)?;
+    if plan
+        .states
+        .iter()
+        .all(|&s| s == ClientConnectionArtifactState::Unchanged)
+    {
+        return Ok(ClientConnectionResult {
+            client: client.to_string(),
+            status: "UNCHANGED".to_string(),
+            artifacts: plan.result.artifacts,
+            reason_codes: None,
+            diagnostic_paths: None,
+        });
+    }
+
+    for (idx, artifact) in plan.result.artifacts.iter().enumerate() {
+        if artifact.path.is_none()
+            || plan.states.get(idx) == Some(&ClientConnectionArtifactState::Unchanged)
+        {
+            continue;
+        }
+        if let Some(ref p) = artifact.path {
+            create_safe_client_parents(&root, Path::new(p))?;
+        }
+    }
+    for (idx, artifact) in plan.result.artifacts.iter().enumerate() {
+        if plan.states.get(idx) == Some(&ClientConnectionArtifactState::Unchanged) {
+            continue;
+        }
+        let Some(ref p) = artifact.path else {
+            continue;
+        };
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .map_err(|e| e.to_string())?;
+        f.write_all(artifact.content.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+
+    Ok(ClientConnectionResult {
+        client: client.to_string(),
+        status: "CREATED".to_string(),
+        artifacts: plan.result.artifacts,
+        reason_codes: None,
+        diagnostic_paths: None,
+    })
+}
+
+fn disconnect_client_cli(
+    requested_root: &Path,
+    cli_entry: &Path,
+    node_exec: &str,
+    client: &str,
+    write: bool,
+) -> Result<ClientConnectionResult, String> {
+    let root = resolve_root_or_node_enoent(requested_root)?;
+    let skill = packaged_skill(cli_entry)?;
+    let artifacts = build_client_artifacts(client, &root, cli_entry, node_exec, Some(skill))?;
+    let mut states = Vec::with_capacity(artifacts.len());
+    for artifact in &artifacts {
+        let Some(ref path_str) = artifact.path else {
+            continue;
+        };
+        validate_client_parent(&root, Path::new(path_str), "DISCONNECT_PATH_UNSAFE")?;
+        states.push(inspect_client_artifact(artifact, "DISCONNECT_PATH_UNSAFE")?);
+    }
+    if states.contains(&ClientConnectionArtifactState::Conflict) {
+        return Ok(ClientConnectionResult {
+            client: client.to_string(),
+            status: "CONFLICT".to_string(),
+            artifacts,
+            reason_codes: None,
+            diagnostic_paths: None,
+        });
+    }
+    if !write {
+        return Ok(ClientConnectionResult {
+            client: client.to_string(),
+            status: "EMITTED".to_string(),
+            artifacts,
+            reason_codes: None,
+            diagnostic_paths: None,
+        });
+    }
+    if states
+        .iter()
+        .all(|&s| s == ClientConnectionArtifactState::Absent)
+    {
+        return Ok(ClientConnectionResult {
+            client: client.to_string(),
+            status: "ABSENT".to_string(),
+            artifacts,
+            reason_codes: None,
+            diagnostic_paths: None,
+        });
+    }
+
+    for (idx, artifact) in artifacts.iter().enumerate() {
+        if states.get(idx) == Some(&ClientConnectionArtifactState::Absent) {
+            continue;
+        }
+        let Some(ref p) = artifact.path else {
+            continue;
+        };
+        fs::remove_file(p).map_err(|e| e.to_string())?;
+    }
+
+    Ok(ClientConnectionResult {
+        client: client.to_string(),
+        status: "REMOVED".to_string(),
+        artifacts,
+        reason_codes: None,
+        diagnostic_paths: None,
+    })
+}
+
+fn setup_init_result(mut result: Value) -> Value {
+    if result.get("schemaVersion").and_then(Value::as_str) == Some("3.0.0")
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.shift_remove("detectedFrameworks");
+        obj.insert(
+            "schemaVersion".to_string(),
+            Value::String("1.0.0".to_string()),
+        );
+    }
+    result
+}
+
+fn setup_repository_cli(
+    requested_root: &Path,
+    cli_entry: &Path,
+    node_exec: &str,
+    client: &str,
+    write: bool,
+) -> Result<RepositorySetupResult, String> {
+    let mode = if write { "write" } else { "dry-run" }.to_string();
+    let limitations: Vec<String> = SETUP_LIMITATIONS.iter().map(|s| (*s).to_string()).collect();
+    let requested_root_str = requested_root.to_string_lossy().into_owned();
+
+    let (init_plan_raw, _) = initialize_repository_cli(
+        &requested_root_str,
+        &CliInitOptions {
+            dry_run: true,
+            ..CliInitOptions::default()
+        },
+    )?;
+    let init_plan = setup_init_result(init_plan_raw);
+    let init_status = init_plan
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("CONFLICT")
+        .to_string();
+    let init_reason_codes: Vec<String> = init_plan
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if init_status == "CONFLICT"
+        && init_reason_codes
+            .iter()
+            .any(|c| c == "REPOSITORY_ROOT_INVALID")
+    {
+        return Ok(RepositorySetupResult {
+            status: "CONFLICT".to_string(),
+            client: client.to_string(),
+            mode,
+            init: init_plan,
+            connection: ClientConnectionResult {
+                client: client.to_string(),
+                status: "CONFLICT".to_string(),
+                artifacts: Vec::new(),
+                reason_codes: None,
+                diagnostic_paths: None,
+            },
+            artifacts: Vec::new(),
+            rollback: RepositorySetupRollback {
+                status: "NOT_REQUIRED".to_string(),
+                removed: Vec::new(),
+                unresolved: Vec::new(),
+            },
+            limitations,
+            reason_codes: Some(init_reason_codes),
+            next_actions: Some(vec![
+                "Provide an existing readable repository directory, then rerun setup.".to_string(),
+            ]),
+            diagnostic_paths: Some(vec![requested_root_str]),
+        });
+    }
+
+    let resolved_root = node_realpath(requested_root).map_err(|e| e.to_string())?;
+    let resolved_root_str = resolved_root.to_string_lossy().into_owned();
+
+    let action_paths: Vec<String> = init_plan
+        .get("actions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("path").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut artifacts: Vec<RepositorySetupArtifact> = init_plan
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|f| f.get("path").and_then(Value::as_str))
+                .map(|rel| {
+                    let state = if init_status == "CONFLICT" {
+                        "CONFLICT"
+                    } else if action_paths.iter().any(|a| a == rel) {
+                        "WOULD_CREATE"
+                    } else {
+                        "UNCHANGED"
+                    };
+                    RepositorySetupArtifact {
+                        owner: "init".to_string(),
+                        path: resolved_root.join(rel).to_string_lossy().into_owned(),
+                        state: state.to_string(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let conn_plan = plan_client_connection_cli(&resolved_root, cli_entry, node_exec, client)?;
+    for (idx, art) in conn_plan.result.artifacts.iter().enumerate() {
+        let Some(ref p) = art.path else {
+            continue;
+        };
+        let state = match conn_plan.states.get(idx) {
+            Some(ClientConnectionArtifactState::Absent) => "WOULD_CREATE",
+            Some(ClientConnectionArtifactState::Unchanged) => "UNCHANGED",
+            _ => "CONFLICT",
+        };
+        artifacts.push(RepositorySetupArtifact {
+            owner: "connection".to_string(),
+            path: p.clone(),
+            state: state.to_string(),
+        });
+    }
+
+    let mut combined_reasons: Vec<String> = Vec::new();
+    if init_status == "CONFLICT" || init_status == "BLOCKED" {
+        for r in &init_reason_codes {
+            if !combined_reasons.contains(r) {
+                combined_reasons.push(r.clone());
+            }
+        }
+    }
+    if let Some(ref conn_rcs) = conn_plan.reason_codes {
+        for r in conn_rcs {
+            if !combined_reasons.contains(r) {
+                combined_reasons.push(r.clone());
+            }
+        }
+    }
+
+    let mut next_actions = Vec::new();
+    if (init_status == "CONFLICT" || init_status == "BLOCKED") && !init_reason_codes.is_empty() {
+        next_actions.push(
+            "Resolve the repository initialization reason codes, then rerun setup.".to_string(),
+        );
+    }
+    if conn_plan
+        .reason_codes
+        .as_ref()
+        .is_some_and(|rcs| rcs.iter().any(|c| c == "CONNECTION_TARGET_PATH_UNSAFE"))
+    {
+        next_actions.push(
+            "Replace unsafe client target paths with regular local paths, then rerun setup."
+                .to_string(),
+        );
+    }
+    if conn_plan
+        .reason_codes
+        .as_ref()
+        .is_some_and(|rcs| rcs.iter().any(|c| c == "CONNECTION_CONTENT_CONFLICT"))
+    {
+        next_actions.push(
+            "Inspect and resolve conflicting client artifact contents, then rerun setup."
+                .to_string(),
+        );
+    }
+    let mut diag_paths = Vec::new();
+    if (init_status == "CONFLICT" || init_status == "BLOCKED") && !init_reason_codes.is_empty() {
+        diag_paths.push(resolved_root_str.clone());
+    }
+    if let Some(ref cp) = conn_plan.diagnostic_paths {
+        diag_paths.extend(cp.iter().cloned());
+    }
+
+    let (rc_opt, na_opt, dp_opt) = if combined_reasons.is_empty() {
+        (None, None, None)
+    } else {
+        (Some(combined_reasons), Some(next_actions), Some(diag_paths))
+    };
+
+    if init_status == "CONFLICT" || conn_plan.result.status == "CONFLICT" {
+        return Ok(RepositorySetupResult {
+            status: "CONFLICT".to_string(),
+            client: client.to_string(),
+            mode,
+            init: init_plan,
+            connection: conn_plan.result,
+            artifacts,
+            rollback: RepositorySetupRollback {
+                status: "NOT_REQUIRED".to_string(),
+                removed: Vec::new(),
+                unresolved: Vec::new(),
+            },
+            limitations,
+            reason_codes: rc_opt,
+            next_actions: na_opt,
+            diagnostic_paths: dp_opt,
+        });
+    }
+    if init_status == "BLOCKED" {
+        return Ok(RepositorySetupResult {
+            status: "BLOCKED".to_string(),
+            client: client.to_string(),
+            mode,
+            init: init_plan,
+            connection: conn_plan.result,
+            artifacts,
+            rollback: RepositorySetupRollback {
+                status: "NOT_REQUIRED".to_string(),
+                removed: Vec::new(),
+                unresolved: Vec::new(),
+            },
+            limitations,
+            reason_codes: rc_opt,
+            next_actions: na_opt,
+            diagnostic_paths: dp_opt,
+        });
+    }
+
+    let unchanged = artifacts.iter().all(|a| a.state == "UNCHANGED");
+    if !write {
+        return Ok(RepositorySetupResult {
+            status: if unchanged {
+                "UNCHANGED"
+            } else {
+                "WOULD_CREATE"
+            }
+            .to_string(),
+            client: client.to_string(),
+            mode,
+            init: init_plan,
+            connection: conn_plan.result,
+            artifacts,
+            rollback: RepositorySetupRollback {
+                status: "NOT_REQUIRED".to_string(),
+                removed: Vec::new(),
+                unresolved: Vec::new(),
+            },
+            limitations,
+            reason_codes: rc_opt,
+            next_actions: na_opt,
+            diagnostic_paths: dp_opt,
+        });
+    }
+
+    let (applied_init_raw, _) = initialize_repository_cli(
+        &resolved_root_str,
+        &CliInitOptions {
+            dry_run: false,
+            ..CliInitOptions::default()
+        },
+    )?;
+    let applied_init = setup_init_result(applied_init_raw);
+    let applied_init_status = applied_init
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("CONFLICT")
+        .to_string();
+    if applied_init_status == "CONFLICT" || applied_init_status == "BLOCKED" {
+        return Ok(RepositorySetupResult {
+            status: applied_init_status,
+            client: client.to_string(),
+            mode,
+            init: applied_init,
+            connection: conn_plan.result,
+            artifacts,
+            rollback: RepositorySetupRollback {
+                status: "NOT_REQUIRED".to_string(),
+                removed: Vec::new(),
+                unresolved: Vec::new(),
+            },
+            limitations,
+            reason_codes: rc_opt,
+            next_actions: na_opt,
+            diagnostic_paths: dp_opt,
+        });
+    }
+
+    let applied_connection =
+        connect_client_cli(&resolved_root, cli_entry, node_exec, client, true)?;
+
+    let final_artifacts = artifacts
+        .into_iter()
+        .map(|mut a| {
+            if a.state == "WOULD_CREATE" {
+                a.state = "CREATED".to_string();
+            } else {
+                a.state = "UNCHANGED".to_string();
+            }
+            a
+        })
+        .collect();
+    let final_status =
+        if applied_init_status == "UNCHANGED" && applied_connection.status == "UNCHANGED" {
+            "UNCHANGED"
+        } else {
+            "CREATED"
+        }
+        .to_string();
+
+    Ok(RepositorySetupResult {
+        status: final_status,
+        client: client.to_string(),
+        mode,
+        init: applied_init,
+        connection: applied_connection,
+        artifacts: final_artifacts,
+        rollback: RepositorySetupRollback {
+            status: "NOT_REQUIRED".to_string(),
+            removed: Vec::new(),
+            unresolved: Vec::new(),
+        },
+        limitations,
+        reason_codes: rc_opt,
+        next_actions: na_opt,
+        diagnostic_paths: dp_opt,
+    })
+}
+
+fn setup_command_failure_value(
+    status: &str,
+    code: &str,
+    next_action: &str,
+    rollback_status: &str,
+    client: Option<&str>,
+    mode: Option<&str>,
+    diagnostic_paths: &[String],
+) -> Value {
+    let mut map = Map::new();
+    map.insert("status".to_string(), Value::String(status.to_string()));
+    map.insert("code".to_string(), Value::String(code.to_string()));
+    if let Some(c) = client {
+        map.insert("client".to_string(), Value::String(c.to_string()));
+    }
+    if let Some(m) = mode {
+        map.insert("mode".to_string(), Value::String(m.to_string()));
+    }
+    map.insert("artifacts".to_string(), json!([]));
+    map.insert(
+        "rollback".to_string(),
+        json!({ "status": rollback_status, "removed": [], "unresolved": [] }),
+    );
+    map.insert("reasonCodes".to_string(), json!([code]));
+    map.insert("diagnosticPaths".to_string(), json!(diagnostic_paths));
+    map.insert("nextActions".to_string(), json!([next_action]));
+    map.insert("limitations".to_string(), json!([]));
+    Value::Object(map)
+}
+
+fn write_setup_report(stdout: &mut impl Write, report: &Value, json_mode: bool) {
+    if json_mode {
+        let _ = write_json_value(stdout, report);
+        return;
+    }
+    let status = report.get("status").and_then(Value::as_str).unwrap_or("");
+    let _ = writeln!(stdout, "Setup status: {status}");
+    if let Some(arts) = report.get("artifacts").and_then(Value::as_array) {
+        for art in arts {
+            let state = art.get("state").and_then(Value::as_str).unwrap_or("");
+            let path = art.get("path").and_then(Value::as_str).unwrap_or("");
+            let _ = writeln!(stdout, "{state}: {path}");
+        }
+    }
+    if let Some(rb) = report.get("rollback")
+        && let Some(rb_status) = rb.get("status").and_then(Value::as_str)
+        && rb_status != "NOT_REQUIRED"
+    {
+        let _ = writeln!(stdout, "Rollback: {rb_status}");
+        if let Some(unresolved) = rb.get("unresolved").and_then(Value::as_array) {
+            for u in unresolved.iter().filter_map(Value::as_str) {
+                let _ = writeln!(stdout, "Unresolved managed file: {u}");
+            }
+        }
+    }
+    let reason_codes = report
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            report
+                .get("init")
+                .and_then(|i| i.get("reasonCodes"))
+                .and_then(Value::as_array)
+        });
+    if let Some(codes) = reason_codes {
+        for code in codes.iter().filter_map(Value::as_str) {
+            let _ = writeln!(stdout, "Reason code: {code}");
+        }
+    }
+    if let Some(paths) = report.get("diagnosticPaths").and_then(Value::as_array) {
+        for p in paths.iter().filter_map(Value::as_str) {
+            let _ = writeln!(stdout, "Diagnostic path: {p}");
+        }
+    }
+    if let Some(actions) = report.get("nextActions").and_then(Value::as_array) {
+        for a in actions.iter().filter_map(Value::as_str) {
+            let _ = writeln!(stdout, "Next action: {a}");
+        }
+    }
+    if let Some(lims) = report.get("limitations").and_then(Value::as_array) {
+        for lim in lims.iter().filter_map(Value::as_str) {
+            let _ = writeln!(stdout, "Limit: {lim}");
+        }
+    }
+    if report.get("init").is_some()
+        && report.get("mode").and_then(Value::as_str) == Some("dry-run")
+        && status == "WOULD_CREATE"
+    {
+        let _ = writeln!(
+            stdout,
+            "No files changed. Re-run with --write to apply this plan."
+        );
+    }
+}
+
+fn setup_exit_code(status: &str) -> ExitCode {
+    match status {
+        "BLOCKED" => ExitCode::from(3),
+        "CONFLICT" => ExitCode::from(4),
+        "PARTIAL_FAILURE" => ExitCode::from(5),
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+struct SetupArgs {
+    root: PathBuf,
+    client: String,
+    write: bool,
+    json: bool,
+}
+
+fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<SetupArgs> {
+    let mut client: Option<String> = None;
+    let mut root_arg = ".".to_string();
+    let mut root_seen = false;
+    let mut client_seen = false;
+    let mut dry_run_seen = false;
+    let mut write_seen = false;
+    let mut json_seen = false;
+    let mut index = 1;
+    while index < argv.len() {
+        let argument = &argv[index];
+        if argument == "--client" {
+            if client_seen {
+                return None;
+            }
+            let value = argv.get(index + 1)?;
+            if value.starts_with('-') {
+                return None;
+            }
+            client = Some(value.clone());
+            client_seen = true;
+            index += 2;
+        } else if argument == "--dry-run" {
+            if dry_run_seen || write_seen {
+                return None;
+            }
+            dry_run_seen = true;
+            index += 1;
+        } else if argument == "--write" {
+            if write_seen || dry_run_seen {
+                return None;
+            }
+            write_seen = true;
+            index += 1;
+        } else if argument == "--json" {
+            if json_seen {
+                return None;
+            }
+            json_seen = true;
+            index += 1;
+        } else if argument.starts_with('-') || root_seen {
+            return None;
+        } else {
+            root_arg = argument.clone();
+            root_seen = true;
+            index += 1;
+        }
+    }
+    let client = client?;
+    if client != "codex" && client != "claude-code" {
+        return None;
+    }
+    Some(SetupArgs {
+        root: resolve_path_like_node(cwd, &root_arg),
+        client,
+        write: write_seen,
+        json: json_seen,
+    })
+}
+
+struct ClientArgs {
+    root: PathBuf,
+    client: String,
+    write: bool,
+}
+
+fn parse_client_arguments(argv: &[String], cwd: &Path, is_disconnect: bool) -> Option<ClientArgs> {
+    let mut client: Option<String> = None;
+    let mut root_arg = ".".to_string();
+    let mut root_seen = false;
+    let mut client_seen = false;
+    let mut write_seen = false;
+    let mut index = 1;
+    while index < argv.len() {
+        let argument = &argv[index];
+        if argument == "--client" {
+            if client_seen {
+                return None;
+            }
+            let value = argv.get(index + 1)?;
+            if value.starts_with('-') {
+                return None;
+            }
+            client = Some(value.clone());
+            client_seen = true;
+            index += 2;
+        } else if argument == "--write" {
+            if write_seen {
+                return None;
+            }
+            write_seen = true;
+            index += 1;
+        } else if argument.starts_with('-') || root_seen {
+            return None;
+        } else {
+            root_arg = argument.clone();
+            root_seen = true;
+            index += 1;
+        }
+    }
+    let client = client?;
+    if !matches!(client.as_str(), "codex" | "claude-code" | "mcp") {
+        return None;
+    }
+    if is_disconnect && client == "mcp" {
+        return None;
+    }
+    if client == "mcp" && write_seen {
+        return None;
+    }
+    Some(ClientArgs {
+        root: resolve_path_like_node(cwd, &root_arg),
+        client,
+        write: write_seen,
+    })
+}
+
+struct ParsedCheckArgs {
+    repository: String,
+    before: String,
+    after: Option<String>,
+    neutral: String,
+    neutral_reason: String,
+    test: String,
+    base_tests: Vec<String>,
+    out: String,
+    container_image: Option<String>,
+    container_runtime: Option<String>,
+    container_transport: Option<String>,
+}
+
+fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs, String> {
+    let mut values: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut repository = ".".to_string();
+    let mut repository_seen = false;
+    let value_flags: &[&str] = &[
+        "--before",
+        "--after",
+        "--neutral",
+        "--neutral-reason",
+        "--test",
+        "--base-test",
+        "--out",
+        "--container-image",
+        "--container-runtime",
+        "--container-transport",
+    ];
+    let boolean_flags: &[&str] = &["--allow-unsafe-execution", "--json"];
+
+    let mut index = 1;
+    while index < argv.len() {
+        let argument = argv[index].as_str();
+        if let Some(&flag) = value_flags.iter().find(|&&f| f == argument) {
+            let value = argv.get(index + 1);
+            match value {
+                Some(v) if !v.starts_with("--") => {
+                    values.entry(flag).or_default().push(v.clone());
+                    index += 2;
+                }
+                _ => {
+                    let suffix = flag
+                        .trim_start_matches("--")
+                        .to_ascii_uppercase()
+                        .replace('-', "_");
+                    return Err(format!("MISSING_{suffix}"));
+                }
+            }
+        } else if !boolean_flags.contains(&argument)
+            && !argument.starts_with("--")
+            && !repository_seen
+        {
+            repository = argument.to_string();
+            repository_seen = true;
+            index += 1;
+        } else if !boolean_flags.contains(&argument) {
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        } else {
+            index += 1;
+        }
+    }
+
+    let exactly_one = |name: &str| -> Result<String, String> {
+        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if found.len() != 1 {
+            if found.is_empty() {
+                let suffix = name
+                    .trim_start_matches("--")
+                    .to_ascii_uppercase()
+                    .replace('-', "_");
+                return Err(format!("MISSING_{suffix}"));
+            }
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        }
+        Ok(found[0].clone())
+    };
+    let at_most_one = |name: &str| -> Result<Option<String>, String> {
+        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if found.len() > 1 {
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        }
+        Ok(found.first().cloned())
+    };
+
+    let after = at_most_one("--after")?;
+    let base_tests = values.get("--base-test").cloned().unwrap_or_default();
+    if base_tests.is_empty() {
+        return Err("MISSING_BASE_TEST".to_string());
+    }
+    let container_image = at_most_one("--container-image")?;
+    let container_runtime = at_most_one("--container-runtime")?;
+    let container_transport = at_most_one("--container-transport")?;
+
+    Ok(ParsedCheckArgs {
+        repository: resolve_path_like_node(cwd, &repository)
+            .to_string_lossy()
+            .into_owned(),
+        before: exactly_one("--before")?,
+        after,
+        neutral: exactly_one("--neutral")?,
+        neutral_reason: exactly_one("--neutral-reason")?,
+        test: exactly_one("--test")?,
+        base_tests,
+        out: exactly_one("--out")?,
+        container_image,
+        container_runtime,
+        container_transport,
+    })
+}
+
+fn authorize_trusted_local(request: &Value) -> Value {
+    let Some(obj) = request.as_object() else {
+        return request.clone();
+    };
+    let Some(iso) = obj.get("isolation").and_then(Value::as_object) else {
+        return request.clone();
+    };
+    let mut new_iso = iso.clone();
+    new_iso.insert("acknowledgedUnsafeExecution".to_string(), Value::Bool(true));
+    let mut new_obj = obj.clone();
+    new_obj.insert("isolation".to_string(), Value::Object(new_iso));
+    Value::Object(new_obj)
+}
+
+fn reorder_audit_result(mut value: Value) -> Value {
+    let Some(mut obj) = value.as_object_mut().map(std::mem::take) else {
+        return value;
+    };
+    let applied_excludes = obj.shift_remove("appliedExcludes");
+    if let Some(Value::Array(modules)) = obj.get_mut("modules") {
+        for item in modules.iter_mut() {
+            if let Some(m) = item.as_object_mut() {
+                let path_prefix = m.shift_remove("pathPrefix");
+                let rank = m.shift_remove("rank");
+                let files = m.shift_remove("files");
+                let factual_tuple = m.shift_remove("factualTuple");
+                let mut ordered = Map::new();
+                if let Some(v) = path_prefix {
+                    ordered.insert("pathPrefix".to_string(), v);
+                }
+                if let Some(v) = rank {
+                    ordered.insert("rank".to_string(), v);
+                }
+                if let Some(v) = files {
+                    ordered.insert("files".to_string(), v);
+                }
+                if let Some(v) = factual_tuple {
+                    ordered.insert("factualTuple".to_string(), v);
+                }
+                *m = ordered;
+            }
+        }
+    }
+    if let Some(ae) = applied_excludes {
+        obj.insert("appliedExcludes".to_string(), ae);
+    }
+    Value::Object(obj)
+}
+
+fn render_runtime_doctor_text(result: &RuntimeDoctorResult, stdout: &mut impl Write) {
+    let reasons = if result.reason_codes.is_empty() {
+        "none".to_string()
+    } else {
+        result.reason_codes.join(", ")
+    };
+    let _ = writeln!(stdout, "Runtime status: {}", result.status);
+    let _ = writeln!(stdout, "Execution mode: {}", result.execution_mode);
+    let _ = writeln!(
+        stdout,
+        "Adapter: {}",
+        result.adapter.as_deref().unwrap_or("not checked")
+    );
+    let _ = writeln!(
+        stdout,
+        "Node.js: {}",
+        result.node_version.as_deref().unwrap_or("not checked")
+    );
+    let _ = writeln!(stdout, "Reason codes: {reasons}");
+    for check in &result.checks {
+        let next = match &check.next_action {
+            Some(na) if !na.is_empty() => format!(" Next: {na}"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            stdout,
+            "{} {}: {}{next}",
+            check.status, check.id, check.summary
+        );
+    }
+    for limitation in &result.limitations {
+        let _ = writeln!(stdout, "Limit: {limitation}");
+    }
+}
+
+fn render_static_doctor_text(result: &Value, stdout: &mut impl Write) {
+    let status = result.get("status").and_then(Value::as_str).unwrap_or("");
+    let reason_codes: Vec<String> = result
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let reasons = if reason_codes.is_empty() {
+        "none".to_string()
+    } else {
+        reason_codes.join(", ")
+    };
+
+    let mut lines = vec![
+        format!("Status: {status}"),
+        format!("Reason codes: {reasons}"),
+    ];
+
+    if result.get("schemaVersion").and_then(Value::as_str) == Some("3.0.0")
+        && let Some(detected) = result.get("detectedFrameworks").and_then(Value::as_array)
+    {
+        for entry in detected {
+            let fw = entry.get("framework").and_then(Value::as_str).unwrap_or("");
+            let files: Vec<String> = entry
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(quote_repository_entry_str)
+                        .collect()
+                })
+                .unwrap_or_default();
+            lines.push(format!("Detected {fw}: {}", files.join(", ")));
+        }
+    }
+
+    let req_inputs: Vec<&str> = result
+        .get("requiredOperatorInputs")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    lines.push(format!(
+        "Required operator inputs: {}",
+        req_inputs.join(", ")
+    ));
+
+    let rendered_diag = render_diagnostics_slice(&reason_codes).unwrap_or_default();
+    lines.push(rendered_diag);
+
+    let first_cmd = result
+        .get("nextCommands")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first());
+    let next_exec = first_cmd
+        .and_then(|c| c.get("executable"))
+        .and_then(Value::as_str)
+        .unwrap_or("assertledger");
+    let next_args: Vec<&str> = first_cmd
+        .and_then(|c| c.get("arguments"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    lines.push(format!(
+        "Next safe action: {next_exec} {}",
+        next_args.join(" ")
+    ));
+    lines.push(
+        "Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization."
+            .to_string(),
+    );
+    lines.push(
+        "This static diagnostic does not prove campaign evidence or MCP connectivity.".to_string(),
+    );
+    lines.push(String::new());
+    let _ = stdout.write_all(lines.join("\n").as_bytes());
+}
+
+fn handle_command(
+    command: &str,
+    argv: &[String],
+    cwd: &Path,
+    stdin_cache: &mut Option<Vec<u8>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Option<ExitCode> {
+    let has_flag = |name: &str| argv.iter().any(|a| a == name);
+    let positional = positional_arguments(argv, &[]);
+
+    match command {
+        "doctor" => {
+            let boolean_flags = ["--json", "--runtime", "--allow-unsafe-execution"];
+            let override_flags = [
+                "--framework",
+                "--package-manager",
+                "--test-command-json",
+                "--adapter-config",
+            ];
+            let mut seen_flags: HashSet<&str> = HashSet::new();
+            let mut root_argument: Option<&str> = None;
+            let mut usage_error = false;
+            let mut index = 1;
+            while index < argv.len() && !usage_error {
+                let argument = argv[index].as_str();
+                if argument == "--exclude" || override_flags.contains(&argument) {
+                    let value = argv.get(index + 1).map(String::as_str);
+                    let shared = argument != "--exclude";
+                    usage_error = value.is_none()
+                        || value.is_some_and(|v| v.starts_with(if shared { "--" } else { "-" }))
+                        || (argument != "--exclude" && seen_flags.contains(argument));
+                    seen_flags.insert(argument);
+                    index += 2;
+                } else if boolean_flags.contains(&argument) {
+                    usage_error = seen_flags.contains(argument);
+                    seen_flags.insert(argument);
+                    index += 1;
+                } else if argument.starts_with('-') || root_argument.is_some() {
+                    usage_error = true;
+                } else {
+                    root_argument = Some(argument);
+                    index += 1;
+                }
+            }
+            let runtime = seen_flags.contains("--runtime");
+            let allow_unsafe = seen_flags.contains("--allow-unsafe-execution");
+            let exclude = repeated_flag_values(argv, "--exclude");
+            if usage_error {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            }
+            let framework = match optional_flag(argv, "--framework", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let package_manager = match optional_flag(argv, "--package-manager", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let command_path = match optional_flag(argv, "--test-command-json", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let adapter_config_path = match optional_flag(argv, "--adapter-config", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            if (allow_unsafe && !runtime)
+                || (runtime
+                    && (!exclude.is_empty()
+                        || framework.is_some()
+                        || package_manager.is_some()
+                        || command_path.is_some()
+                        || adapter_config_path.is_some()))
+            {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            }
+            let root = resolve_path_like_node(cwd, root_argument.unwrap_or("."));
+            let root_str = root.to_string_lossy().into_owned();
+            if runtime {
+                let result =
+                    match block_on_future(doctor_repository_runtime(&root_str, allow_unsafe))? {
+                        Ok(res) => res,
+                        Err(err) => return Some(emit_engine_error(&err, stderr)),
+                    };
+                if has_flag("--json") {
+                    match serde_json::to_value(&result) {
+                        Ok(val) => {
+                            let _ = write_json_value(stdout, &val);
+                        }
+                        Err(_) => return None,
+                    }
+                } else {
+                    render_runtime_doctor_text(&result, stdout);
+                }
+                return Some(if result.status == "READY" {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(3)
+                });
+            }
+
+            let test_command = match command_path {
+                None => None,
+                Some(ref cp) => match read_json_input(Some(cp), cwd, stdin_cache, stderr) {
+                    InputOutcome::Value(v) => Some(v),
+                    InputOutcome::Exit(code) => return Some(code),
+                },
+            };
+            let opts = CliInitOptions {
+                dry_run: true,
+                exclude: if exclude.is_empty() {
+                    None
+                } else {
+                    Some(exclude)
+                },
+                framework,
+                package_manager,
+                adapter_config_path,
+                test_command,
+            };
+            let (result, link_assessment) = match initialize_repository_cli(&root_str, &opts) {
+                Ok(pair) => pair,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            if let Some(detail) = render_link_assessment(link_assessment.as_ref()) {
+                let _ = writeln!(stderr, "{detail}");
+            }
+            if has_flag("--json") {
+                let _ = write_json_value(stdout, &result);
+            } else {
+                render_static_doctor_text(&result, stdout);
+            }
+            let status = result.get("status").and_then(Value::as_str);
+            Some(match status {
+                Some("BLOCKED") => ExitCode::from(3),
+                Some("CONFLICT") => ExitCode::from(4),
+                _ => ExitCode::SUCCESS,
+            })
+        }
+        "setup" => {
+            let Some(parsed) = parse_setup_arguments(argv, cwd) else {
+                let failure = setup_command_failure_value(
+                    "BLOCKED",
+                    "SETUP_ARGUMENT_INVALID",
+                    "Correct the setup arguments and rerun setup.",
+                    "NOT_REQUIRED",
+                    None,
+                    None,
+                    &[],
+                );
+                write_setup_report(stdout, &failure, has_flag("--json"));
+                return Some(ExitCode::from(64));
+            };
+            let cli_entry = resolve_built_cli_entry();
+            let is_built = is_connect_entry_built(&cli_entry);
+            if !is_built {
+                let expected = cli_entry
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("dist").join("cli.js"))
+                    .unwrap_or_else(|| cli_entry.clone());
+                let failure = setup_command_failure_value(
+                    "BLOCKED",
+                    "SETUP_BUILD_REQUIRED",
+                    "Run `pnpm build`, invoke the generated dist/cli.js, then rerun setup.",
+                    "NOT_REQUIRED",
+                    Some(&parsed.client),
+                    Some(if parsed.write { "write" } else { "dry-run" }),
+                    &[expected.to_string_lossy().into_owned()],
+                );
+                if parsed.json {
+                    write_setup_report(stdout, &failure, true);
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "SETUP_BUILD_REQUIRED: run `pnpm build` and invoke dist/cli.js."
+                    );
+                }
+                return Some(ExitCode::from(3));
+            }
+            let node_exec = resolve_node_exec_path();
+            match setup_repository_cli(
+                &parsed.root,
+                &cli_entry,
+                &node_exec,
+                &parsed.client,
+                parsed.write,
+            ) {
+                Ok(result) => {
+                    let exit = setup_exit_code(&result.status);
+                    match serde_json::to_value(&result) {
+                        Ok(val) => {
+                            write_setup_report(stdout, &val, parsed.json);
+                            Some(exit)
+                        }
+                        Err(_) => None,
+                    }
+                }
+                Err(_) => {
+                    let failure = setup_command_failure_value(
+                        "PARTIAL_FAILURE",
+                        "SETUP_UNEXPECTED_FAILURE",
+                        "Inspect repository state and managed paths, then rerun setup.",
+                        "UNKNOWN",
+                        Some(&parsed.client),
+                        Some(if parsed.write { "write" } else { "dry-run" }),
+                        &[parsed.root.to_string_lossy().into_owned()],
+                    );
+                    write_setup_report(stdout, &failure, parsed.json);
+                    Some(ExitCode::from(5))
+                }
+            }
+        }
+        "demo" => {
+            let allowed = ["--allow-unsafe-execution", "--json"];
+            let rest = argv.get(1..).unwrap_or(&[]);
+            let has_unknown = rest.iter().any(|a| !allowed.contains(&a.as_str()));
+            let has_dup = allowed
+                .iter()
+                .any(|&flag| argv.iter().filter(|a| a.as_str() == flag).count() > 1);
+            if has_unknown || has_dup {
+                if has_flag("--json") {
+                    let _ = write_json_value(
+                        stdout,
+                        &json!({
+                            "schemaVersion": "1.0.0",
+                            "status": "REFUSED",
+                            "scope": "SHIPPED_FIXTURE_ONLY",
+                            "reasonCodes": ["DEMO_ARGUMENT_INVALID"],
+                            "nextActions": ["Remove unsupported or duplicate demo flags, then rerun demo."],
+                            "execution": "NOT_STARTED",
+                        }),
+                    );
+                } else {
+                    let _ = stderr.write_all(USAGE.as_bytes());
+                }
+                return Some(ExitCode::from(64));
+            }
+            if !has_flag("--allow-unsafe-execution") {
+                if has_flag("--json") {
+                    let _ = write_json_value(
+                        stdout,
+                        &json!({
+                            "schemaVersion": "1.0.0",
+                            "status": "REFUSED",
+                            "reasonCodes": ["UNSAFE_LOCAL_EXECUTION_NOT_ACKNOWLEDGED"],
+                            "scope": "SHIPPED_FIXTURE_ONLY",
+                            "requiredFlag": "--allow-unsafe-execution",
+                            "execution": "UNSANDBOXED",
+                        }),
+                    );
+                } else {
+                    let _ = writeln!(
+                        stderr,
+                        "Refusing UNSANDBOXED fixture execution without --allow-unsafe-execution."
+                    );
+                }
+                return Some(ExitCode::from(4));
+            }
+            let cli_entry = resolve_built_cli_entry();
+            let cli_str = cli_entry.to_string_lossy().into_owned();
+            let demo_res = block_on_future(run_fixture_demo(Some(&cli_str), true))?;
+            match demo_res {
+                Ok(result) => {
+                    if has_flag("--json") {
+                        match serde_json::to_value(&result) {
+                            Ok(val) => {
+                                let _ = write_json_value(stdout, &val);
+                            }
+                            Err(_) => return None,
+                        }
+                    } else {
+                        let _ = writeln!(stdout, "Demo status: {}", result.status);
+                        let _ = writeln!(
+                            stdout,
+                            "Selected candidates: {}",
+                            result.selected_candidate_ids.join(", ")
+                        );
+                        let _ =
+                            writeln!(stdout, "Reason codes: {}", result.reason_codes.join(", "));
+                        let _ = writeln!(stdout, "Artifact digest: {}", result.artifact_digest);
+                        let _ = writeln!(stdout, "Limit: {}", result.limitation);
+                    }
+                    Some(decision_status_exit_code(Some(&result.status)))
+                }
+                Err(_) => {
+                    if has_flag("--json") {
+                        let _ = write_json_value(
+                            stdout,
+                            &json!({
+                                "schemaVersion": "1.0.0",
+                                "status": "ENGINE_ERROR",
+                                "scope": "SHIPPED_FIXTURE_ONLY",
+                                "reasonCodes": ["DEMO_UNEXPECTED_FAILURE"],
+                                "nextActions": ["Inspect the installed package and rerun the shipped fixture demo."],
+                                "execution": "UNSANDBOXED",
+                            }),
+                        );
+                    } else {
+                        let _ = writeln!(
+                            stderr,
+                            "DEMO_UNEXPECTED_FAILURE: inspect the installed package and rerun the shipped fixture demo."
+                        );
+                    }
+                    Some(ExitCode::from(5))
+                }
+            }
+        }
+        "connect" => {
+            let Some(parsed) = parse_client_arguments(argv, cwd, false) else {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            };
+            let cli_entry = resolve_built_cli_entry();
+            let is_built = is_connect_entry_built(&cli_entry);
+            if !is_built {
+                let _ = writeln!(
+                    stderr,
+                    "CONNECT_BUILD_REQUIRED: run `pnpm build` and invoke dist/cli.js."
+                );
+                return Some(ExitCode::from(3));
+            }
+            let node_exec = resolve_node_exec_path();
+            let result = match connect_client_cli(
+                &parsed.root,
+                &cli_entry,
+                &node_exec,
+                &parsed.client,
+                parsed.write,
+            ) {
+                Ok(r) => r,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            if parsed.client == "mcp" {
+                if let Some(art) = result.artifacts.first() {
+                    let _ = stdout.write_all(art.content.as_bytes());
+                }
+                return Some(ExitCode::SUCCESS);
+            }
+            if result.status == "CONFLICT" {
+                let paths: Vec<&str> = result
+                    .artifacts
+                    .iter()
+                    .filter_map(|a| a.path.as_deref())
+                    .collect();
+                let _ = writeln!(
+                    stderr,
+                    "CONFLICT: {} includes different operator-owned content; no files changed.",
+                    paths.join(", ")
+                );
+                return Some(ExitCode::from(4));
+            }
+            for artifact in &result.artifacts {
+                let p = artifact.path.as_deref().unwrap_or("");
+                let _ = writeln!(stdout, "{}: {p}", result.status);
+                if result.status == "EMITTED" {
+                    let label = artifact.kind.to_ascii_uppercase();
+                    let _ = writeln!(stdout, "--- BEGIN ASSERTLEDGER {label} ---");
+                    let _ = stdout.write_all(artifact.content.as_bytes());
+                    if !artifact.content.ends_with('\n') {
+                        let _ = writeln!(stdout);
+                    }
+                    let _ = writeln!(stdout, "--- END ASSERTLEDGER {label} ---");
+                }
+            }
+            if result.status == "EMITTED" {
+                let _ = writeln!(
+                    stdout,
+                    "No files changed. Re-run with --write to install these artifacts."
+                );
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        "disconnect" => {
+            let Some(parsed) = parse_client_arguments(argv, cwd, true) else {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            };
+            let cli_entry = resolve_built_cli_entry();
+            let is_built = is_connect_entry_built(&cli_entry);
+            if !is_built {
+                let _ = writeln!(
+                    stderr,
+                    "CONNECT_BUILD_REQUIRED: run `pnpm build` and invoke dist/cli.js."
+                );
+                return Some(ExitCode::from(3));
+            }
+            let node_exec = resolve_node_exec_path();
+            let result = match disconnect_client_cli(
+                &parsed.root,
+                &cli_entry,
+                &node_exec,
+                &parsed.client,
+                parsed.write,
+            ) {
+                Ok(r) => r,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            if result.status == "CONFLICT" {
+                let paths: Vec<&str> = result
+                    .artifacts
+                    .iter()
+                    .filter_map(|a| a.path.as_deref())
+                    .collect();
+                let _ = writeln!(
+                    stderr,
+                    "CONFLICT: {} includes content AssertLedger does not own byte-for-byte; no files changed.",
+                    paths.join(", ")
+                );
+                return Some(ExitCode::from(4));
+            }
+            for artifact in &result.artifacts {
+                let p = artifact.path.as_deref().unwrap_or("");
+                let _ = writeln!(stdout, "{}: {p}", result.status);
+            }
+            if result.status == "EMITTED" {
+                let _ = writeln!(
+                    stdout,
+                    "No files changed. Re-run with --write to remove only byte-identical AssertLedger artifacts."
+                );
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        "analyze" => {
+            if argv
+                .get(1..)
+                .unwrap_or(&[])
+                .iter()
+                .any(|arg| arg.starts_with('-') && arg != "--json")
+            {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            }
+            let root = resolve_path_like_node(cwd, positional.get(1).map_or(".", String::as_str));
+            if !fs::metadata(&root).map(|m| m.is_dir()).unwrap_or(false) {
+                return Some(emit_engine_error("INVALID_REPOSITORY_ROOT", stderr));
+            }
+            let excludes = configured_repository_excludes(&root);
+            let excludes_opt = if excludes.is_empty() {
+                None
+            } else {
+                Some(excludes.as_slice())
+            };
+            let root_str = root.to_string_lossy().into_owned();
+            match block_on_future(analyze_repository(&root_str, excludes_opt))? {
+                Ok(result) => Some(write_json_value(stdout, &result)),
+                Err(err) => Some(emit_engine_error(&err, stderr)),
+            }
+        }
+        "init" => {
+            let value_flags = [
+                "--adapter-config",
+                "--package-manager",
+                "--framework",
+                "--test-command-json",
+                "--exclude",
+            ];
+            let boolean_flags = ["--dry-run", "--json"];
+            let mut root_argument = ".".to_string();
+            let mut root_seen = false;
+            let mut index = 1;
+            while index < argv.len() {
+                let argument = argv[index].as_str();
+                if value_flags.contains(&argument) {
+                    let value = argv.get(index + 1).map(String::as_str);
+                    if value.is_none() || value.is_some_and(|v| v.starts_with("--")) {
+                        let _ = stderr.write_all(USAGE.as_bytes());
+                        return Some(ExitCode::from(64));
+                    }
+                    index += 2;
+                } else if !boolean_flags.contains(&argument) {
+                    if !argument.starts_with("--") && !root_seen {
+                        root_argument = argument.to_string();
+                        root_seen = true;
+                        index += 1;
+                    } else {
+                        let _ = stderr.write_all(USAGE.as_bytes());
+                        return Some(ExitCode::from(64));
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            let root = resolve_path_like_node(cwd, &root_argument);
+            let root_str = root.to_string_lossy().into_owned();
+            let command_path = match optional_flag(argv, "--test-command-json", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let adapter_config_path = match optional_flag(argv, "--adapter-config", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let package_manager = match optional_flag(argv, "--package-manager", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let framework = match optional_flag(argv, "--framework", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let exclude = repeated_flag_values(argv, "--exclude");
+            let test_command = match command_path {
+                None => None,
+                Some(ref cp) => match read_json_input(Some(cp), cwd, stdin_cache, stderr) {
+                    InputOutcome::Value(v) => Some(v),
+                    InputOutcome::Exit(code) => return Some(code),
+                },
+            };
+            let opts = CliInitOptions {
+                dry_run: has_flag("--dry-run"),
+                exclude: if exclude.is_empty() {
+                    None
+                } else {
+                    Some(exclude)
+                },
+                framework,
+                package_manager,
+                adapter_config_path,
+                test_command,
+            };
+            let (result, _) = match initialize_repository_cli(&root_str, &opts) {
+                Ok(pair) => pair,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            let _ = write_json_value(stdout, &result);
+            let status = result.get("status").and_then(Value::as_str);
+            Some(match status {
+                Some("BLOCKED") => ExitCode::from(3),
+                Some("CONFLICT") => ExitCode::from(4),
+                _ => ExitCode::SUCCESS,
+            })
+        }
+        "audit" => {
+            let root_argument = argv
+                .get(1)
+                .filter(|a| !a.starts_with("--"))
+                .map_or(".", String::as_str);
+            let root = resolve_path_like_node(cwd, root_argument);
+            let explicit_request = match optional_flag(
+                argv,
+                "--verification-request",
+                Some("MISSING_VERIFICATION_REQUEST"),
+            ) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let _request: Option<Value> = if let Some(ref req_path) = explicit_request {
+                match read_json_input(Some(req_path), cwd, stdin_cache, stderr) {
+                    InputOutcome::Value(v) => Some(v),
+                    InputOutcome::Exit(code) => return Some(code),
+                }
+            } else {
+                let default_req = root.join("assertledger.request.json");
+                match fs::read_to_string(&default_req) {
+                    Ok(text) => match serde_json::from_str::<Value>(&text) {
+                        Ok(v) => Some(v),
+                        Err(err) => {
+                            if let Some(message) = format_v8_json_parse_error(&text) {
+                                let _ = writeln!(stderr, "{message}");
+                            } else {
+                                let _ = writeln!(stderr, "{err}");
+                            }
+                            return Some(ExitCode::from(4));
+                        }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) => {
+                        let _ = writeln!(stderr, "{err}");
+                        return Some(ExitCode::from(5));
+                    }
+                }
+            };
+            if !fs::metadata(&root).map(|m| m.is_dir()).unwrap_or(false) {
+                return Some(emit_engine_error("INVALID_REPOSITORY_ROOT", stderr));
+            }
+            let no_git = has_flag("--no-git");
+            let excludes = configured_repository_excludes(&root);
+            let opts = RepositoryAuditOptions {
+                no_git,
+                excludes: if excludes.is_empty() {
+                    None
+                } else {
+                    Some(excludes)
+                },
+            };
+            let root_str = root.to_string_lossy().into_owned();
+            let raw = match block_on_future(audit_repository(&root_str, &opts))? {
+                Ok(v) => v,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            let result = reorder_audit_result(raw);
+            if has_flag("--emit-verification-request") {
+                match result.get("verificationRequest") {
+                    None | Some(Value::Null) => return Some(ExitCode::from(3)),
+                    Some(vr) => {
+                        let _ = write_json_value(stdout, vr);
+                        return Some(ExitCode::SUCCESS);
+                    }
+                }
+            }
+            Some(write_json_value(stdout, &result))
+        }
+        "check" => {
+            let allow_unsafe = has_flag("--allow-unsafe-execution");
+            if !allow_unsafe && !has_flag("--container-image") {
+                let _ = stderr.write_all(
+                    b"Refusing trusted-local execution without --allow-unsafe-execution.\n\
+Pass --container-image NAME@sha256:DIGEST to qualify inside an isolated container, \
+or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
+                );
+                return Some(ExitCode::from(4));
+            }
+            let parsed = match parse_check_arguments(argv, cwd) {
+                Ok(p) => p,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            if parsed.container_image.is_none()
+                && (parsed.container_runtime.is_some() || parsed.container_transport.is_some())
+            {
+                return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+            }
+            if let Some(ref image) = parsed.container_image {
+                if allow_unsafe {
+                    return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+                }
+                let runtime_command = match &parsed.container_runtime {
+                    None => None,
+                    Some(raw) => match parse_container_runtime_command(&Value::String(raw.clone()))
+                    {
+                        Ok(cmd) => Some(cmd),
+                        Err(code) => return Some(emit_engine_error(&code, stderr)),
+                    },
+                };
+                let transport = match &parsed.container_transport {
+                    None => None,
+                    Some(raw) => match parse_container_transport(&Value::String(raw.clone())) {
+                        Ok(t) => Some(t),
+                        Err(code) => return Some(emit_engine_error(&code, stderr)),
+                    },
+                };
+                let options = GitRegressionOptions {
+                    repository: parsed.repository,
+                    before: parsed.before,
+                    after: parsed.after,
+                    neutral: parsed.neutral,
+                    neutral_reason: parsed.neutral_reason,
+                    test: parsed.test,
+                    base_tests: parsed.base_tests,
+                    out: parsed.out,
+                    allow_unsafe_execution: false,
+                    container: Some(GitRegressionContainerOptions {
+                        image: image.clone(),
+                        runtime_command,
+                        transport,
+                    }),
+                };
+                let result = match block_on_future(qualify_git_regression_v2(&options))? {
+                    Ok(v) => v,
+                    Err(err) => return Some(emit_engine_error(&err, stderr)),
+                };
+                if has_flag("--json") {
+                    let _ = write_json_value(stdout, &result);
+                } else {
+                    match render_git_regression_summary(&result, &options) {
+                        Ok(summary) => {
+                            let _ = stdout.write_all(summary.as_bytes());
+                        }
+                        Err(err) => return Some(emit_engine_error(&err, stderr)),
+                    }
+                }
+                return Some(decision_exit_code(&result));
+            }
+
+            let options = GitRegressionOptions {
+                repository: parsed.repository,
+                before: parsed.before,
+                after: parsed.after,
+                neutral: parsed.neutral,
+                neutral_reason: parsed.neutral_reason,
+                test: parsed.test,
+                base_tests: parsed.base_tests,
+                out: parsed.out,
+                allow_unsafe_execution: allow_unsafe,
+                container: None,
+            };
+            let result = match block_on_future(qualify_git_regression(&options))? {
+                Ok(v) => v,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            if has_flag("--json") {
+                let _ = write_json_value(stdout, &result);
+            } else {
+                match render_git_regression_summary(&result, &options) {
+                    Ok(summary) => {
+                        let _ = stdout.write_all(summary.as_bytes());
+                    }
+                    Err(err) => return Some(emit_engine_error(&err, stderr)),
+                }
+            }
+            Some(decision_exit_code(&result))
+        }
+        "import-witness" => {
+            let value_flags = [
+                "--out",
+                "--container-image",
+                "--container-runtime",
+                "--container-transport",
+                "--env",
+            ];
+            let boolean_flags = [
+                "--allow-unsafe-execution",
+                "--allow-windows-native-execution",
+                "--json",
+            ];
+            let mut input_arg: Option<String> = None;
+            let mut index = 1;
+            while index < argv.len() {
+                let argument = argv[index].as_str();
+                if value_flags.contains(&argument) {
+                    let value = argv.get(index + 1).map(String::as_str);
+                    if value.is_none() || value.is_some_and(|v| v.starts_with("--")) {
+                        let _ = stderr.write_all(USAGE.as_bytes());
+                        return Some(ExitCode::from(64));
+                    }
+                    index += 2;
+                } else if !boolean_flags.contains(&argument) {
+                    if argument.starts_with("--") || input_arg.is_some() {
+                        let _ = stderr.write_all(USAGE.as_bytes());
+                        return Some(ExitCode::from(64));
+                    }
+                    input_arg = Some(argument.to_string());
+                    index += 1;
+                } else {
+                    index += 1;
+                }
+            }
+            let out = match optional_flag(argv, "--out", None) {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    let _ = stderr.write_all(USAGE.as_bytes());
+                    return Some(ExitCode::from(64));
+                }
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let allow_unsafe = has_flag("--allow-unsafe-execution");
+            let allow_windows_native = has_flag("--allow-windows-native-execution");
+            let container_image = match optional_flag(argv, "--container-image", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let container_runtime = match optional_flag(argv, "--container-runtime", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let container_transport = match optional_flag(argv, "--container-transport", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let environment = repeated_flag_values(argv, "--env");
+            let selected_count = usize::from(allow_unsafe)
+                + usize::from(allow_windows_native)
+                + usize::from(container_image.is_some());
+            if selected_count > 1
+                || (container_image.is_none()
+                    && (container_runtime.is_some() || container_transport.is_some()))
+                || (container_image.is_some() && !environment.is_empty())
+            {
+                return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+            }
+            if selected_count == 0 {
+                let _ = stderr.write_all(concat!(
+                    "Refusing to replay a witness without an authorized backend: pass --container-image, ",
+                    "--allow-unsafe-execution or --allow-windows-native-execution.\n",
+                ).as_bytes());
+                return Some(ExitCode::from(4));
+            }
+            let witness = match read_json_input(input_arg.as_deref(), cwd, stdin_cache, stderr) {
+                InputOutcome::Value(v) => v,
+                InputOutcome::Exit(code) => return Some(code),
+            };
+            if let Err(err) = parse_versioned_witness_import_request(&witness) {
+                match err.detail {
+                    None => {
+                        let _ = writeln!(stderr, "{}", err.code);
+                    }
+                    Some(detail) => {
+                        let _ = writeln!(stderr, "{}: {detail}", err.code);
+                    }
+                }
+                return Some(ExitCode::from(4));
+            }
+            let env_allowlist = if environment.is_empty() {
+                DEFAULT_WITNESS_ENVIRONMENT_ALLOWLIST
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                environment
+            };
+            let isolation = if let Some(image) = container_image {
+                let runtime_command = match container_runtime {
+                    None => None,
+                    Some(raw) => match parse_container_runtime_command(&Value::String(raw)) {
+                        Ok(cmd) => Some(cmd),
+                        Err(code) => return Some(emit_engine_error(&code, stderr)),
+                    },
+                };
+                let transport = match container_transport {
+                    None => None,
+                    Some(raw) => match parse_container_transport(&Value::String(raw)) {
+                        Ok(t) => Some(t),
+                        Err(code) => return Some(emit_engine_error(&code, stderr)),
+                    },
+                };
+                WitnessImportIsolation::Container {
+                    image,
+                    runtime_command,
+                    transport,
+                }
+            } else if allow_windows_native {
+                WitnessImportIsolation::WindowsNative {
+                    environment_allowlist: env_allowlist,
+                }
+            } else {
+                WitnessImportIsolation::TrustedLocal {
+                    environment_allowlist: env_allowlist,
+                }
+            };
+            let out_resolved = resolve_path_like_node(cwd, &out);
+            let options = WitnessImportOptions {
+                out: out_resolved.to_string_lossy().into_owned(),
+                isolation,
+            };
+            let result = match block_on_future(import_witness(&witness, &options))? {
+                Ok(v) => v,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            if has_flag("--json") {
+                let _ = write_json_value(stdout, &result);
+            } else {
+                match fs::read_to_string(out_resolved.join("summary.md")) {
+                    Ok(summary) => {
+                        let _ = stdout.write_all(summary.as_bytes());
+                    }
+                    Err(e) => return Some(emit_engine_error(&e.to_string(), stderr)),
+                }
+            }
+            Some(decision_exit_code(&result))
+        }
+        "verify" => {
+            let verify_pos =
+                positional_arguments(argv, &["--container-runtime", "--container-transport"]);
+            let request = match read_json_input(
+                verify_pos.get(1).map(String::as_str),
+                cwd,
+                stdin_cache,
+                stderr,
+            ) {
+                InputOutcome::Value(v) => v,
+                InputOutcome::Exit(code) => return Some(code),
+            };
+            let allow_unsafe = has_flag("--allow-unsafe-execution");
+            let allow_windows_native = has_flag("--allow-windows-native-execution");
+            let runtime_arg = match optional_flag(argv, "--container-runtime", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let transport_arg = match optional_flag(argv, "--container-transport", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let isolation_kind = request
+                .as_object()
+                .and_then(|o| o.get("isolation"))
+                .and_then(Value::as_object)
+                .and_then(|iso| iso.get("kind"))
+                .and_then(Value::as_str);
+            let container_request = isolation_kind == Some("container");
+            let windows_native_request = isolation_kind == Some("windows-native");
+
+            if (container_request && (allow_unsafe || allow_windows_native))
+                || (windows_native_request
+                    && (allow_unsafe || runtime_arg.is_some() || transport_arg.is_some()))
+                || (!container_request
+                    && !windows_native_request
+                    && (allow_windows_native || runtime_arg.is_some() || transport_arg.is_some()))
+            {
+                return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+            }
+            if windows_native_request && !allow_windows_native {
+                let _ = writeln!(
+                    stderr,
+                    "Refusing WINDOWS_NATIVE_UNSANDBOXED execution without --allow-windows-native-execution."
+                );
+                return Some(ExitCode::from(4));
+            }
+            if !container_request && !windows_native_request && !allow_unsafe {
+                let _ = writeln!(
+                    stderr,
+                    "Refusing trusted-local execution without --allow-unsafe-execution."
+                );
+                return Some(ExitCode::from(4));
+            }
+
+            let schema_version = request.get("schemaVersion").and_then(Value::as_str);
+            let container_runtime_command = match runtime_arg {
+                None => None,
+                Some(raw) => match parse_container_runtime_command(&Value::String(raw)) {
+                    Ok(cmd) => Some(cmd),
+                    Err(code) => return Some(emit_engine_error(&code, stderr)),
+                },
+            };
+            let container_transport = match transport_arg {
+                None => None,
+                Some(raw) => match parse_container_transport(&Value::String(raw)) {
+                    Ok(t) => Some(t),
+                    Err(code) => return Some(emit_engine_error(&code, stderr)),
+                },
+            };
+
+            let authorized = if container_request {
+                request.clone()
+            } else {
+                authorize_trusted_local(&request)
+            };
+
+            let validation_err = match schema_version {
+                Some("5.0.0") => parse_verification_request_v5(&authorized).err(),
+                Some("4.0.0") => parse_verification_request_v4(&authorized).err(),
+                Some("3.0.0") => parse_verification_request_v3(&authorized).err(),
+                Some("2.0.0") => parse_verification_request_v2(&authorized).err(),
+                _ if container_request => parse_verification_request_v2(&authorized).err(),
+                _ => parse_verification_request(&authorized).err(),
+            };
+            if let Some(err) = validation_err {
+                match err.detail {
+                    None => {
+                        let _ = writeln!(stderr, "{}", err.code);
+                    }
+                    Some(detail) => {
+                        let _ = writeln!(stderr, "{}: {detail}", err.code);
+                    }
+                }
+                return Some(ExitCode::from(4));
+            }
+
+            let runtime_options = VerifyCampaignOptions {
+                container_runtime_command,
+                container_transport,
+            };
+            let result = match block_on_future(verify_campaign(authorized, &runtime_options))? {
+                Ok(v) => v,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            let _ = write_json_value(stdout, &result);
+            Some(decision_exit_code(&result))
+        }
+        "qualify" => {
+            let unknown_flag = argv.get(1..).unwrap_or(&[]).iter().any(|item| {
+                item.starts_with("--") && item != "--allow-unsafe-execution" && item != "--json"
+            });
+            if unknown_flag || positional.len() > 2 {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            }
+            if !has_flag("--allow-unsafe-execution") {
+                let _ = writeln!(
+                    stderr,
+                    "Refusing UNSANDBOXED qualification without --allow-unsafe-execution."
+                );
+                return Some(ExitCode::from(4));
+            }
+            let input = match read_json_input(
+                positional.get(1).map(String::as_str),
+                cwd,
+                stdin_cache,
+                stderr,
+            ) {
+                InputOutcome::Value(v) => v,
+                InputOutcome::Exit(code) => return Some(code),
+            };
+            if engine_rs::qualification::validate_qualification_execution_request(&input).is_err() {
+                if let Some(message) = format_zod_issues_json_object_error(
+                    &input,
+                    QUALIFICATION_EXECUTION_REQUEST_FIELDS,
+                ) {
+                    let _ = writeln!(stderr, "{message}");
+                } else {
+                    let _ = writeln!(stderr, "QUALIFICATION_EXECUTION_REQUEST_INVALID");
+                }
+                return Some(ExitCode::from(5));
+            }
+            let result = match block_on_future(qualify_orchestration(
+                input,
+                Some(json!({ "allowUnsafeExecution": true })),
+            ))? {
+                Ok(v) => v,
+                Err(err) => return Some(emit_engine_error(&err, stderr)),
+            };
+            let _ = write_json_value(stdout, &result);
+            let decision = result.get("decision").and_then(Value::as_str);
+            Some(match decision {
+                Some("QUALIFIED") => ExitCode::SUCCESS,
+                Some("OPEN") => ExitCode::from(3),
+                _ => ExitCode::from(2),
+            })
+        }
+        "benchmark-acquire" => {
+            let request = match read_json_input(
+                positional.get(1).map(String::as_str),
+                cwd,
+                stdin_cache,
+                stderr,
+            ) {
+                InputOutcome::Value(v) => v,
+                InputOutcome::Exit(code) => return Some(code),
+            };
+            if !has_flag("--allow-unsafe-execution") {
+                let _ = writeln!(
+                    stderr,
+                    "Refusing trusted-local execution without --allow-unsafe-execution."
+                );
+                return Some(ExitCode::from(4));
+            }
+            if parse_agentic_benchmark_acquisition_request(&request).is_err() {
+                if let Some(message) = format_zod_pretty_object_error(
+                    "AGENTIC_BENCHMARK_ACQUISITION_REQUEST_INVALID",
+                    &request,
+                    AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS,
+                ) {
+                    let _ = writeln!(stderr, "{message}");
+                } else {
+                    let _ = writeln!(stderr, "AGENTIC_BENCHMARK_ACQUISITION_REQUEST_INVALID");
+                }
+                return Some(ExitCode::from(4));
+            }
+            let adapter_kind = request
+                .get("verificationRequest")
+                .and_then(|vr| vr.get("adapter"))
+                .and_then(|a| a.get("kind"))
+                .and_then(Value::as_str);
+            if adapter_kind != Some("testforge-command") {
+                return Some(emit_engine_error(
+                    "BENCHMARK_PHASE_ACQUISITION_UNSUPPORTED_NODE_TEST",
+                    stderr,
+                ));
+            }
+            Some(emit_engine_error(
+                "BENCHMARK_ACQUISITION_RUNTIME_UNAVAILABLE",
+                stderr,
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    let mut argv = Vec::new();
+    if command != crate::cli::ROOT {
+        argv.push(OsString::from(command));
+    }
+    if let Some(rest) = matches.get_many::<OsString>("args") {
+        argv.extend(rest.cloned());
+    }
+
+    let resolved = resolve_command(&argv)?;
+    if !is_engine_command(&resolved) {
+        return None;
+    }
+    let str_argv = argv_strings(&argv)?;
+
+    let Ok(cwd) = std::env::current_dir() else {
+        return None;
+    };
+
+    let mut stdin_cache: Option<Vec<u8>> = None;
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    handle_command(
+        &resolved,
+        &str_argv,
+        &cwd,
+        &mut stdin_cache,
+        &mut stdout,
+        &mut stderr,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn demo_refusal_and_invalid_flag_match_src_cli() {
+        let mut cache = None;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = handle_command(
+            "demo",
+            &s_args(&["demo"]),
+            Path::new("."),
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(ExitCode::from(4)));
+        assert!(out.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&err),
+            "Refusing UNSANDBOXED fixture execution without --allow-unsafe-execution.\n"
+        );
+
+        let mut out_json = Vec::new();
+        let mut err_json = Vec::new();
+        let code_json = handle_command(
+            "demo",
+            &s_args(&["demo", "--json"]),
+            Path::new("."),
+            &mut cache,
+            &mut out_json,
+            &mut err_json,
+        );
+        assert_eq!(code_json, Some(ExitCode::from(4)));
+        assert!(err_json.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out_json),
+            "{\"schemaVersion\":\"1.0.0\",\"status\":\"REFUSED\",\"reasonCodes\":[\"UNSAFE_LOCAL_EXECUTION_NOT_ACKNOWLEDGED\"],\"scope\":\"SHIPPED_FIXTURE_ONLY\",\"requiredFlag\":\"--allow-unsafe-execution\",\"execution\":\"UNSANDBOXED\"}\n"
+        );
+
+        let mut out_dup = Vec::new();
+        let mut err_dup = Vec::new();
+        let code_dup = handle_command(
+            "demo",
+            &s_args(&["demo", "--json", "--json"]),
+            Path::new("."),
+            &mut cache,
+            &mut out_dup,
+            &mut err_dup,
+        );
+        assert_eq!(code_dup, Some(ExitCode::from(64)));
+        assert!(err_dup.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out_dup),
+            "{\"schemaVersion\":\"1.0.0\",\"status\":\"REFUSED\",\"scope\":\"SHIPPED_FIXTURE_ONLY\",\"reasonCodes\":[\"DEMO_ARGUMENT_INVALID\"],\"nextActions\":[\"Remove unsupported or duplicate demo flags, then rerun demo.\"],\"execution\":\"NOT_STARTED\"}\n"
+        );
+    }
+
+    #[test]
+    fn check_and_verify_refusals_and_isolation_conflicts_match_src_cli() {
+        let mut cache = Some(b"{\"isolation\":{\"kind\":\"trusted-local\"}}".to_vec());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = handle_command(
+            "verify",
+            &s_args(&["verify", "-"]),
+            Path::new("."),
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(ExitCode::from(4)));
+        assert!(out.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&err),
+            "Refusing trusted-local execution without --allow-unsafe-execution.\n"
+        );
+
+        let mut cache_iso = Some(b"{\"isolation\":{\"kind\":\"container\"}}".to_vec());
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = handle_command(
+            "verify",
+            &s_args(&["verify", "-", "--allow-unsafe-execution"]),
+            Path::new("."),
+            &mut cache_iso,
+            &mut out2,
+            &mut err2,
+        );
+        assert_eq!(code2, Some(ExitCode::from(4)));
+        assert!(out2.is_empty());
+        let err2_str = String::from_utf8_lossy(&err2);
+        assert!(err2_str.starts_with("ISOLATION_MODE_CONFLICT\nISOLATION_MODE_CONFLICT:"));
+    }
+
+    #[test]
+    fn setup_invalid_arguments_emit_structured_report() {
+        let mut cache = None;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = handle_command(
+            "setup",
+            &s_args(&["setup", ".", "--json"]),
+            Path::new("."),
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(ExitCode::from(64)));
+        assert!(err.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{\"status\":\"BLOCKED\",\"code\":\"SETUP_ARGUMENT_INVALID\",\"artifacts\":[],\"rollback\":{\"status\":\"NOT_REQUIRED\",\"removed\":[],\"unresolved\":[]},\"reasonCodes\":[\"SETUP_ARGUMENT_INVALID\"],\"diagnosticPaths\":[],\"nextActions\":[\"Correct the setup arguments and rerun setup.\"],\"limitations\":[]}\n"
+        );
+    }
+
+    #[test]
+    fn check_invalid_container_image_emits_diagnostic() {
+        let mut cache = None;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = handle_command(
+            "check",
+            &s_args(&[
+                "check",
+                ".",
+                "--before",
+                "BEFORE",
+                "--after",
+                "AFTER",
+                "--neutral",
+                "NEUTRAL",
+                "--neutral-reason",
+                "reason",
+                "--test",
+                "tests/regression.test.js",
+                "--base-test",
+                "tests/base.test.js",
+                "--out",
+                ".assertledger/evidence",
+                "--container-image",
+                "node@sha256:DIGEST",
+            ]),
+            Path::new("."),
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(ExitCode::from(4)));
+        assert!(out.is_empty());
+        let err_text = String::from_utf8_lossy(&err);
+        assert!(err_text.starts_with("CONTAINER_IMAGE_REFERENCE_INVALID\n"));
+        assert!(err_text.contains("Next action:"));
+    }
+}

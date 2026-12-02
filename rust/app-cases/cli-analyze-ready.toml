@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["analyze", "."]
+status.code = 0
+fs.sandbox = true
+fs.base = "cli-analyze-ready.in"

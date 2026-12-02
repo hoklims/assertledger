@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["setup", ".", "--client", "codex", "--dry-run", "--json"]
+status.code = 0
+fs.sandbox = true
+fs.base = "cli-setup-codex-dry-run-json.in"

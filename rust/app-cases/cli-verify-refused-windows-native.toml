@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["verify", "-"]
+status.code = 4
+fs.sandbox = true

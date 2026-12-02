@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["init", ".", "--exclude", ".claude", "--exclude", ".omx", "--json"]
+status.code = 4
+fs.sandbox = true

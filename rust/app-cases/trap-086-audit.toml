@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["audit", "héllo wörld", "--no-git"]
+status.code = 4
+fs.sandbox = true
+fs.base = "trap-086-audit.in"

@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["analyze", "👍🏽 thumbs"]
+status.code = 4
+fs.sandbox = true
+fs.base = "trap-229-analyze.in"

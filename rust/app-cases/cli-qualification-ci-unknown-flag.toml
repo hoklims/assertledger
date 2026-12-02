@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["qualification-ci", "--observation", "obs.json", "--unknown"]
+status.code = 64
+fs.sandbox = true

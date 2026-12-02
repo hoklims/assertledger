@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["disconnect", "héllo wörld", "--client", "codex"]
+status.code = 5
+fs.sandbox = true
+fs.base = "trap-075-disconnect.in"

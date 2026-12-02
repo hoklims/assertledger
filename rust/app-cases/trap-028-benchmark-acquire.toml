@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["benchmark-acquire", "héllo wörld", "--allow-unsafe-execution", "--json"]
+status.code = 5
+fs.sandbox = true

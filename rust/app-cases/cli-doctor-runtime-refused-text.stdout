@@ -1,0 +1,8 @@
+Runtime status: BLOCKED
+Execution mode: UNSANDBOXED_TRUSTED_LOCAL
+Adapter: not checked
+Node.js: not checked
+Reason codes: RUNTIME_EXECUTION_NOT_AUTHORIZED
+BLOCKED authorization: Runtime probes require explicit authorization because they execute UNSANDBOXED trusted-local processes. Next: Rerun with --runtime --allow-unsafe-execution only for a trusted local repository.
+LIMITATION repository-campaign: Runtime doctor uses controlled synthetic node:test probes and does not run repository tests or prove campaign evidence. Next: Run an explicitly authorized AssertLedger verification campaign to evaluate repository tests.
+Limit: Runtime doctor uses controlled synthetic node:test probes and does not run repository tests or prove campaign evidence.

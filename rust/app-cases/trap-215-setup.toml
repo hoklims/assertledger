@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["setup", "👍🏽 thumbs", "--client", "claude-code", "--dry-run", "--json"]
+status.code = 4
+fs.sandbox = true
+fs.base = "trap-215-setup.in"

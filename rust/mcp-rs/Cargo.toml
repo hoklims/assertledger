@@ -1,0 +1,27 @@
+[package]
+name = "mcp-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Read-only-by-default MCP 2026-07-28 + legacy stdio server for AssertLedger (ADR-007)"
+
+[dependencies]
+build-info-rs = { path = "../build-info-rs" }
+contracts-rs = { path = "../contracts-rs" }
+core-rs = { path = "../core-rs" }
+diagnostics-rs = { path = "../diagnostics-rs" }
+engine-rs = { path = "../engine-rs" }
+engine-runtime-rs = { path = "../engine-runtime-rs" }
+indexmap = "2"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-std", "io-util", "rt-multi-thread", "macros", "sync"] }
+version-rs = { path = "../version-rs" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[lints.rust]
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"

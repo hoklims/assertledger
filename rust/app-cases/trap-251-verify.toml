@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["verify", "-", "--allow-windows-native-execution"]
+status.code = 4
+fs.sandbox = true

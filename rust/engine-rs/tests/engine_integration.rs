@@ -1,0 +1,632 @@
+//! Comprehensive integration tests for `engine-rs` covering adapters, container/docker-stdio,
+//! runtime trace safety, git regression, witness import, qualification, connection, setup,
+//! runtime doctor, preflight, demo, static analyze/audit/init, and campaign verification.
+
+use engine_rs::adapters::bun_test_designated_profile::{
+    bun_test_designated_adapter_profile, is_windows_x64_bun_143, permits_windows_x64_bun_143,
+    windows_x64_bun_143_designated_profile,
+};
+use engine_rs::adapters::bun_test_profile::bun_test_adapter_profile;
+use engine_rs::adapters::node_test_profile::node_test_adapter_profile;
+use engine_rs::adapters::runtime_facts::{
+    RUNTIME_FACTS_VERSION, RuntimeFacts, RuntimeOutcome, normalize_runtime_facts,
+};
+use engine_rs::bun_preflight::{BunPreflightRefusal, render_bun_preflight_refusal};
+use engine_rs::common::sha256_bytes;
+use engine_rs::connection::{
+    connect_client, create_codex_project_config, disconnect_client, plan_client_connection,
+};
+use engine_rs::container::{
+    build_compressed_upload_archive, parse_container_runtime_command, parse_container_transport,
+    read_container_result_archive,
+};
+use engine_rs::demo::run_fixture_demo_with;
+use engine_rs::docker_stdio::build_docker_create_request;
+use engine_rs::engine::{
+    RepositoryAuditOptions, RepositoryInitOptions, analyze_repository, audit_ast, audit_repository,
+    benchmark_cache_directory_key, initialize_repository,
+};
+use engine_rs::git_regression::{
+    batch_output_limit_for_testing, decode_git_text_for_testing, parse_git_tree_for_testing,
+};
+use engine_rs::js;
+use engine_rs::qualification::{
+    qualification_binding, qualification_file_digest, qualification_repository_digest,
+    qualification_tool_digest, qualify_orchestration,
+};
+use engine_rs::runtime_doctor::{
+    InitConfigurationSummary, run_bun_runtime_doctor_checks, run_runtime_doctor_checks,
+};
+use engine_rs::runtime_trace::{RuntimeTraceQueue, safe_destination};
+use engine_rs::setup::setup_repository_with;
+use engine_rs::witness_import::{WitnessImportIsolation, witness_verification_request};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "engine-rs-test-{label}-{}-{}",
+        std::process::id(),
+        TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[test]
+fn adapter_profiles_and_runtime_facts_never_credit_operational_errors() {
+    let node_prof = node_test_adapter_profile();
+    assert_eq!(node_prof.profile_id, "node-test");
+    assert!(node_prof.reporter_digest.starts_with("sha256:"));
+    assert_eq!(node_prof.reporter_digest.len(), 7 + 64);
+
+    let bun_prof = bun_test_adapter_profile();
+    assert_eq!(bun_prof.bun_version, "1.4.4");
+    assert!(!bun_prof.capabilities.supports_container);
+
+    let desig = bun_test_designated_adapter_profile();
+    assert!(desig.capabilities.supports_container);
+    let win143 = windows_x64_bun_143_designated_profile();
+    assert_eq!(win143.bun_version, "1.4.3");
+    assert!(!win143.capabilities.supports_container);
+    assert!(permits_windows_x64_bun_143(
+        "bun-test-designated",
+        "windows-native",
+        "win32",
+        "x64"
+    ));
+    assert!(!permits_windows_x64_bun_143(
+        "bun-test-designated",
+        "trusted-local",
+        "win32",
+        "x64"
+    ));
+    assert!(is_windows_x64_bun_143(
+        "1.4.3",
+        "c6da4a4d3010e5553438c60f6bd76d981976867c",
+        Some("win32"),
+        Some("x64")
+    ));
+
+    // Attributed assertion failure -> ASSERTION_FAILURE + attributed = true.
+    let kill = normalize_runtime_facts(&RuntimeFacts {
+        facts_version: RUNTIME_FACTS_VERSION.to_string(),
+        report_valid: true,
+        has_candidate: true,
+        process_exited_zero: false,
+        candidate_tests_discovered: 1.0,
+        non_candidate_failure_count: 0.0,
+        candidate_collection_failure_count: 0.0,
+        candidate_compile_failure_count: 0.0,
+        candidate_failure_count: 1.0,
+        candidate_failures_all_assertions: true,
+    })
+    .expect("normalize assertion");
+    assert_eq!(kill.outcome, RuntimeOutcome::AssertionFailure);
+    assert!(kill.attributed);
+
+    // Non-assertion crash -> PROCESS_CRASH + attributed = false (NEVER a kill!).
+    let crash = normalize_runtime_facts(&RuntimeFacts {
+        facts_version: RUNTIME_FACTS_VERSION.to_string(),
+        report_valid: true,
+        has_candidate: true,
+        process_exited_zero: false,
+        candidate_tests_discovered: 1.0,
+        non_candidate_failure_count: 0.0,
+        candidate_collection_failure_count: 0.0,
+        candidate_compile_failure_count: 0.0,
+        candidate_failure_count: 1.0,
+        candidate_failures_all_assertions: false,
+    })
+    .expect("normalize crash");
+    assert_eq!(crash.outcome, RuntimeOutcome::ProcessCrash);
+    assert!(!crash.attributed);
+
+    // Compile error -> COMPILE_FAILURE + attributed = false (NEVER a kill!).
+    let compile = normalize_runtime_facts(&RuntimeFacts {
+        facts_version: RUNTIME_FACTS_VERSION.to_string(),
+        report_valid: true,
+        has_candidate: true,
+        process_exited_zero: false,
+        candidate_tests_discovered: 0.0,
+        non_candidate_failure_count: 0.0,
+        candidate_collection_failure_count: 0.0,
+        candidate_compile_failure_count: 1.0,
+        candidate_failure_count: 0.0,
+        candidate_failures_all_assertions: true,
+    })
+    .expect("normalize compile");
+    assert_eq!(compile.outcome, RuntimeOutcome::CompileFailure);
+    assert!(!compile.attributed);
+
+    // Invalid report -> INFRA_ERROR + attributed = false.
+    let infra = normalize_runtime_facts(&RuntimeFacts {
+        facts_version: RUNTIME_FACTS_VERSION.to_string(),
+        report_valid: false,
+        has_candidate: true,
+        process_exited_zero: false,
+        candidate_tests_discovered: 1.0,
+        non_candidate_failure_count: 0.0,
+        candidate_collection_failure_count: 0.0,
+        candidate_compile_failure_count: 0.0,
+        candidate_failure_count: 1.0,
+        candidate_failures_all_assertions: true,
+    })
+    .expect("normalize infra");
+    assert_eq!(infra.outcome, RuntimeOutcome::InfraError);
+    assert!(!infra.attributed);
+}
+
+#[test]
+fn container_transport_command_docker_create_and_tar_archive_roundtrip() {
+    assert_eq!(parse_container_transport(&js::undefined()).unwrap(), "auto");
+    assert_eq!(parse_container_transport(&json!("cli")).unwrap(), "cli");
+    assert_eq!(parse_container_transport(&json!("stdio")).unwrap(), "stdio");
+    assert!(parse_container_transport(&json!(null)).is_err());
+    assert!(parse_container_transport(&json!("http")).is_err());
+
+    assert_eq!(
+        parse_container_runtime_command(&json!(["docker"])).unwrap(),
+        vec!["docker"]
+    );
+    assert_eq!(
+        parse_container_runtime_command(&json!(r#"["docker","--context","ci"]"#)).unwrap(),
+        vec!["docker", "--context", "ci"]
+    );
+    assert!(parse_container_runtime_command(&json!("docker")).is_err());
+    assert!(parse_container_runtime_command(&json!([])).is_err());
+
+    let digest = "a".repeat(64);
+    let image = format!("node@sha256:{digest}");
+    let args: Vec<String> = vec![
+        "create",
+        "--pull=never",
+        "--name=assertledger-run-1",
+        "--label=assertledger.execution=assertledger-run-1",
+        "--network=none",
+        "--read-only",
+        "--mount=type=volume,target=/assertledger",
+        "--tmpfs=/tmp:rw,nosuid,nodev,size=67108864",
+        "--user=65534:65534",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--memory=1073741824",
+        "--memory-swap=1073741824",
+        "--cpus=2.5",
+        "--log-driver=none",
+        "--workdir=/assertledger/repository",
+        "--env=NODE_ENV=test",
+        "--entrypoint=node",
+        &image,
+        "--test",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    let payload = build_docker_create_request(&args).expect("hardened docker create request");
+    assert_eq!(payload["HostConfig"]["NetworkMode"], "none");
+    assert_eq!(payload["HostConfig"]["ReadonlyRootfs"], true);
+    assert_eq!(payload["HostConfig"]["NanoCpus"], 2_500_000_000u64);
+    assert_eq!(payload["Cmd"], json!(["--test"]));
+
+    // Removing --read-only or adding unknown flag MUST be refused!
+    let mut tampered = args.clone();
+    tampered.insert(1, "--privileged".to_string());
+    assert!(build_docker_create_request(&tampered).is_err());
+
+    // Build a valid single-file result.json tar archive and verify strict reader.
+    let mut tar = vec![0u8; 512 * 4];
+    let body = br#"{"ok":true}"#;
+    tar[..11].copy_from_slice(b"result.json");
+    tar[100..108].copy_from_slice(b"0000644\0");
+    tar[108..116].copy_from_slice(b"0000000\0");
+    tar[116..124].copy_from_slice(b"0000000\0");
+    tar[124..136].copy_from_slice(format!("{:011o}\0", body.len()).as_bytes());
+    tar[136..148].copy_from_slice(b"00000000000\0");
+    tar[148..156].fill(0x20);
+    tar[156] = b'0';
+    tar[257..263].copy_from_slice(b"ustar\0");
+    tar[263..265].copy_from_slice(b"00");
+    let csum: u64 = tar[..512].iter().map(|&b| u64::from(b)).sum();
+    tar[148..156].copy_from_slice(format!("{csum:06o}\0 ").as_bytes());
+    tar[512..512 + body.len()].copy_from_slice(body);
+    assert_eq!(
+        read_container_result_archive(&tar, 1024).as_deref(),
+        Some(&body[..])
+    );
+    assert_eq!(read_container_result_archive(&tar, 4), None);
+
+    // Compressed upload archive builds cleanly for a temp workspace.
+    let ws = temp_dir("upload");
+    std::fs::write(ws.join("index.js"), "export const x = 1;\n").unwrap();
+    let gz =
+        build_compressed_upload_archive(&ws, Some("export default async function*() {}\n"), &[])
+            .expect("build compressed upload");
+    assert!(gz.starts_with(&[0x1f, 0x8b]));
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn git_regression_helpers_and_runtime_trace_safety() {
+    // Valid UTF-8 including BOM preserved verbatim.
+    let bom = b"\xEF\xBB\xBFhello";
+    assert_eq!(decode_git_text_for_testing(bom).unwrap(), "\u{FEFF}hello");
+    assert!(decode_git_text_for_testing(&[0xFF, 0xFE]).is_err());
+
+    let oid = "1".repeat(40);
+    let raw_tree = format!("100644 blob {oid}\tsrc/a.js\0100644 blob {oid}\ttests/a.test.js\0");
+    let parsed = parse_git_tree_for_testing(raw_tree.as_bytes()).expect("parse valid git tree");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed["src/a.js"].oid, oid);
+
+    // Portable path collision (case-insensitive) refused.
+    let collide = format!("100644 blob {oid}\tsrc/A.js\0100644 blob {oid}\tsrc/a.js\0");
+    assert_eq!(
+        parse_git_tree_for_testing(collide.as_bytes()).unwrap_err(),
+        "PORTABLE_PATH_COLLISION"
+    );
+
+    // Symlink mode (120000) refused.
+    let symlink_tree = format!("120000 blob {oid}\tlink.js\0");
+    assert_eq!(
+        parse_git_tree_for_testing(symlink_tree.as_bytes()).unwrap_err(),
+        "GIT_UNSUPPORTED_ENTRY_MODE"
+    );
+
+    // Batch output limit math + overflow refusal.
+    assert_eq!(
+        batch_output_limit_for_testing(&[10.0, 20.0], 40.0).unwrap(),
+        140.0
+    );
+    assert!(batch_output_limit_for_testing(&[9_007_199_254_740_991.0], 40.0).is_err());
+
+    // Runtime trace queue enforces 512 pending slots and 4096-byte record ceiling.
+    let published = Arc::new(AtomicUsize::new(0));
+    let pub_clone = Arc::clone(&published);
+    let queue = RuntimeTraceQueue::new(move |_| {
+        pub_clone.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+    queue.enqueue("x".repeat(4097));
+    assert_eq!(published.load(Ordering::Relaxed), 0);
+    for _ in 0..600 {
+        queue.enqueue("{\"ok\":true}\n".to_string());
+    }
+    assert_eq!(published.load(Ordering::Relaxed), 512);
+    queue.acknowledge();
+    assert_eq!(queue.pending_count(), 511);
+
+    // Safe destination refuses paths inside forbidden roots.
+    let root = temp_dir("trace-root");
+    let inside = root.join("trace.jsonl");
+    assert!(
+        safe_destination(
+            &inside.to_string_lossy(),
+            &[root.to_string_lossy().into_owned()]
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn static_analyze_init_audit_connection_setup_doctor_demo_and_witness() {
+    let repo = temp_dir("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"sample","type":"module","scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/math.js"),
+        "export function add(a, b) { if (a > 0) return a + b; return b; }\nexport const unused = 42;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/math.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/math.js';\ntest('add', () => { assert.ok(add(1, 2)); assert.equal(add(1, 2), 3); });\n",
+    )
+    .unwrap();
+
+    // 1. Static analyze (no target execution, no writes).
+    let analyzed = analyze_repository(&repo.to_string_lossy(), None)
+        .await
+        .expect("analyze repo");
+    assert_eq!(analyzed["fileCount"], 3);
+    assert_eq!(analyzed["detectedTestFrameworks"], json!(["node:test"]));
+
+    // 2. Static audit AST + repository audit.
+    let ast = audit_ast(
+        "export function f(x) { return x ? 1 : 0; }\nassert.ok(true);\n",
+        "src/f.js",
+    )
+    .expect("audit_ast");
+    assert_eq!(ast.decision_points, 1);
+    assert_eq!(ast.exports, vec!["f"]);
+    assert_eq!(ast.weak.get("TRUTHINESS_ONLY"), Some(&1));
+
+    let audited = audit_repository(
+        &repo.to_string_lossy(),
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit repo");
+    assert_eq!(audited["schemaVersion"], "2.0.0");
+    assert_eq!(audited["fileCount"], 3);
+
+    // 3. Static init dry-run MUST NOT write files!
+    let init_dry = initialize_repository(
+        &repo.to_string_lossy(),
+        &RepositoryInitOptions {
+            dry_run: true,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("init dry-run");
+    assert_eq!(init_dry["status"], "WOULD_CREATE");
+    assert!(!repo.join("assertledger.config.json").exists());
+    assert!(!repo.join("assertledger.lock.json").exists());
+
+    // 4. Static init write creates config + lock; second run is UNCHANGED.
+    let init_write = initialize_repository(
+        &repo.to_string_lossy(),
+        &RepositoryInitOptions {
+            dry_run: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("init write");
+    assert_eq!(init_write["status"], "CREATED");
+    assert!(repo.join("assertledger.config.json").is_file());
+    assert!(repo.join("assertledger.lock.json").is_file());
+
+    let init_again = initialize_repository(
+        &repo.to_string_lossy(),
+        &RepositoryInitOptions {
+            dry_run: true,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("init unchanged");
+    assert_eq!(init_again["status"], "UNCHANGED");
+
+    // 5. Connection & disconnect lifecycle (fake built CLI package).
+    let pkg = temp_dir("pkg");
+    std::fs::create_dir_all(pkg.join("dist")).unwrap();
+    std::fs::create_dir_all(pkg.join("integrations/skill")).unwrap();
+    let cli_js = pkg.join("dist/cli.js");
+    std::fs::write(&cli_js, "// built cli\n").unwrap();
+    std::fs::write(
+        pkg.join("integrations/skill/SKILL.md"),
+        "# AssertLedger Skill\n",
+    )
+    .unwrap();
+
+    let codex_emit =
+        create_codex_project_config(&repo.to_string_lossy(), &cli_js.to_string_lossy(), false)
+            .await
+            .expect("codex dry-run");
+    assert_eq!(codex_emit.status, "EMITTED");
+    assert!(!repo.join(".codex/config.toml").exists());
+
+    let plan = plan_client_connection(&repo.to_string_lossy(), &cli_js.to_string_lossy(), "codex")
+        .await
+        .expect("plan codex");
+    assert_eq!(plan.result.status, "EMITTED");
+
+    let connected = connect_client(
+        &repo.to_string_lossy(),
+        &cli_js.to_string_lossy(),
+        "codex",
+        true,
+    )
+    .await
+    .expect("connect codex");
+    assert_eq!(connected.status, "CREATED");
+    assert!(repo.join(".codex/config.toml").is_file());
+
+    let disconnected = disconnect_client(
+        &repo.to_string_lossy(),
+        &cli_js.to_string_lossy(),
+        "codex",
+        true,
+    )
+    .await
+    .expect("disconnect codex");
+    assert_eq!(disconnected.status, "REMOVED");
+    assert!(!repo.join(".codex/config.toml").exists());
+
+    // 6. Setup dry-run + write.
+    let repo_str = repo.to_string_lossy().into_owned();
+    let setup_dry = setup_repository_with(
+        &repo_str,
+        &cli_js.to_string_lossy(),
+        "codex",
+        false,
+        |r| async move {
+            initialize_repository(
+                &r,
+                &RepositoryInitOptions {
+                    dry_run: true,
+                    excludes: None,
+                },
+            )
+            .await
+        },
+        |r| async move {
+            initialize_repository(
+                &r,
+                &RepositoryInitOptions {
+                    dry_run: false,
+                    excludes: None,
+                },
+            )
+            .await
+        },
+    )
+    .await;
+    assert_eq!(setup_dry.status, "WOULD_CREATE");
+
+    // 7. Runtime doctor refuses without explicit opt-in.
+    let doc_blocked = run_runtime_doctor_checks(
+        &repo_str,
+        false,
+        || async {
+            Ok(InitConfigurationSummary {
+                status: "UNCHANGED".to_string(),
+                framework: Some("node:test".to_string()),
+                adapter_recommendation: "node-test".to_string(),
+            })
+        },
+        || async { Ok("22.15.0".to_string()) },
+        || async { Ok(()) },
+        || async { Ok(()) },
+        || async { Ok(()) },
+    )
+    .await;
+    assert_eq!(doc_blocked.status, "BLOCKED");
+    assert_eq!(
+        doc_blocked.reason_codes,
+        vec!["RUNTIME_EXECUTION_NOT_AUTHORIZED"]
+    );
+
+    let bun_ready = run_bun_runtime_doctor_checks(
+        &repo_str,
+        &InitConfigurationSummary {
+            status: "UNCHANGED".to_string(),
+            framework: Some("bun:test".to_string()),
+            adapter_recommendation: "bun-test".to_string(),
+        },
+        || async { Ok("1.4.4".to_string()) },
+        || async { Ok(()) },
+        || async { Ok(()) },
+        || async { Ok(()) },
+    )
+    .await;
+    assert_eq!(bun_ready.status, "READY");
+    assert_eq!(bun_ready.bun_version.as_deref(), Some("1.4.4"));
+
+    // 8. Bun preflight refusal rendering.
+    let refusal = render_bun_preflight_refusal(&BunPreflightRefusal {
+        profile: "bun-test".to_string(),
+        probe: "assertion".to_string(),
+        failure: "OUTCOME_MISMATCH".to_string(),
+        expected: json!("ASSERTION_FAILURE"),
+        observed: json!("PROCESS_CRASH"),
+        process: None,
+        detail: Some(json!("unexpected")),
+    })
+    .expect("render refusal");
+    assert!(refusal.contains("profile=bun-test, probe=assertion, failure=OUTCOME_MISMATCH"));
+
+    // 9. Demo refuses without allow_unsafe_execution and cleans up workspace on run.
+    let demo_refused = run_fixture_demo_with(None, false, |_| async { Ok(json!({})) }).await;
+    assert_eq!(
+        demo_refused.unwrap_err(),
+        "UNSAFE_LOCAL_EXECUTION_NOT_ACKNOWLEDGED"
+    );
+    let demo_ok = run_fixture_demo_with(None, true, |_req| async {
+        Ok(json!({
+            "decision": {
+                "status": "VERIFIED",
+                "selectedCandidateIds": ["c1"],
+                "reasonCodes": []
+            },
+            "artifactDigest": format!("sha256:{}", "0".repeat(64))
+        }))
+    })
+    .await
+    .expect("demo ok");
+    assert_eq!(demo_ok.status, "VERIFIED");
+    assert!(demo_ok.temporary_workspace_removed);
+
+    // 10. Witness verification request checks base digest & rejects unchanged target.
+    let base_bytes = std::fs::read(repo.join("src/math.js")).unwrap();
+    let witness_req = json!({
+        "schemaVersion": "1.0.0",
+        "provenance": "unit-test",
+        "repository": {
+            "root": repo_str,
+            "exclude": [],
+            "includeDependencies": false,
+            "git": "excluded"
+        },
+        "adapter": {
+            "kind": "bun-test-designated",
+            "executable": "bun",
+            "testTimeoutMs": 5000
+        },
+        "requiredAttempts": 2,
+        "timeoutMsPerExecution": 5000,
+        "test": { "file": "tests/math.test.js", "path": ["add"] },
+        "expectedFailure": "boom",
+        "neutral": null,
+        "targets": [{
+            "path": "src/math.js",
+            "beforeDigest": sha256_bytes(&base_bytes),
+            "content": "export function add(a, b) { return a - b; }\n"
+        }]
+    });
+    let camp = witness_verification_request(
+        &witness_req,
+        &WitnessImportIsolation::TrustedLocal {
+            environment_allowlist: vec!["PATH".to_string()],
+        },
+    )
+    .await
+    .expect("witness verification request");
+    assert_eq!(camp["schemaVersion"], "4.0.0");
+    assert_eq!(camp["worlds"].as_array().unwrap().len(), 3);
+
+    // 11. Qualification digests & authorization refusal.
+    let f_digest = qualification_file_digest(&repo.join("src/math.js").to_string_lossy())
+        .await
+        .expect("file digest");
+    assert_eq!(f_digest, sha256_bytes(&base_bytes));
+    let t_digest = qualification_tool_digest(&repo.join("src/math.js").to_string_lossy())
+        .await
+        .expect("tool digest");
+    assert_eq!(t_digest, f_digest);
+    let r_digest = qualification_repository_digest(&repo_str)
+        .await
+        .expect("repo digest");
+    assert!(r_digest.starts_with("sha256:"));
+    let bind = qualification_binding("sha256:a", "sha256:b", "ref", 1, "act").unwrap();
+    assert!(bind.starts_with("sha256:"));
+    let qual_refused = qualify_orchestration(json!({}), None).await;
+    assert_eq!(
+        qual_refused.unwrap_err(),
+        "QUALIFICATION_UNSAFE_EXECUTION_NOT_AUTHORIZED"
+    );
+
+    // 12. Benchmark cache key edge cases.
+    assert_eq!(
+        benchmark_cache_directory_key("c1", 1.0, "COLD", 2.0),
+        "subject-000001-cold-000002"
+    );
+    assert_eq!(
+        benchmark_cache_directory_key("c1", 12.0, "WARM", 99.0),
+        "subject-000012-warm"
+    );
+    assert_eq!(
+        benchmark_cache_directory_key("c1", -1.0, "COLD", f64::NAN),
+        "subject-0000-1-cold-000NaN"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&pkg);
+}

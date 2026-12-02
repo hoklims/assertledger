@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "repository-analysis"]
+status.code = 0
+fs.sandbox = true

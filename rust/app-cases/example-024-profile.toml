@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["profile", "assertledger.profile-request.json", "--json"]
+status.code = 5
+fs.sandbox = true

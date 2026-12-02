@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["connect", ".", "--client", "claude-code"]
+status.code = 0
+fs.sandbox = true
+fs.base = "cli-connect-claude-preview.in"

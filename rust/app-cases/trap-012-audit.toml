@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["audit", "héllo wörld", "--json"]
+status.code = 4
+fs.sandbox = true

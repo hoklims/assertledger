@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["check", ".", "--allow-unsafe-execution"]
+status.code = 4
+fs.sandbox = true

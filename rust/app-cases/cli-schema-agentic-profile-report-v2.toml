@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "agentic-profile-report-v2"]
+status.code = 0
+fs.sandbox = true

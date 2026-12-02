@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["doctor", "."]
+status.code = 0
+fs.sandbox = true
+fs.base = "cli-doctor-ready-text.in"

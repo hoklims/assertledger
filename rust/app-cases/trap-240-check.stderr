@@ -1,0 +1,2 @@
+Refusing trusted-local execution without --allow-unsafe-execution.
+Pass --container-image NAME@sha256:DIGEST to qualify inside an isolated container, or authorize UNSANDBOXED trusted-local execution only for reviewed code.

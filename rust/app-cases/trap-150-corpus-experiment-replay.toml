@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["corpus-experiment-replay", "missing-input.txt", "--trust-policy", "trust-policy.json", "--trust-policy-digest", "sha256:c62a34dc95fde178e959b3605331a7fff0cd5e3ac7ed00a983c13617030ba541", "--allocation-commitment", "commitment.json", "--allocation-commitment-digest", "sha256:f09a6e81fff2934a331ea14303358769c987b3cc2a8e51dc8bd6db341298bc24", "--allocation-reveal", "reveal.json", "--allocation", "allocation.json", "--experiment-plan", "plan.json", "--experiment-plan-digest", "sha256:89fed4da93c82757b141e0c7ec54c192821bcd675116e49dbc9732bc4f5e7a2f", "--subject-evidence", "subject-evidence.json", "--evidence-contents", "bad-contents.json"]
+status.code = 5
+fs.sandbox = true
+fs.base = "trap-150-corpus-experiment-replay.in"

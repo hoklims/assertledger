@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["mcp", "--root", "not-a-dir.txt"]
+status.code = 5
+fs.sandbox = true
+fs.base = "cli-mcp-root-not-directory.in"

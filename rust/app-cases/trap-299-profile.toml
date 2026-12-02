@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["profile", "日本語", "--json"]
+status.code = 5
+fs.sandbox = true

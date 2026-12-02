@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["export", "héllo wörld", "--json"]
+status.code = 5
+fs.sandbox = true

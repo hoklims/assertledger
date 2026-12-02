@@ -1,0 +1,6 @@
+GIT_DISABLED: Git history was disabled for this audit.
+Next action: Rerun audit without --no-git to include available Git history.
+NO_SUCH_CODE: This code has no explanation in the installed catalogue.
+Next action: Keep the original result and consult the matching package version's reference; do not infer a pass.
+PACKAGE_MANAGER_UNDETECTED: No supported package manager was detected.
+Next action: Declare the intended package manager with --package-manager or add its package metadata or lockfile.

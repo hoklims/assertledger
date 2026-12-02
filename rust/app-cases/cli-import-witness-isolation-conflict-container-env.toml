@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["import-witness", "-", "--out", "out", "--container-image", "node@sha256:0000000000000000000000000000000000000000000000000000000000000000", "--env", "CI"]
+status.code = 4
+fs.sandbox = true

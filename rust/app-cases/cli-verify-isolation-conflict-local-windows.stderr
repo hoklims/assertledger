@@ -1,0 +1,3 @@
+ISOLATION_MODE_CONFLICT
+ISOLATION_MODE_CONFLICT: Container isolation and trusted-local authorization were requested together.
+Next action: Choose one execution mode: a container image for isolation, or trusted-local authorization for reviewed code only.

@@ -1,0 +1,3 @@
+EMITTED: [CWD]\.codex\config.toml
+EMITTED: [CWD]\.agents\skills\assertledger\SKILL.md
+No files changed. Re-run with --write to remove only byte-identical AssertLedger artifacts.

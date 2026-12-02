@@ -1,0 +1,11 @@
+{
+  "transport": "stdio",
+  "command": "C:\\Users\\Guillaume\\AppData\\Local\\[..]\\node.exe",
+  "args": [
+    "D:\\assertledger-rust-anything\\dist\\cli.js",
+    "mcp",
+    "--root",
+    "C:\\Users\\Guillaume\\AppData\\Local\\Temp\\[..]\\cwd"
+  ],
+  "cwd": "C:\\Users\\Guillaume\\AppData\\Local\\Temp\\[..]\\cwd"
+}

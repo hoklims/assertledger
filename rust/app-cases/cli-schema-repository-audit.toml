@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "repository-audit"]
+status.code = 0
+fs.sandbox = true

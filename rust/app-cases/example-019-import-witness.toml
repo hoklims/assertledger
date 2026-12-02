@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["import-witness", "witness.json", "--out", "evidence", "--allow-unsafe-execution", "--json"]
+status.code = 5
+fs.sandbox = true

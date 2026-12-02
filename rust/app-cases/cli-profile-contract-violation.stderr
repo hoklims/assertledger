@@ -1,0 +1,6 @@
+AGENTIC_PROFILE_REQUEST_INVALID: ✖ Invalid input: expected "1.0.0"
+  → at schemaVersion
+✖ Invalid input: expected object, received undefined
+  → at manifest
+✖ Invalid input: expected object, received undefined
+  → at policy

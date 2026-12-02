@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["setup", ".", "--client", "codex", "--dry-run", "--json"]
+status.code = 4
+fs.sandbox = true
+fs.base = "cli-setup-conflict-json.in"

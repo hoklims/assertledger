@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["init", ".", "--dry-run", "--framework", "node:test", "--package-manager", "npm", "--exclude", ".tmp"]
+status.code = 0
+fs.sandbox = true
+fs.base = "cli-init-dry-run-overrides.in"

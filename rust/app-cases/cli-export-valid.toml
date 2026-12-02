@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["export", "-"]
+status.code = 0
+fs.sandbox = true

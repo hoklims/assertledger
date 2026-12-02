@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["verify", "日本語", "--allow-unsafe-execution", "--json"]
+status.code = 5
+fs.sandbox = true

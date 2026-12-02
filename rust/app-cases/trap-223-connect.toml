@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["connect", "👍🏽 thumbs", "--client", "claude-code"]
+status.code = 5
+fs.sandbox = true
+fs.base = "trap-223-connect.in"

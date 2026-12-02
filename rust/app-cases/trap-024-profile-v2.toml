@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["profile-v2", "héllo wörld", "--json"]
+status.code = 5
+fs.sandbox = true

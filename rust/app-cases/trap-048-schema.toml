@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "İstanbul"]
+status.code = 64
+fs.sandbox = true

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["verify", "assertledger.windows-request.json", "--allow-windows-native-execution", "--json"]
+status.code = 5
+fs.sandbox = true

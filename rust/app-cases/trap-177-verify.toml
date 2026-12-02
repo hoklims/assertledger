@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["verify", "👍🏽 thumbs", "--container-runtime", '["docker"]', "--json"]
+status.code = 5
+fs.sandbox = true

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["benchmark-acquire", "-"]
+status.code = 4
+fs.sandbox = true

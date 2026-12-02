@@ -1,0 +1,14 @@
+AGENTIC_BENCHMARK_REQUEST_INVALID: ✖ Invalid input: expected "1.0.0"
+  → at schemaVersion
+✖ Invalid input: expected object, received undefined
+  → at sourceManifest
+✖ Invalid input: expected string, received undefined
+  → at referenceWorldId
+✖ Invalid input: expected object, received undefined
+  → at policy
+✖ Invalid input: expected object, received undefined
+  → at protocol
+✖ Invalid input: expected object, received undefined
+  → at fingerprint
+✖ Invalid input: expected array, received undefined
+  → at runs

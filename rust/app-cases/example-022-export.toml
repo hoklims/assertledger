@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["export", "assertledger.export-request.json", "--json"]
+status.code = 5
+fs.sandbox = true

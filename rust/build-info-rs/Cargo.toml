@@ -1,0 +1,13 @@
+[package]
+name = "build-info-rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Rust port of src/build-info.ts for AssertLedger"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+serde_json = "1"

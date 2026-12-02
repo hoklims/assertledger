@@ -1,0 +1,831 @@
+//! Comprehensive conformance and edge-case tests for `contracts-rs`:
+//! 1. All 211 oracle cases from `tests/schema-zod-corpus/{corpus,results}.json.gz`
+//! 2. All 57 embedded `schemas/*.json` SHA-256 locks (`conformance/v1`, extensions, qualification, audit)
+//! 3. `tests/contracts.test.ts` edge cases (Unicode code points vs UTF-8 bytes, safe ints, preconditions, manifests)
+//! 4. `runtime-doctor`, `diagnostics`, `diagnostic-catalogue`, and `canonical` UTF-16/number semantics
+
+#![forbid(unsafe_code)]
+
+use contracts_rs::canonical::{canonicalize_value, sha256_bytes};
+use contracts_rs::diagnostic_catalogue::{
+    CATALOGUE, assert_known_diagnostic_codes, is_known_diagnostic_code, known_diagnostic_code,
+};
+use contracts_rs::diagnostics::{
+    parse_bun_preflight_refusal, parse_diagnostic_codes, parse_diagnostic_report,
+};
+use contracts_rs::error::ContractError;
+use contracts_rs::parsers::*;
+use contracts_rs::qualification::{
+    QualificationError, parse_qualification_plan, validate_qualification_execution_request,
+    validate_qualification_plan_schema, validate_qualification_receipt,
+};
+use contracts_rs::runtime_doctor::{
+    RUNTIME_DOCTOR_REASON_CODES_V2, RuntimeDoctorError, parse_runtime_doctor_result,
+    parse_runtime_doctor_result_v2, parse_versioned_runtime_doctor_result,
+};
+use contracts_rs::schemas::{
+    ALL_EMBEDDED_SCHEMAS, format_schema_compact, format_schema_pretty, schema_by_cli_name,
+};
+use contracts_rs::validate::{OptionalNullable, parse_js_safe_int};
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn read_gzip_json(rel_path: &str) -> Value {
+    let path = repo_root().join(rel_path);
+    let file = File::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
+    let mut decoder = GzDecoder::new(file);
+    let mut text = String::new();
+    decoder.read_to_string(&mut text).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[derive(Debug, Deserialize)]
+struct CorpusCase {
+    id: String,
+    family: String,
+    filename: String,
+    input: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpectedParser {
+    accepted: bool,
+    #[serde(rename = "type")]
+    err_type: Option<String>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpectedObservation {
+    id: String,
+    family: String,
+    filename: String,
+    zod: bool,
+    parser: Option<ExpectedParser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResultsFile {
+    results: Vec<ExpectedObservation>,
+}
+
+enum BoundaryParseOutcome {
+    Accepted,
+    ContractErr(ContractError),
+    ZodErr,
+    PlainErr(String),
+}
+
+fn check_boundary_schema(filename: &str, input: &Value) -> bool {
+    match filename {
+        "agentic-corpus-allocation-request.v1.json" => {
+            validate_agentic_corpus_allocation_request_schema(input).is_ok()
+        }
+        "agentic-corpus-trust-policy.v1.json" => {
+            validate_agentic_corpus_trust_policy_schema(input).is_ok()
+        }
+        "evidence-manifest.v1.json" => validate_evidence_manifest_v1_schema(input).is_ok(),
+        "evidence-manifest.v2.json" => validate_evidence_manifest_v2_schema(input).is_ok(),
+        "evidence-manifest.v3.json" => validate_evidence_manifest_v3_schema(input).is_ok(),
+        "evidence-manifest.v4.json" => validate_evidence_manifest_v4_schema(input).is_ok(),
+        "evidence-manifest.v5.json" => validate_evidence_manifest_v5_schema(input).is_ok(),
+        "qualification-execution-request.v1.json" => {
+            validate_qualification_execution_request(input).is_ok()
+        }
+        "qualification-plan.v1.json" => validate_qualification_plan_schema(input).is_ok(),
+        "qualification-receipt.v1.json" => validate_qualification_receipt(input).is_ok(),
+        "replay-result.v1.json" => validate_replay_result_schema(input).is_ok(),
+        "verification-request.v1.json" => validate_verification_request_v1_schema(input).is_ok(),
+        "verification-request.v2.json" => validate_verification_request_v2_schema(input).is_ok(),
+        "verification-request.v3.json" => validate_verification_request_v3_schema(input).is_ok(),
+        "verification-request.v4.json" => validate_verification_request_v4_schema(input).is_ok(),
+        "verification-request.v5.json" => validate_verification_request_v5_schema(input).is_ok(),
+        other => panic!("unexpected corpus filename: {other}"),
+    }
+}
+
+fn check_boundary_parser(filename: &str, input: &Value) -> Option<BoundaryParseOutcome> {
+    fn map_contract<T>(res: Result<T, ContractError>) -> BoundaryParseOutcome {
+        match res {
+            Ok(_) => BoundaryParseOutcome::Accepted,
+            Err(e) => BoundaryParseOutcome::ContractErr(e),
+        }
+    }
+    match filename {
+        "agentic-corpus-allocation-request.v1.json" => {
+            Some(map_contract(parse_agentic_corpus_allocation_request(input)))
+        }
+        "agentic-corpus-trust-policy.v1.json" => {
+            Some(map_contract(parse_agentic_corpus_trust_policy(input)))
+        }
+        "evidence-manifest.v1.json" => Some(map_contract(parse_evidence_manifest(input))),
+        "evidence-manifest.v2.json" => Some(map_contract(parse_evidence_manifest_v2(input))),
+        "evidence-manifest.v3.json" => Some(map_contract(parse_evidence_manifest_v3(input))),
+        "evidence-manifest.v4.json" => Some(map_contract(parse_evidence_manifest_v4(input))),
+        "evidence-manifest.v5.json" => Some(map_contract(parse_evidence_manifest_v5(input))),
+        "qualification-execution-request.v1.json" => None,
+        "qualification-plan.v1.json" => Some(match parse_qualification_plan(input) {
+            Ok(_) => BoundaryParseOutcome::Accepted,
+            Err(QualificationError::Schema(_)) => BoundaryParseOutcome::ZodErr,
+            Err(QualificationError::PlanInvariant(m)) => BoundaryParseOutcome::PlainErr(m),
+        }),
+        "qualification-receipt.v1.json" => None,
+        "replay-result.v1.json" => Some(map_contract(parse_replay_result(input))),
+        "verification-request.v1.json" => Some(map_contract(parse_verification_request(input))),
+        "verification-request.v2.json" => Some(map_contract(parse_verification_request_v2(input))),
+        "verification-request.v3.json" => Some(map_contract(parse_verification_request_v3(input))),
+        "verification-request.v4.json" => Some(map_contract(parse_verification_request_v4(input))),
+        "verification-request.v5.json" => Some(map_contract(parse_verification_request_v5(input))),
+        other => panic!("unexpected corpus filename: {other}"),
+    }
+}
+
+#[test]
+fn schema_zod_211_case_oracle_corpus_matches_100_percent() {
+    let corpus_val = read_gzip_json("tests/schema-zod-corpus/corpus.json.gz");
+    let results_val = read_gzip_json("tests/schema-zod-corpus/results.json.gz");
+    let corpus: Vec<CorpusCase> = serde_json::from_value(corpus_val).unwrap();
+    let results: ResultsFile = serde_json::from_value(results_val).unwrap();
+
+    assert_eq!(corpus.len(), 211);
+    assert_eq!(results.results.len(), 211);
+
+    let expected_by_id: HashMap<&str, &ExpectedObservation> =
+        results.results.iter().map(|r| (r.id.as_str(), r)).collect();
+
+    for item in &corpus {
+        let expected = expected_by_id
+            .get(item.id.as_str())
+            .unwrap_or_else(|| panic!("missing expected result for {}", item.id));
+        assert_eq!(expected.filename, item.filename);
+        assert_eq!(expected.family, item.family);
+
+        let actual_zod = check_boundary_schema(&item.filename, &item.input);
+        assert_eq!(
+            actual_zod, expected.zod,
+            "Zod schema parity mismatch on [{}] {} ({})",
+            item.family, item.id, item.filename
+        );
+
+        let actual_parser = check_boundary_parser(&item.filename, &item.input);
+        match (&actual_parser, &expected.parser) {
+            (None, None) => {}
+            (Some(outcome), Some(exp)) => {
+                if exp.accepted {
+                    assert!(
+                        matches!(outcome, BoundaryParseOutcome::Accepted),
+                        "Expected parser ACCEPT on [{}] {}, got error",
+                        item.family,
+                        item.id
+                    );
+                } else {
+                    match exp.err_type.as_deref() {
+                        Some("ContractError") => match outcome {
+                            BoundaryParseOutcome::ContractErr(err) => {
+                                assert_eq!(
+                                    Some(err.code.as_str()),
+                                    exp.code.as_deref(),
+                                    "ContractError.code mismatch on [{}] {} (detail={:?})",
+                                    item.family,
+                                    item.id,
+                                    err.detail
+                                );
+                            }
+                            BoundaryParseOutcome::Accepted => panic!(
+                                "Expected ContractError({:?}) on [{}] {}, but accepted",
+                                exp.code, item.family, item.id
+                            ),
+                            _ => panic!(
+                                "Expected ContractError({:?}) on [{}] {}, got different error type",
+                                exp.code, item.family, item.id
+                            ),
+                        },
+                        Some("ZodError") => {
+                            assert!(
+                                matches!(outcome, BoundaryParseOutcome::ZodErr),
+                                "Expected ZodError on [{}] {}",
+                                item.family,
+                                item.id
+                            );
+                        }
+                        _ => match outcome {
+                            BoundaryParseOutcome::PlainErr(msg) => {
+                                assert_eq!(
+                                    Some(msg.as_str()),
+                                    exp.message.as_deref(),
+                                    "Plain Error message mismatch on [{}] {}",
+                                    item.family,
+                                    item.id
+                                );
+                            }
+                            _ => panic!(
+                                "Expected Plain Error({:?}) on [{}] {}",
+                                exp.message, item.family, item.id
+                            ),
+                        },
+                    }
+                }
+            }
+            _ => panic!("parser presence mismatch on {}", item.id),
+        }
+    }
+}
+
+#[test]
+fn all_57_embedded_schemas_match_locked_sha256_digests() {
+    assert_eq!(ALL_EMBEDDED_SCHEMAS.len(), 57);
+    let embedded_by_path: HashMap<String, &str> = ALL_EMBEDDED_SCHEMAS
+        .iter()
+        .map(|s| (format!("schemas/{}", s.filename), s.raw))
+        .collect();
+
+    let mut locked_paths = HashSet::new();
+
+    // 1. conformance/v1/schemas/expected-digests.json (34 schemas)
+    let v1_text =
+        std::fs::read_to_string(repo_root().join("conformance/v1/schemas/expected-digests.json"))
+            .unwrap();
+    let v1_json: Value = serde_json::from_str(&v1_text).unwrap();
+    for entry in v1_json["schemas"].as_array().unwrap() {
+        let p = entry["path"].as_str().unwrap();
+        let expected_sha = entry["rawSha256"].as_str().unwrap();
+        let raw = embedded_by_path
+            .get(p)
+            .unwrap_or_else(|| panic!("missing embedded schema for {p}"));
+        assert_eq!(
+            sha256_bytes(raw.as_bytes()),
+            expected_sha,
+            "digest mismatch for {p}"
+        );
+        locked_paths.insert(p.to_string());
+    }
+
+    // 2. conformance/schema-extensions.json (18 schemas)
+    let ext_text =
+        std::fs::read_to_string(repo_root().join("conformance/schema-extensions.json")).unwrap();
+    let ext_json: Value = serde_json::from_str(&ext_text).unwrap();
+    for entry in ext_json["schemas"].as_array().unwrap() {
+        let p = entry["path"].as_str().unwrap();
+        let expected_sha = entry["rawSha256"].as_str().unwrap();
+        let raw = embedded_by_path
+            .get(p)
+            .unwrap_or_else(|| panic!("missing embedded schema for {p}"));
+        assert_eq!(
+            sha256_bytes(raw.as_bytes()),
+            expected_sha,
+            "digest mismatch for {p}"
+        );
+        locked_paths.insert(p.to_string());
+    }
+
+    // 3. scripts/qualification-schema-lock.ts (4 schemas) & scripts/audit-schema-lock.ts (1 schema)
+    let lock_re =
+        regex::Regex::new(r#"path:\s*"(schemas/[^"]+)",\s*rawSha256:\s*"(sha256:[a-f0-9]{64})""#)
+            .unwrap();
+    for rel in [
+        "scripts/qualification-schema-lock.ts",
+        "scripts/audit-schema-lock.ts",
+    ] {
+        let text = std::fs::read_to_string(repo_root().join(rel)).unwrap();
+        for caps in lock_re.captures_iter(&text) {
+            let p = caps.get(1).unwrap().as_str();
+            let expected_sha = caps.get(2).unwrap().as_str();
+            let raw = embedded_by_path
+                .get(p)
+                .unwrap_or_else(|| panic!("missing embedded schema for {p}"));
+            assert_eq!(
+                sha256_bytes(raw.as_bytes()),
+                expected_sha,
+                "digest mismatch for {p}"
+            );
+            locked_paths.insert(p.to_string());
+        }
+    }
+
+    assert_eq!(
+        locked_paths.len(),
+        57,
+        "every one of the 57 embedded schemas must be SHA-256 locked"
+    );
+
+    // Verify all 57 match repo-root schemas/*.json byte-for-byte, parse cleanly, and format cleanly.
+    for entry in ALL_EMBEDDED_SCHEMAS {
+        let repo_raw =
+            std::fs::read_to_string(repo_root().join("schemas").join(entry.filename)).unwrap();
+        assert_eq!(
+            entry.raw, repo_raw,
+            "vendored schema drifted from schemas/{}",
+            entry.filename
+        );
+        let val: Value = serde_json::from_str(entry.raw).unwrap();
+        let pretty = format_schema_pretty(&val).unwrap();
+        assert!(pretty.ends_with('\n'));
+        assert!(val.get("$id").and_then(Value::as_str).is_some());
+    }
+}
+
+#[test]
+fn cli_schema_lookup_exposes_all_49_names() {
+    let cli_names = [
+        "qualification-plan",
+        "qualification-execution-request",
+        "qualification-receipt",
+        "qualification-replay-result",
+        "agentic-corpus-allocation-request",
+        "agentic-corpus-allocation",
+        "agentic-corpus-allocation-replay-result",
+        "agentic-corpus-allocation-commitment",
+        "agentic-corpus-allocation-reveal",
+        "agentic-corpus-allocation-commitment-replay-result",
+        "agentic-corpus-experiment-plan",
+        "agentic-corpus-experiment-plan-replay-result",
+        "agentic-corpus-experiment-request",
+        "agentic-corpus-experiment-artifact",
+        "agentic-corpus-experiment-replay-request",
+        "agentic-corpus-experiment-replay-result",
+        "agentic-benchmark-request",
+        "agentic-benchmark-artifact",
+        "agentic-benchmark-replay-result",
+        "agentic-benchmark-acquisition-request",
+        "agentic-benchmark-acquisition-result",
+        "agentic-benchmark-acquisition-replay-result",
+        "agentic-profile-request",
+        "agentic-profile-report",
+        "agentic-profile-replay-result",
+        "agentic-profile-request-v2",
+        "agentic-profile-report-v2",
+        "agentic-profile-replay-result-v2",
+        "verification-request",
+        "verification-request-v2",
+        "verification-request-v3",
+        "repository-analysis",
+        "repository-audit",
+        "repository-audit-v2",
+        "repository-init-config",
+        "repository-init-config-v2",
+        "repository-init-lock",
+        "repository-init-lock-v2",
+        "repository-init-result",
+        "repository-init-result-v2",
+        "repository-init-result-v3",
+        "evidence-manifest",
+        "evidence-manifest-v2",
+        "evidence-manifest-v3",
+        "replay-result",
+        "evidence-provider-manifest",
+        "evidence-export-request",
+        "evidence-export",
+        "evidence-export-replay-result",
+    ];
+    assert_eq!(cli_names.len(), 49);
+    for name in cli_names {
+        let val = schema_by_cli_name(name)
+            .unwrap_or_else(|| panic!("missing CLI schema {name}"))
+            .unwrap();
+        assert!(val.is_object());
+    }
+    assert!(schema_by_cli_name("does-not-exist").is_none());
+}
+
+fn valid_v1_request() -> Value {
+    json!({
+        "schemaVersion": "1.0.0",
+        "repository": { "root": ".", "exclude": [".git", "node_modules"] },
+        "adapter": {
+            "kind": "node-test",
+            "executable": "node",
+            "baseTestFiles": ["tests/base.test.js"]
+        },
+        "isolation": {
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": ["PATH"]
+        },
+        "candidateRoots": ["tests/candidates"],
+        "budgets": {
+            "maximumCandidates": 4,
+            "maximumWorlds": 4,
+            "maximumExecutions": 32,
+            "maximumRepositoryFiles": 10000,
+            "maximumRepositoryBytes": 100000000,
+            "maximumWorldOverlayBytes": 1000000,
+            "maximumCandidateBytes": 16384,
+            "maximumTotalCandidateBytes": 65536,
+            "timeoutMsPerExecution": 5000,
+            "maximumOutputBytes": 65536
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 2,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            { "id": "reference", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "git:abc", "files": [] },
+            { "id": "target", "kind": "TARGET", "required": true, "weight": 1, "provenance": "issue:123", "files": [{ "path": "src/value.js", "content": "export const value = 0;\n" }] },
+            { "id": "neutral", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "equivalence-review:1", "files": [] }
+        ],
+        "candidates": [
+            { "id": "candidate", "files": [{ "path": "tests/candidates/value.test.js", "content": "// candidate\n" }] }
+        ]
+    })
+}
+
+#[test]
+fn verification_request_edge_cases_from_contracts_test_ts() {
+    // 1. Unicode code points at path length boundary (512 astral chars accepted, 513 rejected)
+    let mut req = valid_v1_request();
+    req["repository"]["exclude"] = json!(["😀".repeat(512)]);
+    assert!(parse_verification_request(&req).is_ok());
+    req["repository"]["exclude"] = json!(["😀".repeat(513)]);
+    assert_eq!(
+        parse_verification_request(&req).unwrap_err().code,
+        "REQUEST_SCHEMA_INVALID"
+    );
+
+    // 2. Oversized command argument collection reported before invalid elements
+    let mut oversized = valid_v1_request();
+    oversized["adapter"] = json!({
+        "kind": "testforge-command",
+        "executable": "node",
+        "arguments": vec![Value::Null; 101],
+        "protocolVersion": "1.0.0"
+    });
+    let err = parse_verification_request(&oversized).unwrap_err();
+    assert_eq!(err.code, "REQUEST_SCHEMA_INVALID");
+    let msg = err.to_string();
+    assert!(msg.contains("Too big"), "expected 'Too big', got {msg}");
+    assert!(
+        !msg.contains("expected string"),
+        "unexpected element error in {msg}"
+    );
+
+    // 3. Preconditions run before schema validation
+    let mut unsafe_outcome = valid_v1_request();
+    unsafe_outcome["policy"]["acceptedTargetOutcomes"] = json!(["TIMEOUT"]);
+    assert_eq!(
+        parse_verification_request(&unsafe_outcome)
+            .unwrap_err()
+            .code,
+        "UNSAFE_TARGET_OUTCOME"
+    );
+
+    let mut extra_arg = valid_v1_request();
+    extra_arg["adapter"]["extraArguments"] = json!(["--test-only"]);
+    assert_eq!(
+        parse_verification_request(&extra_arg).unwrap_err().code,
+        "UNSAFE_NODE_TEST_ARGUMENT"
+    );
+
+    let mut empty_extra = valid_v1_request();
+    empty_extra["adapter"]["extraArguments"] = json!([]);
+    assert_eq!(
+        parse_verification_request(&empty_extra).unwrap().adapter,
+        contracts_rs::types::Adapter::NodeTest(contracts_rs::types::NodeTestAdapter {
+            kind: "node-test".to_string(),
+            executable: "node".to_string(),
+            base_test_files: vec!["tests/base.test.js".to_string()],
+            extra_arguments: Some(vec![]),
+        })
+    );
+
+    for var in [
+        "NODE_OPTIONS",
+        "node_options",
+        "TESTFORGE_RESULT_FILE",
+        "testforge_candidate_files",
+        "NODE_TEST_CONTEXT",
+        "node_test_reporter",
+    ] {
+        let mut env_req = valid_v1_request();
+        env_req["isolation"]["environmentAllowlist"] = json!(["PATH", var]);
+        assert_eq!(
+            parse_verification_request(&env_req).unwrap_err().code,
+            "RESERVED_ENVIRONMENT_VARIABLE"
+        );
+    }
+
+    // 4. UTF-8 byte budgets (multi-byte "éééé\n" = 9 UTF-8 bytes + 13 = 22 > 20)
+    let mut bytes_req = valid_v1_request();
+    bytes_req["candidates"].as_array_mut().unwrap().push(json!({
+        "id": "candidate-two",
+        "files": [{ "path": "tests/candidates/two.test.js", "content": "éééé\n" }]
+    }));
+    bytes_req["budgets"]["maximumTotalCandidateBytes"] = json!(20);
+    assert_eq!(
+        parse_verification_request(&bytes_req).unwrap_err().code,
+        "TOTAL_CANDIDATE_BYTES_EXCEEDED"
+    );
+
+    // 5. Safe integer edge cases: 1.0 accepted, 2^53 rejected
+    assert_eq!(parse_js_safe_int(&json!(1.0)), Some(1));
+    assert_eq!(parse_js_safe_int(&json!(-0.0)), Some(0));
+    assert_eq!(
+        parse_js_safe_int(&json!(9_007_199_254_740_991_i64)),
+        Some(9_007_199_254_740_991)
+    );
+    assert_eq!(parse_js_safe_int(&json!(9_007_199_254_740_992_i64)), None);
+    assert_eq!(parse_js_safe_int(&json!(1.5)), None);
+    assert_eq!(parse_js_safe_int(&json!("1")), None);
+
+    let mut float_int_req = valid_v1_request();
+    float_int_req["policy"]["requiredAttempts"] = json!(2.0);
+    assert_eq!(
+        parse_verification_request(&float_int_req)
+            .unwrap()
+            .policy
+            .required_attempts,
+        2
+    );
+}
+
+#[test]
+fn evidence_manifest_exit_code_optional_nullable_and_invariants() {
+    let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+    let mut manifest = json!({
+        "schemaVersion": "1.0.0",
+        "repositoryDigest": digest("a"),
+        "evidenceContext": {
+            "engine": { "name": "testforge", "version": "0.1.0" },
+            "adapter": {
+                "name": "node-test",
+                "version": "24.0.0",
+                "configuration": {
+                    "kind": "node-test",
+                    "executable": "node",
+                    "baseTestFiles": ["tests/base.test.js"]
+                }
+            },
+            "execution": {
+                "isolation": "UNSANDBOXED",
+                "environmentAllowlist": ["PATH"],
+                "budgets": { "maximumExecutions": 8 },
+                "candidateRoots": ["tests/candidates"]
+            },
+            "worlds": [
+                { "id": "reference", "provenance": "git:abc", "digest": digest("b") },
+                { "id": "target", "provenance": "issue:123", "digest": digest("c") },
+                { "id": "neutral", "provenance": "review:1", "digest": digest("d") }
+            ]
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 1,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            { "id": "reference", "kind": "REFERENCE", "required": true, "weight": 0 },
+            { "id": "target", "kind": "TARGET", "required": true, "weight": 1 },
+            { "id": "neutral", "kind": "NEUTRAL", "required": true, "weight": 0 }
+        ],
+        "candidates": [
+            {
+                "id": "candidate",
+                "digest": digest("e"),
+                "sizeBytes": 123,
+                "status": "ELIGIBLE",
+                "killedTargetIds": ["target"],
+                "targetWeightKilled": 1,
+                "gates": [{ "name": "TARGET_STRENGTH", "status": "PASSED", "evidenceRunIds": ["candidate:target:1"], "reasonCodes": [] }],
+                "reasonCodes": ["POLICY_SATISFIED"]
+            }
+        ],
+        "observations": [
+            {
+                "runId": "candidate:target:1",
+                "candidateId": "candidate",
+                "worldId": "target",
+                "attempt": 1,
+                "outcome": "ASSERTION_FAILURE",
+                "testsDiscovered": 1,
+                "candidateTestsDiscovered": 1,
+                "attributed": true,
+                "durationMs": 12,
+                "exitCode": 1,
+                "stdoutDigest": digest("f"),
+                "stderrDigest": digest("0")
+            }
+        ],
+        "decision": { "status": "VERIFIED", "selectedCandidateIds": ["candidate"], "reasonCodes": ["POLICY_SATISFIED"] },
+        "decisionDigest": digest("1"),
+        "artifactDigest": digest("2"),
+        "adapter": { "kind": "node-test" },
+        "isolation": { "kind": "trusted-local", "level": "UNSANDBOXED", "acknowledgedUnsafeExecution": true },
+        "limitations": ["UNSANDBOXED trusted-local execution."]
+    });
+
+    // exitCode = 1 -> Value(1)
+    let parsed = parse_evidence_manifest(&manifest).unwrap();
+    assert_eq!(parsed.observations[0].exit_code, OptionalNullable::Value(1));
+
+    // exitCode = null -> Null
+    manifest["observations"][0]["exitCode"] = Value::Null;
+    let parsed_null = parse_evidence_manifest(&manifest).unwrap();
+    assert_eq!(
+        parsed_null.observations[0].exit_code,
+        OptionalNullable::Null
+    );
+
+    // exitCode absent -> Absent
+    manifest["observations"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("exitCode");
+    let parsed_absent = parse_evidence_manifest(&manifest).unwrap();
+    assert_eq!(
+        parsed_absent.observations[0].exit_code,
+        OptionalNullable::Absent
+    );
+
+    // exitCode = -1 -> EVIDENCE_MANIFEST_INVALID
+    manifest["observations"][0]["exitCode"] = json!(-1);
+    assert_eq!(
+        parse_evidence_manifest(&manifest).unwrap_err().code,
+        "EVIDENCE_MANIFEST_INVALID"
+    );
+}
+
+#[test]
+fn diagnostics_catalogue_and_runtime_doctor_contracts() {
+    // Every RuntimeDoctorReasonCodeV2 must be in CATALOGUE (matches tests/diagnostics.test.ts:40)
+    assert!(assert_known_diagnostic_codes(RUNTIME_DOCTOR_REASON_CODES_V2).is_ok());
+    assert!(CATALOGUE.len() >= 180);
+    assert!(is_known_diagnostic_code("POLICY_SATISFIED"));
+    assert_eq!(known_diagnostic_code("TIMEOUT").unwrap(), "TIMEOUT");
+    assert!(known_diagnostic_code("NONEXISTENT_CODE_XYZ").is_err());
+
+    // DiagnosticCodes bounds & regex
+    assert!(parse_diagnostic_codes(&json!(["TIMEOUT", "POLICY_SATISFIED"])).is_ok());
+    assert!(parse_diagnostic_codes(&json!(["SECRET=credential\nPASS"])).is_err());
+    assert!(parse_diagnostic_codes(&Value::Array(vec![json!("TIMEOUT"); 129])).is_err());
+
+    // DiagnosticReport strictness
+    let valid_report = json!({
+        "catalogueVersion": "1.0.0",
+        "diagnostics": [{
+            "code": "TIMEOUT",
+            "known": true,
+            "severity": "blocking",
+            "explanation": "Execution exceeded its allowed duration.",
+            "nextAction": "Diagnose the slow or stuck process and rerun."
+        }]
+    });
+    assert!(parse_diagnostic_report(&valid_report).is_ok());
+    let mut extra_field = valid_report.clone();
+    extra_field["verdict"] = json!("VERIFIED");
+    assert!(parse_diagnostic_report(&extra_field).is_err());
+
+    // BunPreflightRefusal
+    let refusal = json!({
+        "schemaVersion": "1.0.0",
+        "status": "REFUSED",
+        "code": "BUN_TEST_PROFILE_PREFLIGHT_FAILED",
+        "profile": "bun-test",
+        "probe": "pass-probe",
+        "failure": "REPORT_UNAVAILABLE",
+        "expected": { "outcome": "PASS", "attributed": false, "testsDiscovered": 1, "candidateTestsDiscovered": 0 },
+        "observed": { "outcome": null, "attributed": null, "testsDiscovered": null, "candidateTestsDiscovered": null },
+        "process": { "outcome": "TIMEOUT", "exitCode": null, "signal": "SIGKILL", "timedOut": true, "durationMs": 5000 },
+        "detail": "timed out"
+    });
+    assert!(parse_bun_preflight_refusal(&refusal).is_ok());
+
+    // RuntimeDoctor v1 & v2
+    let doctor_v1_blocked = json!({
+        "schemaVersion": "1.0.0",
+        "status": "BLOCKED",
+        "executionMode": "UNSANDBOXED_TRUSTED_LOCAL",
+        "repositoryRoot": "/repo",
+        "adapter": null,
+        "nodeVersion": null,
+        "checks": [
+            {
+                "id": "authorization",
+                "status": "BLOCKED",
+                "reasonCode": "RUNTIME_EXECUTION_NOT_AUTHORIZED",
+                "summary": "Not authorized",
+                "nextAction": "Pass --allow-unsafe-execution"
+            },
+            {
+                "id": "repository-campaign",
+                "status": "LIMITATION",
+                "reasonCode": "RUNTIME_REPOSITORY_TESTS_NOT_EXECUTED",
+                "summary": "No repo tests run",
+                "nextAction": "Run verify"
+            }
+        ],
+        "reasonCodes": ["RUNTIME_EXECUTION_NOT_AUTHORIZED"],
+        "limitations": [
+            "Runtime doctor uses controlled synthetic node:test probes and does not run repository tests or prove campaign evidence."
+        ]
+    });
+    assert!(parse_runtime_doctor_result(&doctor_v1_blocked).is_ok());
+    assert!(parse_versioned_runtime_doctor_result(&doctor_v1_blocked).is_ok());
+
+    // Mutate reasonCodes to break invariant -> RuntimeDoctorError::InvariantInvalid
+    let mut bad_inv = doctor_v1_blocked.clone();
+    bad_inv["reasonCodes"] = json!([]);
+    assert_eq!(
+        parse_runtime_doctor_result(&bad_inv).unwrap_err(),
+        RuntimeDoctorError::InvariantInvalid
+    );
+
+    let doctor_v2_blocked = json!({
+        "schemaVersion": "2.0.0",
+        "status": "BLOCKED",
+        "executionMode": "UNSANDBOXED_TRUSTED_LOCAL",
+        "repositoryRoot": "/repo",
+        "adapter": null,
+        "nodeVersion": null,
+        "bunVersion": null,
+        "checks": [
+            {
+                "id": "authorization",
+                "status": "BLOCKED",
+                "reasonCode": "RUNTIME_BUN_PREFLIGHT_FAILED",
+                "summary": "Blocked",
+                "nextAction": "Fix Bun"
+            },
+            {
+                "id": "repository-campaign",
+                "status": "LIMITATION",
+                "reasonCode": "RUNTIME_REPOSITORY_TESTS_NOT_EXECUTED",
+                "summary": "No repo tests run",
+                "nextAction": "Run verify"
+            }
+        ],
+        "reasonCodes": ["RUNTIME_BUN_PREFLIGHT_FAILED"],
+        "limitations": [
+            "Runtime doctor uses controlled synthetic Bun callback probes and does not run repository tests or prove campaign evidence."
+        ]
+    });
+    assert!(parse_runtime_doctor_result_v2(&doctor_v2_blocked).is_ok());
+}
+
+#[test]
+fn canonical_json_utf16_key_order_and_js_number_formatting() {
+    // Astral U+1F600 encodes as UTF-16 surrogates 0xD83D 0xDE00, which sort BEFORE U+E000!
+    let obj = json!({
+        "\u{E000}": 1,
+        "\u{1F600}": 2
+    });
+    let canonical = canonicalize_value(&obj).unwrap();
+    assert_eq!(canonical, "{\"😀\":2,\"\u{E000}\":1}");
+
+    // JS number formatting: -0.0 -> "0", 1.0 -> "1", 1e21 -> "1e+21"
+    assert_eq!(canonicalize_value(&json!(-0.0)).unwrap(), "0");
+    assert_eq!(canonicalize_value(&json!(1.0)).unwrap(), "1");
+    assert_eq!(canonicalize_value(&json!(1e21)).unwrap(), "1e+21");
+}
+
+#[test]
+fn cli_formatted_schemas_match_dist_cli_js_byte_for_byte() {
+    // Trap 8 verification: Biome-formatted `schemas/*.json` parsed via preserve_order and
+    // serialized via `format_schema_compact` MUST match `node dist/cli.js schema <name>` byte-for-byte!
+    let cli_js = repo_root().join("dist/cli.js");
+    if !cli_js.exists() {
+        return;
+    }
+    for name in [
+        "verification-request",
+        "evidence-manifest",
+        "qualification-plan",
+        "repository-audit-v2",
+        "replay-result",
+    ] {
+        let output = std::process::Command::new("node")
+            .args([cli_js.to_str().unwrap(), "schema", name])
+            .output()
+            .expect("spawn node dist/cli.js");
+        assert!(
+            output.status.success(),
+            "dist/cli.js schema {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected_stdout = String::from_utf8(output.stdout).unwrap();
+        let val = schema_by_cli_name(name).unwrap().unwrap();
+        let actual = format_schema_compact(&val).unwrap();
+        assert_eq!(
+            actual, expected_stdout,
+            "byte-for-byte CLI schema mismatch for `{name}`"
+        );
+    }
+}

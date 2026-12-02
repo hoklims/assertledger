@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "agentic-corpus-allocation"]
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["qualification-plan", "-"]
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "evidence-manifest-v2"]
+status.code = 0
+fs.sandbox = true

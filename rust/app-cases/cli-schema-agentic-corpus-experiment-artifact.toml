@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "agentic-corpus-experiment-artifact"]
+status.code = 0
+fs.sandbox = true

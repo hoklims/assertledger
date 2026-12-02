@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["demo", "--allow-unsafe-execution", "--json"]
+status.code = 0
+fs.sandbox = true

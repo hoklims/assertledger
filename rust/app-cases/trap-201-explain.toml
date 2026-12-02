@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["explain", "PACKAGE_MANAGER_UNDETECTED", "héllo wörld", "NO_SUCH_CODE"]
+status.code = 4
+fs.sandbox = true

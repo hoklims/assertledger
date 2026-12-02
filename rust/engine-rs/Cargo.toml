@@ -1,0 +1,26 @@
+[package]
+name = "engine-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Static analysis, lexical scanner, closure, and adapter profiles for AssertLedger"
+
+[dependencies]
+core-rs = { path = "../core-rs" }
+flate2 = "1"
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "macros"] }
+unicode-id-start = "1"
+unicode-normalization = "0.1"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[lints.rust]
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"

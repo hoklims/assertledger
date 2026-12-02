@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["qualification-replay", "-", "--domain", "missing-input.txt"]
+status.code = 5
+fs.sandbox = true
+fs.base = "trap-122-qualification-replay.in"

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["import-witness", "héllo wörld", "--out", "evidence", "--container-image", "oven/bun@sha256:DIGEST", "--container-runtime", '["wsl.exe","-d","Ubuntu","--exec","docker"]']
+status.code = 5
+fs.sandbox = true

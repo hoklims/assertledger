@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["audit", ".", "--no-git"]
+status.code = 0
+fs.sandbox = true
+fs.base = "cli-audit-ready-no-git.in"

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["mcp", "--allow-unsafe-execution", "--allow-unsafe-execution"]
+status.code = 64
+fs.sandbox = true

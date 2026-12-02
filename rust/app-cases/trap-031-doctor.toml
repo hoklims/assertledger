@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["doctor", "héllo wörld", "--framework", "bun:test", "--package-manager", "pnpm", "--test-command-json", "bun-test.json", "--json"]
+status.code = 5
+fs.sandbox = true

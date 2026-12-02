@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["connect", ".", "--client", "mcp", "--write"]
+status.code = 64
+fs.sandbox = true

@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["verify", "assertledger.container-request.json", "--container-runtime", "héllo wörld", "--json"]
+status.code = 5
+fs.sandbox = true

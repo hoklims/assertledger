@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["audit", "👍🏽 thumbs", "--no-git", "--verification-request"]
+status.code = 4
+fs.sandbox = true

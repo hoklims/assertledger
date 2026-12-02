@@ -1,0 +1,7 @@
+Setup status: CONFLICT
+Reason code: REPOSITORY_ROOT_INVALID
+Diagnostic path: [CWD]\héllo wörld
+Next action: Provide an existing readable repository directory, then rerun setup.
+Limit: Setup configures static initialization and a read-only client connection only.
+Limit: It does not authorize UNSANDBOXED execution, reload the client, or prove repository behavior.
+Limit: Setup has no cross-process filesystem lock. Concurrent edits can be overwritten during lock regeneration or removed between a rollback byte check and unlink; run only while the trusted repository tree is stable.

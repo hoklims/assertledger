@@ -1,0 +1,1 @@
+{"status":"VERIFIED","scope":"SHIPPED_FIXTURE_ONLY","artifactDigest":"sha256:[..]","selectedCandidateIds":["strong"],"reasonCodes":["POLICY_SATISFIED"],"limitation":"This demonstration verifies only AssertLedger's shipped disposable fixture; it does not prove any user repository.","temporaryWorkspaceRemoved":true}

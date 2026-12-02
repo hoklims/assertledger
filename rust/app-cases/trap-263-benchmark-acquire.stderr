@@ -1,0 +1,15 @@
+AGENTIC_BENCHMARK_ACQUISITION_REQUEST_INVALID: ✖ Unrecognized keys: "n", "f", "t", "neg"
+✖ Invalid input: expected "1.0.0"
+  → at schemaVersion
+✖ Invalid input: expected object, received undefined
+  → at verificationRequest
+✖ Invalid input: expected string, received undefined
+  → at referenceWorldId
+✖ Invalid input: expected object, received undefined
+  → at policy
+✖ Invalid input: expected object, received undefined
+  → at protocol
+✖ Invalid input: expected object, received undefined
+  → at environment
+✖ Invalid input: expected object, received undefined
+  → at identityFiles

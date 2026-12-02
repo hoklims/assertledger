@@ -1,0 +1,4 @@
+bin.name = "cli"
+args = ["schema", "👍🏽 thumbs"]
+status.code = 64
+fs.sandbox = true

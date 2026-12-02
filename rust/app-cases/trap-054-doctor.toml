@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["doctor", "héllo wörld"]
+status.code = 4
+fs.sandbox = true
+fs.base = "trap-054-doctor.in"

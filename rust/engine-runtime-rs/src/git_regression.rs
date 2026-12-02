@@ -1,0 +1,1029 @@
+//! Live Git regression qualification runner (`src/engine/git-regression.ts`).
+
+#![forbid(unsafe_code)]
+
+use crate::verify::{VerifyCampaignOptions, verify_campaign};
+use engine_rs::common::{
+    assert_safe_relative_path, canonicalize, node_realpath, portable_path_key, sha256_canonical,
+};
+use engine_rs::container::{
+    ContainerLimits, parse_container_runtime_command, parse_container_transport,
+};
+use engine_rs::git_regression::{
+    GitRegressionOptions, GitTreeEntry, batch_output_limit_for_testing, decode_git_text,
+    parse_tree, render_git_regression_summary,
+};
+use engine_rs::runtime_trace::with_runtime_trace;
+use indexmap::IndexMap;
+use regex::Regex;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+const GIT_PROCESS_LIMIT: usize = 32;
+const GIT_PROCESS_TIMEOUT_MS: u64 = 5_000;
+const GIT_AGGREGATE_TIMEOUT_MS: u64 = 30_000;
+const GIT_PROCESS_TERMINATION_GRACE_MS: u64 = 250;
+const IDENTITY_OUTPUT_LIMIT: usize = 65_536;
+const TREE_OUTPUT_LIMIT: usize = 4_194_304;
+const MAXIMUM_REPOSITORY_FILES: usize = 10_000;
+const MAXIMUM_REPOSITORY_BYTES: usize = 104_857_600;
+const MAXIMUM_BLOB_BYTES: usize = 8_388_608;
+const MAXIMUM_OVERLAY_BYTES: usize = 1_048_576;
+const MAXIMUM_CANDIDATE_BYTES: usize = 1_048_576;
+const MAXIMUM_BATCH_BYTES: usize = 107_003_904;
+
+static GIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const PACKAGE_IDENTITY_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+#[derive(Debug, Clone)]
+struct ResolvedRevision {
+    role: &'static str,
+    commit: String,
+    tree: String,
+    entries: IndexMap<String, GitTreeEntry>,
+}
+
+struct GitBudget {
+    started: Instant,
+    processes: usize,
+}
+
+impl GitBudget {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            processes: 0,
+        }
+    }
+
+    fn claim(&mut self) -> Result<u64, String> {
+        self.processes += 1;
+        if self.processes > GIT_PROCESS_LIMIT {
+            return Err("GIT_PROCESS_BUDGET_EXCEEDED".to_string());
+        }
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        if elapsed >= GIT_AGGREGATE_TIMEOUT_MS {
+            return Err("GIT_AGGREGATE_DEADLINE_EXCEEDED".to_string());
+        }
+        let remaining = GIT_AGGREGATE_TIMEOUT_MS - elapsed;
+        Ok(GIT_PROCESS_TIMEOUT_MS.min(remaining))
+    }
+}
+
+fn git_environment() -> IndexMap<String, String> {
+    let mut env = IndexMap::new();
+    for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(key.to_string(), val);
+        }
+    }
+    env.insert("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string());
+    env.insert("GIT_ATTR_NOSYSTEM".to_string(), "1".to_string());
+    env.insert("GIT_NO_REPLACE_OBJECTS".to_string(), "1".to_string());
+    env.insert("GIT_NO_LAZY_FETCH".to_string(), "1".to_string());
+    env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    env.insert("GCM_INTERACTIVE".to_string(), "Never".to_string());
+    env
+}
+
+pub async fn run_bounded_process_bytes(
+    executable: &str,
+    args: &[String],
+    cwd: &Path,
+    environment: &IndexMap<String, String>,
+    timeout_ms: u64,
+    maximum_output_bytes: usize,
+    stdin_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = Command::new(executable);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(environment.iter())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("GIT_PROCESS_START_FAILED:{e}"))?;
+    let mut stdout_reader = child
+        .stdout
+        .take()
+        .ok_or_else(|| "GIT_PROCESS_START_FAILED:stdout unavailable".to_string())?;
+    let mut stderr_reader = child
+        .stderr
+        .take()
+        .ok_or_else(|| "GIT_PROCESS_START_FAILED:stderr unavailable".to_string())?;
+    let mut stdin_writer = child
+        .stdin
+        .take()
+        .ok_or_else(|| "GIT_PROCESS_START_FAILED:stdin unavailable".to_string())?;
+
+    let stdin_owned = stdin_bytes.map(|b| b.to_vec());
+    let stdin_task = tokio::spawn(async move {
+        if let Some(bytes) = stdin_owned
+            && let Err(e) = stdin_writer.write_all(&bytes).await
+        {
+            return Err(format!("GIT_STDIN_WRITE_FAILED:{}", e.kind()));
+        }
+        let _ = stdin_writer.shutdown().await;
+        Ok::<(), String>(())
+    });
+
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 16_384];
+        loop {
+            match stdout_reader.read(&mut chunk).await {
+                Ok(0) => return Ok::<Vec<u8>, ()>(buf),
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > maximum_output_bytes {
+                        return Err(());
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return Ok(buf),
+            }
+        }
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8_192];
+        loop {
+            match stderr_reader.read(&mut chunk).await {
+                Ok(0) => return Ok::<Vec<u8>, ()>(buf),
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > IDENTITY_OUTPUT_LIMIT {
+                        return Err(());
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return Ok(buf),
+            }
+        }
+    });
+
+    let status = match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(format!("GIT_PROCESS_START_FAILED:{e}")),
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(GIT_PROCESS_TERMINATION_GRACE_MS),
+                child.wait(),
+            )
+            .await;
+            return Err("GIT_PROCESS_TIMEOUT".to_string());
+        }
+    };
+
+    if let Ok(Err(e)) = stdin_task.await {
+        return Err(e);
+    }
+
+    let stdout = match stdout_task.await {
+        Ok(Ok(b)) => b,
+        _ => return Err("GIT_OUTPUT_BUDGET_EXCEEDED".to_string()),
+    };
+    let stderr = match stderr_task.await {
+        Ok(Ok(b)) => b,
+        _ => return Err("GIT_OUTPUT_BUDGET_EXCEEDED".to_string()),
+    };
+
+    if status.code() != Some(0) {
+        let code_str = status
+            .code()
+            .map_or_else(|| "null".to_string(), |c| c.to_string());
+        let stderr_text = String::from_utf8_lossy(&stderr).trim().to_string();
+        return Err(format!("GIT_COMMAND_FAILED:{code_str}:none:{stderr_text}"));
+    }
+    Ok(stdout)
+}
+
+async fn run_git_bytes(
+    repository: &Path,
+    args: &[&str],
+    budget: &mut GitBudget,
+    maximum_output_bytes: usize,
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let timeout_ms = budget.claim()?;
+    let mut full_args = vec!["-C".to_string(), repository.to_string_lossy().into_owned()];
+    full_args.extend(args.iter().map(|s| (*s).to_string()));
+    run_bounded_process_bytes(
+        "git",
+        &full_args,
+        repository,
+        &git_environment(),
+        timeout_ms,
+        maximum_output_bytes,
+        stdin,
+    )
+    .await
+}
+
+async fn run_git_text(
+    repository: &Path,
+    args: &[&str],
+    budget: &mut GitBudget,
+    maximum_output_bytes: usize,
+    stdin: Option<&[u8]>,
+) -> Result<String, String> {
+    let bytes = run_git_bytes(repository, args, budget, maximum_output_bytes, stdin).await?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "GIT_OUTPUT_INVALID_UTF8".to_string())?;
+    Ok(text.trim().to_string())
+}
+
+fn one_line(value: String, code: &str) -> Result<String, String> {
+    if value.is_empty() || value.contains('\n') || value.contains('\r') {
+        return Err(code.to_string());
+    }
+    Ok(value)
+}
+
+async fn resolve_revision(
+    repository: &Path,
+    ref_name: &str,
+    role: &'static str,
+    object_format: &str,
+    budget: &mut GitBudget,
+) -> Result<ResolvedRevision, String> {
+    let commit_spec = format!("{ref_name}^{{commit}}");
+    let commit = run_git_text(
+        repository,
+        &["rev-parse", "--verify", "--end-of-options", &commit_spec],
+        budget,
+        IDENTITY_OUTPUT_LIMIT,
+        None,
+    )
+    .await
+    .and_then(|v| one_line(v, "GIT_REVISION_INVALID"))
+    .map_err(|_| "GIT_REVISION_INVALID".to_string())?;
+
+    let expected_len = if object_format == "sha256" { 64 } else { 40 };
+    if commit.len() != expected_len
+        || !commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("GIT_REVISION_INVALID".to_string());
+    }
+
+    let tree_spec = format!("{commit}^{{tree}}");
+    let tree = one_line(
+        run_git_text(
+            repository,
+            &["rev-parse", "--verify", "--end-of-options", &tree_spec],
+            budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_TREE_INVALID",
+    )?;
+    let raw = run_git_bytes(
+        repository,
+        &["ls-tree", "-rz", "--full-tree", &commit],
+        budget,
+        TREE_OUTPUT_LIMIT,
+        None,
+    )
+    .await?;
+    let entries = parse_tree(&raw, expected_len)?;
+    Ok(ResolvedRevision {
+        role,
+        commit,
+        tree,
+        entries,
+    })
+}
+
+async fn load_blobs(
+    repository: &Path,
+    revisions: &mut [ResolvedRevision],
+    budget: &mut GitBudget,
+) -> Result<(), String> {
+    let mut oids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for rev in revisions.iter() {
+        for entry in rev.entries.values() {
+            if seen.insert(entry.oid.clone()) {
+                oids.push(entry.oid.clone());
+            }
+        }
+    }
+    let mut input = oids.join("\n");
+    input.push('\n');
+    let metadata_text = run_git_text(
+        repository,
+        &[
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ],
+        budget,
+        TREE_OUTPUT_LIMIT,
+        Some(input.as_bytes()),
+    )
+    .await?;
+    let metadata: Vec<&str> = if metadata_text.is_empty() {
+        Vec::new()
+    } else {
+        metadata_text.split('\n').collect()
+    };
+    if metadata.len() != oids.len() {
+        return Err("GIT_BLOB_METADATA_INVALID".to_string());
+    }
+
+    let mut expected_sizes: HashMap<String, usize> = HashMap::new();
+    let mut ordered_sizes: Vec<f64> = Vec::with_capacity(oids.len());
+    let mut expected_payload_bytes = 0usize;
+    for (idx, line) in metadata.iter().enumerate() {
+        let parts: Vec<&str> = line.split(' ').collect();
+        if parts.len() != 3 || parts[1] != "blob" {
+            return Err("GIT_BLOB_METADATA_INVALID".to_string());
+        }
+        let expected_oid = oids
+            .get(idx)
+            .ok_or_else(|| "GIT_BLOB_METADATA_INVALID".to_string())?;
+        if parts[0] != expected_oid.as_str() {
+            return Err("GIT_BLOB_METADATA_INVALID".to_string());
+        }
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| "GIT_BLOB_METADATA_INVALID".to_string())?;
+        if size > MAXIMUM_BLOB_BYTES {
+            return Err("GIT_BLOB_BUDGET_EXCEEDED_BEFORE_CONTENT".to_string());
+        }
+        expected_payload_bytes = expected_payload_bytes.saturating_add(size);
+        if expected_payload_bytes > MAXIMUM_BATCH_BYTES {
+            return Err("GIT_BLOB_BATCH_BUDGET_EXCEEDED_BEFORE_CONTENT".to_string());
+        }
+        expected_sizes.insert(expected_oid.clone(), size);
+        ordered_sizes.push(size as f64);
+    }
+
+    let oid_len = oids.first().map_or(40, String::len) as f64;
+    let max_batch_output = batch_output_limit_for_testing(&ordered_sizes, oid_len)? as usize;
+    let raw = run_git_bytes(
+        repository,
+        &["cat-file", "--batch"],
+        budget,
+        max_batch_output,
+        Some(input.as_bytes()),
+    )
+    .await?;
+
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut offset = 0usize;
+    for expected_oid in &oids {
+        let Some(rel_nl) = raw[offset..].iter().position(|&b| b == b'\n') else {
+            return Err("GIT_BLOB_BATCH_TRUNCATED".to_string());
+        };
+        let nl = offset + rel_nl;
+        let header = std::str::from_utf8(&raw[offset..nl])
+            .map_err(|_| "GIT_BLOB_BATCH_INVALID".to_string())?;
+        let parts: Vec<&str> = header.split(' ').collect();
+        if parts.len() != 3 || parts[0] != expected_oid.as_str() || parts[1] != "blob" {
+            return Err("GIT_BLOB_BATCH_INVALID".to_string());
+        }
+        let size: usize = parts[2]
+            .parse()
+            .map_err(|_| "GIT_BLOB_BATCH_INVALID".to_string())?;
+        if expected_sizes.get(expected_oid) != Some(&size) {
+            return Err("GIT_BLOB_BATCH_INVALID".to_string());
+        }
+        let begin = nl + 1;
+        let end = begin.saturating_add(size);
+        if end >= raw.len() || raw[end] != b'\n' {
+            return Err("GIT_BLOB_BATCH_TRUNCATED".to_string());
+        }
+        blobs.insert(expected_oid.clone(), raw[begin..end].to_vec());
+        offset = end + 1;
+    }
+    if offset != raw.len() {
+        return Err("GIT_BLOB_BATCH_INVALID".to_string());
+    }
+
+    for rev in revisions.iter_mut() {
+        let mut total = 0usize;
+        for entry in rev.entries.values_mut() {
+            let bytes = blobs
+                .get(&entry.oid)
+                .ok_or_else(|| "GIT_BLOB_MISSING".to_string())?;
+            total = total.saturating_add(bytes.len());
+            entry.bytes = Some(bytes.clone());
+        }
+        if total > MAXIMUM_REPOSITORY_BYTES {
+            return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn require_utf8_entry(
+    entry: &GitTreeEntry,
+    maximum_bytes: usize,
+    code: &str,
+) -> Result<String, String> {
+    let bytes = entry.bytes.as_deref().ok_or_else(|| code.to_string())?;
+    if bytes.len() > maximum_bytes {
+        return Err(code.to_string());
+    }
+    decode_git_text(bytes, &format!("{code}_INVALID_UTF8"))
+}
+
+fn assert_package_boundary(revisions: &[ResolvedRevision]) -> Result<(), String> {
+    let mut identity_paths: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for rev in revisions {
+        for p in rev.entries.keys() {
+            let base = p.rsplit('/').next().unwrap_or(p);
+            if PACKAGE_IDENTITY_FILES.contains(&base) && seen.insert(p.clone()) {
+                identity_paths.push(p.clone());
+            }
+        }
+    }
+    for file in &identity_paths {
+        let first = revisions
+            .first()
+            .and_then(|r| r.entries.get(file))
+            .map(|e| e.oid.as_str());
+        if !revisions
+            .iter()
+            .all(|r| r.entries.get(file).map(|e| e.oid.as_str()) == first)
+        {
+            return Err("GIT_PACKAGE_IDENTITY_DRIFT_UNSUPPORTED".to_string());
+        }
+    }
+    for pkg_path in identity_paths
+        .iter()
+        .filter(|p| p.rsplit('/').next() == Some("package.json"))
+    {
+        let Some(pkg_entry) = revisions.first().and_then(|r| r.entries.get(pkg_path)) else {
+            continue;
+        };
+        let text = require_utf8_entry(pkg_entry, MAXIMUM_BLOB_BYTES, "GIT_PACKAGE_JSON_INVALID")?;
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|_| "GIT_PACKAGE_JSON_INVALID".to_string())?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| "GIT_PACKAGE_JSON_INVALID".to_string())?;
+        for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            if let Some(deps) = obj.get(key).and_then(Value::as_object)
+                && !deps.is_empty()
+            {
+                return Err("GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_topology(
+    revisions: &[ResolvedRevision],
+    selected_test: &str,
+    base_tests: &[String],
+) -> Result<(), String> {
+    let projections: Vec<Vec<&str>> = revisions
+        .iter()
+        .map(|rev| {
+            let mut paths: Vec<&str> = rev
+                .entries
+                .keys()
+                .map(String::as_str)
+                .filter(|&p| p != selected_test)
+                .collect();
+            paths.sort_unstable();
+            paths
+        })
+        .collect();
+    if let Some(first) = projections.first()
+        && !projections.iter().all(|p| p == first)
+    {
+        return Err("GIT_UNSUPPORTED_TOPOLOGY_DRIFT".to_string());
+    }
+    for base_test in base_tests {
+        let first = revisions
+            .first()
+            .and_then(|r| r.entries.get(base_test))
+            .map(|e| e.oid.as_str());
+        if first.is_none()
+            || !revisions
+                .iter()
+                .all(|r| r.entries.get(base_test).map(|e| e.oid.as_str()) == first)
+        {
+            return Err("GIT_BASE_TEST_DRIFT_UNSUPPORTED".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn re_image_ref() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^[a-z0-9][a-z0-9._/:@-]{0,511}@sha256:[a-f0-9]{64}$")
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn build_provenance(
+    revision: &ResolvedRevision,
+    object_format: &str,
+    reason: &str,
+) -> Result<String, String> {
+    let val = json!({
+        "format": "assertledger-git-regression/1",
+        "role": revision.role,
+        "commit": revision.commit,
+        "tree": revision.tree,
+        "objectFormat": object_format,
+        "projection": "SELECTED_TEST_REMOVED_FOR_CONTROLS",
+        "reason": reason,
+    });
+    let text = canonicalize(&val)?;
+    if text.len() > 1_024 {
+        return Err("GIT_REGRESSION_PROVENANCE_TOO_LARGE".to_string());
+    }
+    Ok(text)
+}
+
+fn changed_files(
+    base: &ResolvedRevision,
+    revision: &ResolvedRevision,
+    omitted: &HashSet<String>,
+) -> Result<Vec<Value>, String> {
+    let mut files = Vec::new();
+    let mut bytes = 0usize;
+    for (entry_path, entry) in &revision.entries {
+        if omitted.contains(&portable_path_key(entry_path)?) {
+            continue;
+        }
+        if base.entries.get(entry_path).map(|e| e.oid.as_str()) == Some(entry.oid.as_str()) {
+            continue;
+        }
+        let content = require_utf8_entry(
+            entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        bytes = bytes.saturating_add(content.len());
+        if bytes > MAXIMUM_OVERLAY_BYTES {
+            return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+        }
+        files.push(json!({ "path": entry_path, "content": content }));
+    }
+    Ok(files)
+}
+
+fn seal_manifest_artifact_value(mut manifest: Value) -> Result<Value, String> {
+    if let Some(obj) = manifest.as_object_mut() {
+        obj.shift_remove("artifactDigest");
+        let digest = sha256_canonical(&Value::Object(obj.clone()))?;
+        obj.insert("artifactDigest".to_string(), Value::String(digest));
+    }
+    Ok(manifest)
+}
+
+pub async fn qualify_git_regression(options: &GitRegressionOptions) -> Result<Value, String> {
+    qualify(options, "trusted-local").await
+}
+
+pub async fn qualify_git_regression_v2(options: &GitRegressionOptions) -> Result<Value, String> {
+    qualify(options, "container").await
+}
+
+async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, String> {
+    if mode == "trusted-local" && options.container.is_some() {
+        return Err("ISOLATION_MODE_CONFLICT".to_string());
+    }
+    if mode == "container" && options.allow_unsafe_execution {
+        return Err("ISOLATION_MODE_CONFLICT".to_string());
+    }
+    if mode == "trusted-local" && !options.allow_unsafe_execution {
+        return Err("GIT_REGRESSION_UNSAFE_EXECUTION_NOT_ALLOWED".to_string());
+    }
+
+    let container_cfg = if mode == "container" {
+        let cfg = options
+            .container
+            .as_ref()
+            .ok_or_else(|| "CONTAINER_IMAGE_REFERENCE_INVALID".to_string())?;
+        if !re_image_ref()?.is_match(&cfg.image) {
+            return Err("CONTAINER_IMAGE_REFERENCE_INVALID".to_string());
+        }
+        let cmd = match &cfg.runtime_command {
+            Some(c) => {
+                let arr = Value::Array(c.iter().map(|s| Value::String(s.clone())).collect());
+                Some(parse_container_runtime_command(&arr)?)
+            }
+            None => None,
+        };
+        let transport = match &cfg.transport {
+            Some(t) => Some(parse_container_transport(&Value::String(t.clone()))?),
+            None => None,
+        };
+        Some((cfg.image.clone(), cmd, transport))
+    } else {
+        None
+    };
+
+    let test = assert_safe_relative_path(&options.test, &[".".to_string()])?;
+    if !(test.ends_with(".cjs") || test.ends_with(".mjs") || test.ends_with(".js")) {
+        return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+    }
+    let mut base_tests = Vec::with_capacity(options.base_tests.len());
+    let mut base_keys = HashSet::new();
+    for bt in &options.base_tests {
+        let safe = assert_safe_relative_path(bt, &[".".to_string()])?;
+        let key = portable_path_key(&safe)?;
+        if !base_keys.insert(key) {
+            return Err("GIT_REGRESSION_BASE_TESTS_INVALID".to_string());
+        }
+        base_tests.push(safe);
+    }
+    let test_key = portable_path_key(&test)?;
+    if base_tests.is_empty() || base_keys.contains(&test_key) {
+        return Err("GIT_REGRESSION_BASE_TESTS_INVALID".to_string());
+    }
+    let out = assert_safe_relative_path(&options.out, &[".".to_string()])?;
+    for seg in out.split('/') {
+        if portable_path_key(seg)? == ".git" {
+            return Err("GIT_REGRESSION_OUTPUT_METADATA_FORBIDDEN".to_string());
+        }
+    }
+    if options.neutral_reason.trim().is_empty()
+        || options.neutral_reason.encode_utf16().count() > 256
+        || options
+            .neutral_reason
+            .chars()
+            .any(|c| (c as u32) < 32 || ((c as u32) >= 127 && (c as u32) <= 159))
+    {
+        return Err("GIT_REGRESSION_NEUTRAL_REASON_INVALID".to_string());
+    }
+
+    let repository = match node_realpath(Path::new(&options.repository)) {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let requested = Path::new(&options.repository);
+            let resolved = if requested.is_absolute() {
+                requested.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(requested))
+                    .unwrap_or_else(|_| requested.to_path_buf())
+            };
+            return Err(format!(
+                "ENOENT: no such file or directory, realpath '{}'",
+                resolved.display()
+            ));
+        }
+        Err(_) => return Err("GIT_REPOSITORY_INVALID".to_string()),
+    };
+    if !std::fs::metadata(&repository)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err("GIT_REPOSITORY_INVALID".to_string());
+    }
+
+    let mut budget = GitBudget::new();
+    let top_raw = one_line(
+        run_git_text(
+            &repository,
+            &["rev-parse", "--show-toplevel"],
+            &mut budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_REPOSITORY_INVALID",
+    )?;
+    let top_level =
+        node_realpath(Path::new(&top_raw)).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
+    if top_level != repository {
+        return Err("GIT_REPOSITORY_ROOT_REQUIRED".to_string());
+    }
+    let object_format = one_line(
+        run_git_text(
+            &repository,
+            &["rev-parse", "--show-object-format"],
+            &mut budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_OBJECT_FORMAT_INVALID",
+    )?;
+    if object_format != "sha1" && object_format != "sha256" {
+        return Err("GIT_OBJECT_FORMAT_INVALID".to_string());
+    }
+
+    let after_ref = options.after.as_deref().unwrap_or("HEAD");
+    let reference = resolve_revision(
+        &repository,
+        after_ref,
+        "reference",
+        &object_format,
+        &mut budget,
+    )
+    .await?;
+    let target = resolve_revision(
+        &repository,
+        &options.before,
+        "target",
+        &object_format,
+        &mut budget,
+    )
+    .await?;
+    let neutral = resolve_revision(
+        &repository,
+        &options.neutral,
+        "neutral",
+        &object_format,
+        &mut budget,
+    )
+    .await?;
+    if target.tree == reference.tree {
+        return Err("GIT_BEFORE_AFTER_IDENTICAL".to_string());
+    }
+    if run_git_text(
+        &repository,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            &target.commit,
+            &reference.commit,
+        ],
+        &mut budget,
+        IDENTITY_OUTPUT_LIMIT,
+        None,
+    )
+    .await
+    .is_err()
+    {
+        return Err("GIT_BEFORE_NOT_ANCESTOR_OF_AFTER".to_string());
+    }
+
+    let mut revisions = vec![reference, target, neutral];
+    load_blobs(&repository, &mut revisions, &mut budget).await?;
+    validate_topology(&revisions, &test, &base_tests)?;
+    assert_package_boundary(&revisions)?;
+
+    let reference = &revisions[0];
+    let target = &revisions[1];
+    let neutral = &revisions[2];
+    let candidate_entry = reference
+        .entries
+        .get(&test)
+        .ok_or_else(|| "GIT_REGRESSION_TEST_MISSING_AT_AFTER".to_string())?;
+    let candidate_content = require_utf8_entry(
+        candidate_entry,
+        MAXIMUM_CANDIDATE_BYTES,
+        "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
+    )?;
+
+    let out_target = repository.join(&out);
+    if std::fs::symlink_metadata(&out_target).is_ok() {
+        return Err("GIT_REGRESSION_OUTPUT_EXISTS".to_string());
+    }
+    if let Some(parent) = out_target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir(&out_target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "GIT_REGRESSION_OUTPUT_EXISTS".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+
+    let mut omitted = HashSet::new();
+    omitted.insert(portable_path_key(&test)?);
+    for bt in &base_tests {
+        omitted.insert(portable_path_key(bt)?);
+    }
+
+    let seq = GIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_root = std::env::temp_dir().join(format!(
+        "assertledger-git-regression-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&temp_root).map_err(|e| e.to_string())?;
+    let snapshot = temp_root.join("repository");
+    std::fs::create_dir(&snapshot).map_err(|e| e.to_string())?;
+
+    let result = async {
+        let mut total_written = 0usize;
+        for entry in reference.entries.values() {
+            if entry.path == test {
+                continue;
+            }
+            let bytes = entry
+                .bytes
+                .as_deref()
+                .ok_or_else(|| "GIT_BLOB_MISSING".to_string())?;
+            total_written = total_written.saturating_add(bytes.len());
+            if total_written > MAXIMUM_REPOSITORY_BYTES {
+                return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+            }
+            let file_path = snapshot.join(&entry.path);
+            if let Some(parent) = file_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file_path)
+                .map_err(|e| e.to_string())?;
+            f.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+
+        let is_container = container_cfg.is_some();
+        let limits = ContainerLimits::default();
+        let request = json!({
+            "schemaVersion": if is_container { "2.0.0" } else { "1.0.0" },
+            "repository": {
+                "root": snapshot.to_string_lossy(),
+                "exclude": ["node_modules", ".git", ".testforge"],
+            },
+            "adapter": {
+                "kind": "node-test",
+                "executable": "node",
+                "baseTestFiles": base_tests,
+            },
+            "isolation": if let Some((ref img, _, _)) = container_cfg {
+                json!({
+                    "kind": "container",
+                    "image": img,
+                    "environment": [],
+                    "limits": limits,
+                })
+            } else {
+                json!({
+                    "kind": "trusted-local",
+                    "acknowledgedUnsafeExecution": true,
+                    "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"],
+                })
+            },
+            "candidateRoots": [test],
+            "budgets": {
+                "maximumCandidates": 1,
+                "maximumWorlds": 3,
+                "maximumExecutions": 12,
+                "maximumRepositoryFiles": MAXIMUM_REPOSITORY_FILES,
+                "maximumRepositoryBytes": MAXIMUM_REPOSITORY_BYTES,
+                "maximumWorldOverlayBytes": MAXIMUM_OVERLAY_BYTES,
+                "maximumCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
+                "maximumTotalCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
+                "timeoutMsPerExecution": if is_container { 30_000 } else { 5_000 },
+                "maximumOutputBytes": 65_536,
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 2,
+                "minimumTargetWeightPermille": 1_000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"],
+            },
+            "worlds": [
+                {
+                    "id": "fixed",
+                    "kind": "REFERENCE",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": build_provenance(reference, &object_format, "fixed revision with selected test removed for controls")?,
+                    "files": [],
+                },
+                {
+                    "id": "known-bug",
+                    "kind": "TARGET",
+                    "required": true,
+                    "weight": 1,
+                    "provenance": build_provenance(target, &object_format, "known bug revision projected onto the fixed snapshot")?,
+                    "files": changed_files(reference, target, &omitted)?,
+                },
+                {
+                    "id": "neutral",
+                    "kind": "NEUTRAL",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": build_provenance(neutral, &object_format, &options.neutral_reason)?,
+                    "files": changed_files(reference, neutral, &omitted)?,
+                },
+            ],
+            "candidates": [
+                {
+                    "id": "git-regression-candidate",
+                    "files": [{ "path": test, "content": candidate_content }],
+                },
+            ],
+        });
+
+        let (rt_cmd, rt_transport) = match container_cfg {
+            Some((_, cmd, tr)) => (cmd, tr),
+            None => (None, None),
+        };
+        let forbidden = vec![
+            repository.to_string_lossy().into_owned(),
+            out_target.to_string_lossy().into_owned(),
+        ];
+        let verify_opts = VerifyCampaignOptions {
+            container_runtime_command: rt_cmd,
+            container_transport: rt_transport,
+        };
+        let mut source_manifest =
+            with_runtime_trace(&forbidden, || verify_campaign(request.clone(), &verify_opts))
+                .await?;
+
+        let observations = source_manifest
+            .get("observations")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "GIT_BASE_TESTS_NOT_DISCOVERED".to_string())?;
+        for wid in ["fixed", "known-bug", "neutral"] {
+            let matching: Vec<&Value> = observations
+                .iter()
+                .filter(|o| {
+                    o.get("candidateId").is_some_and(Value::is_null)
+                        && o.get("worldId").and_then(Value::as_str) == Some(wid)
+                })
+                .collect();
+            if matching.len() != 2
+                || matching.iter().any(|o| {
+                    o.get("outcome").and_then(Value::as_str) != Some("PASS")
+                        || o.get("testsDiscovered").and_then(Value::as_u64).unwrap_or(0) < 1
+                        || !matches!(o.get("attempt").and_then(Value::as_u64), Some(1 | 2))
+                })
+            {
+                return Err("GIT_BASE_TESTS_NOT_DISCOVERED".to_string());
+            }
+        }
+
+        if let Some(lims) = source_manifest
+            .get_mut("limitations")
+            .and_then(Value::as_array_mut)
+        {
+            lims.push(Value::String(
+                "Git regression qualification covers committed revisions only; dirty checkout content is ignored.".to_string(),
+            ));
+            lims.push(Value::String(
+                "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies.".to_string(),
+            ));
+            lims.push(Value::String(if neutral.tree == reference.tree {
+                "The neutral control repeats the fixed tree and provides no independent robustness evidence.".to_string()
+            } else {
+                "The operator supplied the neutral revision and reason; AssertLedger does not infer its independence.".to_string()
+            }));
+            lims.push(Value::String(
+                "Manifest integrity binds recorded Git provenance but replay does not independently authenticate Git objects or execution.".to_string(),
+            ));
+        }
+
+        let sealed = seal_manifest_artifact_value(source_manifest)?;
+        let summary_text = render_git_regression_summary(&sealed, options)?;
+
+        let req_text = format!("{}\n", canonicalize(&request)?);
+        let manifest_text = format!("{}\n", canonicalize(&sealed)?);
+        std::fs::write(out_target.join("executed-request.json"), req_text)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(out_target.join("summary.md"), summary_text).map_err(|e| e.to_string())?;
+        let pending = out_target.join(format!(".manifest-{seq}.tmp"));
+        std::fs::write(&pending, manifest_text).map_err(|e| e.to_string())?;
+        std::fs::rename(&pending, out_target.join("manifest.json")).map_err(|e| e.to_string())?;
+        Ok::<Value, String>(sealed)
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&temp_root);
+    if result.is_err() {
+        let _ = std::fs::remove_dir(&out_target);
+    }
+    result
+}

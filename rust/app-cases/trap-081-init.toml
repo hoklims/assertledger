@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["init", "héllo wörld", "--dry-run"]
+status.code = 4
+fs.sandbox = true
+fs.base = "trap-081-init.in"

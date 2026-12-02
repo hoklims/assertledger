@@ -1,0 +1,47 @@
+[
+  {
+    "expected": "string",
+    "code": "invalid_type",
+    "path": [
+      "root"
+    ],
+    "message": "Invalid input: expected string, received undefined"
+  },
+  {
+    "expected": "object",
+    "code": "invalid_type",
+    "path": [
+      "plan"
+    ],
+    "message": "Invalid input: expected object, received undefined"
+  },
+  {
+    "expected": "string",
+    "code": "invalid_type",
+    "path": [
+      "planDigest"
+    ],
+    "message": "Invalid input: expected string, received undefined"
+  },
+  {
+    "expected": "object",
+    "code": "invalid_type",
+    "path": [
+      "candidate"
+    ],
+    "message": "Invalid input: expected object, received undefined"
+  },
+  {
+    "code": "unrecognized_keys",
+    "keys": [
+      "2",
+      "10",
+      "zebra",
+      "apple",
+      "é",
+      "Apple"
+    ],
+    "path": [],
+    "message": "Unrecognized keys: \"2\", \"10\", \"zebra\", \"apple\", \"é\", \"Apple\""
+  }
+]

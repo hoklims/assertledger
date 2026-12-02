@@ -1,0 +1,5 @@
+bin.name = "cli"
+args = ["init", "👍🏽 thumbs", "--dry-run"]
+status.code = 4
+fs.sandbox = true
+fs.base = "trap-232-init.in"
