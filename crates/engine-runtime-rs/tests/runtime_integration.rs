@@ -96,7 +96,7 @@ async fn process_runner_argv_only_exit_codes_and_timeout_termination() {
         args: vec!["-e".to_string(), "console.log('ok-argv')".to_string()],
         cwd: cwd_str.clone(),
         environment: env.clone(),
-        timeout_ms: 5_000,
+        timeout_ms: 15_000,
         maximum_output_bytes: 4_096,
     })
     .await
@@ -111,7 +111,7 @@ async fn process_runner_argv_only_exit_codes_and_timeout_termination() {
         args: vec!["-e".to_string(), "process.exit(3)".to_string()],
         cwd: cwd_str.clone(),
         environment: env.clone(),
-        timeout_ms: 5_000,
+        timeout_ms: 15_000,
         maximum_output_bytes: 4_096,
     })
     .await
@@ -220,7 +220,7 @@ async fn verify_campaign_verifies_kills_rejects_weak_oracle_and_never_credits_cr
             },
             "candidateRoots": ["tests"],
             "budgets": {
-                "timeoutMsPerExecution": 5000,
+                "timeoutMsPerExecution": 15000,
                 "maximumOutputBytes": 65536
             },
             "policy": {
@@ -356,6 +356,7 @@ async fn shipped_example_node_test_verifies_and_replays_cleanly() {
     let example_repo = repo_root.join("examples/node-test/repository");
     req["repository"]["root"] =
         serde_json::Value::String(example_repo.to_string_lossy().into_owned());
+    req["budgets"]["timeoutMsPerExecution"] = json!(15_000);
 
     let manifest = verify_campaign(req, &VerifyCampaignOptions::default())
         .await

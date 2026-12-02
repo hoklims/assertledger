@@ -77,7 +77,7 @@ pub async fn doctor_repository_runtime(
                 args: vec!["--version".to_string()],
                 cwd: root_str.clone(),
                 environment: env_for_ver,
-                timeout_ms: 5_000,
+                timeout_ms: 15_000,
                 maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
             })
             .await?;
@@ -97,7 +97,7 @@ pub async fn doctor_repository_runtime(
                 ],
                 cwd: root_str.clone(),
                 environment: env_for_dep,
-                timeout_ms: 5_000,
+                timeout_ms: 15_000,
                 maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
             })
             .await?;
@@ -126,7 +126,7 @@ pub async fn doctor_repository_runtime(
                 "node",
                 NODE_TEST_REPORTER_SOURCE,
                 &env_for_pre,
-                5_000,
+                15_000,
                 CONTROLLED_REPORT_MAXIMUM_BYTES,
             )
             .await?;

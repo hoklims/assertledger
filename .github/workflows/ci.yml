@@ -31,7 +31,13 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace tests
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v node > /dev/null 2>&1; then
+            node --version
+          fi
+          cargo test --workspace -- --test-threads=2
       - name: Build release binary
         run: cargo build --release --bin assertledger
       - name: Smoke-test release binary and MCP stdio handshake
