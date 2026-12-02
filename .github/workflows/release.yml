@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            ext: ""
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            ext: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            ext: ".exe"
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }} --bin assertledger
+      - name: Verify compiled binary
+        shell: bash
+        run: "./target/${{ matrix.target }}/release/assertledger${{ matrix.ext }} version"
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          ARCHIVE="${{ matrix.archive }}"
+          EXT="${{ matrix.ext }}"
+          BIN="target/${TARGET}/release/assertledger${EXT}"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION="$("${BIN}" version | awk '{print $2}' | tr -d '\r')"
+            RELEASE_TAG="v${VERSION}"
+          fi
+
+          ARCHIVE_BASE="assertledger-${RELEASE_TAG}-${TARGET}"
+          STAGE_DIR="dist-stage/${ARCHIVE_BASE}"
+          rm -rf dist-stage release-assets
+          mkdir -p "${STAGE_DIR}" release-assets
+
+          cp "${BIN}" "${STAGE_DIR}/assertledger${EXT}"
+          cp LICENSE README.md "${STAGE_DIR}/"
+
+          if [[ "${ARCHIVE}" == "tar.gz" ]]; then
+            chmod +x "${STAGE_DIR}/assertledger"
+            ln -s "assertledger" "${STAGE_DIR}/testforge"
+            tar -C dist-stage -czf "release-assets/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
+          else
+            cp "${STAGE_DIR}/assertledger.exe" "${STAGE_DIR}/testforge.exe"
+            pwsh -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}' -DestinationPath 'release-assets/${ARCHIVE_BASE}.zip' -Force"
+          fi
+
+          ls -la release-assets/
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C ls -1 assertledger-*.tar.gz assertledger-*.zip | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release upload "${TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            PRERELEASE_FLAG=()
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE_FLAG=(--prerelease)
+            fi
+            gh release create "${TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "AssertLedger ${TAG}" \
+              --generate-notes \
+              "${PRERELEASE_FLAG[@]}"
+          fi

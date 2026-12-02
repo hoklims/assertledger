@@ -20,28 +20,36 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 11.1.2
-          run_install: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --bin assertledger
       # The page publishes the manifest of the repository's own bundled example and the replay of
       # that manifest. `verify` exits non-zero unless the example's campaign is VERIFIED and
       # `replay` exits non-zero unless every rail holds, so a change that alters the example's
       # verdict or breaks its replay blocks the deploy. This workflow neither runs the test suite
       # nor waits for ci.yml.
       - name: Record the bundled example as the site's evidence
+        shell: bash
         run: |
+          set -euo pipefail
+          COMMIT="$(git rev-parse HEAD)"
+          if [[ -z "$(git status --porcelain)" ]]; then
+            WORKTREE="CLEAN"
+          else
+            WORKTREE="DIRTY"
+          fi
           mkdir -p site/evidence
-          node dist/cli.js verify examples/node-test/request.json --allow-unsafe-execution --json > site/evidence/manifest.json
-          node dist/cli.js replay site/evidence/manifest.json --json > site/evidence/replay.json
-          cp dist/build-info.json site/evidence/build-info.json
-          node -e 'console.log(JSON.stringify({ version: require("./package.json").version }))' > site/evidence/version.json
+          ./target/release/assertledger verify examples/node-test/request.json --allow-unsafe-execution --json > site/evidence/manifest.json
+          ./target/release/assertledger replay site/evidence/manifest.json --json > site/evidence/replay.json
+          jq -n --arg commit "${COMMIT}" --arg worktree "${WORKTREE}" \
+            '{ sourceRevision: { status: "RECORDED", commit: $commit, worktree: $worktree } }' \
+            > site/evidence/build-info.json
+          ./target/release/assertledger provider | jq '{ version: .provider.version }' > site/evidence/version.json
+          jq -e '.sourceRevision.commit | test("^[0-9a-f]{40}$")' site/evidence/build-info.json > /dev/null
+          jq -e '.version | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")' site/evidence/version.json > /dev/null
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site

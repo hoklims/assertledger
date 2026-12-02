@@ -1,0 +1,1200 @@
+//! Core static AssertLedger engine (`src/engine/index.ts`):
+//! repository analysis, static `doctor`/`init`/`audit`, and benchmark cache keys.
+//!
+//! Live process-spawning runners (`verify_campaign`, `doctor_repository_runtime`) live in
+//! `engine-runtime-rs` per ADR-009.
+//!
+//! Safety invariants (AGENTS.md / ADR-006):
+//! - Static `analyze`, `audit`, `doctor`, and `init` (dry-run) NEVER execute target tests
+//!   or write files.
+
+#![forbid(unsafe_code)]
+
+use crate::common::{
+    compare_ordinal, node_realpath, portable_path_key, sha256_canonical, sha256_str,
+};
+use crate::js;
+use crate::js_tokens::{SyntaxKind, scan_javascript_tokens};
+use crate::test_closure::{
+    TestClosureInput, UnboundedClosureEdge, compute_test_closure, init_javascript_module_specifiers,
+};
+use indexmap::IndexMap;
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const DEFAULT_EXCLUDES: &[&str] = &[".git", ".testforge", "node_modules"];
+const INIT_CONFIG_FILE: &str = "assertledger.config.json";
+const INIT_LOCK_FILE: &str = "assertledger.lock.json";
+static ENGINE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ---- BENCHMARK CACHE KEY (bridged export) ----
+
+fn pad_start_utf16(value: &str, target_len: usize, pad_char: char) -> String {
+    let current_len = value.encode_utf16().count();
+    if current_len >= target_len {
+        return value.to_string();
+    }
+    let missing = target_len - current_len;
+    let mut out = String::with_capacity(value.len() + missing);
+    for _ in 0..missing {
+        out.push(pad_char);
+    }
+    out.push_str(value);
+    out
+}
+
+/// Port of `benchmarkCacheDirectoryKey(_candidateId, candidateOrdinal, regime, runOrdinal)`
+/// (`src/engine/index.ts:7680`).
+pub fn benchmark_cache_directory_key(
+    _candidate_id: &str,
+    candidate_ordinal: f64,
+    regime: &str,
+    run_ordinal: f64,
+) -> String {
+    let cand_str = js::number_to_string(candidate_ordinal);
+    let subject = format!("subject-{}", pad_start_utf16(&cand_str, 6, '0'));
+    if regime == "COLD" {
+        let run_str = js::number_to_string(run_ordinal);
+        format!("{subject}-cold-{}", pad_start_utf16(&run_str, 6, '0'))
+    } else {
+        format!("{subject}-warm")
+    }
+}
+
+// ---- REPOSITORY INVENTORY & LINK ASSESSMENT ----
+
+#[derive(Debug, Clone)]
+pub struct RepositoryInventory {
+    pub files: Vec<String>,
+    pub directories: Vec<String>,
+    pub links: Vec<String>,
+    pub total_bytes: u64,
+}
+
+pub fn effective_excludes(request_excludes: &[String]) -> Result<HashSet<String>, String> {
+    let mut out = HashSet::new();
+    for item in DEFAULT_EXCLUDES {
+        out.insert(portable_path_key(item)?);
+    }
+    for item in request_excludes {
+        out.insert(portable_path_key(item)?);
+    }
+    Ok(out)
+}
+
+fn compare_portable_paths(left: &str, right: &str) -> std::cmp::Ordering {
+    let lk = portable_path_key(left).unwrap_or_else(|_| left.to_string());
+    let rk = portable_path_key(right).unwrap_or_else(|_| right.to_string());
+    compare_ordinal(&lk, &rk)
+}
+
+pub fn walk_files(
+    root: &Path,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    filter: Option<&dyn Fn(&str) -> bool>,
+) -> Result<RepositoryInventory, String> {
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    let mut links = Vec::new();
+    let mut spellings: HashMap<String, String> = HashMap::new();
+    let mut total_bytes = 0u64;
+
+    walk_visit(
+        root,
+        "",
+        excludes,
+        collect_links,
+        filter,
+        &mut files,
+        &mut directories,
+        &mut links,
+        &mut spellings,
+        &mut total_bytes,
+    )?;
+
+    files.sort_by(|a, b| compare_portable_paths(a, b));
+    directories.sort_by(|a, b| compare_portable_paths(a, b));
+    links.sort_by(|a, b| compare_portable_paths(a, b));
+    Ok(RepositoryInventory {
+        files,
+        directories,
+        links,
+        total_bytes,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_visit(
+    root: &Path,
+    rel_dir: &str,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    filter: Option<&dyn Fn(&str) -> bool>,
+    files: &mut Vec<String>,
+    directories: &mut Vec<String>,
+    links: &mut Vec<String>,
+    spellings: &mut HashMap<String, String>,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let dir = if rel_dir.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel_dir)
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort_by(|a, b| compare_ordinal(a, b));
+
+    for name in names {
+        let relative = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        if let Some(f) = filter
+            && !f(&relative)
+        {
+            continue;
+        }
+        if let Ok(entry_key) = portable_path_key(&name)
+            && excludes.contains(&entry_key)
+        {
+            continue;
+        }
+        let full = root.join(&relative);
+        let meta = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+        let key = portable_path_key(&relative)?;
+        if let Some(existing) = spellings.get(&key)
+            && existing != &relative
+        {
+            return Err("PORTABLE_PATH_COLLISION".to_string());
+        }
+        spellings.insert(key, relative.clone());
+
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            if !collect_links {
+                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+            }
+            links.push(relative);
+            continue;
+        }
+        if ft.is_dir() {
+            directories.push(relative.clone());
+            walk_visit(
+                root,
+                &relative,
+                excludes,
+                collect_links,
+                filter,
+                files,
+                directories,
+                links,
+                spellings,
+                total_bytes,
+            )?;
+        } else if ft.is_file() {
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            files.push(relative);
+        }
+    }
+    Ok(())
+}
+
+pub fn repository_inventory_digest(root: &Path, files: &[String]) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    for file in files {
+        let content = std::fs::read(root.join(file)).map_err(|e| e.to_string())?;
+        hasher.update(format!("{file}\0{}\0", content.len()).as_bytes());
+        hasher.update(&content);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::from("sha256:");
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct RepositoryLinkAssessment {
+    pub links: Vec<String>,
+    pub refused: Option<(String, String)>,
+    pub omitted: Vec<String>,
+    pub unbounded: Vec<UnboundedClosureEdge>,
+}
+
+fn link_escapes_root(root: &Path, relative: &str) -> bool {
+    let link_path = root.join(relative);
+    let target = match node_realpath(&link_path) {
+        Ok(p) => p,
+        Err(_) => match std::fs::read_link(&link_path) {
+            Ok(raw) => {
+                let parent = link_path.parent().unwrap_or(root);
+                if raw.is_absolute() {
+                    raw
+                } else {
+                    parent.join(raw)
+                }
+            }
+            Err(_) => return true,
+        },
+    };
+    !target.starts_with(root)
+}
+
+pub fn assess_repository_links(
+    root: &Path,
+    files: &[String],
+    links: &[String],
+    roots: Option<&[String]>,
+    strict_unbounded: bool,
+) -> Result<RepositoryLinkAssessment, String> {
+    let mut assessment = RepositoryLinkAssessment {
+        links: links.to_vec(),
+        refused: None,
+        omitted: Vec::new(),
+        unbounded: Vec::new(),
+    };
+    if links.is_empty() {
+        return Ok(assessment);
+    }
+    for link in links {
+        if link_escapes_root(root, link) {
+            assessment.refused = Some((link.clone(), "REPOSITORY_LINK_ESCAPES_ROOT".to_string()));
+            return Ok(assessment);
+        }
+    }
+    let Some(closure_roots) = roots else {
+        assessment.refused = Some((links[0].clone(), "TEST_CLOSURE_UNSUPPORTED".to_string()));
+        return Ok(assessment);
+    };
+    let input = TestClosureInput {
+        files: files.to_vec(),
+        links: links.to_vec(),
+        roots: closure_roots.to_vec(),
+        link_targets: None,
+        runner_modules: None,
+        directories: None,
+    };
+    let closure = compute_test_closure(&input, |rel| {
+        let text = std::fs::read_to_string(root.join(rel)).map_err(|e| e.to_string())?;
+        Ok(vec![text])
+    })?;
+    assessment.unbounded = closure.unbounded;
+    if let Some(linked) = closure.links.first() {
+        assessment.refused = Some((
+            linked.clone(),
+            "REPOSITORY_LINK_IN_TEST_CLOSURE".to_string(),
+        ));
+        return Ok(assessment);
+    }
+    if strict_unbounded && !assessment.unbounded.is_empty() {
+        assessment.refused = Some((links[0].clone(), "TEST_CLOSURE_UNBOUNDED".to_string()));
+        return Ok(assessment);
+    }
+    assessment.omitted = links.to_vec();
+    Ok(assessment)
+}
+
+// ---- STATIC REPOSITORY ANALYSIS (`analyzeRepository`) ----
+
+fn language_for_file(file: &str) -> Option<&'static str> {
+    let ext = Path::new(file)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    match ext.as_str() {
+        "js" | "cjs" | "mjs" => Some("JavaScript"),
+        "ts" | "cts" | "mts" => Some("TypeScript"),
+        "py" => Some("Python"),
+        "go" => Some("Go"),
+        "rs" => Some("Rust"),
+        "java" => Some("Java"),
+        _ => None,
+    }
+}
+
+fn detect_framework_evidence(file: &str, text: &str, frameworks: &mut BTreeSet<String>) {
+    let lower = file.to_ascii_lowercase();
+    if lower == "package.json" || lower.ends_with("/package.json") {
+        if let Ok(parsed) = serde_json::from_str::<Value>(text)
+            && let Some(obj) = parsed.as_object()
+        {
+            for section in [
+                "dependencies",
+                "devDependencies",
+                "peerDependencies",
+                "optionalDependencies",
+            ] {
+                if let Some(deps) = obj.get(section).and_then(Value::as_object) {
+                    if deps.contains_key("vitest") {
+                        frameworks.insert("vitest".to_string());
+                    }
+                    if deps.contains_key("jest") || deps.contains_key("@jest/globals") {
+                        frameworks.insert("jest".to_string());
+                    }
+                }
+            }
+            if let Some(test_script) = obj
+                .get("scripts")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("test"))
+                .and_then(Value::as_str)
+            {
+                if test_script.contains("node --test") {
+                    frameworks.insert("node:test".to_string());
+                }
+                if test_script.contains("bun test") {
+                    frameworks.insert("bun:test".to_string());
+                }
+                if test_script.contains("vitest") {
+                    frameworks.insert("vitest".to_string());
+                }
+                if test_script.contains("jest") {
+                    frameworks.insert("jest".to_string());
+                }
+            }
+        }
+        return;
+    }
+
+    if is_audit_javascript(file)
+        && let Ok(specifiers) = init_javascript_module_specifiers(text, file)
+    {
+        for spec in specifiers {
+            match spec.as_str() {
+                "node:test" => {
+                    frameworks.insert("node:test".to_string());
+                }
+                "bun:test" => {
+                    frameworks.insert("bun:test".to_string());
+                }
+                "vitest" => {
+                    frameworks.insert("vitest".to_string());
+                }
+                "@jest/globals" => {
+                    frameworks.insert("jest".to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    if lower.ends_with(".py") && (text.contains("import pytest") || text.contains("from pytest")) {
+        frameworks.insert("pytest".to_string());
+    }
+}
+
+/// Port of `analyzeRepository(rootInput, options)` (`src/engine/index.ts:3983`).
+/// Static only: never executes target tests or writes files.
+pub async fn analyze_repository(
+    root_input: &str,
+    excludes: Option<&[String]>,
+) -> Result<Value, String> {
+    let root = node_realpath(Path::new(root_input)).map_err(|e| e.to_string())?;
+    if !std::fs::metadata(&root)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+    let declared = excludes.unwrap_or(&[]);
+    let eff = effective_excludes(declared)?;
+    let inv = walk_files(&root, &eff, false, None)?;
+    analyze_repository_files(&root, &inv.files)
+}
+
+fn analyze_repository_files(root: &Path, files: &[String]) -> Result<Value, String> {
+    let mut hasher = Sha256::new();
+    let mut lang_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut frameworks: BTreeSet<String> = BTreeSet::new();
+
+    for file in files {
+        let content = std::fs::read(root.join(file)).map_err(|e| e.to_string())?;
+        hasher.update(format!("{file}\0{}\0", content.len()).as_bytes());
+        hasher.update(&content);
+        if let Some(lang) = language_for_file(file) {
+            *lang_counts.entry(lang.to_string()).or_insert(0) += 1;
+        }
+        let text = String::from_utf8_lossy(&content);
+        detect_framework_evidence(file, &text, &mut frameworks);
+    }
+
+    let digest_bytes = hasher.finalize();
+    let mut repo_digest = String::from("sha256:");
+    for b in digest_bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut repo_digest, "{b:02x}");
+    }
+
+    let languages: Vec<Value> = lang_counts
+        .into_iter()
+        .map(|(name, count)| json!({ "name": name, "files": count }))
+        .collect();
+    let detected: Vec<Value> = frameworks.into_iter().map(Value::String).collect();
+
+    Ok(json!({
+        "root": root.to_string_lossy(),
+        "fileCount": files.len(),
+        "files": files,
+        "languages": languages,
+        "detectedTestFrameworks": detected,
+        "repositoryDigest": repo_digest,
+        "capabilities": {
+            "canExecuteCandidates": true,
+            "supportedAdapters": ["node-test", "testforge-command"],
+            "isolationLevels": ["UNSANDBOXED"],
+        },
+    }))
+}
+
+// ---- STATIC REPOSITORY AUDIT (`auditRepository` & `auditAst`) ----
+
+fn is_audit_javascript(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
+    )
+}
+
+fn is_audit_test(file: &str) -> bool {
+    let segs: Vec<&str> = file.split('/').collect();
+    if segs
+        .iter()
+        .any(|&s| s == "test" || s == "tests" || s == "__tests__")
+    {
+        return true;
+    }
+    let base = segs.last().copied().unwrap_or("");
+    let lower = base.to_ascii_lowercase();
+    for suffix in [
+        ".test.js",
+        ".test.cjs",
+        ".test.mjs",
+        ".test.jsx",
+        ".test.ts",
+        ".test.cts",
+        ".test.mts",
+        ".test.tsx",
+        ".spec.js",
+        ".spec.cjs",
+        ".spec.mjs",
+        ".spec.jsx",
+        ".spec.ts",
+        ".spec.cts",
+        ".spec.mts",
+        ".spec.tsx",
+    ] {
+        if lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditAstResult {
+    pub decision_points: usize,
+    pub exports: Vec<String>,
+    pub identifiers: HashSet<String>,
+    pub weak: BTreeMap<String, usize>,
+}
+
+fn re_export_decl() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\bexport\s+(?:declare\s+)?(?:async\s+)?(?:const|let|var|function|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)")
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn re_export_braces() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bexport\s*\{([^}]*)\}").map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn re_export_default() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bexport\s+default\b").map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn re_ident_ascii() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^[A-Za-z_$][\w$]*$").map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn re_weak_truthiness() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\bassert(?:\s*\.\s*ok)?|\bexpect\s*\([^;]*?\)\s*\.\s*(?:toBeTruthy|toBeFalsy))\s*\(")
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn re_weak_non_throw() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\bassert\s*\.\s*doesNotThrow\s*\(|\bexpect\s*\([^;]*?\)\s*\.\s*not\s*\.\s*toThrow\s*\()")
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn re_weak_definedness() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\bexpect\s*\([^;]*?\)\s*\.\s*toBeDefined\s*\(").map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn re_weak_type() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?:\bassert\s*\.\s*(?:equal|strictEqual)\s*\(\s*typeof\b[^,]+,\s*"__LITERAL__"|\bexpect\s*\(\s*typeof\b[^)]*\)\s*\.\s*toBe\s*\(\s*"__LITERAL__")"#)
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+fn re_weak_const_bool() -> Result<&'static Regex, String> {
+    static RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?:\bassert\s*\.\s*(?:equal|strictEqual)\s*\([^,]+,\s*(?:true|false)|\bexpect\s*\([^)]*\)\s*\.\s*toBe\s*\(\s*(?:true|false))")
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
+/// Port of `auditAst(text, file)` (`src/engine/index.ts:4063`).
+pub fn audit_ast(text: &str, file: &str) -> Result<AuditAstResult, String> {
+    let tokens = scan_javascript_tokens(text, file)?;
+    let mut decision_points = 0usize;
+    let mut exports: BTreeSet<String> = BTreeSet::new();
+    let mut identifiers: HashSet<String> = HashSet::new();
+    let mut weak: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lexical_tokens: Vec<&str> = Vec::with_capacity(tokens.len());
+
+    for tok in &tokens {
+        if tok.kind == SyntaxKind::Identifier {
+            identifiers.insert(tok.value.clone());
+        }
+        if matches!(
+            tok.kind,
+            SyntaxKind::IfKeyword
+                | SyntaxKind::ForKeyword
+                | SyntaxKind::WhileKeyword
+                | SyntaxKind::DoKeyword
+                | SyntaxKind::CatchKeyword
+                | SyntaxKind::CaseKeyword
+                | SyntaxKind::QuestionToken
+                | SyntaxKind::AmpersandAmpersandToken
+                | SyntaxKind::BarBarToken
+                | SyntaxKind::QuestionQuestionToken
+        ) {
+            decision_points += 1;
+        }
+        if matches!(
+            tok.kind,
+            SyntaxKind::StringLiteral
+                | SyntaxKind::NoSubstitutionTemplateLiteral
+                | SyntaxKind::TemplateHead
+                | SyntaxKind::TemplateMiddle
+                | SyntaxKind::TemplateTail
+        ) {
+            lexical_tokens.push("\"__LITERAL__\"");
+        } else {
+            lexical_tokens.push(&tok.text);
+        }
+    }
+
+    let lexical_text = lexical_tokens.join(" ");
+    for caps in re_export_decl()?.captures_iter(&lexical_text) {
+        if let Some(m) = caps.get(1) {
+            exports.insert(m.as_str().to_string());
+        }
+    }
+    let ident_re = re_ident_ascii()?;
+    for caps in re_export_braces()?.captures_iter(&lexical_text) {
+        if let Some(body) = caps.get(1) {
+            for item in body.as_str().split(',') {
+                let name = item
+                    .trim()
+                    .rsplit(" as ")
+                    .next()
+                    .map(str::trim)
+                    .unwrap_or("");
+                if ident_re.is_match(name) {
+                    exports.insert(name.to_string());
+                }
+            }
+        }
+    }
+    if re_export_default()?.is_match(&lexical_text) {
+        exports.insert("default".to_string());
+    }
+
+    let mut add_matches = |re: &Regex, category: &str| {
+        let count = re.find_iter(&lexical_text).count();
+        if count > 0 {
+            *weak.entry(category.to_string()).or_insert(0) += count;
+        }
+    };
+    add_matches(re_weak_truthiness()?, "TRUTHINESS_ONLY");
+    add_matches(re_weak_non_throw()?, "NON_THROW_ONLY");
+    add_matches(re_weak_definedness()?, "DEFINEDNESS_ONLY");
+    add_matches(re_weak_type()?, "TYPE_ONLY");
+    add_matches(re_weak_const_bool()?, "CONSTANT_BOOLEAN_EQUALITY");
+
+    let mut export_vec: Vec<String> = exports.into_iter().collect();
+    export_vec.sort_by(|a, b| compare_ordinal(a, b));
+    Ok(AuditAstResult {
+        decision_points,
+        exports: export_vec,
+        identifiers,
+        weak,
+    })
+}
+
+fn associated_audit_tests(source: &str, tests: &[String]) -> Vec<String> {
+    let base = source
+        .rsplit('/')
+        .next()
+        .unwrap_or(source)
+        .rsplit_once('.')
+        .map_or(source, |(stem, _)| stem);
+    let mut matches: Vec<String> = tests
+        .iter()
+        .filter(|t| {
+            let tb = t.rsplit('/').next().unwrap_or(t);
+            let stem = tb.rsplit_once('.').map_or(tb, |(s, _)| s);
+            let stripped = stem
+                .strip_suffix(".test")
+                .or_else(|| stem.strip_suffix(".spec"))
+                .unwrap_or(stem);
+            stripped == base
+        })
+        .cloned()
+        .collect();
+    matches.sort_by(|a, b| compare_ordinal(a, b));
+    matches
+}
+
+fn audit_module_prefix(file: &str) -> String {
+    let segs: Vec<&str> = file.split('/').collect();
+    if segs.len() > 2 {
+        format!("{}/{}", segs[0], segs[1])
+    } else {
+        segs.first().copied().unwrap_or(file).to_string()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RepositoryAuditOptions {
+    pub no_git: bool,
+    pub excludes: Option<Vec<String>>,
+}
+
+/// Port of `auditRepository(rootInput, options)` (`src/engine/index.ts:4535`).
+/// Static only: never executes target tests or writes files.
+pub async fn audit_repository(
+    root_input: &str,
+    options: &RepositoryAuditOptions,
+) -> Result<Value, String> {
+    let root = node_realpath(Path::new(root_input)).map_err(|e| e.to_string())?;
+    if !std::fs::metadata(&root)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+    let declared_excludes: Vec<String> = options.excludes.clone().unwrap_or_default();
+    let eff = effective_excludes(&declared_excludes)?;
+    let mut applied_entries: Vec<String> = eff.iter().cloned().collect();
+    applied_entries.sort_by(|a, b| compare_ordinal(a, b));
+
+    let inv = walk_files(&root, &eff, false, None)?;
+    let initial = analyze_repository_files(&root, &inv.files)?;
+    let initial_digest = initial
+        .get("repositoryDigest")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut file_contents: IndexMap<String, Vec<u8>> = IndexMap::new();
+    let mut repo_bytes = 0u64;
+    for file in &inv.files {
+        let bytes = std::fs::read(root.join(file)).map_err(|e| e.to_string())?;
+        repo_bytes = repo_bytes.saturating_add(bytes.len() as u64);
+        file_contents.insert(file.clone(), bytes);
+    }
+
+    let mut test_identifiers: HashSet<String> = HashSet::new();
+    let mut ast_by_file: HashMap<String, AuditAstResult> = HashMap::new();
+    for (file, bytes) in &file_contents {
+        if !is_audit_javascript(file) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let ast = audit_ast(&text, file)?;
+        if is_audit_test(file) {
+            for id in &ast.identifiers {
+                test_identifiers.insert(id.clone());
+            }
+        }
+        ast_by_file.insert(file.clone(), ast);
+    }
+
+    let mut reason_codes: BTreeSet<String> = BTreeSet::new();
+    if options.no_git {
+        reason_codes.insert("GIT_DISABLED".to_string());
+    } else {
+        reason_codes.insert("GIT_UNAVAILABLE".to_string());
+    }
+    reason_codes.insert("VERIFICATION_REQUEST_UNAVAILABLE".to_string());
+
+    let test_files: Vec<String> = inv
+        .files
+        .iter()
+        .filter(|f| is_audit_test(f))
+        .cloned()
+        .collect();
+
+    let mut audit_files: Vec<Value> = Vec::with_capacity(inv.files.len());
+    let mut module_buckets: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
+
+    for file in &inv.files {
+        let ast = ast_by_file.get(file);
+        let assoc = if is_audit_test(file) {
+            Vec::new()
+        } else {
+            associated_audit_tests(file, &test_files)
+        };
+        let bytes_len = file_contents.get(file).map_or(0, Vec::len);
+        let no_obs: Option<Vec<String>> = ast.map(|a| {
+            a.exports
+                .iter()
+                .filter(|name| name.as_str() != "default" && !test_identifiers.contains(*name))
+                .cloned()
+                .collect()
+        });
+        let weak_list: Option<Vec<Value>> = ast.map(|a| {
+            a.weak
+                .iter()
+                .map(|(cat, cnt)| json!({ "category": cat, "count": cnt }))
+                .collect()
+        });
+        let weak_sum: usize = ast.map_or(0, |a| a.weak.values().sum());
+        let dp = ast.map_or(0, |a| a.decision_points);
+        let no_obs_len = no_obs.as_ref().map_or(0, Vec::len);
+        module_buckets
+            .entry(audit_module_prefix(file))
+            .or_default()
+            .push((dp, no_obs_len, weak_sum));
+
+        audit_files.push(json!({
+            "path": file,
+            "language": language_for_file(file),
+            "supported": ast.is_some(),
+            "bytes": bytes_len,
+            "decisionPoints": ast.map(|a| a.decision_points),
+            "declaredExports": ast.map(|a| &a.exports),
+            "noObservedTestReference": no_obs,
+            "associatedTests": assoc,
+            "sourceChangedAfterAssociatedTest": Value::Null,
+            "commitsInWindow": Value::Null,
+            "fixCommitsInWindow": Value::Null,
+            "weakAssertions": weak_list,
+        }));
+    }
+
+    let mut ranked: Vec<(String, usize, [usize; 6])> = module_buckets
+        .into_iter()
+        .map(|(prefix, members)| {
+            let dp: usize = members.iter().map(|m| m.0).sum();
+            let unref: usize = members.iter().map(|m| m.1).sum();
+            let weak: usize = members.iter().map(|m| m.2).sum();
+            (prefix, members.len(), [dp, unref, 0, 0, 0, weak])
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        for i in 0..6 {
+            let ord = b.2[i].cmp(&a.2[i]);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        compare_portable_paths(&a.0, &b.0)
+    });
+    let modules: Vec<Value> = ranked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (prefix, count, tuple))| {
+            json!({
+                "pathPrefix": prefix,
+                "files": count,
+                "factualTuple": tuple,
+                "rank": idx + 1,
+            })
+        })
+        .collect();
+
+    let final_inv = walk_files(&root, &eff, false, None)?;
+    let final_digest = repository_inventory_digest(&root, &final_inv.files)?;
+    if final_digest != initial_digest {
+        return Err("REPOSITORY_CHANGED_DURING_AUDIT".to_string());
+    }
+
+    let mut sorted_reasons: Vec<String> = reason_codes.into_iter().collect();
+    sorted_reasons.sort_by(|a, b| compare_ordinal(a, b));
+
+    Ok(json!({
+        "schemaVersion": "2.0.0",
+        "appliedExcludes": {
+            "source": "defaults",
+            "entries": applied_entries,
+        },
+        "root": root.to_string_lossy(),
+        "repositoryDigest": initial_digest,
+        "fileCount": inv.files.len(),
+        "repositoryBytes": repo_bytes,
+        "reasonCodes": sorted_reasons,
+        "git": {
+            "supported": false,
+            "headTimestamp": Value::Null,
+            "windowDays": 90,
+            "maximumCommits": 1000,
+            "shallow": Value::Null,
+            "truncated": Value::Null,
+        },
+        "files": audit_files,
+        "modules": modules,
+        "cost": {
+            "candidates": 0,
+            "worlds": 0,
+            "attempts": 0,
+            "executions": "0",
+            "controlExecutions": "0",
+            "candidateExecutions": "0",
+            "overlayBytes": "0",
+            "materializationBytes": repo_bytes.to_string(),
+            "timeoutLimitMs": "0",
+            "capturedStreamLimitBytes": "0",
+        },
+        "verificationRequest": Value::Null,
+    }))
+}
+
+// ---- STATIC REPOSITORY INITIALIZATION (`initializeRepository` / static `doctor`) ----
+
+#[derive(Debug, Clone, Default)]
+pub struct RepositoryInitOptions {
+    pub dry_run: bool,
+    pub excludes: Option<Vec<String>>,
+}
+
+fn detect_package_manager(files: &[String]) -> Option<&'static str> {
+    if files.iter().any(|f| f == "pnpm-lock.yaml") {
+        Some("pnpm")
+    } else if files.iter().any(|f| f == "bun.lock" || f == "bun.lockb") {
+        Some("bun")
+    } else if files.iter().any(|f| f == "yarn.lock") {
+        Some("yarn")
+    } else if files.iter().any(|f| f == "package-lock.json") {
+        Some("npm")
+    } else if files.iter().any(|f| f == "uv.lock") {
+        Some("uv")
+    } else if files.iter().any(|f| f == "poetry.lock") {
+        Some("poetry")
+    } else {
+        None
+    }
+}
+
+/// Port of static `initializeRepository` (`src/engine/index.ts:3497`).
+/// Never executes target tests; writes ONLY when `options.dry_run == false`.
+pub async fn initialize_repository(
+    requested_root: &str,
+    options: &RepositoryInitOptions,
+) -> Result<Value, String> {
+    let root = match node_realpath(Path::new(requested_root)) {
+        Ok(p) if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) => p,
+        _ => {
+            return Ok(json!({
+                "schemaVersion": "1.0.0",
+                "status": "CONFLICT",
+                "reasonCodes": ["REPOSITORY_ROOT_INVALID"],
+                "detections": {
+                    "packageManager": Value::Null,
+                    "framework": Value::Null,
+                    "testCommand": Value::Null,
+                    "ciProviders": [],
+                    "adapterRecommendation": "unavailable",
+                    "reasonCodes": ["REPOSITORY_ROOT_INVALID"],
+                },
+                "actions": [],
+                "files": [],
+                "requiredOperatorInputs": ["worlds", "candidates"],
+                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+            }));
+        }
+    };
+
+    let declared = options.excludes.clone().unwrap_or_default();
+    let eff = effective_excludes(&declared)?;
+    let inv = walk_files(&root, &eff, true, None)?;
+    let pkg_mgr = detect_package_manager(&inv.files);
+
+    let mut frameworks: BTreeSet<String> = BTreeSet::new();
+    for file in &inv.files {
+        if let Ok(bytes) = std::fs::read(root.join(file)) {
+            let text = String::from_utf8_lossy(&bytes);
+            detect_framework_evidence(file, &text, &mut frameworks);
+        }
+    }
+
+    let fw_list: Vec<String> = frameworks.into_iter().collect();
+    let (framework, adapter_rec, mut reason_codes) = match fw_list.len() {
+        0 => (
+            None,
+            "unavailable",
+            vec!["TEST_FRAMEWORK_NOT_DETECTED".to_string()],
+        ),
+        1 => match fw_list[0].as_str() {
+            "node:test" => (Some("node:test"), "node-test", Vec::new()),
+            "bun:test" => (Some("bun:test"), "bun-test", Vec::new()),
+            other => (
+                Some(other),
+                "unavailable",
+                vec!["TEST_FRAMEWORK_UNSUPPORTED".to_string()],
+            ),
+        },
+        _ => (
+            None,
+            "unavailable",
+            vec!["MULTIPLE_TEST_FRAMEWORKS_DETECTED".to_string()],
+        ),
+    };
+
+    let test_command = match framework {
+        Some("node:test") => Some(json!({ "executable": "node", "arguments": ["--test"] })),
+        Some("bun:test") => Some(json!({ "executable": "bun", "arguments": ["test"] })),
+        _ => None,
+    };
+
+    let detections = json!({
+        "packageManager": pkg_mgr,
+        "framework": framework,
+        "testCommand": test_command,
+        "ciProviders": [],
+        "adapterRecommendation": adapter_rec,
+        "reasonCodes": reason_codes,
+    });
+
+    if adapter_rec == "unavailable" {
+        return Ok(json!({
+            "schemaVersion": "1.0.0",
+            "status": "BLOCKED",
+            "reasonCodes": reason_codes,
+            "detections": detections,
+            "actions": [],
+            "files": [],
+            "requiredOperatorInputs": ["worlds", "candidates"],
+            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+        }));
+    }
+
+    let bun_built_in = adapter_rec == "bun-test";
+    let schema_ver = if bun_built_in { "2.0.0" } else { "1.0.0" };
+    let config_doc = json!({
+        "schemaVersion": schema_ver,
+        "framework": framework,
+        "repository": {
+            "exclude": ["node_modules", ".git", ".testforge"],
+        },
+        "adapter": {
+            "kind": adapter_rec,
+            "executable": if bun_built_in { "bun" } else { "node" },
+        },
+    });
+    let config_content = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&config_doc).map_err(|e| e.to_string())?
+    );
+    let config_digest = sha256_canonical(&config_doc)?;
+
+    let mut lock_base = json!({
+        "schemaVersion": schema_ver,
+        "configDigest": config_digest,
+        "detector": { "name": "assertledger-init", "version": schema_ver },
+        "evidence": [],
+        "detections": detections,
+    });
+    let lock_digest = sha256_canonical(&lock_base)?;
+    if let Some(obj) = lock_base.as_object_mut() {
+        obj.insert("lockDigest".to_string(), Value::String(lock_digest));
+    }
+    let lock_content = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&lock_base).map_err(|e| e.to_string())?
+    );
+
+    let planned_files = vec![
+        json!({
+            "path": INIT_CONFIG_FILE,
+            "digest": sha256_str(&config_content),
+            "content": config_content,
+        }),
+        json!({
+            "path": INIT_LOCK_FILE,
+            "digest": sha256_str(&lock_content),
+            "content": lock_content,
+        }),
+    ];
+
+    let read_managed = |name: &str| -> Result<Option<String>, String> {
+        let p = root.join(name);
+        match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+            Ok(m) if !m.file_type().is_file() || m.file_type().is_symlink() => {
+                Err("INIT_MANAGED_PATH_UNSAFE".to_string())
+            }
+            Ok(_) => std::fs::read_to_string(&p)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+        }
+    };
+
+    let existing_config = match read_managed(INIT_CONFIG_FILE) {
+        Ok(v) => v,
+        Err(code) => {
+            reason_codes.push(code);
+            return Ok(json!({
+                "schemaVersion": schema_ver,
+                "status": "CONFLICT",
+                "reasonCodes": reason_codes,
+                "detections": detections,
+                "actions": [],
+                "files": [],
+                "requiredOperatorInputs": ["worlds", "candidates"],
+                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+            }));
+        }
+    };
+    let existing_lock = match read_managed(INIT_LOCK_FILE) {
+        Ok(v) => v,
+        Err(code) => {
+            reason_codes.push(code);
+            return Ok(json!({
+                "schemaVersion": schema_ver,
+                "status": "CONFLICT",
+                "reasonCodes": reason_codes,
+                "detections": detections,
+                "actions": [],
+                "files": [],
+                "requiredOperatorInputs": ["worlds", "candidates"],
+                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+            }));
+        }
+    };
+
+    if existing_config
+        .as_deref()
+        .is_some_and(|c| c != config_content.as_str())
+    {
+        return Ok(json!({
+            "schemaVersion": schema_ver,
+            "status": "CONFLICT",
+            "reasonCodes": ["CONFIG_CONFLICT"],
+            "detections": detections,
+            "actions": [],
+            "files": [],
+            "requiredOperatorInputs": ["worlds", "candidates"],
+            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+        }));
+    }
+
+    if existing_config.as_deref() == Some(config_content.as_str())
+        && existing_lock.as_deref() == Some(lock_content.as_str())
+    {
+        return Ok(json!({
+            "schemaVersion": schema_ver,
+            "status": "UNCHANGED",
+            "reasonCodes": reason_codes,
+            "detections": detections,
+            "actions": [],
+            "files": planned_files,
+            "requiredOperatorInputs": ["worlds", "candidates"],
+            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+        }));
+    }
+
+    let mut actions = Vec::new();
+    if existing_config.is_none() {
+        actions.push(json!({ "kind": "CREATE", "path": INIT_CONFIG_FILE }));
+    }
+    if existing_lock.is_none() {
+        actions.push(json!({ "kind": "CREATE", "path": INIT_LOCK_FILE }));
+    } else if existing_lock.as_deref() != Some(lock_content.as_str()) {
+        actions.push(json!({ "kind": "REGENERATE", "path": INIT_LOCK_FILE }));
+    }
+
+    if !options.dry_run {
+        if existing_config.is_none() {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(root.join(INIT_CONFIG_FILE))
+                .map_err(|e| e.to_string())?;
+            f.write_all(config_content.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        if existing_lock.as_deref() != Some(lock_content.as_str()) {
+            let tmp = root.join(format!(
+                ".assertledger-lock-{}.tmp",
+                ENGINE_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&tmp, lock_content.as_bytes()).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, root.join(INIT_LOCK_FILE)).map_err(|e| e.to_string())?;
+        }
+    }
+
+    Ok(json!({
+        "schemaVersion": schema_ver,
+        "status": if options.dry_run { "WOULD_CREATE" } else { "CREATED" },
+        "reasonCodes": reason_codes,
+        "detections": detections,
+        "actions": actions,
+        "files": planned_files,
+        "requiredOperatorInputs": ["worlds", "candidates"],
+        "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+    }))
+}

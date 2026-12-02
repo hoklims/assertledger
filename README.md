@@ -7,18 +7,47 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 **English** · [Français](README.fr.md)
 
-[Try the example](#try-the-example) · [Understand the result](#understand-the-result) · [Use your repository](#use-your-repository) · [Documentation](#documentation)
+[Install](#install) · [Try the example](#try-the-example) · [Understand the result](#understand-the-result) · [Use your repository](#use-your-repository) · [Documentation](#documentation)
 
-**1.4 · node:test and bun:test · CLI, SDK and MCP · MIT**
+**v3.0.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · `node:test` & `bun:test` target adapters · CLI & MCP · MIT**
 
-Install in your repository with Node.js 22.15 or later:
+AssertLedger v3.0.0 ships as a standalone native binary (`assertledger`, with legacy alias
+`testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
+contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Node.js,
+Bun, or Docker are only needed as target runtimes when verifying JS/TS repositories.
+
+## Install
+
+### Precompiled binaries (GitHub Releases)
+
+Download the archive for your platform from
+[GitHub Releases](https://github.com/hoklims/assertledger/releases) and verify its checksum
+against `SHA256SUMS.txt`:
+
+- Linux x64 (`x86_64-unknown-linux-gnu`, `.tar.gz`)
+- Linux arm64 (`aarch64-unknown-linux-gnu`, `.tar.gz`)
+- Windows x64 (`x86_64-pc-windows-msvc`, `.zip`)
+- macOS arm64 (`aarch64-apple-darwin`, `.tar.gz`)
+
+Each archive includes `assertledger` (`.exe` on Windows), the legacy `testforge` alias, `LICENSE`,
+and `README.md`. Place the binary on your `PATH`, then run:
 
 ```sh
-npm install --save-dev assertledger@2.1.0
-npx assertledger doctor .
+assertledger version
+assertledger doctor .
 ```
 
-The [historical correction demo](examples/git-history/README.md) runs from the installed package.
+### Build from source (Rust stable)
+
+```sh
+git clone --branch v3.0.0 https://github.com/hoklims/assertledger.git
+cd assertledger
+cargo build --release --bin assertledger
+# Or install directly into ~/.cargo/bin:
+cargo install --path crates/app
+```
+
+The [historical correction demo](examples/git-history/README.md) runs from the installed binary.
 The source example below walks through the evidence step by step.
 
 ## A passing test can miss the bug
@@ -56,26 +85,18 @@ flowchart LR
 
 ## Try the example
 
-You need **Git**, **Node.js 22.15+** and **pnpm 11.1.2**. The example uses the built-in `node:test` adapter.
+The bundled example targets Node.js (`node:test`, requiring Node.js 22.15+ as the target runtime).
+It contains a correct parity function, an inverted version, a neutral equivalent, and the two
+tests above. Inspect [its request](examples/node-test/request.json), then run:
 
 ```sh
-git clone --branch v2.1.0 https://github.com/hoklims/assertledger.git
-cd assertledger
-pnpm install --frozen-lockfile
-pnpm build
-```
-
-The bundled example contains a correct parity function, an inverted version, a neutral equivalent,
-and the two tests above. Inspect [its request](examples/node-test/request.json), then run:
-
-```sh
-node dist/cli.js demo --allow-unsafe-execution
+assertledger demo --allow-unsafe-execution
 # Or inspect the complete manifest directly:
-node dist/cli.js verify examples/node-test/request.json --allow-unsafe-execution --json
+assertledger verify examples/node-test/request.json --allow-unsafe-execution --json
 ```
 
 `demo` copies the shipped example to a disposable temporary directory and removes it afterward.
-Its result demonstrates the installed AssertLedger package only; it is not evidence about your
+Its result demonstrates the installed AssertLedger binary only; it is not evidence about your
 repository.
 
 > **Run trusted code only.** `--allow-unsafe-execution` authorizes local code execution.
@@ -96,25 +117,11 @@ The manifest also records the controls, attempts, observed outcomes, digests and
 
 ### Save and replay the evidence
 
-Create `demo.mjs` at the repository root with the following content. This writes UTF-8 consistently
-on Windows and Linux and uses the same example through the SDK:
-
-```js
-import { readFile, writeFile } from "node:fs/promises";
-import { AssertLedger } from "./dist/index.js";
-
-const ledger = new AssertLedger();
-const request = JSON.parse(await readFile("examples/node-test/request.json", "utf8"));
-// Review the trusted example before explicitly authorizing its execution.
-request.isolation.acknowledgedUnsafeExecution = true;
-const manifest = await ledger.verify(request);
-await writeFile("manifest.json", JSON.stringify(manifest, null, 2), "utf8");
-console.log(manifest.decision);
-```
+Write the manifest directly from the CLI and replay it without re-running tests:
 
 ```sh
-node demo.mjs
-node dist/cli.js replay manifest.json --json
+assertledger verify examples/node-test/request.json --allow-unsafe-execution --json > manifest.json
+assertledger replay manifest.json --json
 ```
 
 All five replay fields should be `true`: `valid`, `schemaValid`, `decisionDigestValid`,
@@ -140,35 +147,37 @@ observations, prove general program correctness or guarantee permanent freedom f
 Start with a static diagnostic. It reads the repository without running its tests or writing files:
 
 ```sh
-node dist/cli.js doctor path/to/your-repository
-node dist/cli.js doctor path/to/your-repository --json
+assertledger doctor path/to/your-repository
+assertledger doctor path/to/your-repository --json
 ```
 
 To preview initialization and a read-only agent connection as one conflict-checked operation:
 
 ```sh
-node dist/cli.js setup path/to/your-repository --client codex --dry-run
-node dist/cli.js setup path/to/your-repository --client codex --write
+assertledger setup path/to/your-repository --client codex --dry-run
+assertledger setup path/to/your-repository --client codex --write
 ```
 
 Use `--client claude-code` for Claude Code. The preview is also the default when neither mode flag
-is present. Setup checks every initialization and connection target before its first managed-file
-write. If a connection conflict appears after initialization, setup removes only init files that
-this invocation created and that still match its exact bytes. Anything it cannot safely restore is
-reported as `PARTIAL_FAILURE` with exit code 5 and an explicit unresolved-file list.
+is present. `setup` and `connect` configure the native `assertledger` binary automatically (with an
+optional `ASSERTLEDGER_BIN` environment variable override). Setup checks every initialization and
+connection target before its first managed-file write. If a connection conflict appears after
+initialization, setup removes only init files that this invocation created and that still match its
+exact bytes. Anything it cannot safely restore is reported as `PARTIAL_FAILURE` with exit code 5
+and an explicit unresolved-file list.
 
 `WOULD_CREATE` means a configuration can be planned. You still supply the candidate and controls.
 The [initialization guide](docs/repository-init.md) explains `init`, the configuration and evidence
 lock. Detection of a framework is not proof that AssertLedger can execute it.
 
-After initialization, [runtime doctor](docs/runtime-doctor.md) can check Node, the reporter,
-discovery and assertion attribution with `doctor --runtime --allow-unsafe-execution`.
-For a refusal, use `explain CODE` to get a safe next action.
+After initialization, [runtime doctor](docs/runtime-doctor.md) can check the target runtime,
+reporter, discovery and assertion attribution with `assertledger doctor --runtime --allow-unsafe-execution`.
+For a refusal, use `assertledger explain CODE` to get a safe next action.
 
 ### Bun 1.4.4
 
 For a `bun:test` repository, run `assertledger doctor . --framework bun:test`. After `init` and
-the runtime doctor, author v3 regression candidates using `assertSame` from `assertledger/bun`.
+the runtime doctor, author v3 regression candidates using the bundled `assertSame` helper.
 The Bun adapter pins version 1.4.4 and attributes failures from this helper. Native Bun `expect`
 failures remain operational failures and cannot count as target detection. See the
 [Bun migration guide](docs/migration-verification-v3.md) for the request, execution and replay
@@ -188,7 +197,7 @@ The candidate comes from `AFTER`; the exact same bytes run in all three worlds.
 Replace the paths, revisions and neutral reason below with your own:
 
 ```sh
-node dist/cli.js check path/to/your-repository --before BEFORE --after AFTER --neutral NEUTRAL --neutral-reason "Explain why this control preserves the expected behavior" --test tests/regression.test.js --base-test tests/base.test.js --out .assertledger/evidence-001 --allow-unsafe-execution
+assertledger check path/to/your-repository --before BEFORE --after AFTER --neutral NEUTRAL --neutral-reason "Explain why this control preserves the expected behavior" --test tests/regression.test.js --base-test tests/base.test.js --out .assertledger/evidence-001 --allow-unsafe-execution
 ```
 
 | Required for this first Git workflow | Why |
@@ -205,14 +214,22 @@ Read the [Git workflow guide](docs/git-regression.md) for limits and neutral-con
 
 ## Use it with an agent
 
-An agent can propose a candidate; the deterministic engine evaluates the observations.
-Use the [agent skill](integrations/skill/SKILL.md), [TypeScript SDK](docs/reference.md#typescript-sdk)
-or [MCP reference](docs/reference.md#mcp-v2-over-stdio).
+An agent can propose a candidate; the deterministic Rust engine evaluates the observations.
+Use the CLI, the [agent skill](integrations/skill/SKILL.md), or the
+[MCP v2 stdio server](docs/reference.md#mcp-v2-over-stdio).
 
-Generate a project-scoped Codex configuration from the built CLI:
+Run the MCP server directly over stdio (read-only by default — 37 tools; 48 tools only when
+explicitly started with `--allow-unsafe-execution`):
 
 ```sh
-node dist/cli.js connect path/to/your-repository --client codex
+assertledger mcp --root path/to/your-repository
+```
+
+Or generate a project-scoped Codex configuration pointing automatically at the native binary
+(override with `ASSERTLEDGER_BIN` if needed):
+
+```sh
+assertledger connect path/to/your-repository --client codex
 ```
 
 This previews the configuration and packaged skill. Add `--write` to install both; different
@@ -221,7 +238,7 @@ Candidate execution requires a separate explicit opt-in. See [developer entry po
 for project trust and reload requirements.
 
 Use `--client claude-code` for Claude Code or `--client mcp` for a generic descriptor.
-`disconnect --client codex --write` removes only byte-identical owned files.
+`assertledger disconnect --client codex --write` removes only byte-identical owned files.
 The [client guide](docs/client-connections.md) covers installation and removal.
 
 ## Documentation
@@ -234,9 +251,10 @@ The [client guide](docs/client-connections.md) covers installation and removal.
 | Try a historical correction | [Unicode-regexp example](examples/git-history/README.md) |
 | Qualify a correction or connect Codex | [Git workflow](docs/git-regression.md) · [Developer entry points](docs/developer-experience.md) |
 | Understand attribution, controls and digests | [Proof model](docs/proof-model.md) |
-| Integrate the CLI, SDK or MCP | [Integration reference](docs/reference.md) |
-| Verify the actual distributed package | [Distribution checks](docs/distribution.md) · [CI evidence](docs/ci.md) |
-| Extend an adapter | [Adapter protocol](docs/adapter-protocol.md) · [Architecture](docs/architecture.md) |
+| Integrate the CLI or MCP | [Integration reference](docs/reference.md) |
+| Review the Rust v3.0.0 architecture & ADRs | [Rust migration ADRs](docs/adr/rust-migration.md) · [Architecture](docs/architecture.md) |
+| Verify the distributed release | [Distribution checks](docs/distribution.md) · [CI evidence](docs/ci.md) |
+| Extend an adapter | [Adapter protocol](docs/adapter-protocol.md) |
 | Review the 1.0 scope | [Release criteria](docs/release-1.0.md) · [Roadmap](docs/roadmap.md) |
 | Explore advanced evaluation work | [Profiles](docs/agentic-test-profile.md) · [Benchmarks](docs/agentic-benchmark.md) · [Calibration](docs/agentic-corpus-plan.md) · [Campaign duration](benchmarks/campaign-profile/README.md) |
 
@@ -245,16 +263,23 @@ not establish an improvement on an external product or a measured product-market
 
 ## Contribute
 
+Building and testing AssertLedger requires only a stable Rust toolchain (edition 2024):
+
 ```sh
-pnpm check
-pnpm run smoke:package
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --bin assertledger
 ```
 
-Add a failing behavioral test for public contract changes. Keep execution in the engine and decision
-logic in the pure core. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+Add a failing behavioral test for public contract changes. Keep deterministic decision logic in
+`crates/core-rs`, static analysis in `crates/engine-rs`, subprocess execution in
+`crates/engine-runtime-rs` (argv-only `Command::new`, zero shell strings), and preserve
+`#![forbid(unsafe_code)]` across all 12 crates. Read [CONTRIBUTING.md](CONTRIBUTING.md),
+[AGENTS.md](AGENTS.md), and [SECURITY.md](SECURITY.md).
 
-**Compatibility:** AssertLedger is the current name. Legacy TestForge aliases and versioned wire
-identifiers remain available so existing integrations and evidence can be replayed.
+**Compatibility:** AssertLedger is the current name. The legacy `testforge` binary alias and
+versioned wire identifiers remain available so existing integrations and evidence can be replayed.
 See the [migration guide](docs/migration-testforge-to-assertledger.md).
 
 Licensed under [MIT](LICENSE).

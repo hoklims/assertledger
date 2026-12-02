@@ -1,0 +1,123 @@
+{
+  "schema": "rust-anything/front-door@1",
+  "name": "cli",
+  "commands": [
+    "analyze",
+    "audit",
+    "benchmark",
+    "benchmark-acquire",
+    "benchmark-acquire-replay",
+    "benchmark-replay",
+    "check",
+    "connect",
+    "corpus-allocate",
+    "corpus-allocation-replay",
+    "corpus-evaluate-holdout",
+    "corpus-evaluate-public",
+    "corpus-experiment-replay",
+    "corpus-status",
+    "demo",
+    "disconnect",
+    "doctor",
+    "explain",
+    "export",
+    "export-replay",
+    "import-witness",
+    "init",
+    "mcp",
+    "profile",
+    "profile-replay",
+    "profile-v2",
+    "profile-v2-replay",
+    "provider",
+    "qualification-ci",
+    "qualification-plan",
+    "qualification-replay",
+    "qualify",
+    "replay",
+    "schema",
+    "setup",
+    "verify",
+    "version"
+  ],
+  "units": [
+    {
+      "name": "contracts",
+      "crate": "contracts-rs",
+      "path": "../contracts-rs",
+      "commands": [
+        "schema"
+      ],
+      "switch": "RUST_ANYTHING_UNIT_CONTRACTS"
+    },
+    {
+      "name": "diagnostics",
+      "crate": "diagnostics-rs",
+      "path": "../diagnostics-rs",
+      "commands": [
+        "explain"
+      ],
+      "switch": "RUST_ANYTHING_UNIT_DIAGNOSTICS"
+    },
+    {
+      "name": "core",
+      "crate": "core-rs",
+      "path": "../core-rs",
+      "commands": [
+        "replay",
+        "export",
+        "export-replay",
+        "provider",
+        "qualification-plan",
+        "qualification-replay",
+        "qualification-ci",
+        "profile",
+        "profile-replay",
+        "profile-v2",
+        "profile-v2-replay",
+        "benchmark",
+        "benchmark-replay",
+        "benchmark-acquire-replay",
+        "corpus-allocate",
+        "corpus-allocation-replay"
+      ],
+      "switch": "RUST_ANYTHING_UNIT_CORE"
+    },
+    {
+      "name": "evaluation",
+      "crate": "evaluation-rs",
+      "path": "../evaluation-rs",
+      "commands": [
+        "corpus-experiment-replay",
+        "corpus-status",
+        "corpus-evaluate-public",
+        "corpus-evaluate-holdout"
+      ],
+      "switch": "RUST_ANYTHING_UNIT_EVALUATION"
+    },
+    {
+      "name": "engine",
+      "crate": "engine-rs",
+      "path": "../engine-rs",
+      "commands": [
+        "doctor",
+        "setup",
+        "demo",
+        "connect",
+        "disconnect",
+        "analyze",
+        "init",
+        "audit",
+        "check",
+        "import-witness",
+        "verify",
+        "qualify",
+        "benchmark-acquire",
+        "version",
+        "mcp",
+        "cli"
+      ],
+      "switch": "RUST_ANYTHING_UNIT_ENGINE"
+    }
+  ]
+}

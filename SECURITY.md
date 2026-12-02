@@ -22,8 +22,10 @@ symlinks are not silently omitted: v1 to v3 reject inventoried links; v4 refuses
 the executed test closure and records omitted unrelated links. V5 reproduces repository-internal
 links with their relative targets and binds them in its digest, while refusing external, dangling
 or escaping links reached by the test closure or explicit include paths. Overlay writes also reject
-symlink destinations discovered in
-the workspace. Commands run from executable and argument arrays with `shell: false`.
+symlink destinations discovered in the workspace.
+
+All external subprocesses are launched exclusively as executable plus argument arrays via Rust's
+`std::process::Command::new` with zero shell-string execution or shell interpolation.
 
 Environment allowlists and container environment declarations cannot include `NODE_OPTIONS` or
 names beginning with `TESTFORGE_` or `NODE_TEST_`, using case-insensitive comparison. AssertLedger
@@ -34,12 +36,23 @@ These checks protect the intended write boundary; they do not make execution saf
 repository, operator-supplied worlds and policy, dependencies, runner adapter, host, and AssertLedger
 engine remain part of the trusted computing base.
 
+## Binary & MCP server boundary
+
+- **Memory safety**: AssertLedger v3.0.0 is compiled as a standalone pure-Rust binary with
+  `#![forbid(unsafe_code)]` enforced across all 12 workspace crates (zero `unsafe` blocks).
+- **MCP read-only by default**: `assertledger mcp [--root <repo>]` exposes only the 37 read-only
+  tools by default. Exposing the 11 execution/write tools (48 tools total) requires an explicit
+  operator opt-in via `--allow-unsafe-execution`.
+- **Release verification**: Official GitHub Release archives ship alongside `SHA256SUMS.txt` so
+  operators can verify downloaded binaries before execution.
+
 ## Semantic boundary
 
 A `VERIFIED` decision means only that the selected candidate produced the policy-required,
-repeatable observations in the declared worlds. It is not proof of program correctness, absence of
-flakiness, absence of bugs, complete fault detection, or resistance to a candidate designed to
-recognize the worlds.
+repeatable observations in the declared worlds. A timeout, syntax error, collection failure,
+process crash, or infrastructure error **never** counts as a target bug detection. `VERIFIED` is
+not proof of program correctness, absence of flakiness, absence of bugs, complete fault detection,
+or resistance to a candidate designed to recognize the worlds.
 
 Manifest digests detect modification; they do not authenticate the producer or prove that reported
 observations were truthful. Use an external signing and attestation system when provenance identity

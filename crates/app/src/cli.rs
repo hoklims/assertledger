@@ -1,0 +1,139 @@
+#![forbid(unsafe_code)]
+
+use std::ffi::OsString;
+
+use clap::{Arg, Command, value_parser};
+
+/// The command `units::dispatch` gets when argv names no subcommand.
+pub const ROOT: &str = "cli";
+
+fn rest() -> Arg {
+    Arg::new("args")
+        .num_args(0..)
+        .trailing_var_arg(true)
+        .allow_hyphen_values(true)
+        .value_parser(value_parser!(OsString))
+}
+
+/// Routes argv to a standalone Rust subcommand handler.
+pub fn command() -> Command {
+    Command::new(ROOT)
+        .disable_help_flag(true)
+        .disable_version_flag(true)
+        .disable_help_subcommand(true)
+        .args_conflicts_with_subcommands(true)
+        .arg(rest())
+        .subcommand(Command::new("analyze").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("audit").disable_help_flag(true).arg(rest()))
+        .subcommand(
+            Command::new("benchmark")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("benchmark-acquire")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("benchmark-acquire-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("benchmark-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(Command::new("check").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("connect").disable_help_flag(true).arg(rest()))
+        .subcommand(
+            Command::new("corpus-allocate")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("corpus-allocation-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("corpus-evaluate-holdout")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("corpus-evaluate-public")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("corpus-experiment-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("corpus-status")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(Command::new("demo").disable_help_flag(true).arg(rest()))
+        .subcommand(
+            Command::new("disconnect")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(Command::new("doctor").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("explain").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("export").disable_help_flag(true).arg(rest()))
+        .subcommand(
+            Command::new("export-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("import-witness")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(Command::new("init").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("mcp").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("profile").disable_help_flag(true).arg(rest()))
+        .subcommand(
+            Command::new("profile-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("profile-v2")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("profile-v2-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(Command::new("provider").disable_help_flag(true).arg(rest()))
+        .subcommand(
+            Command::new("qualification-ci")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("qualification-plan")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(
+            Command::new("qualification-replay")
+                .disable_help_flag(true)
+                .arg(rest()),
+        )
+        .subcommand(Command::new("qualify").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("replay").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("schema").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("setup").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("verify").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("version").disable_help_flag(true).arg(rest()))
+}

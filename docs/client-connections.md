@@ -1,7 +1,8 @@
 # Project-local client connections
 
 AssertLedger can prepare a read-only MCP connection and install its packaged skill inside one
-repository. Run these commands from the installed package after `dist/cli.js` has been built.
+repository. Run these commands with the installed native `assertledger` binary (downloaded from
+GitHub Releases or built with `cargo build --release --bin assertledger`).
 
 ## Preview first
 
@@ -32,10 +33,11 @@ already absent installation reports `ABSENT`.
 | Codex | `.codex/config.toml` | `.agents/skills/assertledger/SKILL.md` |
 | Claude Code | `.mcp.json` | `.claude/skills/assertledger/SKILL.md` |
 
-The skill is copied byte-for-byte from the versioned `integrations/skill/SKILL.md` included in the
-installed AssertLedger package, including its frontmatter.
+The skill is copied byte-for-byte from the versioned `integrations/skill/SKILL.md` bundled in
+AssertLedger, including its frontmatter.
 
-Both configurations start `assertledger mcp --root <canonical-repository-root>`. The default server
+Both configurations invoke the native `assertledger` binary (overrideable via `ASSERTLEDGER_BIN`)
+with `mcp --root <canonical-repository-root>`. The default server
 is read-only. Installing a connection does not authorize candidate execution, trust the repository,
 or reload the client; those remain explicit operator actions.
 

@@ -1,0 +1,22 @@
+//! Process-spawning execution runtime for AssertLedger (ADR-009).
+//!
+//! Safety invariants (AGENTS.md / ADR-006):
+//! - All external commands execute strictly as executable + argument arrays via
+//!   `tokio::process::Command::new`; shell-string execution is never used.
+//! - Operational errors (TIMEOUT, COMPILE_FAILURE, COLLECTION_FAILURE, PROCESS_CRASH, INFRA_ERROR)
+//!   NEVER count as target kills.
+//! - `trusted-local` and `windows-native` remain explicitly unsandboxed and opt-in.
+
+#![forbid(unsafe_code)]
+
+pub mod bun_native;
+pub mod container;
+pub mod demo;
+pub mod docker_stdio;
+pub mod git_regression;
+pub mod node_test_runtime;
+pub mod process;
+pub mod qualification;
+pub mod runtime_doctor;
+pub mod verify;
+pub mod witness_import;
