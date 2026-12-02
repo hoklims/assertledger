@@ -909,7 +909,7 @@ async fn live_qualification_plan_qualify_replay_and_runtime_doctor_opt_in() -> R
         "qualify failed: {qual_resp}"
     );
     let receipt = qual_resp["result"]["structuredContent"].clone();
-    assert_eq!(receipt["decision"], "QUALIFIED");
+    assert_eq!(receipt["decision"], "QUALIFIED", "receipt={receipt}");
     assert_eq!(receipt["observations"].as_array().map(Vec::len), Some(6));
 
     // 3. Replay intact receipt -> valid: true, reexecuted: false

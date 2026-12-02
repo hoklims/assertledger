@@ -238,10 +238,34 @@ pub async fn run_bounded_process(
 
     let started = Instant::now();
     let mut cmd = Command::new(&input.executable);
-    cmd.args(&input.args)
-        .current_dir(&cwd)
-        .env_clear()
-        .envs(input.environment.iter())
+    cmd.args(&input.args).current_dir(&cwd).env_clear();
+
+    // Match Node.js/libuv Windows `make_program_env` behavior: preserve minimal
+    // OS-required system variables when not explicitly supplied by the caller so
+    // child runtimes (e.g. `node --test` worker isolation on Windows Server) can
+    // initialize DLLs, Winsock/IPC, and temp paths without leaking host secrets.
+    #[cfg(windows)]
+    {
+        const WINDOWS_SYSTEM_VARS: &[&str] = &[
+            "SystemRoot",
+            "SystemDrive",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "ComSpec",
+        ];
+        for key in WINDOWS_SYSTEM_VARS {
+            let already_set = input
+                .environment
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(key));
+            if !already_set && let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+
+    cmd.envs(input.environment.iter())
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
         } else {
