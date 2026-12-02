@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["doctor", "héllo wörld", "--runtime"]
-status.code = 3
-fs.sandbox = true
-fs.base = "trap-058-doctor.in"

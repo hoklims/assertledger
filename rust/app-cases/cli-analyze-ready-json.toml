@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["analyze", ".", "--json"]
-status.code = 0
-fs.sandbox = true
-fs.base = "cli-analyze-ready-json.in"

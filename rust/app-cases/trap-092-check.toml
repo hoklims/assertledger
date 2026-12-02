@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["check", "héllo wörld", "--before", "HEAD~1", "--neutral", "HEAD", "--neutral-reason", "control", "--test", "tests/r.test.js", "--base-test", "tests/base.test.js", "--out", "out", "--allow-unsafe-execution", "--container-image", "node@sha256:0000000000000000000000000000000000000000000000000000000000000000"]
-status.code = 4
-fs.sandbox = true

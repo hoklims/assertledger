@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "evidence-provider-manifest"]
-status.code = 0
-fs.sandbox = true

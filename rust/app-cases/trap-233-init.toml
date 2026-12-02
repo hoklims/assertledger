@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["init", ".", "--dry-run", "--framework", "héllo wörld", "--package-manager", "npm", "--exclude", ".tmp"]
-status.code = 4
-fs.sandbox = true
-fs.base = "trap-233-init.in"

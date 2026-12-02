@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["qualification-replay", "-"]
-status.code = 0
-fs.sandbox = true

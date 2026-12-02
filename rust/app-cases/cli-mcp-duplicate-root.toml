@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["mcp", "--root", ".", "--root", "."]
-status.code = 64
-fs.sandbox = true

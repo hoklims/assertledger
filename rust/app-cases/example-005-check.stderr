@@ -1,3 +1,0 @@
-CONTAINER_IMAGE_REFERENCE_INVALID
-CONTAINER_IMAGE_REFERENCE_INVALID: The container image is not pinned by a sha256 digest.
-Next action: Use NAME@sha256:DIGEST; mutable tags cannot identify the execution environment.

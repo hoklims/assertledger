@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "agentic-corpus-experiment-replay-result"]
-status.code = 0
-fs.sandbox = true

@@ -1,6 +1,50 @@
 # Changelog
 
-## Unreleased
+## [3.0.0]
+
+AssertLedger v3.0.0 completes the full cutover to a 100% pure-Rust standalone native binary
+(`assertledger`, with legacy alias `testforge`), retiring the Node.js/TypeScript runtime and
+programmatic JS/TS SDK while preserving strict byte-for-byte parity on all frozen wire schemas,
+canonical JSON serialization, SHA-256 digests, Ed25519 qualification signatures, exit codes, and
+safety invariants.
+
+### Breaking changes
+
+- **Retired Node.js/TypeScript runtime and programmatic JS/TS SDK**: Removed the TypeScript
+  source tree, `package.json`/npm package distribution, `pnpm` build pipeline, and the JS/TS
+  programmatic API (`import { AssertLedger } from "assertledger"`).
+- **Standalone native distribution**: AssertLedger v3.0.0 is distributed via precompiled
+  cross-platform binaries on GitHub Releases (accompanied by `SHA256SUMS.txt`) or built from
+  source via Cargo (`cargo build --release --bin assertledger` / `cargo install --path crates/app`).
+  Zero Node.js or TypeScript tooling is required to install, run, or contribute to AssertLedger
+  itself (Node.js, Bun, and Docker are only required as external target runtimes when verifying
+  JS/TS repositories or container-isolated campaigns).
+
+### Highlights
+
+- **Root 12-crate pure-Rust workspace (`Cargo.toml` + `crates/*`)**: Rust edition 2024 with
+  `#![forbid(unsafe_code)]` enforced at the crate root of all 12 crates (zero `unsafe` blocks),
+  LTO-optimized stripped release builds, and zero Node.js fallback.
+- **20x–27x CLI speedup**: Measured warm CLI latency drops 20x–27x compared to the retired
+  Node.js runtime across static diagnostics, schema emission, analysis, and audit commands.
+- **Native `connect` and `setup`**: Project-local Codex, Claude Code, and MCP configurations now
+  automatically point to the native `assertledger` executable (with optional `ASSERTLEDGER_BIN`
+  environment override).
+- **Native MCP v2 stdio server**: `assertledger mcp --root <repo>` runs natively over stdio with
+  protocol support for `2026-07-28` and `2025-11-25`, starting read-only by default (37 tools;
+  48 tools only with explicit `--allow-unsafe-execution`).
+- **Unified pure-Rust CI, Pages & cross-platform Releases**: Unified GitHub Actions CI matrix
+  across Linux, Windows, and macOS (`fmt`, `clippy -D warnings`, `test --workspace`, release build,
+  end-to-end smoke + live MCP handshake), pure-Rust GitHub Pages evidence generation, and
+  automated release archives for Linux x64/arm64, Windows x64, and macOS arm64 with
+  `SHA256SUMS.txt`.
+- **Unchanged safety & evidentiary invariants**: Timeouts, syntax/compilation errors, collection
+  failures, and crashes never count as target bug detections; all external commands execute via
+  argv-only `std::process::Command::new` with zero shell strings; `trusted-local` remains
+  explicitly `UNSANDBOXED` and opt-in; frozen `schemas/` and `conformance/` locks remain intact.
+  Architecture decisions are archived in [docs/adr/rust-migration.md](docs/adr/rust-migration.md).
+
+## Unreleased (pre-3.0.0)
 
 - The explicitly acknowledged Windows-native x64 backend supports an additional exact runtime
   for designated Bun tests and witness import: Bun 1.4.3 at revision

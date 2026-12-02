@@ -1,16 +1,12 @@
 version: 2
 updates:
-  - package-ecosystem: npm
+  - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
     groups:
       development-tooling:
         dependency-type: development
-    ignore:
-      # The type definitions track the oldest supported runtime (engines.node >=22.15.0).
-      - dependency-name: "@types/node"
-        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

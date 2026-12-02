@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["connect", "👍🏽 thumbs", "--client", "codex"]
-status.code = 5
-fs.sandbox = true
-fs.base = "trap-222-connect.in"

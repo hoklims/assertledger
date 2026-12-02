@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["mcp", "--root", "missing-input.txt"]
-status.code = 5
-fs.sandbox = true
-fs.base = "trap-161-mcp.in"

@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["doctor", "👍🏽 thumbs", "--json"]
-status.code = 4
-fs.sandbox = true
-fs.base = "trap-206-doctor.in"

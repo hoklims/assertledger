@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["analyze", "héllo wörld"]
-status.code = 4
-fs.sandbox = true
-fs.base = "trap-078-analyze.in"

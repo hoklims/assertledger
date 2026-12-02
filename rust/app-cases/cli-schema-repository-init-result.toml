@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "repository-init-result"]
-status.code = 0
-fs.sandbox = true

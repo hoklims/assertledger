@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["import-witness", "-", "--out", "héllo wörld", "--allow-unsafe-execution", "--allow-windows-native-execution"]
-status.code = 4
-fs.sandbox = true

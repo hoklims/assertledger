@@ -1,1 +1,0 @@
-{"schemaVersion":"1.0.0","status":"NOT_READY","failedGates":["PROVENANCE_POLICY_REQUIRED"],"counts":{"totalCases":0,"publicCases":0,"holdoutCases":0,"distinctSources":0,"evaluable":{"H1":0,"H2":0,"H3":0,"H4":0}}}

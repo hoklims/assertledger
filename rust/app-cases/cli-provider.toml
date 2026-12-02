@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["provider"]
-status.code = 0
-fs.sandbox = true

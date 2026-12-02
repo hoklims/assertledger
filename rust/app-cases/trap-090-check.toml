@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["check", "héllo wörld", "--allow-unsafe-execution"]
-status.code = 4
-fs.sandbox = true

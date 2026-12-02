@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["disconnect", "héllo wörld", "--client", "mcp"]
-status.code = 64
-fs.sandbox = true

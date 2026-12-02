@@ -1,11 +1,27 @@
-node_modules/
-dist/
-coverage/
+# Rust build artifacts
+/target/
+*.exe
+*.pdb
+
+# Environment & local secrets
+.env
+.env.*
+
+# AssertLedger & local tooling state
 .testforge/
 .omx/
 graphify-out/cache/
 site/evidence/
+
+# Logs & temporary files
 *.log
 *.tmp
+
+# OS & editor noise
 .DS_Store
 Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

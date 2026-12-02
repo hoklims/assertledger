@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["setup", "👍🏽 thumbs", "--client", "codex", "--write", "--json"]
-status.code = 4
-fs.sandbox = true

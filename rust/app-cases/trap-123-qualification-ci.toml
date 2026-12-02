@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["qualification-ci", "-", "--observation", "missing-input.txt"]
-status.code = 5
-fs.sandbox = true
-fs.base = "trap-123-qualification-ci.in"

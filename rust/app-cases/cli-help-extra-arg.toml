@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["--help", "extra"]
-status.code = 64
-fs.sandbox = true

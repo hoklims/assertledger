@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["doctor", "héllo wörld", "--framework"]
-status.code = 64
-fs.sandbox = true

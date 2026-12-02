@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "qualification-execution-request"]
-status.code = 0
-fs.sandbox = true

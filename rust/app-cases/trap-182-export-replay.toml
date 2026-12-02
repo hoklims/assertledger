@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["export-replay", "👍🏽 thumbs", "--json"]
-status.code = 5
-fs.sandbox = true

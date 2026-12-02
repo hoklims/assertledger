@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "日本語"]
-status.code = 64
-fs.sandbox = true

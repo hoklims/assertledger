@@ -1,6 +1,0 @@
-AGENTIC_PROFILE_V2_REQUEST_INVALID: ✖ Invalid input: expected "2.0.0"
-  → at schemaVersion
-✖ Invalid input: expected object, received undefined
-  → at benchmarkArtifact
-✖ Invalid input: expected object, received undefined
-  → at policy

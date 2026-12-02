@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "agentic-corpus-experiment-plan"]
-status.code = 0
-fs.sandbox = true

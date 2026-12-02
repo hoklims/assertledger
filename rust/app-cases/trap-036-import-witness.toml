@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["import-witness", "héllo wörld", "--out", "evidence", "--allow-unsafe-execution"]
-status.code = 5
-fs.sandbox = true

@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "agentic-benchmark-artifact"]
-status.code = 0
-fs.sandbox = true

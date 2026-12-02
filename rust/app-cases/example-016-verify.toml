@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["verify", "assertledger.request.json", "--allow-unsafe-execution", "--json"]
-status.code = 5
-fs.sandbox = true

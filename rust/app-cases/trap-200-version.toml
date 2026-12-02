@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["--version", "👍🏽 thumbs"]
-status.code = 64
-fs.sandbox = true

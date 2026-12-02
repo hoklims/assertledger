@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/version-rs",
+    "crates/build-info-rs",
+    "crates/contracts-rs",
+    "crates/diagnostics-rs",
+    "crates/core-rs",
+    "crates/proof-planner-rs",
+    "crates/evaluation-rs",
+    "crates/engine-rs",
+    "crates/engine-runtime-rs",
+    "crates/sdk-rs",
+    "crates/mcp-rs",
+    "crates/app",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/hoklims/assertledger"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

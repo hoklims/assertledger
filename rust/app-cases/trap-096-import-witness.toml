@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["import-witness", "-", "--out", "héllo wörld"]
-status.code = 4
-fs.sandbox = true

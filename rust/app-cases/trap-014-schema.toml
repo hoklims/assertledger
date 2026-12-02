@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "héllo wörld", "--json"]
-status.code = 64
-fs.sandbox = true

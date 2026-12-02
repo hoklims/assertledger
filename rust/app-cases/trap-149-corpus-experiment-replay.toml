@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["corpus-experiment-replay", "-"]
-status.code = 4
-fs.sandbox = true

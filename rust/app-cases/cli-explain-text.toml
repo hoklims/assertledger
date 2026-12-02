@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["explain", "PACKAGE_MANAGER_UNDETECTED", "GIT_DISABLED", "NO_SUCH_CODE"]
-status.code = 0
-fs.sandbox = true

@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["benchmark-replay", "benchmark-artifact.json", "--json"]
-status.code = 5
-fs.sandbox = true

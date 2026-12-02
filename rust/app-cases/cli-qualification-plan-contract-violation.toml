@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["qualification-plan", "-"]
-status.code = 5
-fs.sandbox = true

@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["replay", "İstanbul", "--json"]
-status.code = 5
-fs.sandbox = true

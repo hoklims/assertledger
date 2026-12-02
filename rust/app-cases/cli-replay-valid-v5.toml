@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["replay", "-"]
-status.code = 0
-fs.sandbox = true

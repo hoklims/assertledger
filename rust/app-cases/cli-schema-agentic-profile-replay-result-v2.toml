@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "agentic-profile-replay-result-v2"]
-status.code = 0
-fs.sandbox = true

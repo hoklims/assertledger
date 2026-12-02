@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["qualification-replay", "-", "--domain", "domain.json"]
-status.code = 4
-fs.sandbox = true
-fs.base = "trap-256-qualification-replay.in"

@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["qualification-ci", "-", "--observation", "obs.json"]
-status.code = 0
-fs.sandbox = true
-fs.base = "cli-qualification-ci-valid.in"

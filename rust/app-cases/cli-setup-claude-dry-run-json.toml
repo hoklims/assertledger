@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["setup", ".", "--client", "claude-code", "--dry-run", "--json"]
-status.code = 0
-fs.sandbox = true
-fs.base = "cli-setup-claude-dry-run-json.in"

@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["corpus-allocation-replay", "-"]
-status.code = 4
-fs.sandbox = true

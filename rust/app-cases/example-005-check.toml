@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["check", ".", "--before", "BEFORE", "--after", "AFTER", "--neutral", "NEUTRAL", "--neutral-reason", "explicit control reason", "--test", "tests/regression.test.js", "--base-test", "tests/base.test.js", "--out", ".assertledger/evidence", "--container-image", "node@sha256:DIGEST"]
-status.code = 4
-fs.sandbox = true

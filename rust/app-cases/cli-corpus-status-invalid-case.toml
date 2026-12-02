@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["corpus-status", "corpus"]
-status.code = 3
-fs.sandbox = true
-fs.base = "cli-corpus-status-invalid-case.in"

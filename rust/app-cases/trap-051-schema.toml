@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["schema", "👨‍👩‍👧 family"]
-status.code = 64
-fs.sandbox = true

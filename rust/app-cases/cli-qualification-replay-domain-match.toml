@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["qualification-replay", "-", "--domain", "domain.json"]
-status.code = 0
-fs.sandbox = true
-fs.base = "cli-qualification-replay-domain-match.in"

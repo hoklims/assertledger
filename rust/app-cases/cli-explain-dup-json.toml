@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["explain", "GIT_DISABLED", "--json", "--json"]
-status.code = 64
-fs.sandbox = true

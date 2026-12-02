@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["connect", "héllo wörld", "--client", "claude-code"]
-status.code = 5
-fs.sandbox = true
-fs.base = "trap-072-connect.in"

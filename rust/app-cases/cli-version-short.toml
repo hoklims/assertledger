@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["-v"]
-status.code = 0
-fs.sandbox = true

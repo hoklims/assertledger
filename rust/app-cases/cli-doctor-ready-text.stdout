@@ -1,7 +1,0 @@
-Status: WOULD_CREATE
-Reason codes: none
-Required operator inputs: worlds, candidates
-
-Next safe action: assertledger audit . --json
-Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization.
-This static diagnostic does not prove campaign evidence or MCP connectivity.

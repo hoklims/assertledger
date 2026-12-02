@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["explain", "héllo wörld", "GIT_DISABLED", "NO_SUCH_CODE"]
-status.code = 4
-fs.sandbox = true

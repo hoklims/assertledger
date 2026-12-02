@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["verify", "assertledger.container-request.json", "--container-runtime", "👍🏽 thumbs", "--json"]
-status.code = 5
-fs.sandbox = true

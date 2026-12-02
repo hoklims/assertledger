@@ -1,0 +1,26 @@
+[package]
+name = "assertledger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Standalone pure-Rust CLI and MCP server for AssertLedger"
+
+[[bin]]
+name = "assertledger"
+path = "src/main.rs"
+
+[dependencies]
+build-info-rs = { path = "../build-info-rs" }
+clap = "4"
+contracts-rs = { path = "../contracts-rs" }
+core-rs = { path = "../core-rs" }
+diagnostics-rs = { path = "../diagnostics-rs" }
+engine-rs = { path = "../engine-rs" }
+engine-runtime-rs = { path = "../engine-runtime-rs" }
+evaluation-rs = { path = "../evaluation-rs" }
+mcp-rs = { path = "../mcp-rs" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+version-rs = { path = "../version-rs" }

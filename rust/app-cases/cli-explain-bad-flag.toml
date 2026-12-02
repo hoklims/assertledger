@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["explain", "--bad"]
-status.code = 64
-fs.sandbox = true

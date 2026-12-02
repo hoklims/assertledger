@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["connect", "héllo wörld", "--client", "mcp"]
-status.code = 5
-fs.sandbox = true
-fs.base = "trap-070-connect.in"

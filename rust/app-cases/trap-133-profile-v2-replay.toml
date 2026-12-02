@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["profile-v2-replay", "-"]
-status.code = 4
-fs.sandbox = true

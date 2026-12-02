@@ -1,1 +1,0 @@
-{"schemaVersion":"1.0.0","status":"REFUSED","reasonCodes":["UNSAFE_LOCAL_EXECUTION_NOT_ACKNOWLEDGED"],"scope":"SHIPPED_FIXTURE_ONLY","requiredFlag":"--allow-unsafe-execution","execution":"UNSANDBOXED"}

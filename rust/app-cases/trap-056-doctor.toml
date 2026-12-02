@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["doctor", "héllo wörld", "--framework", "node:test", "--package-manager", "npm", "--exclude", ".tmp", "--json"]
-status.code = 4
-fs.sandbox = true
-fs.base = "trap-056-doctor.in"

@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["profile-replay", "assertledger.profile-report.json", "--json"]
-status.code = 5
-fs.sandbox = true

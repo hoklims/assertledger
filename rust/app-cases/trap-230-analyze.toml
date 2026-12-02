@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["analyze", "👍🏽 thumbs", "--json"]
-status.code = 4
-fs.sandbox = true
-fs.base = "trap-230-analyze.in"

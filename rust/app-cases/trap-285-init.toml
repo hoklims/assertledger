@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["init", "日本語", "--dry-run", "--json"]
-status.code = 4
-fs.sandbox = true

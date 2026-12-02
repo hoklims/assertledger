@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["check", ".", "--before", "héllo wörld", "--neutral", "HEAD", "--neutral-reason", "control", "--test", "tests/r.test.js", "--base-test", "tests/base.test.js", "--out", "out"]
-status.code = 4
-fs.sandbox = true

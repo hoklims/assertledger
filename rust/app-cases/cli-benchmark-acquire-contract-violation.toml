@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["benchmark-acquire", "-", "--allow-unsafe-execution"]
-status.code = 4
-fs.sandbox = true

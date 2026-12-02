@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["connect", ".", "--client", "mcp"]
-status.code = 0
-fs.sandbox = true
-fs.base = "cli-connect-mcp.in"

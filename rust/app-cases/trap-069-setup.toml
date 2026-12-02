@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["setup", "héllo wörld", "--client", "invalid", "--json"]
-status.code = 64
-fs.sandbox = true

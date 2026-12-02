@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["analyze", "héllo wörld", "--unknown"]
-status.code = 64
-fs.sandbox = true

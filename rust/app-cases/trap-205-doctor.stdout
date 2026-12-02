@@ -1,8 +1,0 @@
-Status: CONFLICT
-Reason codes: REPOSITORY_ROOT_INVALID
-Required operator inputs: worlds, candidates
-REPOSITORY_ROOT_INVALID: The initialization root does not resolve to an accessible directory.
-Next action: Pass an existing repository directory to init or doctor and check its access permissions.
-Next safe action: assertledger audit . --json
-Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization.
-This static diagnostic does not prove campaign evidence or MCP connectivity.

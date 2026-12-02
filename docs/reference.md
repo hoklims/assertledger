@@ -1,11 +1,12 @@
-# CLI, SDK and MCP reference
+# CLI and MCP reference
 
 [Back to the introduction](../README.md) · [Introduction en français](../README.fr.md)
 
 ## JSON CLI
 
-This reference uses the installed or locally linked `assertledger` command. When working from
-the source branch, build first and replace `assertledger` with `node dist/cli.js`.
+This reference uses the installed `assertledger` binary. When working from the source branch, build
+first with `cargo build --release --bin assertledger` and replace `assertledger` with
+`./target/release/assertledger` (or `.\target\release\assertledger.exe` on Windows).
 
 For a first run, use `assertledger doctor .` and the [Git qualification guide](git-regression.md).
 `assertledger connect . --client codex` prints a read-only MCP configuration; see
@@ -142,9 +143,15 @@ artifacts and commands remain supported.
 
 The checked-in [`conformance v1 bundle`](conformance-v1.md) locks autonomous inputs, complete
 expected outputs, negative replay witnesses, the v1 schema bytes, and selected public digests; an
-additive lock covers the schemas published after v1. `pnpm check` validates this static oracle without regenerating it.
+additive lock covers the schemas published after v1. `cargo test --workspace` validates this static
+oracle without regenerating it.
 
-## TypeScript SDK
+## TypeScript SDK (retired in v3.0.0)
+
+> **Retired in v3.0.0:** The JS/TS programmatic SDK (`import { AssertLedger } from "assertledger"`)
+> was retired with the v3.0.0 cutover to the standalone native Rust binary. New integrations should
+> invoke the `assertledger` CLI (JSON over stdout/stdin) or the `assertledger mcp` stdio server.
+> The v1/v2 SDK details below are retained for historical reference.
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -290,7 +297,8 @@ server name reported to clients is `assertledger`. Every tool is registered twic
 `assertledger_*` name and a legacy `testforge_*` name bound to the same handler and the same tool
 configuration. The schema lookup pair has no single fixed output schema because its selected JSON
 Schema document varies; every other pair shares the same output-schema object. The default server
-exposes thirty-four read-only tools:
+exposes 37 read-only tools (48 tools when started with `--allow-unsafe-execution`), including the
+core pairs below:
 
 | Preferred tool | Legacy alias | Purpose |
 | --- | --- | --- |
@@ -340,12 +348,19 @@ evidence manifest. The operator's capability is required for both tools.
 
 ## Continuous integration
 
-Run `pnpm check` on every change. The included GitHub Actions workflow runs this gate on Node.js 22
-and 24 with Bun 1.4.4 on Ubuntu, Windows and macOS. A separate matrix installs and exercises the packed artifact
-on Ubuntu and Windows with Node.js 22.15.0 and 24. On Ubuntu, the gate also runs the real-daemon
-[container isolation](container-isolation.md) suite. A CI job that executes campaigns must
-also treat `trusted-local` as `UNSANDBOXED`: use an isolated runner without secrets or host
-credentials, and pass `--allow-unsafe-execution` only from reviewed CI configuration.
+Run the pure-Rust workspace gate on every change:
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --bin assertledger
+```
+
+The included GitHub Actions CI workflow (`.github/workflows/ci.yml`) runs this gate plus end-to-end
+release-binary smoke tests and a live MCP stdio handshake on Ubuntu, Windows, and macOS. A CI job
+that executes campaigns must treat `trusted-local` as `UNSANDBOXED`: use an isolated runner without
+secrets or host credentials, and pass `--allow-unsafe-execution` only from reviewed CI configuration.
 
 ## Decision semantics
 

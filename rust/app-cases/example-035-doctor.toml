@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["doctor", ".", "--exclude", ".claude", "--exclude", ".omx", "--json"]
-status.code = 4
-fs.sandbox = true

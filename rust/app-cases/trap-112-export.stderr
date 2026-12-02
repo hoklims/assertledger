@@ -1,7 +1,0 @@
-EVIDENCE_EXPORT_REQUEST_INVALID: ✖ Unrecognized keys: "n", "f", "t", "neg"
-✖ Invalid input: expected "1.0.0"
-  → at schemaVersion
-✖ Invalid input: expected object, received undefined
-  → at manifest
-✖ Invalid input: expected object, received undefined
-  → at consumerRequest

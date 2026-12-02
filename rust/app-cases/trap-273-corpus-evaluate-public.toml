@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["corpus-evaluate-public", "👍🏽 thumbs"]
-status.code = 3
-fs.sandbox = true
-fs.base = "trap-273-corpus-evaluate-public.in"

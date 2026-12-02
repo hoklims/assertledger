@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["replay", "historical-strong-manifest.json", "--json"]
-status.code = 5
-fs.sandbox = true

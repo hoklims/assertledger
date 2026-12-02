@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["benchmark-acquire-replay", "assertledger.benchmark-acquisition-result.json", "--json"]
-status.code = 5
-fs.sandbox = true

@@ -1,4 +1,0 @@
-bin.name = "cli"
-args = ["benchmark", "héllo wörld", "--json"]
-status.code = 5
-fs.sandbox = true

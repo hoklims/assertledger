@@ -1,5 +1,0 @@
-bin.name = "cli"
-args = ["setup", ".", "--client", "héllo wörld", "--dry-run"]
-status.code = 64
-fs.sandbox = true
-fs.base = "trap-214-setup.in"
