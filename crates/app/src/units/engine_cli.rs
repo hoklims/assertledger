@@ -930,7 +930,7 @@ fn initialize_repository_cli(
         })
     };
 
-    let in_scope_files: Vec<String> = inventory
+    let mut in_scope_files: Vec<String> = inventory
         .files
         .iter()
         .filter(|f| outside_candidate_roots(f))
@@ -939,18 +939,29 @@ fn initialize_repository_cli(
 
     let mut contents: HashMap<String, String> = HashMap::new();
     let mut evidence_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut unreadable_evidence: BTreeSet<String> = BTreeSet::new();
     for file in &in_scope_files {
         if init_evidence_kind(file).is_some() || file == "package.json" || file == "pyproject.toml"
         {
             let bytes = match fs::read(root.join(file)) {
                 Ok(b) => b,
-                Err(_) if options.dry_run => continue,
+                Err(e) if options.dry_run => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Note: skipped unreadable evidence file during doctor scan: {file} ({e})"
+                    );
+                    unreadable_evidence.insert(file.clone());
+                    continue;
+                }
                 Err(e) => return Err(format!("{file}: {e}")),
             };
             let text = String::from_utf8_lossy(&bytes).into_owned();
             evidence_bytes.insert(file.clone(), bytes);
             contents.insert(file.clone(), text);
         }
+    }
+    if !unreadable_evidence.is_empty() {
+        in_scope_files.retain(|f| !unreadable_evidence.contains(f));
     }
 
     let package_doc: Option<Map<String, Value>> = match contents.get("package.json") {
