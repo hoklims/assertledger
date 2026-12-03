@@ -4784,7 +4784,7 @@ fn handle_command_with_tty(
                     InputOutcome::Exit(code) => return Some(code),
                 },
             };
-            let opts = CliInitOptions {
+            let mut opts = CliInitOptions {
                 dry_run: has_flag("--dry-run"),
                 update: has_flag("--update"),
                 exclude: if exclude.is_empty() {
@@ -4797,6 +4797,15 @@ fn handle_command_with_tty(
                 adapter_config_path,
                 test_command,
             };
+            if opts.update && root.join(INIT_CONFIG_FILE).is_file() {
+                let (recovered, _) = recover_operator_init_options(&root);
+                if opts.adapter_config_path.is_none() {
+                    opts.adapter_config_path = recovered.adapter_config_path;
+                }
+                if opts.test_command.is_none() {
+                    opts.test_command = recovered.test_command;
+                }
+            }
             let (result, _) = match initialize_repository_cli(&root_str, &opts, &mut Vec::new()) {
                 Ok(pair) => pair,
                 Err(err) => return Some(emit_engine_error(&err, stderr)),
@@ -6379,6 +6388,30 @@ mod tests {
         assert!(
             preserved_cfg.contains("--bail") && preserved_cfg.contains("tests/three.test.ts"),
             "interactive update must keep custom testCommand AND add new test file: {preserved_cfg}"
+        );
+
+        // Explicit `init . --update` via CLI handler must also preserve recorded custom testCommand!
+        fs::write(
+            repo.join("tests/four.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('4', () => expect(4).toBe(4));\n",
+        )
+        .unwrap();
+        let mut init_cache = None;
+        let mut init_out = Vec::new();
+        let mut init_err = Vec::new();
+        let init_code = handle_command(
+            "init",
+            &s_args(&["init", &root_str, "--update"]),
+            &repo,
+            &mut init_cache,
+            &mut init_out,
+            &mut init_err,
+        );
+        assert_eq!(init_code, Some(ExitCode::SUCCESS));
+        let cli_updated_cfg = fs::read_to_string(repo.join(INIT_CONFIG_FILE)).unwrap();
+        assert!(
+            cli_updated_cfg.contains("--bail") && cli_updated_cfg.contains("tests/four.test.ts"),
+            "CLI init --update must preserve recorded testCommand AND add new test file: {cli_updated_cfg}"
         );
 
         // 5b. Lockfile-less repository initialized with `--package-manager npm` must NOT be reported as Absent!
