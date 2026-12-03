@@ -32,6 +32,7 @@ use crate::units::cli_misc::{
     EVIDENCE_EXPORT_REQUEST_FIELDS, QUALIFICATION_PLAN_FIELDS, format_v8_json_parse_error,
     format_zod_issues_json_object_error, format_zod_pretty_object_error,
 };
+use crate::units::tty::{self, Style};
 use crate::units::usage::USAGE;
 
 /// Matches `MAXIMUM_JSON_INPUT_BYTES` in `src/cli.ts:134`.
@@ -344,6 +345,48 @@ fn build_provider_manifest() -> Result<Value, String> {
     create_evidence_provider_manifest(&identity).map_err(|err| err.to_string())
 }
 
+fn render_replay_human(
+    result: &Value,
+    manifest_arg: Option<&str>,
+    artifact_digest: Option<&str>,
+    use_color: bool,
+) -> String {
+    let style = Style::new(use_color);
+    let valid = result.get("valid").and_then(Value::as_bool) == Some(true);
+    let verdict = if valid { "VALID" } else { "INVALID" };
+    let rail = |key: &str| {
+        if result.get(key).and_then(Value::as_bool) == Some(true) {
+            "PASS".to_string()
+        } else {
+            "FAIL".to_string()
+        }
+    };
+    let rows = vec![
+        vec!["Schema".to_string(), rail("schemaValid")],
+        vec!["Decision digest".to_string(), rail("decisionDigestValid")],
+        vec!["Artifact digest".to_string(), rail("artifactDigestValid")],
+        vec![
+            "Decision semantics".to_string(),
+            rail("decisionSemanticsValid"),
+        ],
+    ];
+    let mut lines = vec![
+        style.verdict_header("AssertLedger replay", verdict),
+        style.table(&["Rail", "Status"], &rows),
+    ];
+    if let Some(digest) = artifact_digest {
+        lines.push(format!("Artifact digest: {digest}"));
+    }
+    let target = manifest_arg
+        .filter(|path| !path.is_empty() && *path != "-")
+        .unwrap_or("<manifest.json>");
+    lines.push(style.tip(&format!(
+        "run 'assertledger view {target} --open' to inspect interactively"
+    )));
+    format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
 fn handle_command(
     command: &str,
     argv: &[OsString],
@@ -352,7 +395,31 @@ fn handle_command(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<ExitCode> {
+    handle_command_with_tty(
+        command,
+        argv,
+        cwd,
+        stdin_cache,
+        stdout,
+        stderr,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_command_with_tty(
+    command: &str,
+    argv: &[OsString],
+    cwd: &Path,
+    stdin_cache: &mut Option<Vec<u8>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    is_tty: bool,
+    use_color: bool,
+) -> Option<ExitCode> {
     let positional = positional_arguments(argv, &[]);
+    let json_flag = argv.iter().any(|a| a.as_os_str() == OsStr::new("--json"));
 
     match command {
         "provider" => match build_provider_manifest() {
@@ -360,15 +427,12 @@ fn handle_command(
             Err(_) => None,
         },
         "replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
+            let manifest_arg = positional.get(1).map(String::as_str);
+            let input = match read_json_input(manifest_arg, cwd, stdin_cache, stderr) {
                 InputOutcome::Value(v) => v,
                 InputOutcome::Exit(code) => return Some(code),
             };
+            let artifact_digest = input.get("artifactDigest").and_then(Value::as_str);
 
             if parse_versioned_evidence_manifest(&input).is_err() {
                 let result = json!({
@@ -378,7 +442,13 @@ fn handle_command(
                     "artifactDigestValid": false,
                     "decisionSemanticsValid": false,
                 });
-                let _ = write_json_value(stdout, &result);
+                if !json_flag && is_tty {
+                    let rendered =
+                        render_replay_human(&result, manifest_arg, artifact_digest, use_color);
+                    let _ = stdout.write_all(rendered.as_bytes());
+                } else {
+                    let _ = write_json_value(stdout, &result);
+                }
                 return Some(ExitCode::from(4));
             }
             let replayed = replay_evidence_manifest(&input);
@@ -389,7 +459,13 @@ fn handle_command(
                 "artifactDigestValid": replayed.artifact_digest_valid,
                 "decisionSemanticsValid": replayed.decision_semantics_valid,
             });
-            let _ = write_json_value(stdout, &result);
+            if !json_flag && is_tty {
+                let rendered =
+                    render_replay_human(&result, manifest_arg, artifact_digest, use_color);
+                let _ = stdout.write_all(rendered.as_bytes());
+            } else {
+                let _ = write_json_value(stdout, &result);
+            }
             Some(if replayed.valid {
                 ExitCode::SUCCESS
             } else {
@@ -761,15 +837,19 @@ pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     };
 
     let mut stdin_cache: Option<Vec<u8>> = None;
+    let is_tty = tty::stdout_is_terminal();
+    let use_color = tty::color_enabled();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    handle_command(
+    handle_command_with_tty(
         &resolved,
         &argv,
         &cwd,
         &mut stdin_cache,
         &mut stdout,
         &mut stderr,
+        is_tty,
+        use_color,
     )
 }
 
@@ -890,5 +970,48 @@ mod tests {
             String::from_utf8_lossy(&out),
             "{\"wall\":3041,\"negZero\":0,\"frac\":1.25,\"nested\":[10]}\n"
         );
+    }
+
+    #[test]
+    fn replay_json_flag_is_pure_even_on_colored_tty_and_tty_renders_rails_table() {
+        let mut stdin_cache = Some(b"{}".to_vec());
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        let code_json = handle_command_with_tty(
+            "replay",
+            &os_args(&["replay", "-", "--json"]),
+            Path::new("."),
+            &mut stdin_cache,
+            &mut json_out,
+            &mut json_err,
+            true,
+            true,
+        );
+        assert_eq!(code_json, Some(ExitCode::from(4)));
+        assert!(json_err.is_empty());
+        let json_text = String::from_utf8_lossy(&json_out);
+        assert!(!json_text.contains('\x1b'));
+        let parsed: Value = serde_json::from_str(json_text.trim()).expect("pure json");
+        assert_eq!(parsed["valid"], false);
+
+        let mut tty_out = Vec::new();
+        let mut tty_err = Vec::new();
+        let code_tty = handle_command_with_tty(
+            "replay",
+            &os_args(&["replay", "-"]),
+            Path::new("."),
+            &mut stdin_cache,
+            &mut tty_out,
+            &mut tty_err,
+            true,
+            false,
+        );
+        assert_eq!(code_tty, Some(ExitCode::from(4)));
+        assert!(tty_err.is_empty());
+        let tty_text = String::from_utf8_lossy(&tty_out);
+        assert!(!tty_text.contains('\x1b'));
+        assert!(tty_text.contains("[INVALID]"));
+        assert!(tty_text.contains("Decision digest"));
+        assert!(tty_text.contains("Tip: run 'assertledger view <manifest.json> --open'"));
     }
 }

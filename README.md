@@ -7,48 +7,105 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 **English** · [Français](README.fr.md)
 
-[Install](#install) · [Try the example](#try-the-example) · [Understand the result](#understand-the-result) · [Use your repository](#use-your-repository) · [Documentation](#documentation)
+[Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.0.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · `node:test` & `bun:test` target adapters · CLI & MCP · MIT**
+**v3.1.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · `node:test` & `bun:test` target adapters · Proof Explorer · CLI & MCP · MIT**
 
-AssertLedger v3.0.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.1.0 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
 contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Node.js,
 Bun, or Docker are only needed as target runtimes when verifying JS/TS repositories.
 
 ## Install
 
-### Precompiled binaries (GitHub Releases)
+### 1-Line Install (recommended)
 
-Download the archive for your platform from
-[GitHub Releases](https://github.com/hoklims/assertledger/releases) and verify its checksum
-against `SHA256SUMS.txt`:
+**macOS / Linux:**
 
-- Linux x64 (`x86_64-unknown-linux-gnu`, `.tar.gz`)
-- Linux arm64 (`aarch64-unknown-linux-gnu`, `.tar.gz`)
-- Windows x64 (`x86_64-pc-windows-msvc`, `.zip`)
-- macOS arm64 (`aarch64-apple-darwin`, `.tar.gz`)
+```sh
+curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh
+```
 
-Each archive includes `assertledger` (`.exe` on Windows), the legacy `testforge` alias, `LICENSE`,
-and `README.md`. Place the binary on your `PATH`, then run:
+**Windows (PowerShell):**
+
+```powershell
+irm https://hoklims.github.io/assertledger/install.ps1 | iex
+```
+
+Both installers download the matching release archive and **verify its SHA-256 checksum against
+`SHA256SUMS.txt` before installing** `assertledger` (and the legacy `testforge` alias). After
+installation, verify with:
 
 ```sh
 assertledger version
 assertledger doctor .
 ```
 
-### Build from source (Rust stable)
+### Package managers & build from source
+
+- **Homebrew** (macOS arm64 / Linux): formula template in [`packaging/homebrew/assertledger.rb`](packaging/homebrew/assertledger.rb)
+  ```sh
+  brew install ./packaging/homebrew/assertledger.rb
+  ```
+- **Scoop** (Windows x64): manifest in [`packaging/scoop/assertledger.json`](packaging/scoop/assertledger.json)
+  ```powershell
+  scoop install ./packaging/scoop/assertledger.json
+  ```
+- **Cargo** (Rust stable, edition 2024):
+  ```sh
+  git clone --branch v3.1.0 https://github.com/hoklims/assertledger.git
+  cd assertledger
+  cargo install --path crates/app
+  ```
+
+### Precompiled binaries & SLSA provenance (GitHub Releases)
+
+Download the archive for your platform from
+[GitHub Releases](https://github.com/hoklims/assertledger/releases):
+
+- Linux x64 (`x86_64-unknown-linux-gnu`, `.tar.gz`)
+- Linux arm64 (`aarch64-unknown-linux-gnu`, `.tar.gz`)
+- Windows x64 (`x86_64-pc-windows-msvc`, `.zip`)
+- macOS arm64 (`aarch64-apple-darwin`, `.tar.gz`)
+
+Verify both its checksum against `SHA256SUMS.txt` and its signed **SLSA build provenance** via
+GitHub CLI:
 
 ```sh
-git clone --branch v3.0.0 https://github.com/hoklims/assertledger.git
-cd assertledger
-cargo build --release --bin assertledger
-# Or install directly into ~/.cargo/bin:
-cargo install --path crates/app
+gh attestation verify <archive> --repo hoklims/assertledger
 ```
 
-The [historical correction demo](examples/git-history/README.md) runs from the installed binary.
-The source example below walks through the evidence step by step.
+Each archive includes `assertledger` (`.exe` on Windows), the legacy `testforge` alias, `LICENSE`,
+and `README.md`. The [historical correction demo](examples/git-history/README.md) runs directly
+from the installed binary.
+
+## Interactive Proof Explorer (`assertledger view`)
+
+Generate a self-contained, offline-ready HTML Proof Explorer from a demo run, a verification
+campaign, or any saved `manifest.json` — with zero CDN calls and zero external dependencies:
+
+```sh
+# Run the shipped example and emit a standalone interactive report:
+assertledger demo --allow-unsafe-execution --report-html report.html
+
+# Open any saved manifest in your browser or save it as a standalone HTML file:
+assertledger view manifest.json --open
+assertledger view manifest.json --out report.html
+```
+
+What you get inside the Proof Explorer:
+
+- **3-Worlds Matrix**: Every candidate test evaluated against Fixed code (`REFERENCE`), Known fault
+  (`TARGET`), and Neutral control (`NEUTRAL`), separating strong detections, `WEAK_ORACLE` tests,
+  and operational errors (timeouts and crashes never count as bug detections).
+- **Side-by-Side Bug ↔ Test Inspector**: Click any row or cell to inspect world fault details,
+  candidate gates, per-attempt observations, exit codes, durations, and actionable next steps.
+- **Live 4-Rail Tamper Lab**: Recomputes canonical JSON + SHA-256 `decisionDigest` and
+  `artifactDigest`, schema validity, and deterministic decision semantics right in the browser —
+  edit any field in the Tamper Lab to watch the integrity rails fail in real time.
+- **Zero-Upload Drag & Drop**: Inspect any local `manifest.json` directly in your browser on GitHub
+  Pages at **[https://hoklims.github.io/assertledger/](https://hoklims.github.io/assertledger/)**
+  (100% client-side, zero network upload).
 
 ## A passing test can miss the bug
 
@@ -91,13 +148,17 @@ tests above. Inspect [its request](examples/node-test/request.json), then run:
 
 ```sh
 assertledger demo --allow-unsafe-execution
-# Or inspect the complete manifest directly:
+# Generate an interactive HTML Proof Explorer at the same time:
+assertledger demo --allow-unsafe-execution --report-html report.html
+# Or emit the complete machine-readable manifest:
 assertledger verify examples/node-test/request.json --allow-unsafe-execution --json
 ```
 
 `demo` copies the shipped example to a disposable temporary directory and removes it afterward.
 Its result demonstrates the installed AssertLedger binary only; it is not evidence about your
-repository.
+repository. On interactive terminals, commands print concise human-readable summaries (honoring
+`NO_COLOR` and `TERM=dumb`); passing `--json` always emits 100% pure machine-readable JSON on
+stdout with zero ANSI escape sequences.
 
 > **Run trusted code only.** `--allow-unsafe-execution` authorizes local code execution.
 > This backend is explicitly **UNSANDBOXED**. Use a trusted checkout; it cannot contain hostile code.
@@ -115,13 +176,15 @@ Expected decision:
 That is the `decision` section of the full manifest. The `weak` candidate is marked `WEAK_ORACLE`.
 The manifest also records the controls, attempts, observed outcomes, digests and execution limits.
 
-### Save and replay the evidence
+### Save, replay, and explore the evidence
 
-Write the manifest directly from the CLI and replay it without re-running tests:
+Write the manifest directly from the CLI, replay it without re-running tests, or open it in the
+Proof Explorer:
 
 ```sh
 assertledger verify examples/node-test/request.json --allow-unsafe-execution --json > manifest.json
 assertledger replay manifest.json --json
+assertledger view manifest.json --open
 ```
 
 All five replay fields should be `true`: `valid`, `schemaValid`, `decisionDigestValid`,
@@ -154,17 +217,17 @@ assertledger doctor path/to/your-repository --json
 To preview initialization and a read-only agent connection as one conflict-checked operation:
 
 ```sh
-assertledger setup path/to/your-repository --client codex --dry-run
-assertledger setup path/to/your-repository --client codex --write
+assertledger setup path/to/your-repository --client mcp-json --dry-run
+assertledger setup path/to/your-repository --client mcp-json --write
 ```
 
-Use `--client claude-code` for Claude Code. The preview is also the default when neither mode flag
-is present. `setup` and `connect` configure the native `assertledger` binary automatically (with an
-optional `ASSERTLEDGER_BIN` environment variable override). Setup checks every initialization and
-connection target before its first managed-file write. If a connection conflict appears after
-initialization, setup removes only init files that this invocation created and that still match its
-exact bytes. Anything it cannot safely restore is reported as `PARTIAL_FAILURE` with exit code 5
-and an explicit unresolved-file list.
+Supported `--client` targets are `mcp-json` (universal `.mcp.json`), `cursor`, `vscode`, `codex`,
+and `claude-code`. Preview is the default when neither mode flag is present. `setup` and `connect`
+configure the native `assertledger` binary automatically (with an optional `ASSERTLEDGER_BIN`
+environment variable override). Setup checks every initialization and connection target before its
+first managed-file write. If a connection conflict appears after initialization, setup removes only
+init files that this invocation created and that still match its exact bytes. Anything it cannot
+safely restore is reported as `PARTIAL_FAILURE` with exit code 5 and an explicit unresolved-file list.
 
 `WOULD_CREATE` means a configuration can be planned. You still supply the candidate and controls.
 The [initialization guide](docs/repository-init.md) explains `init`, the configuration and evidence
@@ -194,9 +257,16 @@ the [v5 migration guide](docs/migration-verification-v5.md).
 
 Choose the buggy commit (`BEFORE`), its correction (`AFTER`) and a neutral control (`NEUTRAL`).
 The candidate comes from `AFTER`; the exact same bytes run in all three worlds.
-Replace the paths, revisions and neutral reason below with your own:
+
+`check` provides smart defaults when omitted (`--before HEAD~1`, `--after HEAD`,
+`--out .assertledger/check-evidence`) and a safe `--dry-run` mode that prints the resolved
+campaign plan without executing any tests or requiring `--allow-unsafe-execution`:
 
 ```sh
+# Safe preview (no test execution, exit 0):
+assertledger check . --neutral NEUTRAL --neutral-reason "Explain why this control preserves the expected behavior" --test tests/regression.test.js --base-test tests/base.test.js --dry-run
+
+# Full execution (explicit opt-in required):
 assertledger check path/to/your-repository --before BEFORE --after AFTER --neutral NEUTRAL --neutral-reason "Explain why this control preserves the expected behavior" --test tests/regression.test.js --base-test tests/base.test.js --out .assertledger/evidence-001 --allow-unsafe-execution
 ```
 
@@ -212,47 +282,99 @@ The command saves `summary.md`, `executed-request.json` and `manifest.json` in a
 a temporary snapshot that has been removed; preserve the Git revisions if you need to run again.
 Read the [Git workflow guide](docs/git-regression.md) for limits and neutral-control semantics.
 
-## Use it with an agent
+## 1-Click AI Agent / MCP Onboarding
 
 An agent can propose a candidate; the deterministic Rust engine evaluates the observations.
-Use the CLI, the [agent skill](integrations/skill/SKILL.md), or the
-[MCP v2 stdio server](docs/reference.md#mcp-v2-over-stdio).
+Every generated MCP configuration starts **read-only by default (37 tools)**; execution tools
+(**48 tools**) require an explicit operator opt-in (`--allow-unsafe-execution`).
 
-Run the MCP server directly over stdio (read-only by default — 37 tools; 48 tools only when
-explicitly started with `--allow-unsafe-execution`):
-
-```sh
-assertledger mcp --root path/to/your-repository
-```
-
-Or generate a project-scoped Codex configuration pointing automatically at the native binary
-(override with `ASSERTLEDGER_BIN` if needed):
+### Universal `.mcp.json` & client-specific setup
 
 ```sh
-assertledger connect path/to/your-repository --client codex
+# Universal .mcp.json (Claude Code, Cursor, VS Code, Antigravity):
+assertledger setup . --client mcp-json --write
+
+# Or target a specific client directly (connect previews by default; add --write to apply):
+assertledger connect . --client cursor --write
+assertledger connect . --client vscode --write
+assertledger connect . --client codex --write
+assertledger connect . --client claude-code --write
 ```
 
-This previews the configuration and packaged skill. Add `--write` to install both; different
-existing content is preserved and reported as a conflict. The generated MCP server starts read-only.
-Candidate execution requires a separate explicit opt-in. See [developer entry points](docs/developer-experience.md)
-for project trust and reload requirements.
+### Quick CLI & deeplink install
 
-Use `--client claude-code` for Claude Code or `--client mcp` for a generic descriptor.
-`assertledger disconnect --client codex --write` removes only byte-identical owned files.
-The [client guide](docs/client-connections.md) covers installation and removal.
+- **Claude Code CLI**:
+  ```sh
+  claude mcp add assertledger -- assertledger mcp --root .
+  ```
+- **Cursor deeplink** (read-only):
+  `cursor://anysphere.cursor-deeplink/mcp/install?name=assertledger&config=eyJjb21tYW5kIjoiYXNzZXJ0bGVkZ2VyIiwiYXJncyI6WyJtY3AiLCItLXJvb3QiLCIuIl19`
+- **VS Code deeplink** (read-only):
+  `vscode:mcp/install?%7B%22name%22%3A%22assertledger%22%2C%22command%22%3A%22assertledger%22%2C%22args%22%3A%5B%22mcp%22%2C%22--root%22%2C%22.%22%5D%7D`
+- **Direct stdio server**:
+  ```sh
+  assertledger mcp --root path/to/your-repository
+  ```
+
+`assertledger connect . --client mcp` prints a generic stdio descriptor without writing files.
+`assertledger disconnect . --client <target> --write` removes only byte-identical owned files.
+See the [client connections guide](docs/client-connections.md), the
+[agent skill](integrations/skill/SKILL.md), and the
+[MCP v2 stdio reference](docs/reference.md#mcp-v2-over-stdio).
+
+## Official GitHub Action
+
+Use `hoklims/assertledger@v3` in GitHub Actions for instant verified binary installation, a
+Markdown PR Job Summary (`$GITHUB_STEP_SUMMARY`), and a downloadable standalone HTML Proof Explorer
+artifact:
+
+```yaml
+name: AssertLedger Evidence
+
+on: [pull_request]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify regression test
+        id: assertledger
+        uses: hoklims/assertledger@v3
+        with:
+          command: verify
+          request: examples/node-test/request.json
+          allow-unsafe-execution: "true" # Opt-in only on trusted checkouts in isolated runners
+          report-html: assertledger-report.html
+          summary: "true"
+
+      - name: Upload Proof Explorer report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: assertledger-proof-explorer
+          path: ${{ steps.assertledger.outputs.report-html }}
+```
+
+`allow-unsafe-execution` defaults to `'false'`. Leave `command` empty to use the action in
+install-only mode (putting the verified `assertledger` binary on `PATH`), or set `command` to
+`doctor`, `demo`, `verify`, or `replay`. See [docs/reference.md](docs/reference.md#github-action-actionyml)
+for all inputs and outputs.
 
 ## Documentation
 
 | You want to… | Start here |
 | --- | --- |
+| Connect an AI agent or IDE | [Client connections](docs/client-connections.md) · [Developer entry points](docs/developer-experience.md) |
 | Set up a repository | [Initialization](docs/repository-init.md) · [Static audit](docs/repository-audit.md) |
 | Verify a Bun regression | [Bun migration](docs/migration-verification-v3.md) |
 | Diagnose a blockage | [Runtime doctor](docs/runtime-doctor.md) · [Reason-code guidance](docs/diagnostics.md) |
 | Try a historical correction | [Unicode-regexp example](examples/git-history/README.md) |
-| Qualify a correction or connect Codex | [Git workflow](docs/git-regression.md) · [Developer entry points](docs/developer-experience.md) |
+| Qualify a committed correction | [Git workflow](docs/git-regression.md) |
 | Understand attribution, controls and digests | [Proof model](docs/proof-model.md) |
-| Integrate the CLI or MCP | [Integration reference](docs/reference.md) |
-| Review the Rust v3.0.0 architecture & ADRs | [Rust migration ADRs](docs/adr/rust-migration.md) · [Architecture](docs/architecture.md) |
+| Integrate the CLI, Action, or MCP | [Integration reference](docs/reference.md) |
+| Review the Rust architecture & ADRs | [Rust migration ADRs](docs/adr/rust-migration.md) · [Architecture](docs/architecture.md) |
 | Verify the distributed release | [Distribution checks](docs/distribution.md) · [CI evidence](docs/ci.md) |
 | Extend an adapter | [Adapter protocol](docs/adapter-protocol.md) |
 | Review the 1.0 scope | [Release criteria](docs/release-1.0.md) · [Roadmap](docs/roadmap.md) |

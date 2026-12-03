@@ -9,19 +9,28 @@ first with `cargo build --release --bin assertledger` and replace `assertledger`
 `./target/release/assertledger` (or `.\target\release\assertledger.exe` on Windows).
 
 For a first run, use `assertledger doctor .` and the [Git qualification guide](git-regression.md).
-`assertledger connect . --client codex` prints a read-only MCP configuration; see
+`assertledger connect . --client mcp-json` previews a universal read-only `.mcp.json` configuration
+(also supporting `--client cursor`, `--client vscode`, `--client codex`, `--client claude-code`,
+and `--client mcp`); see [client connections](client-connections.md) and
 [developer entry points](developer-experience.md) for creation, conflicts and trust requirements.
 
 ```sh
 assertledger init . --dry-run --json
 assertledger init . --json
-assertledger setup . --client codex --dry-run --json
-assertledger setup . --client codex --write --json
+assertledger setup . --client mcp-json --dry-run --json
+assertledger setup . --client mcp-json --write --json
+assertledger connect . --client cursor --write
+assertledger connect . --client vscode --write
 assertledger demo --allow-unsafe-execution --json
+assertledger demo --allow-unsafe-execution --report-html report.html
+assertledger check . --neutral NEUTRAL --neutral-reason "..." --test tests/reg.test.js --base-test tests/base.test.js --dry-run
+assertledger view manifest.json --open
+assertledger view manifest.json --out report.html
 assertledger audit . --json
 assertledger analyze . --json
 assertledger schema verification-request --json
 assertledger verify assertledger.request.json --allow-unsafe-execution --json
+assertledger verify assertledger.request.json --allow-unsafe-execution --report-html report.html
 assertledger verify assertledger.container-request.json --container-runtime '["docker"]' --json
 assertledger verify assertledger.windows-request.json --allow-windows-native-execution --json
 assertledger import-witness witness.json --out evidence --allow-unsafe-execution --json
@@ -37,11 +46,43 @@ assertledger benchmark assertledger.benchmark-request.json --json
 assertledger benchmark-replay assertledger.benchmark-artifact.json --json
 assertledger benchmark-acquire assertledger.benchmark-acquisition-request.json --allow-unsafe-execution --json
 assertledger benchmark-acquire-replay assertledger.benchmark-acquisition-result.json --json
-assertledger mcp
-# Operator-only opt-in: assertledger mcp --allow-unsafe-execution
+assertledger mcp --root .
+# Operator-only opt-in: assertledger mcp --root . --allow-unsafe-execution
 ```
 
 Every command above also runs identically under the legacy `testforge` binary name.
+
+On interactive terminals, human-readable commands (`demo`, `verify`, `replay`, `doctor`, `check`)
+emit concise colored verdict headers and tables (respecting `NO_COLOR` and `TERM=dumb`). Whenever
+`--json` is passed, stdout is strictly pure machine-readable JSON with zero ANSI escape sequences.
+
+### Progressive `check` defaults and `--dry-run`
+
+`check` supports additive defaults when omitted:
+- `--before` defaults to `HEAD~1`
+- `--after` defaults to `HEAD`
+- `--out` defaults to `.assertledger/check-evidence`
+
+`--neutral`, `--neutral-reason`, `--test`, and `--base-test` remain explicitly declared. Passing
+`--dry-run` resolves and prints the planned regression check (human output or `--json`) and exits
+`0` without executing tests or requiring `--allow-unsafe-execution`. Actual test execution still
+strictly requires `--allow-unsafe-execution` or `--container-image`.
+
+### Interactive Proof Explorer (`view` and `--report-html`)
+
+`assertledger view <manifest.json> [--open] [--out <path>]` renders a single, self-contained,
+zero-CDN HTML Proof Explorer embedded directly in the native binary. `demo` and `verify` also
+accept `--report-html <path>` to write the same standalone report alongside their normal output
+(without altering `--json` stdout when both flags are passed).
+
+The generated HTML report includes:
+- **3-Worlds Matrix**: candidate outcomes across Fixed code (`REFERENCE`), Known fault (`TARGET`),
+  and Neutral control (`NEUTRAL`).
+- **Side-by-Side Bug ↔ Test Inspector**: declared world files, candidate gates, per-attempt
+  observations, exit codes, durations, and next actions.
+- **Live 4-Rail Tamper Lab**: client-side canonical JSON + SHA-256 recomputation (`decisionDigest`,
+  `artifactDigest`, schema validity, and decision semantics) plus zero-upload local Drag & Drop
+  (also hosted at `https://hoklims.github.io/assertledger/`).
 
 `analyze` takes the repository root and `--json` only; its output is always JSON. Any other option
 exits 64 with the usage and writes nothing to stdout. To leave an entry out of the analyzed set,
@@ -130,7 +171,7 @@ the two trust/provenance schemas directly.
 A complete runnable verification request
 is available at
 [`examples/node-test/request.json`](../examples/node-test/request.json).
-After building the package, the
+With the installed binary or a release build, the
 [`Agentic Test Profile example`](../examples/agentic-profile/profile-manifest.mjs) derives a report
 directly from any replay-valid manifest. The first two real-campaign results and their limitations
 are recorded in [`docs/agentic-test-profile-pilot.md`](agentic-test-profile-pilot.md).
@@ -272,11 +313,11 @@ strict cases from three sources cover every hypothesis and include physically se
 private splits.
 
 ```sh
-tsx scripts/evaluate-agentic-profile-corpus.ts status benchmarks/agentic-profile \
+assertledger corpus-status benchmarks/agentic-profile \
   --trust-policy operator-policy.json --trust-policy-digest sha256:...
-tsx scripts/evaluate-agentic-profile-corpus.ts evaluate-public benchmarks/agentic-profile \
+assertledger corpus-evaluate-public benchmarks/agentic-profile \
   --trust-policy operator-policy.json --trust-policy-digest sha256:...
-tsx scripts/evaluate-agentic-profile-corpus.ts evaluate-holdout benchmarks/agentic-profile \
+assertledger corpus-evaluate-holdout benchmarks/agentic-profile \
   --trust-policy operator-policy.json --trust-policy-digest sha256:...
 ```
 
@@ -327,13 +368,11 @@ input.
 `assertledger_verify`/`testforge_verify` and `assertledger_benchmark_acquire`/`testforge_benchmark_acquire`
 are absent by default, as are `assertledger_check`/`testforge_check` and
 `assertledger_doctor_runtime`/`testforge_doctor_runtime`. A server operator may register these pairs by starting
-`assertledger mcp --allow-unsafe-execution`, or by calling `createAssertLedgerServer({
-allowUnsafeExecution: true })` (the deprecated `createTestForgeServer` alias calls the identical
-factory). The tool then accepts a verification request and executes it without a second per-call
-authorization field. Run that server only inside the intended isolation boundary; do not let an MCP
-caller decide whether the capability exists. The server resolves repository roots to real paths and
-confines them to the server process's current working directory by default. Programmatic operators
-may supply a different `allowedRepositoryRoots` allowlist.
+`assertledger mcp --root <repo> --allow-unsafe-execution`. The tool then accepts a verification
+request and executes it without a second per-call authorization field. Run that server only inside
+the intended isolation boundary; do not let an MCP caller decide whether the capability exists. The
+server resolves repository roots to real paths and confines them to the configured `--root` (or the
+server process's current working directory when `--root` is omitted).
 
 The doctor pair accepts a strict `{ "root": "...", "exclude": ["..."] }` input, where the optional
 `exclude` entry names follow the [repository initialization](repository-init.md) exclusion rules,
@@ -345,6 +384,51 @@ remain outside this static readiness result.
 [runtime diagnostic contract](runtime-doctor.md), v2 for a generated Bun configuration. `check` accepts the
 [high-level Git options](git-regression.md), without a permission field, and returns the existing
 evidence manifest. The operator's capability is required for both tools.
+
+## GitHub Action (`action.yml`)
+
+The official composite action (`uses: hoklims/assertledger@v3`, defined in [`action.yml`](../action.yml))
+supports `ubuntu-latest`, `macos-latest`, and `windows-latest`. It downloads the matching release
+archive, verifies its SHA-256 checksum against `SHA256SUMS.txt`, caches the binary in
+`$RUNNER_TOOL_CACHE`, adds it to `PATH`, and optionally runs a command, writes a Markdown summary
+to `$GITHUB_STEP_SUMMARY`, and emits a standalone HTML Proof Explorer report.
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `version` | `'latest'` | Release tag to install (e.g. `v3.1.0`) or `'latest'`. |
+| `command` | `''` | Optional subcommand: `''` (install-only), `'doctor'`, `'demo'`, `'verify'`, or `'replay'`. |
+| `repository` | `'.'` | Repository path passed to `doctor`. |
+| `request` | `''` | Path to `request.json` when `command: verify`. |
+| `manifest` | `''` | Path to `manifest.json` when `command: replay`. |
+| `allow-unsafe-execution` | `'false'` | Explicit opt-in for `demo` or trusted-local `verify` (never defaults to `'true'`). |
+| `report-html` | `''` | Optional output path for a standalone HTML Proof Explorer report. |
+| `summary` | `'true'` | Appends a Markdown verdict, worlds/candidates, and digests summary to `$GITHUB_STEP_SUMMARY`. |
+
+| Output | Description |
+| --- | --- |
+| `binary` | Path to the installed `assertledger` executable. |
+| `version` | Installed AssertLedger version string. |
+| `verdict` | Campaign verdict or replay status (when `command` is set). |
+| `manifest-path` | Path to the generated or replayed manifest JSON (when applicable). |
+| `report-html` | Path to the generated HTML Proof Explorer file (when `report-html` is set). |
+
+## Release verification and SLSA provenance
+
+1-line verified installers are hosted on GitHub Pages and attached to every GitHub Release:
+- macOS / Linux: `curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh`
+- Windows (PowerShell): `irm https://hoklims.github.io/assertledger/install.ps1 | iex`
+
+Both scripts refuse installation unless the downloaded archive matches `SHA256SUMS.txt`. Release
+archives also carry signed **SLSA build provenance** attestations generated via
+`actions/attest-build-provenance@v2`, which can be verified with GitHub CLI:
+
+```sh
+gh attestation verify <archive> --repo hoklims/assertledger
+```
+
+Package-manager templates live under [`packaging/`](../packaging): Homebrew
+(`packaging/homebrew/assertledger.rb`), Scoop (`packaging/scoop/assertledger.json`), and a
+zero-`postinstall` npm binary-wrapper generator (`packaging/npm/`).
 
 ## Continuous integration
 

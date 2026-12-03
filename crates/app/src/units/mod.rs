@@ -18,11 +18,26 @@ pub mod evaluation_cli;
 pub mod explain;
 pub mod mcp_cli;
 pub mod schema;
+pub mod tty;
 pub mod usage;
 pub mod version;
+pub mod view_cli;
 
 pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     match command {
+        "view" => {
+            let mut rest = Vec::new();
+            if let Some(args) = matches.get_many::<std::ffi::OsString>("args") {
+                for arg in args {
+                    let Some(text) = arg.to_str() else {
+                        return Some(ExitCode::from(64));
+                    };
+                    rest.push(text.to_owned());
+                }
+            }
+            let code = view_cli::run_view_command(&rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
         "schema" => Some(contracts::run(command, matches)),
         "explain" => Some(diagnostics::run(command, matches)),
         "replay"

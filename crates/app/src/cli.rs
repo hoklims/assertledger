@@ -136,4 +136,5 @@ pub fn command() -> Command {
         .subcommand(Command::new("setup").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("verify").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("version").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("view").disable_help_flag(true).arg(rest()))
 }

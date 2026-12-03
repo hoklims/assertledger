@@ -121,6 +121,11 @@ fn connection_preflight_diagnostic(code: &str, cli_entry: &str) -> (String, Vec<
             vec![skill_str],
             "Replace the packaged skill path with a regular file, then rerun setup.".to_string(),
         ),
+        "CONNECT_CLIENT_UNSUPPORTED" => (
+            "CONNECTION_CLIENT_UNSUPPORTED".to_string(),
+            Vec::new(),
+            "Choose a supported client (codex, claude-code, mcp-json, cursor, or vscode), then rerun setup.".to_string(),
+        ),
         _ => (
             "CONNECTION_PREFLIGHT_FAILED".to_string(),
             Vec::new(),
