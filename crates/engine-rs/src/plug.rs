@@ -631,31 +631,30 @@ fn plan_claude_settings_merge(
                 });
             }
 
-            // Replace any prior AssertLedger hook entry (e.g. switching advisory <-> gate).
-            let had_prev = stop_arr.iter().any(|item| {
-                item.get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|inner| {
-                        inner.iter().any(|h| {
-                            h.get("command")
+            // Update any existing AssertLedger command in place (e.g. switching advisory <-> gate)
+            // without deleting unrelated user hooks grouped in the same Stop entry.
+            let mut updated_in_place = false;
+            for item in stop_arr.iter_mut() {
+                if let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut) {
+                    for hook in inner.iter_mut() {
+                        if let Some(obj) = hook.as_object_mut()
+                            && obj
+                                .get("command")
                                 .and_then(Value::as_str)
                                 .is_some_and(is_assertledger_claude_hook)
-                        })
-                    })
-            });
-            stop_arr.retain(|item| {
-                !item
-                    .get("hooks")
-                    .and_then(Value::as_array)
-                    .is_some_and(|inner| {
-                        inner.iter().any(|h| {
-                            h.get("command")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_assertledger_claude_hook)
-                        })
-                    })
-            });
-            stop_arr.push(claude_stop_hook_entry(gate));
+                        {
+                            obj.insert(
+                                "command".to_string(),
+                                Value::String(expected_cmd.to_string()),
+                            );
+                            updated_in_place = true;
+                        }
+                    }
+                }
+            }
+            if !updated_in_place {
+                stop_arr.push(claude_stop_hook_entry(gate));
+            }
             let formatted = format_pretty_json(&parsed)?;
             let created = prev_lock
                 .get(rel_path)
@@ -664,7 +663,7 @@ fn plan_claude_settings_merge(
             Ok(PlannedWrite::Write {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
-                action: if had_prev { "UPDATE" } else { "MERGE" }.to_string(),
+                action: if updated_in_place { "UPDATE" } else { "MERGE" }.to_string(),
                 content: formatted.into_bytes(),
                 executable: false,
                 created_by_assertledger: created,

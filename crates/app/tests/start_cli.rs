@@ -208,3 +208,85 @@ fn start_help_gate_without_write_and_invalid_flags_return_expected_exit_codes() 
         .expect("run start --bogus-flag");
     assert_eq!(bad.status.code(), Some(64));
 }
+
+#[test]
+fn start_ignores_config_file_uses_container_flags_and_handles_proof_errors() {
+    let dir = temp_repo("codex-regressions");
+    fs::create_dir_all(dir.join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(dir.join("package.json"), r#"{"name":"regress"}"#).expect("write pkg");
+    // Config file must NOT be suggested as a verification campaign
+    fs::write(
+        dir.join("assertledger.config.json"),
+        r#"{"schemaVersion":"1.0.0","defaultProfile":"strict"}"#,
+    )
+    .expect("write config");
+
+    let cfg_only = Command::new(bin())
+        .args(["start", "--json", "--lang", "en"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start with config only");
+    assert!(cfg_only.status.success());
+    let cfg_json: Value = serde_json::from_slice(&cfg_only.stdout).expect("parse json");
+    assert!(
+        cfg_json["step1Doctor"]["campaignFile"].is_null(),
+        "assertledger.config.json must not be treated as a campaign file: {cfg_json}"
+    );
+
+    // Container campaign must NOT recommend --allow-unsafe-execution
+    fs::write(
+        dir.join("request.json"),
+        r#"{"worlds":[],"candidates":[],"isolation":{"kind":"container","image":"node:22"}}"#,
+    )
+    .expect("write container request");
+    let container_run = Command::new(bin())
+        .args(["start", "--json", "--lang", "en"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start with container campaign");
+    assert!(container_run.status.success());
+    let container_json: Value = serde_json::from_slice(&container_run.stdout).expect("parse json");
+    assert_eq!(
+        container_json["step1Doctor"]["campaignFile"],
+        "request.json"
+    );
+    let cmds: Vec<String> = container_json["nextCommands"]
+        .as_array()
+        .expect("nextCommands")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(
+        cmds.iter()
+            .any(|c| c == "assertledger verify request.json --brief --lang en"),
+        "container campaign should omit --allow-unsafe-execution: {cmds:?}"
+    );
+
+    // Plug with --gate, then place a corrupt manifest: must NOT claim hardened!
+    let plug_gate = Command::new(bin())
+        .args(["start", "--write", "--gate", "--lang", "en"])
+        .current_dir(&dir)
+        .output()
+        .expect("plug with gate");
+    assert!(plug_gate.status.success());
+
+    fs::write(dir.join("preuve.json"), "{not valid json").expect("write corrupt proof");
+    let err_run = Command::new(bin())
+        .args(["start", "--lang", "en"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start with corrupt proof");
+    assert_eq!(err_run.status.code(), Some(2));
+    let err_text = String::from_utf8_lossy(&err_run.stdout);
+    assert!(
+        !err_text.contains("Repository hardened"),
+        "must never claim Repository hardened on proof error: {err_text}"
+    );
+    assert!(
+        err_text.contains("Fix the error reported above"),
+        "must render error recovery guidance: {err_text}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

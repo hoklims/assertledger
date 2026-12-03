@@ -367,3 +367,62 @@ fn gate_mode_is_opt_in_switchable_and_fully_reversible() {
     assert!(!repo.path().join(".cursor/hooks.json").exists());
     assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
 }
+
+#[test]
+fn plug_gate_preserves_unrelated_user_hooks_in_same_claude_stop_entry() {
+    use engine_rs::plug::plug_repository_with_gate;
+
+    let repo = TempRepo::new("plug-gate-preserve-user-hook");
+    fs::create_dir_all(repo.path().join(".claude")).expect("mkdir .claude");
+    let settings_path = repo.path().join(".claude/settings.json");
+    let initial = serde_json::json!({
+        "hooks": {
+            "Stop": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        { "type": "command", "command": "echo keep-my-custom-hook" },
+                        { "type": "command", "command": "assertledger hook claude-code" }
+                    ]
+                }
+            ]
+        }
+    });
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&initial).expect("serialize"),
+    )
+    .expect("write initial settings");
+
+    // Promote to gate mode: only the AssertLedger command should change to --strict
+    let gated =
+        plug_repository_with_gate(repo.path(), HarnessSelection::Auto, true, true).expect("gate");
+    assert_eq!(gated.status, "WRITTEN");
+    let after_gate = fs::read_to_string(&settings_path).expect("read settings");
+    assert!(
+        after_gate.contains("echo keep-my-custom-hook"),
+        "unrelated user hook in same Stop entry must be preserved: {after_gate}"
+    );
+    assert!(
+        after_gate.contains("assertledger hook claude-code --strict"),
+        "managed command must be promoted to --strict: {after_gate}"
+    );
+
+    // Switch back to advisory mode: user hook must still be preserved
+    let advisory = plug_repository_with_gate(repo.path(), HarnessSelection::Auto, true, false)
+        .expect("advisory");
+    assert_eq!(advisory.status, "WRITTEN");
+    let after_advisory = fs::read_to_string(&settings_path).expect("read settings");
+    assert!(
+        after_advisory.contains("echo keep-my-custom-hook"),
+        "unrelated user hook must still be preserved when switching back: {after_advisory}"
+    );
+    assert!(
+        !after_advisory.contains("assertledger hook claude-code --strict"),
+        "managed command must revert to advisory: {after_advisory}"
+    );
+    assert!(
+        after_advisory.contains("assertledger hook claude-code"),
+        "advisory command must remain present: {after_advisory}"
+    );
+}

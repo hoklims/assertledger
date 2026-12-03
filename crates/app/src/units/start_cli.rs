@@ -46,7 +46,8 @@ const MANIFEST_CANDIDATES: &[&str] = &[
     "assertledger-manifest.json",
 ];
 
-const CAMPAIGN_CANDIDATES: &[&str] = &["campagne.json", "request.json", "assertledger.config.json"];
+const CAMPAIGN_CANDIDATES: &[&str] =
+    &["campagne.json", "request.json", "verification-request.json"];
 
 const START_USAGE: &str = "\
 Usage: assertledger start [repository] [options]
@@ -175,11 +176,39 @@ fn discover_manifest(root: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-fn discover_campaign_file(root: &Path) -> Option<String> {
+#[derive(Debug, Clone)]
+struct DiscoveredCampaign {
+    rel_path: String,
+    isolation_kind: String,
+}
+
+fn discover_campaign_file(root: &Path) -> Option<DiscoveredCampaign> {
     for rel in CAMPAIGN_CANDIDATES {
-        if root.join(rel).is_file() {
-            return Some((*rel).to_string());
+        let full = root.join(rel);
+        if !full.is_file() {
+            continue;
         }
+        let Ok(raw) = fs::read_to_string(&full) else {
+            continue;
+        };
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        // Only treat files that look like real verification requests (worlds + candidates + isolation).
+        if !obj.contains_key("worlds") || !obj.contains_key("candidates") {
+            continue;
+        }
+        let Some(iso_kind) = obj
+            .get("isolation")
+            .and_then(|v| v.get("kind"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        return Some(DiscoveredCampaign {
+            rel_path: (*rel).to_string(),
+            isolation_kind: iso_kind.to_string(),
+        });
     }
     None
 }
@@ -470,7 +499,7 @@ fn build_recommended_actions(
     inspection_error: Option<&str>,
     plug: &PlugResult,
     proof: &ProofStepResult,
-    campaign_file: Option<&str>,
+    campaign_file: Option<&DiscoveredCampaign>,
     gate_enabled: bool,
     report_path: Option<&Path>,
     lang: Lang,
@@ -510,13 +539,20 @@ fn build_recommended_actions(
     match proof {
         ProofStepResult::OptInNeeded => {
             if let Some(camp) = campaign_file {
-                let camp_arg = format_manifest_arg(repo_display, camp);
+                let camp_arg = format_manifest_arg(repo_display, &camp.rel_path);
+                let verify_cmd = match camp.isolation_kind.as_str() {
+                    "container" => format!("assertledger verify {camp_arg} --brief {lang_flag}"),
+                    "windows-native" => format!(
+                        "assertledger verify --allow-windows-native-execution {camp_arg} --brief {lang_flag}"
+                    ),
+                    _ => format!(
+                        "assertledger verify --allow-unsafe-execution {camp_arg} --brief {lang_flag}"
+                    ),
+                };
                 actions.push(RecommendedAction {
                     label_fr: "Lancer la passe de verification".to_string(),
                     label_en: "Run verification pass".to_string(),
-                    command: format!(
-                        "assertledger verify --allow-unsafe-execution {camp_arg} --brief {lang_flag}"
-                    ),
+                    command: verify_cmd,
                 });
             }
             if plug.mode == "dry-run" && pending > 0 {
@@ -537,7 +573,12 @@ fn build_recommended_actions(
                 });
             }
         }
-        ProofStepResult::ReplayedExisting { label, .. } => {
+        ProofStepResult::ReplayedExisting {
+            label,
+            valid,
+            decision_verified,
+            ..
+        } => {
             if plug.mode == "dry-run" && pending > 0 {
                 actions.push(RecommendedAction {
                     label_fr: "Brancher les assistants".to_string(),
@@ -545,20 +586,22 @@ fn build_recommended_actions(
                     command: format!("assertledger start{repo_prefix} --write {lang_flag}"),
                 });
             }
-            if report_path.is_none() {
-                let manifest_arg = format_manifest_arg(repo_display, label);
-                actions.push(RecommendedAction {
-                    label_fr: "Ouvrir le rapport visuel".to_string(),
-                    label_en: "Open visual report".to_string(),
-                    command: format!("assertledger view {manifest_arg} --open"),
-                });
-            }
-            if !gate_enabled {
-                actions.push(RecommendedAction {
-                    label_fr: "Activer le gate bloquant (hooks)".to_string(),
-                    label_en: "Enable blocking hook gate".to_string(),
-                    command: format!("assertledger plug {repo_arg} --write --gate"),
-                });
+            if *valid && *decision_verified {
+                if report_path.is_none() {
+                    let manifest_arg = format_manifest_arg(repo_display, label);
+                    actions.push(RecommendedAction {
+                        label_fr: "Ouvrir le rapport visuel".to_string(),
+                        label_en: "Open visual report".to_string(),
+                        command: format!("assertledger view {manifest_arg} --open"),
+                    });
+                }
+                if !gate_enabled {
+                    actions.push(RecommendedAction {
+                        label_fr: "Activer le gate bloquant (hooks)".to_string(),
+                        label_en: "Enable blocking hook gate".to_string(),
+                        command: format!("assertledger plug {repo_arg} --write --gate"),
+                    });
+                }
             }
         }
         ProofStepResult::RanFixtureDemo { .. } => {
@@ -945,7 +988,7 @@ pub fn run_start_with_style(
         inspection_error.as_deref(),
         &plug_res,
         &proof_res,
-        campaign_file.as_deref(),
+        campaign_file.as_ref(),
         gate_enabled,
         report_path.as_deref(),
         lang,
@@ -1027,7 +1070,7 @@ pub fn run_start_with_style(
                 "detectedTestFrameworks": frameworks,
                 "detectedHarnesses": plug_res.harnesses,
                 "hasGit": has_git,
-                "campaignFile": campaign_file,
+                "campaignFile": campaign_file.as_ref().map(|c| c.rel_path.as_str()),
                 "gateEnabled": gate_enabled,
             },
             "step2Plug": plug_res,
@@ -1055,7 +1098,7 @@ pub fn run_start_with_style(
             test_file_count,
             &frameworks,
             has_git,
-            campaign_file.as_deref(),
+            campaign_file.as_ref(),
             inspection_error.as_deref(),
             &maturity,
             &plug_res,
@@ -1094,7 +1137,7 @@ fn render_guided_human(
     test_file_count: u64,
     frameworks: &[String],
     has_git: bool,
-    campaign_file: Option<&str>,
+    campaign_file: Option<&DiscoveredCampaign>,
     inspection_error: Option<&str>,
     maturity: &MaturityAssessment,
     plug: &PlugResult,
@@ -1342,7 +1385,7 @@ fn render_guided_human(
                             out,
                             "  {} Campagne locale detectee : {}",
                             style.bold_cyan("→"),
-                            style.bold(camp)
+                            style.bold(&camp.rel_path)
                         );
                     } else if has_git {
                         let _ = writeln!(
@@ -1403,12 +1446,24 @@ fn render_guided_human(
                 style.bold("Prochaine passe recommandee")
             );
             if recommended.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  {} {}",
-                    style.bold_green("✓"),
-                    style.bold_green("Projet blinde : preuve verifiee et gate bloquant actif !")
-                );
+                if maturity.has_valid_proof && maturity.gate_enabled && inspection_error.is_none() {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_green("✓"),
+                        style
+                            .bold_green("Projet blinde : preuve verifiee et gate bloquant actif !")
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(
+                            "Corrigez l'erreur signalee ci-dessus puis relancez 'assertledger start'."
+                        )
+                    );
+                }
             } else {
                 for act in recommended {
                     let _ = writeln!(
@@ -1649,7 +1704,7 @@ fn render_guided_human(
                             out,
                             "  {} Local campaign detected: {}",
                             style.bold_cyan("→"),
-                            style.bold(camp)
+                            style.bold(&camp.rel_path)
                         );
                     } else if has_git {
                         let _ = writeln!(
@@ -1710,14 +1765,23 @@ fn render_guided_human(
                 style.bold("Recommended Next Pass")
             );
             if recommended.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "  {} {}",
-                    style.bold_green("✓"),
-                    style.bold_green(
-                        "Repository hardened: proof verified and blocking gate active!"
-                    )
-                );
+                if maturity.has_valid_proof && maturity.gate_enabled && inspection_error.is_none() {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_green("✓"),
+                        style.bold_green(
+                            "Repository hardened: proof verified and blocking gate active!"
+                        )
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red("Fix the error reported above and re-run 'assertledger start'.")
+                    );
+                }
             } else {
                 for act in recommended {
                     let _ = writeln!(
