@@ -80,6 +80,120 @@ impl Style {
         self.paint(ANSI_CYAN, text)
     }
 
+    pub fn bold_green(&self, text: &str) -> String {
+        self.paint(ANSI_BOLD_GREEN, text)
+    }
+
+    pub fn bold_red(&self, text: &str) -> String {
+        self.paint(ANSI_BOLD_RED, text)
+    }
+
+    pub fn bold_yellow(&self, text: &str) -> String {
+        self.paint(ANSI_BOLD_YELLOW, text)
+    }
+
+    pub fn bold_cyan(&self, text: &str) -> String {
+        self.paint(ANSI_BOLD_CYAN, text)
+    }
+
+    /// Counts visible characters in `text`, skipping ANSI CSI escape sequences.
+    pub fn visible_len(text: &str) -> usize {
+        let mut count = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Renders a visual progress gauge (e.g. `████████░░`).
+    pub fn progress_bar(&self, filled_units: usize, total_units: usize, width: usize) -> String {
+        let width = width.max(4);
+        let clamped = filled_units.min(total_units);
+        let filled = ((clamped * width) + total_units / 2)
+            .checked_div(total_units)
+            .unwrap_or(0)
+            .min(width);
+        let empty = width.saturating_sub(filled);
+        let fill_str = "█".repeat(filled);
+        let empty_str = "░".repeat(empty);
+        let pct = (clamped * 100).checked_div(total_units).unwrap_or(0);
+        let colored_fill = if pct >= 80 {
+            self.bold_green(&fill_str)
+        } else if pct >= 40 {
+            self.bold_yellow(&fill_str)
+        } else {
+            self.bold_cyan(&fill_str)
+        };
+        format!("{colored_fill}{}", self.dim(&empty_str))
+    }
+
+    /// Renders a crisp Unicode box panel with ANSI-aware alignment.
+    pub fn panel_box(
+        &self,
+        title: &str,
+        right_label: &str,
+        body_lines: &[String],
+        min_width: usize,
+    ) -> String {
+        let header_content = title.chars().count()
+            + right_label.chars().count()
+            + if right_label.is_empty() { 6 } else { 9 };
+        let body_max = body_lines
+            .iter()
+            .map(|l| Self::visible_len(l) + 4)
+            .max()
+            .unwrap_or(0);
+        let width = min_width.max(header_content).max(body_max);
+
+        let top = if right_label.is_empty() {
+            let dashes = width.saturating_sub(title.chars().count() + 5).max(1);
+            format!(
+                "{} {} {}",
+                self.dim("╭─"),
+                self.bold_cyan(title),
+                self.dim(&format!("{}╮", "─".repeat(dashes)))
+            )
+        } else {
+            let dashes = width
+                .saturating_sub(title.chars().count() + right_label.chars().count() + 8)
+                .max(1);
+            format!(
+                "{} {} {} {} {}",
+                self.dim("╭─"),
+                self.bold_cyan(title),
+                self.dim(&"─".repeat(dashes)),
+                self.dim(right_label),
+                self.dim("─╮")
+            )
+        };
+
+        let mut out = Vec::with_capacity(body_lines.len() + 2);
+        out.push(top);
+        for line in body_lines {
+            let vis = Self::visible_len(line);
+            let pad = width.saturating_sub(vis + 4);
+            out.push(format!(
+                "{} {}{} {}",
+                self.dim("│"),
+                line,
+                " ".repeat(pad),
+                self.dim("│")
+            ));
+        }
+        out.push(self.dim(&format!("╰{}╯", "─".repeat(width.saturating_sub(2)))));
+        out.join("\n")
+    }
+
     pub fn badge(&self, status: &str) -> String {
         let code = match status {
             "VERIFIED" | "VALID" | "READY" | "CREATED" | "UNCHANGED" | "PASS" | "QUALIFIED" => {

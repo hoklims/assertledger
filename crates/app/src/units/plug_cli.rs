@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use engine_rs::plug::{HarnessSelection, PlugResult, plug_repository, unplug_repository};
+use engine_rs::plug::{HarnessSelection, PlugResult, plug_repository_with_gate, unplug_repository};
 
 use crate::units::brief::{self, Lang};
 
@@ -16,12 +16,13 @@ Usage: assertledger plug [repository] [options]
        assertledger unplug [repository] [options]
 
 Auto-detect AI harnesses and Git in a repository and install (or cleanly remove)
-strictly read-only MCP configs, portable SKILL.md, and non-blocking advisory hooks.
+strictly read-only MCP configs, portable SKILL.md, and advisory hooks (or opt-in --gate).
 
 Options:
   --harness <target>   auto (default) | all | claude-code | cursor | codex | vscode | antigravity | git
   --dry-run            Preview changes without modifying any files (default)
   --write              Apply planned changes and update .assertledger/plug.lock.json
+  --gate               Opt-in blocking mode: configure hooks with --strict (plug only)
   --json               Emit machine-readable JSON output
   --brief              Emit concise 3-5 line human summary
   --lang <fr|en>       Language for --brief output (defaults to environment)
@@ -34,6 +35,7 @@ struct PlugCliOptions {
     harness: HarnessSelection,
     dry_run: bool,
     write: bool,
+    gate: bool,
     json: bool,
     brief: bool,
     lang: Option<Lang>,
@@ -46,6 +48,7 @@ fn parse_plug_args(args: &[String]) -> Result<PlugCliOptions, String> {
         harness: HarnessSelection::Auto,
         dry_run: false,
         write: false,
+        gate: false,
         json: false,
         brief: false,
         lang: None,
@@ -67,6 +70,10 @@ fn parse_plug_args(args: &[String]) -> Result<PlugCliOptions, String> {
             }
             "--write" => {
                 opts.write = true;
+                idx += 1;
+            }
+            "--gate" => {
+                opts.gate = true;
                 idx += 1;
             }
             "--json" => {
@@ -219,10 +226,15 @@ pub fn run_plug_with_io(
     };
 
     let lang = brief::resolve_lang(opts.lang);
+    if unplug && opts.gate {
+        let _ = writeln!(stderr, "Cannot use --gate with 'unplug'");
+        let _ = write!(stderr, "{PLUG_USAGE}");
+        return 64;
+    }
     let result = if unplug {
         unplug_repository(&target_root, opts.harness, opts.write)
     } else {
-        plug_repository(&target_root, opts.harness, opts.write)
+        plug_repository_with_gate(&target_root, opts.harness, opts.write, opts.gate)
     };
 
     match result {

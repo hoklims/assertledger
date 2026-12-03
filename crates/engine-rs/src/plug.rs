@@ -27,7 +27,17 @@ pub const GIT_HOOK_REL_PATH: &str = ".git/hooks/pre-push";
 pub const GIT_HOOK_MARKER: &str = "# assertledger-managed-hook";
 
 const CLAUDE_HOOK_COMMAND: &str = "assertledger hook claude-code";
+const CLAUDE_HOOK_GATE_COMMAND: &str = "assertledger hook claude-code --strict";
 const CURSOR_HOOK_COMMAND: &str = "assertledger hook cursor";
+const CURSOR_HOOK_GATE_COMMAND: &str = "assertledger hook cursor --strict";
+
+fn is_assertledger_claude_hook(cmd: &str) -> bool {
+    cmd == CLAUDE_HOOK_COMMAND || cmd == CLAUDE_HOOK_GATE_COMMAND
+}
+
+fn is_assertledger_cursor_hook(cmd: &str) -> bool {
+    cmd == CURSOR_HOOK_COMMAND || cmd == CURSOR_HOOK_GATE_COMMAND
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -106,6 +116,8 @@ pub struct PlugResult {
     pub operation: String,
     pub mode: String,
     pub status: String,
+    #[serde(default)]
+    pub gate: bool,
     pub repository: String,
     pub harnesses: Vec<String>,
     pub actions: Vec<PlugActionItem>,
@@ -126,8 +138,52 @@ pub struct PlugLockEntry {
 #[serde(rename_all = "camelCase")]
 pub struct PlugLockFile {
     pub schema_version: String,
+    #[serde(default)]
+    pub gate: bool,
     pub harnesses: Vec<String>,
     pub entries: Vec<PlugLockEntry>,
+}
+
+fn is_blocking_hook_path(rel_path: &str) -> bool {
+    matches!(
+        rel_path,
+        GIT_HOOK_REL_PATH | ".claude/settings.json" | ".cursor/hooks.json"
+    )
+}
+
+fn blocking_hook_strict_marker(rel_path: &str) -> Option<&'static str> {
+    match rel_path {
+        GIT_HOOK_REL_PATH => Some("assertledger hook git --strict"),
+        ".claude/settings.json" => Some("assertledger hook claude-code --strict"),
+        ".cursor/hooks.json" => Some("assertledger hook cursor --strict"),
+        _ => None,
+    }
+}
+
+fn has_active_blocking_hook_on_disk<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    paths.into_iter().any(|rel_path| {
+        let Some(marker) = blocking_hook_strict_marker(rel_path) else {
+            return false;
+        };
+        fs::read_to_string(root.join(rel_path))
+            .map(|content| content.contains(marker))
+            .unwrap_or(false)
+    })
+}
+
+/// Returns `true` when `.assertledger/plug.lock.json` records `gate: true` AND at least one
+/// tracked blocking hook file on disk is actually configured in `--strict` mode.
+pub fn read_plug_gate_status(root: &Path) -> bool {
+    let Ok(Some(lock)) = read_existing_lock(root) else {
+        return false;
+    };
+    if !lock.gate {
+        return false;
+    }
+    has_active_blocking_hook_on_disk(root, lock.entries.iter().map(|entry| entry.path.as_str()))
 }
 
 /// Auto-detects present AI harnesses and Git in `root`.
@@ -181,9 +237,24 @@ Use AssertLedger to prove that a regression test fails on the bug, passes on the
     )
 }
 
-fn git_pre_push_hook_content() -> String {
-    format!(
-        "\
+fn git_pre_push_hook_content(gate: bool) -> String {
+    if gate {
+        format!(
+            "\
+#!/bin/sh
+{GIT_HOOK_MARKER}
+# Blocking AssertLedger proof gate on push (opt-in via --gate).
+if command -v assertledger >/dev/null 2>&1; then
+  assertledger hook git --strict
+  exit $?
+fi
+echo \"[assertledger] Blocking gate failed: 'assertledger' binary not found on PATH. Install AssertLedger or disable the gate with 'assertledger plug . --write'.\" >&2
+exit 1
+"
+        )
+    } else {
+        format!(
+            "\
 #!/bin/sh
 {GIT_HOOK_MARKER}
 # Non-blocking advisory AssertLedger proof summary on push.
@@ -192,7 +263,8 @@ if command -v assertledger >/dev/null 2>&1; then
 fi
 exit 0
 "
-    )
+        )
+    }
 }
 
 fn read_only_mcp_entry() -> Value {
@@ -210,20 +282,30 @@ fn vscode_read_only_mcp_entry() -> Value {
     })
 }
 
-fn claude_stop_hook_entry() -> Value {
+fn claude_stop_hook_entry(gate: bool) -> Value {
+    let command = if gate {
+        CLAUDE_HOOK_GATE_COMMAND
+    } else {
+        CLAUDE_HOOK_COMMAND
+    };
     json!({
         "hooks": [
             {
                 "type": "command",
-                "command": CLAUDE_HOOK_COMMAND
+                "command": command
             }
         ]
     })
 }
 
-fn cursor_stop_hook_entry() -> Value {
+fn cursor_stop_hook_entry(gate: bool) -> Value {
+    let command = if gate {
+        CURSOR_HOOK_GATE_COMMAND
+    } else {
+        CURSOR_HOOK_COMMAND
+    };
     json!({
-        "command": CURSOR_HOOK_COMMAND
+        "command": command
     })
 }
 
@@ -480,7 +562,7 @@ fn plan_mcp_json_merge(
     }
 }
 
-fn claude_stop_has_assertledger(entries: &[Value]) -> bool {
+fn claude_stop_has_exact_command(entries: &[Value], expected: &str) -> bool {
     entries.iter().any(|item| {
         item.get("hooks")
             .and_then(Value::as_array)
@@ -488,7 +570,7 @@ fn claude_stop_has_assertledger(entries: &[Value]) -> bool {
                 inner.iter().any(|h| {
                     h.get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(|c| c == CLAUDE_HOOK_COMMAND)
+                        .is_some_and(|c| c == expected)
                 })
             })
     })
@@ -496,10 +578,16 @@ fn claude_stop_has_assertledger(entries: &[Value]) -> bool {
 
 fn plan_claude_settings_merge(
     root: &Path,
+    gate: bool,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
     let rel_path = ".claude/settings.json";
     let kind = "claude-stop-hook";
+    let expected_cmd = if gate {
+        CLAUDE_HOOK_GATE_COMMAND
+    } else {
+        CLAUDE_HOOK_COMMAND
+    };
     check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
 
@@ -507,7 +595,7 @@ fn plan_claude_settings_merge(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let doc = json!({
                 "hooks": {
-                    "Stop": [claude_stop_hook_entry()]
+                    "Stop": [claude_stop_hook_entry(gate)]
                 }
             });
             let formatted = format_pretty_json(&doc)?;
@@ -565,7 +653,7 @@ fn plan_claude_settings_merge(
                 });
             };
 
-            if claude_stop_has_assertledger(stop_arr) {
+            if claude_stop_has_exact_command(stop_arr, expected_cmd) {
                 let created = prev_lock
                     .get(rel_path)
                     .map(|e| e.created_by_assertledger)
@@ -578,7 +666,30 @@ fn plan_claude_settings_merge(
                 });
             }
 
-            stop_arr.push(claude_stop_hook_entry());
+            // Update any existing AssertLedger command in place (e.g. switching advisory <-> gate)
+            // without deleting unrelated user hooks grouped in the same Stop entry.
+            let mut updated_in_place = false;
+            for item in stop_arr.iter_mut() {
+                if let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut) {
+                    for hook in inner.iter_mut() {
+                        if let Some(obj) = hook.as_object_mut()
+                            && obj
+                                .get("command")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_assertledger_claude_hook)
+                        {
+                            obj.insert(
+                                "command".to_string(),
+                                Value::String(expected_cmd.to_string()),
+                            );
+                            updated_in_place = true;
+                        }
+                    }
+                }
+            }
+            if !updated_in_place {
+                stop_arr.push(claude_stop_hook_entry(gate));
+            }
             let formatted = format_pretty_json(&parsed)?;
             let created = prev_lock
                 .get(rel_path)
@@ -587,7 +698,7 @@ fn plan_claude_settings_merge(
             Ok(PlannedWrite::Write {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
-                action: "MERGE".to_string(),
+                action: if updated_in_place { "UPDATE" } else { "MERGE" }.to_string(),
                 content: formatted.into_bytes(),
                 executable: false,
                 created_by_assertledger: created,
@@ -596,20 +707,26 @@ fn plan_claude_settings_merge(
     }
 }
 
-fn cursor_stop_has_assertledger(entries: &[Value]) -> bool {
+fn cursor_stop_has_exact_command(entries: &[Value], expected: &str) -> bool {
     entries.iter().any(|item| {
         item.get("command")
             .and_then(Value::as_str)
-            .is_some_and(|c| c == CURSOR_HOOK_COMMAND)
+            .is_some_and(|c| c == expected)
     })
 }
 
 fn plan_cursor_hooks_merge(
     root: &Path,
+    gate: bool,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
     let rel_path = ".cursor/hooks.json";
     let kind = "cursor-stop-hook";
+    let expected_cmd = if gate {
+        CURSOR_HOOK_GATE_COMMAND
+    } else {
+        CURSOR_HOOK_COMMAND
+    };
     check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
 
@@ -618,7 +735,7 @@ fn plan_cursor_hooks_merge(
             let doc = json!({
                 "version": 1,
                 "hooks": {
-                    "stop": [cursor_stop_hook_entry()]
+                    "stop": [cursor_stop_hook_entry(gate)]
                 }
             });
             let formatted = format_pretty_json(&doc)?;
@@ -676,7 +793,7 @@ fn plan_cursor_hooks_merge(
                 });
             };
 
-            if cursor_stop_has_assertledger(stop_arr) {
+            if cursor_stop_has_exact_command(stop_arr, expected_cmd) {
                 let created = prev_lock
                     .get(rel_path)
                     .map(|e| e.created_by_assertledger)
@@ -689,7 +806,17 @@ fn plan_cursor_hooks_merge(
                 });
             }
 
-            stop_arr.push(cursor_stop_hook_entry());
+            let had_prev = stop_arr.iter().any(|item| {
+                item.get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_assertledger_cursor_hook)
+            });
+            stop_arr.retain(|item| {
+                item.get("command")
+                    .and_then(Value::as_str)
+                    .is_none_or(|c| !is_assertledger_cursor_hook(c))
+            });
+            stop_arr.push(cursor_stop_hook_entry(gate));
             let formatted = format_pretty_json(&parsed)?;
             let created = prev_lock
                 .get(rel_path)
@@ -698,7 +825,7 @@ fn plan_cursor_hooks_merge(
             Ok(PlannedWrite::Write {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
-                action: "MERGE".to_string(),
+                action: if had_prev { "UPDATE" } else { "MERGE" }.to_string(),
                 content: formatted.into_bytes(),
                 executable: false,
                 created_by_assertledger: created,
@@ -760,11 +887,22 @@ fn cleanup_empty_ancestors(root: &Path, rel_path: &str) {
     }
 }
 
-/// Executes `assertledger plug` (dry-run by default; writes only when `write == true`).
+/// Executes `assertledger plug` (advisory non-blocking hooks, dry-run by default).
 pub fn plug_repository(
     requested_root: &Path,
     selection: HarnessSelection,
     write: bool,
+) -> Result<PlugResult, String> {
+    plug_repository_with_gate(requested_root, selection, write, false)
+}
+
+/// Executes `assertledger plug` with explicit `gate` mode (`false` = advisory default;
+/// `true` = opt-in `--strict` blocking hooks).
+pub fn plug_repository_with_gate(
+    requested_root: &Path,
+    selection: HarnessSelection,
+    write: bool,
+    gate: bool,
 ) -> Result<PlugResult, String> {
     let root = node_realpath(requested_root).map_err(|e| e.to_string())?;
     let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
@@ -828,7 +966,7 @@ pub fn plug_repository(
             read_only_mcp_entry(),
             &prev_lock_map,
         )?);
-        planned.push(plan_cursor_hooks_merge(&root, &prev_lock_map)?);
+        planned.push(plan_cursor_hooks_merge(&root, gate, &prev_lock_map)?);
     }
 
     // 4. VS Code read-only MCP config.
@@ -843,12 +981,12 @@ pub fn plug_repository(
         )?);
     }
 
-    // 5. Claude Code non-blocking Stop hook.
+    // 5. Claude Code Stop hook (advisory by default; --strict when gate == true).
     if harness_set.contains(&Harness::ClaudeCode) {
-        planned.push(plan_claude_settings_merge(&root, &prev_lock_map)?);
+        planned.push(plan_claude_settings_merge(&root, gate, &prev_lock_map)?);
     }
 
-    // 6. Git non-blocking pre-push hook (only when `.git` directory exists).
+    // 6. Git pre-push hook (only when `.git` directory exists; advisory by default).
     if harness_set.contains(&Harness::Git) {
         if root.join(".git").is_dir() {
             planned.push(plan_managed_text_file(
@@ -856,7 +994,7 @@ pub fn plug_repository(
                 GIT_HOOK_REL_PATH,
                 "git-pre-push-hook",
                 GIT_HOOK_MARKER,
-                &git_pre_push_hook_content(),
+                &git_pre_push_hook_content(gate),
                 true,
                 &prev_lock_map,
             )?);
@@ -916,6 +1054,10 @@ pub fn plug_repository(
 
     let mode = if write { "write" } else { "dry-run" }.to_string();
     let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
+    let has_blocking_hook = actions
+        .iter()
+        .any(|a| is_blocking_hook_path(&a.path) && a.action != "CONFLICT");
+    let effective_gate = gate && has_blocking_hook;
 
     if !conflicts.is_empty() {
         return Ok(PlugResult {
@@ -923,6 +1065,7 @@ pub fn plug_repository(
             operation: "plug".to_string(),
             mode,
             status: "CONFLICT".to_string(),
+            gate: effective_gate,
             repository: root.to_string_lossy().into_owned(),
             harnesses: harness_names,
             actions,
@@ -937,6 +1080,7 @@ pub fn plug_repository(
             operation: "plug".to_string(),
             mode,
             status: if any_change { "DRY_RUN" } else { "UNCHANGED" }.to_string(),
+            gate: effective_gate,
             repository: root.to_string_lossy().into_owned(),
             harnesses: harness_names,
             actions,
@@ -995,8 +1139,12 @@ pub fn plug_repository(
         }
     }
 
+    let final_gate =
+        has_active_blocking_hook_on_disk(&root, merged_entries.keys().map(String::as_str));
+
     let lock_file = PlugLockFile {
         schema_version: "1.0.0".to_string(),
+        gate: final_gate,
         harnesses: lock_harnesses.into_iter().collect(),
         entries: merged_entries.into_values().collect(),
     };
@@ -1009,6 +1157,7 @@ pub fn plug_repository(
         operation: "plug".to_string(),
         mode,
         status: if any_change { "WRITTEN" } else { "UNCHANGED" }.to_string(),
+        gate: final_gate,
         repository: root.to_string_lossy().into_owned(),
         harnesses: harness_names,
         actions,
@@ -1076,7 +1225,7 @@ fn remove_managed_json_entry(kind: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>
                                 inner.iter().any(|h| {
                                     h.get("command")
                                         .and_then(Value::as_str)
-                                        .is_some_and(|c| c == CLAUDE_HOOK_COMMAND)
+                                        .is_some_and(is_assertledger_claude_hook)
                                 })
                             })
                     });
@@ -1095,7 +1244,7 @@ fn remove_managed_json_entry(kind: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>
                     stop.retain(|item| {
                         item.get("command")
                             .and_then(Value::as_str)
-                            .is_none_or(|c| c != CURSOR_HOOK_COMMAND)
+                            .is_none_or(|c| !is_assertledger_cursor_hook(c))
                     });
                     if stop.is_empty() {
                         hooks.remove("stop");
@@ -1157,6 +1306,7 @@ pub fn unplug_repository(
             operation: "unplug".to_string(),
             mode,
             status: "UNCHANGED".to_string(),
+            gate: false,
             repository: root.to_string_lossy().into_owned(),
             harnesses: Vec::new(),
             actions: Vec::new(),
@@ -1278,6 +1428,7 @@ pub fn unplug_repository(
             operation: "unplug".to_string(),
             mode,
             status: status.to_string(),
+            gate: lock.gate,
             repository: root.to_string_lossy().into_owned(),
             harnesses: lock.harnesses,
             actions,
@@ -1315,6 +1466,7 @@ pub fn unplug_repository(
     } else {
         let updated = PlugLockFile {
             schema_version: "1.0.0".to_string(),
+            gate: lock.gate,
             harnesses: lock.harnesses.clone(),
             entries: kept_in_lock,
         };
@@ -1336,6 +1488,7 @@ pub fn unplug_repository(
         operation: "unplug".to_string(),
         mode,
         status: status.to_string(),
+        gate: false,
         repository: root.to_string_lossy().into_owned(),
         harnesses: lock.harnesses,
         actions,

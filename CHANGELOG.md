@@ -1,5 +1,29 @@
 # Changelog
 
+## [3.4.0] - 2026-12-03
+
+AssertLedger v3.4.0 upgrades the onboarding and terminal experience into a complete
+**Modernization / Doctor -> Verification Pass -> Hook Gate** workflow with Metrology-styled
+ANSI TTY visuals (automatically falling back to plain text in pipes, `NO_COLOR`, and `--json`).
+
+### Highlights
+
+- **Colored Metrology Terminal Dashboard (`assertledger start`)**:
+  - Adds a framed header panel with a **5-point Maturity / Modernization score gauge**
+    (`████████░░ 4/5 (80%)`) evaluating test framework detection, source vs. test file inventory,
+    assistant integration status, verified proof freshness, and blocking hook gate status.
+  - Renders a **colored 3-Worlds terminal matrix** directly in the CLI (`FIXED CODE`, `KNOWN BUG`,
+    `NEUTRAL`, `VERDICT`) whenever a proof manifest is replayed or the fixture demo runs, or a
+    concrete **Verification Pass** guide for brand-new repositories.
+  - Uses shell-safe single-quoting for follow-up commands containing spaces or expansion characters.
+- **Opt-In Blocking Hook Gate (`--gate`)**:
+  - Added `--gate` to `assertledger plug --write --gate` and `assertledger start --write --gate` to
+    promote managed Git `pre-push`, Claude Code `Stop`, and Cursor `stop` hooks to `--strict`
+    blocking mode after a repository passes its verification pass.
+  - Advisory non-blocking hooks remain the strict default; MCP stays strictly read-only even with
+    `--gate`; switching back to advisory or removing everything via `assertledger unplug --write`
+    remains 100% reversible.
+
 ## [3.3.1] - 2026-12-03
 
 AssertLedger v3.3.1 introduces **`assertledger start`** — a single guided 3-step onboarding command

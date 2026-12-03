@@ -385,7 +385,7 @@ pub fn run_hook_with_io(
         )
     };
 
-    let should_block = opts.strict && status == ProofEvalStatus::Failed;
+    let should_block = opts.strict && status != ProofEvalStatus::Ok;
 
     match harness {
         HookHarness::ClaudeCode => {
@@ -510,6 +510,54 @@ mod tests {
             assert!(err.is_empty());
             let val: Value = serde_json::from_slice(&out).expect("valid hook json");
             assert!(val.get(expected_key).is_some());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_mode_blocks_on_missing_manifest_for_all_harnesses() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-hook-unit-strict-missing-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        for (harness, expected_code, check_continue_false) in [
+            ("claude-code", 2, true),
+            ("cursor", 2, true),
+            ("codex", 1, false),
+            ("git", 1, false),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_hook_with_io(
+                &[
+                    harness.to_string(),
+                    "--root".to_string(),
+                    dir.to_string_lossy().into_owned(),
+                    "--strict".to_string(),
+                    "--lang".to_string(),
+                    "en".to_string(),
+                ],
+                b"",
+                &dir,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(
+                code, expected_code,
+                "{harness} --strict must block when manifest is missing"
+            );
+            assert!(err.is_empty());
+            if check_continue_false {
+                let val: Value = serde_json::from_slice(&out).expect("valid hook json");
+                assert_eq!(
+                    val.get("continue").and_then(Value::as_bool),
+                    Some(false),
+                    "{harness} --strict must return continue=false on missing manifest"
+                );
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

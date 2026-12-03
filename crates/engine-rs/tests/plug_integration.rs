@@ -289,3 +289,199 @@ fn unplug_preserves_user_modified_files_via_sha256_lock() {
     // Unmodified .mcp.json WAS cleanly removed
     assert!(!repo.path().join(".mcp.json").exists());
 }
+
+#[test]
+fn gate_mode_is_opt_in_switchable_and_fully_reversible() {
+    use engine_rs::plug::{plug_repository_with_gate, read_plug_gate_status};
+
+    let repo = TempRepo::new("gate-mode");
+    fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+    fs::create_dir_all(repo.path().join(".claude")).unwrap();
+    fs::create_dir_all(repo.path().join(".cursor")).unwrap();
+
+    // 1. Default plug is advisory (gate == false, never --strict)
+    let adv = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("advisory");
+    assert_eq!(adv.status, "WRITTEN");
+    assert!(!adv.gate);
+    assert!(!read_plug_gate_status(repo.path()));
+    assert!(
+        !fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        !fs::read_to_string(repo.path().join(".claude/settings.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        !fs::read_to_string(repo.path().join(".cursor/hooks.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+
+    // 2. Opt-in --gate upgrades managed hooks to --strict cleanly without conflicts
+    let gated =
+        plug_repository_with_gate(repo.path(), HarnessSelection::Auto, true, true).expect("gate");
+    assert_eq!(gated.status, "WRITTEN");
+    assert!(gated.gate);
+    assert!(read_plug_gate_status(repo.path()));
+    assert!(
+        fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        fs::read_to_string(repo.path().join(".claude/settings.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        fs::read_to_string(repo.path().join(".cursor/hooks.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+    // MCP stays strictly read-only even with --gate!
+    assert!(
+        !fs::read_to_string(repo.path().join(".mcp.json"))
+            .unwrap()
+            .contains("--allow-unsafe-execution")
+    );
+
+    // 3. Switching back to advisory works cleanly too
+    let back = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("back advisory");
+    assert_eq!(back.status, "WRITTEN");
+    assert!(!back.gate);
+    assert!(!read_plug_gate_status(repo.path()));
+    assert!(
+        !fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH))
+            .unwrap()
+            .contains("--strict")
+    );
+
+    // 4. Unplug removes everything cleanly
+    let unplugged = unplug_repository(repo.path(), HarnessSelection::Auto, true).expect("unplug");
+    assert_eq!(unplugged.status, "REMOVED");
+    assert!(!repo.path().join(GIT_HOOK_REL_PATH).exists());
+    assert!(!repo.path().join(".claude/settings.json").exists());
+    assert!(!repo.path().join(".cursor/hooks.json").exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+}
+
+#[test]
+fn plug_gate_preserves_unrelated_user_hooks_in_same_claude_stop_entry() {
+    use engine_rs::plug::plug_repository_with_gate;
+
+    let repo = TempRepo::new("plug-gate-preserve-user-hook");
+    fs::create_dir_all(repo.path().join(".claude")).expect("mkdir .claude");
+    let settings_path = repo.path().join(".claude/settings.json");
+    let initial = serde_json::json!({
+        "hooks": {
+            "Stop": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        { "type": "command", "command": "echo keep-my-custom-hook" },
+                        { "type": "command", "command": "assertledger hook claude-code" }
+                    ]
+                }
+            ]
+        }
+    });
+    fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&initial).expect("serialize"),
+    )
+    .expect("write initial settings");
+
+    // Promote to gate mode: only the AssertLedger command should change to --strict
+    let gated =
+        plug_repository_with_gate(repo.path(), HarnessSelection::Auto, true, true).expect("gate");
+    assert_eq!(gated.status, "WRITTEN");
+    let after_gate = fs::read_to_string(&settings_path).expect("read settings");
+    assert!(
+        after_gate.contains("echo keep-my-custom-hook"),
+        "unrelated user hook in same Stop entry must be preserved: {after_gate}"
+    );
+    assert!(
+        after_gate.contains("assertledger hook claude-code --strict"),
+        "managed command must be promoted to --strict: {after_gate}"
+    );
+
+    // Switch back to advisory mode: user hook must still be preserved
+    let advisory = plug_repository_with_gate(repo.path(), HarnessSelection::Auto, true, false)
+        .expect("advisory");
+    assert_eq!(advisory.status, "WRITTEN");
+    let after_advisory = fs::read_to_string(&settings_path).expect("read settings");
+    assert!(
+        after_advisory.contains("echo keep-my-custom-hook"),
+        "unrelated user hook must still be preserved when switching back: {after_advisory}"
+    );
+    assert!(
+        !after_advisory.contains("assertledger hook claude-code --strict"),
+        "managed command must revert to advisory: {after_advisory}"
+    );
+    assert!(
+        after_advisory.contains("assertledger hook claude-code"),
+        "advisory command must remain present: {after_advisory}"
+    );
+}
+
+#[test]
+fn plug_gate_fails_closed_in_git_hook_and_requires_installed_hook_for_gate_status() {
+    use engine_rs::plug::{plug_repository_with_gate, read_plug_gate_status};
+
+    // 1. Codex-only non-Git repository has NO blocking hook -> gate must stay false.
+    let codex_only = TempRepo::new("plug-gate-codex-only");
+    fs::create_dir_all(codex_only.path().join(".codex")).expect("mkdir .codex");
+    let res = plug_repository_with_gate(codex_only.path(), HarnessSelection::Auto, true, true)
+        .expect("plug codex-only");
+    assert_eq!(res.status, "WRITTEN");
+    assert!(
+        !res.gate,
+        "gate must not report active without an installed blocking hook"
+    );
+    assert!(!read_plug_gate_status(codex_only.path()));
+
+    // 2. Git repository with --gate generates a fail-closed hook when assertledger is missing from PATH.
+    let git_repo = TempRepo::new("plug-gate-git-fail-closed");
+    fs::create_dir_all(git_repo.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    let git_res = plug_repository_with_gate(git_repo.path(), HarnessSelection::Auto, true, true)
+        .expect("plug git gate");
+    assert!(git_res.gate);
+    assert!(read_plug_gate_status(git_repo.path()));
+    let hook = fs::read_to_string(git_repo.path().join(GIT_HOOK_REL_PATH)).expect("read pre-push");
+    assert!(
+        hook.contains("assertledger hook git --strict"),
+        "gated hook must invoke --strict: {hook}"
+    );
+    assert!(
+        hook.contains("exit 1"),
+        "gated hook must fail closed if assertledger is not on PATH: {hook}"
+    );
+
+    // 3. Advisory Git hook + subsequent `--harness codex --write --gate` must NOT claim gate=true.
+    let mixed = TempRepo::new("plug-gate-advisory-git-then-codex");
+    fs::create_dir_all(mixed.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::create_dir_all(mixed.path().join(".codex")).expect("mkdir .codex");
+    let adv_git = plug_repository_with_gate(
+        mixed.path(),
+        HarnessSelection::Single(Harness::Git),
+        true,
+        false,
+    )
+    .expect("advisory git");
+    assert!(!adv_git.gate);
+    let codex_gate = plug_repository_with_gate(
+        mixed.path(),
+        HarnessSelection::Single(Harness::Codex),
+        true,
+        true,
+    )
+    .expect("codex gate");
+    assert!(
+        !codex_gate.gate,
+        "untouched advisory Git hook must not be treated as active gate"
+    );
+    assert!(!read_plug_gate_status(mixed.path()));
+}
