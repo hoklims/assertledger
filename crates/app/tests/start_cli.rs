@@ -24,7 +24,7 @@ fn temp_repo(label: &str) -> PathBuf {
 }
 
 #[test]
-fn start_defaults_to_safe_read_only_preview_in_fr_and_en() {
+fn start_defaults_to_safe_read_only_modernization_dashboard_in_fr_and_en() {
     let dir = temp_repo("preview");
     fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).expect("write package.json");
 
@@ -35,9 +35,21 @@ fn start_defaults_to_safe_read_only_preview_in_fr_and_en() {
         .expect("run start fr");
     assert!(out_fr.status.success());
     let text_fr = String::from_utf8_lossy(&out_fr.stdout);
-    assert!(text_fr.contains("[1/3] Etat des lieux"), "{text_fr}");
-    assert!(text_fr.contains("[2/3] Branchement"), "{text_fr}");
-    assert!(text_fr.contains("[3/3] Premiere preuve"), "{text_fr}");
+    // Piped stdout must never emit ANSI codes
+    assert!(!text_fr.contains('\x1b'), "{text_fr}");
+    assert!(text_fr.contains("Score de maturite"), "{text_fr}");
+    assert!(
+        text_fr.contains("[1/3] Doctor & Modernisation"),
+        "{text_fr}"
+    );
+    assert!(
+        text_fr.contains("[2/3] Passe de verification (nouveau projet)"),
+        "{text_fr}"
+    );
+    assert!(
+        text_fr.contains("[3/3] Prochaine passe recommandee"),
+        "{text_fr}"
+    );
     assert!(
         text_fr.contains("--write --allow-unsafe-execution --open"),
         "{text_fr}"
@@ -53,19 +65,24 @@ fn start_defaults_to_safe_read_only_preview_in_fr_and_en() {
         .expect("run start en");
     assert!(out_en.status.success());
     let text_en = String::from_utf8_lossy(&out_en.stdout);
-    assert!(text_en.contains("[1/3] Repository Check"), "{text_en}");
-    assert!(text_en.contains("Recommended next step:"), "{text_en}");
+    assert!(text_en.contains("Maturity score"), "{text_en}");
+    assert!(
+        text_en.contains("[1/3] Doctor & Modernization"),
+        "{text_en}"
+    );
+    assert!(text_en.contains("[3/3] Recommended Next Pass"), "{text_en}");
 
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn start_write_and_allow_unsafe_execution_plugs_runs_demo_and_writes_html_report() {
+fn start_write_demo_gate_matrix_and_shell_safe_quoting() {
     let dir = temp_repo("full");
-    fs::create_dir_all(dir.join(".git")).expect("create .git marker");
+    fs::create_dir_all(dir.join(".git/hooks")).expect("create .git/hooks");
     fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).expect("write package.json");
     let report = dir.join("rapport.html");
 
+    // Full onboarding: plug + run fixture demo + write Simple View HTML + JSON output
     let out = Command::new(bin())
         .args([
             "start",
@@ -89,8 +106,11 @@ fn start_write_and_allow_unsafe_execution_plugs_runs_demo_and_writes_html_report
     assert_eq!(parsed["schemaVersion"], "1.0.0");
     assert_eq!(parsed["step1Doctor"]["status"], "OK");
     assert!(parsed["step1Doctor"]["error"].is_null());
+    assert_eq!(parsed["step1Doctor"]["gateEnabled"], false);
+    assert_eq!(parsed["maturity"]["maxScore"], 5);
     assert_eq!(parsed["step2Plug"]["mode"], "write");
     assert_eq!(parsed["step2Plug"]["status"], "WRITTEN");
+    assert_eq!(parsed["step2Plug"]["gate"], false);
     assert_eq!(parsed["step3Proof"]["mode"], "fixture-demo");
     assert_eq!(parsed["step3Proof"]["isolation"], "UNSANDBOXED");
     assert_eq!(parsed["step3Proof"]["scope"], "SHIPPED_FIXTURE_ONLY");
@@ -99,8 +119,27 @@ fn start_write_and_allow_unsafe_execution_plugs_runs_demo_and_writes_html_report
     assert!(dir.join(".agents/skills/assertledger/SKILL.md").is_file());
     assert!(dir.join(".mcp.json").is_file());
 
-    // Running start with an explicit repository path from another directory preserves that path
-    // in recommended follow-up commands and discloses UNSANDBOXED on fixture execution.
+    // Promote hooks to blocking --gate via `start --write --gate`
+    let gated = Command::new(bin())
+        .args(["start", ".", "--write", "--gate", "--json"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start --write --gate");
+    assert!(gated.status.success());
+    let gated_json: Value = serde_json::from_slice(&gated.stdout).expect("gated json");
+    assert_eq!(gated_json["step1Doctor"]["gateEnabled"], true);
+    assert_eq!(
+        gated_json["maturity"]["checks"]["blockingGateEnabled"],
+        true
+    );
+    assert!(
+        fs::read_to_string(dir.join(".git/hooks/pre-push"))
+            .unwrap()
+            .contains("--strict")
+    );
+
+    // Running start with an explicit repository path containing spaces preserves shell-safe single
+    // quotes in follow-up commands and renders the 3-Worlds terminal matrix on fixture demo.
     let other_dir = temp_repo("caller-cwd");
     let explicit_repo = temp_repo("explicit target");
     fs::write(explicit_repo.join("package.json"), r#"{"name":"target"}"#).expect("write pkg");
@@ -113,8 +152,8 @@ fn start_write_and_allow_unsafe_execution_plugs_runs_demo_and_writes_html_report
     assert!(cross_dir.status.success());
     let cross_text = String::from_utf8_lossy(&cross_dir.stdout);
     assert!(
-        cross_text.contains(&format!("assertledger start \"{explicit_str}\" --write")),
-        "follow-up command must preserve quoted target repo path: {cross_text}"
+        cross_text.contains(&format!("assertledger start '{explicit_str}' --write")),
+        "follow-up command must preserve shell-safe quoted target repo path: {cross_text}"
     );
 
     let human_demo = Command::new(bin())
@@ -134,33 +173,34 @@ fn start_write_and_allow_unsafe_execution_plugs_runs_demo_and_writes_html_report
         human_text.contains("UNSANDBOXED"),
         "human fixture demo output must disclose UNSANDBOXED: {human_text}"
     );
-    let _ = fs::remove_dir_all(&other_dir);
-    let _ = fs::remove_dir_all(&explicit_repo);
-
-    // Running start again without --write now sees everything already plugged cleanly
-    let again = Command::new(bin())
-        .args(["start", ".", "--lang", "fr"])
-        .current_dir(&dir)
-        .output()
-        .expect("run start again");
-    assert!(again.status.success());
-    let again_text = String::from_utf8_lossy(&again.stdout);
     assert!(
-        again_text.contains("Deja branche proprement"),
-        "{again_text}"
+        human_text.contains("[2/3] 3-Worlds Matrix"),
+        "human demo must render the 3-Worlds terminal matrix: {human_text}"
+    );
+    assert!(
+        human_text.contains("● SELECTED"),
+        "matrix must highlight selected candidate: {human_text}"
     );
 
+    let _ = fs::remove_dir_all(&other_dir);
+    let _ = fs::remove_dir_all(&explicit_repo);
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn start_help_and_invalid_flags_return_expected_exit_codes() {
+fn start_help_gate_without_write_and_invalid_flags_return_expected_exit_codes() {
     let help = Command::new(bin())
         .args(["start", "--help"])
         .output()
         .expect("run start --help");
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: assertledger start"));
+
+    let gate_no_write = Command::new(bin())
+        .args(["start", "--gate"])
+        .output()
+        .expect("run start --gate");
+    assert_eq!(gate_no_write.status.code(), Some(64));
 
     let bad = Command::new(bin())
         .args(["start", "--bogus-flag"])

@@ -1,17 +1,18 @@
-//! Guided 3-step onboarding command (`assertledger start`).
+//! Guided 3-step onboarding & modernization dashboard (`assertledger start`).
 //!
 //! Designed for first-time and non-technical users:
-//! - `[1/3]` Inspects the repository statically (frameworks, AI assistants, existing proof).
-//! - `[2/3]` Previews or applies read-only Plug & Play (`--write`).
-//! - `[3/3]` Replays an existing proof manifest in-memory, or runs the built-in 3-world demo
-//!   when `--allow-unsafe-execution` is explicitly provided, and optionally opens the
-//!   Simple View Proof Explorer (`--open` / `--out`).
+//! - Header card with 5-point visual Maturity / Modernization score gauge.
+//! - `[1/3]` Doctor & Modernization check (files, source vs. test files, framework, plug & gate).
+//! - `[2/3]` Colored 3-Worlds terminal matrix (when a proof exists) or guided Verification Pass
+//!   proposals for brand-new projects (explicitly disclosing `UNSANDBOXED` for fixture demos).
+//! - `[3/3]` Concrete next actions leading from Modernization -> Verification Pass -> Hook Gate.
 //!
 //! Security invariants:
 //! - `#![forbid(unsafe_code)]`
 //! - Never writes files unless `--write` (or explicit `--out`) is given.
 //! - Never executes target/fixture code unless `--allow-unsafe-execution` is explicitly passed.
-//! - Never enables `--allow-unsafe-execution` in MCP configs or `--strict` in hooks.
+//! - Never enables `--allow-unsafe-execution` in MCP configs; `--gate` (`--strict`) is opt-in only.
+//! - ANSI styling is emitted ONLY when stdout is a TTY (or `--color`), never in `--json` or pipes.
 
 #![forbid(unsafe_code)]
 
@@ -25,11 +26,14 @@ use core_rs::evidence::replay_evidence_manifest;
 use engine_rs::common::node_realpath;
 use engine_rs::demo::run_fixture_demo_with;
 use engine_rs::engine::analyze_repository;
-use engine_rs::plug::{HarnessSelection, PlugResult, plug_repository};
+use engine_rs::plug::{
+    HarnessSelection, PlugResult, plug_repository_with_gate, read_plug_gate_status,
+};
 use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
+use crate::units::tty::{self, Style};
 use crate::units::view_cli;
 
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
@@ -42,20 +46,23 @@ const MANIFEST_CANDIDATES: &[&str] = &[
     "assertledger-manifest.json",
 ];
 
+const CAMPAIGN_CANDIDATES: &[&str] = &["campagne.json", "request.json", "assertledger.config.json"];
+
 const START_USAGE: &str = "\
 Usage: assertledger start [repository] [options]
 
-Guided 3-step onboarding for AssertLedger:
-  [1/3] Inspect repository readiness, detected assistants, and existing proofs (read-only)
-  [2/3] Preview or apply read-only MCP, portable SKILL.md, and advisory hooks (--write)
-  [3/3] Replay an existing proof manifest (or run the built-in 3-world fixture locally, UNSANDBOXED, with --allow-unsafe-execution)
+Guided 3-step onboarding & modernization dashboard for AssertLedger:
+  [1/3] Doctor & Modernization check: maturity score, source/test inventory, assistants & gate (read-only)
+  [2/3] 3-Worlds terminal matrix from existing proof (or Verification Pass guide / local UNSANDBOXED fixture demo)
+  [3/3] Recommended next pass: plug assistants, verify tests, open Simple View, or enable --gate
 
 Options:
-  --write                     Apply step 2 (plug read-only MCP, skill & advisory hooks)
+  --write                     Apply assistant integration (read-only MCP, portable SKILL.md & hooks)
+  --gate                      With --write, enable blocking hook gate (--strict) instead of advisory mode
   --allow-unsafe-execution    Run the built-in 3-world fixture locally (UNSANDBOXED) when no proof exists yet
   --open                      Open the Simple View Proof Explorer in the default browser
   --out <file.html>           Write the Simple View Proof Explorer HTML report to this path
-  --json                      Emit machine-readable JSON output
+  --json                      Emit pure machine-readable JSON output (no ANSI colors)
   --lang <fr|en>              Output language (defaults to ASSERTLEDGER_LANG / LC_ALL / LANG)
   -h, --help                  Show this help message
 ";
@@ -64,6 +71,7 @@ Options:
 struct StartOptions {
     repository: Option<PathBuf>,
     write: bool,
+    gate: bool,
     allow_unsafe_execution: bool,
     open: bool,
     out_path: Option<PathBuf>,
@@ -85,6 +93,10 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, String> {
             }
             "--write" => {
                 opts.write = true;
+                idx += 1;
+            }
+            "--gate" => {
+                opts.gate = true;
                 idx += 1;
             }
             "--allow-unsafe-execution" => {
@@ -161,6 +173,102 @@ fn discover_manifest(root: &Path) -> Option<(PathBuf, String)> {
         }
     }
     None
+}
+
+fn discover_campaign_file(root: &Path) -> Option<String> {
+    for rel in CAMPAIGN_CANDIDATES {
+        if root.join(rel).is_file() {
+            return Some((*rel).to_string());
+        }
+    }
+    None
+}
+
+fn is_test_file_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/").to_ascii_lowercase();
+    let segs: Vec<&str> = norm.split('/').collect();
+    if segs
+        .iter()
+        .any(|&s| s == "test" || s == "tests" || s == "__tests__")
+    {
+        return true;
+    }
+    let base = segs.last().copied().unwrap_or("");
+    for suffix in [
+        ".test.js",
+        ".test.cjs",
+        ".test.mjs",
+        ".test.jsx",
+        ".test.ts",
+        ".test.cts",
+        ".test.mts",
+        ".test.tsx",
+        ".spec.js",
+        ".spec.ts",
+        ".spec.mjs",
+        ".spec.tsx",
+        "_test.rs",
+        "_test.go",
+        "_test.py",
+    ] {
+        if base.ends_with(suffix) {
+            return true;
+        }
+    }
+    base.starts_with("test_") && base.ends_with(".py")
+}
+
+fn is_source_code_path(rel: &str) -> bool {
+    if is_test_file_path(rel) {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "rs" | "py" | "go")
+    )
+}
+
+struct MaturityAssessment {
+    score: usize,
+    max_score: usize,
+    percent: usize,
+    has_framework: bool,
+    has_tests: bool,
+    is_plugged: bool,
+    has_valid_proof: bool,
+    gate_enabled: bool,
+}
+
+impl MaturityAssessment {
+    fn compute(
+        has_framework: bool,
+        has_tests: bool,
+        is_plugged: bool,
+        has_valid_proof: bool,
+        gate_enabled: bool,
+    ) -> Self {
+        let checks = [
+            has_framework,
+            has_tests,
+            is_plugged,
+            has_valid_proof,
+            gate_enabled,
+        ];
+        let score = checks.iter().filter(|&&b| b).count();
+        let max_score = checks.len();
+        let percent = (score * 100) / max_score;
+        Self {
+            score,
+            max_score,
+            percent,
+            has_framework,
+            has_tests,
+            is_plugged,
+            has_valid_proof,
+            gate_enabled,
+        }
+    }
 }
 
 enum ProofStepResult {
@@ -320,16 +428,20 @@ fn count_pending_plug_changes(plug: &PlugResult) -> usize {
         .count()
 }
 
+/// Shell-safe argument quoting that preserves `$`, backticks, whitespace, and backslashes
+/// across POSIX shells and PowerShell without triggering variable expansion.
 fn quote_cli_arg(value: &str) -> String {
-    if value.is_empty()
-        || value
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '`' | '&' | '|' | ';'))
-    {
-        let escaped = value.replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let safe_bare = value.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '\\' | ':' | '-' | '_' | '@')
+    });
+    if safe_bare {
         value.to_string()
+    } else {
+        let escaped = value.replace('\'', "'\\''");
+        format!("'{escaped}'")
     }
 }
 
@@ -346,82 +458,316 @@ fn format_manifest_arg(repo_display: &str, label: &str) -> String {
     }
 }
 
-fn next_commands(
+struct RecommendedAction {
+    label_fr: String,
+    label_en: String,
+    command: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_recommended_actions(
     repo_display: &str,
     inspection_error: Option<&str>,
     plug: &PlugResult,
     proof: &ProofStepResult,
+    campaign_file: Option<&str>,
+    gate_enabled: bool,
     report_path: Option<&Path>,
     lang: Lang,
-) -> Vec<String> {
+) -> Vec<RecommendedAction> {
     let lang_flag = match lang {
         Lang::Fr => "--lang fr",
         Lang::En => "--lang en",
     };
     let repo_arg = format_repo_arg(repo_display);
-    let mut cmds = Vec::new();
-
-    if inspection_error.is_some() {
-        cmds.push(format!(
-            "assertledger doctor {repo_arg} --brief {lang_flag}"
-        ));
-        return cmds;
-    }
-
-    let pending = count_pending_plug_changes(plug);
-
-    if plug.status == "CONFLICT" {
-        cmds.push(format!(
-            "assertledger plug {repo_arg} --dry-run --brief {lang_flag}"
-        ));
-        return cmds;
-    }
-
     let repo_prefix = if repo_display == "." {
         String::new()
     } else {
         format!(" {repo_arg}")
     };
+    let mut actions = Vec::new();
+
+    if inspection_error.is_some() {
+        actions.push(RecommendedAction {
+            label_fr: "Diagnostiquer le blocage".to_string(),
+            label_en: "Inspect repository block".to_string(),
+            command: format!("assertledger doctor {repo_arg} --brief {lang_flag}"),
+        });
+        return actions;
+    }
+
+    if plug.status == "CONFLICT" {
+        actions.push(RecommendedAction {
+            label_fr: "Inspecter les conflits".to_string(),
+            label_en: "Inspect conflicts".to_string(),
+            command: format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
+        });
+        return actions;
+    }
+
+    let pending = count_pending_plug_changes(plug);
 
     match proof {
         ProofStepResult::OptInNeeded => {
+            if let Some(camp) = campaign_file {
+                let camp_arg = format_manifest_arg(repo_display, camp);
+                actions.push(RecommendedAction {
+                    label_fr: "Lancer la passe de verification".to_string(),
+                    label_en: "Run verification pass".to_string(),
+                    command: format!(
+                        "assertledger verify --allow-unsafe-execution {camp_arg} --brief {lang_flag}"
+                    ),
+                });
+            }
             if plug.mode == "dry-run" && pending > 0 {
-                cmds.push(format!(
-                    "assertledger start{repo_prefix} --write --allow-unsafe-execution --open {lang_flag}"
-                ));
+                actions.push(RecommendedAction {
+                    label_fr: "Brancher + lancer la demo 3 mondes".to_string(),
+                    label_en: "Plug + run 3-world demo".to_string(),
+                    command: format!(
+                        "assertledger start{repo_prefix} --write --allow-unsafe-execution --open {lang_flag}"
+                    ),
+                });
             } else {
-                cmds.push(format!(
-                    "assertledger start{repo_prefix} --allow-unsafe-execution --open {lang_flag}"
-                ));
+                actions.push(RecommendedAction {
+                    label_fr: "Voir la demo 3 mondes".to_string(),
+                    label_en: "Run 3-world demo".to_string(),
+                    command: format!(
+                        "assertledger start{repo_prefix} --allow-unsafe-execution --open {lang_flag}"
+                    ),
+                });
             }
         }
         ProofStepResult::ReplayedExisting { label, .. } => {
             if plug.mode == "dry-run" && pending > 0 {
-                cmds.push(format!(
-                    "assertledger start{repo_prefix} --write {lang_flag}"
-                ));
+                actions.push(RecommendedAction {
+                    label_fr: "Brancher les assistants".to_string(),
+                    label_en: "Plug assistants".to_string(),
+                    command: format!("assertledger start{repo_prefix} --write {lang_flag}"),
+                });
             }
             if report_path.is_none() {
                 let manifest_arg = format_manifest_arg(repo_display, label);
-                cmds.push(format!("assertledger view {manifest_arg} --open"));
+                actions.push(RecommendedAction {
+                    label_fr: "Ouvrir le rapport visuel".to_string(),
+                    label_en: "Open visual report".to_string(),
+                    command: format!("assertledger view {manifest_arg} --open"),
+                });
+            }
+            if !gate_enabled {
+                actions.push(RecommendedAction {
+                    label_fr: "Activer le gate bloquant (hooks)".to_string(),
+                    label_en: "Enable blocking hook gate".to_string(),
+                    command: format!("assertledger plug {repo_arg} --write --gate"),
+                });
             }
         }
         ProofStepResult::RanFixtureDemo { .. } => {
             if plug.mode == "dry-run" && pending > 0 {
-                cmds.push(format!(
-                    "assertledger start{repo_prefix} --write {lang_flag}"
-                ));
+                actions.push(RecommendedAction {
+                    label_fr: "Brancher les assistants".to_string(),
+                    label_en: "Plug assistants".to_string(),
+                    command: format!("assertledger start{repo_prefix} --write {lang_flag}"),
+                });
+            }
+            if !gate_enabled {
+                actions.push(RecommendedAction {
+                    label_fr: "Activer le gate bloquant (hooks)".to_string(),
+                    label_en: "Enable blocking hook gate".to_string(),
+                    command: format!("assertledger plug {repo_arg} --write --gate"),
+                });
             }
         }
         ProofStepResult::Error(_) => {}
     }
 
-    cmds
+    actions
+}
+
+fn world_id_by_kind<'a>(manifest: &'a Value, kind: &str) -> Option<&'a str> {
+    manifest
+        .get("worlds")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|w| w.get("kind").and_then(Value::as_str) == Some(kind))
+        .and_then(|w| w.get("id").and_then(Value::as_str))
+}
+
+fn candidate_world_outcome<'a>(
+    manifest: &'a Value,
+    cand_id: &str,
+    world_id: Option<&str>,
+) -> Option<&'a str> {
+    let wid = world_id?;
+    manifest
+        .get("observations")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|o| {
+            o.get("candidateId").and_then(Value::as_str) == Some(cand_id)
+                && o.get("worldId").and_then(Value::as_str) == Some(wid)
+        })
+        .and_then(|o| o.get("outcome").and_then(Value::as_str))
+}
+
+fn render_world_cell(outcome: Option<&str>, is_target: bool, lang: Lang, style: Style) -> String {
+    match (outcome, is_target, lang) {
+        (Some("PASS"), false, _) => style.bold_green("■ PASS"),
+        (Some("PASS"), true, Lang::Fr) => style.bold_yellow("■ BUG MANQUE"),
+        (Some("PASS"), true, Lang::En) => style.bold_yellow("■ BUG MISSED"),
+        (Some("ASSERTION_FAILURE"), true, Lang::Fr) => style.bold_green("■ BUG ATTRAPE"),
+        (Some("ASSERTION_FAILURE"), true, Lang::En) => style.bold_green("■ BUG CAUGHT"),
+        (Some("ASSERTION_FAILURE"), false, Lang::Fr) => style.bold_red("■ ECHEC"),
+        (Some("ASSERTION_FAILURE"), false, Lang::En) => style.bold_red("■ FAIL"),
+        (Some("PROCESS_CRASH"), _, Lang::Fr) => style.bold_red("■ PLANTAGE"),
+        (Some("PROCESS_CRASH"), _, Lang::En) => style.bold_red("■ CRASH"),
+        (Some("TIMEOUT"), _, _) => style.bold_red("■ TIMEOUT"),
+        (Some(other), _, _) => style.bold_red(&format!("■ {other}")),
+        (None, _, _) => style.dim("· —"),
+    }
+}
+
+fn render_candidate_verdict(
+    cand_id: &str,
+    status: &str,
+    selected: &[String],
+    lang: Lang,
+    style: Style,
+) -> String {
+    if selected.iter().any(|s| s == cand_id) {
+        return match lang {
+            Lang::Fr => style.bold_green("● RETENU"),
+            Lang::En => style.bold_green("● SELECTED"),
+        };
+    }
+    match (status, lang) {
+        ("WEAK_ORACLE", Lang::Fr) => style.bold_yellow("▲ TROP FAIBLE"),
+        ("WEAK_ORACLE", Lang::En) => style.bold_yellow("▲ TOO WEAK"),
+        ("INVALID", Lang::Fr) => style.bold_red("✕ REJETE"),
+        ("INVALID", Lang::En) => style.bold_red("✕ REJECTED"),
+        ("UNSTABLE", Lang::Fr) => style.bold_yellow("▲ INSTABLE"),
+        ("UNSTABLE", Lang::En) => style.bold_yellow("▲ UNSTABLE"),
+        (_, Lang::Fr) => style.dim("○ ECARTE"),
+        (_, Lang::En) => style.dim("○ SKIPPED"),
+    }
+}
+
+fn render_three_worlds_matrix(manifest: &Value, lang: Lang, style: Style) -> Vec<String> {
+    let Some(candidates) = manifest.get("candidates").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let ref_id = world_id_by_kind(manifest, "REFERENCE");
+    let target_id = world_id_by_kind(manifest, "TARGET");
+    let neutral_id = world_id_by_kind(manifest, "NEUTRAL");
+    let selected: Vec<String> = manifest
+        .get("decision")
+        .and_then(|d| d.get("selectedCandidateIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let headers = match lang {
+        Lang::Fr => ["CANDIDAT", "CODE SAIN", "BUG CONNU", "TEMOIN", "VERDICT"],
+        Lang::En => ["CANDIDATE", "FIXED CODE", "KNOWN BUG", "NEUTRAL", "VERDICT"],
+    };
+
+    let mut rows: Vec<[String; 5]> = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let id = cand
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let status = cand.get("status").and_then(Value::as_str).unwrap_or("");
+        let ref_cell = render_world_cell(
+            candidate_world_outcome(manifest, &id, ref_id),
+            false,
+            lang,
+            style,
+        );
+        let tgt_cell = render_world_cell(
+            candidate_world_outcome(manifest, &id, target_id),
+            true,
+            lang,
+            style,
+        );
+        let neu_cell = render_world_cell(
+            candidate_world_outcome(manifest, &id, neutral_id),
+            false,
+            lang,
+            style,
+        );
+        let verdict = render_candidate_verdict(&id, status, &selected, lang, style);
+        rows.push([style.bold(&id), ref_cell, tgt_cell, neu_cell, verdict]);
+    }
+
+    let mut widths = [0usize; 5];
+    for (i, h) in headers.iter().enumerate() {
+        widths[i] = h.chars().count();
+    }
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(Style::visible_len(cell));
+        }
+    }
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let mut header_line = String::from("  ");
+    let mut rule_line = String::from("  ");
+    for (i, h) in headers.iter().enumerate() {
+        let pad = widths[i].saturating_sub(h.chars().count());
+        if i > 0 {
+            header_line.push_str("  ");
+            rule_line.push_str("  ");
+        }
+        header_line.push_str(h);
+        if i + 1 < headers.len() {
+            header_line.push_str(&" ".repeat(pad));
+        }
+        rule_line.push_str(&"─".repeat(widths[i]));
+    }
+    lines.push(style.dim(&header_line));
+    lines.push(style.dim(&rule_line));
+
+    for row in rows {
+        let mut line = String::from("  ");
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                line.push_str("  ");
+            }
+            line.push_str(cell);
+            if i + 1 < row.len() {
+                let pad = widths[i].saturating_sub(Style::visible_len(cell));
+                line.push_str(&" ".repeat(pad));
+            }
+        }
+        lines.push(line);
+    }
+
+    lines
 }
 
 pub fn run_start_with_io(
     args: &[String],
     cwd: &Path,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    run_start_with_style(args, cwd, tty::color_enabled(), stdout, stderr)
+}
+
+pub fn run_start_with_style(
+    args: &[String],
+    cwd: &Path,
+    color: bool,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
@@ -437,6 +783,12 @@ pub fn run_start_with_io(
     if opts.help {
         let _ = write!(stdout, "{START_USAGE}");
         return 0;
+    }
+
+    if opts.gate && !opts.write {
+        let _ = writeln!(stderr, "--gate requires --write");
+        let _ = write!(stderr, "{START_USAGE}");
+        return 64;
     }
 
     let lang = brief::resolve_lang(opts.lang);
@@ -477,35 +829,57 @@ pub fn run_start_with_io(
     // [1/3] Static repository inspection (read-only)
     let root_str = root.to_string_lossy().into_owned();
     let analysis = rt.block_on(analyze_repository(&root_str, None));
-    let (file_count, frameworks, inspection_error) = match &analysis {
-        Ok(val) => {
-            let count = val.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
-            let fw: Vec<String> = val
-                .get("detectedTestFrameworks")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            (count, fw, None)
-        }
-        Err(err) => (0, Vec::new(), Some(err.clone())),
-    };
+    let (file_count, source_file_count, test_file_count, frameworks, inspection_error) =
+        match &analysis {
+            Ok(val) => {
+                let count = val.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
+                let files: Vec<&str> = val
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let test_count = files.iter().filter(|f| is_test_file_path(f)).count() as u64;
+                let source_count = files.iter().filter(|f| is_source_code_path(f)).count() as u64;
+                let fw: Vec<String> = val
+                    .get("detectedTestFrameworks")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (count, source_count, test_count, fw, None)
+            }
+            Err(err) => (0, 0, 0, Vec::new(), Some(err.clone())),
+        };
 
-    // [2/3] Plug & Play (dry-run by default; refuse writes if repository inspection failed)
+    let has_git = root.join(".git").is_dir();
+    let campaign_file = discover_campaign_file(&root);
+
+    // Plug & Play (dry-run by default; refuse writes if repository inspection failed)
     let allow_plug_write = opts.write && inspection_error.is_none();
-    let plug_res = match plug_repository(&root, HarnessSelection::Auto, allow_plug_write) {
+    let effective_gate_request = if allow_plug_write {
+        opts.gate
+    } else {
+        read_plug_gate_status(&root)
+    };
+    let plug_res = match plug_repository_with_gate(
+        &root,
+        HarnessSelection::Auto,
+        allow_plug_write,
+        effective_gate_request,
+    ) {
         Ok(p) => p,
         Err(err) => {
             let _ = writeln!(stderr, "Plug inspection failed: {err}");
             return 1;
         }
     };
+    let gate_enabled = read_plug_gate_status(&root);
 
-    // [3/3] First proof (replay existing manifest OR run built-in demo if opted in)
+    // Proof step (replay existing manifest OR run built-in fixture demo if opted in)
     let proof_res = run_step3_proof(&rt, &root, opts.allow_unsafe_execution, lang);
 
     // Optional Simple View Proof Explorer generation + browser open
@@ -545,14 +919,38 @@ pub fn run_start_with_io(
         }
     }
 
-    let next = next_commands(
+    let pending_plug = count_pending_plug_changes(&plug_res);
+    let is_plugged = inspection_error.is_none()
+        && plug_res.status != "CONFLICT"
+        && (plug_res.mode == "write" || pending_plug == 0);
+    let has_valid_proof = match &proof_res {
+        ProofStepResult::ReplayedExisting {
+            valid,
+            decision_verified,
+            ..
+        } => *valid && *decision_verified,
+        ProofStepResult::RanFixtureDemo { valid, .. } => *valid,
+        _ => false,
+    };
+    let maturity = MaturityAssessment::compute(
+        !frameworks.is_empty(),
+        test_file_count > 0,
+        is_plugged,
+        has_valid_proof,
+        gate_enabled,
+    );
+
+    let recommended = build_recommended_actions(
         &repo_display,
         inspection_error.as_deref(),
         &plug_res,
         &proof_res,
+        campaign_file.as_deref(),
+        gate_enabled,
         report_path.as_deref(),
         lang,
     );
+    let next_cmds: Vec<String> = recommended.iter().map(|a| a.command.clone()).collect();
 
     let has_conflict = plug_res.status == "CONFLICT";
     let proof_failed = match &proof_res {
@@ -608,19 +1006,36 @@ pub fn run_start_with_io(
             "schemaVersion": "1.0.0",
             "version": version_rs::ASSERTLEDGER_VERSION,
             "repository": root.to_string_lossy(),
+            "maturity": {
+                "score": maturity.score,
+                "maxScore": maturity.max_score,
+                "percent": maturity.percent,
+                "checks": {
+                    "frameworkDetected": maturity.has_framework,
+                    "testFilesPresent": maturity.has_tests,
+                    "assistantsPlugged": maturity.is_plugged,
+                    "validProofPresent": maturity.has_valid_proof,
+                    "blockingGateEnabled": maturity.gate_enabled,
+                },
+            },
             "step1Doctor": {
                 "status": if inspection_error.is_some() { "ERROR" } else { "OK" },
                 "error": inspection_error,
                 "fileCount": file_count,
+                "sourceFileCount": source_file_count,
+                "testFileCount": test_file_count,
                 "detectedTestFrameworks": frameworks,
                 "detectedHarnesses": plug_res.harnesses,
+                "hasGit": has_git,
+                "campaignFile": campaign_file,
+                "gateEnabled": gate_enabled,
             },
             "step2Plug": plug_res,
             "step3Proof": proof_json,
             "reportPath": report_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "browserOpened": browser_opened,
             "reportError": report_error,
-            "nextCommands": next,
+            "nextCommands": next_cmds,
         });
         let _ = writeln!(
             stdout,
@@ -628,20 +1043,27 @@ pub fn run_start_with_io(
             serde_json::to_string(&payload).unwrap_or_default()
         );
     } else {
+        let style = Style::new(color);
         render_guided_human(
             stdout,
             lang,
+            style,
             &root,
             &repo_display,
             file_count,
+            source_file_count,
+            test_file_count,
             &frameworks,
+            has_git,
+            campaign_file.as_deref(),
             inspection_error.as_deref(),
+            &maturity,
             &plug_res,
             &proof_res,
             report_path.as_deref(),
             browser_opened,
             report_error.as_deref(),
-            &next,
+            &recommended,
         );
     }
 
@@ -652,112 +1074,308 @@ pub fn run_start_with_io(
     }
 }
 
+fn check_mark(ok: bool, style: Style) -> String {
+    if ok {
+        style.bold_green("✓")
+    } else {
+        style.dim("○")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_guided_human(
     out: &mut impl Write,
     lang: Lang,
+    style: Style,
     root: &Path,
     repo_display: &str,
     file_count: u64,
+    source_file_count: u64,
+    test_file_count: u64,
     frameworks: &[String],
+    has_git: bool,
+    campaign_file: Option<&str>,
     inspection_error: Option<&str>,
+    maturity: &MaturityAssessment,
     plug: &PlugResult,
     proof: &ProofStepResult,
     report_path: Option<&Path>,
     browser_opened: bool,
     report_error: Option<&str>,
-    next: &[String],
+    recommended: &[RecommendedAction],
 ) {
     let pending = count_pending_plug_changes(plug);
     let repo_arg = format_repo_arg(repo_display);
+    let project_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repository");
+    let title = format!("AssertLedger {}", version_rs::ASSERTLEDGER_VERSION);
+    let bar = style.progress_bar(maturity.score, maturity.max_score, 10);
 
     match lang {
         Lang::Fr => {
+            let gate_line = if maturity.gate_enabled {
+                format!(
+                    "Mode hooks          {}",
+                    style.bold_green("Gate bloquant (--strict)")
+                )
+            } else if maturity.is_plugged {
+                format!(
+                    "Mode hooks          {}",
+                    style.yellow("Consultatif (non bloquant)")
+                )
+            } else {
+                format!("Mode hooks          {}", style.dim("Non branche"))
+            };
+            let score_line = format!(
+                "Score de maturite   {bar}  {}  {}",
+                style.bold(&format!("{}/{}", maturity.score, maturity.max_score)),
+                style.dim(&format!("({} %)", maturity.percent))
+            );
             let _ = writeln!(
                 out,
-                "AssertLedger {} — Parcours d'accueil",
-                version_rs::ASSERTLEDGER_VERSION
+                "{}",
+                style.panel_box(&title, project_name, &[score_line, gate_line], 68)
             );
             let _ = writeln!(out);
-            let _ = writeln!(out, "[1/3] Etat des lieux ({})", root.display());
+
+            // [1/3] Doctor & Modernisation
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[1/3]"),
+                style.bold("Doctor & Modernisation")
+            );
             if let Some(err) = inspection_error {
-                let _ = writeln!(out, "      [NON] Inspection du depot impossible : {err}");
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    style.bold_red("✗"),
+                    style.red(&format!("Inspection du depot impossible : {err}"))
+                );
             } else {
                 let _ = writeln!(
                     out,
-                    "      Fichiers analyses : {} | Tests detectes : {}",
-                    file_count,
-                    format_list(frameworks, "aucun detecte")
+                    "  {} {:<22} {} {}",
+                    check_mark(maturity.has_framework, style),
+                    "Framework de test",
+                    format_list(frameworks, "aucun detecte"),
+                    style.dim(&format!(
+                        "({file_count} fichiers : {source_file_count} code, {test_file_count} tests)"
+                    ))
                 );
             }
-            let _ = writeln!(
-                out,
-                "      Assistants detectes : {}",
-                format_list(&plug.harnesses, "skill universel (.agents/skills)")
-            );
-            let _ = writeln!(out);
-            let _ = writeln!(out, "[2/3] Branchement des assistants (lecture seule)");
             if inspection_error.is_some() {
                 let _ = writeln!(
                     out,
-                    "      [NON] Ecriture ignoree tant que l'inspection du depot echoue."
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "Assistants & hooks",
+                    style.red("ecriture ignoree tant que l'inspection echoue")
                 );
             } else if plug.status == "CONFLICT" {
                 let _ = writeln!(
                     out,
-                    "      [NON] Conflit sur {} — aucun fichier ecrase.",
-                    plug.conflicts.join(", ")
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "Assistants & hooks",
+                    style.red(&format!(
+                        "conflit sur {} (aucun fichier ecrase)",
+                        plug.conflicts.join(", ")
+                    ))
                 );
             } else if plug.mode == "write" {
                 let _ = writeln!(
                     out,
-                    "      [OK] Branchement applique ({} fichier(s) geres, reversible via 'assertledger unplug {repo_arg} --write').",
-                    plug.actions.len()
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "Assistants & hooks",
+                    format_list(&plug.harnesses, "skill universel"),
+                    style.dim(&format!(
+                        "(branche : {} fichiers, reversible via 'assertledger unplug {repo_arg} --write')",
+                        plug.actions.len()
+                    ))
                 );
             } else if pending == 0 {
                 let _ = writeln!(
                     out,
-                    "      [OK] Deja branche proprement ({} fichier(s) a jour).",
-                    plug.actions.len()
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "Assistants & hooks",
+                    format_list(&plug.harnesses, "skill universel"),
+                    style.dim(&format!("(deja a jour : {} fichiers)", plug.actions.len()))
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "      [INFO] Apercu pret ({pending} fichier(s) a configurer ; rien n'a ete modifie)."
+                    "  {} {:<22} {} {}",
+                    style.dim("○"),
+                    "Assistants & hooks",
+                    format_list(&plug.harnesses, "skill universel"),
+                    style.yellow(&format!("({pending} fichier(s) prets a brancher)"))
                 );
             }
+
+            let proof_label = match proof {
+                ProofStepResult::ReplayedExisting {
+                    label,
+                    valid: true,
+                    decision_verified: true,
+                    ..
+                } => format!("{label} {}", style.bold_green("(sceau SHA-256 intact)")),
+                ProofStepResult::ReplayedExisting { label, .. } => {
+                    format!("{label} {}", style.bold_red("(preuve invalide ou alteree)"))
+                }
+                ProofStepResult::RanFixtureDemo { valid: true, .. } => {
+                    style.bold_green("demo 3 mondes validee (exemple embarque, UNSANDBOXED)")
+                }
+                ProofStepResult::RanFixtureDemo { valid: false, .. } => {
+                    style.bold_red("demo 3 mondes echouee")
+                }
+                ProofStepResult::OptInNeeded => {
+                    style.yellow("aucune preuve encore enregistree sur ce projet")
+                }
+                ProofStepResult::Error(err) => style.bold_red(err),
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.has_valid_proof, style),
+                "Preuve cryptographique",
+                proof_label
+            );
+
+            let gate_detail = if maturity.gate_enabled {
+                style.bold_green("actif (bloque si preuve absente ou alteree)")
+            } else {
+                style.dim("inactif (activez-le apres votre passe de verification)")
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.gate_enabled, style),
+                "Gate bloquant (hooks)",
+                gate_detail
+            );
             let _ = writeln!(out);
-            let _ = writeln!(out, "[3/3] Premiere preuve");
+
+            // [2/3] Matrice 3 mondes OU Passe de modernisation
             match proof {
                 ProofStepResult::ReplayedExisting {
                     label,
+                    valid,
+                    manifest,
                     brief_summary,
                     ..
                 } => {
-                    let _ = writeln!(out, "      Preuve existante relue ({label}) :");
-                    for line in brief_summary.lines() {
-                        let _ = writeln!(out, "      {line}");
-                    }
-                }
-                ProofStepResult::RanFixtureDemo { brief_summary, .. } => {
                     let _ = writeln!(
                         out,
-                        "      Demonstration 3 mondes executee localement (UNSANDBOXED, exemple embarque uniquement) :"
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Matrice des 3 mondes"),
+                        style.dim(&format!("({label})"))
                     );
-                    for line in brief_summary.lines() {
-                        let _ = writeln!(out, "      {line}");
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                        if *valid {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_green("✓"),
+                                style.green("Sceau cryptographique verifie — aucune alteration")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_red("✗"),
+                                style.red("Sceau cryptographique brise ou preuve invalide")
+                            );
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
+                    }
+                }
+                ProofStepResult::RanFixtureDemo {
+                    manifest,
+                    brief_summary,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Matrice des 3 mondes"),
+                        style.yellow("(exemple embarque local — UNSANDBOXED)")
+                    );
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
                     }
                 }
                 ProofStepResult::OptInNeeded => {
                     let _ = writeln!(
                         out,
-                        "      [INFO] Aucune preuve trouvee ici et aucun test n'est lance sans votre accord explicite."
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Passe de verification (nouveau projet)")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} Aucun test n'est execute sans votre accord explicite.",
+                        style.dim("·")
+                    );
+                    if let Some(camp) = campaign_file {
+                        let _ = writeln!(
+                            out,
+                            "  {} Campagne locale detectee : {}",
+                            style.bold_cyan("→"),
+                            style.bold(camp)
+                        );
+                    } else if has_git {
+                        let _ = writeln!(
+                            out,
+                            "  {} Depot Git detecte : vous pouvez prouver un correctif recent avec 'assertledger check'.",
+                            style.bold_cyan("→")
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  {} Dans votre assistant IA : {}",
+                        style.bold_cyan("→"),
+                        style.dim(
+                            "\"Fais une passe de modernisation des tests et prouve-les avec AssertLedger\""
+                        )
                     );
                 }
                 ProofStepResult::Error(err) => {
-                    let _ = writeln!(out, "      [NON] Verification impossible : {err}");
+                    let _ = writeln!(
+                        out,
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Passe de verification")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(&format!("Verification impossible : {err}"))
+                    );
                 }
             }
+
             if let Some(path) = report_path {
                 let opened_note = if browser_opened {
                     " (ouvert dans votre navigateur)"
@@ -766,106 +1384,305 @@ fn render_guided_human(
                 };
                 let _ = writeln!(
                     out,
-                    "      Rapport Vue Simple : {}{}",
+                    "  {} Rapport Vue Simple : {}{}",
+                    style.bold_green("✓"),
                     path.display(),
                     opened_note
                 );
             }
             if let Some(err) = report_error {
-                let _ = writeln!(out, "      [INFO] Rapport visuel : {err}");
+                let _ = writeln!(out, "  {} Rapport visuel : {err}", style.yellow("!"));
             }
-            if let Some(first_cmd) = next.first() {
-                let _ = writeln!(out);
-                let _ = writeln!(out, "Etape suivante conseillee :");
-                let _ = writeln!(out, "  {first_cmd}");
+
+            // [3/3] Prochaine passe recommandee
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[3/3]"),
+                style.bold("Prochaine passe recommandee")
+            );
+            if recommended.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    style.bold_green("✓"),
+                    style.bold_green("Projet blinde : preuve verifiee et gate bloquant actif !")
+                );
+            } else {
+                for act in recommended {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<34} {}",
+                        style.bold_cyan("→"),
+                        act.label_fr,
+                        style.cyan(&act.command)
+                    );
+                }
             }
         }
         Lang::En => {
+            let gate_line = if maturity.gate_enabled {
+                format!(
+                    "Hook mode           {}",
+                    style.bold_green("Blocking gate (--strict)")
+                )
+            } else if maturity.is_plugged {
+                format!(
+                    "Hook mode           {}",
+                    style.yellow("Advisory (non-blocking)")
+                )
+            } else {
+                format!("Hook mode           {}", style.dim("Not plugged yet"))
+            };
+            let score_line = format!(
+                "Maturity score      {bar}  {}  {}",
+                style.bold(&format!("{}/{}", maturity.score, maturity.max_score)),
+                style.dim(&format!("({}%)", maturity.percent))
+            );
             let _ = writeln!(
                 out,
-                "AssertLedger {} — Guided Onboarding",
-                version_rs::ASSERTLEDGER_VERSION
+                "{}",
+                style.panel_box(&title, project_name, &[score_line, gate_line], 68)
             );
             let _ = writeln!(out);
-            let _ = writeln!(out, "[1/3] Repository Check ({})", root.display());
+
+            // [1/3] Doctor & Modernization
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[1/3]"),
+                style.bold("Doctor & Modernization")
+            );
             if let Some(err) = inspection_error {
-                let _ = writeln!(out, "      [FAIL] Repository inspection failed: {err}");
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    style.bold_red("✗"),
+                    style.red(&format!("Repository inspection failed: {err}"))
+                );
             } else {
                 let _ = writeln!(
                     out,
-                    "      Files scanned: {} | Test frameworks: {}",
-                    file_count,
-                    format_list(frameworks, "none detected")
+                    "  {} {:<22} {} {}",
+                    check_mark(maturity.has_framework, style),
+                    "Test framework",
+                    format_list(frameworks, "none detected"),
+                    style.dim(&format!(
+                        "({file_count} files: {source_file_count} source, {test_file_count} tests)"
+                    ))
                 );
             }
-            let _ = writeln!(
-                out,
-                "      Detected assistants: {}",
-                format_list(&plug.harnesses, "universal skill (.agents/skills)")
-            );
-            let _ = writeln!(out);
-            let _ = writeln!(out, "[2/3] Assistant Integration (read-only)");
             if inspection_error.is_some() {
                 let _ = writeln!(
                     out,
-                    "      [FAIL] Skipped writing integrations while repository inspection is failing."
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "Assistants & hooks",
+                    style.red("skipped writing integrations while inspection is failing")
                 );
             } else if plug.status == "CONFLICT" {
                 let _ = writeln!(
                     out,
-                    "      [FAIL] Conflict on {} — no files were overwritten.",
-                    plug.conflicts.join(", ")
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "Assistants & hooks",
+                    style.red(&format!(
+                        "conflict on {} (no files overwritten)",
+                        plug.conflicts.join(", ")
+                    ))
                 );
             } else if plug.mode == "write" {
                 let _ = writeln!(
                     out,
-                    "      [OK] Plugged cleanly ({} file(s) managed, reversible via 'assertledger unplug {repo_arg} --write').",
-                    plug.actions.len()
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "Assistants & hooks",
+                    format_list(&plug.harnesses, "universal skill"),
+                    style.dim(&format!(
+                        "(plugged: {} files, reversible via 'assertledger unplug {repo_arg} --write')",
+                        plug.actions.len()
+                    ))
                 );
             } else if pending == 0 {
                 let _ = writeln!(
                     out,
-                    "      [OK] Already plugged cleanly ({} file(s) up to date).",
-                    plug.actions.len()
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "Assistants & hooks",
+                    format_list(&plug.harnesses, "universal skill"),
+                    style.dim(&format!("(up to date: {} files)", plug.actions.len()))
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "      [INFO] Preview ready ({pending} file(s) to configure; nothing was modified)."
+                    "  {} {:<22} {} {}",
+                    style.dim("○"),
+                    "Assistants & hooks",
+                    format_list(&plug.harnesses, "universal skill"),
+                    style.yellow(&format!("({pending} file(s) ready to configure)"))
                 );
             }
+
+            let proof_label = match proof {
+                ProofStepResult::ReplayedExisting {
+                    label,
+                    valid: true,
+                    decision_verified: true,
+                    ..
+                } => format!("{label} {}", style.bold_green("(SHA-256 seal intact)")),
+                ProofStepResult::ReplayedExisting { label, .. } => {
+                    format!("{label} {}", style.bold_red("(invalid or tampered proof)"))
+                }
+                ProofStepResult::RanFixtureDemo { valid: true, .. } => {
+                    style.bold_green("3-world fixture verified (shipped fixture, UNSANDBOXED)")
+                }
+                ProofStepResult::RanFixtureDemo { valid: false, .. } => {
+                    style.bold_red("3-world fixture failed")
+                }
+                ProofStepResult::OptInNeeded => {
+                    style.yellow("no proof manifest recorded yet in this repository")
+                }
+                ProofStepResult::Error(err) => style.bold_red(err),
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.has_valid_proof, style),
+                "Cryptographic proof",
+                proof_label
+            );
+
+            let gate_detail = if maturity.gate_enabled {
+                style.bold_green("enabled (blocks on missing or tampered proof)")
+            } else {
+                style.dim("inactive (enable after your verification pass)")
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.gate_enabled, style),
+                "Blocking hook gate",
+                gate_detail
+            );
             let _ = writeln!(out);
-            let _ = writeln!(out, "[3/3] First Proof");
+
+            // [2/3] 3-Worlds Matrix OR Verification Pass
             match proof {
                 ProofStepResult::ReplayedExisting {
                     label,
+                    valid,
+                    manifest,
                     brief_summary,
                     ..
                 } => {
-                    let _ = writeln!(out, "      Replayed existing proof ({label}):");
-                    for line in brief_summary.lines() {
-                        let _ = writeln!(out, "      {line}");
-                    }
-                }
-                ProofStepResult::RanFixtureDemo { brief_summary, .. } => {
                     let _ = writeln!(
                         out,
-                        "      Built-in 3-world fixture executed locally (UNSANDBOXED, shipped fixture only):"
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("3-Worlds Matrix"),
+                        style.dim(&format!("({label})"))
                     );
-                    for line in brief_summary.lines() {
-                        let _ = writeln!(out, "      {line}");
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                        if *valid {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_green("✓"),
+                                style.green("Cryptographic seal verified — zero tampering")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_red("✗"),
+                                style.red("Cryptographic seal broken or invalid manifest")
+                            );
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
+                    }
+                }
+                ProofStepResult::RanFixtureDemo {
+                    manifest,
+                    brief_summary,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("3-Worlds Matrix"),
+                        style.yellow("(shipped fixture executed locally — UNSANDBOXED)")
+                    );
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
                     }
                 }
                 ProofStepResult::OptInNeeded => {
                     let _ = writeln!(
                         out,
-                        "      [INFO] No proof manifest found here and no test code runs without your explicit opt-in."
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Verification Pass (new repository)")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} No test code runs without your explicit opt-in.",
+                        style.dim("·")
+                    );
+                    if let Some(camp) = campaign_file {
+                        let _ = writeln!(
+                            out,
+                            "  {} Local campaign detected: {}",
+                            style.bold_cyan("→"),
+                            style.bold(camp)
+                        );
+                    } else if has_git {
+                        let _ = writeln!(
+                            out,
+                            "  {} Git repository detected: prove a recent bug fix with 'assertledger check'.",
+                            style.bold_cyan("→")
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  {} In your AI assistant: {}",
+                        style.bold_cyan("→"),
+                        style.dim(
+                            "\"Run a test modernization pass and prove them with AssertLedger\""
+                        )
                     );
                 }
                 ProofStepResult::Error(err) => {
-                    let _ = writeln!(out, "      [FAIL] Proof step failed: {err}");
+                    let _ = writeln!(
+                        out,
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Verification Pass")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(&format!("Proof step failed: {err}"))
+                    );
                 }
             }
+
             if let Some(path) = report_path {
                 let opened_note = if browser_opened {
                     " (opened in your browser)"
@@ -874,18 +1691,43 @@ fn render_guided_human(
                 };
                 let _ = writeln!(
                     out,
-                    "      Simple View report: {}{}",
+                    "  {} Simple View report: {}{}",
+                    style.bold_green("✓"),
                     path.display(),
                     opened_note
                 );
             }
             if let Some(err) = report_error {
-                let _ = writeln!(out, "      [INFO] Visual report: {err}");
+                let _ = writeln!(out, "  {} Visual report: {err}", style.yellow("!"));
             }
-            if let Some(first_cmd) = next.first() {
-                let _ = writeln!(out);
-                let _ = writeln!(out, "Recommended next step:");
-                let _ = writeln!(out, "  {first_cmd}");
+
+            // [3/3] Recommended next pass
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[3/3]"),
+                style.bold("Recommended Next Pass")
+            );
+            if recommended.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    style.bold_green("✓"),
+                    style.bold_green(
+                        "Repository hardened: proof verified and blocking gate active!"
+                    )
+                );
+            } else {
+                for act in recommended {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<34} {}",
+                        style.bold_cyan("→"),
+                        act.label_en,
+                        style.cyan(&act.command)
+                    );
+                }
             }
         }
     }
@@ -907,6 +1749,7 @@ mod tests {
         let ok = parse_start_args(&[
             ".".to_string(),
             "--write".to_string(),
+            "--gate".to_string(),
             "--allow-unsafe-execution".to_string(),
             "--open".to_string(),
             "--lang".to_string(),
@@ -914,6 +1757,7 @@ mod tests {
         ])
         .expect("valid start args");
         assert!(ok.write);
+        assert!(ok.gate);
         assert!(ok.allow_unsafe_execution);
         assert!(ok.open);
         assert_eq!(ok.lang, Some(Lang::Fr));
@@ -922,5 +1766,62 @@ mod tests {
         assert!(parse_start_args(&["--unknown".to_string()]).is_err());
         assert!(parse_start_args(&["--lang".to_string(), "de".to_string()]).is_err());
         assert!(parse_start_args(&["--out".to_string()]).is_err());
+    }
+
+    #[test]
+    fn quote_cli_arg_protects_spaces_and_shell_expansions() {
+        assert_eq!(quote_cli_arg("."), ".");
+        assert_eq!(quote_cli_arg("preuve.json"), "preuve.json");
+        assert_eq!(quote_cli_arg("my project"), "'my project'");
+        assert_eq!(quote_cli_arg("/tmp/project-$USER"), "'/tmp/project-$USER'");
+        assert_eq!(quote_cli_arg("a`id`b"), "'a`id`b'");
+        assert_eq!(quote_cli_arg("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn colored_start_output_emits_ansi_and_plain_emits_zero_ansi() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-start-tty-unit-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        fs::write(dir.join("package.json"), r#"{"name":"x"}"#).expect("write");
+
+        let mut plain_out = Vec::new();
+        let mut plain_err = Vec::new();
+        let code = run_start_with_style(
+            &[".".to_string(), "--lang".to_string(), "fr".to_string()],
+            &dir,
+            false,
+            &mut plain_out,
+            &mut plain_err,
+        );
+        assert_eq!(code, 0);
+        let plain = String::from_utf8_lossy(&plain_out);
+        assert!(!plain.contains('\x1b'), "plain output must have zero ANSI");
+        assert!(plain.contains("Score de maturite"), "{plain}");
+        assert!(plain.contains("[1/3] Doctor & Modernisation"), "{plain}");
+
+        let mut color_out = Vec::new();
+        let mut color_err = Vec::new();
+        let code2 = run_start_with_style(
+            &[".".to_string(), "--lang".to_string(), "fr".to_string()],
+            &dir,
+            true,
+            &mut color_out,
+            &mut color_err,
+        );
+        assert_eq!(code2, 0);
+        let colored = String::from_utf8_lossy(&color_out);
+        assert!(
+            colored.contains('\x1b'),
+            "TTY output must include ANSI colors"
+        );
+        assert!(
+            colored.contains("╭─"),
+            "TTY output must include Metrology box"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -289,3 +289,81 @@ fn unplug_preserves_user_modified_files_via_sha256_lock() {
     // Unmodified .mcp.json WAS cleanly removed
     assert!(!repo.path().join(".mcp.json").exists());
 }
+
+#[test]
+fn gate_mode_is_opt_in_switchable_and_fully_reversible() {
+    use engine_rs::plug::{plug_repository_with_gate, read_plug_gate_status};
+
+    let repo = TempRepo::new("gate-mode");
+    fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+    fs::create_dir_all(repo.path().join(".claude")).unwrap();
+    fs::create_dir_all(repo.path().join(".cursor")).unwrap();
+
+    // 1. Default plug is advisory (gate == false, never --strict)
+    let adv = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("advisory");
+    assert_eq!(adv.status, "WRITTEN");
+    assert!(!adv.gate);
+    assert!(!read_plug_gate_status(repo.path()));
+    assert!(
+        !fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        !fs::read_to_string(repo.path().join(".claude/settings.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        !fs::read_to_string(repo.path().join(".cursor/hooks.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+
+    // 2. Opt-in --gate upgrades managed hooks to --strict cleanly without conflicts
+    let gated =
+        plug_repository_with_gate(repo.path(), HarnessSelection::Auto, true, true).expect("gate");
+    assert_eq!(gated.status, "WRITTEN");
+    assert!(gated.gate);
+    assert!(read_plug_gate_status(repo.path()));
+    assert!(
+        fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        fs::read_to_string(repo.path().join(".claude/settings.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+    assert!(
+        fs::read_to_string(repo.path().join(".cursor/hooks.json"))
+            .unwrap()
+            .contains("--strict")
+    );
+    // MCP stays strictly read-only even with --gate!
+    assert!(
+        !fs::read_to_string(repo.path().join(".mcp.json"))
+            .unwrap()
+            .contains("--allow-unsafe-execution")
+    );
+
+    // 3. Switching back to advisory works cleanly too
+    let back = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("back advisory");
+    assert_eq!(back.status, "WRITTEN");
+    assert!(!back.gate);
+    assert!(!read_plug_gate_status(repo.path()));
+    assert!(
+        !fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH))
+            .unwrap()
+            .contains("--strict")
+    );
+
+    // 4. Unplug removes everything cleanly
+    let unplugged = unplug_repository(repo.path(), HarnessSelection::Auto, true).expect("unplug");
+    assert_eq!(unplugged.status, "REMOVED");
+    assert!(!repo.path().join(GIT_HOOK_REL_PATH).exists());
+    assert!(!repo.path().join(".claude/settings.json").exists());
+    assert!(!repo.path().join(".cursor/hooks.json").exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+}
