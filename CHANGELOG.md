@@ -1,10 +1,10 @@
 # Changelog
 
-## [3.3.0] - 2026-12-03
+## [3.3.1] - 2026-12-03
 
-AssertLedger v3.3.0 introduces **`assertledger start`** — a single guided 3-step onboarding command
+AssertLedger v3.3.1 introduces **`assertledger start`** — a single guided 3-step onboarding command
 for first-time and non-technical users — while preserving every fail-closed security, opt-in
-execution, and read-only default invariant (`#![forbid(unsafe_code)]`).
+execution (`UNSANDBOXED` disclosure), and read-only default invariant (`#![forbid(unsafe_code)]`).
 
 ### Highlights
 

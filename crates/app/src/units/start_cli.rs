@@ -48,11 +48,11 @@ Usage: assertledger start [repository] [options]
 Guided 3-step onboarding for AssertLedger:
   [1/3] Inspect repository readiness, detected assistants, and existing proofs (read-only)
   [2/3] Preview or apply read-only MCP, portable SKILL.md, and advisory hooks (--write)
-  [3/3] Replay an existing proof manifest (or run the built-in 3-world demo with --allow-unsafe-execution)
+  [3/3] Replay an existing proof manifest (or run the built-in 3-world fixture locally, UNSANDBOXED, with --allow-unsafe-execution)
 
 Options:
   --write                     Apply step 2 (plug read-only MCP, skill & advisory hooks)
-  --allow-unsafe-execution    Run the built-in 3-world fixture demo when no proof exists yet
+  --allow-unsafe-execution    Run the built-in 3-world fixture locally (UNSANDBOXED) when no proof exists yet
   --open                      Open the Simple View Proof Explorer in the default browser
   --out <file.html>           Write the Simple View Proof Explorer HTML report to this path
   --json                      Emit machine-readable JSON output
@@ -320,7 +320,35 @@ fn count_pending_plug_changes(plug: &PlugResult) -> usize {
         .count()
 }
 
+fn quote_cli_arg(value: &str) -> String {
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '`' | '&' | '|' | ';'))
+    {
+        let escaped = value.replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        value.to_string()
+    }
+}
+
+fn format_repo_arg(repo_display: &str) -> String {
+    quote_cli_arg(repo_display)
+}
+
+fn format_manifest_arg(repo_display: &str, label: &str) -> String {
+    if repo_display == "." {
+        quote_cli_arg(label)
+    } else {
+        let joined = Path::new(repo_display).join(label);
+        quote_cli_arg(&joined.to_string_lossy())
+    }
+}
+
 fn next_commands(
+    repo_display: &str,
+    inspection_error: Option<&str>,
     plug: &PlugResult,
     proof: &ProofStepResult,
     report_path: Option<&Path>,
@@ -330,37 +358,59 @@ fn next_commands(
         Lang::Fr => "--lang fr",
         Lang::En => "--lang en",
     };
+    let repo_arg = format_repo_arg(repo_display);
     let mut cmds = Vec::new();
+
+    if inspection_error.is_some() {
+        cmds.push(format!(
+            "assertledger doctor {repo_arg} --brief {lang_flag}"
+        ));
+        return cmds;
+    }
+
     let pending = count_pending_plug_changes(plug);
 
     if plug.status == "CONFLICT" {
-        cmds.push(format!("assertledger plug . --dry-run --brief {lang_flag}"));
+        cmds.push(format!(
+            "assertledger plug {repo_arg} --dry-run --brief {lang_flag}"
+        ));
         return cmds;
     }
+
+    let repo_prefix = if repo_display == "." {
+        String::new()
+    } else {
+        format!(" {repo_arg}")
+    };
 
     match proof {
         ProofStepResult::OptInNeeded => {
             if plug.mode == "dry-run" && pending > 0 {
                 cmds.push(format!(
-                    "assertledger start --write --allow-unsafe-execution --open {lang_flag}"
+                    "assertledger start{repo_prefix} --write --allow-unsafe-execution --open {lang_flag}"
                 ));
             } else {
                 cmds.push(format!(
-                    "assertledger start --allow-unsafe-execution --open {lang_flag}"
+                    "assertledger start{repo_prefix} --allow-unsafe-execution --open {lang_flag}"
                 ));
             }
         }
         ProofStepResult::ReplayedExisting { label, .. } => {
             if plug.mode == "dry-run" && pending > 0 {
-                cmds.push(format!("assertledger start --write {lang_flag}"));
+                cmds.push(format!(
+                    "assertledger start{repo_prefix} --write {lang_flag}"
+                ));
             }
             if report_path.is_none() {
-                cmds.push(format!("assertledger view {label} --open"));
+                let manifest_arg = format_manifest_arg(repo_display, label);
+                cmds.push(format!("assertledger view {manifest_arg} --open"));
             }
         }
         ProofStepResult::RanFixtureDemo { .. } => {
             if plug.mode == "dry-run" && pending > 0 {
-                cmds.push(format!("assertledger start --write {lang_flag}"));
+                cmds.push(format!(
+                    "assertledger start{repo_prefix} --write {lang_flag}"
+                ));
             }
         }
         ProofStepResult::Error(_) => {}
@@ -390,6 +440,11 @@ pub fn run_start_with_io(
     }
 
     let lang = brief::resolve_lang(opts.lang);
+    let repo_display = opts
+        .repository
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_string());
     let target_raw = opts.repository.unwrap_or_else(|| cwd.to_path_buf());
     let target_path = if target_raw.is_absolute() {
         target_raw
@@ -422,7 +477,7 @@ pub fn run_start_with_io(
     // [1/3] Static repository inspection (read-only)
     let root_str = root.to_string_lossy().into_owned();
     let analysis = rt.block_on(analyze_repository(&root_str, None));
-    let (file_count, frameworks) = match &analysis {
+    let (file_count, frameworks, inspection_error) = match &analysis {
         Ok(val) => {
             let count = val.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
             let fw: Vec<String> = val
@@ -435,13 +490,14 @@ pub fn run_start_with_io(
                         .collect()
                 })
                 .unwrap_or_default();
-            (count, fw)
+            (count, fw, None)
         }
-        Err(_) => (0, Vec::new()),
+        Err(err) => (0, Vec::new(), Some(err.clone())),
     };
 
-    // [2/3] Plug & Play (dry-run by default; writes only when --write is explicitly set)
-    let plug_res = match plug_repository(&root, HarnessSelection::Auto, opts.write) {
+    // [2/3] Plug & Play (dry-run by default; refuse writes if repository inspection failed)
+    let allow_plug_write = opts.write && inspection_error.is_none();
+    let plug_res = match plug_repository(&root, HarnessSelection::Auto, allow_plug_write) {
         Ok(p) => p,
         Err(err) => {
             let _ = writeln!(stderr, "Plug inspection failed: {err}");
@@ -489,7 +545,14 @@ pub fn run_start_with_io(
         }
     }
 
-    let next = next_commands(&plug_res, &proof_res, report_path.as_deref(), lang);
+    let next = next_commands(
+        &repo_display,
+        inspection_error.as_deref(),
+        &plug_res,
+        &proof_res,
+        report_path.as_deref(),
+        lang,
+    );
 
     let has_conflict = plug_res.status == "CONFLICT";
     let proof_failed = match &proof_res {
@@ -524,6 +587,8 @@ pub fn run_start_with_io(
                 ..
             } => json!({
                 "mode": "fixture-demo",
+                "isolation": "UNSANDBOXED",
+                "scope": "SHIPPED_FIXTURE_ONLY",
                 "valid": valid,
                 "summary": brief_summary,
             }),
@@ -544,6 +609,8 @@ pub fn run_start_with_io(
             "version": version_rs::ASSERTLEDGER_VERSION,
             "repository": root.to_string_lossy(),
             "step1Doctor": {
+                "status": if inspection_error.is_some() { "ERROR" } else { "OK" },
+                "error": inspection_error,
                 "fileCount": file_count,
                 "detectedTestFrameworks": frameworks,
                 "detectedHarnesses": plug_res.harnesses,
@@ -565,8 +632,10 @@ pub fn run_start_with_io(
             stdout,
             lang,
             &root,
+            &repo_display,
             file_count,
             &frameworks,
+            inspection_error.as_deref(),
             &plug_res,
             &proof_res,
             report_path.as_deref(),
@@ -576,7 +645,7 @@ pub fn run_start_with_io(
         );
     }
 
-    if has_conflict || proof_failed || report_error.is_some() {
+    if inspection_error.is_some() || has_conflict || proof_failed || report_error.is_some() {
         2
     } else {
         0
@@ -588,8 +657,10 @@ fn render_guided_human(
     out: &mut impl Write,
     lang: Lang,
     root: &Path,
+    repo_display: &str,
     file_count: u64,
     frameworks: &[String],
+    inspection_error: Option<&str>,
     plug: &PlugResult,
     proof: &ProofStepResult,
     report_path: Option<&Path>,
@@ -598,6 +669,7 @@ fn render_guided_human(
     next: &[String],
 ) {
     let pending = count_pending_plug_changes(plug);
+    let repo_arg = format_repo_arg(repo_display);
 
     match lang {
         Lang::Fr => {
@@ -608,12 +680,16 @@ fn render_guided_human(
             );
             let _ = writeln!(out);
             let _ = writeln!(out, "[1/3] Etat des lieux ({})", root.display());
-            let _ = writeln!(
-                out,
-                "      Fichiers analyses : {} | Tests detectes : {}",
-                file_count,
-                format_list(frameworks, "aucun detecte")
-            );
+            if let Some(err) = inspection_error {
+                let _ = writeln!(out, "      [NON] Inspection du depot impossible : {err}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "      Fichiers analyses : {} | Tests detectes : {}",
+                    file_count,
+                    format_list(frameworks, "aucun detecte")
+                );
+            }
             let _ = writeln!(
                 out,
                 "      Assistants detectes : {}",
@@ -621,7 +697,12 @@ fn render_guided_human(
             );
             let _ = writeln!(out);
             let _ = writeln!(out, "[2/3] Branchement des assistants (lecture seule)");
-            if plug.status == "CONFLICT" {
+            if inspection_error.is_some() {
+                let _ = writeln!(
+                    out,
+                    "      [NON] Ecriture ignoree tant que l'inspection du depot echoue."
+                );
+            } else if plug.status == "CONFLICT" {
                 let _ = writeln!(
                     out,
                     "      [NON] Conflit sur {} — aucun fichier ecrase.",
@@ -630,7 +711,7 @@ fn render_guided_human(
             } else if plug.mode == "write" {
                 let _ = writeln!(
                     out,
-                    "      [OK] Branchement applique ({} fichier(s) geres, reversible via 'assertledger unplug . --write').",
+                    "      [OK] Branchement applique ({} fichier(s) geres, reversible via 'assertledger unplug {repo_arg} --write').",
                     plug.actions.len()
                 );
             } else if pending == 0 {
@@ -659,7 +740,10 @@ fn render_guided_human(
                     }
                 }
                 ProofStepResult::RanFixtureDemo { brief_summary, .. } => {
-                    let _ = writeln!(out, "      Demonstration 3 mondes executee :");
+                    let _ = writeln!(
+                        out,
+                        "      Demonstration 3 mondes executee localement (UNSANDBOXED, exemple embarque uniquement) :"
+                    );
                     for line in brief_summary.lines() {
                         let _ = writeln!(out, "      {line}");
                     }
@@ -704,12 +788,16 @@ fn render_guided_human(
             );
             let _ = writeln!(out);
             let _ = writeln!(out, "[1/3] Repository Check ({})", root.display());
-            let _ = writeln!(
-                out,
-                "      Files scanned: {} | Test frameworks: {}",
-                file_count,
-                format_list(frameworks, "none detected")
-            );
+            if let Some(err) = inspection_error {
+                let _ = writeln!(out, "      [FAIL] Repository inspection failed: {err}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "      Files scanned: {} | Test frameworks: {}",
+                    file_count,
+                    format_list(frameworks, "none detected")
+                );
+            }
             let _ = writeln!(
                 out,
                 "      Detected assistants: {}",
@@ -717,7 +805,12 @@ fn render_guided_human(
             );
             let _ = writeln!(out);
             let _ = writeln!(out, "[2/3] Assistant Integration (read-only)");
-            if plug.status == "CONFLICT" {
+            if inspection_error.is_some() {
+                let _ = writeln!(
+                    out,
+                    "      [FAIL] Skipped writing integrations while repository inspection is failing."
+                );
+            } else if plug.status == "CONFLICT" {
                 let _ = writeln!(
                     out,
                     "      [FAIL] Conflict on {} — no files were overwritten.",
@@ -726,7 +819,7 @@ fn render_guided_human(
             } else if plug.mode == "write" {
                 let _ = writeln!(
                     out,
-                    "      [OK] Plugged cleanly ({} file(s) managed, reversible via 'assertledger unplug . --write').",
+                    "      [OK] Plugged cleanly ({} file(s) managed, reversible via 'assertledger unplug {repo_arg} --write').",
                     plug.actions.len()
                 );
             } else if pending == 0 {
@@ -755,7 +848,10 @@ fn render_guided_human(
                     }
                 }
                 ProofStepResult::RanFixtureDemo { brief_summary, .. } => {
-                    let _ = writeln!(out, "      Built-in 3-world demonstration completed:");
+                    let _ = writeln!(
+                        out,
+                        "      Built-in 3-world fixture executed locally (UNSANDBOXED, shipped fixture only):"
+                    );
                     for line in brief_summary.lines() {
                         let _ = writeln!(out, "      {line}");
                     }
