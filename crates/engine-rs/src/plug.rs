@@ -144,12 +144,26 @@ pub struct PlugLockFile {
     pub entries: Vec<PlugLockEntry>,
 }
 
-/// Returns `true` when `.assertledger/plug.lock.json` exists and records `gate: true`.
+fn is_blocking_hook_path(rel_path: &str) -> bool {
+    matches!(
+        rel_path,
+        GIT_HOOK_REL_PATH | ".claude/settings.json" | ".cursor/hooks.json"
+    )
+}
+
+/// Returns `true` when `.assertledger/plug.lock.json` records `gate: true` AND at least one
+/// managed blocking hook file (`.git/hooks/pre-push`, `.claude/settings.json`, or
+/// `.cursor/hooks.json`) is tracked in the lockfile and present on disk.
 pub fn read_plug_gate_status(root: &Path) -> bool {
-    read_existing_lock(root)
-        .ok()
-        .flatten()
-        .is_some_and(|lock| lock.gate)
+    let Ok(Some(lock)) = read_existing_lock(root) else {
+        return false;
+    };
+    if !lock.gate {
+        return false;
+    }
+    lock.entries
+        .iter()
+        .any(|entry| is_blocking_hook_path(&entry.path) && root.join(&entry.path).is_file())
 }
 
 /// Auto-detects present AI harnesses and Git in `root`.
@@ -214,7 +228,8 @@ if command -v assertledger >/dev/null 2>&1; then
   assertledger hook git --strict
   exit $?
 fi
-exit 0
+echo \"[assertledger] Blocking gate failed: 'assertledger' binary not found on PATH. Install AssertLedger or disable the gate with 'assertledger plug . --write'.\" >&2
+exit 1
 "
         )
     } else {
@@ -1019,6 +1034,10 @@ pub fn plug_repository_with_gate(
 
     let mode = if write { "write" } else { "dry-run" }.to_string();
     let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
+    let has_blocking_hook = actions
+        .iter()
+        .any(|a| is_blocking_hook_path(&a.path) && a.action != "CONFLICT");
+    let effective_gate = gate && has_blocking_hook;
 
     if !conflicts.is_empty() {
         return Ok(PlugResult {
@@ -1026,7 +1045,7 @@ pub fn plug_repository_with_gate(
             operation: "plug".to_string(),
             mode,
             status: "CONFLICT".to_string(),
-            gate,
+            gate: effective_gate,
             repository: root.to_string_lossy().into_owned(),
             harnesses: harness_names,
             actions,
@@ -1041,7 +1060,7 @@ pub fn plug_repository_with_gate(
             operation: "plug".to_string(),
             mode,
             status: if any_change { "DRY_RUN" } else { "UNCHANGED" }.to_string(),
-            gate,
+            gate: effective_gate,
             repository: root.to_string_lossy().into_owned(),
             harnesses: harness_names,
             actions,
@@ -1100,9 +1119,14 @@ pub fn plug_repository_with_gate(
         }
     }
 
+    let lock_has_blocking_hook = merged_entries
+        .keys()
+        .any(|path| is_blocking_hook_path(path));
+    let final_gate = gate && lock_has_blocking_hook;
+
     let lock_file = PlugLockFile {
         schema_version: "1.0.0".to_string(),
-        gate,
+        gate: final_gate,
         harnesses: lock_harnesses.into_iter().collect(),
         entries: merged_entries.into_values().collect(),
     };
@@ -1115,7 +1139,7 @@ pub fn plug_repository_with_gate(
         operation: "plug".to_string(),
         mode,
         status: if any_change { "WRITTEN" } else { "UNCHANGED" }.to_string(),
-        gate,
+        gate: final_gate,
         repository: root.to_string_lossy().into_owned(),
         harnesses: harness_names,
         actions,

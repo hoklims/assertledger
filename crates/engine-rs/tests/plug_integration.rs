@@ -426,3 +426,37 @@ fn plug_gate_preserves_unrelated_user_hooks_in_same_claude_stop_entry() {
         "advisory command must remain present: {after_advisory}"
     );
 }
+
+#[test]
+fn plug_gate_fails_closed_in_git_hook_and_requires_installed_hook_for_gate_status() {
+    use engine_rs::plug::{plug_repository_with_gate, read_plug_gate_status};
+
+    // 1. Codex-only non-Git repository has NO blocking hook -> gate must stay false.
+    let codex_only = TempRepo::new("plug-gate-codex-only");
+    fs::create_dir_all(codex_only.path().join(".codex")).expect("mkdir .codex");
+    let res = plug_repository_with_gate(codex_only.path(), HarnessSelection::Auto, true, true)
+        .expect("plug codex-only");
+    assert_eq!(res.status, "WRITTEN");
+    assert!(
+        !res.gate,
+        "gate must not report active without an installed blocking hook"
+    );
+    assert!(!read_plug_gate_status(codex_only.path()));
+
+    // 2. Git repository with --gate generates a fail-closed hook when assertledger is missing from PATH.
+    let git_repo = TempRepo::new("plug-gate-git-fail-closed");
+    fs::create_dir_all(git_repo.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    let git_res = plug_repository_with_gate(git_repo.path(), HarnessSelection::Auto, true, true)
+        .expect("plug git gate");
+    assert!(git_res.gate);
+    assert!(read_plug_gate_status(git_repo.path()));
+    let hook = fs::read_to_string(git_repo.path().join(GIT_HOOK_REL_PATH)).expect("read pre-push");
+    assert!(
+        hook.contains("assertledger hook git --strict"),
+        "gated hook must invoke --strict: {hook}"
+    );
+    assert!(
+        hook.contains("exit 1"),
+        "gated hook must fail closed if assertledger is not on PATH: {hook}"
+    );
+}

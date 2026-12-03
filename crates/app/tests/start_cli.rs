@@ -259,8 +259,8 @@ fn start_ignores_config_file_uses_container_flags_and_handles_proof_errors() {
         .collect();
     assert!(
         cmds.iter()
-            .any(|c| c == "assertledger verify request.json --brief --lang en"),
-        "container campaign should omit --allow-unsafe-execution: {cmds:?}"
+            .any(|c| c == "assertledger verify request.json --json > manifest.json"),
+        "container campaign should omit --allow-unsafe-execution and save manifest.json: {cmds:?}"
     );
 
     // Plug with --gate, then place a corrupt manifest: must NOT claim hardened!

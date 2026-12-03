@@ -540,13 +540,14 @@ fn build_recommended_actions(
         ProofStepResult::OptInNeeded => {
             if let Some(camp) = campaign_file {
                 let camp_arg = format_manifest_arg(repo_display, &camp.rel_path);
+                let out_arg = format_manifest_arg(repo_display, "manifest.json");
                 let verify_cmd = match camp.isolation_kind.as_str() {
-                    "container" => format!("assertledger verify {camp_arg} --brief {lang_flag}"),
+                    "container" => format!("assertledger verify {camp_arg} --json > {out_arg}"),
                     "windows-native" => format!(
-                        "assertledger verify --allow-windows-native-execution {camp_arg} --brief {lang_flag}"
+                        "assertledger verify --allow-windows-native-execution {camp_arg} --json > {out_arg}"
                     ),
                     _ => format!(
-                        "assertledger verify --allow-unsafe-execution {camp_arg} --brief {lang_flag}"
+                        "assertledger verify --allow-unsafe-execution {camp_arg} --json > {out_arg}"
                     ),
                 };
                 actions.push(RecommendedAction {
@@ -635,21 +636,78 @@ fn world_id_by_kind<'a>(manifest: &'a Value, kind: &str) -> Option<&'a str> {
         .and_then(|w| w.get("id").and_then(Value::as_str))
 }
 
+fn is_operational_error_outcome(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "PROCESS_CRASH"
+            | "TIMEOUT"
+            | "COMPILE_FAILURE"
+            | "COMPILE_ERROR"
+            | "COLLECTION_FAILURE"
+            | "COLLECTION_ERROR"
+            | "INFRA_ERROR"
+            | "EXECUTION_ERROR"
+            | "NO_TEST_DISCOVERED"
+    )
+}
+
 fn candidate_world_outcome<'a>(
     manifest: &'a Value,
     cand_id: &str,
     world_id: Option<&str>,
+    is_target: bool,
 ) -> Option<&'a str> {
     let wid = world_id?;
-    manifest
+    let required_attempts = manifest
+        .get("policy")
+        .and_then(|p| p.get("requiredAttempts"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let runs: Vec<&Value> = manifest
         .get("observations")
         .and_then(Value::as_array)?
         .iter()
-        .find(|o| {
+        .filter(|o| {
             o.get("candidateId").and_then(Value::as_str) == Some(cand_id)
                 && o.get("worldId").and_then(Value::as_str) == Some(wid)
         })
-        .and_then(|o| o.get("outcome").and_then(Value::as_str))
+        .collect();
+    if runs.is_empty() {
+        return None;
+    }
+
+    // Operational / inconclusive failures across ANY attempt must never be masked by a prior run.
+    for run in &runs {
+        if let Some(out) = run.get("outcome").and_then(Value::as_str)
+            && is_operational_error_outcome(out)
+        {
+            return Some(out);
+        }
+    }
+
+    if runs.len() < required_attempts {
+        return Some("INCOMPLETE");
+    }
+
+    let first_outcome = runs[0].get("outcome").and_then(Value::as_str)?;
+    if !runs
+        .iter()
+        .all(|r| r.get("outcome").and_then(Value::as_str) == Some(first_outcome))
+    {
+        return Some("UNSTABLE");
+    }
+
+    if is_target && first_outcome == "ASSERTION_FAILURE" {
+        let all_attributed = runs
+            .iter()
+            .all(|r| r.get("attributed").and_then(Value::as_bool) == Some(true));
+        if !all_attributed {
+            return Some("UNATTRIBUTED");
+        }
+    }
+
+    Some(first_outcome)
 }
 
 fn render_world_cell(outcome: Option<&str>, is_target: bool, lang: Lang, style: Style) -> String {
@@ -664,6 +722,12 @@ fn render_world_cell(outcome: Option<&str>, is_target: bool, lang: Lang, style: 
         (Some("PROCESS_CRASH"), _, Lang::Fr) => style.bold_red("■ PLANTAGE"),
         (Some("PROCESS_CRASH"), _, Lang::En) => style.bold_red("■ CRASH"),
         (Some("TIMEOUT"), _, _) => style.bold_red("■ TIMEOUT"),
+        (Some("UNSTABLE"), _, Lang::Fr) => style.bold_yellow("■ INSTABLE"),
+        (Some("UNSTABLE"), _, Lang::En) => style.bold_yellow("■ UNSTABLE"),
+        (Some("INCOMPLETE"), _, Lang::Fr) => style.bold_yellow("■ INCOMPLET"),
+        (Some("INCOMPLETE"), _, Lang::En) => style.bold_yellow("■ INCOMPLETE"),
+        (Some("UNATTRIBUTED"), _, Lang::Fr) => style.bold_yellow("■ NON ATTRIBUE"),
+        (Some("UNATTRIBUTED"), _, Lang::En) => style.bold_yellow("■ UNATTRIBUTED"),
         (Some(other), _, _) => style.bold_red(&format!("■ {other}")),
         (None, _, _) => style.dim("· —"),
     }
@@ -731,19 +795,19 @@ fn render_three_worlds_matrix(manifest: &Value, lang: Lang, style: Style) -> Vec
             .to_string();
         let status = cand.get("status").and_then(Value::as_str).unwrap_or("");
         let ref_cell = render_world_cell(
-            candidate_world_outcome(manifest, &id, ref_id),
+            candidate_world_outcome(manifest, &id, ref_id, false),
             false,
             lang,
             style,
         );
         let tgt_cell = render_world_cell(
-            candidate_world_outcome(manifest, &id, target_id),
+            candidate_world_outcome(manifest, &id, target_id, true),
             true,
             lang,
             style,
         );
         let neu_cell = render_world_cell(
-            candidate_world_outcome(manifest, &id, neutral_id),
+            candidate_world_outcome(manifest, &id, neutral_id, false),
             false,
             lang,
             style,
@@ -1887,5 +1951,54 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matrix_target_outcome_requires_all_attributed_attempts_and_never_masks_timeout() {
+        let mixed_timeout = json!({
+            "policy": { "requiredAttempts": 2 },
+            "observations": [
+                { "candidateId": "c1", "worldId": "w-bug", "outcome": "ASSERTION_FAILURE", "attributed": true },
+                { "candidateId": "c1", "worldId": "w-bug", "outcome": "TIMEOUT", "attributed": false }
+            ]
+        });
+        assert_eq!(
+            candidate_world_outcome(&mixed_timeout, "c1", Some("w-bug"), true),
+            Some("TIMEOUT")
+        );
+
+        let unattributed = json!({
+            "policy": { "requiredAttempts": 1 },
+            "observations": [
+                { "candidateId": "c1", "worldId": "w-bug", "outcome": "ASSERTION_FAILURE", "attributed": false }
+            ]
+        });
+        assert_eq!(
+            candidate_world_outcome(&unattributed, "c1", Some("w-bug"), true),
+            Some("UNATTRIBUTED")
+        );
+
+        let incomplete = json!({
+            "policy": { "requiredAttempts": 2 },
+            "observations": [
+                { "candidateId": "c1", "worldId": "w-bug", "outcome": "ASSERTION_FAILURE", "attributed": true }
+            ]
+        });
+        assert_eq!(
+            candidate_world_outcome(&incomplete, "c1", Some("w-bug"), true),
+            Some("INCOMPLETE")
+        );
+
+        let valid_kill = json!({
+            "policy": { "requiredAttempts": 2 },
+            "observations": [
+                { "candidateId": "c1", "worldId": "w-bug", "outcome": "ASSERTION_FAILURE", "attributed": true },
+                { "candidateId": "c1", "worldId": "w-bug", "outcome": "ASSERTION_FAILURE", "attributed": true }
+            ]
+        });
+        assert_eq!(
+            candidate_world_outcome(&valid_kill, "c1", Some("w-bug"), true),
+            Some("ASSERTION_FAILURE")
+        );
     }
 }
