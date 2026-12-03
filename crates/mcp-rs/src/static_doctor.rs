@@ -21,8 +21,10 @@ use engine_rs::common::{
     sha256_canonical, sha256_str,
 };
 use engine_rs::engine::{
-    analyze_repository, assess_repository_links, effective_excludes, walk_files,
+    RepositoryInventory, analyze_repository, assess_repository_links, effective_excludes,
+    walk_files,
 };
+use engine_rs::scan::walk_files_resilient;
 use engine_rs::test_closure::init_javascript_module_specifiers;
 use serde_json::{Map, Value, json};
 
@@ -353,7 +355,13 @@ pub fn static_doctor_repository(
         .collect();
     inv_exclude_list.extend(repository_exclude.iter().cloned());
     let inv_excludes = effective_excludes(&inv_exclude_list)?;
-    let inventory = walk_files(&root, &inv_excludes, true, None)?;
+    let resilient = walk_files_resilient(&root, &inv_excludes)?;
+    let inventory = RepositoryInventory {
+        files: resilient.files,
+        directories: Vec::new(),
+        links: resilient.links,
+        total_bytes: 0,
+    };
 
     let candidate_roots = ["tests/candidates"];
     let outside_candidate_roots = |file: &str| -> bool {
@@ -364,7 +372,7 @@ pub fn static_doctor_repository(
         })
     };
 
-    let in_scope_files: Vec<String> = inventory
+    let mut in_scope_files: Vec<String> = inventory
         .files
         .iter()
         .filter(|f| outside_candidate_roots(f))
@@ -373,14 +381,21 @@ pub fn static_doctor_repository(
 
     let mut contents: HashMap<String, String> = HashMap::new();
     let mut evidence_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut unreadable_evidence: BTreeSet<String> = BTreeSet::new();
     for file in &in_scope_files {
         if init_evidence_kind(file).is_some() || file == "package.json" || file == "pyproject.toml"
         {
-            let bytes = fs::read(root.join(file)).map_err(|e| e.to_string())?;
+            let Ok(bytes) = fs::read(root.join(file)) else {
+                unreadable_evidence.insert(file.clone());
+                continue;
+            };
             let text = String::from_utf8_lossy(&bytes).into_owned();
             evidence_bytes.insert(file.clone(), bytes);
             contents.insert(file.clone(), text);
         }
+    }
+    if !unreadable_evidence.is_empty() {
+        in_scope_files.retain(|f| !unreadable_evidence.contains(f));
     }
 
     let package_doc: Option<Map<String, Value>> = match contents.get("package.json") {
