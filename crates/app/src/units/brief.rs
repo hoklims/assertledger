@@ -198,12 +198,47 @@ pub fn translate_reason_code(code: &str, lang: Lang) -> String {
         ("CONFLICT", Lang::Fr) => Some("conflit avec des fichiers existants"),
         ("CONFLICT", Lang::En) => Some("conflict with existing files"),
 
-        ("UNSUPPORTED_FRAMEWORK" | "NO_SUPPORTED_FRAMEWORK", Lang::Fr) => {
-            Some("framework de test non detecte")
+        (
+            "UNSUPPORTED_FRAMEWORK" | "NO_SUPPORTED_FRAMEWORK" | "TEST_FRAMEWORK_NOT_DETECTED",
+            Lang::Fr,
+        ) => Some("framework de test non detecte"),
+        (
+            "UNSUPPORTED_FRAMEWORK" | "NO_SUPPORTED_FRAMEWORK" | "TEST_FRAMEWORK_NOT_DETECTED",
+            Lang::En,
+        ) => Some("test framework not detected"),
+
+        ("TEST_FRAMEWORK_UNSUPPORTED", Lang::Fr) => {
+            Some("framework detecte non pris en charge par l'adaptateur integre")
         }
-        ("UNSUPPORTED_FRAMEWORK" | "NO_SUPPORTED_FRAMEWORK", Lang::En) => {
-            Some("test framework not detected")
+        ("TEST_FRAMEWORK_UNSUPPORTED", Lang::En) => {
+            Some("detected framework is not supported by the built-in adapter")
         }
+
+        ("MULTIPLE_TEST_FRAMEWORKS_DETECTED", Lang::Fr) => {
+            Some("plusieurs frameworks de test detectes")
+        }
+        ("MULTIPLE_TEST_FRAMEWORKS_DETECTED", Lang::En) => {
+            Some("multiple test frameworks detected")
+        }
+
+        (
+            "UNSUPPORTED_REPOSITORY_SYMLINK"
+            | "REPOSITORY_LINK_ESCAPES_ROOT"
+            | "REPOSITORY_LINK_IN_TEST_CLOSURE",
+            Lang::Fr,
+        ) => Some("lien symbolique detecte dans le perimetre du depot"),
+        (
+            "UNSUPPORTED_REPOSITORY_SYMLINK"
+            | "REPOSITORY_LINK_ESCAPES_ROOT"
+            | "REPOSITORY_LINK_IN_TEST_CLOSURE",
+            Lang::En,
+        ) => Some("symbolic link detected inside repository scope"),
+
+        ("PERMISSION_DENIED", Lang::Fr) => Some("acces refuse sur un fichier ou dossier"),
+        ("PERMISSION_DENIED", Lang::En) => Some("permission denied on a file or directory"),
+
+        ("PACKAGE_MANAGER_UNDETECTED", Lang::Fr) => Some("gestionnaire de paquets non detecte"),
+        ("PACKAGE_MANAGER_UNDETECTED", Lang::En) => Some("package manager not detected"),
 
         ("TEST_COMMAND_REQUIRED", Lang::Fr) => Some("commande de test requise"),
         ("TEST_COMMAND_REQUIRED", Lang::En) => Some("test command required"),

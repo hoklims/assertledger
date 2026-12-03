@@ -20,6 +20,7 @@ pub mod port;
 pub mod qualification;
 pub mod runtime_doctor;
 pub mod runtime_trace;
+pub mod scan;
 pub mod setup;
 pub mod test_closure;
 pub mod witness_import;

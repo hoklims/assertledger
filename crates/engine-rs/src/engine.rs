@@ -149,9 +149,10 @@ fn walk_visit(
     } else {
         root.join(rel_dir)
     };
+    let dir_label = if rel_dir.is_empty() { "." } else { rel_dir };
     let mut names: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{dir_label}: {e}"))? {
+        let entry = entry.map_err(|e| format!("{dir_label}: {e}"))?;
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
     names.sort_by(|a, b| compare_ordinal(a, b));
@@ -173,7 +174,7 @@ fn walk_visit(
             continue;
         }
         let full = root.join(&relative);
-        let meta = std::fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+        let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("{relative}: {e}"))?;
         let key = portable_path_key(&relative)?;
         if let Some(existing) = spellings.get(&key)
             && existing != &relative
@@ -183,7 +184,7 @@ fn walk_visit(
         spellings.insert(key, relative.clone());
 
         let ft = meta.file_type();
-        if ft.is_symlink() {
+        if crate::scan::is_symlink_or_reparse_dir(&meta) {
             if !collect_links {
                 return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
             }

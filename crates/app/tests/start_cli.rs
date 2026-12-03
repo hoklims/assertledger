@@ -323,3 +323,85 @@ fn start_ignores_config_file_uses_container_flags_and_handles_proof_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn start_and_doctor_survive_real_world_python_repo_with_venv_gitignore_and_binary() {
+    let dir = temp_repo("real-world-crash-test");
+    fs::create_dir_all(dir.join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(dir.join(".gitignore"), ".venv/\ncache_dir/\n").expect("write .gitignore");
+    fs::write(
+        dir.join("pyproject.toml"),
+        "[project]\nname = \"battlebot\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+    )
+    .expect("pyproject");
+    fs::create_dir_all(dir.join("src")).expect("src");
+    fs::write(dir.join("src/engine.py"), "def step(): return 1\n").expect("engine.py");
+    fs::create_dir_all(dir.join("tests")).expect("tests");
+    fs::write(
+        dir.join("tests/test_engine.py"),
+        "import pytest\ndef test_step(): assert True\n",
+    )
+    .expect("test_engine.py");
+
+    // Simulate noisy .venv + ignored cache + binary asset
+    fs::create_dir_all(dir.join(".venv/Scripts")).expect(".venv");
+    fs::write(dir.join(".venv/Scripts/python.exe"), [0u8; 4096]).expect("fake exe");
+    fs::create_dir_all(dir.join("cache_dir")).expect("cache_dir");
+    fs::write(dir.join("cache_dir/blob.bin"), [0u8; 512 * 1024]).expect("blob");
+
+    // 1. `assertledger start --lang fr` MUST succeed and detect Python + pytest cleanly
+    let start_fr = Command::new(bin())
+        .args(["start", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start fr");
+    assert!(
+        start_fr.status.success(),
+        "start must never fail on real-world python repo: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_fr.stdout),
+        String::from_utf8_lossy(&start_fr.stderr)
+    );
+    let text_fr = String::from_utf8_lossy(&start_fr.stdout);
+    assert!(text_fr.contains("pytest"), "must detect pytest: {text_fr}");
+    assert!(text_fr.contains("Python"), "must display Python: {text_fr}");
+    assert!(
+        !text_fr.contains("UNSUPPORTED_REPOSITORY_SYMLINK"),
+        "must never crash with raw symlink error: {text_fr}"
+    );
+
+    // 2. `assertledger start --json` must expose languages + frameworks + zero errors
+    let start_json = Command::new(bin())
+        .args(["start", "--json", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start json");
+    assert!(start_json.status.success());
+    let parsed: Value = serde_json::from_slice(&start_json.stdout).expect("parse json");
+    assert_eq!(parsed["step1Doctor"]["status"], "OK");
+    assert_eq!(parsed["step1Doctor"]["sourceFileCount"], 1);
+    assert_eq!(parsed["step1Doctor"]["testFileCount"], 1);
+    assert_eq!(parsed["step1Doctor"]["hasGitignore"], true);
+
+    // 3. `assertledger doctor . --brief --lang fr` must NEVER fail with os error 5
+    let doctor_fr = Command::new(bin())
+        .args(["doctor", ".", "--brief", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("run doctor brief fr");
+    let doc_out = String::from_utf8_lossy(&doctor_fr.stdout);
+    let doc_err = String::from_utf8_lossy(&doctor_fr.stderr);
+    assert!(
+        !doc_err.contains("os error 5"),
+        "doctor must not fail with os error 5: stderr={doc_err}"
+    );
+    assert!(
+        doc_out.contains("[INFO]") || doc_out.contains("[OK]") || doc_out.contains("[NON]"),
+        "doctor --brief must emit readable French summary: stdout={doc_out} stderr={doc_err}"
+    );
+    assert!(
+        !doc_out.contains("package manager undetected"),
+        "doctor --brief --lang fr must translate PACKAGE_MANAGER_UNDETECTED: stdout={doc_out}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

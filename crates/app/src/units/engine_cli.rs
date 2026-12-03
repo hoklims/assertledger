@@ -886,7 +886,40 @@ fn initialize_repository_cli(
         .collect();
     inv_exclude_list.extend(repository_exclude.iter().cloned());
     let inv_excludes = effective_excludes(&inv_exclude_list)?;
-    let inventory = walk_files(&root, &inv_excludes, true, None)?;
+    let (inv_files, inv_links) = if options.dry_run {
+        let resilient = engine_rs::scan::walk_files_resilient(&root, &inv_excludes)?;
+        if !resilient.unreadable_paths.is_empty() {
+            let preview: Vec<String> = resilient
+                .unreadable_paths
+                .iter()
+                .take(3)
+                .map(|u| format!("{} ({})", u.path, u.reason))
+                .collect();
+            let extra = resilient.unreadable_paths.len().saturating_sub(3);
+            let suffix = if extra > 0 {
+                format!(" (+{extra})")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                io::stderr(),
+                "Note: skipped {} unreadable path(s) during doctor scan: {}{}",
+                resilient.unreadable_paths.len(),
+                preview.join(", "),
+                suffix
+            );
+        }
+        (resilient.files, resilient.links)
+    } else {
+        let strict = walk_files(&root, &inv_excludes, true, None)?;
+        (strict.files, strict.links)
+    };
+    let inventory = engine_rs::engine::RepositoryInventory {
+        files: inv_files,
+        directories: Vec::new(),
+        links: inv_links,
+        total_bytes: 0,
+    };
 
     let candidate_roots = ["tests/candidates"];
     let outside_candidate_roots = |file: &str| -> bool {
@@ -909,7 +942,11 @@ fn initialize_repository_cli(
     for file in &in_scope_files {
         if init_evidence_kind(file).is_some() || file == "package.json" || file == "pyproject.toml"
         {
-            let bytes = fs::read(root.join(file)).map_err(|e| e.to_string())?;
+            let bytes = match fs::read(root.join(file)) {
+                Ok(b) => b,
+                Err(_) if options.dry_run => continue,
+                Err(e) => return Err(format!("{file}: {e}")),
+            };
             let text = String::from_utf8_lossy(&bytes).into_owned();
             evidence_bytes.insert(file.clone(), bytes);
             contents.insert(file.clone(), text);

@@ -25,9 +25,11 @@ use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
 use core_rs::evidence::replay_evidence_manifest;
 use engine_rs::common::node_realpath;
 use engine_rs::demo::run_fixture_demo_with;
-use engine_rs::engine::analyze_repository;
 use engine_rs::plug::{
     HarnessSelection, PlugResult, plug_repository_with_gate, read_plug_gate_status,
+};
+use engine_rs::scan::{
+    LanguageStat, RepositoryScanOptions, SkippedEntry, inspect_repository_universal,
 };
 use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
@@ -211,51 +213,6 @@ fn discover_campaign_file(root: &Path) -> Option<DiscoveredCampaign> {
         });
     }
     None
-}
-
-fn is_test_file_path(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/").to_ascii_lowercase();
-    let segs: Vec<&str> = norm.split('/').collect();
-    if segs
-        .iter()
-        .any(|&s| s == "test" || s == "tests" || s == "__tests__")
-    {
-        return true;
-    }
-    let base = segs.last().copied().unwrap_or("");
-    for suffix in [
-        ".test.js",
-        ".test.cjs",
-        ".test.mjs",
-        ".test.jsx",
-        ".test.ts",
-        ".test.cts",
-        ".test.mts",
-        ".test.tsx",
-        ".spec.js",
-        ".spec.ts",
-        ".spec.mjs",
-        ".spec.tsx",
-        "_test.rs",
-        "_test.go",
-        "_test.py",
-    ] {
-        if base.ends_with(suffix) {
-            return true;
-        }
-    }
-    base.starts_with("test_") && base.ends_with(".py")
-}
-
-fn is_source_code_path(rel: &str) -> bool {
-    if is_test_file_path(rel) {
-        return false;
-    }
-    let lower = rel.to_ascii_lowercase();
-    matches!(
-        Path::new(&lower).extension().and_then(|e| e.to_str()),
-        Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "rs" | "py" | "go")
-    )
 }
 
 struct MaturityAssessment {
@@ -1009,36 +966,57 @@ pub fn run_start_with_style(
         }
     };
 
-    // [1/3] Static repository inspection (read-only)
-    let root_str = root.to_string_lossy().into_owned();
-    let analysis = rt.block_on(analyze_repository(&root_str, None));
-    let (file_count, source_file_count, test_file_count, frameworks, inspection_error) =
-        match &analysis {
-            Ok(val) => {
-                let count = val.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
-                let files: Vec<&str> = val
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let test_count = files.iter().filter(|f| is_test_file_path(f)).count() as u64;
-                let source_count = files.iter().filter(|f| is_source_code_path(f)).count() as u64;
-                let fw: Vec<String> = val
-                    .get("detectedTestFrameworks")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToOwned::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                (count, source_count, test_count, fw, None)
-            }
-            Err(err) => (0, 0, 0, Vec::new(), Some(err.clone())),
-        };
-
-    let has_git = root.join(".git").is_dir();
+    // [1/3] Universal resilient repository inspection (read-only, .gitignore-aware, Windows-safe)
+    let scan_res = inspect_repository_universal(&root, &RepositoryScanOptions::default());
+    let (
+        file_count,
+        source_file_count,
+        test_file_count,
+        languages,
+        frameworks,
+        package_managers,
+        has_git,
+        has_gitignore,
+        skipped_symlinks,
+        unreadable_paths,
+        skipped_noisy_dirs,
+        truncated,
+        scan_elapsed_ms,
+        inspection_error,
+    ) = match scan_res {
+        Ok(rep) => (
+            rep.file_count as u64,
+            rep.source_file_count as u64,
+            rep.test_file_count as u64,
+            rep.languages,
+            rep.detected_test_frameworks,
+            rep.detected_package_managers,
+            rep.has_git,
+            rep.has_gitignore,
+            rep.skipped_symlinks,
+            rep.unreadable_paths,
+            rep.skipped_noisy_dirs,
+            rep.truncated,
+            rep.elapsed_ms,
+            None,
+        ),
+        Err(err) => (
+            0,
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            root.join(".git").exists(),
+            root.join(".gitignore").is_file(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            0,
+            Some(err),
+        ),
+    };
     let campaign_file = discover_campaign_file(&root);
 
     // Plug & Play (dry-run by default; refuse writes if repository inspection failed)
@@ -1206,9 +1184,17 @@ pub fn run_start_with_style(
                 "fileCount": file_count,
                 "sourceFileCount": source_file_count,
                 "testFileCount": test_file_count,
+                "languages": languages,
                 "detectedTestFrameworks": frameworks,
+                "detectedPackageManagers": package_managers,
                 "detectedHarnesses": plug_res.harnesses,
                 "hasGit": has_git,
+                "hasGitignore": has_gitignore,
+                "skippedSymlinks": skipped_symlinks,
+                "unreadablePaths": unreadable_paths,
+                "skippedNoisyDirs": skipped_noisy_dirs,
+                "truncated": truncated,
+                "scanElapsedMs": scan_elapsed_ms,
                 "campaignFile": campaign_file.as_ref().map(|c| c.rel_path.as_str()),
                 "gateEnabled": gate_enabled,
             },
@@ -1235,8 +1221,12 @@ pub fn run_start_with_style(
             file_count,
             source_file_count,
             test_file_count,
+            &languages,
             &frameworks,
             has_git,
+            &skipped_symlinks,
+            &unreadable_paths,
+            truncated,
             campaign_file.as_ref(),
             inspection_error.as_deref(),
             &maturity,
@@ -1264,6 +1254,38 @@ fn check_mark(ok: bool, style: Style) -> String {
     }
 }
 
+fn format_top_languages(languages: &[LanguageStat]) -> String {
+    let top: Vec<String> = languages.iter().take(3).map(|l| l.name.clone()).collect();
+    top.join(", ")
+}
+
+fn format_skipped_preview(
+    symlinks: &[String],
+    unreadable: &[SkippedEntry],
+) -> Option<(usize, String)> {
+    let mut items: Vec<String> = Vec::new();
+    for s in symlinks {
+        items.push(s.clone());
+    }
+    for u in unreadable {
+        items.push(format!(
+            "{} ({})",
+            u.path,
+            u.reason.to_ascii_lowercase().replace('_', " ")
+        ));
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let total = items.len();
+    let preview = if total <= 3 {
+        items.join(", ")
+    } else {
+        format!("{} (+{})", items[..3].join(", "), total - 3)
+    };
+    Some((total, preview))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_guided_human(
     out: &mut impl Write,
@@ -1274,8 +1296,12 @@ fn render_guided_human(
     file_count: u64,
     source_file_count: u64,
     test_file_count: u64,
+    languages: &[LanguageStat],
     frameworks: &[String],
     has_git: bool,
+    skipped_symlinks: &[String],
+    unreadable_paths: &[SkippedEntry],
+    truncated: bool,
     campaign_file: Option<&DiscoveredCampaign>,
     inspection_error: Option<&str>,
     maturity: &MaturityAssessment,
@@ -1330,23 +1356,44 @@ fn render_guided_human(
                 style.bold("Doctor & Modernisation")
             );
             if let Some(err) = inspection_error {
+                let readable = brief::translate_reason_code(err, lang);
                 let _ = writeln!(
                     out,
                     "  {} {}",
                     style.bold_red("✗"),
-                    style.red(&format!("Inspection du depot impossible : {err}"))
+                    style.red(&format!("Inspection du depot impossible : {readable}"))
                 );
             } else {
+                let lang_prefix = format_top_languages(languages);
+                let trunc_note = if truncated { "+" } else { "" };
+                let detail = if lang_prefix.is_empty() {
+                    format!(
+                        "({file_count}{trunc_note} fichiers : {source_file_count} code, {test_file_count} tests)"
+                    )
+                } else {
+                    format!(
+                        "({lang_prefix} · {file_count}{trunc_note} fichiers : {source_file_count} code, {test_file_count} tests)"
+                    )
+                };
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {} {}",
                     check_mark(maturity.has_framework, style),
                     "Framework de test",
                     format_list(frameworks, "aucun detecte"),
-                    style.dim(&format!(
-                        "({file_count} fichiers : {source_file_count} code, {test_file_count} tests)"
-                    ))
+                    style.dim(&detail)
                 );
+                if let Some((total, preview)) =
+                    format_skipped_preview(skipped_symlinks, unreadable_paths)
+                {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_yellow("!"),
+                        "Chemins ignores",
+                        style.yellow(&format!("{total} entree(s) : {preview}"))
+                    );
+                }
             }
             if inspection_error.is_some() {
                 let _ = writeln!(
@@ -1649,23 +1696,44 @@ fn render_guided_human(
                 style.bold("Doctor & Modernization")
             );
             if let Some(err) = inspection_error {
+                let readable = brief::translate_reason_code(err, lang);
                 let _ = writeln!(
                     out,
                     "  {} {}",
                     style.bold_red("✗"),
-                    style.red(&format!("Repository inspection failed: {err}"))
+                    style.red(&format!("Repository inspection failed: {readable}"))
                 );
             } else {
+                let lang_prefix = format_top_languages(languages);
+                let trunc_note = if truncated { "+" } else { "" };
+                let detail = if lang_prefix.is_empty() {
+                    format!(
+                        "({file_count}{trunc_note} files: {source_file_count} source, {test_file_count} tests)"
+                    )
+                } else {
+                    format!(
+                        "({lang_prefix} · {file_count}{trunc_note} files: {source_file_count} source, {test_file_count} tests)"
+                    )
+                };
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {} {}",
                     check_mark(maturity.has_framework, style),
                     "Test framework",
                     format_list(frameworks, "none detected"),
-                    style.dim(&format!(
-                        "({file_count} files: {source_file_count} source, {test_file_count} tests)"
-                    ))
+                    style.dim(&detail)
                 );
+                if let Some((total, preview)) =
+                    format_skipped_preview(skipped_symlinks, unreadable_paths)
+                {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_yellow("!"),
+                        "Skipped paths",
+                        style.yellow(&format!("{total} entry(ies): {preview}"))
+                    );
+                }
             }
             if inspection_error.is_some() {
                 let _ = writeln!(

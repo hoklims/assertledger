@@ -11,6 +11,7 @@ description = "Static analysis, lexical scanner, closure, and adapter profiles f
 [dependencies]
 core-rs = { path = "../core-rs" }
 flate2 = "1"
+ignore = "0.4"
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
