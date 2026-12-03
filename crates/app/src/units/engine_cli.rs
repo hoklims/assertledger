@@ -898,7 +898,12 @@ fn read_init_operator_marker(
     root: &Path,
     expected_config_digest: &str,
 ) -> Option<InitOperatorMarker> {
-    let state_path = root.join(INIT_STATE_DIR).join(INIT_STATE_FILE);
+    let state_dir = root.join(INIT_STATE_DIR);
+    let dir_meta = fs::symlink_metadata(&state_dir).ok()?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return None;
+    }
+    let state_path = state_dir.join(INIT_STATE_FILE);
     let meta = fs::symlink_metadata(&state_path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
         return None;
@@ -929,6 +934,15 @@ fn sync_init_operator_marker(
 ) {
     let state_dir = root.join(INIT_STATE_DIR);
     let state_path = state_dir.join(INIT_STATE_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&state_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else if (!explicit_test_command && adapter_config_path.is_none())
+        || fs::create_dir_all(&state_dir).is_err()
+    {
+        return;
+    }
     if !explicit_test_command && adapter_config_path.is_none() {
         if let Ok(meta) = fs::symlink_metadata(&state_path)
             && !meta.file_type().is_symlink()
@@ -936,13 +950,6 @@ fn sync_init_operator_marker(
         {
             let _ = fs::remove_file(&state_path);
         }
-        return;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&state_dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return;
-        }
-    } else if fs::create_dir_all(&state_dir).is_err() {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(&state_path)
@@ -968,22 +975,21 @@ fn sync_init_operator_marker(
     }
 }
 
-fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>) {
+fn recover_operator_init_options(root: &Path) -> CliInitOptions {
     let mut opts = CliInitOptions {
         dry_run: true,
         update: false,
         ..CliInitOptions::default()
     };
-    let mut custom_test_cmd_placeholder: Option<String> = None;
 
     let Ok(cfg_raw) = fs::read_to_string(root.join(INIT_CONFIG_FILE)) else {
-        return (opts, None);
+        return opts;
     };
     let Ok(cfg_val) = serde_json::from_str::<Value>(&cfg_raw) else {
-        return (opts, None);
+        return opts;
     };
     let Some(cfg_obj) = cfg_val.as_object() else {
-        return (opts, None);
+        return opts;
     };
 
     let lock_val = fs::read_to_string(root.join(INIT_LOCK_FILE))
@@ -1066,11 +1072,10 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
 
         if explicitly_recorded || legacy_unchanged_override {
             opts.test_command = Some(cfg_cmd.clone());
-            custom_test_cmd_placeholder = Some("<test-command.json>".to_string());
         }
     }
 
-    (opts, custom_test_cmd_placeholder)
+    opts
 }
 
 pub(crate) fn check_existing_config_status(
@@ -1081,7 +1086,7 @@ pub(crate) fn check_existing_config_status(
         return None;
     }
     let root_str = root.to_string_lossy().into_owned();
-    let (mut opts, custom_test_cmd_placeholder) = recover_operator_init_options(root);
+    let mut opts = recover_operator_init_options(root);
     opts.max_test_source_bytes = Some(MAX_INIT_TEST_SOURCE_BYTES);
     let mut diff = Vec::new();
     let Ok((mut result, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) else {
@@ -1146,8 +1151,7 @@ pub(crate) fn check_existing_config_status(
     if status == "UNCHANGED" {
         return Some(ExistingConfigStatus::UpToDate);
     }
-    let update_command =
-        format_init_update_command(repo_display, &opts, custom_test_cmd_placeholder.as_deref());
+    let update_command = format_init_update_command(repo_display, &opts, None);
     if status == "WOULD_CREATE" {
         if diff.is_empty() {
             diff.push(format!(
@@ -4157,7 +4161,7 @@ fn run_interactive_config_update_prompt<R: BufRead, W: Write>(
         return Ok(false);
     }
 
-    let (recovered_opts, _) = recover_operator_init_options(Path::new(root_str));
+    let recovered_opts = recover_operator_init_options(Path::new(root_str));
     let mut update_opts = CliInitOptions {
         dry_run: false,
         update: true,
@@ -4384,20 +4388,16 @@ fn handle_command_with_tty(
                 adapter_config_path,
                 test_command,
             };
-            let mut recovered_test_cmd_placeholder: Option<String> = None;
             if !json_mode && root.join(INIT_CONFIG_FILE).is_file() {
-                let (recovered, placeholder) = recover_operator_init_options(&root);
+                let recovered = recover_operator_init_options(&root);
                 if opts.adapter_config_path.is_none() {
                     opts.adapter_config_path = recovered.adapter_config_path;
                 }
-                if opts.test_command.is_none() && recovered.test_command.is_some() {
+                if opts.test_command.is_none() {
                     opts.test_command = recovered.test_command;
-                    recovered_test_cmd_placeholder = placeholder;
                 }
             }
-            let effective_test_cmd_path = command_path
-                .as_deref()
-                .or(recovered_test_cmd_placeholder.as_deref());
+            let effective_test_cmd_path = command_path.as_deref();
             let mut config_diff = Vec::new();
             let (result, link_assessment) =
                 match initialize_repository_cli(&root_str, &opts, &mut config_diff) {
@@ -4967,7 +4967,7 @@ fn handle_command_with_tty(
                 test_command,
             };
             if opts.update && root.join(INIT_CONFIG_FILE).is_file() {
-                let (recovered, _) = recover_operator_init_options(&root);
+                let recovered = recover_operator_init_options(&root);
                 if opts.adapter_config_path.is_none() {
                     opts.adapter_config_path = recovered.adapter_config_path;
                 }
