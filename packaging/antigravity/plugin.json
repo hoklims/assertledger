@@ -1,0 +1,20 @@
+{
+  "name": "assertledger",
+  "displayName": "AssertLedger",
+  "version": "3.2.0",
+  "description": "Fail-closed, cryptographically replayable proof engine for AI-generated regression tests. Verify bug fixes, replay sealed manifests, and inspect visual proof cards.",
+  "author": {
+    "name": "hoklims",
+    "url": "https://github.com/hoklims"
+  },
+  "homepage": "https://hoklims.github.io/assertledger/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hoklims/assertledger"
+  },
+  "suggestedPrompts": [
+    "Run the AssertLedger demo and show me a brief plain-language verdict",
+    "Replay and verify the latest AssertLedger proof manifest in this workspace",
+    "Preview how assertledger plug would wire this repository"
+  ]
+}

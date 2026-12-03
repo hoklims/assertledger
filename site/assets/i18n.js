@@ -70,11 +70,12 @@ export const FR = {
   "spec.slsaLabel": "Vérifier l'attestation SLSA de la release",
   "spec.rightTitle": "Connecter votre agent de code",
   "spec.rightDesc":
-    "Le serveur MCP expose 37 outils en lecture seule par défaut pour diagnostiquer les dépôts, rejouer les manifestes et expliquer les refus. L'exécution de candidats exige un opt-in explicite.",
+    "Le serveur MCP expose 37 outils en lecture seule et des cartes de preuve MCP Apps par défaut, et les hooks consultatifs ne bloquent jamais votre travail. L'exécution de candidats exige un opt-in explicite.",
   "spec.cursor": "Installer dans Cursor",
   "spec.vscode": "Installer dans VS Code",
-  "spec.mcpJsonLabel": "Fichier .mcp.json local au projet",
-  "spec.viewLabel": "Ouvrir un rapport Proof Explorer autonome",
+  "spec.plugLabel": "Plug & Play (auto-détection MCP, skills, hooks consultatifs)",
+  "spec.briefLabel": "Verdict en 5 lignes (sans jargon, --lang fr|en)",
+  "spec.viewLabel": "Ouvrir un rapport Proof Explorer autonome (Vue simple)",
   "spec.bounds":
     "<strong>Limites explicites :</strong> Aucun modèle dans la boucle de verdict. L'exécution locale <code>trusted-local</code> n'est pas sandboxée ; utilisez <code>--container-image</code> pour du code non fiable. Le replay prouve l'intégrité et la cohérence, pas l'identité du producteur.",
 

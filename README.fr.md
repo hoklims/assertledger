@@ -7,15 +7,46 @@ Vous obtenez un verdict, les observations qui le justifient et un fichier de pre
 
 [English](README.md) · **Français**
 
-[Installation](#installation) · [Explorateur de preuves](#explorateur-de-preuves-interactif-assertledger-view) · [Essayer l’exemple](#essayer-lexemple) · [Utiliser votre dépôt](#utiliser-votre-dépôt) · [Agents IA et MCP](#connexion-en-un-clic-aux-agents-ia-et-mcp) · [Action GitHub](#action-github-officielle) · [Documentation](#documentation)
+[Démarrage rapide](#démarrage-rapide-3-étapes) · [Installation](#installation) · [Explorateur de preuves](#explorateur-de-preuves-interactif-assertledger-view) · [Essayer l’exemple](#essayer-lexemple) · [Utiliser votre dépôt](#utiliser-votre-dépôt) · [Agents IA et MCP](#connexion-en-un-clic-aux-agents-ia-et-mcp) · [Action GitHub](#action-github-officielle) · [Documentation](#documentation)
 
-**v3.1.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · adaptateurs cibles `node:test` et `bun:test` · Explorateur de preuves · CLI et MCP · MIT**
+**v3.2.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · MCP Apps (`SEP-1865`) · Plug & Play · Explorateur de preuves · CLI et MCP · MIT**
 
-AssertLedger v3.1.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
+AssertLedger v3.2.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
 l’alias historique `testforge`), compilé depuis un workspace Cargo de 12 crates (`Cargo.toml` +
 `crates/*`). Installer ou contribuer à AssertLedger ne nécessite **aucun outil Node.js ni
 TypeScript** : Node.js, Bun ou Docker ne servent que de runtimes cibles pour exécuter les suites de
 tests des dépôts JS/TS évalués.
+
+## Démarrage rapide (3 étapes)
+
+1. **Installer le binaire natif vérifié :**
+   ```sh
+   # macOS / Linux :
+   curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh
+   ```
+   ```powershell
+   # Windows (PowerShell) :
+   irm https://hoklims.github.io/assertledger/install.ps1 | iex
+   ```
+2. **Brancher votre assistant IA en 1 commande** (détection automatique de Claude Code, Cursor,
+   Codex, VS Code, Antigravity et Git ; MCP en lecture seule, hooks consultatifs et verrou
+   d’ownership réversible) :
+   ```sh
+   assertledger plug . --write
+   # Ou installer directement via les écosystèmes natifs d’agents :
+   npx skills add hoklims/assertledger
+   claude plugin add hoklims/assertledger
+   ```
+3. **Voir un verdict en 5 lignes, en carte visuelle MCP Apps ou en Vue simple :**
+   ```sh
+   # Verdict en 5 lignes sans jargon (ajoutez --lang fr ou --lang en) :
+   assertledger demo --brief
+   # Explorateur de preuves autonome (Vue simple par défaut, détails techniques repliés) :
+   assertledger view manifest.json --open
+   ```
+   Dans les hôtes compatibles MCP Apps (`SEP-1865`), les outils de preuve affichent aussi la carte
+   visuelle interactive (`ui://assertledger/proof-card.html`) directement dans le chat ou le panneau
+   latéral Antigravity.
 
 ## Installation
 
@@ -54,7 +85,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, édition 2024) :
   ```sh
-  git clone --branch v3.1.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.2.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -97,6 +128,10 @@ assertledger view manifest.json --out report.html
 
 Ce que propose l’Explorateur de preuves :
 
+- **Vue simple par défaut** : s’ouvre directement sur une bannière de verdict en langage clair,
+  l’explication humaine du test retenu et des tests écartés, ainsi qu’un bouton 1-clic **Tester
+  l’inviolabilité** — les empreintes SHA-256 complètes, le pipeline à 6 portes et les observations
+  brutes par tentative restent repliés sous **Détails techniques**.
 - **Matrice des 3 mondes** : chaque test candidat évalué sur le code corrigé (`REFERENCE`), le
   défaut connu (`TARGET`) et le témoin neutre (`NEUTRAL`), en distinguant clairement les détections
   solides, les tests `WEAK_ORACLE` et les erreurs d’exécution (un plantage ou un délai dépassé ne
@@ -154,6 +189,7 @@ les deux tests présentés plus haut. Consultez [sa requête](examples/node-test
 lancez :
 
 ```sh
+assertledger demo --brief --lang fr
 assertledger demo --allow-unsafe-execution
 # Générer en même temps le rapport interactif HTML :
 assertledger demo --allow-unsafe-execution --report-html report.html
@@ -163,9 +199,10 @@ assertledger verify examples/node-test/request.json --allow-unsafe-execution --j
 
 `demo` copie l’exemple fourni dans un dossier temporaire jetable, puis le supprime. Son résultat
 démontre uniquement le binaire AssertLedger installé ; il ne constitue pas une preuve sur votre
-dépôt. Sur un terminal interactif, les commandes affichent un résumé lisible (respectant `NO_COLOR`
-et `TERM=dumb`) ; l’option `--json` garantit toujours un JSON pur sur la sortie standard sans aucun
-code ANSI.
+dépôt. Ajoutez `--brief [--lang fr|en]` sur `verify`, `replay`, `demo`, `doctor` ou `check` pour
+obtenir un verdict sans jargon en 3 à 5 lignes (zéro code ANSI). Sur un terminal interactif, les
+commandes standard affichent un résumé lisible (respectant `NO_COLOR` et `TERM=dumb`) ; l’option
+`--json` garantit toujours un JSON pur sur la sortie standard sans aucun code ANSI.
 
 > **Exécutez uniquement du code de confiance.** L’option `--allow-unsafe-execution` autorise
 > l’exécution locale du code. Ce mode est explicitement **UNSANDBOXED**, sans bac à sable :
@@ -303,6 +340,52 @@ le rôle du témoin neutre.
 Un agent propose un test candidat ; le moteur déterministe Rust évalue les observations.
 Toute configuration MCP générée démarre **en lecture seule par défaut (37 outils)** ; les outils
 d’exécution (**48 outils**) demandent une autorisation opérateur explicite (`--allow-unsafe-execution`).
+Les hooks de cycle de vie générés sont strictement **consultatifs et non bloquants par défaut**
+(`--strict` est optionnel).
+
+### Plug & Play universel en 1 commande (`assertledger plug` / `unplug`)
+
+```sh
+# Prévisualiser les assistants et hooks Git auto-détectés (mode --dry-run sûr par défaut) :
+assertledger plug .
+
+# Appliquer la config MCP lecture seule, le skill portable et les hooks consultatifs (avec verrou SHA-256) :
+assertledger plug . --write
+
+# Retirer proprement uniquement les fichiers et entrées gérés par AssertLedger :
+assertledger unplug . --write
+```
+
+### Bundles natifs et MCP Apps (`SEP-1865`)
+
+- **Skill d’agent universel (`agentskills.io`)** :
+  ```sh
+  npx skills add hoklims/assertledger
+  ```
+  Installe `.agents/skills/assertledger/SKILL.md`.
+- **Plugin Claude Code** (`.claude-plugin/plugin.json` + `hooks/hooks.json`, MCP lecture seule +
+  hook `Stop` consultatif) :
+  ```sh
+  claude plugin add hoklims/assertledger
+  ```
+- **Plugin Antigravity** (`packaging/antigravity/`) : regroupe `plugin.json`, `mcp_config.json` en
+  lecture seule, `hooks.json`, `skills/assertledger/SKILL.md`, et expose le point d’entrée
+  `aux_pane` (`AssertLedger Proof`) via `assertledger_provider`.
+- **Carte de preuve MCP Apps en ligne (`ui://assertledger/proof-card.html`, `text/html;profile=mcp-app`)** :
+  les hôtes compatibles MCP Apps affichent automatiquement une carte visuelle autonome pour
+  `replay`, `doctor`, `provider`, `verify`, `check` et `qualify` — synchronisée sur le thème
+  clair/sombre de l’hôte, avec bouton **Tester l’inviolabilité** en 1 clic et détails techniques
+  repliés.
+- **Hooks de cycle de vie Rust sans état** :
+  ```sh
+  assertledger hook claude-code
+  assertledger hook cursor
+  assertledger hook codex
+  assertledger hook git
+  ```
+  Lit une entrée standard JSON bornée (1 Mio max), détecte automatiquement le dernier manifeste
+  local, exécute un rejeu déterministe en mémoire (~5 ms) et renvoie un résumé consultatif (ajoutez
+  `--strict` pour bloquer en cas de preuve invalide ou altérée).
 
 ### `.mcp.json` universel et connecteurs dédiés
 
@@ -335,7 +418,7 @@ assertledger connect . --client claude-code --write
 `assertledger connect . --client mcp` affiche un descripteur stdio générique sans écrire de fichier.
 `assertledger disconnect . --client <cible> --write` retire uniquement les fichiers restés strictement
 identiques. Consultez le [guide des connexions clients](docs/client-connections.md), le
-[skill pour les agents](integrations/skill/SKILL.md) et la
+[skill portable pour les agents](.agents/skills/assertledger/SKILL.md) et la
 [référence du serveur MCP v2](docs/reference.md#mcp-v2-over-stdio).
 
 ## Action GitHub officielle

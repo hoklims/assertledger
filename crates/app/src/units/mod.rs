@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 
+pub mod brief;
 pub mod cli_misc;
 mod contracts;
 mod core;
@@ -16,26 +17,54 @@ pub mod engine_cli;
 mod evaluation;
 pub mod evaluation_cli;
 pub mod explain;
+pub mod hook_cli;
 pub mod mcp_cli;
+pub mod plug_cli;
 pub mod schema;
 pub mod tty;
 pub mod usage;
 pub mod version;
 pub mod view_cli;
 
+fn collect_utf8_args(matches: &ArgMatches) -> Option<Vec<String>> {
+    let mut rest = Vec::new();
+    if let Some(args) = matches.get_many::<std::ffi::OsString>("args") {
+        for arg in args {
+            let text = arg.to_str()?;
+            rest.push(text.to_owned());
+        }
+    }
+    Some(rest)
+}
+
 pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     match command {
         "view" => {
-            let mut rest = Vec::new();
-            if let Some(args) = matches.get_many::<std::ffi::OsString>("args") {
-                for arg in args {
-                    let Some(text) = arg.to_str() else {
-                        return Some(ExitCode::from(64));
-                    };
-                    rest.push(text.to_owned());
-                }
-            }
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
             let code = view_cli::run_view_command(&rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "hook" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = hook_cli::run_hook_command(&rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "plug" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = plug_cli::run_plug_command(false, &rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "unplug" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = plug_cli::run_plug_command(true, &rest);
             Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
         "schema" => Some(contracts::run(command, matches)),

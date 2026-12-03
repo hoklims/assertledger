@@ -1,0 +1,16 @@
+{
+  "description": "Non-blocking AssertLedger proof replay summary when a Claude Code turn stops.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "assertledger hook claude-code",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -214,8 +214,8 @@
               <div class="spec-group">
                 <span class="spec-group__label" data-i18n="spec.slsaLabel">Verify SLSA release attestation</span>
                 <div class="spec-cmd">
-                  <code>gh attestation verify assertledger-v3.1.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger</code>
-                  <button type="button" class="btn btn--copy" data-copy="gh attestation verify assertledger-v3.1.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger">
+                  <code>gh attestation verify assertledger-v3.2.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger</code>
+                  <button type="button" class="btn btn--copy" data-copy="gh attestation verify assertledger-v3.2.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger">
                     <span data-i18n="copy">Copy</span>
                   </button>
                 </div>
@@ -243,7 +243,7 @@
             <div class="spec-col">
               <h3 class="spec-col__h3" data-i18n="spec.rightTitle">Connect your coding agent</h3>
               <p class="spec-col__p" data-i18n="spec.rightDesc">
-                The MCP server exposes 37 read-only tools by default so agents can diagnose repositories, replay manifests, and explain refusals. Running candidate code requires a separate explicit opt-in.
+                The MCP server exposes 37 read-only tools plus MCP Apps inline proof cards by default, and advisory lifecycle hooks never block your workflow. Running candidate code requires a separate explicit opt-in.
               </p>
 
               <div class="agent-links">
@@ -270,27 +270,37 @@
               </div>
 
               <div class="spec-group">
+                <span class="spec-group__label" data-i18n="spec.plugLabel">Plug &amp; Play (auto-detect MCP, skills, advisory hooks)</span>
+                <div class="spec-cmd">
+                  <code>assertledger plug . --write</code>
+                  <button type="button" class="btn btn--copy" data-copy="assertledger plug . --write">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="spec-group">
+                <span class="spec-group__label" data-i18n="spec.briefLabel">5-line verdict (zero jargon, --lang fr|en)</span>
+                <div class="spec-cmd">
+                  <code>assertledger demo --brief</code>
+                  <button type="button" class="btn btn--copy" data-copy="assertledger demo --brief">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="spec-group">
                 <span class="spec-group__label">Claude Code</span>
                 <div class="spec-cmd">
-                  <code>claude mcp add assertledger -- assertledger mcp --root .</code>
-                  <button type="button" class="btn btn--copy" data-copy="claude mcp add assertledger -- assertledger mcp --root .">
+                  <code>claude plugin add hoklims/assertledger</code>
+                  <button type="button" class="btn btn--copy" data-copy="claude plugin add hoklims/assertledger">
                     <span data-i18n="copy">Copy</span>
                   </button>
                 </div>
               </div>
 
               <div class="spec-group">
-                <span class="spec-group__label" data-i18n="spec.mcpJsonLabel">Project-local .mcp.json</span>
-                <div class="spec-cmd">
-                  <code>assertledger setup . --client mcp-json --write</code>
-                  <button type="button" class="btn btn--copy" data-copy="assertledger setup . --client mcp-json --write">
-                    <span data-i18n="copy">Copy</span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="spec-group">
-                <span class="spec-group__label" data-i18n="spec.viewLabel">Open a standalone Proof Explorer report</span>
+                <span class="spec-group__label" data-i18n="spec.viewLabel">Open a standalone Proof Explorer report (Simple View)</span>
                 <div class="spec-cmd">
                   <code>assertledger view manifest.json --open</code>
                   <button type="button" class="btn btn--copy" data-copy="assertledger view manifest.json --open">
@@ -311,7 +321,7 @@
     <footer class="footer">
       <div class="wrap footer__in">
         <div class="footer__specs">
-          <span>AssertLedger v<span data-version>3.1.0</span></span>
+          <span>AssertLedger v<span data-version>3.2.0</span></span>
           <span>~7 ms warm CLI</span>
           <span>#![forbid(unsafe_code)]</span>
           <span>MIT</span>

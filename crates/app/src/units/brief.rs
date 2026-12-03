@@ -1,0 +1,915 @@
+//! Ultra-concise human-readable (`--brief`) rendering with FR/EN localization.
+//!
+//! Designed for 3-5 line outputs (< 60 tokens), zero ANSI escape sequences, zero emojis,
+//! and plain-language explanations of AssertLedger reason codes.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+
+use engine_rs::demo::FixtureDemoResult;
+use engine_rs::plug::PlugResult;
+use engine_rs::runtime_doctor::RuntimeDoctorResult;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    Fr,
+    En,
+}
+
+impl Lang {
+    pub fn ok_tag(self) -> &'static str {
+        "[OK]"
+    }
+
+    pub fn fail_tag(self) -> &'static str {
+        match self {
+            Lang::Fr => "[NON]",
+            Lang::En => "[FAIL]",
+        }
+    }
+
+    pub fn info_tag(self) -> &'static str {
+        "[INFO]"
+    }
+}
+
+/// Parses an explicit `--lang` flag value (`fr` or `en`, case-insensitive).
+pub fn parse_lang(raw: &str) -> Result<Lang, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fr" => Ok(Lang::Fr),
+        "en" => Ok(Lang::En),
+        _ => Err(format!(
+            "Invalid --lang value '{raw}': expected 'fr' or 'en'"
+        )),
+    }
+}
+
+/// Resolves language from explicit flag or environment (`ASSERTLEDGER_LANG`, `LC_ALL`, `LANG`).
+pub fn resolve_lang(explicit: Option<Lang>) -> Lang {
+    let env_al = std::env::var("ASSERTLEDGER_LANG").ok();
+    let env_lc = std::env::var("LC_ALL").ok();
+    let env_lang = std::env::var("LANG").ok();
+    resolve_lang_from_env(
+        explicit,
+        env_al.as_deref(),
+        env_lc.as_deref(),
+        env_lang.as_deref(),
+    )
+}
+
+/// Pure, testable helper for language detection.
+pub fn resolve_lang_from_env(
+    explicit: Option<Lang>,
+    assertledger_lang: Option<&str>,
+    lc_all: Option<&str>,
+    lang_env: Option<&str>,
+) -> Lang {
+    if let Some(lang) = explicit {
+        return lang;
+    }
+    for candidate in [assertledger_lang, lc_all, lang_env] {
+        let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("fr") {
+            return Lang::Fr;
+        }
+        return Lang::En;
+    }
+    Lang::En
+}
+
+/// Returns true if a reason code represents an operational/technical error
+/// (which NEVER counts as a bug detection).
+pub fn is_operational_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "PROCESS_CRASH"
+            | "TIMEOUT"
+            | "COMPILE_ERROR"
+            | "COMPILE_FAILURE"
+            | "COLLECTION_ERROR"
+            | "COLLECTION_FAILURE"
+            | "EXECUTION_ERROR"
+            | "INFRA_ERROR"
+    )
+}
+
+/// Translates an internal AssertLedger reason code into plain FR/EN text with zero jargon.
+pub fn translate_reason_code(code: &str, lang: Lang) -> String {
+    let translated = match (code, lang) {
+        ("WEAK_ORACLE", Lang::Fr) => Some("trop faible : passe meme avec le bug"),
+        ("WEAK_ORACLE", Lang::En) => Some("too weak: passes even with the bug"),
+
+        ("TARGET_STRENGTH_INSUFFICIENT" | "TARGET_NOT_KILLED" | "BUG_NOT_DETECTED", Lang::Fr) => {
+            Some("trop faible : ne detecte pas le bug")
+        }
+        ("TARGET_STRENGTH_INSUFFICIENT" | "TARGET_NOT_KILLED" | "BUG_NOT_DETECTED", Lang::En) => {
+            Some("too weak: does not catch the bug")
+        }
+
+        ("PROCESS_CRASH", Lang::Fr) => Some("plantage technique"),
+        ("PROCESS_CRASH", Lang::En) => Some("process crash"),
+
+        ("TIMEOUT", Lang::Fr) => Some("delai depasse"),
+        ("TIMEOUT", Lang::En) => Some("timed out"),
+
+        ("COMPILE_ERROR" | "COMPILE_FAILURE", Lang::Fr) => Some("erreur de compilation"),
+        ("COMPILE_ERROR" | "COMPILE_FAILURE", Lang::En) => Some("compile error"),
+
+        ("COLLECTION_ERROR" | "COLLECTION_FAILURE", Lang::Fr) => {
+            Some("erreur de chargement des tests")
+        }
+        ("COLLECTION_ERROR" | "COLLECTION_FAILURE", Lang::En) => Some("test collection error"),
+
+        ("CANDIDATE_DISCOVERY_INVALID" | "CANDIDATE_INVALID" | "SYNTAX_ERROR", Lang::Fr) => {
+            Some("plantage au chargement du test")
+        }
+        ("CANDIDATE_DISCOVERY_INVALID" | "CANDIDATE_INVALID" | "SYNTAX_ERROR", Lang::En) => {
+            Some("test crashed during loading")
+        }
+
+        ("EXECUTION_ERROR" | "INFRA_ERROR" | "RUNTIME_ERROR" | "RUNNER_CRASH", Lang::Fr) => {
+            Some("erreur technique d'execution")
+        }
+        ("EXECUTION_ERROR" | "INFRA_ERROR" | "RUNTIME_ERROR" | "RUNNER_CRASH", Lang::En) => {
+            Some("technical execution error")
+        }
+
+        ("INVALID" | "EVIDENCE_INPUT_INVALID" | "SCHEMA_INVALID", Lang::Fr) => {
+            Some("preuve invalide")
+        }
+        ("INVALID" | "EVIDENCE_INPUT_INVALID" | "SCHEMA_INVALID", Lang::En) => {
+            Some("invalid proof")
+        }
+
+        (
+            "REGRESSION" | "BASE_TEST_FAILED" | "CLEAN_WORLD_FAILED" | "BASELINE_FAILED",
+            Lang::Fr,
+        ) => Some("echoue sur le code sain"),
+        (
+            "REGRESSION" | "BASE_TEST_FAILED" | "CLEAN_WORLD_FAILED" | "BASELINE_FAILED",
+            Lang::En,
+        ) => Some("fails on clean code"),
+
+        ("NEUTRAL_WORLD_FAILED" | "NEUTRAL_NOT_PASSED" | "NEUTRAL_FAILED", Lang::Fr) => {
+            Some("echoue sur un changement neutre")
+        }
+        ("NEUTRAL_WORLD_FAILED" | "NEUTRAL_NOT_PASSED" | "NEUTRAL_FAILED", Lang::En) => {
+            Some("fails on neutral change")
+        }
+
+        ("FLAKY" | "NON_DETERMINISTIC" | "INCONSISTENT_OUTCOME", Lang::Fr) => {
+            Some("resultat instable")
+        }
+        ("FLAKY" | "NON_DETERMINISTIC" | "INCONSISTENT_OUTCOME", Lang::En) => Some("flaky result"),
+
+        ("NO_TEST_DISCOVERED", Lang::Fr) => Some("aucun test detecte"),
+        ("NO_TEST_DISCOVERED", Lang::En) => Some("no test discovered"),
+
+        ("VERIFIED", Lang::Fr) => Some("preuve validee"),
+        ("VERIFIED", Lang::En) => Some("proof verified"),
+
+        ("POLICY_SATISFIED", Lang::Fr) => Some("criteres respectes"),
+        ("POLICY_SATISFIED", Lang::En) => Some("policy satisfied"),
+
+        ("NO_CANDIDATE_SELECTED", Lang::Fr) => Some("aucun test retenu"),
+        ("NO_CANDIDATE_SELECTED", Lang::En) => Some("no test selected"),
+
+        ("SEAL_MISMATCH" | "DIGEST_MISMATCH" | "ARTIFACT_DIGEST_MISMATCH", Lang::Fr) => {
+            Some("sceau altere")
+        }
+        ("SEAL_MISMATCH" | "DIGEST_MISMATCH" | "ARTIFACT_DIGEST_MISMATCH", Lang::En) => {
+            Some("seal mismatch")
+        }
+
+        ("TAMPERED", Lang::Fr) => Some("preuve modifiee"),
+        ("TAMPERED", Lang::En) => Some("tampered proof"),
+
+        ("READY", Lang::Fr) => Some("depot pret"),
+        ("READY", Lang::En) => Some("repository ready"),
+
+        ("BLOCKED", Lang::Fr) => Some("configuration bloquee"),
+        ("BLOCKED", Lang::En) => Some("setup blocked"),
+
+        ("CONFLICT", Lang::Fr) => Some("conflit avec des fichiers existants"),
+        ("CONFLICT", Lang::En) => Some("conflict with existing files"),
+
+        ("UNSUPPORTED_FRAMEWORK" | "NO_SUPPORTED_FRAMEWORK", Lang::Fr) => {
+            Some("framework de test non detecte")
+        }
+        ("UNSUPPORTED_FRAMEWORK" | "NO_SUPPORTED_FRAMEWORK", Lang::En) => {
+            Some("test framework not detected")
+        }
+
+        ("TEST_COMMAND_REQUIRED", Lang::Fr) => Some("commande de test requise"),
+        ("TEST_COMMAND_REQUIRED", Lang::En) => Some("test command required"),
+
+        _ => None,
+    };
+
+    if let Some(text) = translated {
+        return text.to_string();
+    }
+
+    // Plain-language fallback without screaming snake case.
+    code.trim().to_ascii_lowercase().replace(['_', '-'], " ")
+}
+
+fn summarize_name_list(items: &[String], max_shown: usize) -> String {
+    if items.len() <= max_shown {
+        items.join(", ")
+    } else {
+        let head = items[..max_shown].join(", ");
+        let remaining = items.len() - max_shown;
+        format!("{head} (+{remaining})")
+    }
+}
+
+fn extract_candidate_reason(candidate: &Value, lang: Lang) -> String {
+    if let Some(codes) = candidate.get("reasonCodes").and_then(Value::as_array) {
+        // Prioritize operational errors first so they are never mislabeled as weak/detection.
+        for raw in codes.iter().filter_map(Value::as_str) {
+            if is_operational_error_code(raw) {
+                return translate_reason_code(raw, lang);
+            }
+        }
+        if let Some(first) = codes.iter().filter_map(Value::as_str).next() {
+            return translate_reason_code(first, lang);
+        }
+    }
+    if let Some(status) = candidate.get("status").and_then(Value::as_str) {
+        return translate_reason_code(status, lang);
+    }
+    match lang {
+        Lang::Fr => "non retenu".to_string(),
+        Lang::En => "not selected".to_string(),
+    }
+}
+
+/// Renders an evidence manifest (`verify`, `check`, `demo` with manifest) in 3-5 concise lines.
+pub fn render_manifest_brief(
+    manifest: &Value,
+    lang: Lang,
+    next_action_override: Option<&str>,
+) -> String {
+    let decision = manifest.get("decision");
+    let status = decision
+        .and_then(|d| d.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("INVALID");
+
+    let selected_ids: Vec<String> = decision
+        .and_then(|d| d.get("selectedCandidateIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+
+    let candidates = manifest
+        .get("candidates")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let total_candidates = candidates.len().max(selected_ids.len());
+    let mut rejected_parts: Vec<String> = Vec::new();
+    for cand in candidates {
+        let Some(id) = cand.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !selected_set.contains(id) {
+            let reason = extract_candidate_reason(cand, lang);
+            rejected_parts.push(format!("{id} ({reason})"));
+        }
+    }
+
+    let is_verified = status == "VERIFIED";
+    let is_inconclusive = status == "INCONCLUSIVE";
+
+    let mut lines = Vec::with_capacity(4);
+
+    // Line 1: Clear verdict
+    let line1 = match (is_verified, is_inconclusive, lang) {
+        (true, _, Lang::Fr) => format!(
+            "{} Preuve validee ({}/{} tests retenus)",
+            lang.ok_tag(),
+            selected_ids.len(),
+            total_candidates
+        ),
+        (true, _, Lang::En) => format!(
+            "{} Proof verified ({}/{} tests selected)",
+            lang.ok_tag(),
+            selected_ids.len(),
+            total_candidates
+        ),
+        (false, true, Lang::Fr) => format!(
+            "{} Preuve non concluante ({}/{} tests retenus)",
+            lang.info_tag(),
+            selected_ids.len(),
+            total_candidates
+        ),
+        (false, true, Lang::En) => format!(
+            "{} Proof inconclusive ({}/{} tests selected)",
+            lang.info_tag(),
+            selected_ids.len(),
+            total_candidates
+        ),
+        (false, false, Lang::Fr) => format!(
+            "{} Preuve refusee ({}/{} tests retenus)",
+            lang.fail_tag(),
+            selected_ids.len(),
+            total_candidates
+        ),
+        (false, false, Lang::En) => format!(
+            "{} Proof rejected ({}/{} tests selected)",
+            lang.fail_tag(),
+            selected_ids.len(),
+            total_candidates
+        ),
+    };
+    lines.push(line1);
+
+    // Line 2: Selected candidates (if any)
+    if !selected_ids.is_empty() {
+        let names = summarize_name_list(&selected_ids, 2);
+        let line2 = match lang {
+            Lang::Fr => format!("Retenu : {names} — echoue sur le bug, passe sur le correctif"),
+            Lang::En => format!("Selected: {names} — fails on bug, passes on fix"),
+        };
+        lines.push(line2);
+    }
+
+    // Line 3: Rejected candidates (if any), or top decision reason if none listed
+    if !rejected_parts.is_empty() {
+        let summary = summarize_name_list(&rejected_parts, 2);
+        let line3 = match lang {
+            Lang::Fr => format!("Ecartes : {summary}"),
+            Lang::En => format!("Rejected: {summary}"),
+        };
+        lines.push(line3);
+    } else if !is_verified {
+        let reason = decision
+            .and_then(|d| d.get("reasonCodes"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().filter_map(Value::as_str).next())
+            .map(|code| translate_reason_code(code, lang));
+        if let Some(cause) = reason {
+            let line3 = match lang {
+                Lang::Fr => format!("Cause : {cause}"),
+                Lang::En => format!("Cause: {cause}"),
+            };
+            lines.push(line3);
+        }
+    }
+
+    // Line 4: 1 clear next action
+    let action = if let Some(custom) = next_action_override {
+        custom.to_string()
+    } else if is_verified {
+        match lang {
+            Lang::Fr => {
+                "Action : ouvrez la preuve avec 'assertledger view <manifest.json> --open'."
+                    .to_string()
+            }
+            Lang::En => {
+                "Next: inspect with 'assertledger view <manifest.json> --open'.".to_string()
+            }
+        }
+    } else if is_inconclusive {
+        match lang {
+            Lang::Fr => {
+                "Action : corrigez l'erreur technique puis relancez la verification.".to_string()
+            }
+            Lang::En => "Next: fix the technical error and rerun verification.".to_string(),
+        }
+    } else {
+        match lang {
+            Lang::Fr => {
+                "Action : renforcez le test pour qu'il echoue sur le bug et passe sur le correctif."
+                    .to_string()
+            }
+            Lang::En => "Next: strengthen the test so it fails on the bug and passes on the fix."
+                .to_string(),
+        }
+    };
+    lines.push(action);
+
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Renders `assertledger demo --brief` output.
+pub fn render_demo_brief(
+    result: &FixtureDemoResult,
+    manifest: Option<&Value>,
+    lang: Lang,
+) -> String {
+    let next = match lang {
+        Lang::Fr => "Action : connectez votre depot avec 'assertledger plug --dry-run'.",
+        Lang::En => "Next: connect your repo with 'assertledger plug --dry-run'.",
+    };
+    if let Some(m) = manifest {
+        return render_manifest_brief(m, lang, Some(next));
+    }
+
+    let is_ok = result.status == "VERIFIED";
+    let mut lines = Vec::with_capacity(4);
+    if is_ok {
+        let count = result.selected_candidate_ids.len();
+        lines.push(match lang {
+            Lang::Fr => format!("{} Preuve validee ({count} test retenu)", lang.ok_tag()),
+            Lang::En => format!("{} Proof verified ({count} test selected)", lang.ok_tag()),
+        });
+        if !result.selected_candidate_ids.is_empty() {
+            let names = summarize_name_list(&result.selected_candidate_ids, 2);
+            lines.push(match lang {
+                Lang::Fr => format!("Retenu : {names} — echoue sur le bug, passe sur le correctif"),
+                Lang::En => format!("Selected: {names} — fails on bug, passes on fix"),
+            });
+        }
+    } else {
+        lines.push(match lang {
+            Lang::Fr => format!("{} Preuve refusee", lang.fail_tag()),
+            Lang::En => format!("{} Proof rejected", lang.fail_tag()),
+        });
+        if let Some(code) = result.reason_codes.first() {
+            let cause = translate_reason_code(code, lang);
+            lines.push(match lang {
+                Lang::Fr => format!("Cause : {cause}"),
+                Lang::En => format!("Cause: {cause}"),
+            });
+        }
+    }
+    lines.push(next.to_string());
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Renders `assertledger replay --brief` (and hook replay summaries) in 3-5 concise lines.
+pub fn render_replay_brief(
+    manifest: &Value,
+    replay_result: &Value,
+    lang: Lang,
+    target: Option<&str>,
+) -> String {
+    let valid = replay_result.get("valid").and_then(Value::as_bool) == Some(true);
+    let schema_valid = replay_result.get("schemaValid").and_then(Value::as_bool) == Some(true);
+    let decision_digest_valid = replay_result
+        .get("decisionDigestValid")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let artifact_digest_valid = replay_result
+        .get("artifactDigestValid")
+        .and_then(Value::as_bool)
+        == Some(true);
+
+    if !valid {
+        let cause_code = if !schema_valid {
+            "INVALID"
+        } else if !decision_digest_valid || !artifact_digest_valid {
+            "SEAL_MISMATCH"
+        } else {
+            "TAMPERED"
+        };
+        let cause = translate_reason_code(cause_code, lang);
+        let lines = match lang {
+            Lang::Fr => vec![
+                format!("{} Preuve invalide ou alteree", lang.fail_tag()),
+                format!("Cause : {cause}"),
+                "Action : regenerez la preuve avant de valider le correctif.".to_string(),
+            ],
+            Lang::En => vec![
+                format!("{} Proof invalid or tampered", lang.fail_tag()),
+                format!("Cause: {cause}"),
+                "Next: regenerate the proof before accepting the fix.".to_string(),
+            ],
+        };
+        return format!("{}\n", lines.join("\n"));
+    }
+
+    let view_target = target
+        .filter(|s| !s.is_empty() && *s != "-")
+        .unwrap_or("<manifest.json>");
+    let next = match lang {
+        Lang::Fr => format!("Action : inspectez avec 'assertledger view {view_target} --open'."),
+        Lang::En => format!("Next: inspect with 'assertledger view {view_target} --open'."),
+    };
+    render_manifest_brief(manifest, lang, Some(&next))
+}
+
+/// Renders `assertledger doctor --brief` (static repository check).
+pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("BLOCKED");
+    let is_ok = matches!(
+        status,
+        "READY" | "WRITTEN" | "UNCHANGED" | "DRY_RUN" | "WOULD_CREATE" | "WOULD_UPDATE"
+    );
+    let reason_codes: Vec<&str> = result
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let frameworks: Vec<String> = result
+        .get("detectedFrameworks")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| entry.get("framework").and_then(Value::as_str))
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut lines = Vec::with_capacity(4);
+    if is_ok {
+        lines.push(match lang {
+            Lang::Fr => format!("{} Depot pret pour AssertLedger", lang.ok_tag()),
+            Lang::En => format!("{} Repository ready for AssertLedger", lang.ok_tag()),
+        });
+    } else {
+        lines.push(match lang {
+            Lang::Fr => format!("{} Diagnostic bloque", lang.fail_tag()),
+            Lang::En => format!("{} Repository check blocked", lang.fail_tag()),
+        });
+    }
+
+    if !frameworks.is_empty() {
+        let list = summarize_name_list(&frameworks, 3);
+        lines.push(match lang {
+            Lang::Fr => format!("Detecte : {list}"),
+            Lang::En => format!("Detected: {list}"),
+        });
+    }
+
+    if !is_ok && let Some(code) = reason_codes.first() {
+        let cause = translate_reason_code(code, lang);
+        lines.push(match lang {
+            Lang::Fr => format!("Cause : {cause}"),
+            Lang::En => format!("Cause: {cause}"),
+        });
+    }
+
+    lines.push(match (is_ok, lang) {
+        (true, Lang::Fr) => {
+            "Action : lancez 'assertledger plug --dry-run' ou 'assertledger check --dry-run'."
+                .to_string()
+        }
+        (true, Lang::En) => {
+            "Next: run 'assertledger plug --dry-run' or 'assertledger check --dry-run'.".to_string()
+        }
+        (false, Lang::Fr) => {
+            "Action : indiquez votre framework avec '--framework' ou '--test-command-json'."
+                .to_string()
+        }
+        (false, Lang::En) => {
+            "Next: specify your framework with '--framework' or '--test-command-json'.".to_string()
+        }
+    });
+
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Renders `assertledger doctor --runtime --allow-unsafe-execution --brief`.
+pub fn render_doctor_runtime_brief(result: &RuntimeDoctorResult, lang: Lang) -> String {
+    let is_ok = result.status == "READY";
+    let passed = result
+        .checks
+        .iter()
+        .filter(|c| c.status == "PASS" || c.status == "OK" || c.status == "READY")
+        .count();
+    let total = result.checks.len();
+
+    let mut lines = Vec::with_capacity(4);
+    lines.push(match (is_ok, lang) {
+        (true, Lang::Fr) => format!(
+            "{} Environnement d'execution pret ({passed}/{total} controles)",
+            lang.ok_tag()
+        ),
+        (true, Lang::En) => format!(
+            "{} Runtime environment ready ({passed}/{total} checks)",
+            lang.ok_tag()
+        ),
+        (false, Lang::Fr) => format!(
+            "{} Environnement d'execution bloque ({passed}/{total} controles)",
+            lang.fail_tag()
+        ),
+        (false, Lang::En) => format!(
+            "{} Runtime environment blocked ({passed}/{total} checks)",
+            lang.fail_tag()
+        ),
+    });
+
+    if !is_ok {
+        if let Some(code) = result.reason_codes.first() {
+            let cause = translate_reason_code(code, lang);
+            lines.push(match lang {
+                Lang::Fr => format!("Cause : {cause}"),
+                Lang::En => format!("Cause: {cause}"),
+            });
+        }
+    } else if let Some(ref adapter) = result.adapter {
+        lines.push(match lang {
+            Lang::Fr => format!("Adaptateur actif : {adapter}"),
+            Lang::En => format!("Active adapter: {adapter}"),
+        });
+    }
+
+    lines.push(match (is_ok, lang) {
+        (true, Lang::Fr) => {
+            "Action : lancez 'assertledger verify' ou 'assertledger check'.".to_string()
+        }
+        (true, Lang::En) => "Next: run 'assertledger verify' or 'assertledger check'.".to_string(),
+        (false, Lang::Fr) => {
+            "Action : corrigez le controle en echec puis relancez 'assertledger doctor --runtime'."
+                .to_string()
+        }
+        (false, Lang::En) => {
+            "Next: fix the failing check and rerun 'assertledger doctor --runtime'.".to_string()
+        }
+    });
+
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Renders `assertledger check --dry-run --brief`.
+pub fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
+    let test = plan.get("test").and_then(Value::as_str).unwrap_or("-");
+    let before = plan
+        .get("before")
+        .and_then(Value::as_str)
+        .unwrap_or("HEAD~1");
+    let after = plan.get("after").and_then(Value::as_str).unwrap_or("HEAD");
+
+    let lines = match lang {
+        Lang::Fr => vec![
+            format!("{} Apercu de verification (aucun test execute)", lang.info_tag()),
+            format!("Test cible : {test} ({before} -> {after})"),
+            "Action : relancez sans '--dry-run' avec '--container-image' ou '--allow-unsafe-execution'."
+                .to_string(),
+        ],
+        Lang::En => vec![
+            format!("{} Verification preview (no tests executed)", lang.info_tag()),
+            format!("Target test: {test} ({before} -> {after})"),
+            "Next: rerun without '--dry-run' with '--container-image' or '--allow-unsafe-execution'."
+                .to_string(),
+        ],
+    };
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Renders an advisory summary when no manifest exists (used by `hook`).
+pub fn render_missing_manifest_brief(lang: Lang) -> String {
+    let lines = match lang {
+        Lang::Fr => vec![
+            format!("{} Aucune preuve AssertLedger trouvee dans ce depot.", lang.info_tag()),
+            "Action : lancez 'assertledger demo --allow-unsafe-execution --brief' ou 'assertledger check'."
+                .to_string(),
+        ],
+        Lang::En => vec![
+            format!("{} No AssertLedger proof found in this repository.", lang.info_tag()),
+            "Next: run 'assertledger demo --allow-unsafe-execution --brief' or 'assertledger check'."
+                .to_string(),
+        ],
+    };
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Renders `assertledger plug --brief` or `assertledger unplug --brief` in 3-5 concise lines.
+pub fn render_plug_brief(result: &PlugResult, lang: Lang) -> String {
+    let is_unplug = result.operation == "unplug";
+    let is_dry_run = result.mode == "dry-run";
+    let has_conflicts = !result.conflicts.is_empty() || result.status == "CONFLICT";
+
+    let mut lines = Vec::with_capacity(4);
+    let harness_list = if result.harnesses.is_empty() {
+        match lang {
+            Lang::Fr => "aucun".to_string(),
+            Lang::En => "none".to_string(),
+        }
+    } else {
+        summarize_name_list(&result.harnesses, 4)
+    };
+
+    let line1 = if has_conflicts {
+        match (is_unplug, lang) {
+            (false, Lang::Fr) => format!(
+                "{} Conflit detecte — aucun fichier ecrase ({})",
+                lang.fail_tag(),
+                result.conflicts.len()
+            ),
+            (false, Lang::En) => format!(
+                "{} Conflict detected — no files overwritten ({})",
+                lang.fail_tag(),
+                result.conflicts.len()
+            ),
+            (true, Lang::Fr) => format!(
+                "{} Retrait partiel — fichiers modifies par l'utilisateur preserves",
+                lang.info_tag()
+            ),
+            (true, Lang::En) => format!(
+                "{} Partial unplug — user-modified files preserved",
+                lang.info_tag()
+            ),
+        }
+    } else if is_dry_run {
+        match (is_unplug, lang) {
+            (false, Lang::Fr) => format!(
+                "{} Apercu plug pret ({} fichier(s) a gerer)",
+                lang.info_tag(),
+                result.actions.len()
+            ),
+            (false, Lang::En) => format!(
+                "{} Plug preview ready ({} file(s) planned)",
+                lang.info_tag(),
+                result.actions.len()
+            ),
+            (true, Lang::Fr) => format!(
+                "{} Apercu unplug pret ({} element(s) a retirer)",
+                lang.info_tag(),
+                result.actions.len()
+            ),
+            (true, Lang::En) => format!(
+                "{} Unplug preview ready ({} item(s) to remove)",
+                lang.info_tag(),
+                result.actions.len()
+            ),
+        }
+    } else {
+        match (is_unplug, lang) {
+            (false, Lang::Fr) => format!(
+                "{} AssertLedger branche ({} fichier(s) configures)",
+                lang.ok_tag(),
+                result.actions.len()
+            ),
+            (false, Lang::En) => format!(
+                "{} AssertLedger plugged ({} file(s) configured)",
+                lang.ok_tag(),
+                result.actions.len()
+            ),
+            (true, Lang::Fr) => format!(
+                "{} AssertLedger debranche proprement ({} element(s))",
+                lang.ok_tag(),
+                result.actions.len()
+            ),
+            (true, Lang::En) => format!(
+                "{} AssertLedger unplugged cleanly ({} item(s))",
+                lang.ok_tag(),
+                result.actions.len()
+            ),
+        }
+    };
+    lines.push(line1);
+
+    if !is_unplug {
+        lines.push(match lang {
+            Lang::Fr => format!("Outils : {harness_list} (MCP lecture seule, hooks consultatifs)"),
+            Lang::En => format!("Harnesses: {harness_list} (read-only MCP, advisory hooks)"),
+        });
+    } else if !result.conflicts.is_empty() {
+        let skipped = summarize_name_list(&result.conflicts, 2);
+        lines.push(match lang {
+            Lang::Fr => format!("Conserves : {skipped}"),
+            Lang::En => format!("Preserved: {skipped}"),
+        });
+    }
+
+    if has_conflicts && !is_unplug {
+        let conflicts = summarize_name_list(&result.conflicts, 2);
+        lines.push(match lang {
+            Lang::Fr => format!("Conflits : {conflicts}"),
+            Lang::En => format!("Conflicts: {conflicts}"),
+        });
+    }
+
+    let action = if has_conflicts {
+        match lang {
+            Lang::Fr => "Action : verifiez les fichiers en conflit avant de relancer.".to_string(),
+            Lang::En => "Next: review conflicting files before rerunning.".to_string(),
+        }
+    } else if is_dry_run {
+        match (is_unplug, lang) {
+            (false, Lang::Fr) => "Action : appliquez avec 'assertledger plug --write'.".to_string(),
+            (false, Lang::En) => "Next: apply with 'assertledger plug --write'.".to_string(),
+            (true, Lang::Fr) => {
+                "Action : confirmez le retrait avec 'assertledger unplug --write'.".to_string()
+            }
+            (true, Lang::En) => {
+                "Next: confirm removal with 'assertledger unplug --write'.".to_string()
+            }
+        }
+    } else if is_unplug {
+        match lang {
+            Lang::Fr => {
+                "Action : rebranchez a tout moment avec 'assertledger plug --write'.".to_string()
+            }
+            Lang::En => "Next: reconnect anytime with 'assertledger plug --write'.".to_string(),
+        }
+    } else {
+        match lang {
+            Lang::Fr => {
+                "Action : testez avec 'assertledger demo --allow-unsafe-execution --brief'."
+                    .to_string()
+            }
+            Lang::En => {
+                "Next: try 'assertledger demo --allow-unsafe-execution --brief'.".to_string()
+            }
+        }
+    };
+    lines.push(action);
+
+    format!("{}\n", lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn language_resolution_respects_priority_and_defaults_to_en() {
+        assert_eq!(
+            resolve_lang_from_env(Some(Lang::Fr), Some("en"), Some("en_US"), Some("en")),
+            Lang::Fr
+        );
+        assert_eq!(
+            resolve_lang_from_env(None, Some("fr"), Some("en_US"), Some("en")),
+            Lang::Fr
+        );
+        assert_eq!(
+            resolve_lang_from_env(None, None, Some("fr_FR.UTF-8"), Some("en_US")),
+            Lang::Fr
+        );
+        assert_eq!(
+            resolve_lang_from_env(None, None, None, Some("fr_CA.UTF-8")),
+            Lang::Fr
+        );
+        assert_eq!(
+            resolve_lang_from_env(None, None, None, Some("en_US.UTF-8")),
+            Lang::En
+        );
+        assert_eq!(resolve_lang_from_env(None, None, None, None), Lang::En);
+    }
+
+    #[test]
+    fn manifest_brief_is_concise_plain_text_in_fr_and_en() {
+        let manifest = json!({
+            "decision": {
+                "status": "VERIFIED",
+                "selectedCandidateIds": ["fix_regression"],
+                "reasonCodes": ["POLICY_SATISFIED"]
+            },
+            "candidates": [
+                { "id": "fix_regression", "status": "SELECTED", "reasonCodes": ["POLICY_SATISFIED"] },
+                { "id": "weak_test", "status": "REJECTED", "reasonCodes": ["WEAK_ORACLE"] },
+                { "id": "crash_test", "status": "REJECTED", "reasonCodes": ["PROCESS_CRASH"] }
+            ]
+        });
+
+        let fr = render_manifest_brief(&manifest, Lang::Fr, None);
+        assert!(!fr.contains('\x1b'));
+        let fr_lines: Vec<&str> = fr.trim().lines().collect();
+        assert!((3..=5).contains(&fr_lines.len()), "fr={fr}");
+        assert!(fr_lines[0].starts_with("[OK] Preuve validee (1/3 tests retenus)"));
+        assert!(fr.contains("fix_regression"));
+        assert!(fr.contains("weak_test (trop faible : passe meme avec le bug)"));
+        assert!(fr.contains("crash_test (plantage technique)"));
+
+        let en = render_manifest_brief(&manifest, Lang::En, None);
+        assert!(!en.contains('\x1b'));
+        let en_lines: Vec<&str> = en.trim().lines().collect();
+        assert!((3..=5).contains(&en_lines.len()), "en={en}");
+        assert!(en_lines[0].starts_with("[OK] Proof verified (1/3 tests selected)"));
+        assert!(en.contains("weak_test (too weak: passes even with the bug)"));
+        assert!(en.contains("crash_test (process crash)"));
+    }
+
+    #[test]
+    fn replay_brief_handles_tampered_manifest() {
+        let manifest = json!({});
+        let replay = json!({
+            "valid": false,
+            "schemaValid": true,
+            "decisionDigestValid": false,
+            "artifactDigestValid": false,
+            "decisionSemanticsValid": false
+        });
+        let fr = render_replay_brief(&manifest, &replay, Lang::Fr, Some("preuve.json"));
+        assert!(fr.starts_with("[NON]"));
+        assert!(fr.contains("sceau altere"));
+
+        let en = render_replay_brief(&manifest, &replay, Lang::En, Some("preuve.json"));
+        assert!(en.starts_with("[FAIL]"));
+        assert!(en.contains("seal mismatch"));
+    }
+}

@@ -26,6 +26,7 @@ use core_rs::qualification::{
 };
 use serde_json::{Value, json};
 
+use crate::units::brief::{self, Lang};
 use crate::units::cli_misc::{
     AGENTIC_BENCHMARK_REQUEST_FIELDS, AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS,
     AGENTIC_PROFILE_REQUEST_FIELDS, AGENTIC_PROFILE_V2_REQUEST_FIELDS,
@@ -427,7 +428,51 @@ fn handle_command_with_tty(
             Err(_) => None,
         },
         "replay" => {
-            let manifest_arg = positional.get(1).map(String::as_str);
+            let brief_flag = argv.iter().any(|a| a.as_os_str() == OsStr::new("--brief"));
+            let mut explicit_lang: Option<Lang> = None;
+            let mut lang_error = false;
+            let mut idx = 1;
+            while idx < argv.len() {
+                if let Some(text) = argv[idx].to_str() {
+                    if text == "--lang" {
+                        match argv.get(idx + 1).and_then(|v| v.to_str()) {
+                            Some(val) if !val.starts_with('-') => match brief::parse_lang(val) {
+                                Ok(l) if explicit_lang.is_none() => {
+                                    explicit_lang = Some(l);
+                                    idx += 2;
+                                    continue;
+                                }
+                                _ => {
+                                    lang_error = true;
+                                    break;
+                                }
+                            },
+                            _ => {
+                                lang_error = true;
+                                break;
+                            }
+                        }
+                    } else if let Some(val) = text.strip_prefix("--lang=") {
+                        match brief::parse_lang(val) {
+                            Ok(l) if explicit_lang.is_none() => {
+                                explicit_lang = Some(l);
+                            }
+                            _ => {
+                                lang_error = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                idx += 1;
+            }
+            if lang_error || (brief_flag && json_flag) {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            }
+            let lang = brief::resolve_lang(explicit_lang);
+            let replay_pos = positional_arguments(argv, &["--lang"]);
+            let manifest_arg = replay_pos.get(1).map(String::as_str);
             let input = match read_json_input(manifest_arg, cwd, stdin_cache, stderr) {
                 InputOutcome::Value(v) => v,
                 InputOutcome::Exit(code) => return Some(code),
@@ -442,7 +487,10 @@ fn handle_command_with_tty(
                     "artifactDigestValid": false,
                     "decisionSemanticsValid": false,
                 });
-                if !json_flag && is_tty {
+                if brief_flag {
+                    let rendered = brief::render_replay_brief(&input, &result, lang, manifest_arg);
+                    let _ = stdout.write_all(rendered.as_bytes());
+                } else if !json_flag && is_tty {
                     let rendered =
                         render_replay_human(&result, manifest_arg, artifact_digest, use_color);
                     let _ = stdout.write_all(rendered.as_bytes());
@@ -459,7 +507,10 @@ fn handle_command_with_tty(
                 "artifactDigestValid": replayed.artifact_digest_valid,
                 "decisionSemanticsValid": replayed.decision_semantics_valid,
             });
-            if !json_flag && is_tty {
+            if brief_flag {
+                let rendered = brief::render_replay_brief(&input, &result, lang, manifest_arg);
+                let _ = stdout.write_all(rendered.as_bytes());
+            } else if !json_flag && is_tty {
                 let rendered =
                     render_replay_human(&result, manifest_arg, artifact_digest, use_color);
                 let _ = stdout.write_all(rendered.as_bytes());
