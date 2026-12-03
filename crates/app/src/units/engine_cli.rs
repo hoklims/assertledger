@@ -889,32 +889,47 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn read_explicit_test_command_marker(root: &Path, expected_config_digest: &str) -> bool {
-    let state_path = root.join(INIT_STATE_DIR).join(INIT_STATE_FILE);
-    let Ok(meta) = fs::symlink_metadata(&state_path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
-        return false;
-    }
-    let Ok(raw) = fs::read_to_string(&state_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
-    val.get("explicitTestCommand").and_then(Value::as_bool) == Some(true)
-        && val.get("configDigest").and_then(Value::as_str) == Some(expected_config_digest)
+struct InitOperatorMarker {
+    explicit_test_command: bool,
+    adapter_config_path: Option<String>,
 }
 
-fn sync_explicit_test_command_marker(
+fn read_init_operator_marker(
+    root: &Path,
+    expected_config_digest: &str,
+) -> Option<InitOperatorMarker> {
+    let state_path = root.join(INIT_STATE_DIR).join(INIT_STATE_FILE);
+    let meta = fs::symlink_metadata(&state_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(&state_path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    if val.get("configDigest").and_then(Value::as_str) != Some(expected_config_digest) {
+        return None;
+    }
+    let explicit_test_command =
+        val.get("explicitTestCommand").and_then(Value::as_bool) == Some(true);
+    let adapter_config_path = val
+        .get("adapterConfigPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(InitOperatorMarker {
+        explicit_test_command,
+        adapter_config_path,
+    })
+}
+
+fn sync_init_operator_marker(
     root: &Path,
     config_digest: &str,
     explicit_test_command: bool,
+    adapter_config_path: Option<&str>,
 ) {
     let state_dir = root.join(INIT_STATE_DIR);
     let state_path = state_dir.join(INIT_STATE_FILE);
-    if !explicit_test_command {
+    if !explicit_test_command && adapter_config_path.is_none() {
         if let Ok(meta) = fs::symlink_metadata(&state_path)
             && !meta.file_type().is_symlink()
             && meta.is_file()
@@ -938,7 +953,8 @@ fn sync_explicit_test_command_marker(
     let payload = json!({
         "schemaVersion": "1.0.0",
         "configDigest": config_digest,
-        "explicitTestCommand": true,
+        "explicitTestCommand": explicit_test_command,
+        "adapterConfigPath": adapter_config_path,
     });
     if let Ok(text) = init_json_bytes(&payload) {
         let tmp = state_dir.join(format!(
@@ -975,13 +991,21 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
 
     let cfg_digest = sha256_canonical(&cfg_val).ok();
+    let marker = cfg_digest
+        .as_deref()
+        .and_then(|d| read_init_operator_marker(root, d));
     let lock_matches_config = lock_val
         .as_ref()
         .and_then(|v| v.get("configDigest"))
         .and_then(Value::as_str)
         .is_some_and(|expected| cfg_digest.as_deref() == Some(expected));
 
-    if lock_matches_config
+    // Recover `--adapter-config` from the configDigest-verified marker first (independent of
+    // `assertledger.lock.json` so lock repair preserves custom adapters), falling back to
+    // lockfile `ADAPTER_CONFIG` evidence for legacy repositories.
+    if let Some(path) = marker.as_ref().and_then(|m| m.adapter_config_path.clone()) {
+        opts.adapter_config_path = Some(path);
+    } else if lock_matches_config
         && let Some(evidence) = lock_val
             .as_ref()
             .and_then(|v| v.get("evidence"))
@@ -1007,11 +1031,10 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
     //    (proving the command did not come from `scripts.test`).
     // If `scripts.test` changed on a non-override repository, neither condition holds, so
     // the new `scripts.test` is detected cleanly instead of preserving a stale command.
-    if let Some(ref digest_str) = cfg_digest
-        && let Some(cfg_cmd) = cfg_obj.get("testCommand")
+    if let Some(cfg_cmd) = cfg_obj.get("testCommand")
         && let Some(parsed_cfg_cmd) = safe_init_command(cfg_cmd)
     {
-        let explicitly_recorded = read_explicit_test_command_marker(root, digest_str);
+        let explicitly_recorded = marker.as_ref().is_some_and(|m| m.explicit_test_command);
         let legacy_unchanged_override = if explicitly_recorded || !lock_matches_config {
             false
         } else {
@@ -2348,7 +2371,12 @@ fn initialize_repository_cli(
                 return Err(err.to_string());
             }
         }
-        sync_explicit_test_command_marker(&root, &config_digest, options.test_command.is_some());
+        sync_init_operator_marker(
+            &root,
+            &config_digest,
+            options.test_command.is_some(),
+            adapter_evidence_path.as_deref(),
+        );
     }
 
     Ok((
@@ -6717,6 +6745,26 @@ mod tests {
             check_existing_config_status(&repo, "."),
             Some(ExistingConfigStatus::UpToDate),
             "unchanged repo with --adapter-config must be UpToDate"
+        );
+        // Deleting the lockfile and repairing via `init --update` must preserve the custom adapter!
+        let _ = fs::remove_file(repo.join(INIT_LOCK_FILE));
+        let mut ad_cache = None;
+        let mut ad_out = Vec::new();
+        let mut ad_err = Vec::new();
+        let ad_repair = handle_command(
+            "init",
+            &s_args(&["init", &root_str, "--update"]),
+            &repo,
+            &mut ad_cache,
+            &mut ad_out,
+            &mut ad_err,
+        );
+        assert_eq!(ad_repair, Some(ExitCode::SUCCESS));
+        assert!(
+            fs::read_to_string(repo.join(INIT_CONFIG_FILE))
+                .unwrap()
+                .contains("testforge-command"),
+            "lock repair via init --update must preserve custom --adapter-config"
         );
         fs::write(
             &adapter_file,
