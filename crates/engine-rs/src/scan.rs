@@ -598,6 +598,10 @@ fn detect_frameworks_from_code_sample(
     }
 }
 
+fn normalize_exclude_key(name: &str) -> String {
+    crate::common::portable_path_key(name).unwrap_or_else(|_| name.to_lowercase())
+}
+
 /// Inspects any repository root safely without crashing on `.venv`, `target/`, symlinks,
 /// Windows NTFS junctions/reparse points, `PermissionDenied` (`os error 5`), or giant binaries.
 pub fn inspect_repository_universal(
@@ -615,7 +619,7 @@ pub fn inspect_repository_universal(
     let extra_excludes_lower: BTreeSet<String> = options
         .extra_excludes
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| normalize_exclude_key(s))
         .collect();
 
     let mut files = Vec::new();
@@ -654,10 +658,10 @@ pub fn inspect_repository_universal(
         let rel = to_portable_rel(&root_for_filter, path)
             .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
         let name = entry.file_name().to_string_lossy();
-        let name_lower = name.to_ascii_lowercase();
+        let name_key = normalize_exclude_key(&name);
 
         // Explicit caller exclusions apply to both files and directories (matching walk_visit).
-        if extra_excludes_lower.contains(&name_lower) {
+        if extra_excludes_lower.contains(&name_key) {
             return false;
         }
 
@@ -674,7 +678,7 @@ pub fn inspect_repository_universal(
                     return false;
                 }
                 if meta.file_type().is_dir() && is_standard_noisy_dir_name(&name) {
-                    if !matches!(name_lower.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
+                    if !matches!(name_key.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
                         && let Ok(mut guard) = noisy_cb.lock()
                     {
                         guard.insert(rel);
@@ -894,7 +898,7 @@ pub fn walk_files_resilient(
     excludes: &std::collections::HashSet<String>,
 ) -> Result<ResilientDoctorInventory, String> {
     let extra_excludes_lower: BTreeSet<String> =
-        excludes.iter().map(|s| s.to_ascii_lowercase()).collect();
+        excludes.iter().map(|s| normalize_exclude_key(s)).collect();
 
     let mut files = Vec::new();
     let mut links = BTreeSet::new();
@@ -929,19 +933,19 @@ pub fn walk_files_resilient(
         let rel = to_portable_rel(&root_for_filter, path)
             .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
         let name = entry.file_name().to_string_lossy();
-        let name_lower = name.to_ascii_lowercase();
+        let name_key = normalize_exclude_key(&name);
 
         // Explicit caller exclusions apply to both files and directories (matching walk_visit).
-        if extra_excludes_lower.contains(&name_lower) {
+        if extra_excludes_lower.contains(&name_key) {
             return false;
         }
 
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse_dir(&meta) {
-                    if !is_standard_noisy_dir_name(&name)
-                        && let Ok(mut guard) = symlink_cb.lock()
-                    {
+                    // Always collect non-explicitly-excluded symlinks for link assessment
+                    // (even if named like a noisy directory), without descending into them.
+                    if let Ok(mut guard) = symlink_cb.lock() {
                         guard.insert(rel);
                     }
                     return false;
