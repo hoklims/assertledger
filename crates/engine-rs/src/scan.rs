@@ -656,23 +656,24 @@ pub fn inspect_repository_universal(
         let name = entry.file_name().to_string_lossy();
         let name_lower = name.to_ascii_lowercase();
 
+        // Explicit caller exclusions apply to both files and directories (matching walk_visit).
+        if extra_excludes_lower.contains(&name_lower) {
+            return false;
+        }
+
         // Check symlink_metadata first so Windows NTFS junctions / reparse points are NEVER
         // descended into (preventing `os error 5` / Access Denied).
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse_dir(&meta) {
                     if !is_standard_noisy_dir_name(&name)
-                        && !extra_excludes_lower.contains(&name_lower)
                         && let Ok(mut guard) = symlink_cb.lock()
                     {
                         guard.insert(rel);
                     }
                     return false;
                 }
-                if meta.file_type().is_dir()
-                    && (is_standard_noisy_dir_name(&name)
-                        || extra_excludes_lower.contains(&name_lower))
-                {
+                if meta.file_type().is_dir() && is_standard_noisy_dir_name(&name) {
                     if !matches!(name_lower.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
                         && let Ok(mut guard) = noisy_cb.lock()
                     {
@@ -758,6 +759,7 @@ pub fn inspect_repository_universal(
     let mut sampled_code_files = 0usize;
     let mut inline_rust_test_files = 0usize;
 
+    let mut deferred_code_samples: Vec<&str> = Vec::new();
     for rel in &files {
         detect_package_manager_from_path(rel, &mut managers);
         if let Some(lang) = language_for_file(rel) {
@@ -783,8 +785,12 @@ pub fn inspect_repository_universal(
             continue;
         }
 
-        let ext_is_rust = rel.to_ascii_lowercase().ends_with(".rs");
-        if (is_test || ext_is_rust) && sampled_code_files < MAX_CONTENT_SAMPLE_FILES {
+        let lower = rel.to_ascii_lowercase();
+        let is_samplable_code = matches!(
+            Path::new(&lower).extension().and_then(|e| e.to_str()),
+            Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "py" | "rs" | "go")
+        );
+        if is_test && sampled_code_files < MAX_CONTENT_SAMPLE_FILES {
             sampled_code_files += 1;
             let sample_cap = options.max_inspect_bytes.min(64 * 1024);
             match read_bounded_utf8_text(&root.join(rel), sample_cap) {
@@ -796,14 +802,36 @@ pub fn inspect_repository_universal(
                         &mut frameworks,
                         &mut inline_rust,
                     );
-                    if inline_rust && !is_test {
-                        inline_rust_test_files += 1;
-                    }
                 }
                 Ok(None) => {}
                 Err(err) => {
                     unreadable_map.insert(rel.clone(), classify_io_reason(&err));
                 }
+            }
+        } else if is_samplable_code {
+            deferred_code_samples.push(rel.as_str());
+        }
+    }
+
+    // Sample non-conventionally named code files (e.g. root `test.js`, inline Rust `#[cfg(test)]`)
+    // within the remaining bounded sample budget.
+    for rel in deferred_code_samples {
+        if sampled_code_files >= MAX_CONTENT_SAMPLE_FILES {
+            break;
+        }
+        sampled_code_files += 1;
+        let sample_cap = options.max_inspect_bytes.min(64 * 1024);
+        match read_bounded_utf8_text(&root.join(rel), sample_cap) {
+            Ok(Some(text)) => {
+                let mut inline_rust = false;
+                detect_frameworks_from_code_sample(rel, &text, &mut frameworks, &mut inline_rust);
+                if inline_rust {
+                    inline_rust_test_files += 1;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                unreadable_map.insert(rel.to_string(), classify_io_reason(&err));
             }
         }
     }
@@ -902,20 +930,22 @@ pub fn walk_files_resilient(
         let name = entry.file_name().to_string_lossy();
         let name_lower = name.to_ascii_lowercase();
 
+        // Explicit caller exclusions apply to both files and directories (matching walk_visit).
+        if extra_excludes_lower.contains(&name_lower) {
+            return false;
+        }
+
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse_dir(&meta) {
                     if !is_standard_noisy_dir_name(&name)
-                        && !extra_excludes_lower.contains(&name_lower)
                         && let Ok(mut guard) = symlink_cb.lock()
                     {
                         guard.insert(rel);
                     }
                     return false;
                 }
-                !(meta.file_type().is_dir()
-                    && (is_standard_noisy_dir_name(&name)
-                        || extra_excludes_lower.contains(&name_lower)))
+                !(meta.file_type().is_dir() && is_standard_noisy_dir_name(&name))
             }
             Err(err) => {
                 if let Ok(mut guard) = unreadable_cb.lock() {

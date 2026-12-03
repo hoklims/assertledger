@@ -265,6 +265,51 @@ fn crash_test_symlinks_are_isolated_and_reported_without_crashing() {
     }
 }
 
+#[test]
+fn crash_test_explicit_file_excludes_and_custom_named_test_js() {
+    let repo = TempRepo::new("excludes-and-test-js");
+    fs::write(repo.path().join("package.json"), r#"{"name":"custom"}"#).expect("pkg");
+    fs::write(
+        repo.path().join("test.js"),
+        "import test from 'node:test';\ntest('ok', () => {});\n",
+    )
+    .expect("test.js");
+    fs::write(
+        repo.path().join("legacy_jest.js"),
+        "import { test } from '@jest/globals';\n",
+    )
+    .expect("legacy_jest.js");
+
+    let mut excludes = HashSet::new();
+    excludes.insert("legacy_jest.js".to_string());
+    let doc = walk_files_resilient(repo.path(), &excludes).expect("doctor walk");
+    assert!(
+        !doc.files.contains(&"legacy_jest.js".to_string()),
+        "explicit file exclude must omit regular files too: {:?}",
+        doc.files
+    );
+
+    let opts = RepositoryScanOptions {
+        extra_excludes: vec!["legacy_jest.js".to_string()],
+        ..RepositoryScanOptions::default()
+    };
+    let report = inspect_repository_universal(repo.path(), &opts).expect("scan");
+    assert!(
+        report
+            .detected_test_frameworks
+            .contains(&"node:test".to_string()),
+        "root-level test.js importing node:test must be detected: {:?}",
+        report.detected_test_frameworks
+    );
+    assert!(
+        !report
+            .detected_test_frameworks
+            .contains(&"jest".to_string()),
+        "excluded legacy_jest.js must not contribute jest: {:?}",
+        report.detected_test_frameworks
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn crash_test_permission_denied_dir_is_isolated_without_aborting_scan() {
