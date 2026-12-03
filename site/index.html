@@ -1,23 +1,23 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title data-i18n="meta.title">AssertLedger — Your test passed. Did it actually catch the bug?</title>
+    <title data-i18n="meta.title">AssertLedger: Your test passed. Prove it catches the bug.</title>
     <meta
       name="description"
-      content="Play the 3-Worlds regression arena, try to hack a sealed SHA-256 proof, and connect AssertLedger to your terminal, CI, or coding agent in 2 minutes. 100% Pure Rust."
+      content="AssertLedger runs the same candidate test across Fixed Code, Known Bug, and a Neutral Control, then seals deterministic SHA-256 evidence you can replay offline."
       data-i18n-attr="content:meta.description"
     />
-    <meta name="theme-color" content="#080a10" />
+    <meta name="theme-color" content="#E8ECF0" />
     <link rel="canonical" href="https://hoklims.github.io/assertledger/" />
     <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="AssertLedger" />
-    <meta property="og:title" content="Your test passed. Did it actually catch the bug?" />
+    <meta property="og:title" content="Your test passed. Prove it catches the bug." />
     <meta
       property="og:description"
-      content="Run every candidate test across Fixed Code, Known Bug, and a Neutral Control — then seal deterministic SHA-256 evidence anyone can replay offline."
+      content="Run candidate regression tests across Fixed Code, Known Bug, and Neutral Control, then seal offline-replayable SHA-256 evidence."
     />
     <meta property="og:url" content="https://hoklims.github.io/assertledger/" />
     <meta property="og:image" content="https://hoklims.github.io/assertledger/assets/og.png" />
@@ -28,335 +28,281 @@
     <script type="module" src="assets/site.js"></script>
   </head>
   <body>
-    <div class="ambient" aria-hidden="true"></div>
     <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
 
-    <header class="nav">
-      <div class="wrap nav__in">
-        <a class="brand" href="#arena" aria-label="AssertLedger home" data-i18n-attr="aria-label:brand.aria">
-          <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <header class="topbar">
+      <div class="wrap topbar__in">
+        <a class="brand" href="#bench" aria-label="AssertLedger home" data-i18n-attr="aria-label:brand.aria">
+          <svg class="brand__svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="18" rx="2" stroke="currentColor" stroke-width="1.5" />
+            <rect x="5.5" y="6.5" width="3.5" height="11" rx="0.8" fill="var(--pass)" />
+            <rect x="10.25" y="6.5" width="3.5" height="11" rx="0.8" fill="var(--fail)" />
+            <rect x="15" y="6.5" width="3.5" height="11" rx="0.8" fill="var(--pass)" />
+          </svg>
           <span>AssertLedger</span>
-          <span class="ver-pill">v<span data-version>3.1.0</span></span>
         </a>
 
-        <nav class="nav__links" aria-label="Primary" data-i18n-attr="aria-label:nav.aria">
-          <a href="#arena" data-i18n="nav.play">Play</a>
+        <nav class="topnav" aria-label="Primary navigation" data-i18n-attr="aria-label:nav.aria">
+          <a href="#bench" data-i18n="nav.bench">Bench</a>
           <a href="#tamper" data-i18n="nav.tamper">Tamper Lab</a>
-          <a href="#ship" data-i18n="nav.ship">Quickstart</a>
-          <a href="#why" data-i18n="nav.why">Why Rust</a>
+          <a href="#install" data-i18n="nav.install">Install</a>
         </nav>
 
-        <div class="nav__actions">
+        <div class="topctrl">
           <div class="seg" role="group" aria-label="Language" data-i18n-attr="aria-label:lang.aria">
-            <button type="button" data-lang="en" aria-pressed="true" lang="en">EN</button>
+            <button type="button" data-lang="en" aria-pressed="false" lang="en">EN</button>
             <button type="button" data-lang="fr" aria-pressed="false" lang="fr">FR</button>
           </div>
-          <button type="button" class="btn btn--sm" id="theme-toggle" aria-label="Toggle color theme">☀ Light</button>
-          <a class="btn btn--sm btn--primary" href="https://github.com/hoklims/assertledger">GitHub ↗</a>
+          <button type="button" class="btn" id="theme-toggle" aria-label="Switch to Dark Lab">Dark Lab</button>
+          <a class="btn btn--primary" href="https://github.com/hoklims/assertledger">GitHub</a>
         </div>
       </div>
     </header>
 
     <main id="main">
-      <!-- SECTION 1: HERO = PLAYABLE "BEAT THE BUG" 3-WORLDS ARENA -->
-      <section class="section section--hero" id="arena" aria-labelledby="hero-title">
+      <!-- SECTION 1: THE PLAYABLE 3-CHAMBER PROOF BENCH -->
+      <section class="section section--bench" id="bench" aria-labelledby="hero-title">
         <div class="wrap">
-          <div class="hero-grid">
-            <div class="hero-copy">
-              <div class="hero-eyebrow">
-                <span>⚡ v<span data-version>3.1.0</span> · 100% Pure Rust · 0 unsafe · ~12.8 MB</span>
-              </div>
-
-              <h1 class="hero-title" id="hero-title" data-i18n="hero.title">
-                Your test passed. Did it actually catch the bug?
+          <div class="hero-top">
+            <div>
+              <h1 class="hero-h1" id="hero-title" data-i18n="hero.title">
+                Your test passed. Prove it catches the bug.
               </h1>
-
-              <p class="hero-lede" data-i18n="hero.lede">
-                AssertLedger runs every candidate test across Fixed Code, Known Bug, and a Neutral Control — then seals a cryptographic proof anyone can replay offline.
+              <p class="hero-sub" data-i18n="hero.sub">
+                AssertLedger runs the same candidate bytes across Fixed Code, Known Bug, and a Neutral Control, then seals deterministic SHA-256 evidence you can replay offline.
               </p>
+            </div>
 
-              <!-- 1-Line Hero Install Command -->
-              <div class="install-mini" data-install-group>
-                <div class="install-mini__tabs" role="tablist" aria-label="Install platform">
-                  <button type="button" class="os-tab" role="tab" data-os="unix" aria-selected="true">macOS / Linux</button>
-                  <button type="button" class="os-tab" role="tab" data-os="win" aria-selected="false">Windows</button>
-                  <button type="button" class="os-tab" role="tab" data-os="brew" aria-selected="false">Brew</button>
-                  <button type="button" class="os-tab" role="tab" data-os="cargo" aria-selected="false">Cargo</button>
-                </div>
-                <div class="cmd-bar">
-                  <span class="cmd-bar__prompt" data-install-prompt aria-hidden="true">$</span>
-                  <code class="cmd-bar__code" data-install-code>curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh</code>
-                  <button
-                    type="button"
-                    class="copy-btn"
-                    data-copy="curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh"
-                    data-copy-target
-                  >
-                    <span data-i18n="copy">Copy</span>
-                  </button>
-                </div>
+            <div class="install-rail" data-install-rail>
+              <div class="install-rail__tabs" role="tablist" aria-label="Install method" data-i18n-attr="aria-label:install.tabsAria">
+                <button type="button" class="rail-tab" role="tab" data-os="unix" aria-selected="true">macOS / Linux</button>
+                <button type="button" class="rail-tab" role="tab" data-os="win" aria-selected="false">Windows</button>
+                <button type="button" class="rail-tab" role="tab" data-os="brew" aria-selected="false">Homebrew</button>
+                <button type="button" class="rail-tab" role="tab" data-os="cargo" aria-selected="false">Cargo</button>
+              </div>
+              <div class="cmd-strip">
+                <span class="cmd-strip__prompt" data-rail-prompt aria-hidden="true">$</span>
+                <code class="cmd-strip__code" data-rail-code>curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh</code>
+                <button
+                  type="button"
+                  class="btn btn--copy"
+                  data-copy="curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh"
+                  data-copy-target
+                >
+                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="11" height="11" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span data-i18n="copy">Copy</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tactile 3-Chamber Test Rig -->
+          <div class="rig" id="proof-rig" aria-label="3-Chamber Proof Bench" data-i18n-attr="aria-label:rig.aria">
+            <div class="rig__top">
+              <div class="cartridge-bar" role="group" aria-label="Bug cartridges" data-i18n-attr="aria-label:rig.cartAria">
+                <span class="cartridge-bar__label" data-i18n="rig.bugLabel">Bug cartridge</span>
+                <button type="button" class="cart-btn" data-scenario="isEven" aria-pressed="true">isEven</button>
+                <button type="button" class="cart-btn" data-scenario="applyDiscount" aria-pressed="false">applyDiscount</button>
+                <button type="button" class="cart-btn" data-scenario="canAccessAdmin" aria-pressed="false">canAccessAdmin</button>
               </div>
 
-              <!-- Gamified Trap Challenge Progress -->
-              <div class="challenge-bar" id="challenge-bar">
-                <div class="challenge-bar__top">
-                  <span id="challenge-text">Trap Challenge: 0/4 discovered</span>
-                  <div class="challenge-pips" aria-hidden="true">
-                    <span class="challenge-pip" data-pip="lazy" title="Lazy Test">😴</span>
-                    <span class="challenge-pip" data-pip="crash" title="Crash Cheat">💥</span>
-                    <span class="challenge-pip" data-pip="flaky" title="Flaky Gambler">🎲</span>
-                    <span class="challenge-pip" data-pip="real" title="Real Regression Test">🎯</span>
-                  </div>
+              <div class="cal-rack" id="cal-rack">
+                <div class="cal-leds" aria-hidden="true">
+                  <span class="cal-led" data-cal-led="lazy" title="Lazy check"></span>
+                  <span class="cal-led" data-cal-led="crash" title="Crash cheat"></span>
+                  <span class="cal-led" data-cal-led="flaky" title="Flaky run"></span>
+                  <span class="cal-led" data-cal-led="real" title="True assertion"></span>
                 </div>
-                <div class="challenge-track"><div class="challenge-fill" id="challenge-fill"></div></div>
-                <div class="challenge-win" id="challenge-win" hidden></div>
+                <span class="cal-text" id="cal-text">0/4 calibrated</span>
               </div>
             </div>
 
-            <!-- Right Column: Interactive 3-Worlds Arena Mini-Game -->
-            <div class="arena" aria-label="3-Worlds Interactive Arena" data-i18n-attr="aria-label:arena.aria">
-              <div class="arena__hd">
-                <span class="arena__label"><span class="live-dot"></span> <span data-i18n="arena.title">3-Worlds Arena</span></span>
-                <div class="scenario-pills" role="group" aria-label="Bug scenarios">
-                  <button type="button" class="scenario-pill" data-scenario="isEven" aria-pressed="true">isEven(n)</button>
-                  <button type="button" class="scenario-pill" data-scenario="applyDiscount" aria-pressed="false">applyDiscount()</button>
-                  <button type="button" class="scenario-pill" data-scenario="canAccessAdmin" aria-pressed="false">canAccessAdmin()</button>
+            <div class="rig__diff" id="rig-diff"></div>
+
+            <div class="rig__body">
+              <div class="rig__bay rig__bay--left">
+                <div class="bay-label">
+                  <span data-i18n="rig.selectLabel">Test cartridge selector</span>
+                  <span class="kbd-hint" data-i18n="rig.keysHint">Keys 1 to 4</span>
                 </div>
+
+                <div class="switch-list" id="switch-list"></div>
+
+                <form class="custom-bench" id="custom-bench-form">
+                  <label class="bay-label" for="custom-expr" data-i18n="rig.customLabel">Write your own assertion</label>
+                  <div class="custom-bench__row">
+                    <input
+                      type="text"
+                      id="custom-expr"
+                      class="custom-bench__input"
+                      spellcheck="false"
+                      autocomplete="off"
+                      value="isEven(2) === true"
+                    />
+                    <button type="submit" class="btn btn--cobalt" data-i18n="rig.runBtn">Run Bench</button>
+                  </div>
+                  <p class="custom-bench__help" data-i18n="rig.customHelp">
+                    Runs your JavaScript expression in an isolated browser sandbox across all three chambers. Try typeof, throw new Error("boom"), or String(isEven).includes("% 2").
+                  </p>
+                </form>
               </div>
 
-              <div class="bug-code" id="arena-code"></div>
-
-              <div>
-                <p style="font-size:12px;color:var(--ink-3);margin-bottom:8px" data-i18n="arena.pick">
-                  Pick a test card to launch it across all 3 worlds:
-                </p>
-                <div class="card-deck" id="arena-deck"></div>
+              <div class="rig__bay rig__bay--right">
+                <div class="trace-wrap" id="rig-trace"></div>
+                <div class="chambers" id="rig-chambers"></div>
+                <div class="verdict-bay" id="rig-verdict" aria-live="polite"></div>
               </div>
-
-              <div class="stage" id="arena-stage" aria-live="polite"></div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- SECTION 2: "HACK THE PROOF" INTERACTIVE TAMPER LAB & LIVE PROOF EXPLORER -->
+      <!-- SECTION 2: THE TAMPER BENCH (LIVE CRYPTOGRAPHIC PROOF LEDGER) -->
       <section class="section" id="tamper" aria-labelledby="tamper-title">
         <div class="wrap">
-          <div class="sec-head">
-            <span class="sec-eyebrow">🔐 <span data-i18n="tamper.eyebrow">Cryptographic Vault · Offline Replay</span></span>
-            <h2 class="sec-title" id="tamper-title" data-i18n="tamper.title">
-              Don't trust the badge. Try to forge it.
-            </h2>
-            <p class="sec-sub" data-i18n="tamper.sub">
-              Every manifest is bound by canonical UTF-16 SHA-256 digests and a deterministic 6-gate replay. Click any hacker button below — or drop your own manifest.json — and watch the seals break in real time.
-            </p>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
-              <a class="btn btn--sm" id="ci-commit-link" href="https://github.com/hoklims/assertledger" hidden>CI commit ↗</a>
-              <span class="pill pill--cyan" data-i18n="tamper.cliTip">CLI: assertledger view manifest.json --open</span>
-            </div>
+          <div style="display:flex;align-items:baseline;justify-content:space-between;gap:16px;flex-wrap:wrap">
+            <h2 class="sec-heading" id="tamper-title" data-i18n="tamper.title">Try to forge the proof.</h2>
+            <a class="btn" id="ci-commit-link" href="https://github.com/hoklims/assertledger" hidden>Commit</a>
           </div>
+          <p class="sec-lead" data-i18n="tamper.lead">
+            Every manifest is sealed by canonical UTF-16 SHA-256 digests and a pure 6-gate replay. Click any highlighted value on the sheet to tamper with it, or drop your own local manifest.json.
+          </p>
 
           <div id="proof-explorer-mount"></div>
         </div>
       </section>
 
-      <!-- SECTION 3: "READY IN 2 MINUTES" INTERACTIVE BENTO -->
-      <section class="section" id="ship" aria-labelledby="ship-title">
+      <!-- SECTION 3: INSTALL, AI AGENTS AND CI (TWO-COLUMN SPEC SHEET) -->
+      <section class="section section--last" id="install" aria-labelledby="install-title">
         <div class="wrap">
-          <div class="sec-head">
-            <span class="sec-eyebrow">🚀 <span data-i18n="ship.eyebrow">Ready in 2 Minutes</span></span>
-            <h2 class="sec-title" id="ship-title" data-i18n="ship.title">
-              One binary for your terminal, your AI agent, and CI.
-            </h2>
-            <p class="sec-sub" data-i18n="ship.sub">
-              Zero runtime dependencies. Verified checksums. Read-only MCP by default.
-            </p>
-          </div>
+          <h2 class="sec-heading" id="install-title" data-i18n="spec.title">Install, connect an agent, or wire CI.</h2>
+          <p class="sec-lead" data-i18n="spec.lead">
+            AssertLedger ships as a standalone pure-Rust binary with SHA-256 checksums, SLSA build provenance, and a read-only MCP server out of the box.
+          </p>
 
-          <div class="bento">
-            <!-- Bento Card 1: Terminal 1-Line Install -->
-            <article class="bcard" data-install-group>
-              <div class="bcard__hd">
-                <h3 class="bcard__title" data-i18n="ship.termTitle">Terminal 1-Line Install</h3>
-                <span class="pill pill--emerald">SHA256SUMS + SLSA</span>
-              </div>
-              <p class="bcard__sub" data-i18n="ship.termSub">
-                Install the standalone binary on macOS, Linux, or Windows with automatic SHA-256 verification.
-              </p>
-              <div class="install-mini__tabs" role="tablist" aria-label="Install method">
-                <button type="button" class="os-tab" role="tab" data-os="unix" aria-selected="true">macOS / Linux</button>
-                <button type="button" class="os-tab" role="tab" data-os="win" aria-selected="false">Windows</button>
-                <button type="button" class="os-tab" role="tab" data-os="brew" aria-selected="false">Homebrew</button>
-                <button type="button" class="os-tab" role="tab" data-os="cargo" aria-selected="false">Cargo</button>
-              </div>
-              <div class="cmd-bar">
-                <span class="cmd-bar__prompt" data-install-prompt aria-hidden="true">$</span>
-                <code class="cmd-bar__code" data-install-code>curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh</code>
-                <button type="button" class="copy-btn" data-copy="curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh" data-copy-target>
-                  <span data-i18n="copy">Copy</span>
-                </button>
-              </div>
-              <div class="cmd-bar">
-                <span class="cmd-bar__prompt" aria-hidden="true">$</span>
-                <code class="cmd-bar__code">assertledger doctor . &amp;&amp; assertledger demo --report-html proof.html</code>
-                <button type="button" class="copy-btn" data-copy="assertledger doctor . && assertledger demo --report-html proof.html">
-                  <span data-i18n="copy">Copy</span>
-                </button>
-              </div>
-              <div class="trust-row">
-                <span class="pill pill--slate">gh attestation verify</span>
-                <a class="btn btn--sm" href="https://github.com/hoklims/assertledger/releases/latest" data-i18n="ship.releases">GitHub Releases ↗</a>
-              </div>
-            </article>
-
-            <!-- Bento Card 2: AI Agents 1-Click MCP -->
-            <article class="bcard">
-              <div class="bcard__hd">
-                <h3 class="bcard__title" data-i18n="ship.mcpTitle">AI Agents · 1-Click MCP</h3>
-                <span class="pill pill--cyan">🔒 <span data-i18n="ship.mcpLock">37 read-only tools</span></span>
-              </div>
-              <p class="bcard__sub" data-i18n="ship.mcpSub">
-                Let coding agents inspect repos, replay manifests, and explain failures — execution stays locked behind explicit opt-in.
+          <div class="spec-sheet">
+            <!-- Left Column: Install & Provenance -->
+            <div class="spec-col">
+              <h3 class="spec-col__h3" data-i18n="spec.leftTitle">Install and provenance</h3>
+              <p class="spec-col__p" data-i18n="spec.leftDesc">
+                Both installers verify SHA256SUMS.txt before placing the binary on your machine. Verify GitHub release attestations with the GitHub CLI.
               </p>
 
-              <div class="mcp-actions">
+              <div class="spec-group">
+                <span class="spec-group__label">macOS / Linux</span>
+                <div class="spec-cmd">
+                  <code>curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh</code>
+                  <button type="button" class="btn btn--copy" data-copy="curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="spec-group">
+                <span class="spec-group__label">Windows PowerShell</span>
+                <div class="spec-cmd">
+                  <code>irm https://hoklims.github.io/assertledger/install.ps1 | iex</code>
+                  <button type="button" class="btn btn--copy" data-copy="irm https://hoklims.github.io/assertledger/install.ps1 | iex">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="spec-group">
+                <span class="spec-group__label" data-i18n="spec.slsaLabel">Verify SLSA release attestation</span>
+                <div class="spec-cmd">
+                  <code>gh attestation verify assertledger-v3.1.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger</code>
+                  <button type="button" class="btn btn--copy" data-copy="gh attestation verify assertledger-v3.1.0-x86_64-unknown-linux-gnu.tar.gz --repo hoklims/assertledger">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="spec-yaml">
+                <div class="spec-yaml__hd">
+                  <span>GitHub Action</span>
+                  <button type="button" class="btn btn--copy" data-copy-from="gha-snippet">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+                <pre><code id="gha-snippet">- name: Verify regression tests
+  uses: hoklims/assertledger@v3
+  with:
+    command: verify
+    request: examples/node-test/request.json
+    allow-unsafe-execution: 'true'
+    report-html: assertledger-report.html
+    summary: 'true'</code></pre>
+              </div>
+            </div>
+
+            <!-- Right Column: Connect Your Coding Agent -->
+            <div class="spec-col">
+              <h3 class="spec-col__h3" data-i18n="spec.rightTitle">Connect your coding agent</h3>
+              <p class="spec-col__p" data-i18n="spec.rightDesc">
+                The MCP server exposes 37 read-only tools by default so agents can diagnose repositories, replay manifests, and explain refusals. Running candidate code requires a separate explicit opt-in.
+              </p>
+
+              <div class="agent-links">
                 <a
-                  class="mcp-deeplink"
+                  class="agent-btn"
                   href="cursor://anysphere.cursor-deeplink/mcp/install?name=assertledger&amp;config=eyJjb21tYW5kIjoiYXNzZXJ0bGVkZ2VyIiwiYXJncyI6WyJtY3AiLCItLXJvb3QiLCIuIl19"
                 >
-                  <span>Cursor</span>
-                  <span data-i18n="ship.add1Click">1-click ↗</span>
+                  <span data-i18n="spec.cursor">Install in Cursor</span>
+                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7 17 17 7" />
+                    <path d="M9 7h8v8" />
+                  </svg>
                 </a>
                 <a
-                  class="mcp-deeplink"
+                  class="agent-btn"
                   href="vscode:mcp/install?%7B%22name%22%3A%22assertledger%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22assertledger%22%2C%22args%22%3A%5B%22mcp%22%2C%22--root%22%2C%22.%22%5D%7D"
                 >
-                  <span>VS Code</span>
-                  <span data-i18n="ship.add1Click">1-click ↗</span>
+                  <span data-i18n="spec.vscode">Install in VS Code</span>
+                  <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7 17 17 7" />
+                    <path d="M9 7h8v8" />
+                  </svg>
                 </a>
               </div>
 
-              <div class="cmd-bar">
-                <span class="cmd-bar__prompt" aria-hidden="true">$</span>
-                <code class="cmd-bar__code">claude mcp add assertledger -- assertledger mcp --root .</code>
-                <button type="button" class="copy-btn" data-copy="claude mcp add assertledger -- assertledger mcp --root .">
-                  <span data-i18n="copy">Copy</span>
-                </button>
-              </div>
-              <div class="cmd-bar">
-                <span class="cmd-bar__prompt" aria-hidden="true">$</span>
-                <code class="cmd-bar__code">assertledger setup . --client mcp-json --write</code>
-                <button type="button" class="copy-btn" data-copy="assertledger setup . --client mcp-json --write">
-                  <span data-i18n="copy">Copy</span>
-                </button>
-              </div>
-            </article>
-
-            <!-- Bento Card 3 (Wide): GitHub Action + PR Summary Preview -->
-            <article class="bcard bcard--wide">
-              <div class="bcard__hd">
-                <h3 class="bcard__title" data-i18n="ship.ciTitle">GitHub Action · Automated PR Proof Summary</h3>
-                <span class="pill pill--violet">uses: hoklims/assertledger@v3</span>
-              </div>
-
-              <div class="ci-split">
-                <div class="code-panel">
-                  <div class="code-panel__hd">
-                    <span>.github/workflows/regression-proof.yml</span>
-                    <button type="button" class="copy-btn" data-copy-from="gha-yaml">
-                      <span data-i18n="copy">Copy</span>
-                    </button>
-                  </div>
-                  <pre><code id="gha-yaml"><span class="kw">- name:</span> Verify regression tests
-  <span class="kw">uses:</span> <span class="str">hoklims/assertledger@v3</span>
-  <span class="kw">with:</span>
-    <span class="kw">command:</span> <span class="str">verify</span>
-    <span class="kw">request:</span> <span class="str">examples/node-test/request.json</span>
-    <span class="kw">allow-unsafe-execution:</span> <span class="str">'true'</span>
-    <span class="kw">report-html:</span> <span class="str">assertledger-report.html</span>
-    <span class="kw">summary:</span> <span class="str">'true'</span></code></pre>
-                </div>
-
-                <div class="pr-preview" aria-label="GitHub Step Summary preview">
-                  <div class="pr-preview__hd">
-                    <span>📋 <span data-i18n="ship.prHeading">GitHub Actions · Job Summary</span></span>
-                    <span class="pill pill--emerald">✓ VERIFIED</span>
-                  </div>
-                  <table class="pr-table">
-                    <thead>
-                      <tr>
-                        <th data-i18n="ship.prCand">Candidate</th>
-                        <th data-i18n="ship.prFixed">Fixed</th>
-                        <th data-i18n="ship.prBug">Known Bug</th>
-                        <th data-i18n="ship.prNeutral">Neutral</th>
-                        <th data-i18n="ship.prVerdict">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr>
-                        <td><code>strong</code></td>
-                        <td style="color:var(--emerald)">2/2 PASS</td>
-                        <td style="color:var(--emerald)">2/2 KILL</td>
-                        <td style="color:var(--emerald)">2/2 PASS</td>
-                        <td><span class="pill pill--emerald">SELECTED</span></td>
-                      </tr>
-                      <tr>
-                        <td><code>weak</code></td>
-                        <td style="color:var(--emerald)">2/2 PASS</td>
-                        <td style="color:var(--amber)">2/2 PASS</td>
-                        <td style="color:var(--emerald)">2/2 PASS</td>
-                        <td><span class="pill pill--amber">WEAK_ORACLE</span></td>
-                      </tr>
-                    </tbody>
-                  </table>
-                  <div class="pr-digests">
-                    <div><strong>decisionDigest:</strong> sha256:82d56f2505bff600…0c91f3</div>
-                    <div><strong>artifactDigest:</strong> sha256:779745997f39bc5e…52489</div>
-                  </div>
+              <div class="spec-group">
+                <span class="spec-group__label">Claude Code</span>
+                <div class="spec-cmd">
+                  <code>claude mcp add assertledger -- assertledger mcp --root .</code>
+                  <button type="button" class="btn btn--copy" data-copy="claude mcp add assertledger -- assertledger mcp --root .">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
                 </div>
               </div>
-            </article>
-          </div>
-        </div>
-      </section>
 
-      <!-- SECTION 4: WHY v3.1 PURE RUST -->
-      <section class="section" id="why" aria-labelledby="why-title">
-        <div class="wrap">
-          <div class="sec-head">
-            <span class="sec-eyebrow">🦀 <span data-i18n="why.eyebrow">Engine Architecture</span></span>
-            <h2 class="sec-title" id="why-title" data-i18n="why.title">Built in Pure Rust for speed and certainty.</h2>
-          </div>
+              <div class="spec-group">
+                <span class="spec-group__label" data-i18n="spec.mcpJsonLabel">Project-local .mcp.json</span>
+                <div class="spec-cmd">
+                  <code>assertledger setup . --client mcp-json --write</code>
+                  <button type="button" class="btn btn--copy" data-copy="assertledger setup . --client mcp-json --write">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
 
-          <div class="stats-grid">
-            <div class="stat-card">
-              <div class="stat-card__num">~7 ms</div>
-              <div class="stat-card__label" data-i18n="stat.speedTitle">25× faster warm CLI</div>
-              <p class="stat-card__desc" data-i18n="stat.speedDesc">Native binary with zero Node.js startup tax. Runs instant offline replays and doctor checks.</p>
-            </div>
-            <div class="stat-card">
-              <div class="stat-card__num">0 unsafe</div>
-              <div class="stat-card__label" data-i18n="stat.safeTitle">#![forbid(unsafe_code)]</div>
-              <p class="stat-card__desc" data-i18n="stat.safeDesc">Memory-safe across all 12 workspace crates with argv-only subprocess invocation (zero shell strings).</p>
-            </div>
-            <div class="stat-card">
-              <div class="stat-card__num">37 tools</div>
-              <div class="stat-card__label" data-i18n="stat.mcpTitle">Read-only MCP by default</div>
-              <p class="stat-card__desc" data-i18n="stat.mcpDesc">Safe out of the box for Claude Code, Cursor, VS Code, and Codex. Execution needs explicit opt-in.</p>
-            </div>
-            <div class="stat-card">
-              <div class="stat-card__num">100%</div>
-              <div class="stat-card__label" data-i18n="stat.offTitle">Offline deterministic replay</div>
-              <p class="stat-card__desc" data-i18n="stat.offDesc">Zero AI in the verdict loop, zero clock dependence, zero CDN in the standalone HTML Proof Explorer.</p>
-            </div>
-          </div>
+              <div class="spec-group">
+                <span class="spec-group__label" data-i18n="spec.viewLabel">Open a standalone Proof Explorer report</span>
+                <div class="spec-cmd">
+                  <code>assertledger view manifest.json --open</code>
+                  <button type="button" class="btn btn--copy" data-copy="assertledger view manifest.json --open">
+                    <span data-i18n="copy">Copy</span>
+                  </button>
+                </div>
+              </div>
 
-          <div class="limits-strip">
-            <div>
-              <strong data-i18n="limits.label">Honest boundaries:</strong>
-              <span data-i18n="limits.text">No LLM in the verdict loop · trusted-local is UNSANDBOXED (use --container-image for untrusted code) · Replay proves integrity, not producer identity.</span>
+              <p class="bounds-note" data-i18n-html="spec.bounds">
+                <strong>Explicit boundaries:</strong> No model sits in the verdict loop. Local execution under <code>trusted-local</code> is unsandboxed; pass <code>--container-image</code> for untrusted code. Replay proves integrity and decision consistency, not producer identity.
+              </p>
             </div>
-            <a class="btn btn--sm" href="https://github.com/hoklims/assertledger/blob/main/SECURITY.md" data-i18n="limits.link">Security Model ↗</a>
           </div>
         </div>
       </section>
@@ -364,16 +310,16 @@
 
     <footer class="footer">
       <div class="wrap footer__in">
-        <span class="brand">
-          <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span>AssertLedger</span>
-          <span class="ver-pill">v<span data-version>3.1.0</span> · MIT</span>
-        </span>
-        <nav class="footer__links" aria-label="Project links" data-i18n-attr="aria-label:foot.aria">
+        <div class="footer__specs">
+          <span>AssertLedger v<span data-version>3.1.0</span></span>
+          <span>~7 ms warm CLI</span>
+          <span>#![forbid(unsafe_code)]</span>
+          <span>MIT</span>
+        </div>
+        <nav class="footer__nav" aria-label="Project links" data-i18n-attr="aria-label:foot.aria">
           <a href="https://github.com/hoklims/assertledger">GitHub</a>
           <a href="https://github.com/hoklims/assertledger/releases" data-i18n="foot.releases">Releases</a>
           <a href="https://github.com/hoklims/assertledger/tree/main/docs" data-i18n="foot.docs">Docs</a>
-          <a href="https://github.com/hoklims/assertledger/blob/main/CHANGELOG.md" data-i18n="foot.changelog">Changelog</a>
           <a href="https://github.com/hoklims/assertledger/blob/main/SECURITY.md" data-i18n="foot.security">Security</a>
         </nav>
       </div>

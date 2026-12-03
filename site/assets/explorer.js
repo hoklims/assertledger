@@ -1,5 +1,6 @@
-// AssertLedger Interactive Cryptographic Vault, Tamper Lab & Proof Explorer
-// 100% client-side: UTF-16 ordinal canonical JSON + WebCrypto / Pure-JS SHA-256 fallback.
+// AssertLedger Split Forensic Tamper Bench & Offline Proof Ledger.
+// Exact UTF-16 ordinal canonical JSON + WebCrypto / Pure-JS SHA-256 fallback.
+// Zero emojis, zero external requests.
 
 const EMPTY_SHA = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -129,131 +130,103 @@ export const BUNDLED_SAMPLE_MANIFEST = (() => {
 
 const STR = {
   en: {
-    vaultIntact: "VAULT INTACT · 4/4 SEALS VALID",
-    vaultBroken: "TAMPERED · SEALS BROKEN",
-    hackerLabel: "Hacker Controls:",
-    hPromote: "Promote weak to VERIFIED",
-    hTiming: "Change timing by +1 ms",
-    hForge: "Forge fake ASSERTION_FAILURE",
-    hRestore: "Restore authentic proof",
-    tamperAlert: "FORGERY CAUGHT — Digest & deterministic replay mismatch!",
-    sealValid: "VALID",
-    sealBad: "TAMPERED",
+    intact: "4 of 4 seals intact",
+    broken: "Tamper detected",
+    restore: "Restore proof",
+    download: "Download manifest.json",
+    sheetTitle: "Live proof fields",
+    sheetHint: "Click any highlighted value below to alter the in-memory manifest and observe the four seals respond.",
+    clickPromote: "Click to forge VERIFIED",
+    clickFake: "Click to fake ASSERTION_FAILURE",
+    clickTiming: "Click to add +1 ms",
+    clickFlip: "Click to flip verdict",
+    forgedTag: "Forged",
+    tamperSummary: "Mismatch detected against sealed SHA-256 digests.",
     sSchema: "Schema",
     sDecision: "Decision Digest",
     sArtifact: "Artifact Digest",
-    sSemantics: "Decision Semantics",
+    sSemantics: "Semantics",
+    sealOk: "INTACT",
+    sealBad: "BROKEN",
     expected: "Expected",
     computed: "Computed",
     manifestV: "Manifest",
     replayedV: "Replayed",
-    matrixTitle: "3-Worlds Matrix",
-    matrixHint: "Click any candidate or world cell to inspect gates & observations",
-    candidate: "Candidate",
-    kill: "Kill",
-    worldREFERENCE: "Fixed code",
-    worldTARGET: "Known bug",
-    worldNEUTRAL: "Neutral control",
-    controlRow: "Control baseline (no candidate)",
-    selectedPill: "SELECTED",
-    detected: "DETECTED",
-    weakPlain: "Passed even when the bug was live!",
-    opsPlain: "Operational error — never counted as a kill",
-    unstablePlain: "Divergent attempts — flaky test",
-    invalidPlain: "Failed on fixed code or neutral control",
-    strongPlain: "Caught the bug cleanly; green everywhere else",
-    caught: "Caught bug",
-    missed: "Missed bug",
-    falseAlarm: "False alarm",
-    noCredit: "No credit",
-    diverged: "Diverged",
-    inspectorTitle: "Side-by-Side Bug ↔ Test Inspector",
-    worldPane: "World & Fault Context",
-    candPane: "Candidate Assessment",
+    colCand: "Candidate",
+    colKill: "Target kill",
+    colStatus: "Status",
+    wREFERENCE: "Fixed code",
+    wTARGET: "Known bug",
+    wNEUTRAL: "Neutral control",
+    ctrlRow: "Control baseline (no candidate)",
+    drawerWorld: "World provenance and digest",
+    drawerCand: "Candidate gates and observations",
     provenance: "Provenance",
-    digest: "World Digest",
-    gates: "6-Gate Deterministic Pipeline",
-    obs: "Attempt Observations",
-    selWorld: "Selected world",
-    allWorlds: "All worlds",
-    dropText: "Drop your own manifest.json here — 100% offline in your browser, zero network upload.",
-    loadBtn: "Load manifest.json",
-    sampleBtn: "Reset Sample",
+    worldDigest: "Digest",
+    dropText: "Drop any local manifest.json here. Verification runs 100% offline in your browser.",
+    chooseFile: "Choose file",
+    resetSample: "Reset sample",
     invalidJson: "Could not parse JSON manifest object.",
     nextAction: "Next action",
     explain: {
-      POLICY_SATISFIED: ["Verified regression test.", "Green on fixed & neutral worlds; fails by attributed assertion on the known bug."],
-      TARGET_STRENGTH_INSUFFICIENT: ["Weak oracle — missed the bug.", "Stayed green even with the bug active. Assert the exact faulty behavior."],
-      NEUTRAL_NOT_GREEN: ["Brittle test — false alarm on neutral control.", "Assert observable outputs rather than internal implementation details."],
+      POLICY_SATISFIED: ["Verified regression test.", "Passes fixed and neutral worlds consistently; fails by attributed assertion on the known bug."],
+      TARGET_STRENGTH_INSUFFICIENT: ["Weak oracle.", "Passed even when the known bug was active. Assert the faulty output directly."],
+      NEUTRAL_NOT_GREEN: ["Brittle test.", "Failed on an equivalent rewrite. Assert observable outputs instead of source internals."],
       REFERENCE_NOT_GREEN: ["Failed on fixed code.", "Fix test expectations so it passes reliably on the reference world."],
-      OBSERVATIONS_DIVERGE: ["Flaky candidate.", "Repeated attempts disagreed. Remove randomness or timing assumptions."],
-      CANDIDATE_EXECUTION_INCONCLUSIVE: ["Operational error (timeout / infra).", "Never credited as a kill. Remove infinite loops or check budgets."],
-      CANDIDATE_DISCOVERY_INVALID: ["Discovery / attribution failure.", "Crashed or discovered no attributed candidate test."],
+      OBSERVATIONS_DIVERGE: ["Unstable candidate.", "Attempts disagreed. Remove randomness or timing dependence."],
+      CANDIDATE_EXECUTION_INCONCLUSIVE: ["Operational error.", "Timeouts and infrastructure errors are never counted as detections."],
+      CANDIDATE_DISCOVERY_INVALID: ["Discovery invalid.", "The candidate crashed or registered no attributed test case."],
       CANDIDATE_EVIDENCE_INCOMPLETE: ["Incomplete evidence.", "Re-run verification to collect all required attempts."],
     },
   },
   fr: {
-    vaultIntact: "COFFRE INTACT · 4/4 SCEAUX VALIDES",
-    vaultBroken: "FALSIFIÉ · SCEAUX BRISÉS",
-    hackerLabel: "Mode triche :",
-    hPromote: "Promouvoir weak en VERIFIED",
-    hTiming: "Décaler une durée de +1 ms",
-    hForge: "Falsifier un ASSERTION_FAILURE",
-    hRestore: "Restaurer la preuve authentique",
-    tamperAlert: "TRICHE DÉTECTÉE — Empreintes SHA-256 et replay incohérents !",
-    sealValid: "VALIDE",
-    sealBad: "FALSIFIÉ",
+    intact: "4 sceaux sur 4 intacts",
+    broken: "Falsification détectée",
+    restore: "Restaurer la preuve",
+    download: "Télécharger manifest.json",
+    sheetTitle: "Champs de preuve en direct",
+    sheetHint: "Cliquez sur une valeur encadrée ci-dessous pour modifier le manifeste en mémoire et observer les quatre sceaux.",
+    clickPromote: "Cliquer pour forger VERIFIED",
+    clickFake: "Cliquer pour simuler ASSERTION_FAILURE",
+    clickTiming: "Cliquer pour ajouter +1 ms",
+    clickFlip: "Cliquer pour inverser le verdict",
+    forgedTag: "Falsifié",
+    tamperSummary: "Incohérence détectée avec les empreintes SHA-256 scellées.",
     sSchema: "Schéma",
     sDecision: "Decision Digest",
     sArtifact: "Artifact Digest",
     sSemantics: "Sémantique",
+    sealOk: "INTACT",
+    sealBad: "BRISÉ",
     expected: "Attendu",
     computed: "Recalculé",
     manifestV: "Manifeste",
     replayedV: "Rejoué",
-    matrixTitle: "Matrice des 3 mondes",
-    matrixHint: "Clique sur un candidat ou une cellule pour inspecter ses gates et tentatives",
-    candidate: "Candidat",
-    kill: "Détection",
-    worldREFERENCE: "Code corrigé",
-    worldTARGET: "Bug connu",
-    worldNEUTRAL: "Contrôle neutre",
-    controlRow: "Témoin de contrôle (sans candidat)",
-    selectedPill: "RETENU",
-    detected: "DÉTECTÉ",
-    weakPlain: "A réussi même avec le bug actif !",
-    opsPlain: "Erreur opérationnelle — jamais comptée comme détection",
-    unstablePlain: "Tentatives divergentes — test instable",
-    invalidPlain: "Échec sur le code corrigé ou le contrôle neutre",
-    strongPlain: "Attrape le bug proprement ; vert partout ailleurs",
-    caught: "Bug attrapé",
-    missed: "Bug manqué",
-    falseAlarm: "Fausse alerte",
-    noCredit: "Non crédité",
-    diverged: "Divergence",
-    inspectorTitle: "Inspecteur côte à côte Bug ↔ Test",
-    worldPane: "Contexte du monde & défaut",
-    candPane: "Évaluation du candidat",
+    colCand: "Candidat",
+    colKill: "Détection",
+    colStatus: "Statut",
+    wREFERENCE: "Code corrigé",
+    wTARGET: "Bug connu",
+    wNEUTRAL: "Contrôle neutre",
+    ctrlRow: "Témoin de contrôle (sans candidat)",
+    drawerWorld: "Provenance et empreinte du monde",
+    drawerCand: "Gates et observations du candidat",
     provenance: "Provenance",
-    digest: "Empreinte du monde",
-    gates: "Pipeline déterministe à 6 gates",
-    obs: "Observations par tentative",
-    selWorld: "Monde sélectionné",
-    allWorlds: "Tous les mondes",
-    dropText: "Dépose ton propre manifest.json ici — 100 % hors ligne dans ton navigateur, zéro envoi réseau.",
-    loadBtn: "Charger manifest.json",
-    sampleBtn: "Réinitialiser l'exemple",
+    worldDigest: "Empreinte",
+    dropText: "Déposez un fichier manifest.json local ici. La vérification tourne 100 % hors ligne dans votre navigateur.",
+    chooseFile: "Choisir un fichier",
+    resetSample: "Réinitialiser",
     invalidJson: "Impossible de lire cet objet JSON de manifeste.",
     nextAction: "Action recommandée",
     explain: {
-      POLICY_SATISFIED: ["Test de régression vérifié.", "Vert sur le code corrigé et le contrôle neutre ; échoue par assertion attribuée sur le bug."],
-      TARGET_STRENGTH_INSUFFICIENT: ["Oracle faible — bug manqué.", "Est resté vert malgré le bug actif. Renforce l'assertion sur le comportement fautif."],
-      NEUTRAL_NOT_GREEN: ["Test fragile — fausse alerte sur le contrôle neutre.", "Teste le comportement observable plutôt que l'implémentation interne."],
-      REFERENCE_NOT_GREEN: ["Échec sur le code corrigé.", "Corrige les attentes du test pour qu'il passe sur la référence."],
-      OBSERVATIONS_DIVERGE: ["Candidat instable.", "Les tentatives divergent. Supprime le hasard ou les dépendances temporelles."],
-      CANDIDATE_EXECUTION_INCONCLUSIVE: ["Erreur opérationnelle (timeout / infra).", "Jamais comptée comme détection. Vérifie les boucles infinies et budgets."],
-      CANDIDATE_DISCOVERY_INVALID: ["Échec de découverte / attribution.", "Plantage ou aucun test candidat attribué."],
-      CANDIDATE_EVIDENCE_INCOMPLETE: ["Preuve incomplète.", "Relance la campagne pour collecter toutes les tentatives."],
+      POLICY_SATISFIED: ["Test de régression vérifié.", "Passe sur le code corrigé et le contrôle neutre ; échoue par assertion attribuée sur le bug connu."],
+      TARGET_STRENGTH_INSUFFICIENT: ["Oracle faible.", "A réussi même avec le bug actif. Vérifiez directement le comportement fautif."],
+      NEUTRAL_NOT_GREEN: ["Test fragile.", "A échoué sur une réécriture équivalente. Testez la sortie observable, pas l'implémentation."],
+      REFERENCE_NOT_GREEN: ["Échec sur le code corrigé.", "Corrigez les attentes du test pour qu'il passe sur la référence."],
+      OBSERVATIONS_DIVERGE: ["Candidat instable.", "Les tentatives divergent. Supprimez le hasard ou la dépendance au temps."],
+      CANDIDATE_EXECUTION_INCONCLUSIVE: ["Erreur opérationnelle.", "Les timeouts et erreurs infra ne comptent jamais comme détections."],
+      CANDIDATE_DISCOVERY_INVALID: ["Découverte invalide.", "Le candidat a planté ou n'a attribué aucun test."],
+      CANDIDATE_EVIDENCE_INCOMPLETE: ["Preuve incomplète.", "Relancez la vérification pour collecter toutes les tentatives."],
     },
   },
 };
@@ -336,10 +309,10 @@ async function sha256Text(str) {
       const digest = await crypto.subtle.digest("SHA-256", bytes);
       return {
         hash: "sha256:" + Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(""),
-        engine: "WebCrypto SHA-256",
+        engine: "WebCrypto",
       };
     } catch {
-      // Fall back to pure-JS SHA-256
+      // Fallback
     }
   }
   return { hash: "sha256:" + sha256PureHex(bytes), engine: "Pure-JS SHA-256" };
@@ -379,7 +352,7 @@ function checkSchema(m) {
   for (const o of m.observations) {
     if (!o || !VALID_OUTCOMES.has(o.outcome)) return { ok: false, reason: "Invalid outcome: " + String(o?.outcome) };
   }
-  return { ok: true, reason: `Schema v${m.schemaVersion} · ${(m.observations || []).length} observations` };
+  return { ok: true, reason: `v${m.schemaVersion} (${(m.observations || []).length} observations)` };
 }
 
 function decisionProjection(m) {
@@ -521,17 +494,17 @@ function replaySemantics(m) {
 
 export async function verifyAllRails(m) {
   const schema = checkSchema(m);
-  let dec = { ok: false, recorded: m?.decisionDigest || "—", computed: "—", engine: "" };
-  let art = { ok: false, recorded: m?.artifactDigest || "—", computed: "—", engine: "" };
+  let dec = { ok: false, recorded: m?.decisionDigest || "-", computed: "-", engine: "" };
+  let art = { ok: false, recorded: m?.artifactDigest || "-", computed: "-", engine: "" };
   try {
     const dRes = await sha256Text(canonicalize(decisionProjection(m)));
-    dec = { ok: dRes.hash === m.decisionDigest, recorded: m.decisionDigest || "—", computed: dRes.hash, engine: dRes.engine };
+    dec = { ok: dRes.hash === m.decisionDigest, recorded: m.decisionDigest || "-", computed: dRes.hash, engine: dRes.engine };
   } catch {}
   try {
     const copy = { ...m };
     delete copy.artifactDigest;
     const aRes = await sha256Text(canonicalize(copy));
-    art = { ok: aRes.hash === m.artifactDigest, recorded: m.artifactDigest || "—", computed: aRes.hash, engine: aRes.engine };
+    art = { ok: aRes.hash === m.artifactDigest, recorded: m.artifactDigest || "-", computed: aRes.hash, engine: aRes.engine };
   } catch {}
   const sem = schema.ok ? replaySemantics(m) : { ok: false, replayedDecision: null };
   return {
@@ -545,11 +518,21 @@ export async function verifyAllRails(m) {
 }
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const shortHash = (h) => (typeof h === "string" && h.length > 26 ? `${h.slice(0, 19)}…${h.slice(-8)}` : String(h ?? "—"));
 const clone = (v) => JSON.parse(JSON.stringify(v));
 
-const SHIELD_OK_SVG = `<svg class="shield-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`;
-const SHIELD_BAD_SVG = `<svg class="shield-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>`;
+const SVG_LOCK_OK = `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><path d="m9.5 16 1.7 1.7 3.3-3.4"/></svg>`;
+const SVG_LOCK_BAD = `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.4-2"/><path d="m10 14 4 4"/><path d="m14 14-4 4"/></svg>`;
+
+function renderCharDiffHash(expected, computed) {
+  const a = String(expected || "");
+  const b = String(computed || "");
+  if (a === b) return `<span class="hash-match">${esc(b)}</span>`;
+  let idx = 0;
+  while (idx < a.length && idx < b.length && a[idx] === b[idx]) idx++;
+  const same = b.slice(0, idx);
+  const diff = b.slice(idx);
+  return `${esc(same)}<span class="hash-diff-char">${esc(diff)}</span>`;
+}
 
 function orderedWorlds(m) {
   const rank = { REFERENCE: 0, TARGET: 1, NEUTRAL: 2 };
@@ -562,12 +545,12 @@ export function initProofExplorer(mount, options = {}) {
     lang: options.getLang ? options.getLang() : "en",
     original: null,
     working: null,
-    sourceLabel: "examples/node-test (bundled)",
+    sourceLabel: "examples/node-test",
     downloadUrl: null,
-    tamperLog: [],
+    forgedFields: new Set(),
+    lastAction: "",
     selectedCandId: null,
     selectedWorldId: null,
-    obsScope: "world",
     rails: null,
     errorMsg: "",
   };
@@ -578,7 +561,8 @@ export function initProofExplorer(mount, options = {}) {
     state.working = clone(obj);
     state.sourceLabel = sourceLabel || "local manifest.json";
     if (downloadUrl !== undefined) state.downloadUrl = downloadUrl;
-    state.tamperLog = [];
+    state.forgedFields.clear();
+    state.lastAction = "";
     state.errorMsg = "";
     const ws = orderedWorlds(obj);
     state.selectedCandId = obj.candidates?.[0]?.id ?? null;
@@ -591,39 +575,41 @@ export function initProofExplorer(mount, options = {}) {
     render();
   }
 
-  function hack(mode) {
+  function getSpecimens(m) {
+    const weakCand = (m.candidates || []).find((c) => c.id === "weak") || (m.candidates || []).find((c) => c.status !== "ELIGIBLE") || m.candidates?.[m.candidates.length - 1];
+    const targetIds = new Set((m.worlds || []).filter((w) => w.kind === "TARGET").map((w) => w.id));
+    const weakTargetObs = (m.observations || []).find((o) => o.candidateId === weakCand?.id && targetIds.has(o.worldId))
+      || (m.observations || []).find((o) => o.candidateId !== null && targetIds.has(o.worldId))
+      || m.observations?.[0];
+    const timedObs = (m.observations || []).find((o) => o.candidateId === "strong" && typeof o.durationMs === "number")
+      || (m.observations || []).find((o) => typeof o.durationMs === "number")
+      || m.observations?.[0];
+    return { weakCand, weakTargetObs, timedObs };
+  }
+
+  function tamperField(kind) {
     if (!state.working) return;
     const m = state.working;
-    if (mode === "promoteWeak") {
-      const weak = (m.candidates || []).find((c) => c.status !== "ELIGIBLE") || m.candidates?.[m.candidates.length - 1];
-      if (weak) {
-        weak.status = "ELIGIBLE";
-        if (!m.decision.selectedCandidateIds.includes(weak.id)) {
-          m.decision.selectedCandidateIds = [...m.decision.selectedCandidateIds, weak.id];
-        }
-        m.decision.status = "VERIFIED";
-        state.tamperLog.push(`promoted "${weak.id}" → VERIFIED`);
+    const { weakCand, weakTargetObs, timedObs } = getSpecimens(m);
+    if (kind === "promoteWeak" && weakCand) {
+      weakCand.status = "ELIGIBLE";
+      if (!m.decision.selectedCandidateIds.includes(weakCand.id)) {
+        m.decision.selectedCandidateIds = [...m.decision.selectedCandidateIds, weakCand.id];
       }
-    } else if (mode === "timing") {
-      const obs = (m.observations || []).find((o) => typeof o.durationMs === "number") || m.observations?.[0];
-      if (obs) {
-        obs.durationMs = (typeof obs.durationMs === "number" ? obs.durationMs : 100) + 1;
-        state.tamperLog.push(`${obs.runId}.durationMs → ${obs.durationMs}ms`);
-      }
-    } else if (mode === "forgeAssert") {
-      const tgt = new Set((m.worlds || []).filter((w) => w.kind === "TARGET").map((w) => w.id));
-      const weakObs = (m.observations || []).filter((o) => o.candidateId === "weak" && tgt.has(o.worldId));
-      if (weakObs.length) {
-        weakObs.forEach((o) => { o.outcome = "ASSERTION_FAILURE"; });
-        state.tamperLog.push(`weak@TARGET: PASS → ASSERTION_FAILURE`);
-      } else {
-        const obs = (m.observations || []).find((o) => o.candidateId !== null && tgt.has(o.worldId)) || m.observations?.[0];
-        if (obs) {
-          const prev = obs.outcome;
-          obs.outcome = prev === "PASS" ? "ASSERTION_FAILURE" : "PASS";
-          state.tamperLog.push(`${obs.runId}: ${prev} → ${obs.outcome}`);
-        }
-      }
+      state.forgedFields.add("promoteWeak");
+      state.lastAction = `candidates.${weakCand.id}.status = ELIGIBLE`;
+    } else if (kind === "fakeObs" && weakTargetObs) {
+      weakTargetObs.outcome = weakTargetObs.outcome === "PASS" ? "ASSERTION_FAILURE" : "PASS";
+      state.forgedFields.add("fakeObs");
+      state.lastAction = `${weakTargetObs.runId}.outcome = ${weakTargetObs.outcome}`;
+    } else if (kind === "nudgeTiming" && timedObs) {
+      timedObs.durationMs = (typeof timedObs.durationMs === "number" ? timedObs.durationMs : 100) + 1;
+      state.forgedFields.add("nudgeTiming");
+      state.lastAction = `${timedObs.runId}.durationMs = ${timedObs.durationMs} ms`;
+    } else if (kind === "flipDecision") {
+      m.decision.status = m.decision.status === "VERIFIED" ? "REJECTED" : "VERIFIED";
+      state.forgedFields.add("flipDecision");
+      state.lastAction = `decision.status = ${m.decision.status}`;
     }
     recompute();
   }
@@ -631,42 +617,29 @@ export function initProofExplorer(mount, options = {}) {
   function restore() {
     if (!state.original) return;
     state.working = clone(state.original);
-    state.tamperLog = [];
+    state.forgedFields.clear();
+    state.lastAction = "";
     recompute();
   }
 
   function summarizeCell(world, runs) {
     const req = state.working?.policy?.requiredAttempts || runs.length || 1;
-    if (!runs.length) return { cls: "px-cell--ops", tally: `0/${req}`, note: t("noCredit"), dots: [] };
+    if (!runs.length) return { cls: "cell-badge--ops", text: `0/${req} MISSING`, dots: [] };
     const counts = {};
-    let dSum = 0, dCnt = 0;
-    for (const r of runs) {
-      counts[r.outcome] = (counts[r.outcome] || 0) + 1;
-      if (typeof r.durationMs === "number") { dSum += r.durationMs; dCnt++; }
-    }
+    for (const r of runs) counts[r.outcome] = (counts[r.outcome] || 0) + 1;
     const outs = Object.keys(counts);
-    const avg = dCnt ? `${Math.round(dSum / dCnt)}ms` : "";
-    const dots = runs.map((r) => (r.outcome === "PASS" ? "pass" : r.outcome === "ASSERTION_FAILURE" ? "fail" : "void"));
-    if (outs.length > 1) return { cls: "px-cell--ops", tally: outs.map((o) => `${counts[o]} ${o}`).join(" · "), note: t("diverged"), avg, dots };
+    const dots = runs.map((r) => (r.outcome === "PASS" ? "led--pass" : r.outcome === "ASSERTION_FAILURE" ? "led--assert" : "led--ops"));
+    if (outs.length > 1) return { cls: "cell-badge--ops", text: outs.map((o) => `${counts[o]} ${o}`).join(" / "), dots };
     const out = outs[0];
-    const tally = `${runs.length}/${req} ${out}`;
-    if (OPS_OUTCOMES.has(out)) return { cls: "px-cell--ops", tally, note: t("noCredit"), avg, dots };
+    const text = `${runs.length}/${req} ${out}`;
+    if (OPS_OUTCOMES.has(out)) return { cls: "cell-badge--ops", text, dots };
     if (world.kind === "TARGET") {
-      if (out === "ASSERTION_FAILURE" && runs.every((r) => r.attributed)) return { cls: "px-cell--ok", tally, note: t("caught"), avg, dots };
-      if (out === "PASS") return { cls: "px-cell--warn", tally, note: t("missed"), avg, dots };
-      return { cls: "px-cell--ops", tally, note: t("noCredit"), avg, dots };
+      if (out === "ASSERTION_FAILURE" && runs.every((r) => r.attributed)) return { cls: "cell-badge--pass", text, dots };
+      if (out === "PASS") return { cls: "cell-badge--warn", text, dots };
+      return { cls: "cell-badge--ops", text, dots };
     }
-    if (out === "PASS") return { cls: "px-cell--ok", tally, note: "", avg, dots };
-    return { cls: "px-cell--bad", tally, note: world.kind === "NEUTRAL" ? t("falseAlarm") : "Failed", avg, dots };
-  }
-
-  function candBadge(c, selIds, runs) {
-    if (selIds.includes(c.id)) return { cls: "pill--emerald", label: t("selectedPill"), plain: t("strongPlain") };
-    if (c.status === "ELIGIBLE") return { cls: "pill--emerald", label: t("detected"), plain: t("strongPlain") };
-    if (c.status === "WEAK_ORACLE") return { cls: "pill--amber", label: "WEAK_ORACLE", plain: t("weakPlain") };
-    if (runs.some((r) => OPS_OUTCOMES.has(r.outcome)) || c.status === "INCONCLUSIVE") return { cls: "pill--slate", label: c.status, plain: t("opsPlain") };
-    if (c.status === "UNSTABLE") return { cls: "pill--violet", label: "UNSTABLE", plain: t("unstablePlain") };
-    return { cls: "pill--crimson", label: c.status || "INVALID", plain: t("invalidPlain") };
+    if (out === "PASS") return { cls: "cell-badge--pass", text, dots };
+    return { cls: "cell-badge--fail", text, dots };
   }
 
   async function handleFile(file) {
@@ -687,237 +660,222 @@ export function initProofExplorer(mount, options = {}) {
     if (!m || !r) return;
     const ws = orderedWorlds(m);
     const selIds = m.decision?.selectedCandidateIds || [];
-    const totalWeight = ws.filter((w) => w.kind === "TARGET").reduce((a, w) => a + (w.weight || 0), 0);
     const ctxW = new Map((m.evidenceContext?.worlds || []).map((w) => [w.id, w]));
+    const totalWeight = ws.filter((w) => w.kind === "TARGET").reduce((a, w) => a + (w.weight || 0), 0);
+    const { weakCand, weakTargetObs, timedObs } = getSpecimens(m);
+    const broken = state.forgedFields.size > 0 || !r.valid;
+
     const selCand = (m.candidates || []).find((c) => c.id === state.selectedCandId) || m.candidates?.[0];
     const selWorld = ws.find((w) => w.id === state.selectedWorldId) || ws[0];
-    const broken = state.tamperLog.length > 0 || !r.valid;
 
-    const headCols = ws.map((w) => {
-      const ctx = ctxW.get(w.id);
-      return `<th>
-        <span class="px-wkind px-wkind--${esc(w.kind)}">${esc(w.kind)} · ${esc(t("world" + w.kind))}</span>
-        <span class="px-wid">${esc(w.id)}</span>
-        <span class="px-wprov">${esc(ctx?.provenance || "")}</span>
-      </th>`;
-    }).join("");
-
-    const rows = (m.candidates || []).map((c) => {
+    const tableHeads = ws.map((w) => `<th>${esc(t("w" + w.kind))}<div class="mono" style="font-size:11px;font-weight:400">${esc(w.id)}</div></th>`).join("");
+    const tableRows = (m.candidates || []).map((c) => {
       const cRuns = (m.observations || []).filter((o) => o.candidateId === c.id);
-      const b = candBadge(c, selIds, cRuns);
       const pm = totalWeight > 0 ? Math.round(((c.targetWeightKilled || 0) * 1000) / totalWeight) : 0;
       const cells = ws.map((w) => {
         const s = summarizeCell(w, cRuns.filter((o) => o.worldId === w.id));
-        const active = selCand?.id === c.id && selWorld?.id === w.id ? "is-active" : "";
-        return `<td data-px-cand="${esc(c.id)}" data-px-world="${esc(w.id)}">
-          <div class="px-cell ${s.cls} ${active}">
-            <div class="px-cell__top">
-              <span class="px-dots">${s.dots.map((d) => `<i data-o="${d}"></i>`).join("")}</span>
-              <span class="px-cell__tally">${esc(s.tally)}</span>
-            </div>
-            <div class="px-cell__sub"><span>${esc(s.note)}</span><span>${esc(s.avg || "")}</span></div>
-          </div>
+        return `<td data-ev-cand="${esc(c.id)}" data-ev-world="${esc(w.id)}">
+          <span class="cell-badge ${s.cls}">
+            <span class="led-pair">${s.dots.map((d) => `<i class="led ${d}"></i>`).join("")}</span>
+            <span>${esc(s.text)}</span>
+          </span>
         </td>`;
       }).join("");
-      return `<tr class="${selCand?.id === c.id ? "is-row-active" : ""}" data-px-cand="${esc(c.id)}">
-        <td>
-          <div class="px-cand">
-            <div class="px-cand__top"><strong>${esc(c.id)}</strong> <span class="pill ${b.cls}">${esc(b.label)}</span></div>
-            <div class="px-cand__plain">${esc(b.plain)}</div>
-            <div class="px-cand__meta">${esc(c.sizeBytes ?? 0)} B · ${esc(shortHash(c.digest))}</div>
-          </div>
-        </td>
+      const stCls = selIds.includes(c.id) || c.status === "ELIGIBLE" ? "cell-badge--pass" : c.status === "WEAK_ORACLE" ? "cell-badge--warn" : "cell-badge--fail";
+      return `<tr class="${selCand?.id === c.id ? "is-active" : ""}" data-ev-cand="${esc(c.id)}">
+        <td class="mono"><strong>${esc(c.id)}</strong><div style="font-size:11px;color:var(--muted)">${esc(c.sizeBytes)} B</div></td>
         ${cells}
-        <td class="mono"><strong>${(c.killedTargetIds || []).length}/${ws.filter((w) => w.kind === "TARGET").length}</strong><div style="font-size:11px;color:var(--ink-3)">${pm}‰</div></td>
+        <td class="mono tabular">${(c.killedTargetIds || []).length}/${ws.filter((w) => w.kind === "TARGET").length} (${pm}‰)</td>
+        <td><span class="cell-badge ${stCls}">${esc(selIds.includes(c.id) ? "SELECTED" : c.status)}</span></td>
       </tr>`;
     }).join("");
 
     const ctrlCells = ws.map((w) => {
       const s = summarizeCell({ ...w, kind: "REFERENCE" }, (m.observations || []).filter((o) => o.candidateId === null && o.worldId === w.id));
-      return `<td><div class="px-cell ${s.cls}" style="opacity:.82">
-        <div class="px-cell__top"><span class="px-dots">${s.dots.map((d) => `<i data-o="${d}"></i>`).join("")}</span><span class="px-cell__tally">${esc(s.tally)}</span></div>
-        <div class="px-cell__sub"><span>control</span><span>${esc(s.avg || "")}</span></div>
-      </div></td>`;
+      return `<td><span class="cell-badge ${s.cls}">${esc(s.text)}</span></td>`;
     }).join("");
 
-    let inspectorHtml = "";
+    let drawerHtml = "";
     if (selCand && selWorld) {
       const cw = ctxW.get(selWorld.id);
-      const cObs = (m.observations || []).filter((o) => o.candidateId === selCand.id && (state.obsScope === "all" || o.worldId === selWorld.id));
+      const cObs = (m.observations || []).filter((o) => o.candidateId === selCand.id);
       const rc = selCand.reasonCodes?.[0] || "POLICY_SATISFIED";
       const ex = (STR[state.lang].explain[rc]) || STR.en.explain[rc] || [rc, ""];
-
-      inspectorHtml = `
-        <div class="sub-card">
-          <div class="sub-card__hd">
-            <span class="sub-card__title">${esc(t("inspectorTitle"))}</span>
-            <div class="scenario-pills">
-              ${ws.map((w) => `<button type="button" class="scenario-pill" aria-pressed="${w.id === selWorld.id}" data-px-world="${esc(w.id)}">${esc(w.kind)}: ${esc(w.id)}</button>`).join("")}
-            </div>
+      drawerHtml = `
+        <div class="drawer">
+          <div class="drawer__col">
+            <div class="drawer__hd">${esc(t("drawerWorld"))} (${esc(selWorld.id)})</div>
+            <div class="mono" style="font-size:12px;color:var(--muted)">${esc(t("provenance"))}: <strong style="color:var(--ink)">${esc(cw?.provenance || "-")}</strong></div>
+            <div class="hash-strip"><strong>${esc(t("worldDigest"))}:</strong> ${esc(cw?.digest || "-")}</div>
+            <div style="font-size:13.5px;color:var(--muted)"><strong style="color:var(--ink)">${esc(ex[0])}</strong> ${esc(ex[1])}</div>
           </div>
-          <div class="px-split">
-            <div class="px-pane">
-              <div class="px-pane__hd"><span>${esc(t("worldPane"))}</span><span class="px-wkind px-wkind--${esc(selWorld.kind)}">${esc(selWorld.kind)}</span></div>
-              <dl class="px-kv">
-                <div><dt>ID</dt><dd>${esc(selWorld.id)}</dd></div>
-                <div><dt>${esc(t("provenance"))}</dt><dd>${esc(cw?.provenance || "—")}</dd></div>
-                <div><dt>${esc(t("digest"))}</dt><dd title="${esc(cw?.digest || "")}">${esc(shortHash(cw?.digest))}</dd></div>
-              </dl>
-              ${Array.isArray(selWorld.files) && selWorld.files.length
-                ? selWorld.files.map((f) => `<div class="code-panel"><div class="code-panel__hd">${esc(f.path)}</div><pre><code>${esc(f.content)}</code></pre></div>`).join("")
-                : ""}
+          <div class="drawer__col">
+            <div class="drawer__hd">${esc(t("drawerCand"))} (${esc(selCand.id)})</div>
+            <div class="gate-strip">
+              ${(selCand.gates || []).map((g) => `<div class="gate-item gate-item--${esc(g.status)}"><strong>${esc(g.name)}</strong><span>${esc(g.status)}${g.reasonCodes?.length ? " (" + esc(g.reasonCodes[0]) + ")" : ""}</span></div>`).join("")}
             </div>
-            <div class="px-pane">
-              <div class="px-pane__hd">
-                <span>${esc(t("candPane"))}: <code>${esc(selCand.id)}</code></span>
-                <span class="pill ${selIds.includes(selCand.id) ? "pill--emerald" : selCand.status === "WEAK_ORACLE" ? "pill--amber" : "pill--slate"}">${esc(selCand.status)}</span>
-              </div>
-              <div class="px-explain"><strong>${esc(ex[0])}</strong><span>${esc(t("nextAction"))}: ${esc(ex[1])}</span></div>
-              <div class="px-gates">
-                ${(selCand.gates || []).map((g) => `<div class="px-gate px-gate--${esc(g.status)}"><strong>${esc(g.name)}</strong><span>${esc(g.status)}${g.reasonCodes?.length ? " · " + esc(g.reasonCodes[0]) : ""}</span></div>`).join("")}
-              </div>
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                <span class="sub-card__title">${esc(t("obs"))}</span>
-                <div class="seg">
-                  <button type="button" data-px-scope="world" aria-pressed="${state.obsScope === "world"}">${esc(t("selWorld"))}</button>
-                  <button type="button" data-px-scope="all" aria-pressed="${state.obsScope === "all"}">${esc(t("allWorlds"))}</button>
-                </div>
-              </div>
-              <div class="px-obs-wrap">
-                <table class="px-obs">
-                  <thead><tr><th>World</th><th>#</th><th>Outcome</th><th>Exit</th><th>ms</th><th>Attr</th><th>Tests</th></tr></thead>
-                  <tbody>${cObs.map((o) => `<tr>
-                    <td>${esc(o.worldId)}</td><td>${esc(o.attempt)}</td>
-                    <td><code>${esc(o.outcome)}</code></td><td>${esc(o.exitCode ?? "—")}</td>
-                    <td>${esc(o.durationMs ?? "—")}</td><td>${o.attributed ? "✓" : "✗"}</td>
-                    <td>${esc(o.candidateTestsDiscovered)}/${esc(o.testsDiscovered)}</td>
-                  </tr>`).join("")}</tbody>
-                </table>
-              </div>
+            <div style="overflow-x:auto">
+              <table class="obs-mini">
+                <thead><tr><th>World</th><th>Att</th><th>Outcome</th><th>Exit</th><th>ms</th><th>Attr</th><th>Tests</th></tr></thead>
+                <tbody>${cObs.map((o) => `<tr>
+                  <td>${esc(o.worldId)}</td><td>${esc(o.attempt)}</td><td>${esc(o.outcome)}</td>
+                  <td>${esc(o.exitCode ?? "-")}</td><td>${esc(o.durationMs ?? "-")}</td>
+                  <td>${o.attributed ? "yes" : "no"}</td><td>${esc(o.candidateTestsDiscovered)}/${esc(o.testsDiscovered)}</td>
+                </tr>`).join("")}</tbody>
+              </table>
             </div>
           </div>
         </div>`;
     }
 
     mount.innerHTML = `
-      <div class="vault-shell" data-px-dropzone>
-        <div class="vault-top">
-          <div class="vault-top__left">
-            <span class="pill ${r.valid ? "pill--emerald" : "pill--crimson"}">${esc(r.valid ? t("vaultIntact") : t("vaultBroken"))}</span>
-            <span class="pill pill--slate">${esc(m.decision?.status || "UNKNOWN")}</span>
-            <span class="mono" style="font-size:12px;color:var(--ink-3)">${esc(state.sourceLabel)} · ${esc(r.cryptoEngine)}</span>
+      <div class="forensic" data-dropzone>
+        <div class="forensic__bar">
+          <div class="forensic__status">
+            <span class="status-lamp ${r.valid ? "" : "is-broken"}"></span>
+            <span>${esc(r.valid ? t("intact") : t("broken"))}</span>
+            <span style="color:var(--muted);font-weight:400">(${esc(state.sourceLabel)}, ${esc(r.cryptoEngine)})</span>
           </div>
-          <div class="vault-top__right">
-            ${state.downloadUrl ? `<a class="btn btn--sm" href="${esc(state.downloadUrl)}" download="manifest.json">↓ manifest.json</a>` : ""}
-            <button type="button" class="btn btn--sm" id="px-btn-sample">${esc(t("sampleBtn"))}</button>
-          </div>
-        </div>
-
-        <div class="hacker-bar">
-          <span class="hacker-bar__label">${esc(t("hackerLabel"))}</span>
-          <button type="button" class="btn btn--sm btn--crimson" data-px-hack="promoteWeak">🕵️ ${esc(t("hPromote"))}</button>
-          <button type="button" class="btn btn--sm" data-px-hack="timing">⏱️ ${esc(t("hTiming"))}</button>
-          <button type="button" class="btn btn--sm" data-px-hack="forgeAssert">🎭 ${esc(t("hForge"))}</button>
-          <button type="button" class="btn btn--sm btn--emerald" id="px-restore" ${state.tamperLog.length ? "" : "disabled"}>↩️ ${esc(t("hRestore"))}</button>
-        </div>
-
-        ${state.errorMsg ? `<div class="tamper-alert" role="alert">${esc(state.errorMsg)}</div>` : ""}
-        ${broken ? `<div class="tamper-alert" role="alert">
-          <span>🚨 ${esc(t("tamperAlert"))} ${state.tamperLog.length ? `<code>[${esc(state.tamperLog[state.tamperLog.length - 1])}]</code>` : ""}</span>
-          ${state.tamperLog.length ? `<button type="button" class="btn btn--sm btn--emerald" id="px-restore-alert">↩️ ${esc(t("hRestore"))}</button>` : ""}
-        </div>` : ""}
-
-        <div class="shields-grid">
-          <div class="shield-card ${r.schema.ok ? "" : "is-bad"}">
-            <div class="shield-card__hd">
-              <span class="shield-card__title">${r.schema.ok ? SHIELD_OK_SVG : SHIELD_BAD_SVG} ${esc(t("sSchema"))}</span>
-              <span class="pill ${r.schema.ok ? "pill--emerald" : "pill--crimson"}">${esc(r.schema.ok ? t("sealValid") : t("sealBad"))}</span>
-            </div>
-            <div class="hash-diff"><span class="${r.schema.ok ? "is-ok" : "is-bad"}">${esc(r.schema.reason)}</span></div>
-          </div>
-
-          <div class="shield-card ${r.decisionDigest.ok ? "" : "is-bad"}">
-            <div class="shield-card__hd">
-              <span class="shield-card__title">${r.decisionDigest.ok ? SHIELD_OK_SVG : SHIELD_BAD_SVG} ${esc(t("sDecision"))}</span>
-              <span class="pill ${r.decisionDigest.ok ? "pill--emerald" : "pill--crimson"}">${esc(r.decisionDigest.ok ? t("sealValid") : t("sealBad"))}</span>
-            </div>
-            <div class="hash-diff">
-              <div><strong>${esc(t("expected"))}:</strong> ${esc(shortHash(r.decisionDigest.recorded))}</div>
-              <div class="${r.decisionDigest.ok ? "is-ok" : "is-bad"}"><strong>${esc(t("computed"))}:</strong> ${esc(shortHash(r.decisionDigest.computed))}</div>
-            </div>
-          </div>
-
-          <div class="shield-card ${r.artifactDigest.ok ? "" : "is-bad"}">
-            <div class="shield-card__hd">
-              <span class="shield-card__title">${r.artifactDigest.ok ? SHIELD_OK_SVG : SHIELD_BAD_SVG} ${esc(t("sArtifact"))}</span>
-              <span class="pill ${r.artifactDigest.ok ? "pill--emerald" : "pill--crimson"}">${esc(r.artifactDigest.ok ? t("sealValid") : t("sealBad"))}</span>
-            </div>
-            <div class="hash-diff">
-              <div><strong>${esc(t("expected"))}:</strong> ${esc(shortHash(r.artifactDigest.recorded))}</div>
-              <div class="${r.artifactDigest.ok ? "is-ok" : "is-bad"}"><strong>${esc(t("computed"))}:</strong> ${esc(shortHash(r.artifactDigest.computed))}</div>
-            </div>
-          </div>
-
-          <div class="shield-card ${r.semantics.ok ? "" : "is-bad"}">
-            <div class="shield-card__hd">
-              <span class="shield-card__title">${r.semantics.ok ? SHIELD_OK_SVG : SHIELD_BAD_SVG} ${esc(t("sSemantics"))}</span>
-              <span class="pill ${r.semantics.ok ? "pill--emerald" : "pill--crimson"}">${esc(r.semantics.ok ? t("sealValid") : t("sealBad"))}</span>
-            </div>
-            <div class="hash-diff">
-              <div><strong>${esc(t("manifestV"))}:</strong> ${esc(m.decision?.status)} [${esc((m.decision?.selectedCandidateIds || []).join(", "))}]</div>
-              <div class="${r.semantics.ok ? "is-ok" : "is-bad"}"><strong>${esc(t("replayedV"))}:</strong> ${esc(r.semantics.replayedDecision?.status || "INVALID")} [${esc((r.semantics.replayedDecision?.selectedCandidateIds || []).join(", "))}]</div>
-            </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${state.downloadUrl ? `<a class="btn" href="${esc(state.downloadUrl)}" download="manifest.json">${esc(t("download"))}</a>` : ""}
+            <button type="button" class="btn ${broken ? "btn--cobalt" : ""}" id="btn-restore-proof" ${state.forgedFields.size ? "" : "disabled"}>${esc(t("restore"))}</button>
           </div>
         </div>
 
-        <div class="sub-card">
-          <div class="sub-card__hd">
-            <span class="sub-card__title">${esc(t("matrixTitle"))}</span>
-            <span style="font-size:12px;color:var(--ink-3)">${esc(t("matrixHint"))}</span>
+        <div class="forensic__split">
+          <div class="sheet-pane">
+            <div>
+              <div class="sheet-title">${esc(t("sheetTitle"))}</div>
+              <p class="sheet-hint">${esc(t("sheetHint"))}</p>
+            </div>
+
+            <div class="specimen-list">
+              ${weakCand ? `<div class="specimen">
+                <span class="specimen__path">candidates.${esc(weakCand.id)}.status</span>
+                <button type="button" class="specimen__btn ${state.forgedFields.has("promoteWeak") ? "is-forged" : ""}" data-tamper="promoteWeak">
+                  <span>${esc(weakCand.status)}</span>
+                  <span class="specimen__act">${esc(state.forgedFields.has("promoteWeak") ? t("forgedTag") : t("clickPromote"))}</span>
+                </button>
+              </div>` : ""}
+              ${weakTargetObs ? `<div class="specimen">
+                <span class="specimen__path">${esc(weakTargetObs.runId)}.outcome</span>
+                <button type="button" class="specimen__btn ${state.forgedFields.has("fakeObs") ? "is-forged" : ""}" data-tamper="fakeObs">
+                  <span>${esc(weakTargetObs.outcome)}</span>
+                  <span class="specimen__act">${esc(state.forgedFields.has("fakeObs") ? t("forgedTag") : t("clickFake"))}</span>
+                </button>
+              </div>` : ""}
+              ${timedObs ? `<div class="specimen">
+                <span class="specimen__path">${esc(timedObs.runId)}.durationMs</span>
+                <button type="button" class="specimen__btn ${state.forgedFields.has("nudgeTiming") ? "is-forged" : ""}" data-tamper="nudgeTiming">
+                  <span>${esc(timedObs.durationMs ?? 100)} ms</span>
+                  <span class="specimen__act">${esc(state.forgedFields.has("nudgeTiming") ? "+1 ms" : t("clickTiming"))}</span>
+                </button>
+              </div>` : ""}
+              <div class="specimen">
+                <span class="specimen__path">decision.status</span>
+                <button type="button" class="specimen__btn ${state.forgedFields.has("flipDecision") ? "is-forged" : ""}" data-tamper="flipDecision">
+                  <span>${esc(m.decision?.status)}</span>
+                  <span class="specimen__act">${esc(state.forgedFields.has("flipDecision") ? t("forgedTag") : t("clickFlip"))}</span>
+                </button>
+              </div>
+            </div>
+
+            ${state.errorMsg ? `<div class="tamper-note" role="alert">${esc(state.errorMsg)}</div>` : ""}
+            ${broken ? `<div class="tamper-note" role="alert">
+              <span>${esc(t("tamperSummary"))}${state.lastAction ? ` (${esc(state.lastAction)})` : ""}</span>
+            </div>` : ""}
           </div>
-          <div class="matrix-scroll">
-            <table class="px-matrix">
-              <thead><tr><th>${esc(t("candidate"))}</th>${headCols}<th>${esc(t("kill"))}</th></tr></thead>
-              <tbody>
-                ${rows}
-                <tr class="px-ctrl-row">
-                  <td><strong>${esc(t("controlRow"))}</strong></td>
-                  ${ctrlCells}
-                  <td class="mono" style="font-size:11px;color:var(--ink-3)">baseline</td>
-                </tr>
-              </tbody>
-            </table>
+
+          <div class="seals-pane">
+            <div class="seal-row ${r.schema.ok ? "" : "is-broken"}">
+              <div class="seal-row__hd">
+                <span class="seal-row__name">${r.schema.ok ? SVG_LOCK_OK : SVG_LOCK_BAD} ${esc(t("sSchema"))}</span>
+                <span class="seal-tag">${esc(r.schema.ok ? t("sealOk") : t("sealBad"))}</span>
+              </div>
+              <div class="hash-strip"><span class="${r.schema.ok ? "hash-match" : ""}">${esc(r.schema.reason)}</span></div>
+            </div>
+
+            <div class="seal-row ${r.decisionDigest.ok ? "" : "is-broken"}">
+              <div class="seal-row__hd">
+                <span class="seal-row__name">${r.decisionDigest.ok ? SVG_LOCK_OK : SVG_LOCK_BAD} ${esc(t("sDecision"))}</span>
+                <span class="seal-tag">${esc(r.decisionDigest.ok ? t("sealOk") : t("sealBad"))}</span>
+              </div>
+              <div class="hash-strip">
+                <div><strong>${esc(t("expected"))}:</strong> ${esc(r.decisionDigest.recorded)}</div>
+                <div><strong>${esc(t("computed"))}:</strong> ${renderCharDiffHash(r.decisionDigest.recorded, r.decisionDigest.computed)}</div>
+              </div>
+            </div>
+
+            <div class="seal-row ${r.artifactDigest.ok ? "" : "is-broken"}">
+              <div class="seal-row__hd">
+                <span class="seal-row__name">${r.artifactDigest.ok ? SVG_LOCK_OK : SVG_LOCK_BAD} ${esc(t("sArtifact"))}</span>
+                <span class="seal-tag">${esc(r.artifactDigest.ok ? t("sealOk") : t("sealBad"))}</span>
+              </div>
+              <div class="hash-strip">
+                <div><strong>${esc(t("expected"))}:</strong> ${esc(r.artifactDigest.recorded)}</div>
+                <div><strong>${esc(t("computed"))}:</strong> ${renderCharDiffHash(r.artifactDigest.recorded, r.artifactDigest.computed)}</div>
+              </div>
+            </div>
+
+            <div class="seal-row ${r.semantics.ok ? "" : "is-broken"}">
+              <div class="seal-row__hd">
+                <span class="seal-row__name">${r.semantics.ok ? SVG_LOCK_OK : SVG_LOCK_BAD} ${esc(t("sSemantics"))}</span>
+                <span class="seal-tag">${esc(r.semantics.ok ? t("sealOk") : t("sealBad"))}</span>
+              </div>
+              <div class="hash-strip">
+                <div><strong>${esc(t("manifestV"))}:</strong> ${esc(m.decision?.status)} [${esc((m.decision?.selectedCandidateIds || []).join(", "))}]</div>
+                <div><strong>${esc(t("replayedV"))}:</strong> <span class="${r.semantics.ok ? "hash-match" : "hash-diff-char"}">${esc(r.semantics.replayedDecision?.status || "INVALID")} [${esc((r.semantics.replayedDecision?.selectedCandidateIds || []).join(", "))}]</span></div>
+              </div>
+            </div>
           </div>
         </div>
 
-        ${inspectorHtml}
+        <div class="evidence-table-wrap">
+          <table class="ev-table">
+            <thead>
+              <tr>
+                <th>${esc(t("colCand"))}</th>
+                ${tableHeads}
+                <th>${esc(t("colKill"))}</th>
+                <th>${esc(t("colStatus"))}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${tableRows}
+              <tr class="ev-ctrl">
+                <td>${esc(t("ctrlRow"))}</td>
+                ${ctrlCells}
+                <td class="mono">-</td>
+                <td class="mono">PASS</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
 
-        <div class="dropzone">
-          <span>📂 ${esc(t("dropText"))}</span>
-          <div>
-            <input type="file" id="px-file-input" accept=".json,application/json" hidden />
-            <button type="button" class="btn btn--sm btn--primary" id="px-btn-load">${esc(t("loadBtn"))}</button>
+        ${drawerHtml}
+
+        <div class="drop-strip">
+          <span>${esc(t("dropText"))}</span>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input type="file" id="ev-file-input" accept=".json,application/json" hidden />
+            <button type="button" class="btn" id="ev-btn-choose">${esc(t("chooseFile"))}</button>
+            <button type="button" class="btn" id="ev-btn-reset">${esc(t("resetSample"))}</button>
           </div>
         </div>
       </div>`;
 
-    mount.querySelector("#px-btn-load")?.addEventListener("click", () => mount.querySelector("#px-file-input")?.click());
-    mount.querySelector("#px-file-input")?.addEventListener("change", (e) => { handleFile(e.target.files?.[0]); e.target.value = ""; });
-    mount.querySelector("#px-btn-sample")?.addEventListener("click", () => loadManifest(BUNDLED_SAMPLE_MANIFEST, "examples/node-test (bundled)", state.downloadUrl));
-    mount.querySelectorAll("[data-px-hack]").forEach((b) => b.addEventListener("click", () => hack(b.dataset.pxHack)));
-    mount.querySelector("#px-restore")?.addEventListener("click", restore);
-    mount.querySelector("#px-restore-alert")?.addEventListener("click", restore);
-    mount.querySelectorAll("[data-px-cand]").forEach((el) => el.addEventListener("click", () => {
-      state.selectedCandId = el.dataset.pxCand;
-      if (el.dataset.pxWorld) state.selectedWorldId = el.dataset.pxWorld;
+    mount.querySelectorAll("[data-tamper]").forEach((b) => b.addEventListener("click", () => tamperField(b.dataset.tamper)));
+    mount.querySelector("#btn-restore-proof")?.addEventListener("click", restore);
+    mount.querySelectorAll("[data-ev-cand]").forEach((el) => el.addEventListener("click", () => {
+      state.selectedCandId = el.dataset.evCand;
+      if (el.dataset.evWorld) state.selectedWorldId = el.dataset.evWorld;
       render();
     }));
-    mount.querySelectorAll("[data-px-world]").forEach((el) => {
-      if (!el.dataset.pxCand) el.addEventListener("click", () => { state.selectedWorldId = el.dataset.pxWorld; render(); });
-    });
-    mount.querySelectorAll("[data-px-scope]").forEach((el) => el.addEventListener("click", () => { state.obsScope = el.dataset.pxScope; render(); }));
+    mount.querySelector("#ev-btn-choose")?.addEventListener("click", () => mount.querySelector("#ev-file-input")?.click());
+    mount.querySelector("#ev-file-input")?.addEventListener("change", (e) => { handleFile(e.target.files?.[0]); e.target.value = ""; });
+    mount.querySelector("#ev-btn-reset")?.addEventListener("click", () => loadManifest(BUNDLED_SAMPLE_MANIFEST, "examples/node-test", state.downloadUrl));
 
-    const dz = mount.querySelector("[data-px-dropzone]");
+    const dz = mount.querySelector("[data-dropzone]");
     if (dz) {
       dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("is-dragover"); });
       dz.addEventListener("dragleave", () => dz.classList.remove("is-dragover"));
@@ -930,7 +888,7 @@ export function initProofExplorer(mount, options = {}) {
     }
   }
 
-  loadManifest(BUNDLED_SAMPLE_MANIFEST, "examples/node-test (bundled)", null);
+  loadManifest(BUNDLED_SAMPLE_MANIFEST, "examples/node-test", null);
 
   return {
     loadManifest,

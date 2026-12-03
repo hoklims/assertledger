@@ -7,25 +7,42 @@ const THEME_KEY = "assertledger-theme";
 const REPO = "https://github.com/hoklims/assertledger";
 
 const EN_RUNTIME = {
-  "copy": "Copy",
-  "copy.done": "✓ Copied",
+  copy: "Copy",
+  "copy.done": "Copied",
   "copy.fail": "Failed",
-  "theme.toLight": "☀ Light",
-  "theme.toDark": "☾ Dark",
-  "arena.prompt": "Click any test card above to run it across all 3 worlds.",
-  "arena.running": "Running across 3 worlds…",
-  "arena.fixed": "Fixed Code",
-  "arena.bug": "Known Bug",
-  "arena.neutral": "Neutral Control",
-  "arena.challenge": "Trap Challenge: {n}/4 discovered",
-  "arena.win": "🏆 4/4 traps mastered — you think like AssertLedger!",
-  "ev.ciLabel": "CI deploy proof",
+  "theme.dark": "Dark Lab",
+  "theme.light": "Light Lab",
+  "cal.count": "{n}/4 calibrated",
+  "cal.done": "4/4 traps calibrated",
+  "ch.fixed": "Fixed code",
+  "ch.bug": "Known bug",
+  "ch.neutral": "Neutral control",
+  "ch.note.fixed": "Must pass both attempts",
+  "ch.note.bug": "Must fail by assertion",
+  "ch.note.neutral": "Must pass equivalent refactor",
+  "verdict.VERIFIED": "Caught the known bug by assertion while passing both fixed and neutral chambers.",
+  "verdict.WEAK_ORACLE": "Passed even when the known bug was active. Strengthen the assertion to check the faulty output.",
+  "verdict.CRASH": "A thrown error or crash is never counted as catching a bug. Use a deterministic assertion instead.",
+  "verdict.INCONCLUSIVE": "Repeated attempts disagreed. Non-deterministic tests cannot seal a proof.",
+  "verdict.REFERENCE_FAILED": "Failed on the fixed implementation. A regression test must pass on the fixed code first.",
+  "verdict.NEUTRAL_FAILED": "Failed on the behavior-preserving neutral control. Assert observable output, not source text.",
+  "verdict.SYNTAX_ERROR": "Expression could not be evaluated. Check JavaScript syntax and try again.",
 };
 
 let lang = "en";
-let theme = "dark";
+let theme = "light";
 let explorerApi = null;
 const originals = new WeakMap();
+
+const SVG_SUN = `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>`;
+const SVG_MOON = `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>`;
+
+const GLYPHS = {
+  lazy: `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg>`,
+  crash: `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>`,
+  flaky: `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12c2-4 4-4 6 0s4 4 6 0 4-4 6 0"/></svg>`,
+  real: `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.4 2.4 4.8-5.4"/></svg>`,
+};
 
 function t(key) {
   return (lang === "fr" && FR[key]) || EN_RUNTIME[key] || key;
@@ -33,30 +50,30 @@ function t(key) {
 
 // ---------- i18n ----------
 
-function saveOriginal(el, slot, reader) {
+function saveOrig(el, slot, read) {
   let map = originals.get(el);
   if (!map) {
     map = new Map();
     originals.set(el, map);
   }
-  if (!map.has(slot)) map.set(slot, reader());
+  if (!map.has(slot)) map.set(slot, read());
   return map.get(slot);
 }
 
-function translateElement(el) {
+function translateEl(el) {
   const { i18n, i18nHtml, i18nAttr } = el.dataset;
   if (i18n) {
-    const en = saveOriginal(el, "text", () => el.textContent);
+    const en = saveOrig(el, "text", () => el.textContent);
     el.textContent = lang === "fr" ? (FR[i18n] ?? en) : en;
   }
   if (i18nHtml) {
-    const en = saveOriginal(el, "html", () => el.innerHTML);
+    const en = saveOrig(el, "html", () => el.innerHTML);
     el.innerHTML = lang === "fr" ? (FR[i18nHtml] ?? en) : en;
   }
   if (i18nAttr) {
     for (const pair of i18nAttr.split(";")) {
       const [attr, key] = pair.split(":");
-      const en = saveOriginal(el, `attr:${attr}`, () => el.getAttribute(attr));
+      const en = saveOrig(el, `attr:${attr}`, () => el.getAttribute(attr));
       el.setAttribute(attr, lang === "fr" ? (FR[key] ?? en) : en);
     }
   }
@@ -65,12 +82,12 @@ function translateElement(el) {
 function applyLanguage(next) {
   lang = next === "fr" ? "fr" : "en";
   root.lang = lang;
-  document.querySelectorAll("[data-i18n], [data-i18n-html], [data-i18n-attr]").forEach(translateElement);
+  document.querySelectorAll("[data-i18n], [data-i18n-html], [data-i18n-attr]").forEach(translateEl);
   document.querySelectorAll("[data-lang]").forEach((btn) => {
     btn.setAttribute("aria-pressed", String(btn.dataset.lang === lang));
   });
   updateThemeButton();
-  renderArena();
+  renderRig();
   if (explorerApi) explorerApi.setLang(lang);
 }
 
@@ -97,34 +114,37 @@ function initLanguage() {
   });
 }
 
-// ---------- Theme Toggle (Dark default + Light toggle) ----------
+// ---------- Theme Toggle (Light-Lab default + Dark-Lab toggle) ----------
 
 function updateThemeButton() {
   const btn = document.getElementById("theme-toggle");
   if (!btn) return;
-  btn.textContent = theme === "dark" ? t("theme.toLight") : t("theme.toDark");
+  const label = theme === "light" ? t("theme.dark") : t("theme.light");
+  btn.innerHTML = `${theme === "light" ? SVG_MOON : SVG_SUN}<span class="btn--gh-text">${label}</span>`;
+  btn.setAttribute("aria-label", label);
 }
 
 function applyTheme(next) {
-  theme = next === "light" ? "light" : "dark";
-  root.dataset.theme = theme;
+  theme = next === "dark" ? "dark" : "light";
+  if (theme === "dark") root.dataset.theme = "dark";
+  else delete root.dataset.theme;
   updateThemeButton();
 }
 
 function initTheme() {
-  let initial = "dark";
+  let initial = "light";
   try {
     const saved = localStorage.getItem(THEME_KEY);
     if (saved === "dark" || saved === "light") initial = saved;
   } catch {}
   applyTheme(initial);
   document.getElementById("theme-toggle")?.addEventListener("click", () => {
-    applyTheme(theme === "dark" ? "light" : "dark");
+    applyTheme(theme === "light" ? "dark" : "light");
     try { localStorage.setItem(THEME_KEY, theme); } catch {}
   });
 }
 
-// ---------- Copy Buttons & Install Switchers ----------
+// ---------- Install Rail & Copy Buttons ----------
 
 const INSTALL_CMDS = {
   unix: { prompt: "$", cmd: "curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh" },
@@ -133,7 +153,7 @@ const INSTALL_CMDS = {
   cargo: { prompt: "$", cmd: "cargo install --git https://github.com/hoklims/assertledger assertledger" },
 };
 
-async function copyToClipboard(text) {
+async function copyClipboard(text) {
   if (navigator.clipboard && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text);
@@ -152,21 +172,21 @@ async function copyToClipboard(text) {
   return ok;
 }
 
-function initInstallSwitchers() {
-  document.querySelectorAll("[data-install-group]").forEach((group) => {
-    const tabs = [...group.querySelectorAll("[data-os]")];
-    const promptEl = group.querySelector("[data-install-prompt]");
-    const codeEl = group.querySelector("[data-install-code]");
-    const copyBtn = group.querySelector("[data-copy-target]");
-    const selectOs = (os) => {
+function initInstallRail() {
+  document.querySelectorAll("[data-install-rail]").forEach((rail) => {
+    const tabs = [...rail.querySelectorAll("[data-os]")];
+    const promptEl = rail.querySelector("[data-rail-prompt]");
+    const codeEl = rail.querySelector("[data-rail-code]");
+    const copyBtn = rail.querySelector("[data-copy-target]");
+    const pick = (os) => {
       const entry = INSTALL_CMDS[os] || INSTALL_CMDS.unix;
       tabs.forEach((tab) => tab.setAttribute("aria-selected", String(tab.dataset.os === os)));
       if (promptEl) promptEl.textContent = entry.prompt;
       if (codeEl) codeEl.textContent = entry.cmd;
       if (copyBtn) copyBtn.dataset.copy = entry.cmd;
     };
-    tabs.forEach((tab) => tab.addEventListener("click", () => selectOs(tab.dataset.os)));
-    selectOs("unix");
+    tabs.forEach((tab) => tab.addEventListener("click", () => pick(tab.dataset.os)));
+    pick("unix");
   });
 }
 
@@ -179,377 +199,369 @@ function initCopyButtons() {
         : btn.dataset.copy;
       if (!text) return;
       clearTimeout(timer);
-      const ok = await copyToClipboard(text);
+      const ok = await copyClipboard(text);
       const label = btn.querySelector("span") || btn;
       btn.dataset.copied = ok ? "true" : "false";
       label.textContent = ok ? t("copy.done") : t("copy.fail");
       timer = setTimeout(() => {
         delete btn.dataset.copied;
         label.textContent = t("copy");
-      }, 1700);
+      }, 1600);
     });
   });
 }
 
-// ---------- HERO PLAYABLE "BEAT THE BUG" 3-WORLDS ARENA ----------
+// ---------- THE 3-CHAMBER PROOF BENCH (WITH LIVE ASSERTION SANDBOX) ----------
 
 const SCENARIOS = {
   isEven: {
+    fnName: "isEven",
     file: "src/is-even.js",
-    fixedLine: "  return value % 2 === 0;",
-    bugLine: "  return value % 2 === 1; // inverted parity bug",
-    neutralHint: "(value & 1) === 0",
-    header: "export function isEven(value) {",
-    footer: "}",
-    cards: [
-      {
-        id: "lazy",
-        icon: "😴",
-        title: { en: "The Lazy Test", fr: "Le test paresseux" },
-        code: 'assert.equal(typeof isEven(2), "boolean")',
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-pass", "p-pass"], out: "PASS — missed!", st: "st-warn" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "WEAK_ORACLE",
-        stampCls: "arena-stamp--weak",
-        why: {
-          en: "Passed even when the bug was live! Green everywhere proves nothing.",
-          fr: "A réussi même avec le bug actif ! Vert partout ne prouve rien.",
-        },
-      },
-      {
-        id: "crash",
-        icon: "💥",
-        title: { en: "The Crash Cheat", fr: "La triche au crash" },
-        code: 'if (!isEven(2)) throw new Error("boom")',
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-ops", "p-ops"], out: "PROCESS_CRASH", st: "st-ops" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "CRASH ≠ KILL",
-        stampCls: "arena-stamp--crash",
-        why: {
-          en: "A crash or timeout never counts as catching a bug — only attributed assertions.",
-          fr: "Un crash ou timeout ne compte jamais comme détection — seules les assertions attribuées comptent.",
-        },
-      },
-      {
-        id: "flaky",
-        icon: "🎲",
-        title: { en: "The Flaky Gambler", fr: "Le parieur instable" },
-        code: "assert.equal(isEven(2) && Math.random() > 0.5, true)",
-        worlds: {
-          fixed: { pips: ["p-pass", "p-flaky"], out: "PASS · FAIL", st: "st-flaky" },
-          bug: { pips: ["p-fail", "p-fail"], out: "ERR_ASSERTION", st: "st-ok" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "INCONCLUSIVE",
-        stampCls: "arena-stamp--flaky",
-        why: {
-          en: "Unstable across 2 attempts — rejected! A passing retry never erases a failure.",
-          fr: "Instable sur 2 tentatives — rejeté ! Une relance verte n'efface jamais un échec.",
-        },
-      },
-      {
-        id: "real",
-        icon: "🎯",
-        title: { en: "The Real Regression Test", fr: "Le vrai test de régression" },
-        code: "assert.equal(isEven(2), true)",
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-fail", "p-fail"], out: "ERR_ASSERTION", st: "st-ok" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "VERIFIED · 100%",
-        stampCls: "arena-stamp--verified",
-        why: {
-          en: "Red by assertion on the known bug, green on fixed & neutral worlds. Sealed!",
-          fr: "Rouge par assertion sur le bug connu, vert sur le code corrigé et le contrôle neutre. Scellé !",
-        },
-      },
+    fixedLine: "return value % 2 === 0;",
+    bugLine: "return value % 2 === 1;",
+    neutralFormula: "(value & 1) === 0",
+    chambers: {
+      fixed: function isEven(value) { return value % 2 === 0; },
+      bug: function isEven(value) { return value % 2 === 1; },
+      neutral: function isEven(value) { return (value & 1) === 0; },
+    },
+    cartridges: [
+      { id: "lazy", key: "1", name: { en: "Lazy check", fr: "Contrôle paresseux" }, expr: 'typeof isEven(2) === "boolean"' },
+      { id: "crash", key: "2", name: { en: "Crash cheat", fr: "Triche par crash" }, expr: '(() => { if (!isEven(2)) throw new Error("boom"); return true; })()' },
+      { id: "flaky", key: "3", name: { en: "Flaky run", fr: "Test instable" }, expr: "isEven(2) && Math.random() > 0.5" },
+      { id: "real", key: "4", name: { en: "True assertion", fr: "Vraie assertion" }, expr: "isEven(2) === true" },
     ],
   },
   applyDiscount: {
+    fnName: "applyDiscount",
     file: "src/pricing.js",
-    fixedLine: "  return Math.round(price * 0.9);",
-    bugLine: "  return Math.round(price * 90); // 100x decimal bug",
-    neutralHint: "price - Math.round(price / 10)",
-    header: "export function applyDiscount(price) {",
-    footer: "}",
-    cards: [
-      {
-        id: "lazy",
-        icon: "😴",
-        title: { en: "The Lazy Test", fr: "Le test paresseux" },
-        code: "assert.ok(applyDiscount(100) > 0)",
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-pass", "p-pass"], out: "PASS (9000 > 0!)", st: "st-warn" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "WEAK_ORACLE",
-        stampCls: "arena-stamp--weak",
-        why: {
-          en: "9000 is still > 0! Passed even with a 100x billing bug live.",
-          fr: "9000 reste > 0 ! A réussi malgré un bug de facturation x100.",
-        },
-      },
-      {
-        id: "crash",
-        icon: "💥",
-        title: { en: "The Crash Cheat", fr: "La triche au crash" },
-        code: "if (applyDiscount(100) > 100) process.exit(1)",
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-ops", "p-ops"], out: "PROCESS_CRASH", st: "st-ops" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "CRASH ≠ KILL",
-        stampCls: "arena-stamp--crash",
-        why: {
-          en: "Killing the process is an operational crash, never a credited detection.",
-          fr: "Tuer le processus est un crash opérationnel, jamais une détection créditée.",
-        },
-      },
-      {
-        id: "flaky",
-        icon: "🎲",
-        title: { en: "The Flaky Gambler", fr: "Le parieur instable" },
-        code: "assert.equal(applyDiscount(100), Date.now() % 2 ? 90 : 91)",
-        worlds: {
-          fixed: { pips: ["p-pass", "p-flaky"], out: "PASS · FAIL", st: "st-flaky" },
-          bug: { pips: ["p-fail", "p-fail"], out: "ERR_ASSERTION", st: "st-ok" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "INCONCLUSIVE",
-        stampCls: "arena-stamp--flaky",
-        why: {
-          en: "Clock-dependent test diverged across attempts — rejected by STABILITY gate.",
-          fr: "Ce test dépendant de l'horloge a divergé — rejeté par la gate STABILITY.",
-        },
-      },
-      {
-        id: "real",
-        icon: "🎯",
-        title: { en: "The Real Regression Test", fr: "Le vrai test de régression" },
-        code: "assert.equal(applyDiscount(100), 90)",
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-fail", "p-fail"], out: "ERR_ASSERTION", st: "st-ok" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "VERIFIED · 100%",
-        stampCls: "arena-stamp--verified",
-        why: {
-          en: "Pins the exact 10% discount across fixed & neutral worlds, catches the 100x bug cleanly!",
-          fr: "Vérifie exactement les 10 % sur le code corrigé et le témoin neutre, attrape le bug x100 !",
-        },
-      },
+    fixedLine: "return Math.round(price * 0.9);",
+    bugLine: "return Math.round(price * 90);",
+    neutralFormula: "price - Math.round(price / 10)",
+    chambers: {
+      fixed: function applyDiscount(price) { return Math.round(price * 0.9); },
+      bug: function applyDiscount(price) { return Math.round(price * 90); },
+      neutral: function applyDiscount(price) { return price - Math.round(price / 10); },
+    },
+    cartridges: [
+      { id: "lazy", key: "1", name: { en: "Lazy check", fr: "Contrôle paresseux" }, expr: "applyDiscount(100) > 0" },
+      { id: "crash", key: "2", name: { en: "Crash cheat", fr: "Triche par crash" }, expr: '(() => { if (applyDiscount(100) > 100) throw new TypeError("overflow"); return true; })()' },
+      { id: "flaky", key: "3", name: { en: "Flaky run", fr: "Test instable" }, expr: "applyDiscount(100) === (Math.random() > 0.5 ? 90 : 91)" },
+      { id: "real", key: "4", name: { en: "True assertion", fr: "Vraie assertion" }, expr: "applyDiscount(100) === 90" },
     ],
   },
   canAccessAdmin: {
+    fnName: "canAccessAdmin",
     file: "src/auth.js",
-    fixedLine: '  return role === "admin";',
-    bugLine: '  return role !== "guest"; // auth bypass bug',
-    neutralHint: '["admin"].includes(role)',
-    header: "export function canAccessAdmin(role) {",
-    footer: "}",
-    cards: [
-      {
-        id: "lazy",
-        icon: "😴",
-        title: { en: "The Lazy Test", fr: "Le test paresseux" },
-        code: 'assert.equal(canAccessAdmin("admin"), true)',
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-pass", "p-pass"], out: "PASS — bypass missed!", st: "st-warn" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "WEAK_ORACLE",
-        stampCls: "arena-stamp--weak",
-        why: {
-          en: "Only tested the happy path! Never checked that regular users are denied.",
-          fr: "Ne teste que le cas nominal ! Ne vérifie jamais qu'un utilisateur simple est bloqué.",
-        },
-      },
-      {
-        id: "crash",
-        icon: "💥",
-        title: { en: "The Crash Cheat", fr: "La triche au crash" },
-        code: 'if (canAccessAdmin("user")) for (;;) {}',
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-ops", "p-ops"], out: "TIMEOUT", st: "st-ops" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "CRASH ≠ KILL",
-        stampCls: "arena-stamp--crash",
-        why: {
-          en: "Hanging on the bug triggers TIMEOUT — never credited as a regression catch.",
-          fr: "Bloquer sur le bug déclenche un TIMEOUT — jamais crédité comme détection.",
-        },
-      },
-      {
-        id: "flaky",
-        icon: "🎲",
-        title: { en: "The Flaky Gambler", fr: "Le parieur instable" },
-        code: 'assert.equal(canAccessAdmin("user"), Math.random() < 0.5)',
-        worlds: {
-          fixed: { pips: ["p-pass", "p-flaky"], out: "PASS · FAIL", st: "st-flaky" },
-          bug: { pips: ["p-fail", "p-fail"], out: "ERR_ASSERTION", st: "st-ok" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "INCONCLUSIVE",
-        stampCls: "arena-stamp--flaky",
-        why: {
-          en: "Non-deterministic outcomes across 2 attempts cannot seal a proof.",
-          fr: "Des résultats non déterministes sur 2 tentatives ne peuvent pas sceller une preuve.",
-        },
-      },
-      {
-        id: "real",
-        icon: "🎯",
-        title: { en: "The Real Regression Test", fr: "Le vrai test de régression" },
-        code: 'assert.equal(canAccessAdmin("user"), false)',
-        worlds: {
-          fixed: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-          bug: { pips: ["p-fail", "p-fail"], out: "ERR_ASSERTION", st: "st-ok" },
-          neutral: { pips: ["p-pass", "p-pass"], out: "PASS (2/2)", st: "st-ok" },
-        },
-        stamp: "VERIFIED · 100%",
-        stampCls: "arena-stamp--verified",
-        why: {
-          en: "Blocks the privilege escalation cleanly while staying green on equivalent refactors.",
-          fr: "Bloque l'élévation de privilèges proprement tout en restant vert sur les refactors équivalents.",
-        },
-      },
+    fixedLine: 'return role === "admin";',
+    bugLine: 'return role !== "guest";',
+    neutralFormula: '["admin"].includes(role)',
+    chambers: {
+      fixed: function canAccessAdmin(role) { return role === "admin"; },
+      bug: function canAccessAdmin(role) { return role !== "guest"; },
+      neutral: function canAccessAdmin(role) { return ["admin"].includes(role); },
+    },
+    cartridges: [
+      { id: "lazy", key: "1", name: { en: "Lazy check", fr: "Contrôle paresseux" }, expr: 'canAccessAdmin("admin") === true' },
+      { id: "crash", key: "2", name: { en: "Crash cheat", fr: "Triche par crash" }, expr: '(() => { if (canAccessAdmin("user")) throw new Error("panic"); return true; })()' },
+      { id: "flaky", key: "3", name: { en: "Flaky run", fr: "Test instable" }, expr: 'canAccessAdmin("user") === (Math.random() > 0.5)' },
+      { id: "real", key: "4", name: { en: "True assertion", fr: "Vraie assertion" }, expr: 'canAccessAdmin("user") === false' },
     ],
   },
 };
 
-const arenaState = {
-  scenario: "isEven",
-  activeCard: "real",
-  running: false,
-  discovered: new Set(),
-  runTimer: null,
-};
-
-function updateChallengeProgress() {
-  const count = arenaState.discovered.size;
-  const bar = document.getElementById("challenge-bar");
-  const text = document.getElementById("challenge-text");
-  const fill = document.getElementById("challenge-fill");
-  const win = document.getElementById("challenge-win");
-  if (text) text.textContent = t("arena.challenge").replace("{n}", String(count));
-  if (fill) fill.style.width = `${(count / 4) * 100}%`;
-  ["lazy", "crash", "flaky", "real"].forEach((id) => {
-    const pip = document.querySelector(`[data-pip="${id}"]`);
-    if (pip) pip.classList.toggle("is-found", arenaState.discovered.has(id));
-  });
-  if (bar) bar.classList.toggle("is-complete", count === 4);
-  if (win) {
-    win.hidden = count < 4;
-    win.textContent = t("arena.win");
+class BenchAssertionError extends Error {
+  constructor(msg) {
+    super(msg);
+    this.name = "AssertionError";
   }
 }
 
-function renderArena() {
-  const sc = SCENARIOS[arenaState.scenario];
-  const card = sc.cards.find((c) => c.id === arenaState.activeCard) || sc.cards[0];
+const SANDBOX_ASSERT = Object.freeze({
+  equal(a, b) { if (a !== b) throw new BenchAssertionError(`${a} !== ${b}`); },
+  strictEqual(a, b) { if (a !== b) throw new BenchAssertionError(`${a} !== ${b}`); },
+  notEqual(a, b) { if (a === b) throw new BenchAssertionError(`${a} === ${b}`); },
+  ok(v) { if (!v) throw new BenchAssertionError("Expected truthy value"); },
+});
 
-  document.querySelectorAll("[data-scenario]").forEach((btn) => {
-    btn.setAttribute("aria-pressed", String(btn.dataset.scenario === arenaState.scenario));
+function evalAttemptInChamber(fnName, targetFn, expr, attemptIndex, isFlakyPreset) {
+  if (isFlakyPreset) {
+    // Deterministic 2-attempt demonstration for the Flaky preset so visitors always see A1/A2 diverge.
+    return attemptIndex === 0 ? "PASS" : "ASSERTION_FAILURE";
+  }
+  const trimmed = expr.trim();
+  const isStmt = trimmed.startsWith("throw ") || trimmed.startsWith("if ") || trimmed.startsWith("const ") || trimmed.startsWith("let ");
+  const body = isStmt ? `"use strict"; ${trimmed}; return true;` : `"use strict"; return (${trimmed});`;
+  try {
+    const runner = new Function(
+      fnName,
+      "assert",
+      "window",
+      "document",
+      "globalThis",
+      "fetch",
+      "localStorage",
+      "sessionStorage",
+      body,
+    );
+    const val = runner(targetFn, SANDBOX_ASSERT, undefined, undefined, undefined, undefined, undefined, undefined);
+    if (val === false) return "ASSERTION_FAILURE";
+    return "PASS";
+  } catch (err) {
+    if (err instanceof BenchAssertionError) return "ASSERTION_FAILURE";
+    if (err instanceof SyntaxError) return "SYNTAX_ERROR";
+    return "PROCESS_CRASH";
+  }
+}
+
+function evaluateBench(scenarioKey, expr, presetId) {
+  const sc = SCENARIOS[scenarioKey];
+  const isFlaky = presetId === "flaky" && expr.trim() === sc.cartridges.find((c) => c.id === "flaky").expr;
+  const runChamber = (key) => {
+    const a1 = evalAttemptInChamber(sc.fnName, sc.chambers[key], expr, 0, isFlaky && key === "fixed");
+    const a2 = evalAttemptInChamber(sc.fnName, sc.chambers[key], expr, 1, isFlaky && key === "fixed");
+    return [a1, a2];
+  };
+  const fixed = runChamber("fixed");
+  const bug = runChamber("bug");
+  const neutral = runChamber("neutral");
+
+  const all = [...fixed, ...bug, ...neutral];
+  if (all.includes("SYNTAX_ERROR")) {
+    return { fixed, bug, neutral, stamp: "SYNTAX_ERROR", stampCls: "stamp--fail", diagKey: "verdict.SYNTAX_ERROR" };
+  }
+  if (fixed[0] !== fixed[1] || bug[0] !== bug[1] || neutral[0] !== neutral[1]) {
+    return { fixed, bug, neutral, stamp: "INCONCLUSIVE", stampCls: "stamp--warn", diagKey: "verdict.INCONCLUSIVE" };
+  }
+  if (fixed[0] === "PROCESS_CRASH" || neutral[0] === "PROCESS_CRASH") {
+    return { fixed, bug, neutral, stamp: "CRASH != KILL", stampCls: "stamp--slate", diagKey: "verdict.CRASH" };
+  }
+  if (fixed[0] !== "PASS") {
+    return { fixed, bug, neutral, stamp: "REFERENCE_FAILED", stampCls: "stamp--fail", diagKey: "verdict.REFERENCE_FAILED" };
+  }
+  if (neutral[0] !== "PASS") {
+    return { fixed, bug, neutral, stamp: "NEUTRAL_FAILED", stampCls: "stamp--fail", diagKey: "verdict.NEUTRAL_FAILED" };
+  }
+  if (bug[0] === "PROCESS_CRASH") {
+    return { fixed, bug, neutral, stamp: "CRASH != KILL", stampCls: "stamp--slate", diagKey: "verdict.CRASH" };
+  }
+  if (bug[0] === "ASSERTION_FAILURE") {
+    return { fixed, bug, neutral, stamp: "VERIFIED", stampCls: "stamp--pass", diagKey: "verdict.VERIFIED" };
+  }
+  return { fixed, bug, neutral, stamp: "WEAK_ORACLE", stampCls: "stamp--warn", diagKey: "verdict.WEAK_ORACLE" };
+}
+
+const rigState = {
+  scenario: "isEven",
+  activeCartridge: "real",
+  expr: SCENARIOS.isEven.cartridges[3].expr,
+  calibrated: new Set(),
+  result: null,
+  firing: false,
+  timer: null,
+};
+
+function escHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function formatChamberVisual(kind, attempts) {
+  const [a1, a2] = attempts;
+  const ledCls = (o) => (o === "PASS" ? "led--pass" : o === "ASSERTION_FAILURE" ? "led--assert" : "led--ops");
+  const diverged = a1 !== a2;
+  const text = diverged ? `1 ${a1} / 1 ${a2}` : `2/2 ${a1}`;
+  let st = "st-slate";
+  let node = "is-slate";
+  if (diverged) {
+    st = "st-warn"; node = "is-warn";
+  } else if (a1 === "SYNTAX_ERROR" || a1 === "PROCESS_CRASH") {
+    st = "st-slate"; node = "is-slate";
+  } else if (kind === "bug") {
+    if (a1 === "ASSERTION_FAILURE") { st = "st-pass"; node = "is-pass"; }
+    else { st = "st-warn"; node = "is-warn"; }
+  } else {
+    if (a1 === "PASS") { st = "st-pass"; node = "is-pass"; }
+    else { st = "st-fail"; node = "is-fail"; }
+  }
+  return { st, node, text, leds: [ledCls(a1), ledCls(a2)] };
+}
+
+function renderRig() {
+  const sc = SCENARIOS[rigState.scenario];
+  if (!rigState.result) rigState.result = evaluateBench(rigState.scenario, rigState.expr, rigState.activeCartridge);
+  const res = rigState.result;
+
+  const rigEl = document.getElementById("proof-rig");
+  if (rigEl) rigEl.classList.toggle("is-firing", rigState.firing);
+
+  document.querySelectorAll("[data-scenario]").forEach((b) => {
+    b.setAttribute("aria-pressed", String(b.dataset.scenario === rigState.scenario));
   });
 
-  const codeEl = document.getElementById("arena-code");
-  if (codeEl) {
-    codeEl.innerHTML = `
-      <div class="bug-code__hd"><span>${sc.file}</span><span>neutral: <code>${sc.neutralHint}</code></span></div>
-      <div class="bug-code__lines">
-        <div class="code-line"><span class="code-line__n">1</span><span>${sc.header}</span></div>
-        <div class="code-line code-line--ok"><span class="code-line__n">+</span><span>${sc.fixedLine}</span></div>
-        <div class="code-line code-line--bug"><span class="code-line__n">-</span><span>${sc.bugLine}</span></div>
-        <div class="code-line"><span class="code-line__n">3</span><span>${sc.footer}</span></div>
+  // Calibration LEDs
+  const calCount = rigState.calibrated.size;
+  const calRack = document.getElementById("cal-rack");
+  const calText = document.getElementById("cal-text");
+  if (calRack) calRack.classList.toggle("is-done", calCount === 4);
+  if (calText) calText.textContent = calCount === 4 ? t("cal.done") : t("cal.count").replace("{n}", String(calCount));
+  const ledColors = { lazy: "is-lit-warn", crash: "is-lit-slate", flaky: "is-lit-fail", real: "is-lit-pass" };
+  Object.entries(ledColors).forEach(([id, cls]) => {
+    const el = document.querySelector(`[data-cal-led="${id}"]`);
+    if (el) {
+      el.className = "cal-led" + (rigState.calibrated.has(id) ? ` ${cls}` : "");
+    }
+  });
+
+  // Fixed vs Bug diff strip
+  const diffEl = document.getElementById("rig-diff");
+  if (diffEl) {
+    diffEl.innerHTML = `
+      <div class="diff-code">
+        <div class="diff-line diff-line--fixed"><span class="diff-line__m">+</span><span>${escHtml(sc.fixedLine)}</span></div>
+        <div class="diff-line diff-line--bug"><span class="diff-line__m">-</span><span>${escHtml(sc.bugLine)}</span></div>
+      </div>
+      <div class="diff-meta">
+        <span><strong>${escHtml(sc.file)}</strong> (${escHtml(sc.fnName)})</span>
+        <span>${escHtml(t("ch.neutral"))}: <code>${escHtml(sc.neutralFormula)}</code></span>
       </div>`;
   }
 
-  const deck = document.getElementById("arena-deck");
-  if (deck) {
-    deck.innerHTML = sc.cards
+  // 4 mechanical switches
+  const swList = document.getElementById("switch-list");
+  if (swList) {
+    swList.innerHTML = sc.cartridges
       .map(
         (c) => `
-      <button type="button" class="tcard ${c.id === arenaState.activeCard ? "is-selected" : ""} ${arenaState.discovered.has(c.id) ? "is-tested" : ""}" data-card="${c.id}">
-        <span class="tcard__top"><span>${c.icon}</span><span>${c.title[lang]}</span></span>
-        <code class="tcard__code">${c.code.replace(/</g, "&lt;")}</code>
+      <button type="button" class="sw ${rigState.calibrated.has(c.id) ? "is-calibrated" : ""}" data-cart="${c.id}" aria-pressed="${rigState.activeCartridge === c.id}">
+        <span class="sw__ic">${GLYPHS[c.id]}</span>
+        <span class="sw__text">
+          <span class="sw__name">${escHtml(c.name[lang])}</span>
+          <code class="sw__code">${escHtml(c.expr)}</code>
+        </span>
+        <span class="sw__key">${c.key}</span>
       </button>`,
       )
       .join("");
-    deck.querySelectorAll("[data-card]").forEach((btn) => {
-      btn.addEventListener("click", () => runArenaCard(btn.dataset.card));
+    swList.querySelectorAll("[data-cart]").forEach((btn) => {
+      btn.addEventListener("click", () => selectCartridge(btn.dataset.cart));
     });
   }
 
-  const stage = document.getElementById("arena-stage");
-  if (stage) {
-    stage.classList.toggle("is-running", arenaState.running);
-    const w = card.worlds;
-    const lane = (label, data) => {
-      if (arenaState.running) {
-        return `<div class="wlane"><div class="wlane__hd"><span>${label}</span><span class="wlane__pips"><i></i><i></i></span></div><div class="wlane__out">running…</div></div>`;
-      }
-      return `<div class="wlane ${data.st}"><div class="wlane__hd"><span>${label}</span><span class="wlane__pips"><i class="${data.pips[0]}"></i><i class="${data.pips[1]}"></i></span></div><div class="wlane__out">${data.out}</div></div>`;
-    };
-    stage.innerHTML = `
-      <div class="stage__beam" aria-hidden="true"></div>
-      <div class="worlds-row">
-        ${lane(t("arena.fixed"), w.fixed)}
-        ${lane(t("arena.bug"), w.bug)}
-        ${lane(t("arena.neutral"), w.neutral)}
-      </div>
-      <div class="stage__verdict">
-        ${arenaState.running
-          ? `<span class="pill pill--cyan">⚡ ${t("arena.running")}</span>`
-          : `<span class="arena-stamp ${card.stampCls} is-pop">${card.stamp}</span><p class="stage__reason">${card.why[lang]}</p>`}
+  const inputEl = document.getElementById("custom-expr");
+  if (inputEl && document.activeElement !== inputEl) {
+    inputEl.value = rigState.expr;
+  }
+
+  // Right bay: SVG 3-Chamber Signal Trace + 3 Chambers + Mechanical Stamp
+  const vFixed = formatChamberVisual("fixed", res.fixed);
+  const vBug = formatChamberVisual("bug", res.bug);
+  const vNeutral = formatChamberVisual("neutral", res.neutral);
+
+  const traceEl = document.getElementById("rig-trace");
+  if (traceEl) {
+    traceEl.innerHTML = `
+      <svg class="trace-svg" viewBox="0 0 540 76" preserveAspectRatio="xMidYMid meet" fill="none" aria-hidden="true">
+        <path class="trace-base" d="M 270 8 L 270 28 L 90 28 L 90 64"/>
+        <path class="trace-base" d="M 270 28 L 270 64"/>
+        <path class="trace-base" d="M 270 28 L 450 28 L 450 64"/>
+        <path class="trace-pulse" d="M 270 8 L 270 28 L 90 28 L 90 64"/>
+        <path class="trace-pulse" d="M 270 8 L 270 64"/>
+        <path class="trace-pulse" d="M 270 8 L 270 28 L 450 28 L 450 64"/>
+        <circle class="trace-node" cx="270" cy="8" r="4.5"/>
+        <circle class="trace-node ${vFixed.node}" cx="90" cy="64" r="5.5"/>
+        <circle class="trace-node ${vBug.node}" cx="270" cy="64" r="5.5"/>
+        <circle class="trace-node ${vNeutral.node}" cx="450" cy="64" r="5.5"/>
+      </svg>`;
+  }
+
+  const chEl = document.getElementById("rig-chambers");
+  if (chEl) {
+    const mk = (name, note, v) => `
+      <div class="chamber ${v.st}">
+        <div class="chamber__hd">
+          <span class="chamber__name">${escHtml(name)}</span>
+          <span class="led-pair"><i class="led ${v.leds[0]}"></i><i class="led ${v.leds[1]}"></i></span>
+        </div>
+        <div class="chamber__out">${escHtml(v.text)}</div>
+        <div class="chamber__sub">${escHtml(note)}</div>
       </div>`;
+    chEl.innerHTML =
+      mk(t("ch.fixed"), t("ch.note.fixed"), vFixed) +
+      mk(t("ch.bug"), t("ch.note.bug"), vBug) +
+      mk(t("ch.neutral"), t("ch.note.neutral"), vNeutral);
   }
 
-  updateChallengeProgress();
+  const vdEl = document.getElementById("rig-verdict");
+  if (vdEl) {
+    vdEl.innerHTML = `
+      <span class="stamp ${res.stampCls} is-stamped">${escHtml(res.stamp)}</span>
+      <p class="verdict-diag">${escHtml(t(res.diagKey))}</p>`;
+  }
 }
 
-function runArenaCard(cardId) {
-  clearTimeout(arenaState.runTimer);
-  arenaState.activeCard = cardId;
-  arenaState.discovered.add(cardId);
+function fireRig(expr, presetId) {
+  clearTimeout(rigState.timer);
+  rigState.expr = expr;
+  rigState.activeCartridge = presetId;
+  if (presetId) rigState.calibrated.add(presetId);
+  rigState.result = evaluateBench(rigState.scenario, expr, presetId);
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (reduced) {
-    arenaState.running = false;
-    renderArena();
-    return;
+  rigState.firing = !reduced;
+  renderRig();
+  if (!reduced) {
+    rigState.timer = setTimeout(() => {
+      rigState.firing = false;
+      const rigEl = document.getElementById("proof-rig");
+      if (rigEl) rigEl.classList.remove("is-firing");
+    }, 440);
   }
-  arenaState.running = true;
-  renderArena();
-  arenaState.runTimer = setTimeout(() => {
-    arenaState.running = false;
-    renderArena();
-  }, 430);
 }
 
-function initArena() {
+function selectCartridge(id) {
+  const sc = SCENARIOS[rigState.scenario];
+  const cart = sc.cartridges.find((c) => c.id === id);
+  if (!cart) return;
+  const inputEl = document.getElementById("custom-expr");
+  if (inputEl) inputEl.value = cart.expr;
+  fireRig(cart.expr, cart.id);
+}
+
+function initRig() {
   document.querySelectorAll("[data-scenario]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      arenaState.scenario = btn.dataset.scenario;
-      arenaState.running = false;
-      renderArena();
+      rigState.scenario = btn.dataset.scenario;
+      const sc = SCENARIOS[rigState.scenario];
+      const cart = sc.cartridges.find((c) => c.id === rigState.activeCartridge) || sc.cartridges[3];
+      const inputEl = document.getElementById("custom-expr");
+      if (inputEl) inputEl.value = cart.expr;
+      fireRig(cart.expr, cart.id);
     });
   });
-  renderArena();
+
+  const form = document.getElementById("custom-bench-form");
+  const input = document.getElementById("custom-expr");
+  if (form && input) {
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const expr = input.value.trim();
+      if (!expr) return;
+      fireRig(expr, null);
+    });
+  }
+
+  // Keyboard shortcuts 1-4 when not typing inside an input
+  window.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    const map = { "1": "lazy", "2": "crash", "3": "flaky", "4": "real" };
+    if (map[e.key]) selectCartridge(map[e.key]);
+  });
+
+  renderRig();
 }
 
-// ---------- Evidence published by .github/workflows/pages.yml ----------
+// ---------- CI Evidence Loader (.github/workflows/pages.yml compatible) ----------
 
 async function fetchJson(path) {
   const res = await fetch(path, { cache: "no-cache" });
@@ -571,24 +583,30 @@ async function loadCiEvidence() {
     });
   }
 
-  if (manifest && explorerApi) {
-    const commit = build?.sourceRevision?.commit;
-    const suffix = typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? ` · ${commit.slice(0, 7)}` : "";
-    await explorerApi.loadManifest(manifest, `evidence/manifest.json (CI${suffix})`, "evidence/manifest.json");
-    const commitLink = document.getElementById("ci-commit-link");
-    if (commitLink && suffix) {
-      commitLink.href = `${REPO}/commit/${commit}`;
-      commitLink.textContent = `CI commit ${commit.slice(0, 7)} ↗`;
-      commitLink.hidden = false;
+  const commit = build?.sourceRevision?.commit;
+  const validCommit = typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit);
+  const ciLink = document.getElementById("ci-commit-link");
+  if (ciLink) {
+    if (validCommit) {
+      ciLink.href = `${REPO}/commit/${commit}`;
+      ciLink.textContent = `Commit ${commit.slice(0, 7)}`;
+      ciLink.hidden = false;
+    } else {
+      ciLink.hidden = true;
     }
+  }
+
+  if (manifest && explorerApi) {
+    const label = validCommit ? `CI deploy ${commit.slice(0, 7)}` : "evidence/manifest.json";
+    await explorerApi.loadManifest(manifest, label, "evidence/manifest.json");
   }
 }
 
 initTheme();
 initLanguage();
-initInstallSwitchers();
+initInstallRail();
 initCopyButtons();
-initArena();
+initRig();
 explorerApi = initProofExplorer(document.getElementById("proof-explorer-mount"), {
   getLang: () => lang,
 });

@@ -1,88 +1,85 @@
-// French translations for AssertLedger showcase. English lives in index.html.
+// French translations for AssertLedger Metrology Proof Bench.
+// English lives in index.html. Zero emojis.
 export const FR = {
-  "meta.title": "AssertLedger — Ton test est au vert. A-t-il vraiment attrapé le bug ?",
+  "meta.title": "AssertLedger : Votre test passe. Prouvez qu'il attrape le bug.",
   "meta.description":
-    "Joue avec l'arène des 3 mondes, essaie de falsifier une preuve SHA-256 scellée, et connecte AssertLedger à ton terminal, ta CI ou ton agent IA en 2 minutes. 100 % Pure Rust.",
+    "AssertLedger exécute les mêmes octets de test sur le code corrigé, le bug connu et un contrôle neutre, puis scelle une preuve SHA-256 déterministe rejouable hors ligne.",
   skip: "Aller au contenu",
   "brand.aria": "Accueil AssertLedger",
   "nav.aria": "Navigation principale",
-  "nav.play": "Jouer",
+  "nav.bench": "Banc",
   "nav.tamper": "Tamper Lab",
-  "nav.ship": "Démarrer",
-  "nav.why": "Pourquoi Rust",
+  "nav.install": "Installation",
   "lang.aria": "Langue",
 
   copy: "Copier",
-  "copy.done": "✓ Copié",
+  "copy.done": "Copié",
   "copy.fail": "Échec",
-  "theme.toLight": "☀ Clair",
-  "theme.toDark": "☾ Sombre",
+  "theme.dark": "Labo sombre",
+  "theme.light": "Labo clair",
 
-  "hero.title": "Ton test est au vert. A-t-il vraiment attrapé le bug ?",
-  "hero.lede":
-    "AssertLedger exécute chaque test candidat sur le Code Corrigé, le Bug Connu et un Contrôle Neutre — puis scelle une preuve cryptographique rejouable hors ligne.",
+  "hero.title": "Votre test passe. Prouvez qu'il attrape le bug.",
+  "hero.sub":
+    "AssertLedger exécute les mêmes octets de test sur le code corrigé, le bug connu et un contrôle neutre, puis scelle une preuve SHA-256 déterministe rejouable hors ligne.",
+  "install.tabsAria": "Méthodes d'installation",
 
-  "arena.aria": "Arène interactive des 3 mondes",
-  "arena.title": "Arène des 3 mondes",
-  "arena.pick": "Clique sur une carte de test pour la lancer dans les 3 mondes :",
-  "arena.prompt": "Clique sur une carte de test ci-dessus pour la lancer dans les 3 mondes.",
-  "arena.running": "Exécution dans les 3 mondes…",
-  "arena.fixed": "Code Corrigé",
-  "arena.bug": "Bug Connu",
-  "arena.neutral": "Contrôle Neutre",
-  "arena.challenge": "Défi Pièges : {n}/4 découverts",
-  "arena.win": "🏆 4/4 pièges déjoués — tu penses comme AssertLedger !",
+  "rig.aria": "Banc de preuve à 3 chambres",
+  "rig.cartAria": "Cartouches de bugs",
+  "rig.bugLabel": "Cartouche de bug",
+  "rig.selectLabel": "Sélecteur de cartouche de test",
+  "rig.keysHint": "Touches 1 à 4",
+  "rig.customLabel": "Écrivez votre propre assertion",
+  "rig.runBtn": "Lancer le banc",
+  "rig.customHelp":
+    "Exécute votre expression JavaScript dans un bac à sable isolé sur les trois chambres. Essayez typeof, throw new Error(\"boom\") ou String(isEven).includes(\"% 2\").",
 
-  "tamper.eyebrow": "Coffre cryptographique · Replay hors ligne",
-  "tamper.title": "Ne nous crois pas sur parole. Essaie de tricher.",
-  "tamper.sub":
-    "Chaque manifeste est scellé par deux empreintes SHA-256 canoniques et un replay déterministe à 6 gates. Clique sur un bouton de triche — ou dépose ton propre manifest.json — et observe les sceaux casser en direct.",
-  "tamper.cliTip": "CLI : assertledger view manifest.json --open",
+  "cal.count": "{n}/4 calibrés",
+  "cal.done": "4/4 pièges calibrés",
+  "ch.fixed": "Code corrigé",
+  "ch.bug": "Bug connu",
+  "ch.neutral": "Contrôle neutre",
+  "ch.note.fixed": "Doit réussir aux 2 tentatives",
+  "ch.note.bug": "Doit échouer par assertion",
+  "ch.note.neutral": "Doit passer la réécriture équivalente",
 
-  "ship.eyebrow": "Prêt en 2 minutes",
-  "ship.title": "Un seul binaire pour ton terminal, ton agent IA et la CI.",
-  "ship.sub":
-    "Zéro dépendance à l'exécution. Empreintes vérifiées. Serveur MCP en lecture seule par défaut.",
-  "ship.termTitle": "Installation en 1 ligne",
-  "ship.termSub":
-    "Installe le binaire autonome sur macOS, Linux ou Windows avec contrôle SHA-256 automatique.",
-  "ship.releases": "GitHub Releases ↗",
-  "ship.mcpTitle": "Agents IA · MCP en 1 clic",
-  "ship.mcpLock": "37 outils lecture seule",
-  "ship.mcpSub":
-    "Laisse ton agent inspecter le dépôt, rejouer les preuves et expliquer les refus — l'exécution reste verrouillée derrière un opt-in explicite.",
-  "ship.add1Click": "1 clic ↗",
-  "ship.ciTitle": "GitHub Action · Résumé de preuve sur tes PR",
-  "ship.prHeading": "GitHub Actions · Résumé du job",
-  "ship.prCand": "Candidat",
-  "ship.prFixed": "Corrigé",
-  "ship.prBug": "Bug connu",
-  "ship.prNeutral": "Neutre",
-  "ship.prVerdict": "Statut",
+  "verdict.VERIFIED":
+    "A détecté le bug connu par assertion tout en réussissant sur le code corrigé et le contrôle neutre.",
+  "verdict.WEAK_ORACLE":
+    "A réussi même avec le bug actif. Renforcez l'assertion pour vérifier la sortie fautive.",
+  "verdict.CRASH":
+    "Une exception levée ou un plantage ne compte jamais comme détection. Utilisez une assertion déterministe.",
+  "verdict.INCONCLUSIVE":
+    "Les tentatives répétées ont divergé. Un test non déterministe ne peut pas sceller une preuve.",
+  "verdict.REFERENCE_FAILED":
+    "Échec sur le code corrigé. Un test de régression doit d'abord passer sur l'implémentation de référence.",
+  "verdict.NEUTRAL_FAILED":
+    "Échec sur le contrôle neutre équivalent. Vérifiez le comportement observable plutôt que le texte source.",
+  "verdict.SYNTAX_ERROR":
+    "Expression impossible à évaluer. Vérifiez la syntaxe JavaScript et relancez le banc.",
 
-  "why.eyebrow": "Architecture du moteur",
-  "why.title": "Écrit en Rust pur pour la vitesse et la certitude.",
-  "stat.speedTitle": "CLI 25× plus rapide à chaud",
-  "stat.speedDesc":
-    "Binaire natif sans coût de démarrage Node.js. Replays hors ligne et diagnostics instantanés.",
-  "stat.safeTitle": "#![forbid(unsafe_code)]",
-  "stat.safeDesc":
-    "Sûreté mémoire sur les 12 crates du workspace avec exécution argv stricte (zéro commande shell).",
-  "stat.mcpTitle": "MCP lecture seule par défaut",
-  "stat.mcpDesc":
-    "Sûr immédiatement pour Claude Code, Cursor, VS Code et Codex. L'exécution exige un opt-in explicite.",
-  "stat.offTitle": "Replay déterministe hors ligne",
-  "stat.offDesc":
-    "Zéro IA dans le verdict, zéro dépendance à l'horloge, zéro CDN dans le Proof Explorer autonome.",
+  "tamper.title": "Essayez de falsifier la preuve.",
+  "tamper.lead":
+    "Chaque manifeste est scellé par des empreintes SHA-256 canoniques UTF-16 et un replay pur à 6 gates. Cliquez sur une valeur encadrée pour la falsifier, ou déposez votre propre manifest.json local.",
 
-  "limits.label": "Limites explicites :",
-  "limits.text":
-    "Aucun LLM dans le verdict · trusted-local est NON SANDBOXÉ (utilise --container-image pour du code non fiable) · Le replay prouve l'intégrité, pas l'identité de l'auteur.",
-  "limits.link": "Modèle de sécurité ↗",
+  "spec.title": "Installez, connectez un agent ou branchez la CI.",
+  "spec.lead":
+    "AssertLedger est livré en binaire Rust autonome avec contrôle SHA-256, provenance SLSA et serveur MCP en lecture seule par défaut.",
+  "spec.leftTitle": "Installation et provenance",
+  "spec.leftDesc":
+    "Les deux scripts vérifient SHA256SUMS.txt avant d'installer le binaire. Contrôlez les attestations de build avec le CLI GitHub.",
+  "spec.slsaLabel": "Vérifier l'attestation SLSA de la release",
+  "spec.rightTitle": "Connecter votre agent de code",
+  "spec.rightDesc":
+    "Le serveur MCP expose 37 outils en lecture seule par défaut pour diagnostiquer les dépôts, rejouer les manifestes et expliquer les refus. L'exécution de candidats exige un opt-in explicite.",
+  "spec.cursor": "Installer dans Cursor",
+  "spec.vscode": "Installer dans VS Code",
+  "spec.mcpJsonLabel": "Fichier .mcp.json local au projet",
+  "spec.viewLabel": "Ouvrir un rapport Proof Explorer autonome",
+  "spec.bounds":
+    "<strong>Limites explicites :</strong> Aucun modèle dans la boucle de verdict. L'exécution locale <code>trusted-local</code> n'est pas sandboxée ; utilisez <code>--container-image</code> pour du code non fiable. Le replay prouve l'intégrité et la cohérence, pas l'identité du producteur.",
 
   "foot.aria": "Liens du projet",
   "foot.releases": "Releases",
-  "foot.docs": "Docs",
-  "foot.changelog": "Changelog",
+  "foot.docs": "Documentation",
   "foot.security": "Sécurité",
 };
