@@ -157,6 +157,10 @@ pub fn is_standard_noisy_dir_name(name: &str) -> bool {
     STANDARD_NOISY_DIRS.iter().any(|d| *d == lower) || lower.ends_with(".egg-info")
 }
 
+fn path_contains_noisy_dir(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(is_standard_noisy_dir_name)
+}
+
 fn to_portable_rel(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
@@ -688,7 +692,13 @@ pub fn inspect_repository_universal(
                 true
             }
             Err(err) => {
-                if let Ok(mut guard) = unreadable_cb.lock() {
+                if is_standard_noisy_dir_name(&name) || path_contains_noisy_dir(&rel) {
+                    if !matches!(name_key.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
+                        && let Ok(mut guard) = noisy_cb.lock()
+                    {
+                        guard.insert(rel);
+                    }
+                } else if let Ok(mut guard) = unreadable_cb.lock() {
                     guard.insert(rel, classify_io_reason(&err));
                 }
                 false
@@ -721,17 +731,25 @@ pub fn inspect_repository_universal(
                         }
                     }
                     Err(err) => {
-                        unreadable_map.insert(rel, classify_io_reason(&err));
+                        if path_contains_noisy_dir(&rel) {
+                            skipped_noisy_dirs.insert(rel);
+                        } else {
+                            unreadable_map.insert(rel, classify_io_reason(&err));
+                        }
                     }
                 }
             }
             Err(err) => {
                 let rel = extract_error_path(&root, &err);
-                let reason = err
-                    .io_error()
-                    .map(classify_io_reason)
-                    .unwrap_or_else(|| err.to_string());
-                unreadable_map.insert(rel, reason);
+                if path_contains_noisy_dir(&rel) {
+                    skipped_noisy_dirs.insert(rel);
+                } else {
+                    let reason = err
+                        .io_error()
+                        .map(classify_io_reason)
+                        .unwrap_or_else(|| err.to_string());
+                    unreadable_map.insert(rel, reason);
+                }
             }
         }
     }
@@ -953,7 +971,10 @@ pub fn walk_files_resilient(
                 !(meta.file_type().is_dir() && is_standard_noisy_dir_name(&name))
             }
             Err(err) => {
-                if let Ok(mut guard) = unreadable_cb.lock() {
+                if !is_standard_noisy_dir_name(&name)
+                    && !path_contains_noisy_dir(&rel)
+                    && let Ok(mut guard) = unreadable_cb.lock()
+                {
                     guard.insert(rel, classify_io_reason(&err));
                 }
                 false
@@ -989,17 +1010,21 @@ pub fn walk_files_resilient(
                         }
                     }
                     Err(err) => {
-                        unreadable_map.insert(rel, classify_io_reason(&err));
+                        if !path_contains_noisy_dir(&rel) {
+                            unreadable_map.insert(rel, classify_io_reason(&err));
+                        }
                     }
                 }
             }
             Err(err) => {
                 let rel = extract_error_path(root, &err);
-                let reason = err
-                    .io_error()
-                    .map(classify_io_reason)
-                    .unwrap_or_else(|| err.to_string());
-                unreadable_map.insert(rel, reason);
+                if !path_contains_noisy_dir(&rel) {
+                    let reason = err
+                        .io_error()
+                        .map(classify_io_reason)
+                        .unwrap_or_else(|| err.to_string());
+                    unreadable_map.insert(rel, reason);
+                }
             }
         }
     }

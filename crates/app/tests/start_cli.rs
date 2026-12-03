@@ -405,3 +405,100 @@ fn start_and_doctor_survive_real_world_python_repo_with_venv_gitignore_and_binar
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn start_and_doctor_handle_existing_git_hook_and_polyglot_disambiguation() {
+    let dir = temp_repo("polyglot-existing-hook");
+    fs::create_dir_all(dir.join(".git/hooks")).expect("mkdir .git/hooks");
+    let custom_hook = "#!/bin/sh\necho custom-husky-pre-push\n";
+    fs::write(dir.join(".git/hooks/pre-push"), custom_hook).expect("write custom pre-push");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"poly","scripts":{"test":"bun test"}}"#,
+    )
+    .expect("pkg");
+    fs::write(dir.join("bun.lock"), "").expect("bun.lock");
+    fs::write(dir.join("uv.lock"), "version = 1\n").expect("uv.lock");
+    fs::create_dir_all(dir.join("tests")).expect("tests");
+    fs::write(
+        dir.join("tests/app.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n",
+    )
+    .expect("app.test.ts");
+
+    // 1. `assertledger start --lang fr` must NOT abort on pre-existing pre-push hook!
+    let start_fr = Command::new(bin())
+        .args(["start", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start fr");
+    assert!(
+        start_fr.status.success(),
+        "start must stay unblocked when pre-push hook already exists: stdout={} stderr={}",
+        String::from_utf8_lossy(&start_fr.stdout),
+        String::from_utf8_lossy(&start_fr.stderr)
+    );
+    let start_text = String::from_utf8_lossy(&start_fr.stdout);
+    assert!(
+        start_text.contains("Hook Git pre-push"),
+        "start must inform user that existing pre-push hook is preserved: {start_text}"
+    );
+    assert!(
+        !start_text.contains("Inspecter les conflits"),
+        "start must not treat existing pre-push as a blocking conflict: {start_text}"
+    );
+
+    // 2. `assertledger doctor . --brief --lang fr` reports polyglot ambiguity in plain French
+    let doc_ambig = Command::new(bin())
+        .args(["doctor", ".", "--brief", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("doctor ambiguous");
+    let ambig_text = String::from_utf8_lossy(&doc_ambig.stdout);
+    assert!(
+        ambig_text.contains("plusieurs gestionnaires de paquets"),
+        "doctor --brief must explain package manager ambiguity in FR: {ambig_text}"
+    );
+    assert!(
+        ambig_text.contains("--package-manager"),
+        "doctor --brief must suggest --package-manager: {ambig_text}"
+    );
+
+    // 3. Passing `--package-manager bun` disambiguates the polyglot repo cleanly!
+    let doc_ok = Command::new(bin())
+        .args([
+            "doctor",
+            ".",
+            "--package-manager",
+            "bun",
+            "--brief",
+            "--lang",
+            "fr",
+        ])
+        .current_dir(&dir)
+        .output()
+        .expect("doctor disambiguated");
+    assert!(
+        doc_ok.status.success(),
+        "doctor --package-manager bun must succeed on polyglot repo: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_ok.stdout),
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
+    let ok_text = String::from_utf8_lossy(&doc_ok.stdout);
+    assert!(
+        ok_text.contains("[OK] Depot pret pour AssertLedger"),
+        "{ok_text}"
+    );
+    assert!(
+        ok_text.contains("Detecte : bun:test, bun"),
+        "doctor --brief must display detected framework & package manager: {ok_text}"
+    );
+
+    // Custom pre-push hook must remain untouched
+    assert_eq!(
+        fs::read_to_string(dir.join(".git/hooks/pre-push")).unwrap(),
+        custom_hook
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

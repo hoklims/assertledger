@@ -45,7 +45,7 @@ const PLATFORMS = [
 ];
 
 function parseArgs(argv) {
-  const opts = { version: "3.5.0", out: "dist-npm", artifactsDir: null };
+  const opts = { version: "3.5.1", out: "dist-npm", artifactsDir: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--version" && argv[i + 1]) {
@@ -56,7 +56,7 @@ function parseArgs(argv) {
       opts.artifactsDir = argv[++i];
     } else if (arg === "-h" || arg === "--help") {
       console.log(
-        "Usage: node packaging/npm/generate.mjs [--version 3.5.0] [--out dist-npm] [--artifacts-dir path]"
+        "Usage: node packaging/npm/generate.mjs [--version 3.5.1] [--out dist-npm] [--artifacts-dir path]"
       );
       process.exit(0);
     } else {

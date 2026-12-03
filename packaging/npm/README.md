@@ -21,13 +21,13 @@ This directory contains the generator (`generate.mjs`) for publishing the pure-R
 Generate package manifests and shim for a release version:
 
 ```sh
-node packaging/npm/generate.mjs --version 3.5.0 --out dist-npm
+node packaging/npm/generate.mjs --version 3.5.1 --out dist-npm
 ```
 
 Optionally stage extracted release binaries automatically (expects `<artifacts-dir>/<target>/assertledger[.exe]`):
 
 ```sh
-node packaging/npm/generate.mjs --version 3.5.0 --out dist-npm --artifacts-dir release-binaries
+node packaging/npm/generate.mjs --version 3.5.1 --out dist-npm --artifacts-dir release-binaries
 ```
 
 Publish the 4 platform packages first (with `--access public`), then publish the `assertledger` meta-package.

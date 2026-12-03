@@ -1045,9 +1045,9 @@ fn initialize_repository_cli(
         ));
     }
 
-    if manager_facts.len() > 1
+    if (manager_facts.len() > 1 && options.package_manager.is_none())
         || (options.package_manager.is_some()
-            && manager_facts.len() == 1
+            && !manager_facts.is_empty()
             && options
                 .package_manager
                 .as_ref()

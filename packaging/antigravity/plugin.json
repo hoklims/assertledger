@@ -1,7 +1,7 @@
 {
   "name": "assertledger",
   "displayName": "AssertLedger",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "description": "Fail-closed, cryptographically replayable proof engine for AI-generated regression tests. Verify bug fixes, replay sealed manifests, and inspect visual proof cards.",
   "author": {
     "name": "hoklims",

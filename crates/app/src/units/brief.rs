@@ -240,6 +240,36 @@ pub fn translate_reason_code(code: &str, lang: Lang) -> String {
         ("PACKAGE_MANAGER_UNDETECTED", Lang::Fr) => Some("gestionnaire de paquets non detecte"),
         ("PACKAGE_MANAGER_UNDETECTED", Lang::En) => Some("package manager not detected"),
 
+        ("PACKAGE_MANAGER_AMBIGUOUS", Lang::Fr) => {
+            Some("plusieurs gestionnaires de paquets detectes sur ce depot")
+        }
+        ("PACKAGE_MANAGER_AMBIGUOUS", Lang::En) => {
+            Some("multiple package managers detected in this repository")
+        }
+
+        ("FRAMEWORK_AMBIGUOUS", Lang::Fr) => {
+            Some("plusieurs frameworks de test detectes sur ce depot")
+        }
+        ("FRAMEWORK_AMBIGUOUS", Lang::En) => {
+            Some("multiple test frameworks detected in this repository")
+        }
+
+        ("FRAMEWORK_UNDETECTED", Lang::Fr) => Some("aucun framework de test detecte"),
+        ("FRAMEWORK_UNDETECTED", Lang::En) => Some("no test framework detected"),
+
+        ("FRAMEWORK_UNSUPPORTED", Lang::Fr) => {
+            Some("framework detecte non pris en charge par l'adaptateur integre")
+        }
+        ("FRAMEWORK_UNSUPPORTED", Lang::En) => {
+            Some("detected framework is not supported by the built-in adapter")
+        }
+
+        ("BASE_TESTS_MISSING", Lang::Fr) => Some("aucun fichier de test detecte"),
+        ("BASE_TESTS_MISSING", Lang::En) => Some("no test files detected"),
+
+        ("CONFIG_CONFLICT", Lang::Fr) => Some("conflit avec assertledger.config.json existant"),
+        ("CONFIG_CONFLICT", Lang::En) => Some("conflict with existing assertledger.config.json"),
+
         ("TEST_COMMAND_REQUIRED", Lang::Fr) => Some("commande de test requise"),
         ("TEST_COMMAND_REQUIRED", Lang::En) => Some("test command required"),
 
@@ -555,7 +585,7 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
 
-    let frameworks: Vec<String> = result
+    let mut detected_items: Vec<String> = result
         .get("detectedFrameworks")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -565,6 +595,17 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
                 .collect()
         })
         .unwrap_or_default();
+
+    if detected_items.is_empty()
+        && let Some(det) = result.get("detections").and_then(Value::as_object)
+    {
+        if let Some(fw) = det.get("framework").and_then(Value::as_str) {
+            detected_items.push(fw.to_string());
+        }
+        if let Some(pm) = det.get("packageManager").and_then(Value::as_str) {
+            detected_items.push(pm.to_string());
+        }
+    }
 
     let mut lines = Vec::with_capacity(4);
     if is_ok {
@@ -579,8 +620,8 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
         });
     }
 
-    if !frameworks.is_empty() {
-        let list = summarize_name_list(&frameworks, 3);
+    if !detected_items.is_empty() {
+        let list = summarize_name_list(&detected_items, 4);
         lines.push(match lang {
             Lang::Fr => format!("Detecte : {list}"),
             Lang::En => format!("Detected: {list}"),
@@ -595,20 +636,53 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
         });
     }
 
-    lines.push(match (is_ok, lang) {
-        (true, Lang::Fr) => {
-            "Action : lancez 'assertledger plug --dry-run' ou 'assertledger check --dry-run'."
+    let pm_issue = reason_codes.iter().any(|c| {
+        matches!(
+            *c,
+            "PACKAGE_MANAGER_AMBIGUOUS" | "PACKAGE_MANAGER_UNDETECTED"
+        )
+    });
+    let fw_issue = reason_codes.iter().any(|c| {
+        matches!(
+            *c,
+            "FRAMEWORK_AMBIGUOUS"
+                | "FRAMEWORK_UNDETECTED"
+                | "FRAMEWORK_UNSUPPORTED"
+                | "TEST_FRAMEWORK_NOT_DETECTED"
+                | "TEST_FRAMEWORK_UNSUPPORTED"
+                | "MULTIPLE_TEST_FRAMEWORKS_DETECTED"
+        )
+    });
+
+    lines.push(match (is_ok, pm_issue, fw_issue, lang) {
+        (true, _, _, Lang::Fr) => {
+            "Action : lancez 'assertledger start --lang fr' ou 'assertledger plug . --dry-run'."
                 .to_string()
         }
-        (true, Lang::En) => {
-            "Next: run 'assertledger plug --dry-run' or 'assertledger check --dry-run'.".to_string()
+        (true, _, _, Lang::En) => {
+            "Next: run 'assertledger start --lang en' or 'assertledger plug . --dry-run'."
+                .to_string()
         }
-        (false, Lang::Fr) => {
+        (false, true, _, Lang::Fr) => {
+            "Action : precisez le gestionnaire avec '--package-manager <bun|npm|pnpm|yarn|uv|poetry|pip>'."
+                .to_string()
+        }
+        (false, true, _, Lang::En) => {
+            "Next: specify the package manager with '--package-manager <bun|npm|pnpm|yarn|uv|poetry|pip>'."
+                .to_string()
+        }
+        (false, false, true, Lang::Fr) => {
             "Action : indiquez votre framework avec '--framework' ou '--test-command-json'."
                 .to_string()
         }
-        (false, Lang::En) => {
+        (false, false, true, Lang::En) => {
             "Next: specify your framework with '--framework' or '--test-command-json'.".to_string()
+        }
+        (false, false, false, Lang::Fr) => {
+            "Action : lancez 'assertledger doctor .' pour le detail complet.".to_string()
+        }
+        (false, false, false, Lang::En) => {
+            "Next: run 'assertledger doctor .' for full diagnostic details.".to_string()
         }
     });
 
