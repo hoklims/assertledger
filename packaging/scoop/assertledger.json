@@ -1,13 +1,13 @@
 {
-  "version": "3.2.0",
+  "version": "3.3.0",
   "description": "Fail-closed, cryptographically replayable proof engine for AI-generated tests",
   "homepage": "https://hoklims.github.io/assertledger/",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/hoklims/assertledger/releases/download/v3.2.0/assertledger-v3.2.0-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/hoklims/assertledger/releases/download/v3.3.0/assertledger-v3.3.0-x86_64-pc-windows-msvc.zip",
       "hash": "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS_TXT_WINDOWS_X86_64",
-      "extract_dir": "assertledger-v3.2.0-x86_64-pc-windows-msvc"
+      "extract_dir": "assertledger-v3.3.0-x86_64-pc-windows-msvc"
     }
   },
   "bin": [

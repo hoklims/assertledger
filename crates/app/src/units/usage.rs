@@ -6,6 +6,8 @@ pub const USAGE: &str = concat!(
     "       (legacy alias: testforge <command> [arguments] [--json])\n",
     "\n",
     "Commands:\n",
+    "  start [repository] [--write] [--allow-unsafe-execution] [--open] [--out PATH] [--json] [--lang fr|en]\n",
+    "                                               Guided 3-step onboarding (check, plug, first proof)\n",
     "  explain CODE [CODE ...] [--json]             Explain reason codes and safe next actions\n",
     "  check [repository] [--before REF] [--after REF] --neutral REF --neutral-reason TEXT\n",
     "        --test PATH [--base-test PATH ...] [--out RELATIVE_DIRECTORY]\n",

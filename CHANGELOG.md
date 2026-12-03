@@ -1,5 +1,26 @@
 # Changelog
 
+## [3.3.0] - 2026-12-03
+
+AssertLedger v3.3.0 introduces **`assertledger start`** — a single guided 3-step onboarding command
+for first-time and non-technical users — while preserving every fail-closed security, opt-in
+execution, and read-only default invariant (`#![forbid(unsafe_code)]`).
+
+### Highlights
+
+- **Guided 1-Command Onboarding (`assertledger start`)**:
+  - Runs 3 plain-language steps in FR or EN (`--lang fr|en`, auto-detected from environment):
+    1. **`[1/3]` Repository Check** (static, read-only): scans files, test frameworks, detected AI
+       assistants, and existing proof manifests.
+    2. **`[2/3]` Assistant Integration**: safely previews Plug & Play by default (or applies
+       read-only MCP + `.agents/skills/assertledger/SKILL.md` + non-blocking advisory hooks with
+       `--write`, refusing conflicts without overwriting).
+    3. **`[3/3]` First Proof**: replays an existing repository proof manifest in-memory, or runs
+       the built-in 3-world fixture demo when `--allow-unsafe-execution` is explicitly provided,
+       and optionally renders/opens the Simple View Proof Explorer (`--out` / `--open`).
+  - Supports pure machine-readable `--json` output and returns exit code `0` on clean preview/run,
+    `2` on plug conflict or failed/tampered proof, and `64` on usage error.
+
 ## [3.2.0] - 2026-12-03
 
 AssertLedger v3.2.0 focuses on **zero-friction AI assistant onboarding** and **plain-language proof

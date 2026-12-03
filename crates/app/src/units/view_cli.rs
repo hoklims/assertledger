@@ -201,7 +201,7 @@ fn read_bounded_stdin() -> Result<String, String> {
     String::from_utf8(buf).map_err(|err| format!("Manifest stdin is not valid UTF-8: {err}"))
 }
 
-fn default_temp_report_path() -> PathBuf {
+pub(crate) fn default_temp_report_path() -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -211,7 +211,7 @@ fn default_temp_report_path() -> PathBuf {
 }
 
 /// Opens `path` in the OS default browser using argv-only `Command::new` (never a shell).
-fn open_in_browser(path: &Path) -> Result<(), String> {
+pub(crate) fn open_in_browser(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     let mut cmd = Command::new("explorer.exe");
     #[cfg(target_os = "macos")]
