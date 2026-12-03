@@ -32,7 +32,7 @@ use engine_rs::container::{parse_container_runtime_command, parse_container_tran
 use engine_rs::demo::{FixtureDemoResult, run_fixture_demo_with};
 use engine_rs::engine::{
     RepositoryAuditOptions, RepositoryLinkAssessment, analyze_repository, assess_repository_links,
-    audit_repository, effective_excludes, walk_files,
+    audit_repository, effective_excludes,
 };
 use engine_rs::git_regression::{
     GitRegressionContainerOptions, GitRegressionOptions, render_git_regression_summary,
@@ -886,7 +886,38 @@ fn initialize_repository_cli(
         .collect();
     inv_exclude_list.extend(repository_exclude.iter().cloned());
     let inv_excludes = effective_excludes(&inv_exclude_list)?;
-    let inventory = walk_files(&root, &inv_excludes, true, None)?;
+    let resilient = engine_rs::scan::walk_files_resilient(&root, &inv_excludes)?;
+    if !resilient.unreadable_paths.is_empty() {
+        if !options.dry_run {
+            let first = &resilient.unreadable_paths[0];
+            return Err(format!("{}: {}", first.path, first.reason));
+        }
+        let preview: Vec<String> = resilient
+            .unreadable_paths
+            .iter()
+            .take(3)
+            .map(|u| format!("{} ({})", u.path, u.reason))
+            .collect();
+        let extra = resilient.unreadable_paths.len().saturating_sub(3);
+        let suffix = if extra > 0 {
+            format!(" (+{extra})")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "Note: skipped {} unreadable path(s) during doctor scan: {}{}",
+            resilient.unreadable_paths.len(),
+            preview.join(", "),
+            suffix
+        );
+    }
+    let inventory = engine_rs::engine::RepositoryInventory {
+        files: resilient.files,
+        directories: Vec::new(),
+        links: resilient.links,
+        total_bytes: 0,
+    };
 
     let candidate_roots = ["tests/candidates"];
     let outside_candidate_roots = |file: &str| -> bool {
@@ -897,7 +928,7 @@ fn initialize_repository_cli(
         })
     };
 
-    let in_scope_files: Vec<String> = inventory
+    let mut in_scope_files: Vec<String> = inventory
         .files
         .iter()
         .filter(|f| outside_candidate_roots(f))
@@ -906,14 +937,29 @@ fn initialize_repository_cli(
 
     let mut contents: HashMap<String, String> = HashMap::new();
     let mut evidence_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut unreadable_evidence: BTreeSet<String> = BTreeSet::new();
     for file in &in_scope_files {
         if init_evidence_kind(file).is_some() || file == "package.json" || file == "pyproject.toml"
         {
-            let bytes = fs::read(root.join(file)).map_err(|e| e.to_string())?;
+            let bytes = match fs::read(root.join(file)) {
+                Ok(b) => b,
+                Err(e) if options.dry_run => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Note: skipped unreadable evidence file during doctor scan: {file} ({e})"
+                    );
+                    unreadable_evidence.insert(file.clone());
+                    continue;
+                }
+                Err(e) => return Err(format!("{file}: {e}")),
+            };
             let text = String::from_utf8_lossy(&bytes).into_owned();
             evidence_bytes.insert(file.clone(), bytes);
             contents.insert(file.clone(), text);
         }
+    }
+    if !unreadable_evidence.is_empty() {
+        in_scope_files.retain(|f| !unreadable_evidence.contains(f));
     }
 
     let package_doc: Option<Map<String, Value>> = match contents.get("package.json") {

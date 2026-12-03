@@ -1,5 +1,35 @@
 # Changelog
 
+## [3.5.0] - 2026-12-03
+
+AssertLedger v3.5.0 introduces a **universal, `.gitignore`-aware, resilient repository scanner**
+powered by the `ignore` (`ripgrep`) traversal engine so `assertledger start` and `assertledger doctor`
+work fast and reliably on **any** real-world repository across Windows, macOS, and Linux.
+
+### Highlights
+
+- **Universal Resilient Repository Scanner (`engine_rs::scan`)**:
+  - Respects root & nested `.gitignore`, `.git/info/exclude`, `.ignore`, and `.assertledgerignore`
+    even outside a `.git` repository (`require_git(false)`), while staying deterministic across
+    machines (`git_global(false)`, `parents(false)`).
+  - Automatically prunes standard noisy virtual-environment, build, and cache directories
+    (`.venv`, `venv`, `target`, `dist`, `__pycache__`, `.pytest_cache`, `.next`, `.cache`,
+    `node_modules`, `.worktrees`, etc.).
+  - Immune to Windows NTFS directory junctions / reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`),
+    symlinks, `PermissionDenied` (`os error 5`), and giant binary files: problematic entries are
+    isolated and reported transparently with their exact relative paths instead of crashing.
+  - Bounded inspection reads (≤ 256 KiB per candidate manifest/test header; binary files skipped).
+- **Multi-Ecosystem Detection**:
+  - Detects languages, package managers, and test frameworks across Python (`pytest`, `unittest`,
+    `uv`, `poetry`, `pip`), Rust (`cargo test`, `cargo nextest`, inline `#[cfg(test)]`), Go
+    (`go test`), JavaScript/TypeScript (`node:test`, `bun:test`, `vitest`, `jest`, `mocha`,
+    `playwright`, `cypress`), Java/Kotlin (`junit`), .NET (`xunit`, `nunit`, `mstest`), PHP
+    (`phpunit`, `pest`), and Ruby (`rspec`, `minitest`).
+- **Automated 3-OS Crash-Test Suite**:
+  - Added dedicated crash-test coverage for Python `.venv` + symlinks, nested `.gitignore`,
+    non-Git folders with `.gitignore`, large binaries, `PermissionDenied` subtrees, and polyglot
+    repositories.
+
 ## [3.4.0] - 2026-12-03
 
 AssertLedger v3.4.0 upgrades the onboarding and terminal experience into a complete

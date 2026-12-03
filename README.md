@@ -9,9 +9,9 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 [Quickstart](#quickstart-3-steps) · [Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.4.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Modernization `start` · Hook `--gate` · MCP Apps (`SEP-1865`) · MIT**
+**v3.5.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Modernization `start` · Hook `--gate` · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.4.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.5.0 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
 contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Node.js,
 Bun, or Docker are only needed as target runtimes when verifying JS/TS repositories.
@@ -80,7 +80,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, edition 2024):
   ```sh
-  git clone --branch v3.4.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.5.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
