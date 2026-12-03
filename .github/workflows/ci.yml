@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/rust-anything-migration, feat/rust-100-cutover, feat/v3.1-dx-proof-explorer]
+    branches: [main, feat/rust-anything-migration, feat/rust-100-cutover, feat/v3.1-dx-proof-explorer, feat/v3.2-mcp-apps-harness-plug]
   pull_request:
 
 permissions:
@@ -38,6 +38,38 @@ jobs:
             node --version
           fi
           cargo test --workspace -- --test-threads=2
+      - name: v3.2 smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            DEBUG_BIN="./target/debug/assertledger.exe"
+          else
+            DEBUG_BIN="./target/debug/assertledger"
+          fi
+
+          if [[ ! -f "${DEBUG_BIN}" ]]; then
+            cargo build --bin assertledger
+          fi
+          test -f "${DEBUG_BIN}"
+
+          # 1. demo --brief --lang en (exit 0 and concise non-empty output)
+          BRIEF_OUT="$("${DEBUG_BIN}" demo --allow-unsafe-execution --brief --lang en | tr -d '\r')"
+          printf '%s\n' "${BRIEF_OUT}"
+          test -n "${BRIEF_OUT}"
+          BRIEF_LINES="$(printf '%s\n' "${BRIEF_OUT}" | wc -l | tr -d ' ')"
+          test "${BRIEF_LINES}" -ge 1 -a "${BRIEF_LINES}" -le 12
+
+          # 2. hook claude-code (stdin {} -> valid JSON with "continue": true)
+          HOOK_OUT="$(printf '{}' | "${DEBUG_BIN}" hook claude-code)"
+          printf '%s\n' "${HOOK_OUT}" | jq -e '.continue == true' > /dev/null
+
+          # 3. plug . --dry-run --json (exit 0 and valid JSON)
+          PLUG_OUT="$("${DEBUG_BIN}" plug . --dry-run --json)"
+          printf '%s\n' "${PLUG_OUT}" | jq -e 'type == "object"' > /dev/null
+
+          echo "v3.2 smoke tests passed."
       - name: Build release binary
         run: cargo build --release --bin assertledger
       - name: Smoke-test release binary, Proof Explorer, installers, action.yml, and MCP stdio handshake

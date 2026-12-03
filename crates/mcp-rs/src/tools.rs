@@ -7,9 +7,15 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use contracts_rs::schemas;
-use rmcp::model::{JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{JsonObject, MetaObject, Tool, ToolAnnotations};
 
 use crate::schemas as mcp_schemas;
+
+/// SEP-1865 MCP Apps URI for the embedded AssertLedger Proof Card UI.
+pub const PROOF_CARD_RESOURCE_URI: &str = "ui://assertledger/proof-card.html";
+
+/// Standard MCP Apps HTML MIME type (SEP-1865).
+pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
 /// Identifies one logical tool family; legacy `testforge_*` aliases share the exact same
 /// `ToolKind`, schema objects, titles, descriptions, and annotations.
@@ -75,6 +81,46 @@ fn unsafe_annotations() -> ToolAnnotations {
     ToolAnnotations::from_raw(None, Some(false), Some(true), Some(false), Some(true))
 }
 
+fn ui_meta_for_tool(kind: ToolKind, name: &str) -> Option<MetaObject> {
+    let has_proof_card_ui = matches!(
+        kind,
+        ToolKind::Replay
+            | ToolKind::QualificationReplay
+            | ToolKind::Doctor
+            | ToolKind::Provider
+            | ToolKind::Verify
+            | ToolKind::VerifyV3
+            | ToolKind::Check
+            | ToolKind::Qualify
+            | ToolKind::DoctorRuntime
+    );
+    if !has_proof_card_ui {
+        return None;
+    }
+
+    let mut meta = MetaObject::new();
+    meta.insert(
+        "ui".to_string(),
+        serde_json::json!({
+            "resourceUri": PROOF_CARD_RESOURCE_URI,
+        }),
+    );
+    if name == "assertledger_provider" {
+        meta.insert(
+            "com.google.antigravity/ui".to_string(),
+            serde_json::json!({
+                "entrypoints": [
+                    {
+                        "type": "aux_pane",
+                        "title": "AssertLedger Proof",
+                    }
+                ],
+            }),
+        );
+    }
+    Some(meta)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn register_one(
     out: &mut Vec<RegisteredTool>,
@@ -97,6 +143,9 @@ fn register_one(
     }
     if let Some(ann) = annotations {
         tool = tool.with_annotations(ann);
+    }
+    if let Some(meta) = ui_meta_for_tool(kind, name) {
+        tool = tool.with_meta(meta);
     }
     out.push(RegisteredTool { kind, tool });
 }

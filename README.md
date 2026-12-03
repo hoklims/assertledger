@@ -7,14 +7,43 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 **English** · [Français](README.fr.md)
 
-[Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
+[Quickstart](#quickstart-3-steps) · [Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.1.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · `node:test` & `bun:test` target adapters · Proof Explorer · CLI & MCP · MIT**
+**v3.2.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · MCP Apps (`SEP-1865`) · Plug & Play · Proof Explorer · CLI & MCP · MIT**
 
-AssertLedger v3.1.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.2.0 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
 contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Node.js,
 Bun, or Docker are only needed as target runtimes when verifying JS/TS repositories.
+
+## Quickstart (3 steps)
+
+1. **Install the verified native binary:**
+   ```sh
+   # macOS / Linux:
+   curl -fsSL https://hoklims.github.io/assertledger/install.sh | sh
+   ```
+   ```powershell
+   # Windows (PowerShell):
+   irm https://hoklims.github.io/assertledger/install.ps1 | iex
+   ```
+2. **Plug into your AI assistant in 1 command** (auto-detects Claude Code, Cursor, Codex, VS Code,
+   Antigravity, and Git; read-only MCP + advisory hooks + reversible ownership lock):
+   ```sh
+   assertledger plug . --write
+   # Or install directly via native agent ecosystems:
+   npx skills add hoklims/assertledger
+   claude plugin add hoklims/assertledger
+   ```
+3. **See a verdict in 5 lines, as an inline MCP App card, or in Simple View:**
+   ```sh
+   # 5-line jargon-free verdict (add --lang fr or --lang en):
+   assertledger demo --brief
+   # Standalone Proof Explorer (Simple View by default, technical details collapsed):
+   assertledger view manifest.json --open
+   ```
+   Inside MCP Apps-compatible hosts (`SEP-1865`), proof tools also render the interactive inline
+   proof card (`ui://assertledger/proof-card.html`) directly in chat or in the Antigravity side pane.
 
 ## Install
 
@@ -53,7 +82,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, edition 2024):
   ```sh
-  git clone --branch v3.1.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.2.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -95,6 +124,10 @@ assertledger view manifest.json --out report.html
 
 What you get inside the Proof Explorer:
 
+- **Simple View by Default**: Opens directly on a non-technical verdict banner, plain-language
+  explanation of selected vs. rejected candidate tests, and a 1-click **Tamper Test** — with full
+  SHA-256 digests, the 6-gate pipeline, and raw per-attempt observations cleanly collapsed under
+  **Technical details**.
 - **3-Worlds Matrix**: Every candidate test evaluated against Fixed code (`REFERENCE`), Known fault
   (`TARGET`), and Neutral control (`NEUTRAL`), separating strong detections, `WEAK_ORACLE` tests,
   and operational errors (timeouts and crashes never count as bug detections).
@@ -147,6 +180,7 @@ It contains a correct parity function, an inverted version, a neutral equivalent
 tests above. Inspect [its request](examples/node-test/request.json), then run:
 
 ```sh
+assertledger demo --brief
 assertledger demo --allow-unsafe-execution
 # Generate an interactive HTML Proof Explorer at the same time:
 assertledger demo --allow-unsafe-execution --report-html report.html
@@ -156,9 +190,10 @@ assertledger verify examples/node-test/request.json --allow-unsafe-execution --j
 
 `demo` copies the shipped example to a disposable temporary directory and removes it afterward.
 Its result demonstrates the installed AssertLedger binary only; it is not evidence about your
-repository. On interactive terminals, commands print concise human-readable summaries (honoring
-`NO_COLOR` and `TERM=dumb`); passing `--json` always emits 100% pure machine-readable JSON on
-stdout with zero ANSI escape sequences.
+repository. Pass `--brief [--lang fr|en]` on `verify`, `replay`, `demo`, `doctor`, or `check` for a
+jargon-free 3–5 line summary (zero ANSI escape codes). On interactive terminals, standard commands
+print concise human-readable summaries (honoring `NO_COLOR` and `TERM=dumb`); passing `--json`
+always emits 100% pure machine-readable JSON on stdout with zero ANSI escape sequences.
 
 > **Run trusted code only.** `--allow-unsafe-execution` authorizes local code execution.
 > This backend is explicitly **UNSANDBOXED**. Use a trusted checkout; it cannot contain hostile code.
@@ -286,7 +321,51 @@ Read the [Git workflow guide](docs/git-regression.md) for limits and neutral-con
 
 An agent can propose a candidate; the deterministic Rust engine evaluates the observations.
 Every generated MCP configuration starts **read-only by default (37 tools)**; execution tools
-(**48 tools**) require an explicit operator opt-in (`--allow-unsafe-execution`).
+(**48 tools**) require an explicit operator opt-in (`--allow-unsafe-execution`). Generated lifecycle
+hooks are strictly **advisory and non-blocking by default** (`--strict` is opt-in).
+
+### 1-Command Universal Plug & Play (`assertledger plug` / `unplug`)
+
+```sh
+# Preview auto-detected assistants & Git hooks (safe dry-run by default):
+assertledger plug .
+
+# Apply read-only MCP config, portable skill, and advisory hooks with SHA-256 ownership lock:
+assertledger plug . --write
+
+# Cleanly remove only AssertLedger-owned files and entries:
+assertledger unplug . --write
+```
+
+### Native Ecosystem Bundles & MCP Apps (`SEP-1865`)
+
+- **Universal Agent Skill (`agentskills.io`)**:
+  ```sh
+  npx skills add hoklims/assertledger
+  ```
+  Ships `.agents/skills/assertledger/SKILL.md`.
+- **Claude Code Plugin** (`.claude-plugin/plugin.json` + `hooks/hooks.json`, read-only MCP +
+  advisory `Stop` hook):
+  ```sh
+  claude plugin add hoklims/assertledger
+  ```
+- **Antigravity Plugin** (`packaging/antigravity/`): bundles `plugin.json`, read-only
+  `mcp_config.json`, `hooks.json`, `skills/assertledger/SKILL.md`, and exposes the `aux_pane`
+  entrypoint (`AssertLedger Proof`) via `assertledger_provider`.
+- **MCP Apps Inline Proof Card (`ui://assertledger/proof-card.html`, `text/html;profile=mcp-app`)**:
+  MCP Apps-compatible hosts automatically render a self-contained visual verdict card alongside
+  `replay`, `doctor`, `provider`, `verify`, `check`, and `qualify` results — synced to the host's
+  light/dark theme with a 1-click **Tamper Test** and collapsed technical details.
+- **Stateless Rust Lifecycle Hooks**:
+  ```sh
+  assertledger hook claude-code
+  assertledger hook cursor
+  assertledger hook codex
+  assertledger hook git
+  ```
+  Reads bounded stdin JSON (up to 1 MiB), auto-discovers the latest local manifest, replays it in
+  memory (~5 ms), and emits a concise advisory summary (add `--strict` to block on invalid or
+  tampered evidence).
 
 ### Universal `.mcp.json` & client-specific setup
 
@@ -319,7 +398,7 @@ assertledger connect . --client claude-code --write
 `assertledger connect . --client mcp` prints a generic stdio descriptor without writing files.
 `assertledger disconnect . --client <target> --write` removes only byte-identical owned files.
 See the [client connections guide](docs/client-connections.md), the
-[agent skill](integrations/skill/SKILL.md), and the
+[portable agent skill](.agents/skills/assertledger/SKILL.md), and the
 [MCP v2 stdio reference](docs/reference.md#mcp-v2-over-stdio).
 
 ## Official GitHub Action

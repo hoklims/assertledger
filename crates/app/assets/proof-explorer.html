@@ -192,6 +192,36 @@ h1, h2, h3, h4, p, pre { margin: 0; }
 }
 .limitations strong { color: var(--amber); font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; }
 
+/* Simple View */
+.simple-hero { display: grid; gap: 14px; }
+.simple-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.simple-summary { font-size: 14.5px; color: var(--ink); line-height: 1.5; max-width: 72ch; margin-top: 6px; }
+.simple-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.outcome-list { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.outcome-item {
+  display: flex; align-items: flex-start; gap: 10px; padding: 10px 12px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-sunk);
+}
+.outcome-item.is-kept { border-color: var(--emerald-bd); background: var(--emerald-bg); }
+.outcome-item.is-weak { border-color: var(--amber-bd); background: var(--amber-bg); }
+.outcome-item.is-bad { border-color: var(--red-bd); background: var(--red-bg); }
+.outcome-text { display: grid; gap: 2px; min-width: 0; }
+.outcome-name { font-family: var(--font-mono); font-size: 12.5px; font-weight: 700; color: var(--ink); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.outcome-why { font-size: 12.5px; color: var(--ink-2); }
+.tech-toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.tech-toggle-btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 14px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong); background: var(--bg-card);
+  color: var(--ink-2); font-size: 12.5px; font-weight: 600;
+  transition: background var(--t), border-color var(--t), color var(--t);
+}
+.tech-toggle-btn:hover { background: var(--bg-hover); border-color: var(--ink-2); color: var(--ink); }
+.tech-toggle-btn[aria-expanded="true"] { border-color: var(--blue); color: var(--ink); }
+.tech-toggle-hint { font-size: 12px; color: var(--ink-3); }
+.tech-stack { display: grid; gap: 18px; }
+svg.ic { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+
 /* 3-Worlds Matrix */
 .matrix-wrap { overflow-x: auto; }
 table.matrix { width: 100%; border-collapse: collapse; min-width: 720px; }
@@ -468,6 +498,24 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
       emptyTitle: "Inspect & Verify an AssertLedger Proof Manifest",
       emptyDesc: "Drop any manifest.json here or choose a local file. All 4 cryptographic & semantic replay rails run offline in your browser.",
       verdictHero: "Campaign Verdict",
+      simpleVerifiedTitle: "VERIFIED",
+      simpleRejectedTitle: "REJECTED",
+      simpleInconclusiveTitle: "INCONCLUSIVE",
+      simpleTamperedTitle: "TAMPERED",
+      simpleVerifiedLine: "The selected test proves it catches the bug and passes cleanly on fixed code and neutral control.",
+      simpleRejectedLine: "No candidate test proved it can catch the bug without false positives.",
+      simpleInconclusiveLine: "Verification evidence is incomplete or unstable — re-run the campaign.",
+      simpleTamperedLine: "Integrity check failed: this proof was altered and is rejected by AssertLedger replay.",
+      keptTag: "Kept",
+      discardedTag: "Discarded",
+      simpleTamperBtn: "Tamper Test",
+      simpleRestoreBtn: "Restore Proof",
+      techToggleShow: "Technical details",
+      techToggleHide: "Hide technical details",
+      techToggleHint: "6-gate pipeline, full SHA-256 digests, raw observations, environment metadata",
+      techMetaTitle: "Environment, Policy & Integrity Seals",
+      themeLight: "Light",
+      themeDark: "Dark",
       selected: "Selected Candidates",
       noneSelected: "None selected",
       policy: "Policy",
@@ -561,6 +609,24 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
       emptyTitle: "Inspecter et vérifier un manifeste AssertLedger",
       emptyDesc: "Déposez n'importe quel manifest.json ici ou choisissez un fichier local. Les 4 rails cryptographiques et sémantiques s'exécutent hors ligne.",
       verdictHero: "Verdict de campagne",
+      simpleVerifiedTitle: "PROUVÉ",
+      simpleRejectedTitle: "REFUSÉ",
+      simpleInconclusiveTitle: "NON CONCLUANT",
+      simpleTamperedTitle: "ALTÉRÉ",
+      simpleVerifiedLine: "Le test retenu prouve qu'il détecte le bug et reste vert sur le code corrigé et le contrôle neutre.",
+      simpleRejectedLine: "Aucun test candidat n'a prouvé la détection du bug sans faux positif.",
+      simpleInconclusiveLine: "Les preuves sont incomplètes ou instables — relancez la campagne.",
+      simpleTamperedLine: "Contrôle d'intégrité échoué : cette preuve a été altérée et est rejetée par le replay AssertLedger.",
+      keptTag: "Retenu",
+      discardedTag: "Écarté",
+      simpleTamperBtn: "Tester l'inviolabilité",
+      simpleRestoreBtn: "Restaurer la preuve",
+      techToggleShow: "Détails techniques",
+      techToggleHide: "Masquer les détails techniques",
+      techToggleHint: "Pipeline 6 portes, empreintes SHA-256 complètes, observations brutes, environnement",
+      techMetaTitle: "Environnement, Politique & Sceaux d'intégrité",
+      themeLight: "Clair",
+      themeDark: "Sombre",
       selected: "Candidats retenus",
       noneSelected: "Aucun retenu",
       policy: "Politique",
@@ -927,6 +993,7 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
     selectedCandId: null,
     selectedWorldId: null,
     obsScope: "world",
+    showTechnical: false,
     rails: null
   };
 
@@ -1068,7 +1135,7 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
     document.documentElement.lang = state.lang;
     document.querySelectorAll("[data-t]").forEach(el => { el.textContent = t(el.dataset.t); });
     document.querySelectorAll("[data-set-lang]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.setLang === state.lang)));
-    document.getElementById("btn-theme").textContent = state.theme === "dark" ? "☀ Light" : "☾ Dark";
+    document.getElementById("btn-theme").textContent = state.theme === "dark" ? t("themeLight") : t("themeDark");
 
     const app = document.getElementById("app");
     if (!state.working) {
@@ -1098,14 +1165,79 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
     const selCand = (m.candidates || []).find(c => c.id === state.selectedCandId) || m.candidates?.[0];
     const selWorld = ws.find(w => w.id === state.selectedWorldId) || ws[0];
 
+    const iconShield = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z"/><path d="M9 12l2 2 4-4"/></svg>';
+    const iconAlert = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9v4m0 4h.01M10.3 3.9L1.8 18.5A2 2 0 003.5 21.5h17a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>';
+    const iconChev = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true" style="transition:transform 140ms ease;transform:' + (state.showTechnical ? "rotate(90deg)" : "rotate(0deg)") + '"><path d="M9 6l6 6-6 6"/></svg>';
+
     // 1. Tamper alert banner if broken
     const tamperBannerHtml = isTampered ? `
       <div class="tamper-banner" role="alert">
-        <span>⚠ ${esc(t("tamperWarn"))} ${state.tamperLog.length ? `<span class="mono" style="opacity:.9">[${esc(state.tamperLog[state.tamperLog.length - 1])}]</span>` : ""}</span>
+        <span style="display:inline-flex;align-items:center;gap:8px">${iconAlert}<span>${esc(t("tamperWarn"))} ${state.tamperLog.length ? `<span class="mono" style="opacity:.9">[${esc(state.tamperLog[state.tamperLog.length - 1])}]</span>` : ""}</span></span>
         ${state.tamperLog.length ? `<button type="button" class="btn btn-emerald btn-sm" id="banner-restore">${esc(t("restore"))}</button>` : ""}
       </div>` : "";
 
-    // 2. Verdict Hero
+    // 2. Simple View Verdict Hero (default view)
+    const decisionStatus = m.decision?.status || "ENGINE_ERROR";
+    const simpleTitle = isTampered
+      ? t("simpleTamperedTitle")
+      : decisionStatus === "VERIFIED"
+        ? t("simpleVerifiedTitle")
+        : decisionStatus === "INCONCLUSIVE"
+          ? t("simpleInconclusiveTitle")
+          : t("simpleRejectedTitle");
+    const simpleBadgeCls = isTampered ? "v-ENGINE_ERROR" : "v-" + decisionStatus;
+    const simpleLine = isTampered
+      ? t("simpleTamperedLine")
+      : decisionStatus === "VERIFIED"
+        ? t("simpleVerifiedLine")
+        : decisionStatus === "INCONCLUSIVE"
+          ? t("simpleInconclusiveLine")
+          : t("simpleRejectedLine");
+
+    const candidateExplanationsHtml = (m.candidates || []).map(c => {
+      const cRuns = (m.observations || []).filter(o => o.candidateId === c.id);
+      const badge = candidateBadge(c, selIds, cRuns);
+      const isKept = selIds.includes(c.id);
+      const itemCls = isKept ? "is-kept" : c.status === "WEAK_ORACLE" ? "is-weak" : "is-bad";
+      const tagPill = isKept ? "pill-emerald" : c.status === "WEAK_ORACLE" ? "pill-amber" : "pill-red";
+      const tagLabel = isKept ? t("keptTag") : t("discardedTag");
+      return `
+        <div class="outcome-item ${itemCls}">
+          <div class="outcome-text">
+            <div class="outcome-name">
+              <span>${esc(c.id)}</span>
+              <span class="pill ${tagPill}">${esc(tagLabel)}</span>
+            </div>
+            <div class="outcome-why">${esc(badge.plain)}</div>
+          </div>
+        </div>`;
+    }).join("");
+
+    const simpleHeroHtml = `
+      <section class="card">
+        <div class="card-hd">
+          <span class="card-title">${esc(t("verdictHero"))}</span>
+          <span class="pill ${r?.valid ? "pill-emerald" : "pill-red"}">${esc(r?.valid ? t("intactBadge") : t("brokenBadge"))}</span>
+        </div>
+        <div class="card-bd simple-hero">
+          <div class="simple-head">
+            <div>
+              <div class="verdict-row">
+                <span class="verdict-badge ${esc(simpleBadgeCls)}">${esc(simpleTitle)}</span>
+              </div>
+              <p class="simple-summary">${esc(simpleLine)}</p>
+            </div>
+            <div class="simple-actions">
+              ${state.tamperLog.length
+                ? `<button type="button" class="btn btn-emerald" id="simple-tamper-toggle">${iconShield}<span>${esc(t("simpleRestoreBtn"))}</span></button>`
+                : `<button type="button" class="btn btn-danger" id="simple-tamper-toggle">${iconAlert}<span>${esc(t("simpleTamperBtn"))}</span></button>`}
+            </div>
+          </div>
+          <div class="outcome-list">${candidateExplanationsHtml}</div>
+        </div>
+      </section>`;
+
+    // Technical Metadata & Seals (collapsed inside Technical details)
     const eng = m.evidenceContext?.engine;
     const adp = m.adapter?.kind || m.evidenceContext?.adapter?.name || "—";
     const iso = m.isolation?.level || m.evidenceContext?.execution?.isolation || "—";
@@ -1116,22 +1248,18 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
         <div>${m.limitations.map(l => `<div>• ${esc(l)}</div>`).join("")}</div>
       </div>` : "";
 
-    const heroHtml = `
+    const techMetaHtml = `
       <section class="card">
         <div class="card-hd">
-          <span class="card-title">${esc(t("verdictHero"))}</span>
-          <span class="pill ${r?.valid ? "pill-emerald" : "pill-red"}">${esc(r?.valid ? t("intactBadge") : t("brokenBadge"))}</span>
+          <span class="card-title">${esc(t("techMetaTitle"))}</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${(m.decision?.reasonCodes || []).map(rc => `<span class="pill pill-slate">${esc(rc)}</span>`).join("")}
+          </div>
         </div>
         <div class="card-bd">
           <div class="hero">
             <div>
-              <div class="verdict-row">
-                <span class="verdict-badge v-${esc(m.decision?.status || "ENGINE_ERROR")}">${esc(m.decision?.status || "UNKNOWN")}</span>
-                <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  ${(m.decision?.reasonCodes || []).map(rc => `<span class="pill pill-slate">${esc(rc)}</span>`).join("")}
-                </div>
-              </div>
-              <div class="meta-grid">
+              <div class="meta-grid" style="margin-top:0">
                 <div class="meta-box">
                   <div class="meta-k">${esc(t("selected"))}</div>
                   <div class="meta-v">${selIds.length ? selIds.map(id => `<span class="pill pill-emerald">${esc(id)}</span>`).join(" ") : `<span style="color:var(--ink-3)">${esc(t("noneSelected"))}</span>`}</div>
@@ -1166,8 +1294,8 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
                 <div class="seal-mini ${r?.semantics.ok ? "ok" : "bad"}"><span>${esc(t("sealSemantics"))}</span><span class="dot ${r?.semantics.ok ? "dot-ok" : "dot-bad"}"></span></div>
               </div>
               <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-                <button type="button" class="btn btn-danger" id="hero-tamper">⚡ ${esc(t("simTamper"))}</button>
-                <button type="button" class="btn btn-emerald" id="hero-restore" ${state.tamperLog.length ? "" : "disabled"}>↺ ${esc(t("restore"))}</button>
+                <button type="button" class="btn btn-danger" id="hero-tamper">${esc(t("simTamper"))}</button>
+                <button type="button" class="btn btn-emerald" id="hero-restore" ${state.tamperLog.length ? "" : "disabled"}>${esc(t("restore"))}</button>
               </div>
             </div>
           </div>
@@ -1375,11 +1503,11 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
         </div>
         <div class="card-bd">
           <div class="tamper-controls">
-            <button type="button" class="btn btn-danger" data-tamper="forgeObs">⚡ ${esc(t("simTamper"))}: ${esc(t("tForgeObs"))}</button>
+            <button type="button" class="btn btn-danger" data-tamper="forgeObs">${esc(t("simTamper"))}: ${esc(t("tForgeObs"))}</button>
             <button type="button" class="btn" data-tamper="flipStatus">${esc(t("tFlipStatus"))}</button>
             <button type="button" class="btn" data-tamper="timing">${esc(t("tTiming"))}</button>
             <button type="button" class="btn" data-tamper="forgeSel">${esc(t("tForgeSel"))}</button>
-            <button type="button" class="btn btn-emerald" id="lab-restore" ${state.tamperLog.length ? "" : "disabled"}>↺ ${esc(t("restore"))}</button>
+            <button type="button" class="btn btn-emerald" id="lab-restore" ${state.tamperLog.length ? "" : "disabled"}>${esc(t("restore"))}</button>
           </div>
           <div class="seals-grid">
             <div class="seal-card ${r.schema.ok ? "" : "is-bad"}">
@@ -1435,9 +1563,26 @@ window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
         </div>
       </section>`;
 
-    app.innerHTML = tamperBannerHtml + heroHtml + matrixHtml + inspectorHtml + tamperHtml;
+    const techToggleHtml = `
+      <div class="tech-toggle-row">
+        <button type="button" class="tech-toggle-btn" id="btn-toggle-tech" aria-expanded="${state.showTechnical}">
+          ${iconChev}
+          <span>${esc(state.showTechnical ? t("techToggleHide") : t("techToggleShow"))}</span>
+        </button>
+        <span class="tech-toggle-hint">${esc(t("techToggleHint"))}</span>
+      </div>`;
+
+    const techSectionHtml = state.showTechnical
+      ? `<div class="tech-stack" id="technical-details">${techMetaHtml}${inspectorHtml}${tamperHtml}</div>`
+      : "";
+
+    app.innerHTML = tamperBannerHtml + simpleHeroHtml + matrixHtml + techToggleHtml + techSectionHtml;
 
     // Bind events
+    const stt = document.getElementById("simple-tamper-toggle");
+    if (stt) stt.onclick = () => { if (state.tamperLog.length) restoreOriginal(); else applyTamper("forgeObs"); };
+    const btt = document.getElementById("btn-toggle-tech");
+    if (btt) btt.onclick = () => { state.showTechnical = !state.showTechnical; render(); };
     app.querySelectorAll("[data-copy]").forEach(b => b.onclick = (e) => { e.stopPropagation(); copyText(b.dataset.copy); });
     app.querySelectorAll("[data-pick-cand]").forEach(el => el.onclick = (e) => {
       state.selectedCandId = el.dataset.pickCand;

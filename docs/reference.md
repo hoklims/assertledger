@@ -15,12 +15,20 @@ and `--client mcp`); see [client connections](client-connections.md) and
 [developer entry points](developer-experience.md) for creation, conflicts and trust requirements.
 
 ```sh
+assertledger plug . --dry-run --json
+assertledger plug . --write --brief --lang en
+assertledger unplug . --write
+assertledger hook claude-code --root .
+assertledger hook cursor --root .
+assertledger hook codex --root .
+assertledger hook git --root .
 assertledger init . --dry-run --json
 assertledger init . --json
 assertledger setup . --client mcp-json --dry-run --json
 assertledger setup . --client mcp-json --write --json
 assertledger connect . --client cursor --write
 assertledger connect . --client vscode --write
+assertledger demo --brief --lang en
 assertledger demo --allow-unsafe-execution --json
 assertledger demo --allow-unsafe-execution --report-html report.html
 assertledger check . --neutral NEUTRAL --neutral-reason "..." --test tests/reg.test.js --base-test tests/base.test.js --dry-run
@@ -29,11 +37,13 @@ assertledger view manifest.json --out report.html
 assertledger audit . --json
 assertledger analyze . --json
 assertledger schema verification-request --json
+assertledger verify assertledger.request.json --allow-unsafe-execution --brief --lang en
 assertledger verify assertledger.request.json --allow-unsafe-execution --json
 assertledger verify assertledger.request.json --allow-unsafe-execution --report-html report.html
 assertledger verify assertledger.container-request.json --container-runtime '["docker"]' --json
 assertledger verify assertledger.windows-request.json --allow-windows-native-execution --json
 assertledger import-witness witness.json --out evidence --allow-unsafe-execution --json
+assertledger replay assertledger.manifest.json --brief --lang en
 assertledger replay assertledger.manifest.json --json
 assertledger provider --json
 assertledger export assertledger.export-request.json --json
@@ -56,6 +66,66 @@ On interactive terminals, human-readable commands (`demo`, `verify`, `replay`, `
 emit concise colored verdict headers and tables (respecting `NO_COLOR` and `TERM=dumb`). Whenever
 `--json` is passed, stdout is strictly pure machine-readable JSON with zero ANSI escape sequences.
 
+### Ultra-concise output (`--brief` and `--lang fr|en`)
+
+`verify`, `replay`, `demo`, `doctor`, and `check` (as well as `plug` / `unplug`) accept `--brief`
+and `--lang <fr|en>`:
+
+- **Language selection**: `--lang fr|en` takes precedence; when omitted, AssertLedger checks
+  `ASSERTLEDGER_LANG`, `LC_ALL`, and `LANG` (`fr*` selects French, otherwise English).
+- **Format**: 3–5 lines of plain text (< 60 tokens, zero ANSI escape codes, zero emojis) using
+  plain-language status tags (`[OK]` / `[FAIL]` / `[INFO]` in EN; `[OK]` / `[NON]` / `[INFO]` in
+  FR), human translations of common reason codes (`WEAK_ORACLE`, `TARGET_STRENGTH_INSUFFICIENT`,
+  `PROCESS_CRASH`, `TIMEOUT`, `COMPILE_ERROR`, `COLLECTION_ERROR`, `REGRESSION`, `FLAKY`,
+  `TAMPERED`, etc.), and one clear next action.
+- **Purity**: `--json` output is strictly unchanged; combining `--brief` and `--json` returns a
+  usage error with exit code `64`.
+
+### Universal Plug & Play (`plug` / `unplug`) and native bundles
+
+```sh
+assertledger plug [repository] [--harness auto|all|claude-code|cursor|codex|vscode|antigravity|git] [--dry-run|--write] [--json] [--brief] [--lang fr|en]
+assertledger unplug [repository] [--harness auto|all|claude-code|cursor|codex|vscode|antigravity|git] [--dry-run|--write] [--json] [--brief] [--lang fr|en]
+```
+
+- **Preview by default**: omitting `--write` runs in `--dry-run` mode and writes nothing.
+- **Auto-detection (`--harness auto`)**: detects `.claude`/`CLAUDE.md` (`claude-code`), `.cursor`
+  (`cursor`), `.codex`/`AGENTS.md` (`codex`), `.vscode` (`vscode`), `.gemini`/`.antigravity`
+  (`antigravity`), and `.git` (`git`).
+- **Managed writes**: installs `.agents/skills/assertledger/SKILL.md`, merges strictly read-only
+  MCP server entries (`assertledger mcp --root .`) into `.mcp.json` / `.cursor/mcp.json` /
+  `.vscode/mcp.json` without overwriting unrelated servers, merges advisory hooks into
+  `.claude/settings.json` (`hooks.Stop`), `.cursor/hooks.json`, or `.git/hooks/pre-push` (tagged
+  with `# assertledger-managed-hook`), and records SHA-256 ownership in
+  `.assertledger/plug.lock.json`.
+- **Conflict refusal & rollback**: foreign `"assertledger"` MCP entries, malformed JSON, or
+  foreign `.git/hooks/pre-push` files report `CONFLICT` before writing. `assertledger unplug --write`
+  removes only AssertLedger-owned files and merged entries matching the lock.
+- **Native bundles**: `.agents/skills/assertledger/SKILL.md` (`npx skills add hoklims/assertledger`),
+  `.claude-plugin/plugin.json` + `hooks/hooks.json` (`claude plugin add hoklims/assertledger`), and
+  `packaging/antigravity/` (`plugin.json`, `mcp_config.json`, `hooks.json`,
+  `skills/assertledger/SKILL.md`).
+
+### Stateless Rust lifecycle hooks (`hook`)
+
+```sh
+assertledger hook <claude-code|cursor|codex|git> [--root DIR] [--manifest PATH] [--strict] [--lang fr|en]
+```
+
+- Reads bounded stdin (maximum 1 MiB; safely handles empty or non-JSON stdin and extracts `cwd`,
+  `workspace_root`, or `hook_event_name` when JSON is present).
+- When `--manifest` is omitted, searches the root directory in deterministic order:
+  1. `.assertledger/last-manifest.json`
+  2. `preuve.json`
+  3. `manifest.json`
+  4. `proof.json`
+  5. `assertledger-manifest.json`
+- Runs deterministic in-memory Rust replay (~5 ms) and formats the `--brief` summary per harness:
+  - `claude-code`: JSON `{"continue": true, "systemMessage": "<brief>", "hookSpecificOutput": {"hookEventName": "<event|Stop>", "additionalContext": "<brief>"}}` (`continue: false` + exit `2` on invalid/tampered manifest with `--strict`).
+  - `cursor`: JSON `{"continue": true, "userMessage": "<brief>", "agentMessage": "<brief>"}` (`continue: false` + exit `2` on failure with `--strict`).
+  - `codex`: JSON `{"status": "ok"|"failed"|"missing", "summary": "<brief>"}` (exit `1` on failure with `--strict`).
+  - `git`: plain-text `--brief` summary (exit `0` by default; exit `1` on failure with `--strict`).
+
 ### Progressive `check` defaults and `--dry-run`
 
 `check` supports additive defaults when omitted:
@@ -75,7 +145,11 @@ zero-CDN HTML Proof Explorer embedded directly in the native binary. `demo` and 
 accept `--report-html <path>` to write the same standalone report alongside their normal output
 (without altering `--json` stdout when both flags are passed).
 
-The generated HTML report includes:
+The generated HTML report opens in **Simple View by default** and includes:
+- **Simple View & Technical Details Toggle**: plain-language verdict banner, clear explanation of
+  selected vs. rejected tests, and a 1-click **Tamper Test** upfront; full SHA-256 digests, the
+  6-gate pipeline, raw observations, and environment metadata are collapsed by default under
+  **Technical details**.
 - **3-Worlds Matrix**: candidate outcomes across Fixed code (`REFERENCE`), Known fault (`TARGET`),
   and Neutral control (`NEUTRAL`).
 - **Side-by-Side Bug ↔ Test Inspector**: declared world files, candidate gates, per-attempt
@@ -385,6 +459,30 @@ remain outside this static readiness result.
 [high-level Git options](git-regression.md), without a permission field, and returns the existing
 evidence manifest. The operator's capability is required for both tools.
 
+### MCP Apps (`SEP-1865`) inline proof card
+
+`assertledger mcp` advertises the MCP `resources` capability and implements `resources/list` and
+`resources/read` for the embedded, zero-CDN proof card:
+
+- **Resource URI**: `ui://assertledger/proof-card.html`
+- **MIME type**: `text/html;profile=mcp-app`
+- **Resource metadata**: `_meta: { "ui": { "prefersBorder": false } }` (unknown URIs return a
+  structured error).
+- **Tool UI attachment**: proof, verdict, and status tools (`assertledger_replay`,
+  `assertledger_qualification_replay`, `assertledger_doctor`, `assertledger_provider`,
+  `assertledger_verify`, `assertledger_verify_v3`, `assertledger_check`, `assertledger_qualify`,
+  `assertledger_doctor_runtime`, and their `testforge_*` aliases) declare
+  `_meta: { "ui": { "resourceUri": "ui://assertledger/proof-card.html" } }`.
+- **Antigravity side-pane entrypoint**: the read-only `assertledger_provider` tool (which accepts
+  `{}` or omitted arguments) additionally declares
+  `"com.google.antigravity/ui": { "entrypoints": [{ "type": "aux_pane", "title": "AssertLedger Proof" }] }`.
+- **Interactive capabilities**: implements the `SEP-1865` `postMessage` JSON-RPC 2.0 handshake
+  (`ui/initialize`, `ui/notifications/initialized`, `ui/notifications/tool-input`,
+  `ui/notifications/tool-result`, `ui/notifications/host-context-changed`, `ui/notifications/size-changed`,
+  and `ping`), syncs light/dark theme automatically from `hostContext.theme` and host CSS variables
+  (with manual Light/Dark and EN/FR toggles), shows a plain-language Simple View with a 1-click
+  live SHA-256 **Tamper Test**, and keeps full SHA-256 digests and raw JSON collapsed by default.
+
 ## GitHub Action (`action.yml`)
 
 The official composite action (`uses: hoklims/assertledger@v3`, defined in [`action.yml`](../action.yml))
@@ -395,7 +493,7 @@ to `$GITHUB_STEP_SUMMARY`, and emits a standalone HTML Proof Explorer report.
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `'latest'` | Release tag to install (e.g. `v3.1.0`) or `'latest'`. |
+| `version` | `'latest'` | Release tag to install (e.g. `v3.2.0`) or `'latest'`. |
 | `command` | `''` | Optional subcommand: `''` (install-only), `'doctor'`, `'demo'`, `'verify'`, or `'replay'`. |
 | `repository` | `'.'` | Repository path passed to `doctor`. |
 | `request` | `''` | Path to `request.json` when `command: verify`. |
@@ -426,9 +524,10 @@ archives also carry signed **SLSA build provenance** attestations generated via
 gh attestation verify <archive> --repo hoklims/assertledger
 ```
 
-Package-manager templates live under [`packaging/`](../packaging): Homebrew
-(`packaging/homebrew/assertledger.rb`), Scoop (`packaging/scoop/assertledger.json`), and a
-zero-`postinstall` npm binary-wrapper generator (`packaging/npm/`).
+Package-manager and plugin templates live under [`packaging/`](../packaging): Homebrew
+(`packaging/homebrew/assertledger.rb`), Scoop (`packaging/scoop/assertledger.json`), a
+zero-`postinstall` npm binary-wrapper generator (`packaging/npm/`), and the Antigravity plugin
+bundle (`packaging/antigravity/`).
 
 ## Continuous integration
 

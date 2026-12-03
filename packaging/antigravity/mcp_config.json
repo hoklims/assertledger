@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "assertledger": {
+      "command": "assertledger",
+      "args": [
+        "mcp",
+        "--root",
+        "."
+      ]
+    }
+  }
+}

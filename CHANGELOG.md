@@ -1,5 +1,57 @@
 # Changelog
 
+## [3.2.0] - 2026-12-03
+
+AssertLedger v3.2.0 focuses on **zero-friction AI assistant onboarding** and **plain-language proof
+readability**: native MCP Apps (`SEP-1865`) inline proof cards, a non-technical Simple View by
+default in the Proof Explorer, ultra-concise `--brief` verdicts (`--lang fr|en`), stateless Rust
+lifecycle hooks, and 1-command universal Plug & Play (`assertledger plug` / `unplug`) with native
+ecosystem bundles — while preserving `#![forbid(unsafe_code)]`, read-only MCP by default (37 tools;
+48 tools only with explicit `--allow-unsafe-execution`), advisory-by-default hooks, and every frozen
+schema, digest, and evidentiary invariant.
+
+### Highlights
+
+- **MCP Apps (`SEP-1865`) Inline Proof Card (`ui://assertledger/proof-card.html`)**:
+  - `assertledger mcp` now exposes MCP `resources/list` and `resources/read` serving a self-contained
+    inline proof card (`ui://assertledger/proof-card.html`, MIME `text/html;profile=mcp-app`, zero
+    CDN) attached via `_meta.ui.resourceUri` to proof, verdict, and status tools (`replay`,
+    `qualification_replay`, `doctor`, `provider`, `verify`, `verify_v3`, `check`, `qualify`,
+    `doctor_runtime` and their `testforge_*` aliases).
+  - Automatically adapts to the host's light/dark theme (`hostContext.theme` and host CSS variables),
+    supports EN/FR display, includes a 1-click **Tamper Test** button that recomputes SHA-256 live,
+    and declares the Antigravity `com.google.antigravity/ui` `aux_pane` entrypoint on
+    `assertledger_provider`.
+- **Simple View by Default in Proof Explorer**:
+  - `assertledger view` and `--report-html` now open in a non-technical **Simple View** by default:
+    plain-language verdict banner, clear explanation of selected vs. rejected candidate tests,
+    3-Worlds Matrix, and 1-click Tamper Test.
+  - Full cryptographic SHA-256 digests, 6-gate pipeline details, raw per-attempt observations, and
+    environment metadata remain accessible behind a collapsed **Technical details** toggle.
+- **Ultra-Concise `--brief` Output (`--lang fr|en`)**:
+  - Added `--brief` and `--lang fr|en` (falling back to `ASSERTLEDGER_LANG` / `LC_ALL` / `LANG`) to
+    `verify`, `replay`, `demo`, `doctor`, and `check`.
+  - Emits a 3–5 line, jargon-free plain-text summary (< 60 tokens, zero ANSI codes) translating
+    reason codes (`WEAK_ORACLE`, `PROCESS_CRASH`, `TIMEOUT`, `TAMPERED`, etc.) into actionable
+    language. `--json` output remains 100% unchanged; combining `--brief` with `--json` exits 64.
+- **Stateless Rust Lifecycle Hooks (`assertledger hook`)**:
+  - Added `assertledger hook <claude-code|cursor|codex|git>` (`--root`, `--manifest`, `--strict`,
+    `--lang fr|en`) to inspect bounded stdin payloads (max 1 MiB), auto-discover the latest local
+    evidence manifest, run deterministic in-memory Rust replay (~5 ms), and emit harness-native
+    advisory summaries.
+  - Strictly non-blocking and advisory by default; opt-in `--strict` enforces refusal exit codes
+    (`continue: false` + exit `2` for `claude-code`/`cursor`, exit `1` for `codex`/`git`).
+- **1-Command Universal Plug & Play (`assertledger plug` / `unplug`) & Native Bundles**:
+  - Added `assertledger plug [repository] [--harness auto|all|claude-code|cursor|codex|vscode|antigravity|git] [--dry-run|--write]`
+    to auto-detect coding assistants and Git, safely merge strictly read-only MCP entries and
+    advisory hooks without overwriting unrelated user config, install the portable skill, and record
+    exact SHA-256 ownership in `.assertledger/plug.lock.json`.
+  - `assertledger unplug [repository] --write` reverses only AssertLedger-owned files and entries
+    without touching user-modified artifacts.
+  - Added native distribution bundles: universal `agentskills.io` skill
+    (`.agents/skills/assertledger/SKILL.md`), Claude Code plugin (`.claude-plugin/plugin.json` +
+    `hooks/hooks.json`), and Antigravity plugin (`packaging/antigravity/`).
+
 ## [3.1.0]
 
 AssertLedger v3.1.0 focuses on **2-minute developer onboarding** and visual evidence inspection:

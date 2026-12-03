@@ -50,6 +50,7 @@ use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use engine_runtime_rs::witness_import::import_witness;
 use serde_json::{Map, Value, json};
 
+use crate::units::brief::{self, Lang};
 use crate::units::cli_misc::{
     AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS, QUALIFICATION_EXECUTION_REQUEST_FIELDS,
     format_v8_json_parse_error, format_zod_issues_json_object_error,
@@ -2803,6 +2804,47 @@ fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> Vec
     Vec::new()
 }
 
+fn extract_brief_and_lang(argv: &[String]) -> Result<(bool, Lang), ()> {
+    let mut brief = false;
+    let mut json = false;
+    let mut explicit_lang: Option<Lang> = None;
+    let mut idx = 1;
+    while idx < argv.len() {
+        let arg = argv[idx].as_str();
+        if arg == "--brief" {
+            if brief {
+                return Err(());
+            }
+            brief = true;
+            idx += 1;
+        } else if arg == "--json" {
+            json = true;
+            idx += 1;
+        } else if arg == "--lang" {
+            let Some(val) = argv.get(idx + 1).map(String::as_str) else {
+                return Err(());
+            };
+            if val.starts_with('-') || explicit_lang.is_some() {
+                return Err(());
+            }
+            explicit_lang = Some(brief::parse_lang(val).map_err(|_| ())?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            if explicit_lang.is_some() {
+                return Err(());
+            }
+            explicit_lang = Some(brief::parse_lang(val).map_err(|_| ())?);
+            idx += 1;
+        } else {
+            idx += 1;
+        }
+    }
+    if brief && json {
+        return Err(());
+    }
+    Ok((brief, brief::resolve_lang(explicit_lang)))
+}
+
 fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs, String> {
     let mut values: HashMap<&str, Vec<String>> = HashMap::new();
     let mut repository = ".".to_string();
@@ -2818,12 +2860,17 @@ fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs,
         "--container-image",
         "--container-runtime",
         "--container-transport",
+        "--lang",
     ];
-    let boolean_flags: &[&str] = &["--allow-unsafe-execution", "--dry-run", "--json"];
+    let boolean_flags: &[&str] = &["--allow-unsafe-execution", "--dry-run", "--json", "--brief"];
 
     let mut index = 1;
     while index < argv.len() {
         let argument = argv[index].as_str();
+        if argument.starts_with("--lang=") {
+            index += 1;
+            continue;
+        }
         if let Some(&flag) = value_flags.iter().find(|&&f| f == argument) {
             let value = argv.get(index + 1);
             match value {
@@ -3352,7 +3399,7 @@ fn handle_command_with_tty(
 
     match command {
         "doctor" => {
-            let boolean_flags = ["--json", "--runtime", "--allow-unsafe-execution"];
+            let boolean_flags = ["--json", "--brief", "--runtime", "--allow-unsafe-execution"];
             let override_flags = [
                 "--framework",
                 "--package-manager",
@@ -3361,11 +3408,36 @@ fn handle_command_with_tty(
             ];
             let mut seen_flags: HashSet<&str> = HashSet::new();
             let mut root_argument: Option<&str> = None;
+            let mut explicit_lang: Option<Lang> = None;
             let mut usage_error = false;
             let mut index = 1;
             while index < argv.len() && !usage_error {
                 let argument = argv[index].as_str();
-                if argument == "--exclude" || override_flags.contains(&argument) {
+                if argument == "--lang" {
+                    let value = argv.get(index + 1).map(String::as_str);
+                    if seen_flags.contains("--lang") {
+                        usage_error = true;
+                    } else if let Some(v) = value
+                        && !v.starts_with('-')
+                        && let Ok(parsed_lang) = brief::parse_lang(v)
+                    {
+                        explicit_lang = Some(parsed_lang);
+                        seen_flags.insert("--lang");
+                        index += 2;
+                    } else {
+                        usage_error = true;
+                    }
+                } else if let Some(val) = argument.strip_prefix("--lang=") {
+                    if seen_flags.contains("--lang") {
+                        usage_error = true;
+                    } else if let Ok(parsed_lang) = brief::parse_lang(val) {
+                        explicit_lang = Some(parsed_lang);
+                        seen_flags.insert("--lang");
+                        index += 1;
+                    } else {
+                        usage_error = true;
+                    }
+                } else if argument == "--exclude" || override_flags.contains(&argument) {
                     let value = argv.get(index + 1).map(String::as_str);
                     let shared = argument != "--exclude";
                     usage_error = value.is_none()
@@ -3386,8 +3458,11 @@ fn handle_command_with_tty(
             }
             let runtime = seen_flags.contains("--runtime");
             let allow_unsafe = seen_flags.contains("--allow-unsafe-execution");
+            let brief_mode = seen_flags.contains("--brief");
+            let json_mode = seen_flags.contains("--json");
+            let lang = brief::resolve_lang(explicit_lang);
             let exclude = repeated_flag_values(argv, "--exclude");
-            if usage_error {
+            if usage_error || (brief_mode && json_mode) {
                 let _ = stderr.write_all(USAGE.as_bytes());
                 return Some(ExitCode::from(64));
             }
@@ -3426,13 +3501,16 @@ fn handle_command_with_tty(
                         Ok(res) => res,
                         Err(err) => return Some(emit_engine_error(&err, stderr)),
                     };
-                if has_flag("--json") {
+                if json_mode {
                     match serde_json::to_value(&result) {
                         Ok(val) => {
                             let _ = write_json_value(stdout, &val);
                         }
                         Err(_) => return None,
                     }
+                } else if brief_mode {
+                    let rendered = brief::render_doctor_runtime_brief(&result, lang);
+                    let _ = stdout.write_all(rendered.as_bytes());
                 } else {
                     render_runtime_doctor_text(&result, stdout, use_color);
                 }
@@ -3469,8 +3547,11 @@ fn handle_command_with_tty(
             if let Some(detail) = render_link_assessment(link_assessment.as_ref()) {
                 let _ = writeln!(stderr, "{detail}");
             }
-            if has_flag("--json") {
+            if json_mode {
                 let _ = write_json_value(stdout, &result);
+            } else if brief_mode {
+                let rendered = brief::render_doctor_static_brief(&result, lang);
+                let _ = stdout.write_all(rendered.as_bytes());
             } else {
                 render_static_doctor_text(&result, stdout, use_color);
             }
@@ -3547,6 +3628,8 @@ fn handle_command_with_tty(
         "demo" => {
             let mut allow_unsafe = false;
             let mut json_mode = false;
+            let mut brief_mode = false;
+            let mut explicit_lang: Option<Lang> = None;
             let mut report_html_arg: Option<String> = None;
             let mut invalid_args = false;
             let mut index = 1;
@@ -3567,6 +3650,52 @@ fn handle_command_with_tty(
                         }
                         json_mode = true;
                         index += 1;
+                    }
+                    "--brief" => {
+                        if brief_mode {
+                            invalid_args = true;
+                            break;
+                        }
+                        brief_mode = true;
+                        index += 1;
+                    }
+                    "--lang" => {
+                        if explicit_lang.is_some() {
+                            invalid_args = true;
+                            break;
+                        }
+                        match argv.get(index + 1).map(String::as_str) {
+                            Some(val) if !val.starts_with('-') => match brief::parse_lang(val) {
+                                Ok(parsed_lang) => {
+                                    explicit_lang = Some(parsed_lang);
+                                    index += 2;
+                                }
+                                Err(_) => {
+                                    invalid_args = true;
+                                    break;
+                                }
+                            },
+                            _ => {
+                                invalid_args = true;
+                                break;
+                            }
+                        }
+                    }
+                    other if other.starts_with("--lang=") => {
+                        if explicit_lang.is_some() {
+                            invalid_args = true;
+                            break;
+                        }
+                        match brief::parse_lang(&other["--lang=".len()..]) {
+                            Ok(parsed_lang) => {
+                                explicit_lang = Some(parsed_lang);
+                                index += 1;
+                            }
+                            Err(_) => {
+                                invalid_args = true;
+                                break;
+                            }
+                        }
                     }
                     "--report-html" => {
                         if report_html_arg.is_some() {
@@ -3590,6 +3719,10 @@ fn handle_command_with_tty(
                     }
                 }
             }
+            if brief_mode && json_mode {
+                invalid_args = true;
+            }
+            let lang = brief::resolve_lang(explicit_lang);
             if invalid_args {
                 if has_flag("--json") {
                     let _ = write_json_value(
@@ -3670,6 +3803,10 @@ fn handle_command_with_tty(
                             }
                             Err(_) => return None,
                         }
+                    } else if brief_mode {
+                        let rendered =
+                            brief::render_demo_brief(&result, manifest_opt.as_ref(), lang);
+                        let _ = stdout.write_all(rendered.as_bytes());
                     } else {
                         let rendered = render_demo_human(
                             &result,
@@ -3994,6 +4131,10 @@ fn handle_command_with_tty(
             Some(write_json_value(stdout, &result))
         }
         "check" => {
+            let Ok((brief_mode, lang)) = extract_brief_and_lang(argv) else {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            };
             let allow_unsafe = has_flag("--allow-unsafe-execution");
             let dry_run = has_flag("--dry-run");
             if !dry_run && !allow_unsafe && !has_flag("--container-image") {
@@ -4056,6 +4197,9 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 }
                 if has_flag("--json") {
                     let _ = write_json_value(stdout, &plan);
+                } else if brief_mode {
+                    let rendered = brief::render_check_dry_run_brief(&plan, lang);
+                    let _ = stdout.write_all(rendered.as_bytes());
                 } else {
                     let rendered = render_check_dry_run_human(&plan, use_color);
                     let _ = stdout.write_all(rendered.as_bytes());
@@ -4100,6 +4244,23 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 };
                 if has_flag("--json") {
                     let _ = write_json_value(stdout, &result);
+                } else if brief_mode {
+                    let manifest_path = format!(
+                        "{}/manifest.json",
+                        options.out.trim_end_matches(['/', '\\'])
+                    );
+                    let next = match lang {
+                        Lang::Fr => format!(
+                            "Action : inspectez avec 'assertledger view {manifest_path} --open'."
+                        ),
+                        Lang::En => {
+                            format!(
+                                "Next: inspect with 'assertledger view {manifest_path} --open'."
+                            )
+                        }
+                    };
+                    let rendered = brief::render_manifest_brief(&result, lang, Some(&next));
+                    let _ = stdout.write_all(rendered.as_bytes());
                 } else {
                     match render_git_regression_summary(&result, &options) {
                         Ok(summary) => {
@@ -4151,6 +4312,21 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             };
             if has_flag("--json") {
                 let _ = write_json_value(stdout, &result);
+            } else if brief_mode {
+                let manifest_path = format!(
+                    "{}/manifest.json",
+                    options.out.trim_end_matches(['/', '\\'])
+                );
+                let next = match lang {
+                    Lang::Fr => format!(
+                        "Action : inspectez avec 'assertledger view {manifest_path} --open'."
+                    ),
+                    Lang::En => {
+                        format!("Next: inspect with 'assertledger view {manifest_path} --open'.")
+                    }
+                };
+                let rendered = brief::render_manifest_brief(&result, lang, Some(&next));
+                let _ = stdout.write_all(rendered.as_bytes());
             } else {
                 match render_git_regression_summary(&result, &options) {
                     Ok(summary) => {
@@ -4332,12 +4508,17 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             Some(decision_exit_code(&result))
         }
         "verify" => {
+            let Ok((brief_mode, lang)) = extract_brief_and_lang(argv) else {
+                let _ = stderr.write_all(USAGE.as_bytes());
+                return Some(ExitCode::from(64));
+            };
             let verify_pos = positional_arguments(
                 argv,
                 &[
                     "--container-runtime",
                     "--container-transport",
                     "--report-html",
+                    "--lang",
                 ],
             );
             let report_html_arg = match optional_flag(argv, "--report-html", None) {
@@ -4460,7 +4641,10 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 }
                 resolved_report_path = Some(out_path);
             }
-            if has_flag("--json") || !is_tty {
+            if brief_mode {
+                let rendered = brief::render_manifest_brief(&result, lang, None);
+                let _ = stdout.write_all(rendered.as_bytes());
+            } else if has_flag("--json") || !is_tty {
                 let _ = write_json_value(stdout, &result);
             } else {
                 let rendered =

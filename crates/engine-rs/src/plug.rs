@@ -1,0 +1,1345 @@
+//! Safe, idempotent, reversible harness integration (`assertledger plug` / `assertledger unplug`).
+//!
+//! Security & safety invariants:
+//! - `#![forbid(unsafe_code)]`
+//! - Never spawns a shell or external command.
+//! - Generated MCP entries are ALWAYS strictly read-only (never `--allow-unsafe-execution`).
+//! - Generated hooks are ALWAYS non-blocking by default (never `--strict`).
+//! - Atomic conflict pre-flight: if any target conflicts, zero files are modified.
+//! - Ownership lock (`.assertledger/plug.lock.json`) records SHA-256 digests so `unplug --write`
+//!   only touches unmodified AssertLedger-managed artifacts and never overwrites user edits.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::common::{node_realpath, sha256_bytes};
+
+pub const PLUG_LOCK_REL_PATH: &str = ".assertledger/plug.lock.json";
+pub const SKILL_REL_PATH: &str = ".agents/skills/assertledger/SKILL.md";
+pub const SKILL_MARKER: &str = "<!-- assertledger-managed-skill -->";
+pub const GIT_HOOK_REL_PATH: &str = ".git/hooks/pre-push";
+pub const GIT_HOOK_MARKER: &str = "# assertledger-managed-hook";
+
+const CLAUDE_HOOK_COMMAND: &str = "assertledger hook claude-code";
+const CURSOR_HOOK_COMMAND: &str = "assertledger hook cursor";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Harness {
+    ClaudeCode,
+    Cursor,
+    Codex,
+    Vscode,
+    Antigravity,
+    Git,
+}
+
+impl Harness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => "claude-code",
+            Harness::Cursor => "cursor",
+            Harness::Codex => "codex",
+            Harness::Vscode => "vscode",
+            Harness::Antigravity => "antigravity",
+            Harness::Git => "git",
+        }
+    }
+
+    pub fn all() -> &'static [Harness] {
+        &[
+            Harness::ClaudeCode,
+            Harness::Cursor,
+            Harness::Codex,
+            Harness::Vscode,
+            Harness::Antigravity,
+            Harness::Git,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessSelection {
+    Auto,
+    All,
+    Single(Harness),
+}
+
+impl HarnessSelection {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(HarnessSelection::Auto),
+            "all" => Ok(HarnessSelection::All),
+            "claude-code" => Ok(HarnessSelection::Single(Harness::ClaudeCode)),
+            "cursor" => Ok(HarnessSelection::Single(Harness::Cursor)),
+            "codex" => Ok(HarnessSelection::Single(Harness::Codex)),
+            "vscode" => Ok(HarnessSelection::Single(Harness::Vscode)),
+            "antigravity" => Ok(HarnessSelection::Single(Harness::Antigravity)),
+            "git" => Ok(HarnessSelection::Single(Harness::Git)),
+            _ => Err(format!(
+                "Invalid --harness value '{raw}': expected auto|all|claude-code|cursor|codex|vscode|antigravity|git"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlugActionItem {
+    pub path: String,
+    pub kind: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlugResult {
+    pub schema_version: String,
+    pub operation: String,
+    pub mode: String,
+    pub status: String,
+    pub repository: String,
+    pub harnesses: Vec<String>,
+    pub actions: Vec<PlugActionItem>,
+    pub conflicts: Vec<String>,
+    pub lock_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlugLockEntry {
+    pub path: String,
+    pub kind: String,
+    pub sha256: String,
+    pub created_by_assertledger: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlugLockFile {
+    pub schema_version: String,
+    pub harnesses: Vec<String>,
+    pub entries: Vec<PlugLockEntry>,
+}
+
+/// Auto-detects present AI harnesses and Git in `root`.
+pub fn detect_harnesses(root: &Path) -> Vec<Harness> {
+    let mut detected = Vec::new();
+    if root.join(".claude").exists() || root.join("CLAUDE.md").exists() {
+        detected.push(Harness::ClaudeCode);
+    }
+    if root.join(".cursor").exists() {
+        detected.push(Harness::Cursor);
+    }
+    if root.join(".codex").exists() || root.join("AGENTS.md").exists() {
+        detected.push(Harness::Codex);
+    }
+    if root.join(".vscode").exists() {
+        detected.push(Harness::Vscode);
+    }
+    if root.join(".gemini").exists() || root.join(".antigravity").exists() {
+        detected.push(Harness::Antigravity);
+    }
+    if root.join(".git").is_dir() {
+        detected.push(Harness::Git);
+    }
+    detected
+}
+
+fn portable_skill_content() -> String {
+    format!(
+        "\
+---
+name: assertledger
+description: Verify regression fixes with cryptographic proof manifests using AssertLedger (read-only MCP & advisory hooks).
+---
+{SKILL_MARKER}
+
+# AssertLedger Skill
+
+Use AssertLedger to prove that a regression test fails on the bug, passes on the fix, and stays green on neutral changes.
+
+## Rules
+- Operational errors (`PROCESS_CRASH`, `TIMEOUT`, `COMPILE_ERROR`, `COLLECTION_ERROR`, `EXECUTION_ERROR`) NEVER count as bug detection.
+- Keep MCP strictly read-only (`assertledger mcp --root .`).
+- Use `--brief` for concise human-readable summaries.
+
+## Useful Commands
+- `assertledger demo --allow-unsafe-execution --brief` — run the disposable fixture demo.
+- `assertledger replay <manifest.json> --brief` — verify a sealed proof manifest offline.
+- `assertledger view <manifest.json> --open` — inspect proof evidence interactively.
+- `assertledger doctor --brief` — check repository readiness.
+"
+    )
+}
+
+fn git_pre_push_hook_content() -> String {
+    format!(
+        "\
+#!/bin/sh
+{GIT_HOOK_MARKER}
+# Non-blocking advisory AssertLedger proof summary on push.
+if command -v assertledger >/dev/null 2>&1; then
+  assertledger hook git || true
+fi
+exit 0
+"
+    )
+}
+
+fn read_only_mcp_entry() -> Value {
+    json!({
+        "command": "assertledger",
+        "args": ["mcp", "--root", "."]
+    })
+}
+
+fn vscode_read_only_mcp_entry() -> Value {
+    json!({
+        "type": "stdio",
+        "command": "assertledger",
+        "args": ["mcp", "--root", "."]
+    })
+}
+
+fn claude_stop_hook_entry() -> Value {
+    json!({
+        "hooks": [
+            {
+                "type": "command",
+                "command": CLAUDE_HOOK_COMMAND
+            }
+        ]
+    })
+}
+
+fn cursor_stop_hook_entry() -> Value {
+    json!({
+        "command": CURSOR_HOOK_COMMAND
+    })
+}
+
+fn format_pretty_json(value: &Value) -> Result<String, String> {
+    let serialized = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    Ok(format!("{serialized}\n"))
+}
+
+fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    for segment in rel_path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
+        }
+        cur.push(segment);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn read_existing_lock(root: &Path) -> Result<Option<PlugLockFile>, String> {
+    let lock_path = root.join(PLUG_LOCK_REL_PATH);
+    match fs::symlink_metadata(&lock_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err("PLUG_LOCK_PATH_UNSAFE".to_string());
+            }
+        }
+    }
+    let raw = fs::read_to_string(&lock_path).map_err(|e| e.to_string())?;
+    let parsed: PlugLockFile =
+        serde_json::from_str(&raw).map_err(|e| format!("PLUG_LOCK_INVALID: {e}"))?;
+    Ok(Some(parsed))
+}
+
+#[derive(Debug, Clone)]
+enum PlannedWrite {
+    Unchanged {
+        rel_path: String,
+        kind: String,
+        current_bytes: Vec<u8>,
+        created_by_assertledger: bool,
+    },
+    AlreadyInstalledExternal {
+        rel_path: String,
+        kind: String,
+    },
+    Write {
+        rel_path: String,
+        kind: String,
+        action: String,
+        content: Vec<u8>,
+        executable: bool,
+        created_by_assertledger: bool,
+    },
+    Conflict {
+        rel_path: String,
+        kind: String,
+        detail: String,
+    },
+}
+
+fn is_existing_assertledger_skill(content: &str) -> bool {
+    let normalized = content.replace("\r\n", "\n");
+    normalized.starts_with("---\n")
+        && normalized
+            .lines()
+            .skip(1)
+            .take_while(|line| *line != "---")
+            .any(|line| line.trim() == "name: assertledger")
+}
+
+fn plan_managed_text_file(
+    root: &Path,
+    rel_path: &str,
+    kind: &str,
+    marker: &str,
+    desired_content: &str,
+    executable: bool,
+    prev_lock: &BTreeMap<String, PlugLockEntry>,
+) -> Result<PlannedWrite, String> {
+    check_no_symlink_components(root, rel_path)?;
+    let full = root.join(rel_path);
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PlannedWrite::Write {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            action: "CREATE".to_string(),
+            content: desired_content.as_bytes().to_vec(),
+            executable,
+            created_by_assertledger: true,
+        }),
+        Err(err) => Err(err.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "target exists and is not a regular file".to_string(),
+                });
+            }
+            let existing = fs::read(&full).map_err(|e| e.to_string())?;
+            if existing == desired_content.as_bytes() {
+                let created = prev_lock
+                    .get(rel_path)
+                    .map(|e| e.created_by_assertledger)
+                    .unwrap_or(true);
+                return Ok(PlannedWrite::Unchanged {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    current_bytes: existing,
+                    created_by_assertledger: created,
+                });
+            }
+            let existing_text = String::from_utf8_lossy(&existing);
+            if existing_text.contains(marker) {
+                let created = prev_lock
+                    .get(rel_path)
+                    .map(|e| e.created_by_assertledger)
+                    .unwrap_or(true);
+                Ok(PlannedWrite::Write {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    action: "UPDATE".to_string(),
+                    content: desired_content.as_bytes().to_vec(),
+                    executable,
+                    created_by_assertledger: created,
+                })
+            } else if kind == "skill" && is_existing_assertledger_skill(&existing_text) {
+                Ok(PlannedWrite::AlreadyInstalledExternal {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                })
+            } else {
+                Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "existing user-owned file without AssertLedger marker".to_string(),
+                })
+            }
+        }
+    }
+}
+
+fn plan_mcp_json_merge(
+    root: &Path,
+    rel_path: &str,
+    kind: &str,
+    container_key: &str,
+    desired_entry: Value,
+    prev_lock: &BTreeMap<String, PlugLockEntry>,
+) -> Result<PlannedWrite, String> {
+    check_no_symlink_components(root, rel_path)?;
+    let full = root.join(rel_path);
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut servers = Map::new();
+            servers.insert("assertledger".to_string(), desired_entry);
+            let mut doc = Map::new();
+            doc.insert(container_key.to_string(), Value::Object(servers));
+            let formatted = format_pretty_json(&Value::Object(doc))?;
+            Ok(PlannedWrite::Write {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                action: "CREATE".to_string(),
+                content: formatted.into_bytes(),
+                executable: false,
+                created_by_assertledger: true,
+            })
+        }
+        Err(err) => Err(err.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "target exists and is not a regular file".to_string(),
+                });
+            }
+            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+            let Ok(mut parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "existing file contains invalid JSON".to_string(),
+                });
+            };
+            let Some(root_obj) = parsed.as_object_mut() else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "existing JSON root is not an object".to_string(),
+                });
+            };
+            if !root_obj.contains_key(container_key) {
+                root_obj.insert(container_key.to_string(), Value::Object(Map::new()));
+            }
+            let Some(servers_obj) = root_obj
+                .get_mut(container_key)
+                .and_then(Value::as_object_mut)
+            else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: format!("'{container_key}' is not a JSON object"),
+                });
+            };
+
+            if let Some(current_entry) = servers_obj.get("assertledger") {
+                if *current_entry == desired_entry {
+                    let created = prev_lock
+                        .get(rel_path)
+                        .map(|e| e.created_by_assertledger)
+                        .unwrap_or(false);
+                    return Ok(PlannedWrite::Unchanged {
+                        rel_path: rel_path.to_string(),
+                        kind: kind.to_string(),
+                        current_bytes: existing_bytes,
+                        created_by_assertledger: created,
+                    });
+                }
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "foreign 'assertledger' MCP entry already exists".to_string(),
+                });
+            }
+
+            servers_obj.insert("assertledger".to_string(), desired_entry);
+            let formatted = format_pretty_json(&parsed)?;
+            let created = prev_lock
+                .get(rel_path)
+                .map(|e| e.created_by_assertledger)
+                .unwrap_or(false);
+            Ok(PlannedWrite::Write {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                action: "MERGE".to_string(),
+                content: formatted.into_bytes(),
+                executable: false,
+                created_by_assertledger: created,
+            })
+        }
+    }
+}
+
+fn claude_stop_has_assertledger(entries: &[Value]) -> bool {
+    entries.iter().any(|item| {
+        item.get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|inner| {
+                inner.iter().any(|h| {
+                    h.get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c == CLAUDE_HOOK_COMMAND)
+                })
+            })
+    })
+}
+
+fn plan_claude_settings_merge(
+    root: &Path,
+    prev_lock: &BTreeMap<String, PlugLockEntry>,
+) -> Result<PlannedWrite, String> {
+    let rel_path = ".claude/settings.json";
+    let kind = "claude-stop-hook";
+    check_no_symlink_components(root, rel_path)?;
+    let full = root.join(rel_path);
+
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let doc = json!({
+                "hooks": {
+                    "Stop": [claude_stop_hook_entry()]
+                }
+            });
+            let formatted = format_pretty_json(&doc)?;
+            Ok(PlannedWrite::Write {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                action: "CREATE".to_string(),
+                content: formatted.into_bytes(),
+                executable: false,
+                created_by_assertledger: true,
+            })
+        }
+        Err(err) => Err(err.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "target exists and is not a regular file".to_string(),
+                });
+            }
+            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+            let Ok(mut parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "existing .claude/settings.json contains invalid JSON".to_string(),
+                });
+            };
+            let Some(root_obj) = parsed.as_object_mut() else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: ".claude/settings.json root is not a JSON object".to_string(),
+                });
+            };
+            if !root_obj.contains_key("hooks") {
+                root_obj.insert("hooks".to_string(), Value::Object(Map::new()));
+            }
+            let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "'hooks' in .claude/settings.json is not an object".to_string(),
+                });
+            };
+            if !hooks_obj.contains_key("Stop") {
+                hooks_obj.insert("Stop".to_string(), Value::Array(Vec::new()));
+            }
+            let Some(stop_arr) = hooks_obj.get_mut("Stop").and_then(Value::as_array_mut) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "'hooks.Stop' in .claude/settings.json is not an array".to_string(),
+                });
+            };
+
+            if claude_stop_has_assertledger(stop_arr) {
+                let created = prev_lock
+                    .get(rel_path)
+                    .map(|e| e.created_by_assertledger)
+                    .unwrap_or(false);
+                return Ok(PlannedWrite::Unchanged {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    current_bytes: existing_bytes,
+                    created_by_assertledger: created,
+                });
+            }
+
+            stop_arr.push(claude_stop_hook_entry());
+            let formatted = format_pretty_json(&parsed)?;
+            let created = prev_lock
+                .get(rel_path)
+                .map(|e| e.created_by_assertledger)
+                .unwrap_or(false);
+            Ok(PlannedWrite::Write {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                action: "MERGE".to_string(),
+                content: formatted.into_bytes(),
+                executable: false,
+                created_by_assertledger: created,
+            })
+        }
+    }
+}
+
+fn cursor_stop_has_assertledger(entries: &[Value]) -> bool {
+    entries.iter().any(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == CURSOR_HOOK_COMMAND)
+    })
+}
+
+fn plan_cursor_hooks_merge(
+    root: &Path,
+    prev_lock: &BTreeMap<String, PlugLockEntry>,
+) -> Result<PlannedWrite, String> {
+    let rel_path = ".cursor/hooks.json";
+    let kind = "cursor-stop-hook";
+    check_no_symlink_components(root, rel_path)?;
+    let full = root.join(rel_path);
+
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let doc = json!({
+                "version": 1,
+                "hooks": {
+                    "stop": [cursor_stop_hook_entry()]
+                }
+            });
+            let formatted = format_pretty_json(&doc)?;
+            Ok(PlannedWrite::Write {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                action: "CREATE".to_string(),
+                content: formatted.into_bytes(),
+                executable: false,
+                created_by_assertledger: true,
+            })
+        }
+        Err(err) => Err(err.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "target exists and is not a regular file".to_string(),
+                });
+            }
+            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+            let Ok(mut parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "existing .cursor/hooks.json contains invalid JSON".to_string(),
+                });
+            };
+            let Some(root_obj) = parsed.as_object_mut() else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: ".cursor/hooks.json root is not a JSON object".to_string(),
+                });
+            };
+            if !root_obj.contains_key("hooks") {
+                root_obj.insert("hooks".to_string(), Value::Object(Map::new()));
+            }
+            let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "'hooks' in .cursor/hooks.json is not an object".to_string(),
+                });
+            };
+            if !hooks_obj.contains_key("stop") {
+                hooks_obj.insert("stop".to_string(), Value::Array(Vec::new()));
+            }
+            let Some(stop_arr) = hooks_obj.get_mut("stop").and_then(Value::as_array_mut) else {
+                return Ok(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "'hooks.stop' in .cursor/hooks.json is not an array".to_string(),
+                });
+            };
+
+            if cursor_stop_has_assertledger(stop_arr) {
+                let created = prev_lock
+                    .get(rel_path)
+                    .map(|e| e.created_by_assertledger)
+                    .unwrap_or(false);
+                return Ok(PlannedWrite::Unchanged {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    current_bytes: existing_bytes,
+                    created_by_assertledger: created,
+                });
+            }
+
+            stop_arr.push(cursor_stop_hook_entry());
+            let formatted = format_pretty_json(&parsed)?;
+            let created = prev_lock
+                .get(rel_path)
+                .map(|e| e.created_by_assertledger)
+                .unwrap_or(false);
+            Ok(PlannedWrite::Write {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                action: "MERGE".to_string(),
+                content: formatted.into_bytes(),
+                executable: false,
+                created_by_assertledger: created,
+            })
+        }
+    }
+}
+
+fn write_file_safe(
+    root: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<(), String> {
+    check_no_symlink_components(root, rel_path)?;
+    let full = root.join(rel_path);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&full, bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&full)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&full, perms).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Ok(())
+}
+
+fn cleanup_empty_ancestors(root: &Path, rel_path: &str) {
+    let mut current = root.join(rel_path);
+    while let Some(parent) = current.parent() {
+        if parent == root || !parent.starts_with(root) {
+            break;
+        }
+        // Never remove top-level `.git` or `.git/hooks`.
+        if let Ok(rel) = parent.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str == ".git" || rel_str == ".git/hooks" {
+                break;
+            }
+        }
+        match fs::read_dir(parent) {
+            Ok(mut entries) => {
+                if entries.next().is_none() {
+                    let _ = fs::remove_dir(parent);
+                    current = parent.to_path_buf();
+                } else {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// Executes `assertledger plug` (dry-run by default; writes only when `write == true`).
+pub fn plug_repository(
+    requested_root: &Path,
+    selection: HarnessSelection,
+    write: bool,
+) -> Result<PlugResult, String> {
+    let root = node_realpath(requested_root).map_err(|e| e.to_string())?;
+    let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+
+    let harnesses: Vec<Harness> = match selection {
+        HarnessSelection::Auto => detect_harnesses(&root),
+        HarnessSelection::All => Harness::all().to_vec(),
+        HarnessSelection::Single(h) => vec![h],
+    };
+    let harness_set: BTreeSet<Harness> = harnesses.iter().copied().collect();
+    let harness_names: Vec<String> = harnesses.iter().map(|h| h.as_str().to_string()).collect();
+
+    let prev_lock_map: BTreeMap<String, PlugLockEntry> = read_existing_lock(&root)?
+        .map(|lock| {
+            lock.entries
+                .into_iter()
+                .map(|e| (e.path.clone(), e))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+
+    // 1. Always manage portable skill `.agents/skills/assertledger/SKILL.md`.
+    planned.push(plan_managed_text_file(
+        &root,
+        SKILL_REL_PATH,
+        "skill",
+        SKILL_MARKER,
+        &portable_skill_content(),
+        false,
+        &prev_lock_map,
+    )?);
+
+    // 2. Project-level read-only `.mcp.json` when applicable.
+    let include_root_mcp = matches!(selection, HarnessSelection::Auto | HarnessSelection::All)
+        || harness_set.contains(&Harness::ClaudeCode)
+        || harness_set.contains(&Harness::Codex)
+        || harness_set.contains(&Harness::Antigravity);
+    if include_root_mcp {
+        planned.push(plan_mcp_json_merge(
+            &root,
+            ".mcp.json",
+            "mcp-server",
+            "mcpServers",
+            read_only_mcp_entry(),
+            &prev_lock_map,
+        )?);
+    }
+
+    // 3. Cursor MCP & non-blocking stop hook.
+    if harness_set.contains(&Harness::Cursor) {
+        planned.push(plan_mcp_json_merge(
+            &root,
+            ".cursor/mcp.json",
+            "cursor-mcp-server",
+            "mcpServers",
+            read_only_mcp_entry(),
+            &prev_lock_map,
+        )?);
+        planned.push(plan_cursor_hooks_merge(&root, &prev_lock_map)?);
+    }
+
+    // 4. VS Code read-only MCP config.
+    if harness_set.contains(&Harness::Vscode) {
+        planned.push(plan_mcp_json_merge(
+            &root,
+            ".vscode/mcp.json",
+            "vscode-mcp-server",
+            "servers",
+            vscode_read_only_mcp_entry(),
+            &prev_lock_map,
+        )?);
+    }
+
+    // 5. Claude Code non-blocking Stop hook.
+    if harness_set.contains(&Harness::ClaudeCode) {
+        planned.push(plan_claude_settings_merge(&root, &prev_lock_map)?);
+    }
+
+    // 6. Git non-blocking pre-push hook (only when `.git` directory exists).
+    if harness_set.contains(&Harness::Git) {
+        if root.join(".git").is_dir() {
+            planned.push(plan_managed_text_file(
+                &root,
+                GIT_HOOK_REL_PATH,
+                "git-pre-push-hook",
+                GIT_HOOK_MARKER,
+                &git_pre_push_hook_content(),
+                true,
+                &prev_lock_map,
+            )?);
+        } else if matches!(selection, HarnessSelection::Single(Harness::Git)) {
+            planned.push(PlannedWrite::Conflict {
+                rel_path: GIT_HOOK_REL_PATH.to_string(),
+                kind: "git-pre-push-hook".to_string(),
+                detail: ".git directory not found".to_string(),
+            });
+        }
+    }
+
+    let mut actions = Vec::with_capacity(planned.len());
+    let mut conflicts = Vec::new();
+    let mut any_change = false;
+
+    for item in &planned {
+        match item {
+            PlannedWrite::Unchanged { rel_path, kind, .. }
+            | PlannedWrite::AlreadyInstalledExternal { rel_path, kind } => {
+                actions.push(PlugActionItem {
+                    path: rel_path.clone(),
+                    kind: kind.clone(),
+                    action: "UNCHANGED".to_string(),
+                    detail: None,
+                });
+            }
+            PlannedWrite::Write {
+                rel_path,
+                kind,
+                action,
+                ..
+            } => {
+                any_change = true;
+                actions.push(PlugActionItem {
+                    path: rel_path.clone(),
+                    kind: kind.clone(),
+                    action: action.clone(),
+                    detail: None,
+                });
+            }
+            PlannedWrite::Conflict {
+                rel_path,
+                kind,
+                detail,
+            } => {
+                conflicts.push(rel_path.clone());
+                actions.push(PlugActionItem {
+                    path: rel_path.clone(),
+                    kind: kind.clone(),
+                    action: "CONFLICT".to_string(),
+                    detail: Some(detail.clone()),
+                });
+            }
+        }
+    }
+
+    let mode = if write { "write" } else { "dry-run" }.to_string();
+    let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
+
+    if !conflicts.is_empty() {
+        return Ok(PlugResult {
+            schema_version: "1.0.0".to_string(),
+            operation: "plug".to_string(),
+            mode,
+            status: "CONFLICT".to_string(),
+            repository: root.to_string_lossy().into_owned(),
+            harnesses: harness_names,
+            actions,
+            conflicts,
+            lock_path: lock_full,
+        });
+    }
+
+    if !write {
+        return Ok(PlugResult {
+            schema_version: "1.0.0".to_string(),
+            operation: "plug".to_string(),
+            mode,
+            status: if any_change { "DRY_RUN" } else { "UNCHANGED" }.to_string(),
+            repository: root.to_string_lossy().into_owned(),
+            harnesses: harness_names,
+            actions,
+            conflicts,
+            lock_path: lock_full,
+        });
+    }
+
+    // Apply all writes and build updated ownership lockfile.
+    let mut merged_entries: BTreeMap<String, PlugLockEntry> = prev_lock_map;
+    let mut lock_harnesses: BTreeSet<String> = read_existing_lock(&root)?
+        .map(|l| l.harnesses.into_iter().collect())
+        .unwrap_or_default();
+    for h in &harness_names {
+        lock_harnesses.insert(h.clone());
+    }
+
+    for item in &planned {
+        match item {
+            PlannedWrite::Write {
+                rel_path,
+                kind,
+                content,
+                executable,
+                created_by_assertledger,
+                ..
+            } => {
+                write_file_safe(&root, rel_path, content, *executable)?;
+                merged_entries.insert(
+                    rel_path.clone(),
+                    PlugLockEntry {
+                        path: rel_path.clone(),
+                        kind: kind.clone(),
+                        sha256: sha256_bytes(content),
+                        created_by_assertledger: *created_by_assertledger,
+                    },
+                );
+            }
+            PlannedWrite::Unchanged {
+                rel_path,
+                kind,
+                current_bytes,
+                created_by_assertledger,
+            } => {
+                merged_entries.insert(
+                    rel_path.clone(),
+                    PlugLockEntry {
+                        path: rel_path.clone(),
+                        kind: kind.clone(),
+                        sha256: sha256_bytes(current_bytes),
+                        created_by_assertledger: *created_by_assertledger,
+                    },
+                );
+            }
+            PlannedWrite::AlreadyInstalledExternal { .. } | PlannedWrite::Conflict { .. } => {}
+        }
+    }
+
+    let lock_file = PlugLockFile {
+        schema_version: "1.0.0".to_string(),
+        harnesses: lock_harnesses.into_iter().collect(),
+        entries: merged_entries.into_values().collect(),
+    };
+    let lock_json =
+        format_pretty_json(&serde_json::to_value(&lock_file).map_err(|e| e.to_string())?)?;
+    write_file_safe(&root, PLUG_LOCK_REL_PATH, lock_json.as_bytes(), false)?;
+
+    Ok(PlugResult {
+        schema_version: "1.0.0".to_string(),
+        operation: "plug".to_string(),
+        mode,
+        status: if any_change { "WRITTEN" } else { "UNCHANGED" }.to_string(),
+        repository: root.to_string_lossy().into_owned(),
+        harnesses: harness_names,
+        actions,
+        conflicts,
+        lock_path: lock_full,
+    })
+}
+
+fn entry_matches_selection(entry: &PlugLockEntry, selection: HarnessSelection) -> bool {
+    match selection {
+        HarnessSelection::Auto | HarnessSelection::All => true,
+        HarnessSelection::Single(harness) => match harness {
+            Harness::ClaudeCode => {
+                matches!(entry.kind.as_str(), "claude-stop-hook" | "mcp-server")
+            }
+            Harness::Cursor => {
+                matches!(
+                    entry.kind.as_str(),
+                    "cursor-stop-hook" | "cursor-mcp-server"
+                )
+            }
+            Harness::Vscode => entry.kind == "vscode-mcp-server",
+            Harness::Codex | Harness::Antigravity => {
+                matches!(entry.kind.as_str(), "mcp-server" | "skill")
+            }
+            Harness::Git => entry.kind == "git-pre-push-hook",
+        },
+    }
+}
+
+fn remove_managed_json_entry(kind: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let mut parsed: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let Some(root_obj) = parsed.as_object_mut() else {
+        return Err("JSON root is not an object".to_string());
+    };
+
+    match kind {
+        "mcp-server" | "cursor-mcp-server" => {
+            if let Some(servers) = root_obj
+                .get_mut("mcpServers")
+                .and_then(Value::as_object_mut)
+            {
+                servers.remove("assertledger");
+                if servers.is_empty() {
+                    root_obj.remove("mcpServers");
+                }
+            }
+        }
+        "vscode-mcp-server" => {
+            if let Some(servers) = root_obj.get_mut("servers").and_then(Value::as_object_mut) {
+                servers.remove("assertledger");
+                if servers.is_empty() {
+                    root_obj.remove("servers");
+                }
+            }
+        }
+        "claude-stop-hook" => {
+            if let Some(hooks) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) {
+                if let Some(stop) = hooks.get_mut("Stop").and_then(Value::as_array_mut) {
+                    stop.retain(|item| {
+                        !item
+                            .get("hooks")
+                            .and_then(Value::as_array)
+                            .is_some_and(|inner| {
+                                inner.iter().any(|h| {
+                                    h.get("command")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|c| c == CLAUDE_HOOK_COMMAND)
+                                })
+                            })
+                    });
+                    if stop.is_empty() {
+                        hooks.remove("Stop");
+                    }
+                }
+                if hooks.is_empty() {
+                    root_obj.remove("hooks");
+                }
+            }
+        }
+        "cursor-stop-hook" => {
+            if let Some(hooks) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) {
+                if let Some(stop) = hooks.get_mut("stop").and_then(Value::as_array_mut) {
+                    stop.retain(|item| {
+                        item.get("command")
+                            .and_then(Value::as_str)
+                            .is_none_or(|c| c != CURSOR_HOOK_COMMAND)
+                    });
+                    if stop.is_empty() {
+                        hooks.remove("stop");
+                    }
+                }
+                if hooks.is_empty() {
+                    root_obj.remove("hooks");
+                }
+            }
+        }
+        _ => return Ok(None),
+    }
+
+    if root_obj.is_empty() {
+        return Ok(None);
+    }
+    let formatted = format_pretty_json(&parsed)?;
+    Ok(Some(formatted.into_bytes()))
+}
+
+enum PlannedUnplug {
+    DeleteFile {
+        entry: PlugLockEntry,
+    },
+    StripJsonEntry {
+        entry: PlugLockEntry,
+        new_bytes: Vec<u8>,
+    },
+    AlreadyAbsent {
+        entry: PlugLockEntry,
+    },
+    PreservedUserModified {
+        entry: PlugLockEntry,
+        detail: String,
+    },
+}
+
+/// Executes `assertledger unplug` (dry-run by default; modifies only when `write == true`).
+///
+/// Only removes files/entries recorded in `.assertledger/plug.lock.json` whose SHA-256 still
+/// matches what AssertLedger wrote, guaranteeing user-modified files are NEVER touched.
+pub fn unplug_repository(
+    requested_root: &Path,
+    selection: HarnessSelection,
+    write: bool,
+) -> Result<PlugResult, String> {
+    let root = node_realpath(requested_root).map_err(|e| e.to_string())?;
+    let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+
+    let mode = if write { "write" } else { "dry-run" }.to_string();
+    let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
+
+    let Some(lock) = read_existing_lock(&root)? else {
+        return Ok(PlugResult {
+            schema_version: "1.0.0".to_string(),
+            operation: "unplug".to_string(),
+            mode,
+            status: "UNCHANGED".to_string(),
+            repository: root.to_string_lossy().into_owned(),
+            harnesses: Vec::new(),
+            actions: Vec::new(),
+            conflicts: Vec::new(),
+            lock_path: lock_full,
+        });
+    };
+
+    let mut targeted: Vec<PlugLockEntry> = Vec::new();
+    let mut kept_in_lock: Vec<PlugLockEntry> = Vec::new();
+    for entry in lock.entries {
+        if entry_matches_selection(&entry, selection) {
+            targeted.push(entry);
+        } else {
+            kept_in_lock.push(entry);
+        }
+    }
+
+    let mut plans: Vec<PlannedUnplug> = Vec::with_capacity(targeted.len());
+    for entry in targeted {
+        check_no_symlink_components(&root, &entry.path)?;
+        let full = root.join(&entry.path);
+        match fs::symlink_metadata(&full) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                plans.push(PlannedUnplug::AlreadyAbsent { entry });
+            }
+            Err(err) => return Err(err.to_string()),
+            Ok(m) => {
+                if !m.file_type().is_file() || m.file_type().is_symlink() {
+                    plans.push(PlannedUnplug::PreservedUserModified {
+                        entry,
+                        detail: "target is no longer a regular file".to_string(),
+                    });
+                    continue;
+                }
+                let current_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+                let current_hash = sha256_bytes(&current_bytes);
+                if current_hash != entry.sha256 {
+                    plans.push(PlannedUnplug::PreservedUserModified {
+                        entry,
+                        detail: "file modified by user (SHA-256 differs from plug.lock.json)"
+                            .to_string(),
+                    });
+                    continue;
+                }
+                if entry.created_by_assertledger {
+                    plans.push(PlannedUnplug::DeleteFile { entry });
+                } else {
+                    match remove_managed_json_entry(&entry.kind, &current_bytes) {
+                        Ok(Some(new_bytes)) => {
+                            plans.push(PlannedUnplug::StripJsonEntry { entry, new_bytes });
+                        }
+                        Ok(None) => {
+                            plans.push(PlannedUnplug::DeleteFile { entry });
+                        }
+                        Err(detail) => {
+                            plans.push(PlannedUnplug::PreservedUserModified { entry, detail });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut actions = Vec::with_capacity(plans.len());
+    let mut conflicts = Vec::new();
+    let mut any_change = false;
+
+    for plan in &plans {
+        match plan {
+            PlannedUnplug::DeleteFile { entry } => {
+                any_change = true;
+                actions.push(PlugActionItem {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                    action: "DELETE".to_string(),
+                    detail: None,
+                });
+            }
+            PlannedUnplug::StripJsonEntry { entry, .. } => {
+                any_change = true;
+                actions.push(PlugActionItem {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                    action: "REMOVE_ENTRY".to_string(),
+                    detail: None,
+                });
+            }
+            PlannedUnplug::AlreadyAbsent { entry } => {
+                actions.push(PlugActionItem {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                    action: "ABSENT".to_string(),
+                    detail: None,
+                });
+            }
+            PlannedUnplug::PreservedUserModified { entry, detail } => {
+                conflicts.push(entry.path.clone());
+                actions.push(PlugActionItem {
+                    path: entry.path.clone(),
+                    kind: entry.kind.clone(),
+                    action: "PRESERVED".to_string(),
+                    detail: Some(detail.clone()),
+                });
+            }
+        }
+    }
+
+    if !write {
+        let status = if !conflicts.is_empty() {
+            "CONFLICT"
+        } else if any_change {
+            "DRY_RUN"
+        } else {
+            "UNCHANGED"
+        };
+        return Ok(PlugResult {
+            schema_version: "1.0.0".to_string(),
+            operation: "unplug".to_string(),
+            mode,
+            status: status.to_string(),
+            repository: root.to_string_lossy().into_owned(),
+            harnesses: lock.harnesses,
+            actions,
+            conflicts,
+            lock_path: lock_full,
+        });
+    }
+
+    for plan in &plans {
+        match plan {
+            PlannedUnplug::DeleteFile { entry } => {
+                let full = root.join(&entry.path);
+                if full.exists() {
+                    fs::remove_file(&full).map_err(|e| e.to_string())?;
+                }
+                cleanup_empty_ancestors(&root, &entry.path);
+            }
+            PlannedUnplug::StripJsonEntry { entry, new_bytes } => {
+                write_file_safe(&root, &entry.path, new_bytes, false)?;
+            }
+            PlannedUnplug::AlreadyAbsent { .. } => {}
+            PlannedUnplug::PreservedUserModified { entry, .. } => {
+                // Keep untouched; retain record or drop ownership? Drop from lock since user owns it now.
+                let _ = entry;
+            }
+        }
+    }
+
+    if kept_in_lock.is_empty() {
+        let lock_file_path = root.join(PLUG_LOCK_REL_PATH);
+        if lock_file_path.exists() {
+            fs::remove_file(&lock_file_path).map_err(|e| e.to_string())?;
+        }
+        cleanup_empty_ancestors(&root, PLUG_LOCK_REL_PATH);
+    } else {
+        let updated = PlugLockFile {
+            schema_version: "1.0.0".to_string(),
+            harnesses: lock.harnesses.clone(),
+            entries: kept_in_lock,
+        };
+        let lock_json =
+            format_pretty_json(&serde_json::to_value(&updated).map_err(|e| e.to_string())?)?;
+        write_file_safe(&root, PLUG_LOCK_REL_PATH, lock_json.as_bytes(), false)?;
+    }
+
+    let status = if !conflicts.is_empty() {
+        "CONFLICT"
+    } else if any_change {
+        "REMOVED"
+    } else {
+        "UNCHANGED"
+    };
+
+    Ok(PlugResult {
+        schema_version: "1.0.0".to_string(),
+        operation: "unplug".to_string(),
+        mode,
+        status: status.to_string(),
+        repository: root.to_string_lossy().into_owned(),
+        harnesses: lock.harnesses,
+        actions,
+        conflicts,
+        lock_path: lock_full,
+    })
+}

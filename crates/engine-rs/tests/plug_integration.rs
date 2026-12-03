@@ -1,0 +1,291 @@
+//! Integration tests for `engine_rs::plug` (`assertledger plug` / `assertledger unplug`).
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use engine_rs::plug::{
+    GIT_HOOK_MARKER, GIT_HOOK_REL_PATH, Harness, HarnessSelection, PLUG_LOCK_REL_PATH,
+    SKILL_MARKER, SKILL_REL_PATH, detect_harnesses, plug_repository, unplug_repository,
+};
+use serde_json::{Value, json};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempRepo {
+    path: PathBuf,
+}
+
+impl TempRepo {
+    fn new(prefix: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-plug-test-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp repo");
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn auto_detects_all_supported_harnesses() {
+    let repo = TempRepo::new("detect");
+    fs::write(repo.path().join("CLAUDE.md"), "# claude\n").unwrap();
+    fs::create_dir_all(repo.path().join(".cursor")).unwrap();
+    fs::write(repo.path().join("AGENTS.md"), "# codex\n").unwrap();
+    fs::create_dir_all(repo.path().join(".vscode")).unwrap();
+    fs::create_dir_all(repo.path().join(".antigravity")).unwrap();
+    fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+
+    let detected = detect_harnesses(repo.path());
+    assert_eq!(
+        detected,
+        vec![
+            Harness::ClaudeCode,
+            Harness::Cursor,
+            Harness::Codex,
+            Harness::Vscode,
+            Harness::Antigravity,
+            Harness::Git,
+        ]
+    );
+}
+
+#[test]
+fn dry_run_does_not_create_any_files() {
+    let repo = TempRepo::new("dry-run");
+    fs::create_dir_all(repo.path().join(".claude")).unwrap();
+    fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+
+    let res = plug_repository(repo.path(), HarnessSelection::Auto, false).expect("dry-run ok");
+    assert_eq!(res.status, "DRY_RUN");
+    assert_eq!(res.mode, "dry-run");
+    assert!(res.conflicts.is_empty());
+    assert!(!repo.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo.path().join(".mcp.json").exists());
+    assert!(!repo.path().join(".claude/settings.json").exists());
+    assert!(!repo.path().join(GIT_HOOK_REL_PATH).exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+}
+
+#[test]
+fn write_is_read_only_non_blocking_idempotent_and_100_percent_reversible() {
+    let repo = TempRepo::new("full-cycle");
+    fs::create_dir_all(repo.path().join(".claude")).unwrap();
+    fs::create_dir_all(repo.path().join(".cursor")).unwrap();
+    fs::create_dir_all(repo.path().join(".vscode")).unwrap();
+    fs::create_dir_all(repo.path().join(".git/hooks")).unwrap();
+
+    // Pre-existing user MCP server and Claude settings must be preserved across plug & unplug.
+    let initial_mcp = json!({
+        "mcpServers": {
+            "other-server": {
+                "command": "other-bin",
+                "args": ["serve"]
+            }
+        }
+    });
+    fs::write(
+        repo.path().join(".mcp.json"),
+        format!("{}\n", serde_json::to_string_pretty(&initial_mcp).unwrap()),
+    )
+    .unwrap();
+
+    let initial_claude = json!({
+        "theme": "dark",
+        "hooks": {
+            "Stop": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": "echo existing" }
+                    ]
+                }
+            ]
+        }
+    });
+    fs::write(
+        repo.path().join(".claude/settings.json"),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&initial_claude).unwrap()
+        ),
+    )
+    .unwrap();
+
+    // 1. First write
+    let first = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("plug write");
+    assert_eq!(first.status, "WRITTEN");
+    assert!(first.conflicts.is_empty());
+
+    // Verify skill marker
+    let skill_text = fs::read_to_string(repo.path().join(SKILL_REL_PATH)).unwrap();
+    assert!(skill_text.contains(SKILL_MARKER));
+
+    // Verify MCP is strictly read-only (never --allow-unsafe-execution) and preserves other-server
+    let mcp_text = fs::read_to_string(repo.path().join(".mcp.json")).unwrap();
+    assert!(!mcp_text.contains("--allow-unsafe-execution"));
+    let mcp_json: Value = serde_json::from_str(&mcp_text).unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"]["other-server"]["command"],
+        "other-bin"
+    );
+    assert_eq!(
+        mcp_json["mcpServers"]["assertledger"]["command"],
+        "assertledger"
+    );
+    assert_eq!(
+        mcp_json["mcpServers"]["assertledger"]["args"],
+        json!(["mcp", "--root", "."])
+    );
+
+    // Verify Claude settings merged cleanly and hook is non-blocking (never --strict)
+    let claude_text = fs::read_to_string(repo.path().join(".claude/settings.json")).unwrap();
+    assert!(!claude_text.contains("--strict"));
+    let claude_json: Value = serde_json::from_str(&claude_text).unwrap();
+    assert_eq!(claude_json["theme"], "dark");
+    assert_eq!(claude_json["hooks"]["Stop"].as_array().unwrap().len(), 2);
+
+    // Verify Cursor MCP + non-blocking hook
+    let cursor_hooks = fs::read_to_string(repo.path().join(".cursor/hooks.json")).unwrap();
+    assert!(!cursor_hooks.contains("--strict"));
+    assert!(cursor_hooks.contains("assertledger hook cursor"));
+    let cursor_mcp = fs::read_to_string(repo.path().join(".cursor/mcp.json")).unwrap();
+    assert!(!cursor_mcp.contains("--allow-unsafe-execution"));
+
+    // Verify VS Code read-only MCP
+    let vscode_mcp = fs::read_to_string(repo.path().join(".vscode/mcp.json")).unwrap();
+    assert!(!vscode_mcp.contains("--allow-unsafe-execution"));
+    let vscode_json: Value = serde_json::from_str(&vscode_mcp).unwrap();
+    assert_eq!(
+        vscode_json["servers"]["assertledger"]["command"],
+        "assertledger"
+    );
+
+    // Verify Git pre-push hook is non-blocking with ownership marker
+    let git_hook = fs::read_to_string(repo.path().join(GIT_HOOK_REL_PATH)).unwrap();
+    assert!(git_hook.contains(GIT_HOOK_MARKER));
+    assert!(!git_hook.contains("--strict"));
+
+    // Verify lockfile exists
+    assert!(repo.path().join(PLUG_LOCK_REL_PATH).is_file());
+
+    // 2. Idempotence: second plug --write returns UNCHANGED
+    let second =
+        plug_repository(repo.path(), HarnessSelection::Auto, true).expect("plug idempotent");
+    assert_eq!(second.status, "UNCHANGED");
+    assert!(second.conflicts.is_empty());
+
+    // 3. Unplug dry-run does not remove anything yet
+    let unplug_preview =
+        unplug_repository(repo.path(), HarnessSelection::Auto, false).expect("unplug preview");
+    assert_eq!(unplug_preview.status, "DRY_RUN");
+    assert!(repo.path().join(SKILL_REL_PATH).exists());
+
+    // 4. Unplug --write is 100% reversible
+    let unplugged =
+        unplug_repository(repo.path(), HarnessSelection::Auto, true).expect("unplug write");
+    assert_eq!(unplugged.status, "REMOVED");
+    assert!(unplugged.conflicts.is_empty());
+
+    // Files created by AssertLedger are completely gone
+    assert!(!repo.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo.path().join(".cursor/mcp.json").exists());
+    assert!(!repo.path().join(".cursor/hooks.json").exists());
+    assert!(!repo.path().join(".vscode/mcp.json").exists());
+    assert!(!repo.path().join(GIT_HOOK_REL_PATH).exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+
+    // Pre-existing JSON files still exist with original user content intact and assertledger removed
+    let restored_mcp: Value =
+        serde_json::from_str(&fs::read_to_string(repo.path().join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(restored_mcp, initial_mcp);
+
+    let restored_claude: Value = serde_json::from_str(
+        &fs::read_to_string(repo.path().join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_claude, initial_claude);
+}
+
+#[test]
+fn detects_conflicts_on_mcp_json_and_git_hook_without_overwriting() {
+    // Case A: foreign assertledger entry in .mcp.json
+    let repo_a = TempRepo::new("conflict-mcp-foreign");
+    let foreign_mcp = "{\n  \"mcpServers\": {\n    \"assertledger\": { \"command\": \"custom-wrapper\", \"args\": [] }\n  }\n}\n";
+    fs::write(repo_a.path().join(".mcp.json"), foreign_mcp).unwrap();
+
+    let res_a = plug_repository(repo_a.path(), HarnessSelection::Auto, true).expect("conflict a");
+    assert_eq!(res_a.status, "CONFLICT");
+    assert!(res_a.conflicts.contains(&".mcp.json".to_string()));
+    assert_eq!(
+        fs::read_to_string(repo_a.path().join(".mcp.json")).unwrap(),
+        foreign_mcp
+    );
+    assert!(!repo_a.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo_a.path().join(PLUG_LOCK_REL_PATH).exists());
+
+    // Case B: invalid JSON in .mcp.json
+    let repo_b = TempRepo::new("conflict-mcp-invalid");
+    let broken = "{ not valid json";
+    fs::write(repo_b.path().join(".mcp.json"), broken).unwrap();
+
+    let res_b = plug_repository(repo_b.path(), HarnessSelection::Auto, true).expect("conflict b");
+    assert_eq!(res_b.status, "CONFLICT");
+    assert!(res_b.conflicts.contains(&".mcp.json".to_string()));
+    assert_eq!(
+        fs::read_to_string(repo_b.path().join(".mcp.json")).unwrap(),
+        broken
+    );
+    assert!(!repo_b.path().join(SKILL_REL_PATH).exists());
+
+    // Case C: user-owned .git/hooks/pre-push without AssertLedger marker
+    let repo_c = TempRepo::new("conflict-git-hook");
+    fs::create_dir_all(repo_c.path().join(".git/hooks")).unwrap();
+    let user_hook = "#!/bin/sh\necho user custom pre-push\n";
+    fs::write(repo_c.path().join(GIT_HOOK_REL_PATH), user_hook).unwrap();
+
+    let res_c = plug_repository(repo_c.path(), HarnessSelection::Auto, true).expect("conflict c");
+    assert_eq!(res_c.status, "CONFLICT");
+    assert!(res_c.conflicts.contains(&GIT_HOOK_REL_PATH.to_string()));
+    assert_eq!(
+        fs::read_to_string(repo_c.path().join(GIT_HOOK_REL_PATH)).unwrap(),
+        user_hook
+    );
+    assert!(!repo_c.path().join(SKILL_REL_PATH).exists());
+}
+
+#[test]
+fn unplug_preserves_user_modified_files_via_sha256_lock() {
+    let repo = TempRepo::new("unplug-preserve");
+    let plugged = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("plug");
+    assert_eq!(plugged.status, "WRITTEN");
+
+    // User customizes SKILL.md after plug --write
+    let custom_skill = "# My custom AssertLedger notes\n";
+    fs::write(repo.path().join(SKILL_REL_PATH), custom_skill).unwrap();
+
+    let unplugged = unplug_repository(repo.path(), HarnessSelection::Auto, true).expect("unplug");
+    assert_eq!(unplugged.status, "CONFLICT");
+    assert!(unplugged.conflicts.contains(&SKILL_REL_PATH.to_string()));
+    // User-modified file MUST NOT be deleted or altered!
+    assert_eq!(
+        fs::read_to_string(repo.path().join(SKILL_REL_PATH)).unwrap(),
+        custom_skill
+    );
+    // Unmodified .mcp.json WAS cleanly removed
+    assert!(!repo.path().join(".mcp.json").exists());
+}

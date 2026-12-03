@@ -15,6 +15,7 @@ pub mod engine;
 pub mod git_regression;
 pub use core_rs::js;
 pub mod js_tokens;
+pub mod plug;
 pub mod port;
 pub mod qualification;
 pub mod runtime_doctor;

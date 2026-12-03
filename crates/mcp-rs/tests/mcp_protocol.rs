@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use engine_rs::common::{node_realpath, sha256_canonical};
 use engine_rs::qualification::{qualification_file_digest, qualification_repository_digest};
 use mcp_rs::{
-    AssertLedgerServerOptions, MCP_REPOSITORY_ROOT_FORBIDDEN, MCP_ROOT_NOT_DIRECTORY, McpCliError,
+    AssertLedgerServerOptions, MCP_APP_MIME_TYPE, MCP_REPOSITORY_ROOT_FORBIDDEN,
+    MCP_ROOT_NOT_DIRECTORY, McpCliError, PROOF_CARD_HTML, PROOF_CARD_RESOURCE_URI,
     confined_repository_root, parse_mcp_cli_args, serve_io,
 };
 use serde_json::{Value, json};
@@ -216,7 +217,7 @@ async fn mcp_2026_discover_and_readonly_tool_registry_match_ts() -> Result<(), S
     assert_eq!(server_info["name"], "assertledger");
     assert_eq!(server_info["version"], version_rs::ASSERTLEDGER_VERSION);
     assert!(result["capabilities"]["tools"].is_object());
-    assert!(result["capabilities"]["resources"].is_null());
+    assert!(result["capabilities"]["resources"].is_object());
     assert!(result["capabilities"]["prompts"].is_null());
 
     // 2. tools/list inline under 2026-07-28
@@ -1494,4 +1495,274 @@ async fn live_symlink_refusal_in_doctor_and_analyze() -> Result<(), String> {
     );
 
     session.close().await
+}
+
+#[tokio::test]
+async fn mcp_apps_resources_list_read_and_unknown_uri() -> Result<(), String> {
+    // Static asset invariants
+    assert!(
+        PROOF_CARD_HTML.len() <= 45 * 1024,
+        "proof-card.html exceeds 45 KiB ({} bytes)",
+        PROOF_CARD_HTML.len()
+    );
+    assert!(!PROOF_CARD_HTML.contains("http://"));
+    assert!(!PROOF_CARD_HTML.contains("https://"));
+
+    // 1. MCP 2026-07-28 resources/list & resources/read
+    let mut session = WireSession::spawn(AssertLedgerServerOptions::default());
+
+    let listed = session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/list",
+            "params": { "_meta": meta_2026() }
+        }))
+        .await?;
+    let resources = listed["result"]["resources"]
+        .as_array()
+        .ok_or("missing resources array")?;
+    assert_eq!(resources.len(), 1);
+    assert_eq!(resources[0]["uri"], PROOF_CARD_RESOURCE_URI);
+    assert_eq!(resources[0]["mimeType"], MCP_APP_MIME_TYPE);
+    assert_eq!(resources[0]["_meta"]["ui"]["prefersBorder"], false);
+
+    let read = session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": {
+                "_meta": meta_2026(),
+                "uri": PROOF_CARD_RESOURCE_URI
+            }
+        }))
+        .await?;
+    let contents = read["result"]["contents"]
+        .as_array()
+        .ok_or("missing contents array")?;
+    assert_eq!(contents.len(), 1);
+    assert_eq!(contents[0]["uri"], PROOF_CARD_RESOURCE_URI);
+    assert_eq!(contents[0]["mimeType"], MCP_APP_MIME_TYPE);
+    assert_eq!(contents[0]["_meta"]["ui"]["prefersBorder"], false);
+    let html = contents[0]["text"]
+        .as_str()
+        .ok_or("missing resource text")?;
+    assert_eq!(html, PROOF_CARD_HTML);
+    assert!(html.contains("ui/initialize"));
+    assert!(html.contains("2026-01-26"));
+    assert!(html.contains("ui/notifications/initialized"));
+    assert!(html.contains("ui/notifications/tool-result"));
+    assert!(html.contains("ui/notifications/size-changed"));
+    assert!(html.contains("crypto.subtle.digest"));
+
+    let unknown = session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": {
+                "_meta": meta_2026(),
+                "uri": "ui://assertledger/unknown.html"
+            }
+        }))
+        .await?;
+    let err = unknown
+        .get("error")
+        .ok_or_else(|| format!("expected JSON-RPC error for unknown URI: {unknown}"))?;
+    assert_eq!(err["code"], -32602);
+    assert!(err["message"].as_str().unwrap_or("").contains("not found"));
+    session.close().await?;
+
+    // 2. Legacy 2025-11-25 session also lists/reads the UI resource and gets -32002 on unknown URI
+    let mut legacy = WireSession::spawn(AssertLedgerServerOptions::default());
+    let init = legacy
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "legacy-ui-client", "version": "1.0.0" }
+            }
+        }))
+        .await?;
+    assert!(init["result"]["capabilities"]["resources"].is_object());
+    legacy
+        .send_raw(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .await?;
+
+    let legacy_read = legacy
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": PROOF_CARD_RESOURCE_URI }
+        }))
+        .await?;
+    assert_eq!(
+        legacy_read["result"]["contents"][0]["mimeType"],
+        MCP_APP_MIME_TYPE
+    );
+    assert_eq!(
+        legacy_read["result"]["contents"][0]["_meta"]["ui"]["prefersBorder"],
+        false
+    );
+
+    let legacy_unknown = legacy
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/read",
+            "params": { "uri": "ui://assertledger/missing.html" }
+        }))
+        .await?;
+    assert_eq!(legacy_unknown["error"]["code"], -32002);
+
+    legacy.close().await
+}
+
+#[tokio::test]
+async fn mcp_apps_tool_meta_and_provider_aux_pane_entrypoint() -> Result<(), String> {
+    let readonly_ui_tools = [
+        "assertledger_replay",
+        "testforge_replay",
+        "assertledger_qualification_replay",
+        "assertledger_doctor",
+        "testforge_doctor",
+        "assertledger_provider",
+        "testforge_provider",
+    ];
+    let unsafe_ui_tools = [
+        "assertledger_verify",
+        "testforge_verify",
+        "assertledger_verify_v3",
+        "testforge_verify_v3",
+        "assertledger_check",
+        "testforge_check",
+        "assertledger_qualify",
+        "assertledger_doctor_runtime",
+        "testforge_doctor_runtime",
+    ];
+
+    // 1. Read-only mode: exact 37 tools + UI _meta + aux_pane entrypoint on assertledger_provider
+    let mut ro_session = WireSession::spawn(AssertLedgerServerOptions::default());
+    let ro_list = ro_session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": { "_meta": meta_2026() }
+        }))
+        .await?;
+    let ro_tools = ro_list["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?;
+    assert_eq!(ro_tools.len(), 37);
+
+    for tool in ro_tools {
+        let name = tool["name"].as_str().unwrap_or("");
+        if readonly_ui_tools.contains(&name) {
+            assert_eq!(
+                tool["_meta"]["ui"]["resourceUri"], PROOF_CARD_RESOURCE_URI,
+                "{name} missing _meta.ui.resourceUri"
+            );
+            if name == "assertledger_provider" {
+                assert_eq!(
+                    tool["_meta"]["com.google.antigravity/ui"],
+                    json!({
+                        "entrypoints": [
+                            { "type": "aux_pane", "title": "AssertLedger Proof" }
+                        ]
+                    })
+                );
+            } else {
+                assert!(
+                    tool["_meta"].get("com.google.antigravity/ui").is_none(),
+                    "{name} must not declare antigravity entrypoint"
+                );
+            }
+        } else {
+            assert!(
+                tool.get("_meta").is_none(),
+                "non-UI tool {name} should not declare _meta"
+            );
+        }
+    }
+
+    // assertledger_provider succeeds with {} AND with omitted arguments (None)
+    let prov_empty_obj = ro_session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(),
+                "name": "assertledger_provider",
+                "arguments": {}
+            }
+        }))
+        .await?;
+    assert!(prov_empty_obj["result"].get("isError").is_none());
+    assert_eq!(
+        prov_empty_obj["result"]["structuredContent"]["provider"]["name"],
+        "assertledger"
+    );
+
+    let prov_no_args = ro_session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026(),
+                "name": "assertledger_provider"
+            }
+        }))
+        .await?;
+    assert!(prov_no_args["result"].get("isError").is_none());
+    assert_eq!(
+        prov_no_args["result"]["structuredContent"],
+        prov_empty_obj["result"]["structuredContent"]
+    );
+    ro_session.close().await?;
+
+    // 2. Opt-in unsafe mode: exact 48 tools + all 16 UI tools carry _meta.ui.resourceUri
+    let mut unsafe_session = WireSession::spawn(AssertLedgerServerOptions {
+        allow_unsafe_execution: true,
+        allowed_repository_roots: None,
+    });
+    let unsafe_list = unsafe_session
+        .request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": { "_meta": meta_2026() }
+        }))
+        .await?;
+    let all_tools = unsafe_list["result"]["tools"]
+        .as_array()
+        .ok_or("missing tools")?;
+    assert_eq!(all_tools.len(), 48);
+
+    for tool in all_tools {
+        let name = tool["name"].as_str().unwrap_or("");
+        if readonly_ui_tools.contains(&name) || unsafe_ui_tools.contains(&name) {
+            assert_eq!(
+                tool["_meta"]["ui"]["resourceUri"], PROOF_CARD_RESOURCE_URI,
+                "{name} missing _meta.ui.resourceUri"
+            );
+        } else {
+            assert!(
+                tool.get("_meta").is_none(),
+                "non-UI tool {name} should not declare _meta"
+            );
+        }
+    }
+
+    unsafe_session.close().await
 }

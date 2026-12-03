@@ -27,8 +27,9 @@ use engine_rs::common::node_realpath;
 use rmcp::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, ErrorData as McpError, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    ToolsCapability,
+    ListResourcesResult, ListToolsResult, MetaObject, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourcesCapability, ServerCapabilities, ServerConfig, Tool, ToolsCapability,
 };
 use rmcp::service::{RequestContext, RoleServer, ServerInitializeError, serve_server};
 use rmcp::transport::io::stdio;
@@ -40,7 +41,32 @@ pub use confinement::{
     resolve_path_like_node,
 };
 pub use schemas::MCP_SCHEMA_NAMES;
-pub use tools::{RegisteredTool, ToolKind};
+pub use tools::{MCP_APP_MIME_TYPE, PROOF_CARD_RESOURCE_URI, RegisteredTool, ToolKind};
+
+/// Self-contained SEP-1865 MCP Apps HTML document for `ui://assertledger/proof-card.html`.
+pub const PROOF_CARD_HTML: &str = include_str!("../assets/proof-card.html");
+
+fn proof_card_resource_meta() -> MetaObject {
+    let mut meta = MetaObject::new();
+    meta.insert(
+        "ui".to_string(),
+        serde_json::json!({
+            "prefersBorder": false,
+        }),
+    );
+    meta
+}
+
+fn proof_card_resource() -> Resource {
+    Resource::new(PROOF_CARD_RESOURCE_URI, "assertledger-proof-card")
+        .with_title("AssertLedger Proof Card")
+        .with_description(
+            "Interactive verification proof card with 3-world verdict summary and live SHA-256 tamper detection.",
+        )
+        .with_mime_type(MCP_APP_MIME_TYPE)
+        .with_size(PROOF_CARD_HTML.len() as u64)
+        .with_meta(proof_card_resource_meta())
+}
 
 /// Options configuring an [`AssertLedgerMcpServer`] (`src/mcp/index.ts:68-73`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,10 +233,40 @@ impl ServerHandler for AssertLedgerMcpServer {
     fn get_info(&self) -> ServerConfig {
         let mut capabilities = ServerCapabilities::default();
         capabilities.tools = Some(ToolsCapability::default());
+        capabilities.resources = Some(ResourcesCapability::default());
         ServerConfig::new(capabilities).with_server_info(Implementation::new(
             "assertledger",
             version_rs::ASSERTLEDGER_VERSION,
         ))
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(vec![
+            proof_card_resource(),
+        ]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if request.uri != PROOF_CARD_RESOURCE_URI {
+            return Err(McpError::resource_not_found(
+                format!("Resource {} not found", request.uri),
+                Some(serde_json::json!({ "uri": request.uri })),
+            ));
+        }
+        let content = ResourceContents::text(PROOF_CARD_HTML, PROOF_CARD_RESOURCE_URI)
+            .with_mime_type(MCP_APP_MIME_TYPE)
+            .with_meta(proof_card_resource_meta());
+        Ok(ReadResourceResponse::from(ReadResourceResult::new(vec![
+            content,
+        ])))
     }
 
     async fn list_tools(

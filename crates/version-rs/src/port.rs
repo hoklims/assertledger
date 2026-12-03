@@ -9,7 +9,7 @@ use serde_json::Value;
 /// Exact error message used when a JSON manifest lacks a valid non-empty version string.
 pub const PACKAGE_VERSION_INVALID_ERROR: &str = "PACKAGE_VERSION_INVALID";
 
-/// AssertLedger version sourced directly from the Cargo workspace package version (`3.1.0`).
+/// AssertLedger version sourced directly from the Cargo workspace package version (`3.2.0`).
 pub const ASSERTLEDGER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Errors produced when reading or validating a JSON package version.
@@ -107,7 +107,7 @@ mod tests {
     fn constant_matches_cargo_pkg_version_and_runtime_accessor() -> Result<(), Box<dyn Error>> {
         let from_runtime = read_package_version()?;
 
-        assert_eq!(ASSERTLEDGER_VERSION, "3.1.0");
+        assert_eq!(ASSERTLEDGER_VERSION, "3.2.0");
         assert_eq!(ASSERTLEDGER_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(ASSERTLEDGER_VERSION, from_runtime);
         Ok(())

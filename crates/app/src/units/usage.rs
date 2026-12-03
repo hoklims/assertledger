@@ -89,4 +89,12 @@ pub const USAGE: &str = concat!(
     "  corpus-evaluate-public [corpus-root]         Evaluate the public corpus with feedback\n",
     "  corpus-evaluate-holdout [corpus-root]        Evaluate holdout aggregates without leakage\n",
     "  mcp [--root PATH] [--allow-unsafe-execution] Serve MCP v2 over stdio (read-only by default)\n",
+    "  hook <claude-code|cursor|codex|git> [--root DIR] [--manifest PATH] [--strict] [--lang fr|en]\n",
+    "                                               Run a fast, non-blocking proof replay hook\n",
+    "  plug [repository] [--harness auto|all|claude-code|cursor|codex|vscode|antigravity|git]\n",
+    "       [--dry-run|--write] [--json|--brief] [--lang fr|en]\n",
+    "                                               Auto-configure read-only MCP, skill, and advisory hooks\n",
+    "  unplug [repository] [--harness auto|all|claude-code|cursor|codex|vscode|antigravity|git]\n",
+    "         [--dry-run|--write] [--json|--brief] [--lang fr|en]\n",
+    "                                               Cleanly remove AssertLedger-owned plug artifacts\n",
 );
