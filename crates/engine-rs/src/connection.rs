@@ -118,6 +118,37 @@ fn claude_code_config(executable: &str, root: &str) -> String {
     format!("{text}\n")
 }
 
+fn mcp_json_config(executable: &str, root: &str) -> String {
+    let val = json!({
+        "mcpServers": {
+            "assertledger": {
+                "command": executable,
+                "args": ["mcp", "--root", root],
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+    format!("{text}\n")
+}
+
+fn cursor_config(executable: &str, root: &str) -> String {
+    mcp_json_config(executable, root)
+}
+
+fn vscode_config(executable: &str, root: &str) -> String {
+    let val = json!({
+        "servers": {
+            "assertledger": {
+                "type": "stdio",
+                "command": executable,
+                "args": ["mcp", "--root", root],
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+    format!("{text}\n")
+}
+
 fn existing_config_status(
     config_path: &Path,
     expected_content: &str,
@@ -303,6 +334,10 @@ fn packaged_skill(cli_entry: &Path) -> Result<String, String> {
     }
 }
 
+fn client_requires_skill(client: &str) -> bool {
+    matches!(client, "codex" | "claude-code")
+}
+
 fn client_artifacts(
     client: &str,
     root: &Path,
@@ -311,59 +346,88 @@ fn client_artifacts(
 ) -> Result<Vec<ClientConnectionArtifact>, String> {
     let root_str = root.to_string_lossy().into_owned();
     let cli_str = cli_entry.to_string_lossy().into_owned();
-    if client == "mcp" {
-        return Ok(vec![ClientConnectionArtifact {
+    match client {
+        "mcp" => Ok(vec![ClientConnectionArtifact {
             kind: "descriptor".to_string(),
             path: None,
             content: mcp_descriptor(&cli_str, &root_str),
-        }]);
-    }
-    let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
-    if client == "codex" {
-        return Ok(vec![
-            ClientConnectionArtifact {
-                kind: "configuration".to_string(),
-                path: Some(
-                    root.join(".codex")
-                        .join("config.toml")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                content: codex_config(&cli_str, &root_str),
-            },
-            ClientConnectionArtifact {
-                kind: "skill".to_string(),
-                path: Some(
-                    root.join(".agents")
-                        .join("skills")
-                        .join("assertledger")
-                        .join("SKILL.md")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                content: skill,
-            },
-        ]);
-    }
-    Ok(vec![
-        ClientConnectionArtifact {
+        }]),
+        "mcp-json" => Ok(vec![ClientConnectionArtifact {
             kind: "configuration".to_string(),
             path: Some(root.join(".mcp.json").to_string_lossy().into_owned()),
-            content: claude_code_config(&cli_str, &root_str),
-        },
-        ClientConnectionArtifact {
-            kind: "skill".to_string(),
+            content: mcp_json_config(&cli_str, &root_str),
+        }]),
+        "cursor" => Ok(vec![ClientConnectionArtifact {
+            kind: "configuration".to_string(),
             path: Some(
-                root.join(".claude")
-                    .join("skills")
-                    .join("assertledger")
-                    .join("SKILL.md")
+                root.join(".cursor")
+                    .join("mcp.json")
                     .to_string_lossy()
                     .into_owned(),
             ),
-            content: skill,
-        },
-    ])
+            content: cursor_config(&cli_str, &root_str),
+        }]),
+        "vscode" => Ok(vec![ClientConnectionArtifact {
+            kind: "configuration".to_string(),
+            path: Some(
+                root.join(".vscode")
+                    .join("mcp.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            content: vscode_config(&cli_str, &root_str),
+        }]),
+        "codex" => {
+            let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
+            Ok(vec![
+                ClientConnectionArtifact {
+                    kind: "configuration".to_string(),
+                    path: Some(
+                        root.join(".codex")
+                            .join("config.toml")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    content: codex_config(&cli_str, &root_str),
+                },
+                ClientConnectionArtifact {
+                    kind: "skill".to_string(),
+                    path: Some(
+                        root.join(".agents")
+                            .join("skills")
+                            .join("assertledger")
+                            .join("SKILL.md")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    content: skill,
+                },
+            ])
+        }
+        "claude-code" => {
+            let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
+            Ok(vec![
+                ClientConnectionArtifact {
+                    kind: "configuration".to_string(),
+                    path: Some(root.join(".mcp.json").to_string_lossy().into_owned()),
+                    content: claude_code_config(&cli_str, &root_str),
+                },
+                ClientConnectionArtifact {
+                    kind: "skill".to_string(),
+                    path: Some(
+                        root.join(".claude")
+                            .join("skills")
+                            .join("assertledger")
+                            .join("SKILL.md")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    content: skill,
+                },
+            ])
+        }
+        _ => Err("CONNECT_CLIENT_UNSUPPORTED".to_string()),
+    }
 }
 
 fn validate_parent_path(root: &Path, target_path: &Path, error_code: &str) -> Result<(), String> {
@@ -456,7 +520,10 @@ pub async fn plan_client_connection(
     requested_cli_entry: &str,
     client: &str,
 ) -> Result<ClientConnectionPlan, String> {
-    if !matches!(client, "codex" | "claude-code" | "mcp") {
+    if !matches!(
+        client,
+        "codex" | "claude-code" | "mcp" | "mcp-json" | "cursor" | "vscode"
+    ) {
         return Err("CONNECT_CLIENT_UNSUPPORTED".to_string());
     }
     let root = resolve_repository_root(requested_root)?;
@@ -476,8 +543,12 @@ pub async fn plan_client_connection(
             diagnostic_paths: None,
         });
     }
-    let skill = packaged_skill(&cli_entry)?;
-    let artifacts = client_artifacts(client, &root, &cli_entry, Some(skill))?;
+    let skill = if client_requires_skill(client) {
+        Some(packaged_skill(&cli_entry)?)
+    } else {
+        None
+    };
+    let artifacts = client_artifacts(client, &root, &cli_entry, skill)?;
     let mut states = Vec::with_capacity(artifacts.len());
     let mut unsafe_paths = Vec::new();
     let mut conflict_paths = Vec::new();
@@ -666,13 +737,20 @@ pub async fn disconnect_client(
     client: &str,
     write: bool,
 ) -> Result<ClientConnectionResult, String> {
-    if client != "codex" && client != "claude-code" {
+    if !matches!(
+        client,
+        "codex" | "claude-code" | "mcp-json" | "cursor" | "vscode"
+    ) {
         return Err("DISCONNECT_CLIENT_UNSUPPORTED".to_string());
     }
     let root = resolve_repository_root(requested_root)?;
     let cli_entry = resolve_built_entry(requested_cli_entry)?;
-    let skill = packaged_skill(&cli_entry)?;
-    let artifacts = client_artifacts(client, &root, &cli_entry, Some(skill))?;
+    let skill = if client_requires_skill(client) {
+        Some(packaged_skill(&cli_entry)?)
+    } else {
+        None
+    };
+    let artifacts = client_artifacts(client, &root, &cli_entry, skill)?;
     let mut states = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
         let Some(ref path_str) = artifact.path else {

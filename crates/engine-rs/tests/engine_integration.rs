@@ -627,3 +627,226 @@ async fn static_analyze_init_audit_connection_setup_doctor_demo_and_witness() {
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+#[tokio::test]
+async fn universal_mcp_connectors_support_mcp_json_cursor_and_vscode_lifecycle() {
+    let repo = temp_dir("universal-mcp-repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"sample","type":"module","scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    std::fs::write(repo.join("package-lock.json"), "{}\n").unwrap();
+    std::fs::write(
+        repo.join("src/math.js"),
+        "export const add = (a, b) => a + b;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("tests/math.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.equal(1, 1); });\n",
+    )
+    .unwrap();
+
+    let pkg = temp_dir("universal-mcp-pkg");
+    std::fs::create_dir_all(pkg.join("bin")).unwrap();
+    let cli_bin = pkg.join("bin/assertledger");
+    std::fs::write(&cli_bin, "binary-placeholder\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let bin_str = cli_bin.to_string_lossy().into_owned();
+    let real_repo = engine_rs::common::node_realpath(&repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let real_bin = engine_rs::common::node_realpath(&cli_bin)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let cases: &[(&str, &str, &str, bool)] = &[
+        ("mcp-json", ".mcp.json", "mcpServers", false),
+        ("cursor", ".cursor/mcp.json", "mcpServers", false),
+        ("vscode", ".vscode/mcp.json", "servers", true),
+    ];
+
+    for &(client, rel_path, top_key, expects_stdio_type) in cases {
+        let target = repo.join(rel_path);
+        assert!(
+            !target.exists(),
+            "{client} target should not exist initially"
+        );
+
+        // 1. Dry-run emits exact read-only config without touching disk.
+        let dry = connect_client(&repo_str, &bin_str, client, false)
+            .await
+            .expect("connect dry-run");
+        assert_eq!(dry.status, "EMITTED");
+        assert_eq!(dry.artifacts.len(), 1);
+        assert!(!target.exists(), "{client} dry-run must not write files");
+        assert!(
+            !dry.artifacts[0]
+                .content
+                .contains("--allow-unsafe-execution"),
+            "{client} connector must be read-only by default"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&dry.artifacts[0].content).expect("valid json");
+        let server = &parsed[top_key]["assertledger"];
+        assert_eq!(server["command"], real_bin);
+        assert_eq!(server["args"], json!(["mcp", "--root", real_repo]));
+        if expects_stdio_type {
+            assert_eq!(server["type"], "stdio");
+        } else {
+            assert!(server.get("type").is_none());
+        }
+
+        // 2. Write creates the file; second write is UNCHANGED.
+        let created = connect_client(&repo_str, &bin_str, client, true)
+            .await
+            .expect("connect write");
+        assert_eq!(created.status, "CREATED");
+        assert!(target.is_file(), "{client} file should be created");
+        assert!(
+            !repo.join(".claude").exists(),
+            "{client} must not create .claude/"
+        );
+        assert!(
+            !repo.join(".agents").exists(),
+            "{client} must not create .agents/"
+        );
+
+        let unchanged = connect_client(&repo_str, &bin_str, client, true)
+            .await
+            .expect("connect unchanged");
+        assert_eq!(unchanged.status, "UNCHANGED");
+
+        // 3. Conflict detection on connect and ownership protection on disconnect.
+        let original = std::fs::read_to_string(&target).unwrap();
+        std::fs::write(&target, "{\"operatorOwned\":true}\n").unwrap();
+
+        let connect_conflict = connect_client(&repo_str, &bin_str, client, true)
+            .await
+            .expect("connect conflict");
+        assert_eq!(connect_conflict.status, "CONFLICT");
+        assert_eq!(
+            connect_conflict.reason_codes,
+            Some(vec!["CONNECTION_CONTENT_CONFLICT".to_string()])
+        );
+
+        let disconnect_conflict = disconnect_client(&repo_str, &bin_str, client, true)
+            .await
+            .expect("disconnect conflict");
+        assert_eq!(disconnect_conflict.status, "CONFLICT");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "{\"operatorOwned\":true}\n",
+            "{client} disconnect must not delete operator-owned file"
+        );
+
+        // 4. Restore byte-identical content -> disconnect dry-run & write cleanup.
+        std::fs::write(&target, &original).unwrap();
+        let disc_dry = disconnect_client(&repo_str, &bin_str, client, false)
+            .await
+            .expect("disconnect dry-run");
+        assert_eq!(disc_dry.status, "EMITTED");
+        assert!(target.is_file());
+
+        let disc_write = disconnect_client(&repo_str, &bin_str, client, true)
+            .await
+            .expect("disconnect write");
+        assert_eq!(disc_write.status, "REMOVED");
+        assert!(!target.exists());
+
+        let disc_absent = disconnect_client(&repo_str, &bin_str, client, true)
+            .await
+            .expect("disconnect absent");
+        assert_eq!(disc_absent.status, "ABSENT");
+
+        // 5. Setup dry-run & write lifecycle for the client.
+        let setup_dry = setup_repository_with(
+            &repo_str,
+            &bin_str,
+            client,
+            false,
+            |r| async move {
+                initialize_repository(
+                    &r,
+                    &RepositoryInitOptions {
+                        dry_run: true,
+                        excludes: None,
+                    },
+                )
+                .await
+            },
+            |r| async move {
+                initialize_repository(
+                    &r,
+                    &RepositoryInitOptions {
+                        dry_run: false,
+                        excludes: None,
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        assert_eq!(setup_dry.status, "WOULD_CREATE");
+        assert!(!target.exists());
+
+        let setup_write = setup_repository_with(
+            &repo_str,
+            &bin_str,
+            client,
+            true,
+            |r| async move {
+                initialize_repository(
+                    &r,
+                    &RepositoryInitOptions {
+                        dry_run: true,
+                        excludes: None,
+                    },
+                )
+                .await
+            },
+            |r| async move {
+                initialize_repository(
+                    &r,
+                    &RepositoryInitOptions {
+                        dry_run: false,
+                        excludes: None,
+                    },
+                )
+                .await
+            },
+        )
+        .await;
+        assert_eq!(setup_write.status, "CREATED");
+        assert!(target.is_file());
+
+        // Cleanup before next client case (remove client file so .mcp.json doesn't conflict).
+        let _ = disconnect_client(&repo_str, &bin_str, client, true).await;
+    }
+
+    // Verify claude-code remains 100% backwards-compatible (writes .mcp.json with type=stdio + .claude/skills/...).
+    let cc = connect_client(&repo_str, &bin_str, "claude-code", true)
+        .await
+        .expect("connect claude-code");
+    assert_eq!(cc.status, "CREATED");
+    assert_eq!(cc.artifacts.len(), 2);
+    let cc_mcp: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(repo.join(".mcp.json")).unwrap()).unwrap();
+    assert_eq!(cc_mcp["mcpServers"]["assertledger"]["type"], "stdio");
+    assert!(repo.join(".claude/skills/assertledger/SKILL.md").is_file());
+
+    // Connecting mcp-json while claude-code's .mcp.json exists detects conflict safely without overwriting.
+    let conflict_with_cc = connect_client(&repo_str, &bin_str, "mcp-json", true)
+        .await
+        .expect("mcp-json conflicts with claude-code .mcp.json");
+    assert_eq!(conflict_with_cc.status, "CONFLICT");
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&pkg);
+}

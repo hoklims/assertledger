@@ -1,5 +1,55 @@
 # Changelog
 
+## [3.1.0]
+
+AssertLedger v3.1.0 focuses on **2-minute developer onboarding** and visual evidence inspection:
+1-line verified installers, signed SLSA provenance, an embedded offline Proof Explorer with an
+interactive Tamper Lab, a reusable GitHub Action, universal AI/IDE MCP connectors, and cleaner
+progressive CLI ergonomics — while preserving `#![forbid(unsafe_code)]`, zero Node.js build
+requirements, and every frozen schema, digest, and safety invariant.
+
+### Highlights
+
+- **Interactive Proof Explorer (`assertledger view`, `--report-html`, & GitHub Pages)**:
+  - New `assertledger view <manifest.json> [--open] [--out <path>]` command and `--report-html <path>`
+    option on `demo` and `verify` emit a single self-contained, zero-CDN HTML report directly from
+    the native binary.
+  - Features the **3-Worlds Matrix** (`REFERENCE` / `TARGET` / `NEUTRAL`), side-by-side bug ↔ test
+    inspector, dark/light themes, and a live 4-rail **Tamper Lab** that recomputes canonical JSON +
+    SHA-256 `decisionDigest` and `artifactDigest`, schema validity, and decision semantics directly
+    in the browser.
+  - Updated GitHub Pages (`https://hoklims.github.io/assertledger/`) with 100% client-side,
+    zero-upload Drag & Drop manifest inspection and live interactive Tamper Lab.
+- **1-Line Verified Installers & SLSA Build Provenance**:
+  - Added `install.sh` (macOS/Linux) and `install.ps1` (Windows PowerShell) served via GitHub Pages
+    and published with GitHub Releases; both enforce mandatory `SHA256SUMS.txt` checksum
+    verification before installing `assertledger` and `testforge`.
+  - Release workflow now attaches signed SLSA build provenance (`actions/attest-build-provenance@v2`),
+    verifiable via `gh attestation verify <archive> --repo hoklims/assertledger`.
+- **Official Reusable GitHub Action (`action.yml`)**:
+  - Cross-platform (`ubuntu-latest`, `macos-latest`, `windows-latest`) composite action
+    (`uses: hoklims/assertledger@v3`) providing verified binary installation into the runner tool
+    cache, optional command execution (`doctor`, `demo`, `verify`, `replay`), Markdown PR Job
+    Summaries (`$GITHUB_STEP_SUMMARY`), and standalone HTML Proof Explorer artifacts.
+    `allow-unsafe-execution` strictly defaults to `'false'`.
+- **Universal MCP Connectors (`mcp-json`, `cursor`, `vscode`)**:
+  - Extended `connect`, `setup`, and `disconnect` with `--client mcp-json` (universal `.mcp.json`),
+    `--client cursor` (`.cursor/mcp.json`), and `--client vscode` (`.vscode/mcp.json`) alongside
+    existing `codex`, `claude-code`, and `mcp` targets — preserving preview-first safety, conflict
+    refusal, exact-byte ownership removal, and read-only default (37 tools; 48 tools only with
+    explicit `--allow-unsafe-execution`).
+- **Progressive `check` Ergonomics & TTY Human Output**:
+  - Added `check --dry-run` (resolves and prints the planned regression check as human output or
+    `--json` without executing tests or requiring `--allow-unsafe-execution`) and additive smart
+    defaults (`--before HEAD~1`, `--after HEAD`, `--out .assertledger/check-evidence`).
+  - Added TTY-only human terminal formatting for `demo`, `verify`, `replay`, `doctor`, and `check`
+    (respecting `NO_COLOR` and `TERM=dumb`, while guaranteeing `--json` stdout remains 100% pure
+    machine-readable JSON with zero ANSI codes).
+- **Packaging Templates (`packaging/`)**:
+  - Added Homebrew formula (`packaging/homebrew/assertledger.rb`), Scoop manifest
+    (`packaging/scoop/assertledger.json`), and zero-`postinstall` npm binary-wrapper package
+    generator (`packaging/npm/`).
+
 ## [3.0.0]
 
 AssertLedger v3.0.0 completes the full cutover to a 100% pure-Rust standalone native binary

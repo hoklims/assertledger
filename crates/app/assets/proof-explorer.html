@@ -1,0 +1,1509 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AssertLedger — Proof Explorer</title>
+<style>
+:root {
+  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --radius: 10px;
+  --radius-sm: 6px;
+  --t: 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0d11;
+  --bg-elev: #12151c;
+  --bg-card: #161a23;
+  --bg-sunk: #0e1016;
+  --bg-hover: #1d2230;
+  --ink: #eef1f6;
+  --ink-2: #a5b0c2;
+  --ink-3: #6e7a90;
+  --border: rgba(255,255,255,0.09);
+  --border-strong: rgba(255,255,255,0.2);
+  --emerald: #34d399;
+  --emerald-bg: rgba(16,185,129,0.14);
+  --emerald-bd: rgba(52,211,153,0.42);
+  --amber: #fbbf24;
+  --amber-bg: rgba(245,158,11,0.14);
+  --amber-bd: rgba(251,191,36,0.42);
+  --red: #f87171;
+  --red-bg: rgba(239,68,68,0.15);
+  --red-bd: rgba(248,113,113,0.48);
+  --slate: #94a3b8;
+  --slate-bg: rgba(148,163,184,0.13);
+  --slate-bd: rgba(148,163,184,0.34);
+  --blue: #60a5fa;
+  --blue-bg: rgba(59,130,246,0.14);
+  --shadow: 0 8px 28px rgba(0,0,0,0.4);
+}
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f5f0;
+  --bg-elev: #ffffff;
+  --bg-card: #ffffff;
+  --bg-sunk: #efede6;
+  --bg-hover: #f3f1ea;
+  --ink: #17191f;
+  --ink-2: #4a5262;
+  --ink-3: #6c7484;
+  --border: rgba(23,25,31,0.11);
+  --border-strong: rgba(23,25,31,0.24);
+  --emerald: #047857;
+  --emerald-bg: rgba(16,185,129,0.12);
+  --emerald-bd: rgba(4,120,87,0.38);
+  --amber: #b45309;
+  --amber-bg: rgba(245,158,11,0.14);
+  --amber-bd: rgba(180,83,9,0.38);
+  --red: #b91c1c;
+  --red-bg: rgba(220,38,38,0.11);
+  --red-bd: rgba(185,28,28,0.42);
+  --slate: #475569;
+  --slate-bg: rgba(100,116,139,0.12);
+  --slate-bd: rgba(71,85,105,0.32);
+  --blue: #1d4ed8;
+  --blue-bg: rgba(37,99,235,0.1);
+  --shadow: 0 6px 22px rgba(23,25,31,0.08);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font: 400 14px/1.55 var(--font-sans); -webkit-font-smoothing: antialiased; }
+code, pre, .mono { font-family: var(--font-mono); }
+button { font: inherit; color: inherit; cursor: pointer; }
+button:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+h1, h2, h3, h4, p, pre { margin: 0; }
+
+/* Topbar */
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  background: var(--bg-elev); border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+}
+.topbar-in {
+  max-width: 1320px; margin: 0 auto; padding: 10px 20px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; letter-spacing: -0.01em; }
+.mark { display: inline-grid; grid-template-columns: repeat(3, 6px); gap: 2px; }
+.mark i { display: block; height: 14px; border-radius: 1px; background: var(--emerald); }
+.mark i:nth-child(2) { background: var(--red); }
+.brand-sub { color: var(--ink-3); font-weight: 500; font-family: var(--font-mono); font-size: 12px; }
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* Buttons & Pills */
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong); background: var(--bg-card);
+  color: var(--ink); font-size: 12px; font-weight: 500;
+  transition: background var(--t), border-color var(--t), transform var(--t);
+}
+.btn:hover { background: var(--bg-hover); border-color: var(--ink-3); }
+.btn:active { transform: translateY(1px); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+.btn-primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+.btn-primary:hover { opacity: 0.9; background: var(--ink); }
+.btn-danger { background: var(--red-bg); color: var(--red); border-color: var(--red-bd); font-weight: 600; }
+.btn-danger:hover { background: var(--red); color: #fff; border-color: var(--red); }
+.btn-emerald { background: var(--emerald-bg); color: var(--emerald); border-color: var(--emerald-bd); font-weight: 600; }
+.btn-emerald:hover { background: var(--emerald); color: #052e16; border-color: var(--emerald); }
+.btn-sm { padding: 4px 8px; font-size: 11px; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; }
+.seg button { border: 0; background: transparent; padding: 5px 8px; font-size: 11px; font-family: var(--font-mono); color: var(--ink-3); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--bg); font-weight: 600; }
+
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 999px;
+  font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+  letter-spacing: 0.03em; border: 1px solid transparent; white-space: nowrap;
+}
+.pill-emerald { background: var(--emerald-bg); color: var(--emerald); border-color: var(--emerald-bd); }
+.pill-amber { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd); }
+.pill-red { background: var(--red-bg); color: var(--red); border-color: var(--red-bd); }
+.pill-slate { background: var(--slate-bg); color: var(--slate); border-color: var(--slate-bd); }
+.pill-blue { background: var(--blue-bg); color: var(--blue); border-color: rgba(96,165,250,0.35); }
+
+/* Layout */
+.wrap { max-width: 1320px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
+.card {
+  background: var(--bg-card); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden;
+}
+.card-hd {
+  padding: 13px 18px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.card-title { font-size: 13px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; font-family: var(--font-mono); color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+.card-bd { padding: 18px; }
+
+/* Hero Verdict */
+.hero {
+  display: grid; gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+@media (min-width: 900px) { .hero { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); align-items: start; } }
+.verdict-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.verdict-badge {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 14px; border-radius: 8px;
+  font-family: var(--font-mono); font-size: 16px; font-weight: 700; letter-spacing: 0.06em;
+  border: 1.5px solid currentColor;
+}
+.verdict-badge.v-VERIFIED { background: var(--emerald-bg); color: var(--emerald); border-color: var(--emerald-bd); }
+.verdict-badge.v-REJECTED { background: var(--amber-bg); color: var(--amber); border-color: var(--amber-bd); }
+.verdict-badge.v-INCONCLUSIVE { background: var(--slate-bg); color: var(--slate); border-color: var(--slate-bd); border-style: dashed; }
+.verdict-badge.v-ENGINE_ERROR { background: var(--red-bg); color: var(--red); border-color: var(--red-bd); }
+
+.meta-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-top: 12px; }
+.meta-box { background: var(--bg-sunk); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 9px 11px; min-width: 0; }
+.meta-k { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-3); margin-bottom: 3px; }
+.meta-v { font-family: var(--font-mono); font-size: 12px; color: var(--ink); word-break: break-all; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.copy-ic { background: transparent; border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; font-size: 10px; color: var(--ink-2); flex-shrink: 0; }
+.copy-ic:hover { border-color: var(--ink-2); color: var(--ink); }
+
+.seal-strip {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  background: var(--bg-sunk); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 12px;
+}
+.seal-mini {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 9px; border-radius: 6px; background: var(--bg-card); border: 1px solid var(--border);
+  font-family: var(--font-mono); font-size: 11px;
+}
+.seal-mini.ok { border-color: var(--emerald-bd); }
+.seal-mini.bad { border-color: var(--red-bd); background: var(--red-bg); }
+.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.dot-ok { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+.dot-bad { background: var(--red); box-shadow: 0 0 8px var(--red); }
+
+.tamper-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 10px 16px; border-radius: var(--radius-sm);
+  background: var(--red-bg); border: 1.5px solid var(--red-bd); color: var(--red);
+  font-size: 13px; font-weight: 600;
+}
+.limitations {
+  margin-top: 12px; padding: 8px 12px; border-radius: var(--radius-sm);
+  background: var(--amber-bg); border: 1px solid var(--amber-bd);
+  font-size: 12px; color: var(--ink-2); display: flex; gap: 8px; align-items: flex-start;
+}
+.limitations strong { color: var(--amber); font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; }
+
+/* 3-Worlds Matrix */
+.matrix-wrap { overflow-x: auto; }
+table.matrix { width: 100%; border-collapse: collapse; min-width: 720px; }
+table.matrix th, table.matrix td { padding: 12px 14px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+table.matrix thead th {
+  background: var(--bg-sunk); font-family: var(--font-mono); font-size: 11px;
+  text-transform: uppercase; letter-spacing: 0.05em; color: var(--ink-3); font-weight: 600;
+}
+.world-th { display: grid; gap: 4px; }
+.world-th-id { color: var(--ink); font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: 600; }
+.world-th-sub { font-size: 10px; color: var(--ink-3); text-transform: none; font-weight: 400; }
+table.matrix tbody tr { transition: background var(--t); cursor: pointer; }
+table.matrix tbody tr:hover { background: var(--bg-hover); }
+table.matrix tbody tr.is-active { background: var(--blue-bg); }
+table.matrix tbody tr.control-row { background: var(--bg-sunk); cursor: default; }
+table.matrix tbody tr.control-row:hover { background: var(--bg-sunk); }
+.cand-cell { display: grid; gap: 5px; }
+.cand-name { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-weight: 600; font-family: var(--font-mono); font-size: 13px; }
+.cand-meta { font-size: 11px; color: var(--ink-3); font-family: var(--font-mono); }
+.cand-plain { font-size: 11.5px; color: var(--ink-2); }
+
+.mcell {
+  border-radius: var(--radius-sm); padding: 8px 10px; border: 1px solid var(--border);
+  display: grid; gap: 4px; transition: border-color var(--t), transform var(--t);
+}
+.mcell:hover { border-color: var(--ink-2); }
+.mcell.is-cell-active { outline: 2px solid var(--blue); outline-offset: -1px; }
+.mcell-pass { background: var(--emerald-bg); border-color: var(--emerald-bd); }
+.mcell-caught { background: var(--emerald-bg); border-color: var(--emerald-bd); }
+.mcell-missed { background: var(--amber-bg); border-color: var(--amber-bd); }
+.mcell-fail { background: var(--red-bg); border-color: var(--red-bd); }
+.mcell-ops { background: var(--slate-bg); border-color: var(--slate-bd); border-style: dashed; }
+.mcell-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.attempts { display: inline-flex; gap: 3px; }
+.attempts i { display: block; width: 9px; height: 9px; border-radius: 2px; }
+.att-pass { background: var(--emerald); }
+.att-assert { background: var(--red); }
+.att-ops { border: 1.5px solid var(--slate); background: transparent; }
+.mcell-tally { font-family: var(--font-mono); font-size: 11.5px; font-weight: 600; }
+.mcell-note { font-size: 11px; color: var(--ink-2); display: flex; justify-content: space-between; gap: 6px; }
+
+/* Side-by-Side Inspector */
+.inspector-grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 960px) { .inspector-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); } }
+.pane {
+  background: var(--bg-sunk); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 14px; display: grid; gap: 12px; align-content: start; min-width: 0;
+}
+.pane-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 9px; }
+.pane-title { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--ink); }
+.world-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.world-tab {
+  border: 1px solid var(--border-strong); background: var(--bg-card); color: var(--ink-2);
+  padding: 4px 9px; border-radius: 6px; font-family: var(--font-mono); font-size: 11px;
+}
+.world-tab.active { background: var(--ink); color: var(--bg); border-color: var(--ink); font-weight: 600; }
+
+.code-file { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--bg-card); }
+.code-file-hd { padding: 5px 10px; background: var(--bg-hover); border-bottom: 1px solid var(--border); font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
+.code-file pre { padding: 10px; overflow-x: auto; font-size: 12px; line-height: 1.5; color: var(--ink); }
+
+.gates-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 6px; }
+.gate-chip {
+  padding: 7px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-card);
+  display: grid; gap: 2px; font-family: var(--font-mono); font-size: 10.5px;
+  min-width: 0; overflow-wrap: anywhere; word-break: break-word;
+}
+.gate-chip strong, .gate-chip span { min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.gate-chip.g-PASSED { border-color: var(--emerald-bd); background: var(--emerald-bg); color: var(--emerald); }
+.gate-chip.g-FAILED { border-color: var(--red-bd); background: var(--red-bg); color: var(--red); }
+.gate-chip.g-NOT_RUN { border-color: var(--slate-bd); color: var(--ink-3); border-style: dashed; }
+
+.obs-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 11.5px; }
+.obs-table th, .obs-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+.obs-table th { color: var(--ink-3); font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; }
+
+.explain-box {
+  padding: 11px 13px; border-radius: var(--radius-sm);
+  border-left: 3px solid var(--blue); background: var(--bg-card);
+  display: grid; gap: 4px; font-size: 12.5px;
+}
+.explain-box.ex-ok { border-left-color: var(--emerald); }
+.explain-box.ex-warn { border-left-color: var(--amber); }
+.explain-box.ex-bad { border-left-color: var(--red); }
+.explain-title { font-weight: 600; color: var(--ink); }
+.explain-next { color: var(--ink-2); font-size: 12px; }
+
+/* Tamper Lab */
+.tamper-controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+.seals-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.seal-card {
+  background: var(--bg-sunk); border: 1.5px solid var(--emerald-bd);
+  border-radius: var(--radius-sm); padding: 13px; display: grid; gap: 7px;
+  transition: border-color var(--t), background var(--t);
+}
+.seal-card.is-bad { border-color: var(--red-bd); background: var(--red-bg); }
+.seal-hd { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.seal-name { font-family: var(--font-mono); font-size: 12px; font-weight: 700; }
+.seal-desc { font-size: 12px; color: var(--ink-2); }
+.hash-box { font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); background: var(--bg-card); border: 1px solid var(--border); border-radius: 4px; padding: 6px 8px; word-break: break-all; display: grid; gap: 3px; }
+.hash-bad { color: var(--red); font-weight: 600; }
+.hash-ok { color: var(--emerald); }
+
+.raw-details { margin-top: 12px; }
+.raw-details summary { cursor: pointer; font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); padding: 6px 0; }
+.raw-pre { max-height: 320px; overflow: auto; background: var(--bg-sunk); border: 1px solid var(--border); border-radius: 6px; padding: 12px; font-size: 11.5px; line-height: 1.45; }
+
+/* Empty State & Drag Overlay */
+.empty {
+  max-width: 620px; margin: 48px auto; text-align: center;
+  background: var(--bg-card); border: 1.5px dashed var(--border-strong); border-radius: var(--radius);
+  padding: 40px 28px; display: grid; gap: 14px; justify-items: center;
+}
+.empty h2 { font-size: 20px; letter-spacing: -0.02em; }
+.empty p { color: var(--ink-2); max-width: 44ch; }
+.drop-overlay {
+  position: fixed; inset: 0; z-index: 90; display: none;
+  place-items: center; background: rgba(11,13,17,0.82); backdrop-filter: blur(4px);
+}
+.drop-overlay.show { display: grid; }
+.drop-box {
+  padding: 36px 48px; border-radius: 14px; border: 2px dashed var(--emerald);
+  background: var(--bg-card); text-align: center; display: grid; gap: 8px;
+}
+.toast {
+  position: fixed; bottom: 18px; right: 18px; z-index: 95;
+  background: var(--ink); color: var(--bg); padding: 8px 14px; border-radius: 8px;
+  font-family: var(--font-mono); font-size: 12px; opacity: 0; pointer-events: none;
+  transform: translateY(8px); transition: opacity var(--t), transform var(--t);
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span>AssertLedger</span>
+      <span class="brand-sub" data-t="subtitle">Proof Explorer</span>
+    </div>
+    <div class="top-actions">
+      <input type="file" id="file-input" accept=".json,application/json" hidden />
+      <button type="button" class="btn" id="btn-load" data-t="loadFile">Load manifest.json</button>
+      <button type="button" class="btn" id="btn-sample" data-t="loadSample">Sample Proof</button>
+      <div class="seg" role="group" aria-label="Language">
+        <button type="button" data-set-lang="en" aria-pressed="true">EN</button>
+        <button type="button" data-set-lang="fr" aria-pressed="false">FR</button>
+      </div>
+      <button type="button" class="btn" id="btn-theme" aria-label="Toggle theme">Theme</button>
+    </div>
+  </div>
+</header>
+
+<main id="app" class="wrap"></main>
+
+<div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+  <div class="drop-box">
+    <strong data-t="dropTitle">Drop manifest.json to inspect locally</strong>
+    <span class="mono" style="font-size:12px;color:var(--ink-2)" data-t="dropSub">100% client-side · Zero network upload</span>
+  </div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+window.__ASSERTLEDGER_MANIFEST__ = /*__ASSERTLEDGER_MANIFEST_JSON__*/null;
+
+(() => {
+  "use strict";
+
+  // --- Bundled valid v3.0.0 sample manifest (from examples/node-test) ---
+  const EMPTY_SHA = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const SAMPLE_MANIFEST = (() => {
+    const mkObs = (cid, wid, att, out, td, ctd, attr, ms, ec) => ({
+      runId: `${cid || "control"}:${wid}:${att}`, candidateId: cid, worldId: wid, attempt: att,
+      outcome: out, testsDiscovered: td, candidateTestsDiscovered: ctd, attributed: attr,
+      durationMs: ms, exitCode: ec, stdoutDigest: EMPTY_SHA, stderrDigest: EMPTY_SHA
+    });
+    const mkGates = (cid, tgtOk) => {
+      const all = ["neutral-bitwise-equivalence","reference","target-parity-inversion"].flatMap(w => [1,2].map(a => `${cid}:${w}:${a}`));
+      return [
+        { name: "COMPLETENESS", status: "PASSED", evidenceRunIds: all, reasonCodes: [] },
+        { name: "STABILITY", status: "PASSED", evidenceRunIds: all, reasonCodes: [] },
+        { name: "DISCOVERY", status: "PASSED", evidenceRunIds: all, reasonCodes: [] },
+        { name: "REFERENCE", status: "PASSED", evidenceRunIds: [`${cid}:reference:1`, `${cid}:reference:2`], reasonCodes: [] },
+        { name: "NEUTRAL", status: "PASSED", evidenceRunIds: [`${cid}:neutral-bitwise-equivalence:1`, `${cid}:neutral-bitwise-equivalence:2`], reasonCodes: [] },
+        { name: "TARGET_STRENGTH", status: tgtOk ? "PASSED" : "FAILED", evidenceRunIds: [`${cid}:target-parity-inversion:1`, `${cid}:target-parity-inversion:2`], reasonCodes: tgtOk ? [] : ["TARGET_STRENGTH_INSUFFICIENT"] }
+      ];
+    };
+    return {
+      schemaVersion: "1.0.0",
+      repositoryDigest: "sha256:c2bc0c14f30b015305d49ec47cf02c89fe7d9f679829ee34ce66d6ae1789b9db",
+      evidenceContext: {
+        engine: { name: "assertledger", version: "3.0.0" },
+        adapter: {
+          name: "node-test", version: "1.0.0",
+          configuration: {
+            baseTestFiles: ["tests/base.test.js"], kind: "node-test",
+            profile: {
+              capabilities: { attributesPerAssertionFailure: true, detectsCollectionFailure: false, detectsCompileFailure: false },
+              official: true, profileId: "node-test", profileVersion: "1.0.0",
+              reporterDigest: "sha256:1ac7b13724d344a9dad8221e38e7c75eecda20344617c7a61083dff6eda0f2a1"
+            },
+            requestedExecutable: "node"
+          }
+        },
+        execution: {
+          isolation: "UNSANDBOXED",
+          environmentAllowlist: ["PATH","SystemRoot","TEMP","TMP","WINDIR"],
+          budgets: {
+            maximumCandidateBytes: 16384, maximumCandidates: 4, maximumExecutions: 24,
+            maximumOutputBytes: 65536, maximumRepositoryBytes: 100000000, maximumRepositoryFiles: 10000,
+            maximumTotalCandidateBytes: 65536, maximumWorldOverlayBytes: 1000000, maximumWorlds: 4, timeoutMsPerExecution: 5000
+          },
+          candidateRoots: ["tests/candidates"]
+        },
+        worlds: [
+          { id: "neutral-bitwise-equivalence", provenance: "example:reviewed-equivalent", digest: "sha256:abd8b74b948d2eac341f36e8ef090cdc0361820661f7509fe762a0d737da8ca3" },
+          { id: "reference", provenance: "example:correct-implementation", digest: "sha256:4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" },
+          { id: "target-parity-inversion", provenance: "example:known-fault", digest: "sha256:6a93e57935248d86f174453617ea079842826d1cd08ea73ef76c2dd473e6165a" }
+        ]
+      },
+      policy: { policyVersion: "1.0.0", requiredAttempts: 2, minimumTargetWeightPermille: 1000, maximumSelectedCandidates: 1, acceptedTargetOutcomes: ["ASSERTION_FAILURE"] },
+      worlds: [
+        { id: "neutral-bitwise-equivalence", kind: "NEUTRAL", required: true, weight: 0 },
+        { id: "reference", kind: "REFERENCE", required: true, weight: 0 },
+        { id: "target-parity-inversion", kind: "TARGET", required: true, weight: 1 }
+      ],
+      candidates: [
+        { id: "strong", digest: "sha256:1a4d873324e1ab33fbe43945d55a65d5b8cb2d18e643ce615c82320ce8bc8a61", sizeBytes: 176, status: "ELIGIBLE", killedTargetIds: ["target-parity-inversion"], targetWeightKilled: 1, gates: mkGates("strong", true), reasonCodes: ["POLICY_SATISFIED"] },
+        { id: "weak", digest: "sha256:cf01079f493e1bf31869db244cf90330cad233c2c749c2e3bfa8e832a9c254c4", sizeBytes: 194, status: "WEAK_ORACLE", killedTargetIds: [], targetWeightKilled: 0, gates: mkGates("weak", false), reasonCodes: ["TARGET_STRENGTH_INSUFFICIENT"] }
+      ],
+      observations: [
+        mkObs(null,"neutral-bitwise-equivalence",1,"PASS",1,0,false,110,0),
+        mkObs(null,"neutral-bitwise-equivalence",2,"PASS",1,0,false,102,0),
+        mkObs(null,"reference",1,"PASS",1,0,false,107,0),
+        mkObs(null,"reference",2,"PASS",1,0,false,105,0),
+        mkObs(null,"target-parity-inversion",1,"PASS",1,0,false,104,0),
+        mkObs(null,"target-parity-inversion",2,"PASS",1,0,false,107,0),
+        mkObs("strong","neutral-bitwise-equivalence",1,"PASS",2,1,true,114,0),
+        mkObs("strong","neutral-bitwise-equivalence",2,"PASS",2,1,true,125,0),
+        mkObs("strong","reference",1,"PASS",2,1,true,117,0),
+        mkObs("strong","reference",2,"PASS",2,1,true,116,0),
+        mkObs("strong","target-parity-inversion",1,"ASSERTION_FAILURE",2,1,true,121,1),
+        mkObs("strong","target-parity-inversion",2,"ASSERTION_FAILURE",2,1,true,128,1),
+        mkObs("weak","neutral-bitwise-equivalence",1,"PASS",2,1,true,123,0),
+        mkObs("weak","neutral-bitwise-equivalence",2,"PASS",2,1,true,114,0),
+        mkObs("weak","reference",1,"PASS",2,1,true,105,0),
+        mkObs("weak","reference",2,"PASS",2,1,true,146,0),
+        mkObs("weak","target-parity-inversion",1,"PASS",2,1,true,119,0),
+        mkObs("weak","target-parity-inversion",2,"PASS",2,1,true,139,0)
+      ],
+      decision: { status: "VERIFIED", selectedCandidateIds: ["strong"], reasonCodes: ["POLICY_SATISFIED"] },
+      decisionDigest: "sha256:82d56f2505bff60033aeecc184f4ab841c30bc550a7e7ab0bf0c60bdf00c91f3",
+      artifactDigest: "sha256:779745997f39bc5e09671e3267bf51f560dce08d3fe4d804a1b0ca0efad52489",
+      adapter: { kind: "node-test" },
+      isolation: { kind: "trusted-local", level: "UNSANDBOXED", acknowledgedUnsafeExecution: true },
+      limitations: [
+        "UNSANDBOXED trusted-local execution cannot safely contain hostile candidate code.",
+        "Process-tree termination is best effort and depends on host operating-system facilities."
+      ]
+    };
+  })();
+
+  // --- Bilingual Dictionary ---
+  const I18N = {
+    en: {
+      subtitle: "Proof Explorer",
+      loadFile: "Load manifest.json",
+      loadSample: "Sample Proof",
+      dropTitle: "Drop manifest.json to inspect locally",
+      dropSub: "100% client-side · Zero network upload",
+      emptyTitle: "Inspect & Verify an AssertLedger Proof Manifest",
+      emptyDesc: "Drop any manifest.json here or choose a local file. All 4 cryptographic & semantic replay rails run offline in your browser.",
+      verdictHero: "Campaign Verdict",
+      selected: "Selected Candidates",
+      noneSelected: "None selected",
+      policy: "Policy",
+      repoDigest: "Repository Digest",
+      runtime: "Engine & Isolation",
+      schemaVer: "Schema Version",
+      limitations: "Limitations",
+      matrixTitle: "3-Worlds Verification Matrix",
+      matrixHint: "Click any candidate row or world cell to inspect observations & gates",
+      candidateCol: "Candidate Test",
+      strengthCol: "Target Kill",
+      worldREFERENCE: "Fixed code",
+      worldTARGET: "Known fault",
+      worldNEUTRAL: "Neutral control",
+      controlRow: "Control baseline (no candidate)",
+      controlSub: "Verifies base suite is green in every world",
+      detected: "DETECTED",
+      selectedPill: "SELECTED",
+      weakPlain: "Passed even when the bug was present!",
+      opsPlain: "Operational error — never counted as a detection",
+      unstablePlain: "Attempts disagreed — flaky test",
+      invalidPlain: "Failed on fixed code or neutral control",
+      strongPlain: "Caught the fault cleanly; green everywhere else",
+      caughtNote: "Caught bug",
+      missedNote: "Missed bug",
+      falseAlarmNote: "False alarm",
+      opsNote: "No credit (ops error)",
+      divergedNote: "Diverged",
+      inspectorTitle: "Side-by-Side Bug ↔ Test Inspector",
+      worldPane: "World & Fault Context",
+      candPane: "Candidate Assessment & Observations",
+      provenance: "Provenance",
+      worldDigest: "World Digest",
+      required: "Required",
+      weight: "Weight",
+      declaredFiles: "Declared World Files",
+      noFilesNote: "This manifest seals the world's SHA-256 content digest and provenance without embedding raw source files.",
+      controlRuns: "Control Baseline Runs (candidateId = null)",
+      gatesTitle: "6-Gate Deterministic Pipeline",
+      obsTitle: "Attempt Observations",
+      allWorlds: "All worlds",
+      selWorld: "Selected world",
+      tamperTitle: "Tamper Lab — Live 4-Rail Integrity Verification",
+      simTamper: "Simulate Tampering",
+      tFlipStatus: "Flip decision.status",
+      tForgeObs: "Forge TARGET outcome",
+      tTiming: "Alter durationMs (+1ms)",
+      tForgeSel: "Forge selectedCandidateIds",
+      restore: "Restore Original Proof",
+      tamperWarn: "TAMPERED — Integrity seals broken! AssertLedger replay rejects this manifest.",
+      intactBadge: "PROOF INTACT · 4/4 SEALS VALID",
+      brokenBadge: "TAMPERED · SEALS BROKEN",
+      sealValid: "VALID",
+      sealTampered: "TAMPERED",
+      sealSchema: "1. Schema",
+      sealSchemaDesc: "Required manifest fields, schemaVersion, world kinds, and valid outcome taxonomy.",
+      sealDecision: "2. Decision Digest",
+      sealDecisionDesc: "SHA-256 of canonical decision projection (worlds, candidates, normalized observations, decision).",
+      sealArtifact: "3. Artifact Digest",
+      sealArtifactDesc: "SHA-256 of canonical full manifest excluding artifactDigest (binds timings, exit codes, metadata).",
+      sealSemantics: "4. Decision Semantics",
+      sealSemanticsDesc: "Pure deterministic 6-gate replay of observations matches candidate statuses, kills & verdict.",
+      recorded: "Recorded",
+      computed: "Computed",
+      replayedVerdict: "Replayed verdict",
+      manifestVerdict: "Manifest verdict",
+      rawJson: "Inspect / Export Working Manifest JSON",
+      downloadJson: "Download JSON",
+      copied: "Copied!",
+      loaded: "Manifest loaded",
+      invalidFile: "Invalid JSON file — expected a manifest object",
+      yes: "Yes", no: "No",
+      nextAction: "Recommended next action",
+      explain: {
+        POLICY_SATISFIED: ["Verified regression test.", "This candidate passed all reference and neutral worlds consistently and failed with an attributed assertion failure on the required fault(s). Safe to commit or keep in CI."],
+        TARGET_STRENGTH_INSUFFICIENT: ["Weak oracle — missed the bug.", "The test stayed green even when the known fault was active. Strengthen its assertion so it checks the actual faulty behavior, not just types or truthiness."],
+        NEUTRAL_NOT_GREEN: ["Brittle test — false alarm on neutral control.", "The test failed on a behavior-preserving refactor. Remove assertions coupled to internal implementation details and assert externally observable outputs."],
+        REFERENCE_NOT_GREEN: ["Failed on fixed code.", "The test did not pass on the reference (fixed) implementation. Fix the test setup or expectation so it passes reliably on the reference world."],
+        OBSERVATIONS_DIVERGE: ["Flaky candidate — attempts disagreed.", "Repeated attempts on the same world returned different outcomes. Remove randomness, wall-clock timing assumptions, or shared mutable state."],
+        CANDIDATE_EXECUTION_INCONCLUSIVE: ["Operational error (timeout / infra error).", "Timeouts and infrastructure errors are never credited as detections. Remove infinite loops/external I/O or check execution budgets."],
+        CANDIDATE_DISCOVERY_INVALID: ["Discovery / attribution failure (crash, compile, or collection error).", "The test crashed, failed to compile/collect, or produced no attributed test case. Ensure the candidate defines a real test with an assertion."],
+        CANDIDATE_EVIDENCE_INCOMPLETE: ["Incomplete evidence.", "Missing required attempt observations across one or more declared worlds. Re-run the verification campaign to collect all attempts."]
+      }
+    },
+    fr: {
+      subtitle: "Explorateur de preuves",
+      loadFile: "Charger manifest.json",
+      loadSample: "Preuve d'exemple",
+      dropTitle: "Déposez manifest.json pour l'inspecter localement",
+      dropSub: "100 % côté client · Aucun envoi réseau",
+      emptyTitle: "Inspecter et vérifier un manifeste AssertLedger",
+      emptyDesc: "Déposez n'importe quel manifest.json ici ou choisissez un fichier local. Les 4 rails cryptographiques et sémantiques s'exécutent hors ligne.",
+      verdictHero: "Verdict de campagne",
+      selected: "Candidats retenus",
+      noneSelected: "Aucun retenu",
+      policy: "Politique",
+      repoDigest: "Empreinte du dépôt",
+      runtime: "Moteur & Isolation",
+      schemaVer: "Version du schéma",
+      limitations: "Limites déclarées",
+      matrixTitle: "Matrice des 3 mondes",
+      matrixHint: "Cliquez sur une ligne ou une cellule pour inspecter les observations et les gates",
+      candidateCol: "Test candidat",
+      strengthCol: "Détection cible",
+      worldREFERENCE: "Code corrigé",
+      worldTARGET: "Bug connu",
+      worldNEUTRAL: "Contrôle neutre",
+      controlRow: "Témoin de contrôle (sans candidat)",
+      controlSub: "Vérifie que la suite de base est verte dans chaque monde",
+      detected: "DÉTECTÉ",
+      selectedPill: "RETENU",
+      weakPlain: "A réussi même avec le bug présent !",
+      opsPlain: "Erreur opérationnelle — jamais comptée comme détection",
+      unstablePlain: "Tentatives divergentes — test instable",
+      invalidPlain: "Échec sur le code corrigé ou le contrôle neutre",
+      strongPlain: "Détecte le bug proprement ; vert partout ailleurs",
+      caughtNote: "Bug détecté",
+      missedNote: "Bug manqué",
+      falseAlarmNote: "Fausse alerte",
+      opsNote: "Non crédité (erreur ops)",
+      divergedNote: "Divergence",
+      inspectorTitle: "Inspecteur côte à côte Bug ↔ Test",
+      worldPane: "Contexte du monde & défaut",
+      candPane: "Évaluation du candidat & observations",
+      provenance: "Provenance",
+      worldDigest: "Empreinte du monde",
+      required: "Requis",
+      weight: "Poids",
+      declaredFiles: "Fichiers déclarés du monde",
+      noFilesNote: "Ce manifeste scelle l'empreinte SHA-256 et la provenance du monde sans embarquer le code source brut.",
+      controlRuns: "Exécutions de contrôle (candidateId = null)",
+      gatesTitle: "Pipeline déterministe à 6 gates",
+      obsTitle: "Observations par tentative",
+      allWorlds: "Tous les mondes",
+      selWorld: "Monde sélectionné",
+      tamperTitle: "Tamper Lab — Vérification d'intégrité en direct (4 rails)",
+      simTamper: "Simuler une falsification",
+      tFlipStatus: "Inverser decision.status",
+      tForgeObs: "Falsifier un résultat TARGET",
+      tTiming: "Modifier durationMs (+1ms)",
+      tForgeSel: "Falsifier selectedCandidateIds",
+      restore: "Restaurer la preuve originale",
+      tamperWarn: "FALSIFIÉ — Sceaux d'intégrité brisés ! Le replay AssertLedger rejette ce manifeste.",
+      intactBadge: "PREUVE INTACTE · 4/4 SCEAUX VALIDES",
+      brokenBadge: "FALSIFIÉ · SCEAUX BRISÉS",
+      sealValid: "VALIDE",
+      sealTampered: "FALSIFIÉ",
+      sealSchema: "1. Schéma",
+      sealSchemaDesc: "Champs obligatoires, schemaVersion, types de mondes et taxonomie d'observations.",
+      sealDecision: "2. Decision Digest",
+      sealDecisionDesc: "SHA-256 de la projection canonique de décision (mondes, candidats, observations normalisées, verdict).",
+      sealArtifact: "3. Artifact Digest",
+      sealArtifactDesc: "SHA-256 du manifeste canonique complet hors artifactDigest (lie durées, codes de sortie, métadonnées).",
+      sealSemantics: "4. Sémantique de décision",
+      sealSemanticsDesc: "Le replay déterministe à 6 gates redérive exactement les statuts, détections et le verdict.",
+      recorded: "Enregistré",
+      computed: "Recalculé",
+      replayedVerdict: "Verdict rejoué",
+      manifestVerdict: "Verdict du manifeste",
+      rawJson: "Inspecter / Exporter le JSON de travail",
+      downloadJson: "Télécharger JSON",
+      copied: "Copié !",
+      loaded: "Manifeste chargé",
+      invalidFile: "Fichier JSON invalide — objet manifeste attendu",
+      yes: "Oui", no: "Non",
+      nextAction: "Action recommandée",
+      explain: {
+        POLICY_SATISFIED: ["Test de régression vérifié.", "Ce candidat passe de façon stable sur le code corrigé et le contrôle neutre, et échoue par assertion attribuée sur le défaut connu."],
+        TARGET_STRENGTH_INSUFFICIENT: ["Oracle faible — bug non détecté.", "Le test est resté vert même avec le bug actif. Renforcez l'assertion pour vérifier le comportement exact du bug."],
+        NEUTRAL_NOT_GREEN: ["Test fragile — fausse alerte sur le contrôle neutre.", "Le test a échoué sur une réécriture équivalente. Testez le comportement observable plutôt que l'implémentation interne."],
+        REFERENCE_NOT_GREEN: ["Échec sur le code corrigé.", "Le test ne passe pas sur l'implémentation de référence. Corrigez la configuration ou les attentes du test."],
+        OBSERVATIONS_DIVERGE: ["Candidat instable — tentatives divergentes.", "Les tentatives répétées sur un même monde ont donné des résultats différents. Supprimez le hasard ou les dépendances au temps."],
+        CANDIDATE_EXECUTION_INCONCLUSIVE: ["Erreur opérationnelle (timeout / erreur infra).", "Les timeouts et erreurs d'infrastructure ne comptent jamais comme détection. Vérifiez les boucles infinies et budgets."],
+        CANDIDATE_DISCOVERY_INVALID: ["Échec de découverte ou d'attribution (plantage / compilation).", "Le test a planté ou n'a pas été attribué. Vérifiez que le fichier déclare un vrai cas de test avec assertion."],
+        CANDIDATE_EVIDENCE_INCOMPLETE: ["Preuve incomplète.", "Des tentatives manquent sur un ou plusieurs mondes. Relancez la campagne de vérification."]
+      }
+    }
+  };
+
+  // --- Deterministic Canonical JSON + SHA-256 (WebCrypto + Pure-JS fallback) ---
+  function compareOrdinal(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+
+  function canonicalize(val) {
+    if (val === null) return "null";
+    const t = typeof val;
+    if (t === "boolean") return val ? "true" : "false";
+    if (t === "number") {
+      if (!Number.isFinite(val)) throw new TypeError("Canonical JSON requires finite numbers");
+      return Object.is(val, -0) ? "0" : String(val);
+    }
+    if (t === "string") return JSON.stringify(val);
+    if (Array.isArray(val)) return "[" + val.map(canonicalize).join(",") + "]";
+    if (t === "object") {
+      const keys = Object.keys(val).sort(compareOrdinal);
+      const out = [];
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (val[k] === undefined) throw new TypeError("undefined in canonical JSON");
+        out.push(JSON.stringify(k) + ":" + canonicalize(val[k]));
+      }
+      return "{" + out.join(",") + "}";
+    }
+    throw new TypeError("Unsupported canonical value");
+  }
+
+  function sha256PureHex(bytes) {
+    const K = [
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    ];
+    let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+    const len = bytes.length;
+    const paddedLen = (len + 9 + 63) & ~63;
+    const buf = new Uint8Array(paddedLen);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    const view = new DataView(buf.buffer);
+    view.setUint32(paddedLen - 8, Math.floor(len / 0x20000000), false);
+    view.setUint32(paddedLen - 4, (len << 3) >>> 0, false);
+    const w = new Uint32Array(64);
+    for (let off = 0; off < paddedLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i-15]>>>7)|(w[i-15]<<25))^((w[i-15]>>>18)|(w[i-15]<<14))^(w[i-15]>>>3);
+        const s1 = ((w[i-2]>>>17)|(w[i-2]<<15))^((w[i-2]>>>19)|(w[i-2]<<13))^(w[i-2]>>>10);
+        w[i] = (w[i-16] + s0 + w[i-7] + s1) >>> 0;
+      }
+      let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e>>>6)|(e<<26))^((e>>>11)|(e<<21))^((e>>>25)|(e<<7));
+        const ch = (e & f) ^ ((~e) & g);
+        const t1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+        const S0 = ((a>>>2)|(a<<30))^((a>>>13)|(a<<19))^((a>>>22)|(a<<10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h=g; g=f; f=e; e=(d+t1)>>>0; d=c; c=b; b=a; a=(t1+t2)>>>0;
+      }
+      h0=(h0+a)>>>0; h1=(h1+b)>>>0; h2=(h2+c)>>>0; h3=(h3+d)>>>0;
+      h4=(h4+e)>>>0; h5=(h5+f)>>>0; h6=(h6+g)>>>0; h7=(h7+h)>>>0;
+    }
+    return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => x.toString(16).padStart(8, "0")).join("");
+  }
+
+  async function sha256Text(str) {
+    const bytes = new TextEncoder().encode(str);
+    if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+      try {
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        return { hash: "sha256:" + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join(""), engine: "WebCrypto" };
+      } catch (_) {}
+    }
+    return { hash: "sha256:" + sha256PureHex(bytes), engine: "Pure-JS SHA-256" };
+  }
+
+  // --- AssertLedger 4-Rail Replay Engine (exact port of core-rs/src/evidence.rs) ---
+  const VALID_SCHEMAS = new Set(["1.0.0","2.0.0","3.0.0","4.0.0","5.0.0"]);
+  const VALID_OUTCOMES = new Set(["PASS","ASSERTION_FAILURE","COLLECTION_FAILURE","COMPILE_FAILURE","PROCESS_CRASH","TIMEOUT","INFRA_ERROR","NO_TEST_DISCOVERED"]);
+  const OPS_OUTCOMES = new Set(["TIMEOUT","PROCESS_CRASH","COMPILE_FAILURE","COLLECTION_FAILURE","INFRA_ERROR","NO_TEST_DISCOVERED","SYNTAX_ERROR","COLLECTION_ERROR"]);
+  const SHA_RE = /^sha256:[0-9a-f]{64}$/;
+
+  function compareObs(l, r) {
+    const c = compareOrdinal(typeof l?.candidateId === "string" ? l.candidateId : "", typeof r?.candidateId === "string" ? r.candidateId : "");
+    if (c !== 0) return c;
+    const w = compareOrdinal(String(l?.worldId ?? ""), String(r?.worldId ?? ""));
+    if (w !== 0) return w;
+    const a = (Number(l?.attempt) || 0) - (Number(r?.attempt) || 0);
+    if (a !== 0) return a;
+    return compareOrdinal(String(l?.runId ?? ""), String(r?.runId ?? ""));
+  }
+
+  function checkSchema(m) {
+    if (!m || typeof m !== "object" || Array.isArray(m)) return { ok: false, reason: "Manifest must be a JSON object" };
+    if (!VALID_SCHEMAS.has(m.schemaVersion)) return { ok: false, reason: "Unsupported schemaVersion" };
+    if (!SHA_RE.test(String(m.repositoryDigest || ""))) return { ok: false, reason: "Invalid repositoryDigest" };
+    if (!m.evidenceContext || typeof m.evidenceContext !== "object") return { ok: false, reason: "Missing evidenceContext" };
+    if (!m.policy || typeof m.policy !== "object") return { ok: false, reason: "Missing policy" };
+    if (!Array.isArray(m.worlds) || m.worlds.length === 0) return { ok: false, reason: "Missing worlds[]" };
+    if (!Array.isArray(m.candidates) || m.candidates.length === 0) return { ok: false, reason: "Missing candidates[]" };
+    if (!Array.isArray(m.observations)) return { ok: false, reason: "Missing observations[]" };
+    if (!m.decision || typeof m.decision !== "object") return { ok: false, reason: "Missing decision" };
+    if (!SHA_RE.test(String(m.decisionDigest || ""))) return { ok: false, reason: "Invalid decisionDigest format" };
+    if (!SHA_RE.test(String(m.artifactDigest || ""))) return { ok: false, reason: "Invalid artifactDigest format" };
+    const kinds = new Set(m.worlds.filter(w => w && w.required).map(w => w.kind));
+    if (!kinds.has("REFERENCE") || !kinds.has("TARGET") || !kinds.has("NEUTRAL")) {
+      return { ok: false, reason: "Must declare required REFERENCE, TARGET & NEUTRAL worlds" };
+    }
+    for (const o of m.observations) {
+      if (!o || !VALID_OUTCOMES.has(o.outcome)) return { ok: false, reason: "Invalid observation outcome: " + String(o?.outcome) };
+    }
+    return { ok: true, reason: "Valid v" + m.schemaVersion + " manifest structure" };
+  }
+
+  function decisionProjection(m) {
+    const worlds = [...m.worlds].sort((a, b) => compareOrdinal(a.id, b.id));
+    const candidates = [...m.candidates].sort((a, b) => compareOrdinal(a.id, b.id));
+    const observations = [...m.observations].sort(compareObs).map(o => {
+      const c = { ...o };
+      delete c.durationMs; delete c.exitCode; delete c.stdoutDigest; delete c.stderrDigest;
+      return c;
+    });
+    return {
+      schemaVersion: m.schemaVersion, repositoryDigest: m.repositoryDigest,
+      evidenceContext: m.evidenceContext, policy: m.policy,
+      worlds, candidates, observations, decision: m.decision
+    };
+  }
+
+  function replaySemantics(m) {
+    try {
+      const reqAtt = m.policy.requiredAttempts;
+      const worlds = [...m.worlds].sort((a, b) => compareOrdinal(a.id, b.id));
+      const candidates = [...m.candidates].sort((a, b) => compareOrdinal(a.id, b.id));
+      const obs = [...m.observations].sort(compareObs);
+      const runsFor = (cid, wid) => obs.filter(o => o.candidateId === cid && o.worldId === wid);
+      const isComplete = (runs) => {
+        if (runs.length !== reqAtt) return false;
+        const s = new Set(runs.map(r => r.attempt));
+        if (s.size !== reqAtt) return false;
+        for (let i = 1; i <= reqAtt; i++) if (!s.has(i)) return false;
+        return true;
+      };
+      const isStable = (runs) => isComplete(runs) && runs.every(r => r.outcome === runs[0].outcome);
+      const isInc = (out) => out === "TIMEOUT" || out === "INFRA_ERROR";
+      const sortedIds = (runs) => runs.map(r => r.runId).sort(compareOrdinal);
+      const notRun = (name) => ({ name, status: "NOT_RUN", evidenceRunIds: [], reasonCodes: ["PREREQUISITE_GATE_FAILED"] });
+
+      const controlsOk = worlds.every(w => {
+        const r = runsFor(null, w.id);
+        return isStable(r) && r.every(x => x.outcome === "PASS" && x.candidateTestsDiscovered === 0 && !x.attributed);
+      });
+
+      const allTargets = worlds.filter(w => w.kind === "TARGET");
+      const totalWeight = allTargets.reduce((acc, w) => acc + w.weight, 0);
+
+      const assessed = candidates.map(cand => {
+        const wr = worlds.map(w => [w, runsFor(cand.id, w.id)]);
+        const allRuns = wr.flatMap(([, r]) => r).sort(compareObs);
+        const gates = [];
+        const complete = wr.every(([, r]) => isComplete(r));
+        gates.push({ name: "COMPLETENESS", status: complete ? "PASSED" : "FAILED", evidenceRunIds: sortedIds(allRuns), reasonCodes: complete ? [] : ["CANDIDATE_EVIDENCE_INCOMPLETE"] });
+        if (!complete) {
+          ["STABILITY","DISCOVERY","REFERENCE","NEUTRAL","TARGET_STRENGTH"].forEach(n => gates.push(notRun(n)));
+          return { id: cand.id, digest: cand.digest, sizeBytes: cand.sizeBytes, status: "INCONCLUSIVE", killedTargetIds: [], targetWeightKilled: 0, gates, reasonCodes: ["CANDIDATE_EVIDENCE_INCOMPLETE"] };
+        }
+        const stable = wr.every(([, r]) => isStable(r));
+        gates.push({ name: "STABILITY", status: stable ? "PASSED" : "FAILED", evidenceRunIds: sortedIds(allRuns), reasonCodes: stable ? [] : ["OBSERVATIONS_DIVERGE"] });
+        if (!stable) {
+          ["DISCOVERY","REFERENCE","NEUTRAL","TARGET_STRENGTH"].forEach(n => gates.push(notRun(n)));
+          return { id: cand.id, digest: cand.digest, sizeBytes: cand.sizeBytes, status: "UNSTABLE", killedTargetIds: [], targetWeightKilled: 0, gates, reasonCodes: ["OBSERVATIONS_DIVERGE"] };
+        }
+        const undisc = allRuns.filter(r => !(r.candidateTestsDiscovered >= 1 && r.attributed));
+        const discOk = undisc.length === 0;
+        const discInc = !discOk && undisc.every(r => isInc(r.outcome));
+        const discReason = discInc ? "CANDIDATE_EXECUTION_INCONCLUSIVE" : "CANDIDATE_DISCOVERY_INVALID";
+        gates.push({ name: "DISCOVERY", status: discOk ? "PASSED" : "FAILED", evidenceRunIds: sortedIds(allRuns), reasonCodes: discOk ? [] : [discReason] });
+        if (!discOk) {
+          ["REFERENCE","NEUTRAL","TARGET_STRENGTH"].forEach(n => gates.push(notRun(n)));
+          return { id: cand.id, digest: cand.digest, sizeBytes: cand.sizeBytes, status: discInc ? "INCONCLUSIVE" : "INVALID", killedTargetIds: [], targetWeightKilled: 0, gates, reasonCodes: [discReason] };
+        }
+        const refRuns = wr.filter(([w]) => w.kind === "REFERENCE").flatMap(([, r]) => r);
+        const refOk = refRuns.every(r => r.outcome === "PASS");
+        gates.push({ name: "REFERENCE", status: refOk ? "PASSED" : "FAILED", evidenceRunIds: sortedIds(refRuns), reasonCodes: refOk ? [] : ["REFERENCE_NOT_GREEN"] });
+
+        const neuRuns = wr.filter(([w]) => w.kind === "NEUTRAL").flatMap(([, r]) => r);
+        const neuOk = neuRuns.every(r => r.outcome === "PASS");
+        gates.push({ name: "NEUTRAL", status: neuOk ? "PASSED" : "FAILED", evidenceRunIds: sortedIds(neuRuns), reasonCodes: neuOk ? [] : ["NEUTRAL_NOT_GREEN"] });
+
+        const killedWorlds = wr.filter(([w, r]) => w.kind === "TARGET" && r.every(x => x.attributed && x.outcome === "ASSERTION_FAILURE")).map(([w]) => w);
+        const killedIds = killedWorlds.map(w => w.id).sort(compareOrdinal);
+        const weightKilled = killedWorlds.reduce((a, w) => a + w.weight, 0);
+        const reqKilled = allTargets.filter(w => w.required).every(w => killedIds.includes(w.id));
+        const threshMet = totalWeight > 0 && weightKilled * 1000 >= totalWeight * m.policy.minimumTargetWeightPermille;
+        const targetOk = reqKilled && threshMet;
+        const tgtRuns = wr.filter(([w]) => w.kind === "TARGET").flatMap(([, r]) => r);
+        const tgtInc = tgtRuns.some(r => isInc(r.outcome));
+        gates.push({ name: "TARGET_STRENGTH", status: targetOk ? "PASSED" : "FAILED", evidenceRunIds: sortedIds(tgtRuns), reasonCodes: targetOk ? [] : [tgtInc ? "CANDIDATE_EXECUTION_INCONCLUSIVE" : "TARGET_STRENGTH_INSUFFICIENT"] });
+
+        const execInc = allRuns.some(r => isInc(r.outcome));
+        const status = execInc ? "INCONCLUSIVE" : (!refOk || !neuOk) ? "INVALID" : targetOk ? "ELIGIBLE" : "WEAK_ORACLE";
+        const reasonCodes = execInc ? ["CANDIDATE_EXECUTION_INCONCLUSIVE"] : !refOk ? ["REFERENCE_NOT_GREEN"] : !neuOk ? ["NEUTRAL_NOT_GREEN"] : targetOk ? ["POLICY_SATISFIED"] : ["TARGET_STRENGTH_INSUFFICIENT"];
+        return { id: cand.id, digest: cand.digest, sizeBytes: cand.sizeBytes, status, killedTargetIds: killedIds, targetWeightKilled: weightKilled, gates, reasonCodes };
+      });
+
+      // Greedy candidate selection
+      let selected = [];
+      if (controlsOk && m.policy.maximumSelectedCandidates > 0) {
+        const rem = assessed.filter(a => a.status === "ELIGIBLE").map(a => ({ ...a }));
+        const cov = new Set();
+        while (selected.length < m.policy.maximumSelectedCandidates && rem.length > 0) {
+          rem.sort((l, r) => {
+            const lm = l.killedTargetIds.filter(id => !cov.has(id)).length;
+            const rm = r.killedTargetIds.filter(id => !cov.has(id)).length;
+            if (rm !== lm) return rm - lm;
+            if (l.sizeBytes !== r.sizeBytes) return l.sizeBytes - r.sizeBytes;
+            const d = compareOrdinal(l.digest, r.digest);
+            return d !== 0 ? d : compareOrdinal(l.id, r.id);
+          });
+          const best = rem.shift();
+          if (best.killedTargetIds.every(id => cov.has(id))) break;
+          selected.push(best.id);
+          best.killedTargetIds.forEach(id => cov.add(id));
+        }
+      }
+      const hasInc = assessed.some(c => c.status === "UNSTABLE" || c.status === "INCONCLUSIVE");
+      const status = !controlsOk ? "INCONCLUSIVE" : selected.length > 0 ? "VERIFIED" : hasInc ? "INCONCLUSIVE" : "REJECTED";
+      const reasonCodes = !controlsOk ? ["CONTROL_EVIDENCE_INVALID"] : selected.length > 0 ? ["POLICY_SATISFIED"] : hasInc ? ["CANDIDATE_EVIDENCE_INCONCLUSIVE"] : ["NO_ELIGIBLE_CANDIDATE"];
+      const replayedDecision = { status, selectedCandidateIds: selected, reasonCodes };
+
+      const normCand = (list) => [...list].map(c => ({
+        id: c.id, digest: c.digest, sizeBytes: c.sizeBytes, status: c.status,
+        killedTargetIds: c.killedTargetIds, targetWeightKilled: c.targetWeightKilled,
+        gates: c.gates, reasonCodes: c.reasonCodes
+      })).sort((a, b) => compareOrdinal(a.id, b.id));
+
+      const left = canonicalize({ candidates: assessed, decision: replayedDecision });
+      const right = canonicalize({ candidates: normCand(m.candidates), decision: m.decision });
+      return { ok: left === right, replayedDecision };
+    } catch (e) {
+      return { ok: false, replayedDecision: { status: "ENGINE_ERROR", selectedCandidateIds: [], reasonCodes: [String(e)] } };
+    }
+  }
+
+  async function verifyAllRails(m) {
+    const schema = checkSchema(m);
+    let dec = { ok: false, recorded: m?.decisionDigest || "—", computed: "—", engine: "" };
+    let art = { ok: false, recorded: m?.artifactDigest || "—", computed: "—", engine: "" };
+    try {
+      const dRes = await sha256Text(canonicalize(decisionProjection(m)));
+      dec = { ok: dRes.hash === m.decisionDigest, recorded: m.decisionDigest || "—", computed: dRes.hash, engine: dRes.engine };
+    } catch (_) {}
+    try {
+      const copy = { ...m }; delete copy.artifactDigest;
+      const aRes = await sha256Text(canonicalize(copy));
+      art = { ok: aRes.hash === m.artifactDigest, recorded: m.artifactDigest || "—", computed: aRes.hash, engine: aRes.engine };
+    } catch (_) {}
+    const sem = schema.ok ? replaySemantics(m) : { ok: false, replayedDecision: null };
+    return {
+      valid: schema.ok && dec.ok && art.ok && sem.ok,
+      schema, decisionDigest: dec, artifactDigest: art, semantics: sem,
+      cryptoEngine: dec.engine || art.engine || "Pure-JS SHA-256"
+    };
+  }
+
+  // --- UI State ---
+  const state = {
+    lang: (navigator.language || "en").toLowerCase().startsWith("fr") ? "fr" : "en",
+    theme: window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark",
+    original: null,
+    working: null,
+    tamperLog: [],
+    selectedCandId: null,
+    selectedWorldId: null,
+    obsScope: "world",
+    rails: null
+  };
+
+  try {
+    const savedTheme = localStorage.getItem("al-explorer-theme");
+    if (savedTheme === "dark" || savedTheme === "light") state.theme = savedTheme;
+    const savedLang = localStorage.getItem("al-explorer-lang");
+    if (savedLang === "en" || savedLang === "fr") state.lang = savedLang;
+  } catch (_) {}
+
+  const t = (k) => (I18N[state.lang] && I18N[state.lang][k]) || I18N.en[k] || k;
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, ch => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[ch]));
+  const shortHash = (h) => typeof h === "string" && h.length > 22 ? h.slice(0, 17) + "…" + h.slice(-6) : String(h ?? "—");
+  const deepClone = (v) => JSON.parse(JSON.stringify(v));
+
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.remove("show"), 1800);
+  }
+
+  async function copyText(str) {
+    try {
+      if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(str); showToast(t("copied")); return; }
+    } catch (_) {}
+    const ta = document.createElement("textarea");
+    ta.value = str; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); showToast(t("copied")); } catch (_) {}
+    ta.remove();
+  }
+
+  function orderedWorlds(m) {
+    const rank = { REFERENCE: 0, TARGET: 1, NEUTRAL: 2 };
+    return [...(m.worlds || [])].sort((a, b) => (rank[a.kind] ?? 9) - (rank[b.kind] ?? 9) || compareOrdinal(a.id, b.id));
+  }
+
+  async function setManifest(obj, isUserLoad) {
+    state.original = deepClone(obj);
+    state.working = deepClone(obj);
+    state.tamperLog = [];
+    const ws = orderedWorlds(obj);
+    const targetW = ws.find(w => w.kind === "TARGET") || ws[0];
+    state.selectedCandId = obj.candidates?.[0]?.id ?? null;
+    state.selectedWorldId = targetW?.id ?? null;
+    await recomputeAndRender();
+    if (isUserLoad) showToast(t("loaded"));
+  }
+
+  async function recomputeAndRender() {
+    if (state.working) state.rails = await verifyAllRails(state.working);
+    else state.rails = null;
+    render();
+  }
+
+  function applyTamper(mode) {
+    if (!state.working) return;
+    const m = state.working;
+    if (mode === "flipStatus") {
+      const cur = m.decision?.status || "VERIFIED";
+      const next = cur === "VERIFIED" ? "REJECTED" : "VERIFIED";
+      m.decision.status = next;
+      state.tamperLog.push(`decision.status: ${cur} → ${next}`);
+    } else if (mode === "forgeObs") {
+      const targetIds = new Set((m.worlds || []).filter(w => w.kind === "TARGET").map(w => w.id));
+      const obs = (m.observations || []).find(o => o.candidateId !== null && targetIds.has(o.worldId))
+        || (m.observations || []).find(o => o.candidateId !== null);
+      if (obs) {
+        const prev = obs.outcome;
+        obs.outcome = prev === "PASS" ? "ASSERTION_FAILURE" : "PASS";
+        state.tamperLog.push(`${obs.runId}: ${prev} → ${obs.outcome}`);
+      }
+    } else if (mode === "timing") {
+      const obs = (m.observations || []).find(o => typeof o.durationMs === "number") || m.observations?.[0];
+      if (obs) {
+        obs.durationMs = (typeof obs.durationMs === "number" ? obs.durationMs : 100) + 1;
+        state.tamperLog.push(`${obs.runId}.durationMs → ${obs.durationMs}`);
+      }
+    } else if (mode === "forgeSel") {
+      const allIds = (m.candidates || []).map(c => c.id);
+      const cur = m.decision.selectedCandidateIds || [];
+      const alt = allIds.find(id => !cur.includes(id));
+      m.decision.selectedCandidateIds = alt ? [...cur, alt] : [];
+      state.tamperLog.push(`selectedCandidateIds → [${m.decision.selectedCandidateIds.join(", ")}]`);
+    }
+    recomputeAndRender();
+  }
+
+  function restoreOriginal() {
+    if (!state.original) return;
+    state.working = deepClone(state.original);
+    state.tamperLog = [];
+    recomputeAndRender();
+  }
+
+  function summarizeCell(world, runs) {
+    const req = state.working?.policy?.requiredAttempts || runs.length || 1;
+    if (!runs.length) return { cls: "mcell-ops", tally: `0/${req} MISSING`, note: t("opsNote"), dots: [] };
+    const counts = {};
+    let durSum = 0, durCnt = 0;
+    for (const r of runs) {
+      counts[r.outcome] = (counts[r.outcome] || 0) + 1;
+      if (typeof r.durationMs === "number") { durSum += r.durationMs; durCnt++; }
+    }
+    const outcomes = Object.keys(counts);
+    const avgMs = durCnt ? Math.round(durSum / durCnt) + "ms" : "";
+    const dots = runs.map(r => r.outcome === "PASS" ? "att-pass" : r.outcome === "ASSERTION_FAILURE" ? "att-assert" : "att-ops");
+    if (outcomes.length > 1) {
+      const tally = outcomes.map(o => `${counts[o]} ${o}`).join(" · ");
+      return { cls: "mcell-ops", tally, note: t("divergedNote"), avgMs, dots };
+    }
+    const out = outcomes[0];
+    const tally = `${runs.length}/${req} ${out}`;
+    if (OPS_OUTCOMES.has(out)) return { cls: "mcell-ops", tally, note: t("opsNote"), avgMs, dots };
+    if (world.kind === "TARGET") {
+      if (out === "ASSERTION_FAILURE" && runs.every(r => r.attributed)) return { cls: "mcell-caught", tally, note: t("caughtNote"), avgMs, dots };
+      if (out === "PASS") return { cls: "mcell-missed", tally, note: t("missedNote"), avgMs, dots };
+      return { cls: "mcell-ops", tally, note: t("opsNote"), avgMs, dots };
+    }
+    if (out === "PASS") return { cls: "mcell-pass", tally, note: "", avgMs, dots };
+    return { cls: "mcell-fail", tally, note: world.kind === "NEUTRAL" ? t("falseAlarmNote") : "Failed", avgMs, dots };
+  }
+
+  function candidateBadge(cand, selectedIds, runs) {
+    const isSel = selectedIds.includes(cand.id);
+    const hasOps = runs.some(r => OPS_OUTCOMES.has(r.outcome));
+    if (isSel) return { pill: "pill-emerald", label: t("selectedPill"), plain: t("strongPlain") };
+    if (cand.status === "ELIGIBLE") return { pill: "pill-emerald", label: t("detected"), plain: t("strongPlain") };
+    if (cand.status === "WEAK_ORACLE") return { pill: "pill-amber", label: "WEAK_ORACLE", plain: t("weakPlain") };
+    if (hasOps || cand.status === "INCONCLUSIVE") return { pill: "pill-slate", label: cand.status, plain: t("opsPlain") };
+    if (cand.status === "UNSTABLE") return { pill: "pill-slate", label: "UNSTABLE", plain: t("unstablePlain") };
+    return { pill: "pill-red", label: cand.status || "INVALID", plain: t("invalidPlain") };
+  }
+
+  function render() {
+    document.documentElement.dataset.theme = state.theme;
+    document.documentElement.lang = state.lang;
+    document.querySelectorAll("[data-t]").forEach(el => { el.textContent = t(el.dataset.t); });
+    document.querySelectorAll("[data-set-lang]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.setLang === state.lang)));
+    document.getElementById("btn-theme").textContent = state.theme === "dark" ? "☀ Light" : "☾ Dark";
+
+    const app = document.getElementById("app");
+    if (!state.working) {
+      app.innerHTML = `
+        <section class="empty">
+          <span class="mark" aria-hidden="true" style="transform:scale(1.5)"><i></i><i></i><i></i></span>
+          <h2>${esc(t("emptyTitle"))}</h2>
+          <p>${esc(t("emptyDesc"))}</p>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+            <button type="button" class="btn btn-primary" id="empty-load">${esc(t("loadFile"))}</button>
+            <button type="button" class="btn" id="empty-sample">${esc(t("loadSample"))}</button>
+          </div>
+        </section>`;
+      document.getElementById("empty-load").onclick = () => document.getElementById("file-input").click();
+      document.getElementById("empty-sample").onclick = () => setManifest(SAMPLE_MANIFEST, true);
+      return;
+    }
+
+    const m = state.working;
+    const r = state.rails;
+    const ws = orderedWorlds(m);
+    const selIds = m.decision?.selectedCandidateIds || [];
+    const totalTargetWeight = ws.filter(w => w.kind === "TARGET").reduce((a, w) => a + (w.weight || 0), 0);
+    const ctxWorldMap = new Map((m.evidenceContext?.worlds || []).map(w => [w.id, w]));
+    const isTampered = state.tamperLog.length > 0 || (r && !r.valid);
+
+    const selCand = (m.candidates || []).find(c => c.id === state.selectedCandId) || m.candidates?.[0];
+    const selWorld = ws.find(w => w.id === state.selectedWorldId) || ws[0];
+
+    // 1. Tamper alert banner if broken
+    const tamperBannerHtml = isTampered ? `
+      <div class="tamper-banner" role="alert">
+        <span>⚠ ${esc(t("tamperWarn"))} ${state.tamperLog.length ? `<span class="mono" style="opacity:.9">[${esc(state.tamperLog[state.tamperLog.length - 1])}]</span>` : ""}</span>
+        ${state.tamperLog.length ? `<button type="button" class="btn btn-emerald btn-sm" id="banner-restore">${esc(t("restore"))}</button>` : ""}
+      </div>` : "";
+
+    // 2. Verdict Hero
+    const eng = m.evidenceContext?.engine;
+    const adp = m.adapter?.kind || m.evidenceContext?.adapter?.name || "—";
+    const iso = m.isolation?.level || m.evidenceContext?.execution?.isolation || "—";
+    const pol = m.policy || {};
+    const lims = Array.isArray(m.limitations) && m.limitations.length ? `
+      <div class="limitations">
+        <strong>${esc(t("limitations"))}</strong>
+        <div>${m.limitations.map(l => `<div>• ${esc(l)}</div>`).join("")}</div>
+      </div>` : "";
+
+    const heroHtml = `
+      <section class="card">
+        <div class="card-hd">
+          <span class="card-title">${esc(t("verdictHero"))}</span>
+          <span class="pill ${r?.valid ? "pill-emerald" : "pill-red"}">${esc(r?.valid ? t("intactBadge") : t("brokenBadge"))}</span>
+        </div>
+        <div class="card-bd">
+          <div class="hero">
+            <div>
+              <div class="verdict-row">
+                <span class="verdict-badge v-${esc(m.decision?.status || "ENGINE_ERROR")}">${esc(m.decision?.status || "UNKNOWN")}</span>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  ${(m.decision?.reasonCodes || []).map(rc => `<span class="pill pill-slate">${esc(rc)}</span>`).join("")}
+                </div>
+              </div>
+              <div class="meta-grid">
+                <div class="meta-box">
+                  <div class="meta-k">${esc(t("selected"))}</div>
+                  <div class="meta-v">${selIds.length ? selIds.map(id => `<span class="pill pill-emerald">${esc(id)}</span>`).join(" ") : `<span style="color:var(--ink-3)">${esc(t("noneSelected"))}</span>`}</div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">${esc(t("policy"))}</div>
+                  <div class="meta-v">${esc(pol.requiredAttempts ?? "—")} att · ≥${esc(pol.minimumTargetWeightPermille ?? "—")}‰ · max ${esc(pol.maximumSelectedCandidates ?? "—")}</div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">${esc(t("repoDigest"))}</div>
+                  <div class="meta-v">
+                    <span title="${esc(m.repositoryDigest)}">${esc(shortHash(m.repositoryDigest))}</span>
+                    <button type="button" class="copy-ic" data-copy="${esc(m.repositoryDigest || "")}">Copy</button>
+                  </div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">${esc(t("runtime"))}</div>
+                  <div class="meta-v">${esc(eng ? `${eng.name} ${eng.version}` : "assertledger")} · ${esc(adp)} · ${esc(iso)}</div>
+                </div>
+                <div class="meta-box">
+                  <div class="meta-k">${esc(t("schemaVer"))}</div>
+                  <div class="meta-v">v${esc(m.schemaVersion || "—")} · ${(m.observations || []).length} obs</div>
+                </div>
+              </div>
+              ${lims}
+            </div>
+            <div>
+              <div class="seal-strip">
+                <div class="seal-mini ${r?.schema.ok ? "ok" : "bad"}"><span>${esc(t("sealSchema"))}</span><span class="dot ${r?.schema.ok ? "dot-ok" : "dot-bad"}"></span></div>
+                <div class="seal-mini ${r?.decisionDigest.ok ? "ok" : "bad"}"><span>${esc(t("sealDecision"))}</span><span class="dot ${r?.decisionDigest.ok ? "dot-ok" : "dot-bad"}"></span></div>
+                <div class="seal-mini ${r?.artifactDigest.ok ? "ok" : "bad"}"><span>${esc(t("sealArtifact"))}</span><span class="dot ${r?.artifactDigest.ok ? "dot-ok" : "dot-bad"}"></span></div>
+                <div class="seal-mini ${r?.semantics.ok ? "ok" : "bad"}"><span>${esc(t("sealSemantics"))}</span><span class="dot ${r?.semantics.ok ? "dot-ok" : "dot-bad"}"></span></div>
+              </div>
+              <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+                <button type="button" class="btn btn-danger" id="hero-tamper">⚡ ${esc(t("simTamper"))}</button>
+                <button type="button" class="btn btn-emerald" id="hero-restore" ${state.tamperLog.length ? "" : "disabled"}>↺ ${esc(t("restore"))}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>`;
+
+    // 3. 3-Worlds Matrix
+    const matrixHeaders = ws.map(w => {
+      const ctx = ctxWorldMap.get(w.id);
+      const kindLabel = t("world" + w.kind);
+      const pillCls = w.kind === "TARGET" ? "pill-red" : w.kind === "REFERENCE" ? "pill-emerald" : "pill-blue";
+      return `<th><div class="world-th">
+        <div><span class="pill ${pillCls}">${esc(w.kind)}</span> <span style="margin-left:4px">${esc(kindLabel)}</span></div>
+        <span class="world-th-id">${esc(w.id)}</span>
+        <span class="world-th-sub">${esc(ctx?.provenance || (w.weight ? "weight " + w.weight : ""))}</span>
+      </div></th>`;
+    }).join("");
+
+    const candRows = (m.candidates || []).map(c => {
+      const cRuns = (m.observations || []).filter(o => o.candidateId === c.id);
+      const badge = candidateBadge(c, selIds, cRuns);
+      const permille = totalTargetWeight > 0 ? Math.round(((c.targetWeightKilled || 0) * 1000) / totalTargetWeight) : 0;
+      const cells = ws.map(w => {
+        const runs = cRuns.filter(o => o.worldId === w.id);
+        const s = summarizeCell(w, runs);
+        const cellActive = selCand?.id === c.id && selWorld?.id === w.id ? "is-cell-active" : "";
+        return `<td data-pick-cand="${esc(c.id)}" data-pick-world="${esc(w.id)}">
+          <div class="mcell ${s.cls} ${cellActive}">
+            <div class="mcell-top">
+              <span class="attempts">${s.dots.map(d => `<i class="${d}"></i>`).join("")}</span>
+              <span class="mcell-tally">${esc(s.tally)}</span>
+            </div>
+            <div class="mcell-note"><span>${esc(s.note)}</span><span>${esc(s.avgMs || "")}</span></div>
+          </div>
+        </td>`;
+      }).join("");
+      return `<tr class="${selCand?.id === c.id ? "is-active" : ""}" data-pick-cand="${esc(c.id)}">
+        <td>
+          <div class="cand-cell">
+            <div class="cand-name">
+              <span>${esc(c.id)}</span>
+              <span class="pill ${badge.pill}">${esc(badge.label)}</span>
+            </div>
+            <div class="cand-plain">${esc(badge.plain)}</div>
+            <div class="cand-meta">${esc(c.sizeBytes ?? 0)} B · ${esc(shortHash(c.digest))}</div>
+          </div>
+        </td>
+        ${cells}
+        <td class="mono">
+          <div style="font-weight:700">${(c.killedTargetIds || []).length}/${ws.filter(w => w.kind === "TARGET").length}</div>
+          <div style="font-size:11px;color:var(--ink-3)">${permille}‰</div>
+        </td>
+      </tr>`;
+    }).join("");
+
+    const controlCells = ws.map(w => {
+      const runs = (m.observations || []).filter(o => o.candidateId === null && o.worldId === w.id);
+      const s = summarizeCell({ ...w, kind: "REFERENCE" }, runs);
+      return `<td><div class="mcell ${s.cls}" style="opacity:.86">
+        <div class="mcell-top">
+          <span class="attempts">${s.dots.map(d => `<i class="${d}"></i>`).join("")}</span>
+          <span class="mcell-tally">${esc(s.tally)}</span>
+        </div>
+        <div class="mcell-note"><span>control</span><span>${esc(s.avgMs || "")}</span></div>
+      </div></td>`;
+    }).join("");
+
+    const matrixHtml = `
+      <section class="card">
+        <div class="card-hd">
+          <span class="card-title">${esc(t("matrixTitle"))}</span>
+          <span style="font-size:12px;color:var(--ink-3)">${esc(t("matrixHint"))}</span>
+        </div>
+        <div class="matrix-wrap">
+          <table class="matrix">
+            <thead>
+              <tr>
+                <th style="min-width:230px">${esc(t("candidateCol"))}</th>
+                ${matrixHeaders}
+                <th style="min-width:92px">${esc(t("strengthCol"))}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${candRows}
+              <tr class="control-row">
+                <td>
+                  <div class="cand-cell">
+                    <div class="cand-name" style="font-size:12px;color:var(--ink-2)">${esc(t("controlRow"))}</div>
+                    <div class="cand-meta">${esc(t("controlSub"))}</div>
+                  </div>
+                </td>
+                ${controlCells}
+                <td class="mono" style="font-size:11px;color:var(--ink-3)">baseline</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>`;
+
+    // 4. Side-by-Side Inspector
+    let inspectorHtml = "";
+    if (selCand && selWorld) {
+      const ctxW = ctxWorldMap.get(selWorld.id);
+      const ctrlObs = (m.observations || []).filter(o => o.candidateId === null && o.worldId === selWorld.id);
+      const candObs = (m.observations || []).filter(o => o.candidateId === selCand.id && (state.obsScope === "all" || o.worldId === selWorld.id));
+      const permille = totalTargetWeight > 0 ? Math.round(((selCand.targetWeightKilled || 0) * 1000) / totalTargetWeight) : 0;
+      const primaryReason = selCand.reasonCodes?.[0] || "POLICY_SATISFIED";
+      const exPair = (I18N[state.lang].explain[primaryReason]) || I18N.en.explain[primaryReason] || [primaryReason, ""];
+      const exCls = selCand.status === "ELIGIBLE" ? "ex-ok" : selCand.status === "WEAK_ORACLE" ? "ex-warn" : "ex-bad";
+
+      const worldFilesHtml = Array.isArray(selWorld.files) && selWorld.files.length
+        ? selWorld.files.map(f => `<div class="code-file"><div class="code-file-hd">${esc(f.path)}</div><pre><code>${esc(f.content)}</code></pre></div>`).join("")
+        : `<div style="font-size:12px;color:var(--ink-3);padding:8px 10px;border:1px dashed var(--border-strong);border-radius:6px">${esc(t("noFilesNote"))}</div>`;
+
+      inspectorHtml = `
+        <section class="card">
+          <div class="card-hd">
+            <span class="card-title">${esc(t("inspectorTitle"))}</span>
+            <div class="world-tabs">
+              ${ws.map(w => `<button type="button" class="world-tab ${w.id === selWorld.id ? "active" : ""}" data-pick-world="${esc(w.id)}">${esc(w.kind)}: ${esc(w.id)}</button>`).join("")}
+            </div>
+          </div>
+          <div class="card-bd">
+            <div class="inspector-grid">
+              <div class="pane">
+                <div class="pane-hd">
+                  <span class="pane-title">${esc(t("worldPane"))}</span>
+                  <span class="pill ${selWorld.kind === "TARGET" ? "pill-red" : selWorld.kind === "REFERENCE" ? "pill-emerald" : "pill-blue"}">${esc(selWorld.kind)}</span>
+                </div>
+                <div class="meta-grid" style="margin-top:0">
+                  <div class="meta-box"><div class="meta-k">World ID</div><div class="meta-v">${esc(selWorld.id)}</div></div>
+                  <div class="meta-box"><div class="meta-k">${esc(t("provenance"))}</div><div class="meta-v">${esc(ctxW?.provenance || "—")}</div></div>
+                  <div class="meta-box"><div class="meta-k">${esc(t("required"))} / ${esc(t("weight"))}</div><div class="meta-v">${selWorld.required ? t("yes") : t("no")} · w=${esc(selWorld.weight)}</div></div>
+                  <div class="meta-box"><div class="meta-k">${esc(t("worldDigest"))}</div><div class="meta-v"><span title="${esc(ctxW?.digest || "")}">${esc(shortHash(ctxW?.digest))}</span>${ctxW?.digest ? `<button type="button" class="copy-ic" data-copy="${esc(ctxW.digest)}">Copy</button>` : ""}</div></div>
+                </div>
+                <div>
+                  <div class="meta-k" style="margin-bottom:6px">${esc(t("declaredFiles"))}</div>
+                  ${worldFilesHtml}
+                </div>
+                <div>
+                  <div class="meta-k" style="margin-bottom:6px">${esc(t("controlRuns"))}</div>
+                  <table class="obs-table">
+                    <thead><tr><th>#</th><th>Outcome</th><th>Exit</th><th>ms</th><th>Disc</th></tr></thead>
+                    <tbody>${ctrlObs.map(o => `<tr><td>${esc(o.attempt)}</td><td><span class="pill ${o.outcome === "PASS" ? "pill-emerald" : "pill-red"}">${esc(o.outcome)}</span></td><td>${esc(o.exitCode ?? "—")}</td><td>${esc(o.durationMs ?? "—")}</td><td>${esc(o.testsDiscovered)}</td></tr>`).join("")}</tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="pane">
+                <div class="pane-hd">
+                  <span class="pane-title">${esc(t("candPane"))}: <code>${esc(selCand.id)}</code></span>
+                  <span class="pill ${selIds.includes(selCand.id) ? "pill-emerald" : selCand.status === "WEAK_ORACLE" ? "pill-amber" : "pill-slate"}">${esc(selCand.status)}</span>
+                </div>
+                <div class="meta-grid" style="margin-top:0">
+                  <div class="meta-box"><div class="meta-k">Path / Roots</div><div class="meta-v">${esc(selCand.path || (m.evidenceContext?.execution?.candidateRoots || []).join(", ") || "—")}</div></div>
+                  <div class="meta-box"><div class="meta-k">Size / Killed</div><div class="meta-v">${esc(selCand.sizeBytes)} B · ${esc(selCand.targetWeightKilled ?? 0)} (${permille}‰)</div></div>
+                  <div class="meta-box"><div class="meta-k">Candidate Digest</div><div class="meta-v"><span title="${esc(selCand.digest)}">${esc(shortHash(selCand.digest))}</span><button type="button" class="copy-ic" data-copy="${esc(selCand.digest || "")}">Copy</button></div></div>
+                  <div class="meta-box"><div class="meta-k">Reason Codes</div><div class="meta-v">${(selCand.reasonCodes || []).map(c => `<span class="pill pill-slate">${esc(c)}</span>`).join(" ") || "—"}</div></div>
+                </div>
+                <div class="explain-box ${exCls}">
+                  <div class="explain-title">${esc(exPair[0])}</div>
+                  <div class="explain-next"><strong>${esc(t("nextAction"))}:</strong> ${esc(exPair[1])}</div>
+                </div>
+                <div>
+                  <div class="meta-k" style="margin-bottom:6px">${esc(t("gatesTitle"))}</div>
+                  <div class="gates-row">
+                    ${(selCand.gates || []).map(g => `<div class="gate-chip g-${esc(g.status)}"><strong>${esc(g.name)}</strong><span>${esc(g.status)}${g.reasonCodes?.length ? " · " + esc(g.reasonCodes[0]) : ""}</span></div>`).join("")}
+                  </div>
+                </div>
+                <div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;gap:8px;flex-wrap:wrap">
+                    <span class="meta-k" style="margin:0">${esc(t("obsTitle"))}</span>
+                    <div class="seg">
+                      <button type="button" data-obs-scope="world" aria-pressed="${state.obsScope === "world"}">${esc(t("selWorld"))}</button>
+                      <button type="button" data-obs-scope="all" aria-pressed="${state.obsScope === "all"}">${esc(t("allWorlds"))}</button>
+                    </div>
+                  </div>
+                  <div style="overflow-x:auto">
+                    <table class="obs-table">
+                      <thead><tr><th>World</th><th>Att</th><th>Outcome</th><th>Exit</th><th>ms</th><th>Attr</th><th>Tests</th></tr></thead>
+                      <tbody>${candObs.map(o => `<tr>
+                        <td>${esc(o.worldId)}</td>
+                        <td>${esc(o.attempt)}</td>
+                        <td><span class="pill ${o.outcome === "PASS" ? "pill-emerald" : o.outcome === "ASSERTION_FAILURE" ? "pill-red" : "pill-slate"}">${esc(o.outcome)}</span></td>
+                        <td>${esc(o.exitCode ?? "—")}</td>
+                        <td>${esc(o.durationMs ?? "—")}</td>
+                        <td>${o.attributed ? "✓" : "✗"}</td>
+                        <td>${esc(o.candidateTestsDiscovered)}/${esc(o.testsDiscovered)}</td>
+                      </tr>`).join("")}</tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    // 5. Tamper Lab
+    const tamperHtml = `
+      <section class="card" id="tamper-lab">
+        <div class="card-hd">
+          <span class="card-title">${esc(t("tamperTitle"))}</span>
+          <span class="pill pill-blue">${esc(r?.cryptoEngine || "SHA-256")}</span>
+        </div>
+        <div class="card-bd">
+          <div class="tamper-controls">
+            <button type="button" class="btn btn-danger" data-tamper="forgeObs">⚡ ${esc(t("simTamper"))}: ${esc(t("tForgeObs"))}</button>
+            <button type="button" class="btn" data-tamper="flipStatus">${esc(t("tFlipStatus"))}</button>
+            <button type="button" class="btn" data-tamper="timing">${esc(t("tTiming"))}</button>
+            <button type="button" class="btn" data-tamper="forgeSel">${esc(t("tForgeSel"))}</button>
+            <button type="button" class="btn btn-emerald" id="lab-restore" ${state.tamperLog.length ? "" : "disabled"}>↺ ${esc(t("restore"))}</button>
+          </div>
+          <div class="seals-grid">
+            <div class="seal-card ${r.schema.ok ? "" : "is-bad"}">
+              <div class="seal-hd">
+                <span class="seal-name">${esc(t("sealSchema"))}</span>
+                <span class="pill ${r.schema.ok ? "pill-emerald" : "pill-red"}">${esc(r.schema.ok ? t("sealValid") : t("sealTampered"))}</span>
+              </div>
+              <div class="seal-desc">${esc(t("sealSchemaDesc"))}</div>
+              <div class="hash-box"><span class="${r.schema.ok ? "hash-ok" : "hash-bad"}">${esc(r.schema.reason)}</span></div>
+            </div>
+            <div class="seal-card ${r.decisionDigest.ok ? "" : "is-bad"}">
+              <div class="seal-hd">
+                <span class="seal-name">${esc(t("sealDecision"))}</span>
+                <span class="pill ${r.decisionDigest.ok ? "pill-emerald" : "pill-red"}">${esc(r.decisionDigest.ok ? t("sealValid") : t("sealTampered"))}</span>
+              </div>
+              <div class="seal-desc">${esc(t("sealDecisionDesc"))}</div>
+              <div class="hash-box">
+                <div><strong>${esc(t("recorded"))}:</strong> ${esc(r.decisionDigest.recorded)}</div>
+                <div class="${r.decisionDigest.ok ? "hash-ok" : "hash-bad"}"><strong>${esc(t("computed"))}:</strong> ${esc(r.decisionDigest.computed)}</div>
+              </div>
+            </div>
+            <div class="seal-card ${r.artifactDigest.ok ? "" : "is-bad"}">
+              <div class="seal-hd">
+                <span class="seal-name">${esc(t("sealArtifact"))}</span>
+                <span class="pill ${r.artifactDigest.ok ? "pill-emerald" : "pill-red"}">${esc(r.artifactDigest.ok ? t("sealValid") : t("sealTampered"))}</span>
+              </div>
+              <div class="seal-desc">${esc(t("sealArtifactDesc"))}</div>
+              <div class="hash-box">
+                <div><strong>${esc(t("recorded"))}:</strong> ${esc(r.artifactDigest.recorded)}</div>
+                <div class="${r.artifactDigest.ok ? "hash-ok" : "hash-bad"}"><strong>${esc(t("computed"))}:</strong> ${esc(r.artifactDigest.computed)}</div>
+              </div>
+            </div>
+            <div class="seal-card ${r.semantics.ok ? "" : "is-bad"}">
+              <div class="seal-hd">
+                <span class="seal-name">${esc(t("sealSemantics"))}</span>
+                <span class="pill ${r.semantics.ok ? "pill-emerald" : "pill-red"}">${esc(r.semantics.ok ? t("sealValid") : t("sealTampered"))}</span>
+              </div>
+              <div class="seal-desc">${esc(t("sealSemanticsDesc"))}</div>
+              <div class="hash-box">
+                <div><strong>${esc(t("manifestVerdict"))}:</strong> ${esc(m.decision?.status)} [${esc((m.decision?.selectedCandidateIds || []).join(", "))}]</div>
+                <div class="${r.semantics.ok ? "hash-ok" : "hash-bad"}"><strong>${esc(t("replayedVerdict"))}:</strong> ${esc(r.semantics.replayedDecision?.status || "INVALID")} [${esc((r.semantics.replayedDecision?.selectedCandidateIds || []).join(", "))}]</div>
+              </div>
+            </div>
+          </div>
+          <details class="raw-details">
+            <summary>${esc(t("rawJson"))}</summary>
+            <div style="display:flex;gap:8px;margin:8px 0">
+              <button type="button" class="btn btn-sm" id="btn-copy-json">Copy JSON</button>
+              <button type="button" class="btn btn-sm" id="btn-dl-json">${esc(t("downloadJson"))}</button>
+            </div>
+            <pre class="raw-pre"><code>${esc(JSON.stringify(m, null, 2))}</code></pre>
+          </details>
+        </div>
+      </section>`;
+
+    app.innerHTML = tamperBannerHtml + heroHtml + matrixHtml + inspectorHtml + tamperHtml;
+
+    // Bind events
+    app.querySelectorAll("[data-copy]").forEach(b => b.onclick = (e) => { e.stopPropagation(); copyText(b.dataset.copy); });
+    app.querySelectorAll("[data-pick-cand]").forEach(el => el.onclick = (e) => {
+      state.selectedCandId = el.dataset.pickCand;
+      if (el.dataset.pickWorld) state.selectedWorldId = el.dataset.pickWorld;
+      render();
+    });
+    app.querySelectorAll("[data-pick-world]").forEach(el => {
+      if (!el.dataset.pickCand) el.onclick = () => { state.selectedWorldId = el.dataset.pickWorld; render(); };
+    });
+    app.querySelectorAll("[data-obs-scope]").forEach(b => b.onclick = () => { state.obsScope = b.dataset.obsScope; render(); });
+    app.querySelectorAll("[data-tamper]").forEach(b => b.onclick = () => applyTamper(b.dataset.tamper));
+    const ht = document.getElementById("hero-tamper"); if (ht) ht.onclick = () => { applyTamper("forgeObs"); document.getElementById("tamper-lab")?.scrollIntoView({ behavior: "smooth", block: "nearest" }); };
+    ["hero-restore", "lab-restore", "banner-restore"].forEach(id => { const el = document.getElementById(id); if (el) el.onclick = restoreOriginal; });
+    const cp = document.getElementById("btn-copy-json"); if (cp) cp.onclick = () => copyText(JSON.stringify(state.working, null, 2));
+    const dl = document.getElementById("btn-dl-json"); if (dl) dl.onclick = () => {
+      const blob = new Blob([JSON.stringify(state.working, null, 2)], { type: "application/json" });
+      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "manifest.json"; a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+  }
+
+  // --- Global Controls & Drag/Drop ---
+  async function loadFile(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not object");
+      await setManifest(parsed, true);
+    } catch (_) {
+      showToast(t("invalidFile"));
+    }
+  }
+
+  document.getElementById("btn-load").onclick = () => document.getElementById("file-input").click();
+  document.getElementById("file-input").onchange = (e) => { loadFile(e.target.files?.[0]); e.target.value = ""; };
+  document.getElementById("btn-sample").onclick = () => setManifest(SAMPLE_MANIFEST, true);
+  document.getElementById("btn-theme").onclick = () => {
+    state.theme = state.theme === "dark" ? "light" : "dark";
+    try { localStorage.setItem("al-explorer-theme", state.theme); } catch (_) {}
+    render();
+  };
+  document.querySelectorAll("[data-set-lang]").forEach(b => b.onclick = () => {
+    state.lang = b.dataset.setLang;
+    try { localStorage.setItem("al-explorer-lang", state.lang); } catch (_) {}
+    render();
+  });
+
+  const dropOverlay = document.getElementById("drop-overlay");
+  let dragDepth = 0;
+  window.addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; dropOverlay.classList.add("show"); });
+  window.addEventListener("dragleave", (e) => { e.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dropOverlay.classList.remove("show"); });
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault(); dragDepth = 0; dropOverlay.classList.remove("show");
+    const file = e.dataTransfer?.files?.[0];
+    if (file) loadFile(file);
+  });
+
+  // Boot
+  if (window.__ASSERTLEDGER_MANIFEST__ && typeof window.__ASSERTLEDGER_MANIFEST__ === "object") {
+    setManifest(window.__ASSERTLEDGER_MANIFEST__, false);
+  } else {
+    render();
+  }
+})();
+</script>
+</body>
+</html>

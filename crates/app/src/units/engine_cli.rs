@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use clap::ArgMatches;
 use contracts_rs::parsers::agentic::parse_agentic_benchmark_acquisition_request;
@@ -28,6 +29,7 @@ use engine_rs::connection::{
     ClientConnectionArtifact, ClientConnectionArtifactState, ClientConnectionResult,
 };
 use engine_rs::container::{parse_container_runtime_command, parse_container_transport};
+use engine_rs::demo::{FixtureDemoResult, run_fixture_demo_with};
 use engine_rs::engine::{
     RepositoryAuditOptions, RepositoryLinkAssessment, analyze_repository, assess_repository_links,
     audit_repository, effective_excludes, walk_files,
@@ -41,7 +43,6 @@ use engine_rs::test_closure::init_javascript_module_specifiers;
 use engine_rs::witness_import::{
     DEFAULT_WITNESS_ENVIRONMENT_ALLOWLIST, WitnessImportIsolation, WitnessImportOptions,
 };
-use engine_runtime_rs::demo::run_fixture_demo;
 use engine_runtime_rs::git_regression::{qualify_git_regression, qualify_git_regression_v2};
 use engine_runtime_rs::qualification::qualify_orchestration;
 use engine_runtime_rs::runtime_doctor::doctor_repository_runtime;
@@ -54,6 +55,7 @@ use crate::units::cli_misc::{
     format_v8_json_parse_error, format_zod_issues_json_object_error,
     format_zod_pretty_object_error,
 };
+use crate::units::tty::{self, Style};
 use crate::units::usage::USAGE;
 
 /// Matches `MAXIMUM_JSON_INPUT_BYTES` in `src/cli.ts:134`.
@@ -1719,6 +1721,43 @@ fn claude_code_config(executable: &str, root: &str) -> String {
     format!("{text}\n")
 }
 
+fn mcp_json_config(executable: &str, root: &str) -> String {
+    let (command, args) = resolve_client_launch(executable, root);
+    let val = json!({
+        "mcpServers": {
+            "assertledger": {
+                "command": command,
+                "args": args,
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+    format!("{text}\n")
+}
+
+fn cursor_config(executable: &str, root: &str) -> String {
+    mcp_json_config(executable, root)
+}
+
+fn vscode_config(executable: &str, root: &str) -> String {
+    let (command, args) = resolve_client_launch(executable, root);
+    let val = json!({
+        "servers": {
+            "assertledger": {
+                "type": "stdio",
+                "command": command,
+                "args": args,
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&val).unwrap_or_default();
+    format!("{text}\n")
+}
+
+fn client_requires_skill(client: &str) -> bool {
+    matches!(client, "codex" | "claude-code")
+}
+
 fn packaged_skill(executable: &Path) -> Result<String, String> {
     let Some(pkg_root) = executable.parent().and_then(Path::parent) else {
         return Ok(engine_rs::assets::PACKAGED_SKILL_MD.to_string());
@@ -1745,59 +1784,88 @@ fn build_client_artifacts(
 ) -> Result<Vec<ClientConnectionArtifact>, String> {
     let root_str = root.to_string_lossy().into_owned();
     let exe_str = executable.to_string_lossy().into_owned();
-    if client == "mcp" {
-        return Ok(vec![ClientConnectionArtifact {
+    match client {
+        "mcp" => Ok(vec![ClientConnectionArtifact {
             kind: "descriptor".to_string(),
             path: None,
             content: mcp_descriptor(&exe_str, &root_str),
-        }]);
-    }
-    let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
-    if client == "codex" {
-        return Ok(vec![
-            ClientConnectionArtifact {
-                kind: "configuration".to_string(),
-                path: Some(
-                    root.join(".codex")
-                        .join("config.toml")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                content: codex_config(&exe_str, &root_str),
-            },
-            ClientConnectionArtifact {
-                kind: "skill".to_string(),
-                path: Some(
-                    root.join(".agents")
-                        .join("skills")
-                        .join("assertledger")
-                        .join("SKILL.md")
-                        .to_string_lossy()
-                        .into_owned(),
-                ),
-                content: skill,
-            },
-        ]);
-    }
-    Ok(vec![
-        ClientConnectionArtifact {
+        }]),
+        "mcp-json" => Ok(vec![ClientConnectionArtifact {
             kind: "configuration".to_string(),
             path: Some(root.join(".mcp.json").to_string_lossy().into_owned()),
-            content: claude_code_config(&exe_str, &root_str),
-        },
-        ClientConnectionArtifact {
-            kind: "skill".to_string(),
+            content: mcp_json_config(&exe_str, &root_str),
+        }]),
+        "cursor" => Ok(vec![ClientConnectionArtifact {
+            kind: "configuration".to_string(),
             path: Some(
-                root.join(".claude")
-                    .join("skills")
-                    .join("assertledger")
-                    .join("SKILL.md")
+                root.join(".cursor")
+                    .join("mcp.json")
                     .to_string_lossy()
                     .into_owned(),
             ),
-            content: skill,
-        },
-    ])
+            content: cursor_config(&exe_str, &root_str),
+        }]),
+        "vscode" => Ok(vec![ClientConnectionArtifact {
+            kind: "configuration".to_string(),
+            path: Some(
+                root.join(".vscode")
+                    .join("mcp.json")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            content: vscode_config(&exe_str, &root_str),
+        }]),
+        "codex" => {
+            let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
+            Ok(vec![
+                ClientConnectionArtifact {
+                    kind: "configuration".to_string(),
+                    path: Some(
+                        root.join(".codex")
+                            .join("config.toml")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    content: codex_config(&exe_str, &root_str),
+                },
+                ClientConnectionArtifact {
+                    kind: "skill".to_string(),
+                    path: Some(
+                        root.join(".agents")
+                            .join("skills")
+                            .join("assertledger")
+                            .join("SKILL.md")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    content: skill,
+                },
+            ])
+        }
+        "claude-code" => {
+            let skill = skill.ok_or_else(|| "CONNECT_SKILL_REQUIRED".to_string())?;
+            Ok(vec![
+                ClientConnectionArtifact {
+                    kind: "configuration".to_string(),
+                    path: Some(root.join(".mcp.json").to_string_lossy().into_owned()),
+                    content: claude_code_config(&exe_str, &root_str),
+                },
+                ClientConnectionArtifact {
+                    kind: "skill".to_string(),
+                    path: Some(
+                        root.join(".claude")
+                            .join("skills")
+                            .join("assertledger")
+                            .join("SKILL.md")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    content: skill,
+                },
+            ])
+        }
+        _ => Err("CONNECT_CLIENT_UNSUPPORTED".to_string()),
+    }
 }
 
 fn validate_client_parent(root: &Path, target_path: &Path, error_code: &str) -> Result<(), String> {
@@ -1928,8 +1996,12 @@ fn plan_client_connection_cli(
             diagnostic_paths: None,
         });
     }
-    let skill = packaged_skill(executable)?;
-    let artifacts = build_client_artifacts(client, &root, executable, Some(skill))?;
+    let skill = if client_requires_skill(client) {
+        Some(packaged_skill(executable)?)
+    } else {
+        None
+    };
+    let artifacts = build_client_artifacts(client, &root, executable, skill)?;
     let mut states = Vec::with_capacity(artifacts.len());
     let mut unsafe_paths = Vec::new();
     let mut conflict_paths = Vec::new();
@@ -2057,8 +2129,12 @@ fn disconnect_client_cli(
     write: bool,
 ) -> Result<ClientConnectionResult, String> {
     let root = resolve_root_or_node_enoent(requested_root)?;
-    let skill = packaged_skill(executable)?;
-    let artifacts = build_client_artifacts(client, &root, executable, Some(skill))?;
+    let skill = if client_requires_skill(client) {
+        Some(packaged_skill(executable)?)
+    } else {
+        None
+    };
+    let artifacts = build_client_artifacts(client, &root, executable, skill)?;
     let mut states = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
         let Some(ref path_str) = artifact.path else {
@@ -2604,7 +2680,10 @@ fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<SetupArgs> {
         }
     }
     let client = client?;
-    if client != "codex" && client != "claude-code" {
+    if !matches!(
+        client.as_str(),
+        "codex" | "claude-code" | "mcp-json" | "cursor" | "vscode"
+    ) {
         return None;
     }
     Some(SetupArgs {
@@ -2656,7 +2735,10 @@ fn parse_client_arguments(argv: &[String], cwd: &Path, is_disconnect: bool) -> O
         }
     }
     let client = client?;
-    if !matches!(client.as_str(), "codex" | "claude-code" | "mcp") {
+    if !matches!(
+        client.as_str(),
+        "codex" | "claude-code" | "mcp" | "mcp-json" | "cursor" | "vscode"
+    ) {
         return None;
     }
     if is_disconnect && client == "mcp" {
@@ -2681,9 +2763,44 @@ struct ParsedCheckArgs {
     test: String,
     base_tests: Vec<String>,
     out: String,
+    dry_run: bool,
     container_image: Option<String>,
     container_runtime: Option<String>,
     container_transport: Option<String>,
+}
+
+fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> Vec<String> {
+    let normalized_target = regression_test.replace('\\', "/");
+    let candidates = [
+        repository.join(INIT_CONFIG_FILE),
+        repository.join(".testforge").join("config.json"),
+        repository.join(".assertledger").join("config.json"),
+    ];
+    for config_path in candidates {
+        let Ok(text) = fs::read_to_string(&config_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(files) = parsed
+            .get("adapter")
+            .and_then(|a| a.get("baseTestFiles"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let detected: Vec<String> = files
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|entry| entry.trim().replace('\\', "/"))
+            .filter(|entry| !entry.is_empty() && entry != &normalized_target)
+            .collect();
+        if !detected.is_empty() {
+            return detected;
+        }
+    }
+    Vec::new()
 }
 
 fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs, String> {
@@ -2702,7 +2819,7 @@ fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs,
         "--container-runtime",
         "--container-transport",
     ];
-    let boolean_flags: &[&str] = &["--allow-unsafe-execution", "--json"];
+    let boolean_flags: &[&str] = &["--allow-unsafe-execution", "--dry-run", "--json"];
 
     let mut index = 1;
     while index < argv.len() {
@@ -2758,26 +2875,38 @@ fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs,
         Ok(found.first().cloned())
     };
 
+    let resolved_repo = resolve_path_like_node(cwd, &repository);
+    let before = at_most_one("--before")?.unwrap_or_else(|| "HEAD~1".to_string());
     let after = at_most_one("--after")?;
-    let base_tests = values.get("--base-test").cloned().unwrap_or_default();
-    if base_tests.is_empty() {
-        return Err("MISSING_BASE_TEST".to_string());
-    }
+    let neutral = exactly_one("--neutral")?;
+    let neutral_reason = exactly_one("--neutral-reason")?;
+    let test = exactly_one("--test")?;
+    let base_tests = match values.get("--base-test") {
+        Some(explicit) if !explicit.is_empty() => explicit.clone(),
+        _ => {
+            let detected = detect_configured_base_tests(&resolved_repo, &test);
+            if detected.is_empty() {
+                return Err("MISSING_BASE_TEST".to_string());
+            }
+            detected
+        }
+    };
+    let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
+    let dry_run = argv.iter().any(|a| a == "--dry-run");
     let container_image = at_most_one("--container-image")?;
     let container_runtime = at_most_one("--container-runtime")?;
     let container_transport = at_most_one("--container-transport")?;
 
     Ok(ParsedCheckArgs {
-        repository: resolve_path_like_node(cwd, &repository)
-            .to_string_lossy()
-            .into_owned(),
-        before: exactly_one("--before")?,
+        repository: resolved_repo.to_string_lossy().into_owned(),
+        before,
         after,
-        neutral: exactly_one("--neutral")?,
-        neutral_reason: exactly_one("--neutral-reason")?,
-        test: exactly_one("--test")?,
+        neutral,
+        neutral_reason,
+        test,
         base_tests,
-        out: exactly_one("--out")?,
+        out,
+        dry_run,
         container_image,
         container_runtime,
         container_transport,
@@ -2833,12 +2962,238 @@ fn reorder_audit_result(mut value: Value) -> Value {
     Value::Object(obj)
 }
 
-fn render_runtime_doctor_text(result: &RuntimeDoctorResult, stdout: &mut impl Write) {
+fn serialize_manifest_json(value: &Value) -> Result<String, String> {
+    let mut normalized = value.clone();
+    normalize_js_numbers(&mut normalized);
+    serde_json::to_string(&normalized).map_err(|err| err.to_string())
+}
+
+fn manifest_candidate_rows(manifest: &Value) -> Vec<Vec<String>> {
+    let selected: HashSet<&str> = manifest
+        .get("decision")
+        .and_then(|d| d.get("selectedCandidateIds"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    if let Some(candidates) = manifest.get("candidates").and_then(Value::as_array) {
+        for cand in candidates {
+            let id = cand.get("id").and_then(Value::as_str).unwrap_or("-");
+            let status = if selected.contains(id) {
+                "SELECTED"
+            } else {
+                "REJECTED"
+            };
+            let files = cand
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| f.get("path").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string());
+            rows.push(vec![id.to_string(), status.to_string(), files]);
+        }
+    }
+    rows
+}
+
+fn manifest_world_rows(manifest: &Value) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    if let Some(worlds) = manifest.get("worlds").and_then(Value::as_array) {
+        for world in worlds {
+            let id = world.get("id").and_then(Value::as_str).unwrap_or("-");
+            let kind = world.get("kind").and_then(Value::as_str).unwrap_or("-");
+            let required = world
+                .get("required")
+                .and_then(Value::as_bool)
+                .map(|b| if b { "yes" } else { "no" })
+                .unwrap_or("-");
+            rows.push(vec![id.to_string(), kind.to_string(), required.to_string()]);
+        }
+    }
+    rows
+}
+
+fn render_verify_human(manifest: &Value, use_color: bool, report_html: Option<&Path>) -> String {
+    let style = Style::new(use_color);
+    let status = manifest
+        .get("decision")
+        .and_then(|d| d.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("UNKNOWN");
+    let mut lines = vec![style.verdict_header("AssertLedger verify", status)];
+
+    let candidate_rows = manifest_candidate_rows(manifest);
+    if !candidate_rows.is_empty() {
+        lines.push(style.table(&["Candidate", "Decision", "Files"], &candidate_rows));
+    }
+    let world_rows = manifest_world_rows(manifest);
+    if !world_rows.is_empty() {
+        lines.push(style.table(&["World", "Kind", "Required"], &world_rows));
+    }
+    let reason_codes: Vec<&str> = manifest
+        .get("decision")
+        .and_then(|d| d.get("reasonCodes"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !reason_codes.is_empty() {
+        lines.push(format!("Reason codes: {}", reason_codes.join(", ")));
+    }
+    if let Some(decision_digest) = manifest.get("decisionDigest").and_then(Value::as_str) {
+        lines.push(format!("Decision digest: {decision_digest}"));
+    }
+    if let Some(artifact_digest) = manifest.get("artifactDigest").and_then(Value::as_str) {
+        lines.push(format!("Artifact digest: {artifact_digest}"));
+    }
+    if let Some(path) = report_html {
+        lines.push(format!("Proof Explorer HTML: {}", path.display()));
+    }
+    lines.push(style.tip(
+        "run 'assertledger view <manifest.json> --open' to inspect interactively (or pass '--json' to save a manifest)",
+    ));
+    format!("{}\n", lines.join("\n"))
+}
+
+fn render_demo_human(
+    result: &FixtureDemoResult,
+    manifest: Option<&Value>,
+    use_color: bool,
+    report_html: Option<&Path>,
+) -> String {
+    let style = Style::new(use_color);
+    let mut lines = vec![style.verdict_header("AssertLedger demo", &result.status)];
+    if let Some(manifest) = manifest {
+        let candidate_rows = manifest_candidate_rows(manifest);
+        if !candidate_rows.is_empty() {
+            lines.push(style.table(&["Candidate", "Decision", "Files"], &candidate_rows));
+        }
+        let world_rows = manifest_world_rows(manifest);
+        if !world_rows.is_empty() {
+            lines.push(style.table(&["World", "Kind", "Required"], &world_rows));
+        }
+    }
+    lines.push(format!("Demo status: {}", result.status));
+    lines.push(format!(
+        "Selected candidates: {}",
+        result.selected_candidate_ids.join(", ")
+    ));
+    lines.push(format!("Reason codes: {}", result.reason_codes.join(", ")));
+    lines.push(format!("Artifact digest: {}", result.artifact_digest));
+    lines.push(format!("Limit: {}", result.limitation));
+    if let Some(path) = report_html {
+        lines.push(format!("Proof Explorer HTML: {}", path.display()));
+    } else {
+        lines.push(style.tip(
+            "pass '--report-html report.html' or run 'assertledger view <manifest.json> --open' to inspect interactively",
+        ));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+fn render_check_dry_run_human(plan: &Value, use_color: bool) -> String {
+    let style = Style::new(use_color);
+    let base_tests = plan
+        .get("baseTests")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let mut rows = vec![
+        vec![
+            "Repository".to_string(),
+            plan.get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec![
+            "Before".to_string(),
+            plan.get("before")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec![
+            "After".to_string(),
+            plan.get("after")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec![
+            "Neutral".to_string(),
+            plan.get("neutral")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec![
+            "Neutral reason".to_string(),
+            plan.get("neutralReason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec![
+            "Regression test".to_string(),
+            plan.get("test")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec!["Base tests".to_string(), base_tests],
+        vec![
+            "Output dir".to_string(),
+            plan.get("out")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+        vec![
+            "Execution mode".to_string(),
+            plan.get("executionMode")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ],
+    ];
+    if let Some(image) = plan.get("containerImage").and_then(Value::as_str) {
+        rows.push(vec!["Container image".to_string(), image.to_string()]);
+    }
+    let lines = [
+        style.verdict_header("AssertLedger check", "DRY_RUN"),
+        style.table(&["Parameter", "Value"], &rows),
+        "No tests executed. Re-run without --dry-run and pass --container-image or --allow-unsafe-execution to run."
+            .to_string(),
+    ];
+    format!("{}\n", lines.join("\n"))
+}
+
+fn render_runtime_doctor_text(
+    result: &RuntimeDoctorResult,
+    stdout: &mut impl Write,
+    use_color: bool,
+) {
+    let style = Style::new(use_color);
     let reasons = if result.reason_codes.is_empty() {
         "none".to_string()
     } else {
         result.reason_codes.join(", ")
     };
+    let _ = writeln!(
+        stdout,
+        "{}",
+        style.verdict_header("AssertLedger doctor (runtime)", &result.status)
+    );
     let _ = writeln!(stdout, "Runtime status: {}", result.status);
     let _ = writeln!(stdout, "Execution mode: {}", result.execution_mode);
     let _ = writeln!(
@@ -2852,15 +3207,22 @@ fn render_runtime_doctor_text(result: &RuntimeDoctorResult, stdout: &mut impl Wr
         result.node_version.as_deref().unwrap_or("not checked")
     );
     let _ = writeln!(stdout, "Reason codes: {reasons}");
-    for check in &result.checks {
-        let next = match &check.next_action {
-            Some(na) if !na.is_empty() => format!(" Next: {na}"),
-            _ => String::new(),
-        };
+    if !result.checks.is_empty() {
+        let rows: Vec<Vec<String>> = result
+            .checks
+            .iter()
+            .map(|c| {
+                let summary = match &c.next_action {
+                    Some(na) if !na.is_empty() => format!("{} Next: {na}", c.summary),
+                    _ => c.summary.clone(),
+                };
+                vec![c.status.clone(), c.id.clone(), summary]
+            })
+            .collect();
         let _ = writeln!(
             stdout,
-            "{} {}: {}{next}",
-            check.status, check.id, check.summary
+            "{}",
+            style.table(&["Status", "Check", "Detail"], &rows)
         );
     }
     for limitation in &result.limitations {
@@ -2868,7 +3230,8 @@ fn render_runtime_doctor_text(result: &RuntimeDoctorResult, stdout: &mut impl Wr
     }
 }
 
-fn render_static_doctor_text(result: &Value, stdout: &mut impl Write) {
+fn render_static_doctor_text(result: &Value, stdout: &mut impl Write, use_color: bool) {
+    let style = Style::new(use_color);
     let status = result.get("status").and_then(Value::as_str).unwrap_or("");
     let reason_codes: Vec<String> = result
         .get("reasonCodes")
@@ -2887,6 +3250,7 @@ fn render_static_doctor_text(result: &Value, stdout: &mut impl Write) {
     };
 
     let mut lines = vec![
+        style.verdict_header("AssertLedger doctor", status),
         format!("Status: {status}"),
         format!("Reason codes: {reasons}"),
     ];
@@ -2951,6 +3315,7 @@ fn render_static_doctor_text(result: &Value, stdout: &mut impl Write) {
     let _ = stdout.write_all(lines.join("\n").as_bytes());
 }
 
+#[cfg(test)]
 fn handle_command(
     command: &str,
     argv: &[String],
@@ -2958,6 +3323,29 @@ fn handle_command(
     stdin_cache: &mut Option<Vec<u8>>,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
+) -> Option<ExitCode> {
+    handle_command_with_tty(
+        command,
+        argv,
+        cwd,
+        stdin_cache,
+        stdout,
+        stderr,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_command_with_tty(
+    command: &str,
+    argv: &[String],
+    cwd: &Path,
+    stdin_cache: &mut Option<Vec<u8>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    is_tty: bool,
+    use_color: bool,
 ) -> Option<ExitCode> {
     let has_flag = |name: &str| argv.iter().any(|a| a == name);
     let positional = positional_arguments(argv, &[]);
@@ -3046,7 +3434,7 @@ fn handle_command(
                         Err(_) => return None,
                     }
                 } else {
-                    render_runtime_doctor_text(&result, stdout);
+                    render_runtime_doctor_text(&result, stdout, use_color);
                 }
                 return Some(if result.status == "READY" {
                     ExitCode::SUCCESS
@@ -3084,7 +3472,7 @@ fn handle_command(
             if has_flag("--json") {
                 let _ = write_json_value(stdout, &result);
             } else {
-                render_static_doctor_text(&result, stdout);
+                render_static_doctor_text(&result, stdout, use_color);
             }
             let status = result.get("status").and_then(Value::as_str);
             Some(match status {
@@ -3157,13 +3545,52 @@ fn handle_command(
             }
         }
         "demo" => {
-            let allowed = ["--allow-unsafe-execution", "--json"];
-            let rest = argv.get(1..).unwrap_or(&[]);
-            let has_unknown = rest.iter().any(|a| !allowed.contains(&a.as_str()));
-            let has_dup = allowed
-                .iter()
-                .any(|&flag| argv.iter().filter(|a| a.as_str() == flag).count() > 1);
-            if has_unknown || has_dup {
+            let mut allow_unsafe = false;
+            let mut json_mode = false;
+            let mut report_html_arg: Option<String> = None;
+            let mut invalid_args = false;
+            let mut index = 1;
+            while index < argv.len() {
+                match argv[index].as_str() {
+                    "--allow-unsafe-execution" => {
+                        if allow_unsafe {
+                            invalid_args = true;
+                            break;
+                        }
+                        allow_unsafe = true;
+                        index += 1;
+                    }
+                    "--json" => {
+                        if json_mode {
+                            invalid_args = true;
+                            break;
+                        }
+                        json_mode = true;
+                        index += 1;
+                    }
+                    "--report-html" => {
+                        if report_html_arg.is_some() {
+                            invalid_args = true;
+                            break;
+                        }
+                        match argv.get(index + 1) {
+                            Some(val) if !val.starts_with("--") && !val.is_empty() => {
+                                report_html_arg = Some(val.clone());
+                                index += 2;
+                            }
+                            _ => {
+                                invalid_args = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        invalid_args = true;
+                        break;
+                    }
+                }
+            }
+            if invalid_args {
                 if has_flag("--json") {
                     let _ = write_json_value(
                         stdout,
@@ -3181,8 +3608,8 @@ fn handle_command(
                 }
                 return Some(ExitCode::from(64));
             }
-            if !has_flag("--allow-unsafe-execution") {
-                if has_flag("--json") {
+            if !allow_unsafe {
+                if json_mode {
                     let _ = write_json_value(
                         stdout,
                         &json!({
@@ -3202,10 +3629,41 @@ fn handle_command(
                 }
                 return Some(ExitCode::from(4));
             }
-            let demo_res = block_on_future(run_fixture_demo(None, true))?;
+            let captured_manifest = Arc::new(Mutex::new(None::<Value>));
+            let capture_ref = Arc::clone(&captured_manifest);
+            let demo_res =
+                block_on_future(run_fixture_demo_with(None, true, move |req| async move {
+                    let manifest = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
+                    if let Ok(mut guard) = capture_ref.lock() {
+                        *guard = Some(manifest.clone());
+                    }
+                    Ok(manifest)
+                }))?;
             match demo_res {
                 Ok(result) => {
-                    if has_flag("--json") {
+                    let manifest_opt = captured_manifest
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    let mut resolved_report_path: Option<PathBuf> = None;
+                    if let Some(ref raw_path) = report_html_arg {
+                        let Some(ref manifest_val) = manifest_opt else {
+                            return Some(emit_engine_error("DEMO_MANIFEST_UNAVAILABLE", stderr));
+                        };
+                        let manifest_json = match serialize_manifest_json(manifest_val) {
+                            Ok(text) => text,
+                            Err(err) => return Some(emit_engine_error(&err, stderr)),
+                        };
+                        let out_path = resolve_path_like_node(cwd, raw_path);
+                        if let Err(err) = crate::units::view_cli::write_proof_explorer_html(
+                            &manifest_json,
+                            &out_path,
+                        ) {
+                            return Some(emit_engine_error(&err, stderr));
+                        }
+                        resolved_report_path = Some(out_path);
+                    }
+                    if json_mode {
                         match serde_json::to_value(&result) {
                             Ok(val) => {
                                 let _ = write_json_value(stdout, &val);
@@ -3213,21 +3671,18 @@ fn handle_command(
                             Err(_) => return None,
                         }
                     } else {
-                        let _ = writeln!(stdout, "Demo status: {}", result.status);
-                        let _ = writeln!(
-                            stdout,
-                            "Selected candidates: {}",
-                            result.selected_candidate_ids.join(", ")
+                        let rendered = render_demo_human(
+                            &result,
+                            manifest_opt.as_ref(),
+                            use_color,
+                            resolved_report_path.as_deref(),
                         );
-                        let _ =
-                            writeln!(stdout, "Reason codes: {}", result.reason_codes.join(", "));
-                        let _ = writeln!(stdout, "Artifact digest: {}", result.artifact_digest);
-                        let _ = writeln!(stdout, "Limit: {}", result.limitation);
+                        let _ = stdout.write_all(rendered.as_bytes());
                     }
                     Some(decision_status_exit_code(Some(&result.status)))
                 }
                 Err(_) => {
-                    if has_flag("--json") {
+                    if json_mode {
                         let _ = write_json_value(
                             stdout,
                             &json!({
@@ -3540,7 +3995,8 @@ fn handle_command(
         }
         "check" => {
             let allow_unsafe = has_flag("--allow-unsafe-execution");
-            if !allow_unsafe && !has_flag("--container-image") {
+            let dry_run = has_flag("--dry-run");
+            if !dry_run && !allow_unsafe && !has_flag("--container-image") {
                 let _ = stderr.write_all(
                     b"Refusing trusted-local execution without --allow-unsafe-execution.\n\
 Pass --container-image NAME@sha256:DIGEST to qualify inside an isolated container, \
@@ -3557,10 +4013,56 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             {
                 return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
             }
-            if let Some(ref image) = parsed.container_image {
-                if allow_unsafe {
-                    return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+            if parsed.container_image.is_some() && allow_unsafe {
+                return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+            }
+            if parsed.dry_run {
+                if let Some(ref raw) = parsed.container_runtime
+                    && let Err(code) = parse_container_runtime_command(&Value::String(raw.clone()))
+                {
+                    return Some(emit_engine_error(&code, stderr));
                 }
+                if let Some(ref raw) = parsed.container_transport
+                    && let Err(code) = parse_container_transport(&Value::String(raw.clone()))
+                {
+                    return Some(emit_engine_error(&code, stderr));
+                }
+                let effective_after = parsed.after.as_deref().unwrap_or("HEAD");
+                let execution_mode = if parsed.container_image.is_some() {
+                    "container"
+                } else if allow_unsafe {
+                    "trusted-local"
+                } else {
+                    "not-authorized"
+                };
+                let mut plan = json!({
+                    "schemaVersion": "1.0.0",
+                    "status": "DRY_RUN",
+                    "mode": "dry-run",
+                    "repository": parsed.repository,
+                    "before": parsed.before,
+                    "after": effective_after,
+                    "neutral": parsed.neutral,
+                    "neutralReason": parsed.neutral_reason,
+                    "test": parsed.test,
+                    "baseTests": parsed.base_tests,
+                    "out": parsed.out,
+                    "executionMode": execution_mode,
+                });
+                if let Some(ref image) = parsed.container_image
+                    && let Some(obj) = plan.as_object_mut()
+                {
+                    obj.insert("containerImage".to_string(), Value::String(image.clone()));
+                }
+                if has_flag("--json") {
+                    let _ = write_json_value(stdout, &plan);
+                } else {
+                    let rendered = render_check_dry_run_human(&plan, use_color);
+                    let _ = stdout.write_all(rendered.as_bytes());
+                }
+                return Some(ExitCode::SUCCESS);
+            }
+            if let Some(ref image) = parsed.container_image {
                 let runtime_command = match &parsed.container_runtime {
                     None => None,
                     Some(raw) => match parse_container_runtime_command(&Value::String(raw.clone()))
@@ -3601,7 +4103,29 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 } else {
                     match render_git_regression_summary(&result, &options) {
                         Ok(summary) => {
+                            let style = Style::new(use_color);
+                            let verdict = result
+                                .get("decision")
+                                .and_then(|d| d.get("status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("UNKNOWN");
+                            let _ = writeln!(
+                                stdout,
+                                "{}",
+                                style.verdict_header("AssertLedger check", verdict)
+                            );
                             let _ = stdout.write_all(summary.as_bytes());
+                            let manifest_path = format!(
+                                "{}/manifest.json",
+                                options.out.trim_end_matches(['/', '\\'])
+                            );
+                            let _ = writeln!(
+                                stdout,
+                                "{}",
+                                style.tip(&format!(
+                                    "run 'assertledger view {manifest_path} --open' to inspect interactively"
+                                ))
+                            );
                         }
                         Err(err) => return Some(emit_engine_error(&err, stderr)),
                     }
@@ -3630,7 +4154,29 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             } else {
                 match render_git_regression_summary(&result, &options) {
                     Ok(summary) => {
+                        let style = Style::new(use_color);
+                        let verdict = result
+                            .get("decision")
+                            .and_then(|d| d.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("UNKNOWN");
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            style.verdict_header("AssertLedger check", verdict)
+                        );
                         let _ = stdout.write_all(summary.as_bytes());
+                        let manifest_path = format!(
+                            "{}/manifest.json",
+                            options.out.trim_end_matches(['/', '\\'])
+                        );
+                        let _ = writeln!(
+                            stdout,
+                            "{}",
+                            style.tip(&format!(
+                                "run 'assertledger view {manifest_path} --open' to inspect interactively"
+                            ))
+                        );
                     }
                     Err(err) => return Some(emit_engine_error(&err, stderr)),
                 }
@@ -3786,8 +4332,18 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             Some(decision_exit_code(&result))
         }
         "verify" => {
-            let verify_pos =
-                positional_arguments(argv, &["--container-runtime", "--container-transport"]);
+            let verify_pos = positional_arguments(
+                argv,
+                &[
+                    "--container-runtime",
+                    "--container-transport",
+                    "--report-html",
+                ],
+            );
+            let report_html_arg = match optional_flag(argv, "--report-html", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
             let request = match read_json_input(
                 verify_pos.get(1).map(String::as_str),
                 cwd,
@@ -3890,7 +4446,27 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 Ok(v) => v,
                 Err(err) => return Some(emit_engine_error(&err, stderr)),
             };
-            let _ = write_json_value(stdout, &result);
+            let mut resolved_report_path: Option<PathBuf> = None;
+            if let Some(ref raw_path) = report_html_arg {
+                let manifest_json = match serialize_manifest_json(&result) {
+                    Ok(text) => text,
+                    Err(err) => return Some(emit_engine_error(&err, stderr)),
+                };
+                let out_path = resolve_path_like_node(cwd, raw_path);
+                if let Err(err) =
+                    crate::units::view_cli::write_proof_explorer_html(&manifest_json, &out_path)
+                {
+                    return Some(emit_engine_error(&err, stderr));
+                }
+                resolved_report_path = Some(out_path);
+            }
+            if has_flag("--json") || !is_tty {
+                let _ = write_json_value(stdout, &result);
+            } else {
+                let rendered =
+                    render_verify_human(&result, use_color, resolved_report_path.as_deref());
+                let _ = stdout.write_all(rendered.as_bytes());
+            }
             Some(decision_exit_code(&result))
         }
         "qualify" => {
@@ -4012,15 +4588,19 @@ pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     };
 
     let mut stdin_cache: Option<Vec<u8>> = None;
+    let is_tty = tty::stdout_is_terminal();
+    let use_color = tty::color_enabled();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    handle_command(
+    handle_command_with_tty(
         &resolved,
         &str_argv,
         &cwd,
         &mut stdin_cache,
         &mut stdout,
         &mut stderr,
+        is_tty,
+        use_color,
     )
 }
 
@@ -4217,5 +4797,430 @@ mod tests {
         assert_eq!(descriptor["command"], expected_exe);
         assert_eq!(descriptor["args"], json!(["mcp", "--root", expected_root]));
         assert_eq!(descriptor["cwd"], expected_root);
+    }
+
+    fn temp_cli_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cli-test-{label}-{}-{}",
+            std::process::id(),
+            INIT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn cli_connect_setup_disconnect_support_mcp_json_cursor_and_vscode() {
+        let repo = temp_cli_dir("connectors");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"sample","type":"module","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("package-lock.json"), "{}\n").unwrap();
+        fs::write(repo.join("src/index.js"), "export const x = 1;\n").unwrap();
+        fs::write(
+            repo.join("tests/base.test.js"),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => { assert.equal(1, 1); });\n",
+        )
+        .unwrap();
+
+        let repo_arg = repo.to_string_lossy().into_owned();
+        let cases = [
+            ("mcp-json", ".mcp.json", "mcpServers", false),
+            ("cursor", ".cursor/mcp.json", "mcpServers", false),
+            ("vscode", ".vscode/mcp.json", "servers", true),
+        ];
+
+        for (client, rel_path, top_key, has_type) in cases {
+            let target = repo.join(rel_path);
+            let mut cache = None;
+
+            // Dry-run connect emits without writing.
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = handle_command(
+                "connect",
+                &s_args(&["connect", &repo_arg, "--client", client]),
+                &repo,
+                &mut cache,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(ExitCode::SUCCESS));
+            assert!(err.is_empty());
+            assert!(!target.exists());
+            let emitted = String::from_utf8_lossy(&out);
+            assert!(emitted.contains("EMITTED:"));
+            assert!(!emitted.contains("--allow-unsafe-execution"));
+
+            // Write connect creates read-only file.
+            out.clear();
+            err.clear();
+            let code_w = handle_command(
+                "connect",
+                &s_args(&["connect", &repo_arg, "--client", client, "--write"]),
+                &repo,
+                &mut cache,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code_w, Some(ExitCode::SUCCESS));
+            assert!(err.is_empty());
+            assert!(target.is_file());
+            let content = fs::read_to_string(&target).unwrap();
+            assert!(!content.contains("--allow-unsafe-execution"));
+            let parsed: Value = serde_json::from_str(&content).expect("valid connector json");
+            let server = &parsed[top_key]["assertledger"];
+            assert!(server["command"].as_str().is_some());
+            assert_eq!(server["args"][0], "mcp");
+            assert_eq!(server["args"][1], "--root");
+            if has_type {
+                assert_eq!(server["type"], "stdio");
+            } else {
+                assert!(server.get("type").is_none());
+            }
+
+            // Conflict protection on connect and disconnect.
+            fs::write(&target, "{\"custom\":true}\n").unwrap();
+            out.clear();
+            err.clear();
+            let code_conf = handle_command(
+                "connect",
+                &s_args(&["connect", &repo_arg, "--client", client, "--write"]),
+                &repo,
+                &mut cache,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code_conf, Some(ExitCode::from(4)));
+            assert!(String::from_utf8_lossy(&err).contains("CONFLICT:"));
+
+            out.clear();
+            err.clear();
+            let code_dconf = handle_command(
+                "disconnect",
+                &s_args(&["disconnect", &repo_arg, "--client", client, "--write"]),
+                &repo,
+                &mut cache,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code_dconf, Some(ExitCode::from(4)));
+            assert_eq!(fs::read_to_string(&target).unwrap(), "{\"custom\":true}\n");
+
+            // Restore exact content and disconnect cleanly.
+            fs::write(&target, &content).unwrap();
+            out.clear();
+            err.clear();
+            let code_disc = handle_command(
+                "disconnect",
+                &s_args(&["disconnect", &repo_arg, "--client", client, "--write"]),
+                &repo,
+                &mut cache,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code_disc, Some(ExitCode::SUCCESS));
+            assert!(!target.exists());
+
+            // Setup dry-run & write with --json purity even on colored TTY.
+            out.clear();
+            err.clear();
+            let code_setup = handle_command_with_tty(
+                "setup",
+                &s_args(&[
+                    "setup",
+                    &repo_arg,
+                    "--client",
+                    client,
+                    "--dry-run",
+                    "--json",
+                ]),
+                &repo,
+                &mut cache,
+                &mut out,
+                &mut err,
+                true,
+                true,
+            );
+            assert_eq!(code_setup, Some(ExitCode::SUCCESS));
+            assert!(err.is_empty());
+            let setup_text = String::from_utf8_lossy(&out);
+            assert!(!setup_text.contains('\x1b'));
+            let setup_json: Value = serde_json::from_str(setup_text.trim()).expect("pure json");
+            assert_eq!(setup_json["client"], client);
+            assert_eq!(setup_json["status"], "WOULD_CREATE");
+            assert!(!target.exists());
+        }
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn check_dry_run_supports_smart_defaults_and_real_run_still_refuses_without_opt_in() {
+        let repo = temp_cli_dir("check-dry-run");
+        fs::write(
+            repo.join(INIT_CONFIG_FILE),
+            serde_json::to_string(&json!({
+                "adapter": {
+                    "kind": "node-test",
+                    "executable": "node",
+                    "baseTestFiles": ["tests/base.test.js", "tests/regression.test.js"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let repo_arg = repo.to_string_lossy().into_owned();
+        let mut cache = None;
+
+        // 1. Real execution without --allow-unsafe-execution / --container-image MUST still refuse (exit 4).
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code_refuse = handle_command(
+            "check",
+            &s_args(&[
+                "check",
+                &repo_arg,
+                "--neutral",
+                "HEAD",
+                "--neutral-reason",
+                "unrelated refactor",
+                "--test",
+                "tests/regression.test.js",
+            ]),
+            &repo,
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code_refuse, Some(ExitCode::from(4)));
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8_lossy(&err)
+                .contains("Refusing trusted-local execution without --allow-unsafe-execution.")
+        );
+
+        // 2. --dry-run --json resolves smart defaults (--before HEAD~1, --after HEAD, --out .assertledger/check-evidence, auto base-test) and emits pure JSON (no ANSI even on colored TTY).
+        out.clear();
+        err.clear();
+        let code_json = handle_command_with_tty(
+            "check",
+            &s_args(&[
+                "check",
+                &repo_arg,
+                "--neutral",
+                "NEUTRAL_REF",
+                "--neutral-reason",
+                "neutral control",
+                "--test",
+                "tests/regression.test.js",
+                "--dry-run",
+                "--json",
+            ]),
+            &repo,
+            &mut cache,
+            &mut out,
+            &mut err,
+            true,
+            true,
+        );
+        assert_eq!(code_json, Some(ExitCode::SUCCESS));
+        assert!(err.is_empty());
+        let json_str = String::from_utf8_lossy(&out);
+        assert!(!json_str.contains('\x1b'));
+        let plan: Value = serde_json::from_str(json_str.trim()).expect("valid dry-run json");
+        assert_eq!(plan["status"], "DRY_RUN");
+        assert_eq!(plan["before"], "HEAD~1");
+        assert_eq!(plan["after"], "HEAD");
+        assert_eq!(plan["neutral"], "NEUTRAL_REF");
+        assert_eq!(plan["neutralReason"], "neutral control");
+        assert_eq!(plan["test"], "tests/regression.test.js");
+        assert_eq!(plan["baseTests"], json!(["tests/base.test.js"]));
+        assert_eq!(plan["out"], ".assertledger/check-evidence");
+        assert_eq!(plan["executionMode"], "not-authorized");
+
+        // 3. --dry-run human output has crisp header and zero ANSI when color=false.
+        out.clear();
+        err.clear();
+        let code_human = handle_command_with_tty(
+            "check",
+            &s_args(&[
+                "check",
+                &repo_arg,
+                "--neutral",
+                "NEUTRAL_REF",
+                "--neutral-reason",
+                "neutral control",
+                "--test",
+                "tests/regression.test.js",
+                "--dry-run",
+            ]),
+            &repo,
+            &mut cache,
+            &mut out,
+            &mut err,
+            false,
+            false,
+        );
+        assert_eq!(code_human, Some(ExitCode::SUCCESS));
+        let human_str = String::from_utf8_lossy(&out);
+        assert!(!human_str.contains('\x1b'));
+        assert!(human_str.contains("AssertLedger check  [DRY_RUN]"));
+        assert!(human_str.contains("HEAD~1"));
+        assert!(human_str.contains(".assertledger/check-evidence"));
+        assert!(human_str.contains("No tests executed."));
+
+        // 4. --neutral remains strictly required even with --dry-run.
+        out.clear();
+        err.clear();
+        let code_missing_neutral = handle_command(
+            "check",
+            &s_args(&[
+                "check",
+                &repo_arg,
+                "--neutral-reason",
+                "reason",
+                "--test",
+                "tests/regression.test.js",
+                "--dry-run",
+            ]),
+            &repo,
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code_missing_neutral, Some(ExitCode::from(4)));
+        assert_eq!(String::from_utf8_lossy(&err).trim(), "MISSING_NEUTRAL");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn verify_human_renderer_and_doctor_json_purity() {
+        let sample_manifest = json!({
+            "decision": {
+                "status": "VERIFIED",
+                "selectedCandidateIds": ["cand-1"],
+                "reasonCodes": []
+            },
+            "candidates": [
+                { "id": "cand-1", "files": [{ "path": "tests/regression.test.js" }] }
+            ],
+            "worlds": [
+                { "id": "reference", "kind": "reference", "required": true },
+                { "id": "target-1", "kind": "target", "required": true },
+                { "id": "neutral-1", "kind": "neutral", "required": true }
+            ],
+            "decisionDigest": "sha256:aaaa",
+            "artifactDigest": "sha256:bbbb"
+        });
+        let plain = render_verify_human(&sample_manifest, false, None);
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("AssertLedger verify  [VERIFIED]"));
+        assert!(plain.contains("cand-1"));
+        assert!(plain.contains("SELECTED"));
+        assert!(plain.contains("sha256:bbbb"));
+        assert!(plain.contains("Tip: run 'assertledger view <manifest.json> --open'"));
+
+        let colored =
+            render_verify_human(&sample_manifest, true, Some(Path::new("out/report.html")));
+        assert!(colored.contains("\x1b[1;32mVERIFIED\x1b[0m"));
+        assert!(colored.contains("Proof Explorer HTML:"));
+
+        // Doctor --json stays 100% pure JSON even when is_tty=true and use_color=true.
+        let repo = temp_cli_dir("doctor-json-purity");
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"sample","type":"module","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("package-lock.json"), "{}\n").unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(
+            repo.join("tests/a.test.js"),
+            "import test from 'node:test';\ntest('ok', () => {});\n",
+        )
+        .unwrap();
+        let mut cache = None;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = handle_command_with_tty(
+            "doctor",
+            &s_args(&["doctor", &repo.to_string_lossy(), "--json"]),
+            &repo,
+            &mut cache,
+            &mut out,
+            &mut err,
+            true,
+            true,
+        );
+        assert_eq!(code, Some(ExitCode::SUCCESS));
+        assert!(err.is_empty());
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains('\x1b'));
+        let parsed: Value = serde_json::from_str(text.trim()).expect("pure doctor json");
+        assert_eq!(parsed["status"], "WOULD_CREATE");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn demo_report_html_validation_and_generation_preserve_json_purity() {
+        let mut cache = None;
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let bad = handle_command(
+            "demo",
+            &s_args(&["demo", "--allow-unsafe-execution", "--report-html"]),
+            Path::new("."),
+            &mut cache,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(bad, Some(ExitCode::from(64)));
+
+        let tmp = temp_cli_dir("demo-report-html");
+        let report_path = tmp.join("demo-report.html");
+        out.clear();
+        err.clear();
+        let code = handle_command_with_tty(
+            "demo",
+            &s_args(&[
+                "demo",
+                "--allow-unsafe-execution",
+                "--json",
+                "--report-html",
+                &report_path.to_string_lossy(),
+            ]),
+            &tmp,
+            &mut cache,
+            &mut out,
+            &mut err,
+            true,
+            true,
+        );
+        assert_eq!(
+            code,
+            Some(ExitCode::SUCCESS),
+            "demo stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(err.is_empty());
+        let stdout_text = String::from_utf8_lossy(&out);
+        assert!(!stdout_text.contains('\x1b'));
+        let parsed: Value = serde_json::from_str(stdout_text.trim()).expect("pure demo json");
+        assert_eq!(parsed["status"], "VERIFIED");
+        assert!(report_path.is_file());
+        let html = fs::read_to_string(&report_path).unwrap();
+        assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>"));
+        assert!(
+            html.contains(parsed["artifactDigest"].as_str().unwrap()),
+            "report HTML should embed the verified manifest digest"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

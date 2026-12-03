@@ -54,6 +54,7 @@ fn is_known_command(name: &str) -> bool {
             | "qualify"
             | "benchmark-acquire"
             | "mcp"
+            | "view"
     )
 }
 

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, feat/rust-anything-migration, feat/rust-100-cutover]
+    branches: [main, feat/rust-anything-migration, feat/rust-100-cutover, feat/v3.1-dx-proof-explorer]
   pull_request:
 
 permissions:
@@ -40,7 +40,7 @@ jobs:
           cargo test --workspace -- --test-threads=2
       - name: Build release binary
         run: cargo build --release --bin assertledger
-      - name: Smoke-test release binary and MCP stdio handshake
+      - name: Smoke-test release binary, Proof Explorer, installers, action.yml, and MCP stdio handshake
         shell: bash
         run: |
           set -euo pipefail
@@ -55,15 +55,23 @@ jobs:
 
           test -f "${BIN}"
 
+          EXPECTED_VERSION="$(awk -F'"' '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ { print $2; exit }
+          ' Cargo.toml)"
+          test -n "${EXPECTED_VERSION}"
+          echo "expected workspace version: ${EXPECTED_VERSION}"
+
           # 1. version
           VERSION_OUT="$("${BIN}" version | tr -d '\r')"
           echo "version: ${VERSION_OUT}"
-          [[ "${VERSION_OUT}" == *"3.0.0"* ]]
+          [[ "${VERSION_OUT}" == *"${EXPECTED_VERSION}"* ]]
 
           # 2. provider
-          "${BIN}" provider | jq -e '
+          "${BIN}" provider | jq --arg ver "${EXPECTED_VERSION}" -e '
             .provider.name == "assertledger"
-            and .provider.version == "3.0.0"
+            and .provider.version == $ver
             and (.manifestDigest | type == "string" and startswith("sha256:"))
           ' > /dev/null
 
@@ -103,13 +111,59 @@ jobs:
             and .decisionSemanticsValid == true
           ' > /dev/null
 
-          # 6. Live MCP stdio read-only handshake (MCP 2026-07-28: server/discover + tools/list)
-          "${PYTHON}" - "${BIN}" <<'PY'
+          # 6. Proof Explorer HTML export (`assertledger view`)
+          REPORT_HTML="${RUNNER_TEMP}/report.html"
+          "${BIN}" view "${MANIFEST_PATH}" --out "${REPORT_HTML}"
+          test -s "${REPORT_HTML}"
+          ARTIFACT_DIGEST="$(jq -r '.artifactDigest' "${MANIFEST_PATH}")"
+          test -n "${ARTIFACT_DIGEST}"
+          grep -Fq "${ARTIFACT_DIGEST}" "${REPORT_HTML}"
+          echo "Proof Explorer HTML smoke check passed (${REPORT_HTML})."
+
+          # 7. Universal MCP connector dry-run (`connect --client mcp-json`)
+          CONNECT_OUT="$("${BIN}" connect . --client mcp-json)"
+          [[ "${CONNECT_OUT}" == *".mcp.json"* ]]
+          echo "connect --client mcp-json dry-run smoke check passed."
+
+          # 8. Installer & action.yml sanity checks
+          bash -n site/install.sh
+          if [[ "${RUNNER_OS}" == "Windows" ]] && command -v pwsh > /dev/null 2>&1; then
+            pwsh -NoProfile -Command '
+              $tokens = $null; $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile("site/install.ps1", [ref]$tokens, [ref]$errors)
+              if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+            '
+          fi
+
+          if command -v ruby > /dev/null 2>&1; then
+            ruby -ryaml -e '
+              doc = YAML.safe_load(File.read("action.yml"))
+              raise "invalid action.yml" unless doc.is_a?(Hash) && doc["name"] && doc["inputs"] && doc["outputs"] && doc.dig("runs", "using") == "composite"
+            '
+          else
+            "${PYTHON}" - <<'PY'
+          import pathlib
+          text = pathlib.Path("action.yml").read_text(encoding="utf-8")
+          try:
+              import yaml
+              doc = yaml.safe_load(text)
+              assert isinstance(doc, dict) and doc.get("name") and doc.get("inputs") and doc.get("outputs")
+              assert doc.get("runs", {}).get("using") == "composite"
+          except ImportError:
+              for key in ("name:", "inputs:", "outputs:", "runs:", 'using: "composite"'):
+                  assert key in text, f"missing {key} in action.yml"
+          PY
+          fi
+          echo "Installer and action.yml sanity checks passed."
+
+          # 9. Live MCP stdio read-only handshake (MCP 2026-07-28: server/discover + tools/list)
+          "${PYTHON}" - "${BIN}" "${EXPECTED_VERSION}" <<'PY'
           import json
           import subprocess
           import sys
 
           binary = sys.argv[1]
+          expected_version = sys.argv[2]
           meta = {
               "io.modelcontextprotocol/protocolVersion": "2026-07-28",
               "io.modelcontextprotocol/clientInfo": {
@@ -152,7 +206,7 @@ jobs:
               assert "2026-07-28" in result["supportedVersions"], f"missing 2026-07-28: {result}"
               server_info = result["_meta"]["io.modelcontextprotocol/serverInfo"]
               assert server_info["name"] == "assertledger", f"unexpected serverInfo: {server_info}"
-              assert server_info["version"] == "3.0.0", f"unexpected server version: {server_info}"
+              assert server_info["version"] == expected_version, f"unexpected server version: {server_info}"
 
               proc.stdin.write(json.dumps(list_req) + "\n")
               proc.stdin.flush()

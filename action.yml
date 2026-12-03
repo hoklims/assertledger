@@ -1,0 +1,415 @@
+name: "Setup & Run AssertLedger"
+description: "Install SHA-256-verified AssertLedger CLI binaries and optionally run doctor, demo, verify, or replay with Proof Explorer HTML and GitHub Job Summary."
+author: "AssertLedger"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  version:
+    description: "AssertLedger release tag to install (e.g. 'v3.1.0' or 'latest')."
+    required: false
+    default: "latest"
+  command:
+    description: "Optional AssertLedger subcommand to run ('', 'doctor', 'demo', 'verify', 'replay'). Leave empty for install-only mode."
+    required: false
+    default: ""
+  repository:
+    description: "Repository directory path (used by 'doctor')."
+    required: false
+    default: "."
+  request:
+    description: "Path to a verification request JSON file (required when command is 'verify')."
+    required: false
+    default: ""
+  manifest:
+    description: "Path to an evidence manifest JSON file (required when command is 'replay')."
+    required: false
+    default: ""
+  allow-unsafe-execution:
+    description: "Explicitly opt in to trusted-local execution (--allow-unsafe-execution). Never enabled by default."
+    required: false
+    default: "false"
+  report-html:
+    description: "Optional output path for a standalone Proof Explorer HTML report (e.g. 'assertledger-report.html')."
+    required: false
+    default: ""
+  summary:
+    description: "Append a Markdown verdict & digest summary table to $GITHUB_STEP_SUMMARY ('true' or 'false')."
+    required: false
+    default: "true"
+
+outputs:
+  binary:
+    description: "Absolute path to the installed assertledger executable."
+    value: ${{ steps.setup.outputs.binary }}
+  version:
+    description: "Installed AssertLedger version string."
+    value: ${{ steps.setup.outputs.version }}
+  verdict:
+    description: "Result verdict/status from the executed command (empty in install-only mode)."
+    value: ${{ steps.run.outputs.verdict }}
+  manifest-path:
+    description: "Path to the evidence manifest JSON file (for 'verify' and 'replay')."
+    value: ${{ steps.run.outputs.manifest-path }}
+  report-html:
+    description: "Path to the generated Proof Explorer HTML report, if requested."
+    value: ${{ steps.run.outputs.report-html }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup AssertLedger binary
+      id: setup
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        REPO="hoklims/assertledger"
+
+        case "${RUNNER_OS}" in
+          Linux)
+            case "${RUNNER_ARCH}" in
+              X64)   TARGET="x86_64-unknown-linux-gnu" ;;
+              ARM64) TARGET="aarch64-unknown-linux-gnu" ;;
+              *)
+                echo "::error::Unsupported Linux runner architecture: ${RUNNER_ARCH}"
+                exit 1
+                ;;
+            esac
+            ARCHIVE_EXT="tar.gz"
+            BIN_EXT=""
+            ;;
+          macOS)
+            case "${RUNNER_ARCH}" in
+              ARM64) TARGET="aarch64-apple-darwin" ;;
+              *)
+                echo "::error::Unsupported macOS runner architecture: ${RUNNER_ARCH} (AssertLedger ships prebuilt Apple Silicon arm64 binaries)"
+                exit 1
+                ;;
+            esac
+            ARCHIVE_EXT="tar.gz"
+            BIN_EXT=""
+            ;;
+          Windows)
+            case "${RUNNER_ARCH}" in
+              X64) TARGET="x86_64-pc-windows-msvc" ;;
+              *)
+                echo "::error::Unsupported Windows runner architecture: ${RUNNER_ARCH}"
+                exit 1
+                ;;
+            esac
+            ARCHIVE_EXT="zip"
+            BIN_EXT=".exe"
+            ;;
+          *)
+            echo "::error::Unsupported runner OS: ${RUNNER_OS}"
+            exit 1
+            ;;
+        esac
+
+        REQUESTED="${INPUT_VERSION:-latest}"
+        if [[ -z "${REQUESTED}" || "${REQUESTED}" == "latest" ]]; then
+          API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+          AUTH_ARGS=()
+          if [[ -n "${GH_TOKEN:-}" ]]; then
+            AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+          RELEASE_JSON="$(curl -fsSL "${AUTH_ARGS[@]}" -H "Accept: application/vnd.github+json" "${API_URL}")"
+          if command -v jq >/dev/null 2>&1; then
+            TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name // empty')"
+          else
+            TAG="$(printf '%s' "${RELEASE_JSON}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          fi
+          if [[ -z "${TAG}" ]]; then
+            echo "::error::Failed to resolve latest AssertLedger release tag from ${API_URL}"
+            exit 1
+          fi
+        elif [[ "${REQUESTED}" == v* ]]; then
+          TAG="${REQUESTED}"
+        else
+          TAG="v${REQUESTED}"
+        fi
+
+        TOOL_BASE="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP:-/tmp}}"
+        INSTALL_DIR="${TOOL_BASE}/assertledger/${TAG}/${TARGET}"
+        BIN_PATH="${INSTALL_DIR}/assertledger${BIN_EXT}"
+
+        if [[ ! -f "${BIN_PATH}" ]]; then
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+
+          ARCHIVE_BASE="assertledger-${TAG}-${TARGET}"
+          ARCHIVE_NAME="${ARCHIVE_BASE}.${ARCHIVE_EXT}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+
+          echo "Downloading ${ARCHIVE_NAME} and SHA256SUMS.txt..."
+          curl -fsSL -o "${TMP_DIR}/${ARCHIVE_NAME}" "${BASE_URL}/${ARCHIVE_NAME}"
+          curl -fsSL -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+
+          EXPECTED_SHA="$(awk -v name="${ARCHIVE_NAME}" '
+            {
+              f = $2
+              sub(/^\*/, "", f)
+              if (f == name) {
+                print tolower($1)
+                exit
+              }
+            }
+          ' "${TMP_DIR}/SHA256SUMS.txt")"
+
+          if [[ -z "${EXPECTED_SHA}" ]]; then
+            echo "::error::Checksum entry for ${ARCHIVE_NAME} missing from SHA256SUMS.txt"
+            exit 1
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{print tolower($1)}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE_NAME}" | awk '{print tolower($1)}')"
+          else
+            echo "::error::Neither sha256sum nor shasum is available for mandatory SHA-256 verification"
+            exit 1
+          fi
+
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "::error::SHA-256 verification failed for ${ARCHIVE_NAME} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+            exit 1
+          fi
+          echo "Verified SHA-256 (${ARCHIVE_NAME}): ${ACTUAL_SHA}"
+
+          EXTRACT_DIR="${TMP_DIR}/extract"
+          mkdir -p "${EXTRACT_DIR}" "${INSTALL_DIR}"
+
+          if [[ "${ARCHIVE_EXT}" == "tar.gz" ]]; then
+            tar -xzf "${TMP_DIR}/${ARCHIVE_NAME}" -C "${EXTRACT_DIR}"
+          else
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -qo "${TMP_DIR}/${ARCHIVE_NAME}" -d "${EXTRACT_DIR}"
+            else
+              pwsh -NoProfile -Command "Expand-Archive -Path '${TMP_DIR}/${ARCHIVE_NAME}' -DestinationPath '${EXTRACT_DIR}' -Force"
+            fi
+          fi
+
+          if [[ -f "${EXTRACT_DIR}/${ARCHIVE_BASE}/assertledger${BIN_EXT}" ]]; then
+            SRC_DIR="${EXTRACT_DIR}/${ARCHIVE_BASE}"
+          elif [[ -f "${EXTRACT_DIR}/assertledger${BIN_EXT}" ]]; then
+            SRC_DIR="${EXTRACT_DIR}"
+          else
+            echo "::error::Archive ${ARCHIVE_NAME} did not contain assertledger${BIN_EXT}"
+            exit 1
+          fi
+
+          cp "${SRC_DIR}/assertledger${BIN_EXT}" "${BIN_PATH}"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            if [[ -f "${SRC_DIR}/testforge.exe" ]]; then
+              cp "${SRC_DIR}/testforge.exe" "${INSTALL_DIR}/testforge.exe"
+            else
+              cp "${BIN_PATH}" "${INSTALL_DIR}/testforge.exe"
+            fi
+          else
+            chmod 755 "${BIN_PATH}"
+            ln -sf "assertledger" "${INSTALL_DIR}/testforge"
+          fi
+        fi
+
+        echo "${INSTALL_DIR}" >> "${GITHUB_PATH}"
+
+        VERSION_OUT="$("${BIN_PATH}" version | tr -d '\r')"
+        INSTALLED_VER="$(printf '%s' "${VERSION_OUT}" | awk '{print $NF}')"
+        echo "AssertLedger ready: ${VERSION_OUT}"
+
+        {
+          echo "binary=${BIN_PATH}"
+          echo "version=${INSTALLED_VER}"
+        } >> "${GITHUB_OUTPUT}"
+
+    - name: Run AssertLedger command
+      id: run
+      if: inputs.command != ''
+      shell: bash
+      env:
+        ASSERTLEDGER_BIN: ${{ steps.setup.outputs.binary }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_REQUEST: ${{ inputs.request }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_ALLOW_UNSAFE: ${{ inputs.allow-unsafe-execution }}
+        INPUT_REPORT_HTML: ${{ inputs.report-html }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+      run: |
+        set -euo pipefail
+
+        VERDICT=""
+        MANIFEST_PATH=""
+        REPORT_OUT=""
+        OUTPUT_FILE="${RUNNER_TEMP}/assertledger-output.json"
+        CMD=()
+
+        case "${INPUT_COMMAND}" in
+          doctor)
+            CMD=("${ASSERTLEDGER_BIN}" "doctor" "${INPUT_REPOSITORY}" "--json")
+            ;;
+          demo)
+            CMD=("${ASSERTLEDGER_BIN}" "demo" "--json")
+            if [[ "${INPUT_ALLOW_UNSAFE}" == "true" ]]; then
+              CMD+=("--allow-unsafe-execution")
+            fi
+            if [[ -n "${INPUT_REPORT_HTML}" ]]; then
+              CMD+=("--report-html" "${INPUT_REPORT_HTML}")
+            fi
+            ;;
+          verify)
+            if [[ -z "${INPUT_REQUEST}" ]]; then
+              echo "::error::Input 'request' is required when command is 'verify'."
+              exit 1
+            fi
+            CMD=("${ASSERTLEDGER_BIN}" "verify" "${INPUT_REQUEST}" "--json")
+            if [[ "${INPUT_ALLOW_UNSAFE}" == "true" ]]; then
+              CMD+=("--allow-unsafe-execution")
+            fi
+            MANIFEST_PATH="${RUNNER_TEMP}/assertledger-manifest.json"
+            ;;
+          replay)
+            if [[ -z "${INPUT_MANIFEST}" ]]; then
+              echo "::error::Input 'manifest' is required when command is 'replay'."
+              exit 1
+            fi
+            CMD=("${ASSERTLEDGER_BIN}" "replay" "${INPUT_MANIFEST}" "--json")
+            MANIFEST_PATH="${INPUT_MANIFEST}"
+            ;;
+          *)
+            echo "::error::Unsupported command '${INPUT_COMMAND}'. Expected one of: doctor, demo, verify, replay."
+            exit 1
+            ;;
+        esac
+
+        CMD_EXIT=0
+        "${CMD[@]}" > "${OUTPUT_FILE}" || CMD_EXIT=$?
+
+        if [[ "${INPUT_COMMAND}" == "verify" ]]; then
+          cp "${OUTPUT_FILE}" "${MANIFEST_PATH}"
+        fi
+
+        if command -v jq >/dev/null 2>&1 && jq -e . "${OUTPUT_FILE}" >/dev/null 2>&1; then
+          case "${INPUT_COMMAND}" in
+            doctor|demo)
+              VERDICT="$(jq -r '.status // empty' "${OUTPUT_FILE}")"
+              ;;
+            verify)
+              VERDICT="$(jq -r '.decision.status // .status // empty' "${OUTPUT_FILE}")"
+              ;;
+            replay)
+              VERDICT="$(jq -r 'if .valid == true then "VALID" elif .valid == false then "INVALID" else (.status // empty) end' "${OUTPUT_FILE}")"
+              ;;
+          esac
+        fi
+
+        if [[ -n "${INPUT_REPORT_HTML}" ]]; then
+          if [[ "${INPUT_COMMAND}" == "demo" ]]; then
+            if [[ -f "${INPUT_REPORT_HTML}" ]]; then
+              REPORT_OUT="${INPUT_REPORT_HTML}"
+            fi
+          elif [[ -n "${MANIFEST_PATH}" && -f "${MANIFEST_PATH}" ]]; then
+            if command -v jq >/dev/null 2>&1 && jq -e '.decision != null' "${MANIFEST_PATH}" >/dev/null 2>&1; then
+              "${ASSERTLEDGER_BIN}" view "${MANIFEST_PATH}" --out "${INPUT_REPORT_HTML}"
+              REPORT_OUT="${INPUT_REPORT_HTML}"
+            fi
+          fi
+        fi
+
+        {
+          echo "verdict=${VERDICT}"
+          echo "manifest-path=${MANIFEST_PATH}"
+          echo "report-html=${REPORT_OUT}"
+        } >> "${GITHUB_OUTPUT}"
+
+        if [[ "${INPUT_SUMMARY}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+          case "${VERDICT}" in
+            VERIFIED|VALID|READY) BADGE="PASS — \`${VERDICT}\`" ;;
+            REJECTED|INVALID|REFUSED|ENGINE_ERROR) BADGE="FAIL — \`${VERDICT}\`" ;;
+            *) BADGE="STATUS — \`${VERDICT:-EXIT_${CMD_EXIT}}\`" ;;
+          esac
+
+          {
+            echo "## AssertLedger (\`${INPUT_COMMAND}\`) — ${BADGE}"
+            echo ""
+
+            if command -v jq >/dev/null 2>&1 && jq -e . "${OUTPUT_FILE}" >/dev/null 2>&1; then
+              if [[ -n "${MANIFEST_PATH}" && -f "${MANIFEST_PATH}" ]] && jq -e '.worlds != null and .candidates != null' "${MANIFEST_PATH}" >/dev/null 2>&1; then
+                DECISION_DIGEST="$(jq -r '.decisionDigest // "n/a"' "${MANIFEST_PATH}")"
+                ARTIFACT_DIGEST="$(jq -r '.artifactDigest // "n/a"' "${MANIFEST_PATH}")"
+                SCHEMA_VER="$(jq -r '.schemaVersion // "n/a"' "${MANIFEST_PATH}")"
+                echo "| Field | Value |"
+                echo "| --- | --- |"
+                echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                echo "| Schema | \`${SCHEMA_VER}\` |"
+                echo "| \`decisionDigest\` | \`${DECISION_DIGEST}\` |"
+                echo "| \`artifactDigest\` | \`${ARTIFACT_DIGEST}\` |"
+                if [[ -n "${REPORT_OUT}" ]]; then
+                  echo "| Proof Explorer HTML | \`${REPORT_OUT}\` |"
+                fi
+                echo ""
+
+                echo "### Worlds"
+                echo ""
+                echo "| World | Kind | Required | Weight |"
+                echo "| --- | --- | --- | --- |"
+                jq -r '.worlds[] | "| `\(.id)` | `\(.kind)` | `\(.required)` | `\(.weight)` |"' "${MANIFEST_PATH}"
+                echo ""
+
+                echo "### Candidates"
+                echo ""
+                echo "| Candidate | Selected | Killed Targets | Reason Codes |"
+                echo "| --- | --- | --- | --- |"
+                jq -r '
+                  (.decision.selectedCandidateIds // []) as $sel |
+                  .candidates[] |
+                  .id as $id |
+                  "| `\($id)` | `\(if ($sel | index($id)) != null then "yes" else "no" end)` | `\((.killedTargetIds // []) | join(", "))` | `\((.reasonCodes // []) | join(", "))` |"
+                ' "${MANIFEST_PATH}"
+                echo ""
+              else
+                DECISION_DIGEST="$(jq -r '.decisionDigest // "n/a"' "${OUTPUT_FILE}")"
+                ARTIFACT_DIGEST="$(jq -r '.artifactDigest // "n/a"' "${OUTPUT_FILE}")"
+                SELECTED="$(jq -r '(.selectedCandidateIds // []) | join(", ")' "${OUTPUT_FILE}")"
+                REASONS="$(jq -r '(.reasonCodes // []) | join(", ")' "${OUTPUT_FILE}")"
+                echo "| Field | Value |"
+                echo "| --- | --- |"
+                echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                if [[ -n "${SELECTED}" ]]; then
+                  echo "| Selected Candidates | \`${SELECTED}\` |"
+                fi
+                if [[ -n "${REASONS}" ]]; then
+                  echo "| Reason Codes | \`${REASONS}\` |"
+                fi
+                echo "| \`decisionDigest\` | \`${DECISION_DIGEST}\` |"
+                echo "| \`artifactDigest\` | \`${ARTIFACT_DIGEST}\` |"
+                if [[ -n "${REPORT_OUT}" ]]; then
+                  echo "| Proof Explorer HTML | \`${REPORT_OUT}\` |"
+                fi
+                echo ""
+              fi
+
+              if [[ "${INPUT_COMMAND}" == "replay" ]]; then
+                echo "### Replay Integrity Rails"
+                echo ""
+                echo "| Rail | Status |"
+                echo "| --- | --- |"
+                jq -r '
+                  "| Schema valid | `\(if .schemaValid then "PASS" else "FAIL" end)` |",
+                  "| Decision digest | `\(if .decisionDigestValid then "PASS" else "FAIL" end)` |",
+                  "| Artifact digest | `\(if .artifactDigestValid then "PASS" else "FAIL" end)` |",
+                  "| Decision semantics | `\(if .decisionSemanticsValid then "PASS" else "FAIL" end)` |"
+                ' "${OUTPUT_FILE}"
+                echo ""
+              fi
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        cat "${OUTPUT_FILE}"
+        exit "${CMD_EXIT}"
