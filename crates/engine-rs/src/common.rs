@@ -34,6 +34,28 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(bytes))
 }
 
+/// Stream-hash a file from disk into `sha256:<64-hex>` using a fixed 16 KiB buffer.
+pub fn sha256_file_streaming(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(71);
+    out.push_str("sha256:");
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
 /// Compute `sha256:<64-hex>` of a UTF-8 string.
 pub fn sha256_str(input: &str) -> String {
     sha256_bytes(input.as_bytes())

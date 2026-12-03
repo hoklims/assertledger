@@ -270,6 +270,16 @@ pub fn translate_reason_code(code: &str, lang: Lang) -> String {
         ("CONFIG_CONFLICT", Lang::Fr) => Some("conflit avec assertledger.config.json existant"),
         ("CONFIG_CONFLICT", Lang::En) => Some("conflict with existing assertledger.config.json"),
 
+        ("LOCK_INVALID", Lang::Fr) => Some("fichier assertledger.lock.json invalide"),
+        ("LOCK_INVALID", Lang::En) => Some("invalid assertledger.lock.json lockfile"),
+
+        ("LOCK_CONFIG_MISMATCH", Lang::Fr) => {
+            Some("assertledger.lock.json ne correspond plus a assertledger.config.json")
+        }
+        ("LOCK_CONFIG_MISMATCH", Lang::En) => {
+            Some("assertledger.lock.json does not match assertledger.config.json")
+        }
+
         ("TEST_COMMAND_REQUIRED", Lang::Fr) => Some("commande de test requise"),
         ("TEST_COMMAND_REQUIRED", Lang::En) => Some("test command required"),
 
@@ -570,7 +580,18 @@ pub fn render_replay_brief(
 }
 
 /// Renders `assertledger doctor --brief` (static repository check).
+#[allow(dead_code)]
 pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
+    render_doctor_static_brief_with_diff(result, &[], None, lang)
+}
+
+/// Renders `assertledger doctor --brief` with optional configuration diff lines.
+pub fn render_doctor_static_brief_with_diff(
+    result: &Value,
+    config_diff: &[String],
+    suggested_update_cmd: Option<&str>,
+    lang: Lang,
+) -> String {
     let status = result
         .get("status")
         .and_then(Value::as_str)
@@ -607,7 +628,7 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
         }
     }
 
-    let mut lines = Vec::with_capacity(4);
+    let mut lines = Vec::with_capacity(5);
     if is_ok {
         lines.push(match lang {
             Lang::Fr => format!("{} Depot pret pour AssertLedger", lang.ok_tag()),
@@ -636,6 +657,29 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
         });
     }
 
+    let config_issue = reason_codes.iter().any(|c| {
+        matches!(
+            *c,
+            "CONFIG_CONFLICT" | "LOCK_INVALID" | "LOCK_CONFIG_MISMATCH"
+        )
+    });
+
+    if !is_ok && config_issue && !config_diff.is_empty() {
+        let summary = if config_diff.len() <= 2 {
+            config_diff.join(" ; ")
+        } else {
+            format!(
+                "{} (+{})",
+                config_diff[..2].join(" ; "),
+                config_diff.len() - 2
+            )
+        };
+        lines.push(match lang {
+            Lang::Fr => format!("Ecart : {summary}"),
+            Lang::En => format!("Diff: {summary}"),
+        });
+    }
+
     let pm_issue = reason_codes.iter().any(|c| {
         matches!(
             *c,
@@ -654,34 +698,42 @@ pub fn render_doctor_static_brief(result: &Value, lang: Lang) -> String {
         )
     });
 
-    lines.push(match (is_ok, pm_issue, fw_issue, lang) {
-        (true, _, _, Lang::Fr) => {
+    let update_cmd = suggested_update_cmd.unwrap_or("assertledger init . --update");
+
+    lines.push(match (is_ok, config_issue, pm_issue, fw_issue, lang) {
+        (true, _, _, _, Lang::Fr) => {
             "Action : lancez 'assertledger start --lang fr' ou 'assertledger plug . --dry-run'."
                 .to_string()
         }
-        (true, _, _, Lang::En) => {
+        (true, _, _, _, Lang::En) => {
             "Next: run 'assertledger start --lang en' or 'assertledger plug . --dry-run'."
                 .to_string()
         }
-        (false, true, _, Lang::Fr) => {
+        (false, true, _, _, Lang::Fr) => format!(
+            "Action : lancez '{update_cmd}' (ou 'assertledger doctor . --lang fr' en mode interactif)."
+        ),
+        (false, true, _, _, Lang::En) => format!(
+            "Next: run '{update_cmd}' (or 'assertledger doctor .' interactively)."
+        ),
+        (false, false, true, _, Lang::Fr) => {
             "Action : precisez le gestionnaire avec '--package-manager <bun|npm|pnpm|yarn|uv|poetry|pip>'."
                 .to_string()
         }
-        (false, true, _, Lang::En) => {
+        (false, false, true, _, Lang::En) => {
             "Next: specify the package manager with '--package-manager <bun|npm|pnpm|yarn|uv|poetry|pip>'."
                 .to_string()
         }
-        (false, false, true, Lang::Fr) => {
+        (false, false, false, true, Lang::Fr) => {
             "Action : indiquez votre framework avec '--framework' ou '--test-command-json'."
                 .to_string()
         }
-        (false, false, true, Lang::En) => {
+        (false, false, false, true, Lang::En) => {
             "Next: specify your framework with '--framework' or '--test-command-json'.".to_string()
         }
-        (false, false, false, Lang::Fr) => {
+        (false, false, false, false, Lang::Fr) => {
             "Action : lancez 'assertledger doctor .' pour le detail complet.".to_string()
         }
-        (false, false, false, Lang::En) => {
+        (false, false, false, false, Lang::En) => {
             "Next: run 'assertledger doctor .' for full diagnostic details.".to_string()
         }
     });
