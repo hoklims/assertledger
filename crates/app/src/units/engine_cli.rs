@@ -573,6 +573,7 @@ const INIT_FRAMEWORKS: &[&str] = &["node:test", "vitest", "jest", "bun:test", "p
 struct CliInitOptions {
     dry_run: bool,
     update: bool,
+    max_test_source_bytes: Option<u64>,
     exclude: Option<Vec<String>>,
     framework: Option<String>,
     package_manager: Option<String>,
@@ -877,7 +878,14 @@ fn is_ci_or_non_interactive_env() -> bool {
 fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
     let file = fs::File::open(path)?;
     let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes}-byte inspection limit"),
+        ));
+    }
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -992,19 +1000,19 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
 
     // Preserve an operator-supplied `--test-command-json` ONLY when:
     // 1. Explicitly recorded in `.assertledger/init-state.json` for this exact configDigest
-    //    (survives unrelated `package.json` edits such as version bumps), OR
-    // 2. Legacy fallback (no state file): `package.json` evidence digest is byte-for-byte
-    //    unchanged AND recorded `testCommand` differs from `package.json`'s `scripts.test`
+    //    (works independently of `assertledger.lock.json`, so repairing a missing/invalid lock
+    //    or bumping `package.json` never clobbers the custom command), OR
+    // 2. Legacy fallback (no state file): `lock_matches_config` AND `package.json` evidence
+    //    digest is byte-for-byte unchanged AND recorded `testCommand` differs from `scripts.test`
     //    (proving the command did not come from `scripts.test`).
     // If `scripts.test` changed on a non-override repository, neither condition holds, so
     // the new `scripts.test` is detected cleanly instead of preserving a stale command.
-    if lock_matches_config
-        && let Some(ref digest_str) = cfg_digest
+    if let Some(ref digest_str) = cfg_digest
         && let Some(cfg_cmd) = cfg_obj.get("testCommand")
         && let Some(parsed_cfg_cmd) = safe_init_command(cfg_cmd)
     {
         let explicitly_recorded = read_explicit_test_command_marker(root, digest_str);
-        let legacy_unchanged_override = if explicitly_recorded {
+        let legacy_unchanged_override = if explicitly_recorded || !lock_matches_config {
             false
         } else {
             let pkg_evidence_unchanged = lock_val
@@ -1051,6 +1059,7 @@ pub(crate) fn check_existing_config_status(
     }
     let root_str = root.to_string_lossy().into_owned();
     let (mut opts, custom_test_cmd_placeholder) = recover_operator_init_options(root);
+    opts.max_test_source_bytes = Some(MAX_INIT_TEST_SOURCE_BYTES);
     let mut diff = Vec::new();
     let Ok((mut result, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) else {
         return None;
@@ -1542,8 +1551,17 @@ fn initialize_repository_cli(
                     Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
                 );
                 if is_js {
-                    let text = match read_bounded_utf8(&full_path, MAX_INIT_TEST_SOURCE_BYTES) {
+                    let read_res = match options.max_test_source_bytes {
+                        Some(limit) => read_bounded_utf8(&full_path, limit),
+                        None => {
+                            fs::read(&full_path).map(|b| String::from_utf8_lossy(&b).into_owned())
+                        }
+                    };
+                    let text = match read_res {
                         Ok(t) => t,
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            return Err(format!("{file}: {e}"));
+                        }
                         Err(_) if options.dry_run => {
                             unreadable_evidence.insert(file.clone());
                             continue;
@@ -4327,6 +4345,7 @@ fn handle_command_with_tty(
             let mut opts = CliInitOptions {
                 dry_run: true,
                 update: false,
+                max_test_source_bytes: None,
                 exclude: if exclude.is_empty() {
                     None
                 } else {
@@ -4908,6 +4927,7 @@ fn handle_command_with_tty(
             let mut opts = CliInitOptions {
                 dry_run: has_flag("--dry-run"),
                 update: has_flag("--update"),
+                max_test_source_bytes: None,
                 exclude: if exclude.is_empty() {
                     None
                 } else {
@@ -6539,6 +6559,26 @@ mod tests {
         assert!(
             cli_updated_cfg.contains("--bail") && cli_updated_cfg.contains("tests/four.test.ts"),
             "CLI init --update must preserve recorded testCommand AND add new test file: {cli_updated_cfg}"
+        );
+
+        // Even if assertledger.lock.json is deleted or corrupted, marker-verified custom testCommand
+        // is still preserved when repairing via `init --update`!
+        fs::write(repo.join(INIT_LOCK_FILE), "{ broken lock").unwrap();
+        init_out.clear();
+        init_err.clear();
+        let repair_code = handle_command(
+            "init",
+            &s_args(&["init", &root_str, "--update"]),
+            &repo,
+            &mut init_cache,
+            &mut init_out,
+            &mut init_err,
+        );
+        assert_eq!(repair_code, Some(ExitCode::SUCCESS));
+        let repaired_cfg = fs::read_to_string(repo.join(INIT_CONFIG_FILE)).unwrap();
+        assert!(
+            repaired_cfg.contains("--bail"),
+            "repairing invalid lock must preserve marker-verified custom testCommand: {repaired_cfg}"
         );
 
         // 5b. Lockfile-less repository initialized with `--package-manager npm` must NOT be reported as Absent!
