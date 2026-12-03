@@ -458,7 +458,7 @@ fn count_pending_plug_changes(plug: &PlugResult) -> usize {
 }
 
 /// Shell-safe argument quoting that preserves `$`, backticks, whitespace, and backslashes
-/// across POSIX shells and PowerShell without triggering variable expansion.
+/// across PowerShell (on Windows) and POSIX shells (on Unix) without triggering variable expansion.
 fn quote_cli_arg(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
@@ -469,6 +469,9 @@ fn quote_cli_arg(value: &str) -> String {
     if safe_bare {
         value.to_string()
     } else {
+        #[cfg(windows)]
+        let escaped = value.replace('\'', "''");
+        #[cfg(not(windows))]
         let escaped = value.replace('\'', "'\\''");
         format!("'{escaped}'")
     }
@@ -646,13 +649,17 @@ fn build_recommended_actions(
     actions
 }
 
-fn world_id_by_kind<'a>(manifest: &'a Value, kind: &str) -> Option<&'a str> {
+fn world_ids_by_kind<'a>(manifest: &'a Value, kind: &str) -> Vec<&'a str> {
     manifest
         .get("worlds")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|w| w.get("kind").and_then(Value::as_str) == Some(kind))
-        .and_then(|w| w.get("id").and_then(Value::as_str))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|w| w.get("kind").and_then(Value::as_str) == Some(kind))
+                .filter_map(|w| w.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn is_operational_error_outcome(outcome: &str) -> bool {
@@ -729,6 +736,56 @@ fn candidate_world_outcome<'a>(
     Some(first_outcome)
 }
 
+fn candidate_worlds_outcome<'a>(
+    manifest: &'a Value,
+    cand_id: &str,
+    world_ids: &[&str],
+    is_target: bool,
+) -> Option<&'a str> {
+    if world_ids.is_empty() {
+        return None;
+    }
+    let outcomes: Vec<Option<&'a str>> = world_ids
+        .iter()
+        .map(|wid| candidate_world_outcome(manifest, cand_id, Some(wid), is_target))
+        .collect();
+
+    // Operational or inconclusive failure in ANY world takes precedence over every other world.
+    for out in outcomes.iter().flatten() {
+        if is_operational_error_outcome(out) {
+            return Some(out);
+        }
+    }
+    if outcomes
+        .iter()
+        .any(|o| matches!(o, None | Some("INCOMPLETE")))
+    {
+        return Some("INCOMPLETE");
+    }
+    if outcomes.contains(&Some("UNSTABLE")) {
+        return Some("UNSTABLE");
+    }
+    if is_target {
+        if outcomes.contains(&Some("UNATTRIBUTED")) {
+            return Some("UNATTRIBUTED");
+        }
+        if outcomes.contains(&Some("PASS")) {
+            return Some("PASS");
+        }
+        if outcomes.iter().all(|o| *o == Some("ASSERTION_FAILURE")) {
+            return Some("ASSERTION_FAILURE");
+        }
+    } else {
+        if outcomes.contains(&Some("ASSERTION_FAILURE")) {
+            return Some("ASSERTION_FAILURE");
+        }
+        if outcomes.iter().all(|o| *o == Some("PASS")) {
+            return Some("PASS");
+        }
+    }
+    outcomes.into_iter().flatten().next()
+}
+
 fn render_world_cell(outcome: Option<&str>, is_target: bool, lang: Lang, style: Style) -> String {
     match (outcome, is_target, lang) {
         (Some("PASS"), false, _) => style.bold_green("■ PASS"),
@@ -785,9 +842,9 @@ fn render_three_worlds_matrix(manifest: &Value, lang: Lang, style: Style) -> Vec
         return Vec::new();
     }
 
-    let ref_id = world_id_by_kind(manifest, "REFERENCE");
-    let target_id = world_id_by_kind(manifest, "TARGET");
-    let neutral_id = world_id_by_kind(manifest, "NEUTRAL");
+    let ref_ids = world_ids_by_kind(manifest, "REFERENCE");
+    let target_ids = world_ids_by_kind(manifest, "TARGET");
+    let neutral_ids = world_ids_by_kind(manifest, "NEUTRAL");
     let selected: Vec<String> = manifest
         .get("decision")
         .and_then(|d| d.get("selectedCandidateIds"))
@@ -814,19 +871,19 @@ fn render_three_worlds_matrix(manifest: &Value, lang: Lang, style: Style) -> Vec
             .to_string();
         let status = cand.get("status").and_then(Value::as_str).unwrap_or("");
         let ref_cell = render_world_cell(
-            candidate_world_outcome(manifest, &id, ref_id, false),
+            candidate_worlds_outcome(manifest, &id, &ref_ids, false),
             false,
             lang,
             style,
         );
         let tgt_cell = render_world_cell(
-            candidate_world_outcome(manifest, &id, target_id, true),
+            candidate_worlds_outcome(manifest, &id, &target_ids, true),
             true,
             lang,
             style,
         );
         let neu_cell = render_world_cell(
-            candidate_world_outcome(manifest, &id, neutral_id, false),
+            candidate_worlds_outcome(manifest, &id, &neutral_ids, false),
             false,
             lang,
             style,
@@ -1921,6 +1978,12 @@ mod tests {
         assert_eq!(quote_cli_arg("my project"), "'my project'");
         assert_eq!(quote_cli_arg("/tmp/project-$USER"), "'/tmp/project-$USER'");
         assert_eq!(quote_cli_arg("a`id`b"), "'a`id`b'");
+        #[cfg(windows)]
+        assert_eq!(
+            quote_cli_arg(r"C:\Users\O'Brien\project"),
+            r"'C:\Users\O''Brien\project'"
+        );
+        #[cfg(not(windows))]
         assert_eq!(quote_cli_arg("it's"), "'it'\\''s'");
     }
 
@@ -2016,6 +2079,30 @@ mod tests {
         });
         assert_eq!(
             candidate_world_outcome(&valid_kill, "c1", Some("w-bug"), true),
+            Some("ASSERTION_FAILURE")
+        );
+
+        let multi_world = json!({
+            "policy": { "requiredAttempts": 1 },
+            "worlds": [
+                { "id": "t1", "kind": "TARGET" },
+                { "id": "t2", "kind": "TARGET" },
+                { "id": "n1", "kind": "NEUTRAL" },
+                { "id": "n2", "kind": "NEUTRAL" }
+            ],
+            "observations": [
+                { "candidateId": "c1", "worldId": "t1", "outcome": "ASSERTION_FAILURE", "attributed": true },
+                { "candidateId": "c1", "worldId": "t2", "outcome": "TIMEOUT", "attributed": false },
+                { "candidateId": "c1", "worldId": "n1", "outcome": "PASS", "attributed": true },
+                { "candidateId": "c1", "worldId": "n2", "outcome": "ASSERTION_FAILURE", "attributed": true }
+            ]
+        });
+        assert_eq!(
+            candidate_worlds_outcome(&multi_world, "c1", &["t1", "t2"], true),
+            Some("TIMEOUT")
+        );
+        assert_eq!(
+            candidate_worlds_outcome(&multi_world, "c1", &["n1", "n2"], false),
             Some("ASSERTION_FAILURE")
         );
     }
