@@ -870,10 +870,17 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
 
-    if let Some(evidence) = lock_val
+    let lock_matches_config = lock_val
         .as_ref()
-        .and_then(|v| v.get("evidence"))
-        .and_then(Value::as_array)
+        .and_then(|v| v.get("configDigest"))
+        .and_then(Value::as_str)
+        .is_some_and(|expected| sha256_canonical(&cfg_val).ok().as_deref() == Some(expected));
+
+    if lock_matches_config
+        && let Some(evidence) = lock_val
+            .as_ref()
+            .and_then(|v| v.get("evidence"))
+            .and_then(Value::as_array)
     {
         for entry in evidence {
             if entry.get("kind").and_then(Value::as_str) == Some("ADAPTER_CONFIG")
@@ -886,9 +893,11 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
         }
     }
 
-    // Preserve an operator-supplied `--test-command-json` when `package.json` evidence
-    // has not drifted, so unchanged custom-command configs are never flagged as OUTDATED.
-    if let Some(cfg_cmd) = cfg_obj.get("testCommand")
+    // Preserve an operator-supplied `--test-command-json` when the config/lock pair is
+    // self-consistent and `package.json` evidence has not drifted, so unchanged
+    // custom-command configs are never flagged as OUTDATED or clobbered on update.
+    if lock_matches_config
+        && let Some(cfg_cmd) = cfg_obj.get("testCommand")
         && let Some(parsed_cfg_cmd) = safe_init_command(cfg_cmd)
     {
         let pkg_script_cmd = fs::read_to_string(root.join("package.json"))
@@ -940,47 +949,56 @@ pub(crate) fn check_existing_config_status(
         return None;
     };
 
-    // On polyglot repositories where an operator previously disambiguated via `--framework`
-    // or `--package-manager`, replay those recorded choices if default detection is ambiguous.
-    let initial_reasons: Vec<String> = result
-        .get("reasonCodes")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    if initial_reasons.iter().any(|c| {
-        matches!(
-            c.as_str(),
-            "PACKAGE_MANAGER_AMBIGUOUS" | "FRAMEWORK_AMBIGUOUS"
-        )
-    }) && let Ok(cfg_raw) = fs::read_to_string(root.join(INIT_CONFIG_FILE))
+    // On polyglot or lockfile-less repositories where an operator previously supplied
+    // `--framework` or `--package-manager`, replay those recorded choices when default
+    // detection is ambiguous or undetected (up to 2 passes since PM resolves before FW).
+    if let Ok(cfg_raw) = fs::read_to_string(root.join(INIT_CONFIG_FILE))
         && let Ok(Value::Object(cfg_obj)) = serde_json::from_str::<Value>(&cfg_raw)
     {
-        let mut retried = false;
-        if initial_reasons
-            .iter()
-            .any(|c| c == "PACKAGE_MANAGER_AMBIGUOUS")
-            && let Some(pm) = cfg_obj.get("packageManager").and_then(Value::as_str)
-            && is_init_package_manager(pm)
-        {
-            opts.package_manager = Some(pm.to_string());
-            retried = true;
-        }
-        if initial_reasons.iter().any(|c| c == "FRAMEWORK_AMBIGUOUS")
-            && let Some(fw) = cfg_obj.get("framework").and_then(Value::as_str)
-            && is_init_framework(fw)
-        {
-            opts.framework = Some(fw.to_string());
-            retried = true;
-        }
-        if retried {
+        for _ in 0..2 {
+            let current_reasons: Vec<String> = result
+                .get("reasonCodes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let needs_pm_replay = opts.package_manager.is_none()
+                && current_reasons.iter().any(|c| {
+                    matches!(
+                        c.as_str(),
+                        "PACKAGE_MANAGER_AMBIGUOUS" | "PACKAGE_MANAGER_UNDETECTED"
+                    )
+                });
+            let needs_fw_replay = opts.framework.is_none()
+                && current_reasons
+                    .iter()
+                    .any(|c| matches!(c.as_str(), "FRAMEWORK_AMBIGUOUS" | "FRAMEWORK_UNDETECTED"));
+            let mut retried = false;
+            if needs_pm_replay
+                && let Some(pm) = cfg_obj.get("packageManager").and_then(Value::as_str)
+                && is_init_package_manager(pm)
+            {
+                opts.package_manager = Some(pm.to_string());
+                retried = true;
+            }
+            if needs_fw_replay
+                && let Some(fw) = cfg_obj.get("framework").and_then(Value::as_str)
+                && is_init_framework(fw)
+            {
+                opts.framework = Some(fw.to_string());
+                retried = true;
+            }
+            if !retried {
+                break;
+            }
             diff.clear();
-            if let Ok((res2, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) {
-                result = res2;
+            match initialize_repository_cli(&root_str, &opts, &mut diff) {
+                Ok((res2, _)) => result = res2,
+                Err(_) => break,
             }
         }
     }
@@ -3950,11 +3968,18 @@ fn run_interactive_config_update_prompt<R: BufRead, W: Write>(
         return Ok(false);
     }
 
-    let update_opts = CliInitOptions {
+    let (recovered_opts, _) = recover_operator_init_options(Path::new(root_str));
+    let mut update_opts = CliInitOptions {
         dry_run: false,
         update: true,
         ..base_opts.clone()
     };
+    if update_opts.adapter_config_path.is_none() {
+        update_opts.adapter_config_path = recovered_opts.adapter_config_path;
+    }
+    if update_opts.test_command.is_none() {
+        update_opts.test_command = recovered_opts.test_command;
+    }
     let mut unused_diff = Vec::new();
     let (updated_result, _) = initialize_repository_cli(root_str, &update_opts, &mut unused_diff)?;
     let updated_status = updated_result
@@ -4156,7 +4181,7 @@ fn handle_command_with_tty(
                     InputOutcome::Exit(code) => return Some(code),
                 },
             };
-            let opts = CliInitOptions {
+            let mut opts = CliInitOptions {
                 dry_run: true,
                 update: false,
                 exclude: if exclude.is_empty() {
@@ -4169,6 +4194,20 @@ fn handle_command_with_tty(
                 adapter_config_path,
                 test_command,
             };
+            let mut recovered_test_cmd_placeholder: Option<String> = None;
+            if !json_mode && root.join(INIT_CONFIG_FILE).is_file() {
+                let (recovered, placeholder) = recover_operator_init_options(&root);
+                if opts.adapter_config_path.is_none() {
+                    opts.adapter_config_path = recovered.adapter_config_path;
+                }
+                if opts.test_command.is_none() && recovered.test_command.is_some() {
+                    opts.test_command = recovered.test_command;
+                    recovered_test_cmd_placeholder = placeholder;
+                }
+            }
+            let effective_test_cmd_path = command_path
+                .as_deref()
+                .or(recovered_test_cmd_placeholder.as_deref());
             let mut config_diff = Vec::new();
             let (result, link_assessment) =
                 match initialize_repository_cli(&root_str, &opts, &mut config_diff) {
@@ -4183,7 +4222,7 @@ fn handle_command_with_tty(
                 Some(format_init_update_command(
                     root_argument.unwrap_or("."),
                     &opts,
-                    command_path.as_deref(),
+                    effective_test_cmd_path,
                 ))
             } else {
                 None
@@ -4220,7 +4259,7 @@ fn handle_command_with_tty(
                     &root_str,
                     root_argument.unwrap_or("."),
                     &opts,
-                    command_path.as_deref(),
+                    effective_test_cmd_path,
                     &updatable_reasons,
                     lang,
                     Style::new(use_color),
@@ -6245,7 +6284,8 @@ mod tests {
             other => panic!("expected Outdated(LOCK_DRIFT), got {other:?}"),
         }
 
-        // 5. Operator-supplied `--test-command-json` must NOT be falsely flagged as Outdated when unchanged!
+        // 5. Operator-supplied `--test-command-json` must NOT be falsely flagged as Outdated when unchanged,
+        //    and interactive update on later test drift must PRESERVE the custom test command!
         let custom_cmd = json!({ "executable": "bun", "arguments": ["test", "--bail"] });
         let custom_opts = CliInitOptions {
             dry_run: false,
@@ -6261,6 +6301,76 @@ mod tests {
             Some(ExistingConfigStatus::UpToDate),
             "unchanged repo with custom --test-command-json must be UpToDate"
         );
+        // Add a third test file and run interactive update with default `check_opts` (no --test-command-json flag):
+        fs::write(
+            repo.join("tests/three.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('3', () => expect(3).toBe(3));\n",
+        )
+        .unwrap();
+        let mut yes_preserve = io::Cursor::new(b"y\n");
+        let mut out_preserve = Vec::new();
+        let preserved = run_interactive_config_update_prompt(
+            &root_str,
+            ".",
+            &check_opts,
+            None,
+            &["CONFIG_CONFLICT".to_string()],
+            Lang::En,
+            Style::new(false),
+            &mut yes_preserve,
+            &mut out_preserve,
+        )
+        .unwrap();
+        assert!(preserved);
+        let preserved_cfg = fs::read_to_string(repo.join(INIT_CONFIG_FILE)).unwrap();
+        assert!(
+            preserved_cfg.contains("--bail") && preserved_cfg.contains("tests/three.test.ts"),
+            "interactive update must keep custom testCommand AND add new test file: {preserved_cfg}"
+        );
+
+        // 5b. Lockfile-less repository initialized with `--package-manager npm` must NOT be reported as Absent!
+        let no_lock_repo = temp_cli_dir("no-lockfile-npm");
+        fs::write(
+            no_lock_repo.join("package.json"),
+            r#"{"name":"nolock","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(no_lock_repo.join("test")).unwrap();
+        fs::write(
+            no_lock_repo.join("test/a.test.js"),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('a', () => assert.equal(1, 1));\n",
+        )
+        .unwrap();
+        let no_lock_str = no_lock_repo.to_string_lossy().into_owned();
+        let npm_opts = CliInitOptions {
+            dry_run: false,
+            update: false,
+            package_manager: Some("npm".to_string()),
+            ..CliInitOptions::default()
+        };
+        let (npm_created, _) =
+            initialize_repository_cli(&no_lock_str, &npm_opts, &mut Vec::new()).unwrap();
+        assert_eq!(npm_created["status"], "CREATED", "{npm_created}");
+        assert_eq!(
+            check_existing_config_status(&no_lock_repo, "."),
+            Some(ExistingConfigStatus::UpToDate),
+            "lockfile-less repo with recorded packageManager must be UpToDate"
+        );
+        fs::write(
+            no_lock_repo.join("test/b.test.js"),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('b', () => assert.equal(2, 2));\n",
+        )
+        .unwrap();
+        match check_existing_config_status(&no_lock_repo, ".") {
+            Some(ExistingConfigStatus::Outdated { update_command, .. }) => {
+                assert!(
+                    update_command.contains("--package-manager npm"),
+                    "update command should preserve --package-manager npm: {update_command}"
+                );
+            }
+            other => panic!("expected Outdated with --package-manager npm, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&no_lock_repo);
 
         // 6. Operator-supplied `--adapter-config` must NOT be falsely flagged as Outdated when unchanged,
         //    and if drifted must preserve `--adapter-config` in the suggested update command!
