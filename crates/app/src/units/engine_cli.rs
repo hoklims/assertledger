@@ -798,26 +798,48 @@ fn is_updatable_config_reason(code: &str) -> bool {
 }
 
 fn result_updatable_conflict_reasons(result: &Value) -> Vec<String> {
-    if result.get("status").and_then(Value::as_str) != Some("CONFLICT") {
-        return Vec::new();
-    }
-    let codes: Vec<String> = result
-        .get("reasonCodes")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
+    match result.get("status").and_then(Value::as_str) {
+        Some("CONFLICT") => {
+            let codes: Vec<String> = result
+                .get("reasonCodes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if codes.iter().any(|c| c == "INIT_MANAGED_PATH_UNSAFE") {
+                return Vec::new();
+            }
+            codes
+                .into_iter()
+                .filter(|c| is_updatable_config_reason(c))
                 .collect()
-        })
-        .unwrap_or_default();
-    if codes.iter().any(|c| c == "INIT_MANAGED_PATH_UNSAFE") {
-        return Vec::new();
+        }
+        Some("WOULD_CREATE") => {
+            let actions = result
+                .get("actions")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let lock_only_drift = !actions.is_empty()
+                && actions.iter().all(|a| {
+                    a.get("path").and_then(Value::as_str) == Some(INIT_LOCK_FILE)
+                        && matches!(
+                            a.get("kind").and_then(Value::as_str),
+                            Some("REGENERATE" | "CREATE")
+                        )
+                });
+            if lock_only_drift {
+                vec!["LOCK_DRIFT".to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
     }
-    codes
-        .into_iter()
-        .filter(|c| is_updatable_config_reason(c))
-        .collect()
 }
 
 fn is_ci_env_value(val: Option<&str>) -> bool {
@@ -4218,6 +4240,11 @@ fn handle_command_with_tty(
                 let _ = writeln!(stderr, "{detail}");
             }
             let updatable_reasons = result_updatable_conflict_reasons(&result);
+            if config_diff.is_empty() && updatable_reasons.iter().any(|c| c == "LOCK_DRIFT") {
+                config_diff.push(format!(
+                    "{INIT_LOCK_FILE}: repository evidence changed -> regenerate lockfile"
+                ));
+            }
             let suggested_update_cmd = if !updatable_reasons.is_empty() {
                 Some(format_init_update_command(
                     root_argument.unwrap_or("."),
@@ -4267,7 +4294,13 @@ fn handle_command_with_tty(
                     stdout,
                 ) {
                     Ok(true) => return Some(ExitCode::SUCCESS),
-                    Ok(false) => return Some(ExitCode::from(4)),
+                    Ok(false) => {
+                        return Some(if status == Some("CONFLICT") {
+                            ExitCode::from(4)
+                        } else {
+                            ExitCode::SUCCESS
+                        });
+                    }
                     Err(err) => return Some(emit_engine_error(&err, stderr)),
                 }
             }
@@ -6269,8 +6302,28 @@ mod tests {
         assert_eq!(after["status"], "UNCHANGED");
         assert!(after_diff.is_empty());
 
-        // 4. Lock-only drift (evidence changes while config stays identical) must be detected as Outdated, not Absent!
+        // 4. Lock-only drift (evidence changes while config stays identical) must be detected as Outdated
+        //    in BOTH `start` and `doctor`, while fresh repos (creating config) are NOT treated as lock drift!
         fs::write(repo.join("bun.lock"), "# updated lockfile content\n").unwrap();
+        let (lock_drift_res, _) =
+            initialize_repository_cli(&root_str, &check_opts, &mut Vec::new()).unwrap();
+        assert_eq!(lock_drift_res["status"], "WOULD_CREATE");
+        assert_eq!(
+            result_updatable_conflict_reasons(&lock_drift_res),
+            vec!["LOCK_DRIFT".to_string()],
+            "doctor must also recognize lock-only drift as updatable"
+        );
+        let fresh_would_create = json!({
+            "status": "WOULD_CREATE",
+            "actions": [
+                { "kind": "CREATE", "path": "assertledger.config.json" },
+                { "kind": "CREATE", "path": "assertledger.lock.json" }
+            ]
+        });
+        assert!(
+            result_updatable_conflict_reasons(&fresh_would_create).is_empty(),
+            "fresh initialization must never trigger update prompt"
+        );
         match check_existing_config_status(&repo, ".") {
             Some(ExistingConfigStatus::Outdated {
                 reason_code, diff, ..
