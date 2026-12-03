@@ -69,7 +69,11 @@ jobs:
           PLUG_OUT="$("${DEBUG_BIN}" plug . --dry-run --json)"
           printf '%s\n' "${PLUG_OUT}" | jq -e 'type == "object"' > /dev/null
 
-          echo "v3.2 smoke tests passed."
+          # 4. start . --json (read-only guided onboarding preview)
+          START_OUT="$("${DEBUG_BIN}" start . --json)"
+          printf '%s\n' "${START_OUT}" | jq -e '.schemaVersion == "1.0.0" and (.step1Doctor.fileCount >= 1)' > /dev/null
+
+          echo "v3.2/v3.3 smoke tests passed."
       - name: Build release binary
         run: cargo build --release --bin assertledger
       - name: Smoke-test release binary, Proof Explorer, installers, action.yml, and MCP stdio handshake

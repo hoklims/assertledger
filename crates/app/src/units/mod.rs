@@ -21,6 +21,7 @@ pub mod hook_cli;
 pub mod mcp_cli;
 pub mod plug_cli;
 pub mod schema;
+pub mod start_cli;
 pub mod tty;
 pub mod usage;
 pub mod version;
@@ -65,6 +66,13 @@ pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
                 return Some(ExitCode::from(64));
             };
             let code = plug_cli::run_plug_command(true, &rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "start" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = start_cli::run_start_command(&rest);
             Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
         "schema" => Some(contracts::run(command, matches)),

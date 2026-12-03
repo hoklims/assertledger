@@ -9,14 +9,14 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 [Quickstart](#quickstart-3-steps) · [Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.2.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · MCP Apps (`SEP-1865`) · Plug & Play · Proof Explorer · CLI & MCP · MIT**
+**v3.3.1 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Guided `start` · MCP Apps (`SEP-1865`) · Plug & Play · Proof Explorer · MIT**
 
-AssertLedger v3.2.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.3.1 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
 contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Node.js,
 Bun, or Docker are only needed as target runtimes when verifying JS/TS repositories.
 
-## Quickstart (3 steps)
+## Quickstart (2 steps)
 
 1. **Install the verified native binary:**
    ```sh
@@ -27,20 +27,18 @@ Bun, or Docker are only needed as target runtimes when verifying JS/TS repositor
    # Windows (PowerShell):
    irm https://hoklims.github.io/assertledger/install.ps1 | iex
    ```
-2. **Plug into your AI assistant in 1 command** (auto-detects Claude Code, Cursor, Codex, VS Code,
-   Antigravity, and Git; read-only MCP + advisory hooks + reversible ownership lock):
+2. **Run the guided onboarding inside any project:**
    ```sh
-   assertledger plug . --write
-   # Or install directly via native agent ecosystems:
+   # Safe read-only preview (checks your repo, assistants, and existing proofs):
+   assertledger start
+
+   # Full 1-command onboarding (plugs your AI assistants + runs the 3-world demo + opens Simple View):
+   assertledger start --write --allow-unsafe-execution --open
+   ```
+   Or install directly via native agent ecosystems:
+   ```sh
    npx skills add hoklims/assertledger
    claude plugin add hoklims/assertledger
-   ```
-3. **See a verdict in 5 lines, as an inline MCP App card, or in Simple View:**
-   ```sh
-   # 5-line jargon-free verdict (add --lang fr or --lang en):
-   assertledger demo --brief
-   # Standalone Proof Explorer (Simple View by default, technical details collapsed):
-   assertledger view manifest.json --open
    ```
    Inside MCP Apps-compatible hosts (`SEP-1865`), proof tools also render the interactive inline
    proof card (`ui://assertledger/proof-card.html`) directly in chat or in the Antigravity side pane.
@@ -82,7 +80,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, edition 2024):
   ```sh
-  git clone --branch v3.2.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.3.1 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```

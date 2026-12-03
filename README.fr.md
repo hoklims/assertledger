@@ -9,15 +9,15 @@ Vous obtenez un verdict, les observations qui le justifient et un fichier de pre
 
 [Démarrage rapide](#démarrage-rapide-3-étapes) · [Installation](#installation) · [Explorateur de preuves](#explorateur-de-preuves-interactif-assertledger-view) · [Essayer l’exemple](#essayer-lexemple) · [Utiliser votre dépôt](#utiliser-votre-dépôt) · [Agents IA et MCP](#connexion-en-un-clic-aux-agents-ia-et-mcp) · [Action GitHub](#action-github-officielle) · [Documentation](#documentation)
 
-**v3.2.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · MCP Apps (`SEP-1865`) · Plug & Play · Explorateur de preuves · CLI et MCP · MIT**
+**v3.3.1 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · Accueil guidé `start` · MCP Apps (`SEP-1865`) · Plug & Play · Explorateur de preuves · MIT**
 
-AssertLedger v3.2.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
+AssertLedger v3.3.1 est distribué sous forme de binaire natif autonome (`assertledger`, avec
 l’alias historique `testforge`), compilé depuis un workspace Cargo de 12 crates (`Cargo.toml` +
 `crates/*`). Installer ou contribuer à AssertLedger ne nécessite **aucun outil Node.js ni
 TypeScript** : Node.js, Bun ou Docker ne servent que de runtimes cibles pour exécuter les suites de
 tests des dépôts JS/TS évalués.
 
-## Démarrage rapide (3 étapes)
+## Démarrage rapide (2 étapes)
 
 1. **Installer le binaire natif vérifié :**
    ```sh
@@ -28,21 +28,18 @@ tests des dépôts JS/TS évalués.
    # Windows (PowerShell) :
    irm https://hoklims.github.io/assertledger/install.ps1 | iex
    ```
-2. **Brancher votre assistant IA en 1 commande** (détection automatique de Claude Code, Cursor,
-   Codex, VS Code, Antigravity et Git ; MCP en lecture seule, hooks consultatifs et verrou
-   d’ownership réversible) :
+2. **Lancer le parcours guidé dans n'importe quel projet :**
    ```sh
-   assertledger plug . --write
-   # Ou installer directement via les écosystèmes natifs d’agents :
+   # Aperçu sûr en lecture seule (état des lieux, assistants détectés, preuves existantes) :
+   assertledger start --lang fr
+
+   # Accueil complet en 1 commande (branche vos assistants + lance la démo 3 mondes + ouvre la Vue simple) :
+   assertledger start --write --allow-unsafe-execution --open --lang fr
+   ```
+   Ou installer directement via les écosystèmes natifs d’agents :
+   ```sh
    npx skills add hoklims/assertledger
    claude plugin add hoklims/assertledger
-   ```
-3. **Voir un verdict en 5 lignes, en carte visuelle MCP Apps ou en Vue simple :**
-   ```sh
-   # Verdict en 5 lignes sans jargon (ajoutez --lang fr ou --lang en) :
-   assertledger demo --brief
-   # Explorateur de preuves autonome (Vue simple par défaut, détails techniques repliés) :
-   assertledger view manifest.json --open
    ```
    Dans les hôtes compatibles MCP Apps (`SEP-1865`), les outils de preuve affichent aussi la carte
    visuelle interactive (`ui://assertledger/proof-card.html`) directement dans le chat ou le panneau
@@ -85,7 +82,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, édition 2024) :
   ```sh
-  git clone --branch v3.2.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.3.1 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
