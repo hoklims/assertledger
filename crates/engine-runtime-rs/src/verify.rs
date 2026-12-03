@@ -25,11 +25,18 @@ use engine_rs::engine::{effective_excludes, repository_inventory_digest, walk_fi
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use url::Url;
 
 const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 64 * 1024;
+const DEFAULT_LOCAL_MAX_CONCURRENCY: usize = 4;
+const DEFAULT_CONTAINER_MAX_CONCURRENCY: usize = 2;
+const HARD_MAX_CONCURRENCY: usize = 16;
 static CAMPAIGN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default)]
@@ -69,9 +76,17 @@ fn environment_from_allowlist(allowlist: &[String]) -> IndexMap<String, String> 
     env
 }
 
-fn copy_repository_files(src: &Path, dst: &Path, files: &[String]) -> Result<(), String> {
+fn copy_repository_files(
+    src: &Path,
+    dst: &Path,
+    files: &[String],
+    skip_paths: Option<&HashSet<String>>,
+) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for rel in files {
+        if skip_paths.is_some_and(|skip| skip.contains(rel)) {
+            continue;
+        }
         let from = src.join(rel);
         let to = dst.join(rel);
         if let Some(parent) = to.parent() {
@@ -80,6 +95,47 @@ fn copy_repository_files(src: &Path, dst: &Path, files: &[String]) -> Result<(),
         std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn resolve_campaign_concurrency(is_container: bool) -> usize {
+    if let Ok(raw) = std::env::var("ASSERTLEDGER_CONCURRENCY")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.min(HARD_MAX_CONCURRENCY);
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2);
+    let cap = if is_container {
+        DEFAULT_CONTAINER_MAX_CONCURRENCY
+    } else {
+        DEFAULT_LOCAL_MAX_CONCURRENCY
+    };
+    cpus.clamp(1, cap)
+}
+
+fn path_matches_include(rel: &str, includes: &[String]) -> bool {
+    let norm = rel.replace('\\', "/");
+    includes.iter().any(|inc| {
+        let clean = inc.replace('\\', "/").trim_end_matches('/').to_string();
+        if clean.is_empty() {
+            return true;
+        }
+        norm == clean || norm.starts_with(&format!("{clean}/"))
+    })
+}
+
+fn collect_overlay_paths(world_files: &[Value], cand_files: &[Value]) -> HashSet<String> {
+    let mut skip = HashSet::new();
+    for overlay in world_files.iter().chain(cand_files.iter()) {
+        if let Some(raw) = overlay.get("path").and_then(Value::as_str)
+            && let Ok(safe) = normalize_relative_path(raw)
+        {
+            skip.insert(safe);
+        }
+    }
+    skip
 }
 
 fn apply_overlay_files(workspace: &Path, overlays: &[Value]) -> Result<(), String> {
@@ -193,8 +249,29 @@ pub async fn verify_campaign(
         })
         .unwrap_or_default();
     let excludes = effective_excludes(&repo_excludes)?;
-    let inventory = walk_files(&root, &excludes, false, None)?;
-    let repo_digest = repository_inventory_digest(&root, &inventory.files)?;
+    let repo_includes: Vec<String> = if schema_version == "5.0.0" {
+        let mut inc: Vec<String> = repo
+            .get("include")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        inc.sort_by(|a, b| compare_ordinal(a, b));
+        inc.dedup();
+        inc
+    } else {
+        Vec::new()
+    };
+    let include_filter = |rel: &str| path_matches_include(rel, &repo_includes);
+    let inventory = if repo_includes.is_empty() {
+        walk_files(&root, &excludes, false, None)?
+    } else {
+        walk_files(&root, &excludes, false, Some(&include_filter))?
+    };
 
     let budgets = request
         .get("budgets")
@@ -253,6 +330,16 @@ pub async fn verify_campaign(
         .get("executable")
         .and_then(Value::as_str)
         .unwrap_or("node");
+    let adapter_args: Vec<String> = adapter
+        .get("arguments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
     let base_test_files: Vec<String> = adapter
         .get("baseTestFiles")
         .and_then(Value::as_array)
@@ -303,74 +390,189 @@ pub async fn verify_campaign(
     std::fs::create_dir(&campaign_dir).map_err(|e| e.to_string())?;
     let campaign_root = node_realpath(&campaign_dir).map_err(|e| e.to_string())?;
 
-    let mut observations: Vec<ObservationRecord> = Vec::new();
-    let env_map = environment_from_allowlist(&allowlist);
-    let mut run_counter = 0u64;
+    // Freeze ONE immutable repository snapshot once at campaign start and compute the
+    // repository digest from that frozen snapshot so concurrent edits to the live working
+    // tree can never invalidate the digest or diverge across runs.
+    let snapshot_dir = campaign_root.join("snapshot");
+    let snapshot_init = (|| -> Result<String, String> {
+        copy_repository_files(&root, &snapshot_dir, &inventory.files, None)?;
+        repository_inventory_digest(&snapshot_dir, &inventory.files)
+    })();
+    let repo_digest = match snapshot_init {
+        Ok(digest) => digest,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&campaign_root);
+            return Err(err);
+        }
+    };
 
-    let exec_result = async {
-        for world in &worlds {
-            let world_id = world.get("id").and_then(Value::as_str).unwrap_or("");
-            let world_files = world
+    struct RunSpec {
+        slot_index: usize,
+        run_counter: u64,
+        run_id: String,
+        world_id: String,
+        world_files: Vec<Value>,
+        candidate_id: Option<String>,
+        cand_files: Vec<Value>,
+        attempt: u64,
+    }
+
+    let mut run_specs: Vec<RunSpec> = Vec::new();
+    let mut run_counter = 0u64;
+    for world in &worlds {
+        let world_id = world
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let world_files = world
+            .get("files")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut subjects: Vec<(Option<String>, Vec<Value>)> = vec![(None, Vec::new())];
+        for cand in &candidates {
+            let cid = cand
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let cfiles = cand
                 .get("files")
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            subjects.push((Some(cid), cfiles));
+        }
 
-            let mut subjects: Vec<(Option<String>, Vec<Value>)> = vec![(None, Vec::new())];
-            for cand in &candidates {
-                let cid = cand
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let cfiles = cand
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                subjects.push((Some(cid), cfiles));
-            }
-
-            for (candidate_id, cand_files) in subjects {
-                for attempt in 1..=required_attempts {
-                    run_counter += 1;
-                    let run_id = format!(
-                        "{}:{world_id}:{attempt}",
-                        candidate_id.as_deref().unwrap_or("control")
-                    );
-                    let run_dir = campaign_root.join(format!("run-{run_counter:04}"));
-                    let ws = run_dir.join("workspace");
-                    copy_repository_files(&root, &ws, &inventory.files)?;
-                    apply_overlay_files(&ws, &world_files)?;
-                    apply_overlay_files(&ws, &cand_files)?;
-
-                    let obs = execute_single_observation(
-                        &run_id,
-                        world_id,
-                        candidate_id.as_deref(),
-                        attempt,
-                        adapter_kind,
-                        adapter_exec,
-                        &base_test_files,
-                        &cand_files,
-                        &ws,
-                        &run_dir,
-                        &env_map,
-                        timeout_ms,
-                        max_output_bytes,
-                        container_backend.as_ref(),
-                    )
-                    .await?;
-                    observations.push(obs);
-                }
+        for (candidate_id, cand_files) in subjects {
+            for attempt in 1..=required_attempts {
+                run_counter += 1;
+                let run_id = format!(
+                    "{}:{world_id}:{attempt}",
+                    candidate_id.as_deref().unwrap_or("control")
+                );
+                let slot_index = run_specs.len();
+                run_specs.push(RunSpec {
+                    slot_index,
+                    run_counter,
+                    run_id,
+                    world_id: world_id.clone(),
+                    world_files: world_files.clone(),
+                    candidate_id: candidate_id.clone(),
+                    cand_files: cand_files.clone(),
+                    attempt,
+                });
             }
         }
-        Ok::<(), String>(())
     }
-    .await;
+
+    let env_map = Arc::new(environment_from_allowlist(&allowlist));
+    let snapshot_dir = Arc::new(snapshot_dir);
+    let inventory_files = Arc::new(inventory.files);
+    let adapter_kind_owned = Arc::new(adapter_kind.to_string());
+    let adapter_exec_owned = Arc::new(adapter_exec.to_string());
+    let adapter_args_owned = Arc::new(adapter_args);
+    let base_test_files_owned = Arc::new(base_test_files);
+    let container_backend_arc = container_backend.map(Arc::new);
+    let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some());
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+
+    let total_runs = run_specs.len();
+    let mut ordered_slots: Vec<Option<ObservationRecord>> = vec![None; total_runs];
+    let mut join_set: JoinSet<(usize, Result<ObservationRecord, String>)> = JoinSet::new();
+
+    for spec in run_specs {
+        let permit_sem = Arc::clone(&semaphore);
+        let campaign_root_clone: PathBuf = campaign_root.clone();
+        let snapshot_dir_clone = Arc::clone(&snapshot_dir);
+        let inventory_files_clone = Arc::clone(&inventory_files);
+        let env_map_clone = Arc::clone(&env_map);
+        let adapter_kind_clone = Arc::clone(&adapter_kind_owned);
+        let adapter_exec_clone = Arc::clone(&adapter_exec_owned);
+        let adapter_args_clone = Arc::clone(&adapter_args_owned);
+        let base_test_files_clone = Arc::clone(&base_test_files_owned);
+        let container_backend_clone = container_backend_arc.as_ref().map(Arc::clone);
+
+        join_set.spawn(async move {
+            let _permit = match permit_sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return (
+                        spec.slot_index,
+                        Err("CAMPAIGN_CONCURRENCY_CLOSED".to_string()),
+                    );
+                }
+            };
+            let run_dir = campaign_root_clone.join(format!("run-{:04}", spec.run_counter));
+            let ws = run_dir.join("workspace");
+            let skip_paths = collect_overlay_paths(&spec.world_files, &spec.cand_files);
+            let prep = copy_repository_files(
+                &snapshot_dir_clone,
+                &ws,
+                &inventory_files_clone,
+                Some(&skip_paths),
+            )
+            .and_then(|()| apply_overlay_files(&ws, &spec.world_files))
+            .and_then(|()| apply_overlay_files(&ws, &spec.cand_files));
+
+            let outcome = match prep {
+                Ok(()) => {
+                    execute_single_observation(
+                        &spec.run_id,
+                        &spec.world_id,
+                        spec.candidate_id.as_deref(),
+                        spec.attempt,
+                        adapter_kind_clone.as_str(),
+                        adapter_exec_clone.as_str(),
+                        &adapter_args_clone,
+                        &base_test_files_clone,
+                        &spec.cand_files,
+                        &ws,
+                        &run_dir,
+                        &env_map_clone,
+                        timeout_ms,
+                        max_output_bytes,
+                        container_backend_clone.as_deref(),
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            // Reclaim per-run temporary workspace immediately so peak disk stays O(concurrency).
+            let _ = std::fs::remove_dir_all(&run_dir);
+            (spec.slot_index, outcome)
+        });
+    }
+
+    let mut exec_err: Option<String> = None;
+    while let Some(joined) = join_set.join_next().await {
+        match joined {
+            Ok((slot_idx, Ok(obs))) => {
+                ordered_slots[slot_idx] = Some(obs);
+            }
+            Ok((_, Err(err))) => {
+                exec_err = Some(err);
+                join_set.abort_all();
+                break;
+            }
+            Err(join_err) => {
+                exec_err = Some(format!("CAMPAIGN_TASK_FAILED: {join_err}"));
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
 
     let _ = std::fs::remove_dir_all(&campaign_root);
-    exec_result?;
+    if let Some(err) = exec_err {
+        return Err(err);
+    }
+    let observations: Vec<ObservationRecord> = ordered_slots
+        .into_iter()
+        .map(|slot| slot.ok_or_else(|| "CAMPAIGN_OBSERVATION_MISSING".to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut evidence_worlds: Vec<Value> = Vec::with_capacity(worlds.len());
     let mut context_worlds: Vec<Value> = Vec::with_capacity(worlds.len());
@@ -443,7 +645,7 @@ pub async fn verify_campaign(
     execution_ctx.insert("budgets".into(), Value::Object(budgets.clone()));
     execution_ctx.insert("candidateRoots".into(), json!(candidate_roots));
     if backend_required {
-        let backend_value = match container_backend.as_ref() {
+        let backend_value = match container_backend_arc.as_deref() {
             Some(b) => serde_json::to_value(&b.record).map_err(|e| e.to_string())?,
             None if iso_kind == "windows-native" => json!({
                 "kind": "windows-native",
@@ -467,7 +669,7 @@ pub async fn verify_campaign(
             "kind": "node-test",
             "profile": profile,
             "requestedExecutable": adapter_exec,
-            "baseTestFiles": base_test_files,
+            "baseTestFiles": base_test_files_owned.as_ref(),
         }),
         other => json!({
             "kind": other,
@@ -603,6 +805,7 @@ async fn execute_single_observation(
     attempt: u64,
     adapter_kind: &str,
     adapter_exec: &str,
+    adapter_args: &[String],
     base_test_files: &[String],
     cand_files: &[Value],
     workspace: &Path,
@@ -778,6 +981,118 @@ async fn execute_single_observation(
         });
     }
 
+    if adapter_kind == "testforge-command" {
+        let (proc_res, report_value): (ProcessResult, Option<Value>) = if let Some(backend) =
+            container_backend
+        {
+            let mut env = IndexMap::new();
+            env.insert(
+                "TESTFORGE_RESULT_FILE".to_string(),
+                CONTAINER_RESULT_FILE.to_string(),
+            );
+            env.insert(
+                "TESTFORGE_CANDIDATE_FILES".to_string(),
+                serde_json::to_string(&cand_rel_paths).map_err(|e| e.to_string())?,
+            );
+            let exec = ContainerExecution {
+                workspace: workspace.to_string_lossy().into_owned(),
+                reporter_source: None,
+                assets: Vec::<ContainerAsset>::new(),
+                executable: adapter_exec.to_string(),
+                args: adapter_args.to_vec(),
+                environment: env,
+                timeout_ms,
+                maximum_output_bytes: max_output_bytes,
+                result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+            };
+            let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+            let parsed = res
+                .result
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+            (res.process, parsed)
+        } else {
+            let result_path = run_dir.join("result.json");
+            let mut env = env_map.clone();
+            env.insert(
+                "TESTFORGE_RESULT_FILE".to_string(),
+                result_path.to_string_lossy().into_owned(),
+            );
+            env.insert(
+                "TESTFORGE_CANDIDATE_FILES".to_string(),
+                serde_json::to_string(&cand_rel_paths).map_err(|e| e.to_string())?,
+            );
+            let proc_res = run_process(ProcessInput {
+                executable: adapter_exec.to_string(),
+                args: adapter_args.to_vec(),
+                cwd: workspace.to_string_lossy().into_owned(),
+                environment: env,
+                timeout_ms,
+                maximum_output_bytes: max_output_bytes,
+            })
+            .await?;
+            let parsed = std::fs::read(&result_path)
+                .ok()
+                .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            (proc_res, parsed)
+        };
+
+        if proc_res.outcome == ProcessOutcome::Timeout {
+            return Ok(ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome: "TIMEOUT".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: proc_res.duration_ms,
+                exit_code: non_negative_exit_code(proc_res.exit_code),
+                stdout_digest: proc_res.stdout.digest,
+                stderr_digest: proc_res.stderr.digest,
+            });
+        }
+        if proc_res.outcome == ProcessOutcome::InfraError {
+            return Ok(ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome: "INFRA_ERROR".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: proc_res.duration_ms,
+                exit_code: non_negative_exit_code(proc_res.exit_code),
+                stdout_digest: proc_res.stdout.digest,
+                stderr_digest: proc_res.stderr.digest,
+            });
+        }
+
+        let (outcome, tests_discovered, candidate_tests_discovered, attributed) =
+            parse_structured_command_report(
+                report_value.as_ref(),
+                has_candidate,
+                proc_res.exit_code,
+            );
+        return Ok(ObservationRecord {
+            run_id: run_id.to_string(),
+            candidate_id: candidate_id.map(String::from),
+            world_id: world_id.to_string(),
+            attempt,
+            outcome,
+            tests_discovered,
+            candidate_tests_discovered,
+            attributed,
+            duration_ms: proc_res.duration_ms,
+            exit_code: non_negative_exit_code(proc_res.exit_code),
+            stdout_digest: proc_res.stdout.digest,
+            stderr_digest: proc_res.stderr.digest,
+        });
+    }
+
     let empty_digest = sha256_bytes(&[]);
     Ok(ObservationRecord {
         run_id: run_id.to_string(),
@@ -793,4 +1108,262 @@ async fn execute_single_observation(
         stdout_digest: empty_digest.clone(),
         stderr_digest: empty_digest,
     })
+}
+
+/// Strictly validates a `testforge-command` `1.0.0` result report fail-closed.
+///
+/// Operational/malformed/unattributed reports NEVER count as an attributed target kill.
+fn parse_structured_command_report(
+    report: Option<&Value>,
+    has_candidate: bool,
+    exit_code: Option<i32>,
+) -> (String, u64, u64, bool) {
+    let Some(obj) = report.and_then(Value::as_object) else {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    };
+    if obj.get("protocolVersion").and_then(Value::as_str) != Some("1.0.0") {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    }
+    let Some(outcome) = obj.get("outcome").and_then(Value::as_str) else {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    };
+    let valid_outcome = matches!(
+        outcome,
+        "PASS"
+            | "ASSERTION_FAILURE"
+            | "COLLECTION_FAILURE"
+            | "COMPILE_FAILURE"
+            | "PROCESS_CRASH"
+            | "TIMEOUT"
+            | "INFRA_ERROR"
+            | "NO_TEST_DISCOVERED"
+    );
+    if !valid_outcome {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    }
+    let Some(tests_discovered) = obj.get("testsDiscovered").and_then(Value::as_u64) else {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    };
+    let Some(candidate_tests_discovered) =
+        obj.get("candidateTestsDiscovered").and_then(Value::as_u64)
+    else {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    };
+    let Some(attributed) = obj.get("attributed").and_then(Value::as_bool) else {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    };
+    if candidate_tests_discovered > tests_discovered {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    }
+    if !has_candidate && (attributed || candidate_tests_discovered > 0) {
+        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    }
+    match outcome {
+        "PASS" => {
+            if exit_code != Some(0) {
+                return (
+                    "PROCESS_CRASH".to_string(),
+                    tests_discovered,
+                    candidate_tests_discovered,
+                    false,
+                );
+            }
+            if has_candidate && candidate_tests_discovered == 0 {
+                return ("NO_TEST_DISCOVERED".to_string(), tests_discovered, 0, false);
+            }
+            let safe_attributed = has_candidate && attributed && candidate_tests_discovered > 0;
+            (
+                "PASS".to_string(),
+                tests_discovered,
+                candidate_tests_discovered,
+                safe_attributed,
+            )
+        }
+        "ASSERTION_FAILURE" => {
+            if exit_code == Some(0) {
+                return (
+                    "INFRA_ERROR".to_string(),
+                    tests_discovered,
+                    candidate_tests_discovered,
+                    false,
+                );
+            }
+            let safe_attributed = attributed && has_candidate && candidate_tests_discovered > 0;
+            (
+                "ASSERTION_FAILURE".to_string(),
+                tests_discovered,
+                candidate_tests_discovered,
+                safe_attributed,
+            )
+        }
+        other => (
+            other.to_string(),
+            tests_discovered,
+            candidate_tests_discovered,
+            false,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_rs::evidence::replay_evidence_manifest;
+
+    #[test]
+    fn structured_command_report_is_fail_closed_and_never_credits_operational_errors() {
+        // Missing / malformed report -> INFRA_ERROR, unattributed
+        assert_eq!(
+            parse_structured_command_report(None, true, Some(1)),
+            ("INFRA_ERROR".to_string(), 0, 0, false)
+        );
+        // Exit code 0 claiming ASSERTION_FAILURE -> INFRA_ERROR
+        let forged_zero = json!({
+            "protocolVersion": "1.0.0",
+            "outcome": "ASSERTION_FAILURE",
+            "testsDiscovered": 2,
+            "candidateTestsDiscovered": 1,
+            "attributed": true
+        });
+        assert_eq!(
+            parse_structured_command_report(Some(&forged_zero), true, Some(0)),
+            ("INFRA_ERROR".to_string(), 2, 1, false)
+        );
+        // Control run claiming attributed=true -> INFRA_ERROR
+        assert_eq!(
+            parse_structured_command_report(Some(&forged_zero), false, Some(1)),
+            ("INFRA_ERROR".to_string(), 0, 0, false)
+        );
+        // Operational PROCESS_CRASH claiming attributed=true -> forced attributed=false
+        let crash = json!({
+            "protocolVersion": "1.0.0",
+            "outcome": "PROCESS_CRASH",
+            "testsDiscovered": 2,
+            "candidateTestsDiscovered": 1,
+            "attributed": true
+        });
+        assert_eq!(
+            parse_structured_command_report(Some(&crash), true, Some(1)),
+            ("PROCESS_CRASH".to_string(), 2, 1, false)
+        );
+        // Valid attributed target assertion failure on non-zero exit -> credited
+        assert_eq!(
+            parse_structured_command_report(Some(&forged_zero), true, Some(1)),
+            ("ASSERTION_FAILURE".to_string(), 2, 1, true)
+        );
+    }
+
+    #[test]
+    fn path_matches_include_handles_files_and_directory_prefixes() {
+        let includes = vec!["src".to_string(), "tests/base.test.js".to_string()];
+        assert!(path_matches_include("src/index.js", &includes));
+        assert!(path_matches_include("tests/base.test.js", &includes));
+        assert!(!path_matches_include("src-extra/index.js", &includes));
+        assert!(!path_matches_include("README.md", &includes));
+    }
+
+    #[tokio::test]
+    async fn verify_campaign_executes_testforge_command_adapter_fail_closed() {
+        let seq = CAMPAIGN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cmd-adapter-test-{}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp repo");
+        std::fs::write(dir.join("mode.txt"), "reference").expect("write mode");
+        std::fs::write(
+            dir.join("driver.mjs"),
+            r#"import { readFileSync, writeFileSync } from "node:fs";
+const mode = readFileSync("mode.txt", "utf8").trim();
+const cands = JSON.parse(process.env.TESTFORGE_CANDIDATE_FILES ?? "[]");
+const hasCand = cands.length > 0;
+let result;
+let code = 0;
+if (hasCand && mode === "target") {
+  result = { protocolVersion: "1.0.0", outcome: "ASSERTION_FAILURE", testsDiscovered: 2, candidateTestsDiscovered: 1, attributed: true };
+  code = 1;
+} else {
+  result = { protocolVersion: "1.0.0", outcome: "PASS", testsDiscovered: hasCand ? 2 : 1, candidateTestsDiscovered: hasCand ? 1 : 0, attributed: hasCand };
+}
+writeFileSync(process.env.TESTFORGE_RESULT_FILE, JSON.stringify(result));
+process.exit(code);
+"#,
+        )
+        .expect("write driver");
+
+        let request = json!({
+            "schemaVersion": "1.0.0",
+            "repository": { "root": dir.to_string_lossy() },
+            "adapter": {
+                "kind": "testforge-command",
+                "executable": "node",
+                "arguments": ["driver.mjs"],
+                "protocolVersion": "1.0.0"
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": ["PATH"]
+            },
+            "budgets": {
+                "timeoutMsPerExecution": 15000,
+                "maximumOutputBytes": 65536
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 2,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                { "id": "ref", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "test", "files": [{ "path": "mode.txt", "content": "reference" }] },
+                { "id": "bug", "kind": "TARGET", "required": true, "weight": 100, "provenance": "test", "files": [{ "path": "mode.txt", "content": "target" }] },
+                { "id": "neu", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "test", "files": [{ "path": "mode.txt", "content": "neutral" }] }
+            ],
+            "candidates": [
+                { "id": "strong", "files": [{ "path": "tests/strong.test.js", "content": "// candidate" }] }
+            ],
+            "candidateRoots": ["tests"]
+        });
+
+        let manifest = verify_campaign(request, &VerifyCampaignOptions::default())
+            .await
+            .expect("verify_campaign should succeed");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(manifest["decision"]["status"], "VERIFIED");
+        assert_eq!(
+            manifest["decision"]["selectedCandidateIds"],
+            json!(["strong"])
+        );
+        let obs = manifest["observations"]
+            .as_array()
+            .expect("observations array");
+        assert_eq!(obs.len(), 12);
+        // Verify deterministic canonical order even under parallel execution
+        let run_ids: Vec<&str> = obs
+            .iter()
+            .filter_map(|o| o.get("runId").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            run_ids,
+            vec![
+                "control:bug:1",
+                "control:bug:2",
+                "control:neu:1",
+                "control:neu:2",
+                "control:ref:1",
+                "control:ref:2",
+                "strong:bug:1",
+                "strong:bug:2",
+                "strong:neu:1",
+                "strong:neu:2",
+                "strong:ref:1",
+                "strong:ref:2",
+            ]
+        );
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(replayed.valid, "manifest must replay cleanly");
+    }
 }

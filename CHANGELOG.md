@@ -12,6 +12,17 @@ schema, digest, and evidentiary invariant.
 
 ### Highlights
 
+- **Campaign Runtime Throughput, Frozen Snapshot & `testforge-command` Execution (`crates/engine-runtime-rs`)**:
+  - `verify_campaign` now creates **one frozen repository snapshot** at campaign start and computes
+    `repositoryDigest` directly from that immutable snapshot, eliminating mid-campaign TOCTOU drift
+    while skipping redundant copies of overlaid paths and reclaiming each run workspace immediately.
+  - Replaced sequential `(world, subject, attempt)` execution with **bounded parallel execution**
+    (`tokio::sync::Semaphore` + `JoinSet`, default `min(CPUs, 4)` locally / `2` for containers,
+    overridable via `ASSERTLEDGER_CONCURRENCY`), cutting a 24-run Node campaign from **5.43 s to
+    1.14 s (4.8× faster)** with byte-for-byte identical `decisionDigest`.
+  - Implemented fail-closed `testforge-command` `1.0.0` adapter execution (argv-only,
+    `TESTFORGE_RESULT_FILE` + `TESTFORGE_CANDIDATE_FILES`) and wired v5 `repository.include`
+    filtering into campaign snapshot inventory.
 - **MCP Apps (`SEP-1865`) Inline Proof Card (`ui://assertledger/proof-card.html`)**:
   - `assertledger mcp` now exposes MCP `resources/list` and `resources/read` serving a self-contained
     inline proof card (`ui://assertledger/proof-card.html`, MIME `text/html;profile=mcp-app`, zero
