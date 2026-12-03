@@ -557,6 +557,7 @@ fn build_recommended_actions(
     }
 
     let pending = count_pending_plug_changes(plug);
+    let gate_flag = if gate_enabled { " --gate" } else { "" };
 
     match proof {
         ProofStepResult::OptInNeeded => {
@@ -572,7 +573,7 @@ fn build_recommended_actions(
                     label_fr: "Brancher + lancer la demo 3 mondes".to_string(),
                     label_en: "Plug + run 3-world demo".to_string(),
                     command: format!(
-                        "assertledger start{repo_prefix} --write --allow-unsafe-execution --open {lang_flag}"
+                        "assertledger start{repo_prefix} --write{gate_flag} --allow-unsafe-execution --open {lang_flag}"
                     ),
                 });
             } else {
@@ -595,7 +596,9 @@ fn build_recommended_actions(
                 actions.push(RecommendedAction {
                     label_fr: "Brancher les assistants".to_string(),
                     label_en: "Plug assistants".to_string(),
-                    command: format!("assertledger start{repo_prefix} --write {lang_flag}"),
+                    command: format!(
+                        "assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"
+                    ),
                 });
             }
             if *valid && *decision_verified {
@@ -621,7 +624,9 @@ fn build_recommended_actions(
                 actions.push(RecommendedAction {
                     label_fr: "Brancher les assistants".to_string(),
                     label_en: "Plug assistants".to_string(),
-                    command: format!("assertledger start{repo_prefix} --write {lang_flag}"),
+                    command: format!(
+                        "assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"
+                    ),
                 });
             }
             if let Some(camp) = campaign_file {
@@ -631,15 +636,10 @@ fn build_recommended_actions(
                     command: format_verify_campaign_cmd(repo_display, camp),
                 });
             } else {
-                let check_cmd = if repo_display == "." {
-                    "assertledger check --dry-run".to_string()
-                } else {
-                    format!("cd {repo_arg} && assertledger check --dry-run")
-                };
                 actions.push(RecommendedAction {
-                    label_fr: "Preparer une preuve sur ce projet".to_string(),
-                    label_en: "Prepare a real repository proof".to_string(),
-                    command: check_cmd,
+                    label_fr: "Voir les options pour prouver ce projet".to_string(),
+                    label_en: "See options to prove this repository".to_string(),
+                    command: "assertledger check --help".to_string(),
                 });
             }
         }
