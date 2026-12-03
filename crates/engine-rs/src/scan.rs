@@ -899,6 +899,7 @@ pub fn walk_files_resilient(
     let mut files = Vec::new();
     let mut links = BTreeSet::new();
     let mut unreadable_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut spellings: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     let mut builder = WalkBuilder::new(root);
     builder
@@ -966,6 +967,13 @@ pub fn walk_files_resilient(
                 let Some(rel) = to_portable_rel(root, path) else {
                     continue;
                 };
+                let key = crate::common::portable_path_key(&rel)?;
+                if let Some(existing) = spellings.get(&key)
+                    && existing != &rel
+                {
+                    return Err("PORTABLE_PATH_COLLISION".to_string());
+                }
+                spellings.insert(key, rel.clone());
                 match fs::symlink_metadata(path) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {

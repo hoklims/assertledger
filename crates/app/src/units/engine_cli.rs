@@ -32,7 +32,7 @@ use engine_rs::container::{parse_container_runtime_command, parse_container_tran
 use engine_rs::demo::{FixtureDemoResult, run_fixture_demo_with};
 use engine_rs::engine::{
     RepositoryAuditOptions, RepositoryLinkAssessment, analyze_repository, assess_repository_links,
-    audit_repository, effective_excludes, walk_files,
+    audit_repository, effective_excludes,
 };
 use engine_rs::git_regression::{
     GitRegressionContainerOptions, GitRegressionOptions, render_git_regression_summary,
@@ -886,38 +886,36 @@ fn initialize_repository_cli(
         .collect();
     inv_exclude_list.extend(repository_exclude.iter().cloned());
     let inv_excludes = effective_excludes(&inv_exclude_list)?;
-    let (inv_files, inv_links) = if options.dry_run {
-        let resilient = engine_rs::scan::walk_files_resilient(&root, &inv_excludes)?;
-        if !resilient.unreadable_paths.is_empty() {
-            let preview: Vec<String> = resilient
-                .unreadable_paths
-                .iter()
-                .take(3)
-                .map(|u| format!("{} ({})", u.path, u.reason))
-                .collect();
-            let extra = resilient.unreadable_paths.len().saturating_sub(3);
-            let suffix = if extra > 0 {
-                format!(" (+{extra})")
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                io::stderr(),
-                "Note: skipped {} unreadable path(s) during doctor scan: {}{}",
-                resilient.unreadable_paths.len(),
-                preview.join(", "),
-                suffix
-            );
+    let resilient = engine_rs::scan::walk_files_resilient(&root, &inv_excludes)?;
+    if !resilient.unreadable_paths.is_empty() {
+        if !options.dry_run {
+            let first = &resilient.unreadable_paths[0];
+            return Err(format!("{}: {}", first.path, first.reason));
         }
-        (resilient.files, resilient.links)
-    } else {
-        let strict = walk_files(&root, &inv_excludes, true, None)?;
-        (strict.files, strict.links)
-    };
+        let preview: Vec<String> = resilient
+            .unreadable_paths
+            .iter()
+            .take(3)
+            .map(|u| format!("{} ({})", u.path, u.reason))
+            .collect();
+        let extra = resilient.unreadable_paths.len().saturating_sub(3);
+        let suffix = if extra > 0 {
+            format!(" (+{extra})")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "Note: skipped {} unreadable path(s) during doctor scan: {}{}",
+            resilient.unreadable_paths.len(),
+            preview.join(", "),
+            suffix
+        );
+    }
     let inventory = engine_rs::engine::RepositoryInventory {
-        files: inv_files,
+        files: resilient.files,
         directories: Vec::new(),
-        links: inv_links,
+        links: resilient.links,
         total_bytes: 0,
     };
 
