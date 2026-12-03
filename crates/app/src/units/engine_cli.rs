@@ -23,7 +23,7 @@ use diagnostics_rs::{
 };
 use engine_rs::common::{
     canonicalize, compare_ordinal, json_stringify_string, node_realpath, portable_path_key,
-    sha256_bytes, sha256_canonical, sha256_str,
+    sha256_bytes, sha256_canonical, sha256_file_streaming, sha256_str,
 };
 use engine_rs::connection::{
     ClientConnectionArtifact, ClientConnectionArtifactState, ClientConnectionResult,
@@ -66,6 +66,10 @@ const DEFAULT_EXCLUDES: &[&str] = &[".git", ".testforge", "node_modules"];
 const INIT_CONFIG_FILE: &str = "assertledger.config.json";
 const INIT_LOCK_FILE: &str = "assertledger.lock.json";
 const INIT_MANAGED_FILES: &[&str] = &[INIT_CONFIG_FILE, INIT_LOCK_FILE];
+const INIT_STATE_DIR: &str = ".assertledger";
+const INIT_STATE_FILE: &str = "init-state.json";
+const MAX_INIT_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INIT_TEST_SOURCE_BYTES: u64 = 256 * 1024;
 
 const SETUP_LIMITATIONS: &[&str] = &[
     "Setup configures static initialization and a read-only client connection only.",
@@ -870,6 +874,76 @@ fn is_ci_or_non_interactive_env() -> bool {
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
 }
 
+fn read_bounded_utf8(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn read_explicit_test_command_marker(root: &Path, expected_config_digest: &str) -> bool {
+    let state_path = root.join(INIT_STATE_DIR).join(INIT_STATE_FILE);
+    let Ok(meta) = fs::symlink_metadata(&state_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&state_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    val.get("explicitTestCommand").and_then(Value::as_bool) == Some(true)
+        && val.get("configDigest").and_then(Value::as_str) == Some(expected_config_digest)
+}
+
+fn sync_explicit_test_command_marker(
+    root: &Path,
+    config_digest: &str,
+    explicit_test_command: bool,
+) {
+    let state_dir = root.join(INIT_STATE_DIR);
+    let state_path = state_dir.join(INIT_STATE_FILE);
+    if !explicit_test_command {
+        if let Ok(meta) = fs::symlink_metadata(&state_path)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            let _ = fs::remove_file(&state_path);
+        }
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&state_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else if fs::create_dir_all(&state_dir).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&state_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return;
+    }
+    let payload = json!({
+        "schemaVersion": "1.0.0",
+        "configDigest": config_digest,
+        "explicitTestCommand": true,
+    });
+    if let Ok(text) = init_json_bytes(&payload) {
+        let tmp = state_dir.join(format!(
+            ".init-state-{}-{}.tmp",
+            std::process::id(),
+            INIT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if fs::write(&tmp, text.as_bytes()).is_ok() && fs::rename(&tmp, &state_path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>) {
     let mut opts = CliInitOptions {
         dry_run: true,
@@ -892,11 +966,12 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
 
+    let cfg_digest = sha256_canonical(&cfg_val).ok();
     let lock_matches_config = lock_val
         .as_ref()
         .and_then(|v| v.get("configDigest"))
         .and_then(Value::as_str)
-        .is_some_and(|expected| sha256_canonical(&cfg_val).ok().as_deref() == Some(expected));
+        .is_some_and(|expected| cfg_digest.as_deref() == Some(expected));
 
     if lock_matches_config
         && let Some(evidence) = lock_val
@@ -915,25 +990,50 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
         }
     }
 
-    // Preserve an operator-supplied `--test-command-json` whenever the config/lock pair
-    // is self-consistent and the recorded command differs from `package.json`'s `scripts.test`.
-    // Unrelated edits to `package.json` (e.g., version bumps or dependencies) still trigger
-    // lockfile regeneration via evidence digests without clobbering the custom command.
+    // Preserve an operator-supplied `--test-command-json` ONLY when:
+    // 1. Explicitly recorded in `.assertledger/init-state.json` for this exact configDigest
+    //    (survives unrelated `package.json` edits such as version bumps), OR
+    // 2. Legacy fallback (no state file): `package.json` evidence digest is byte-for-byte
+    //    unchanged AND recorded `testCommand` differs from `package.json`'s `scripts.test`
+    //    (proving the command did not come from `scripts.test`).
+    // If `scripts.test` changed on a non-override repository, neither condition holds, so
+    // the new `scripts.test` is detected cleanly instead of preserving a stale command.
     if lock_matches_config
+        && let Some(ref digest_str) = cfg_digest
         && let Some(cfg_cmd) = cfg_obj.get("testCommand")
         && let Some(parsed_cfg_cmd) = safe_init_command(cfg_cmd)
     {
-        let pkg_script_cmd = fs::read_to_string(root.join("package.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| {
-                v.get("scripts")
-                    .and_then(|s| s.get("test"))
-                    .and_then(Value::as_str)
-                    .and_then(parse_init_script)
-            });
+        let explicitly_recorded = read_explicit_test_command_marker(root, digest_str);
+        let legacy_unchanged_override = if explicitly_recorded {
+            false
+        } else {
+            let pkg_evidence_unchanged = lock_val
+                .as_ref()
+                .and_then(|v| v.get("evidence"))
+                .and_then(Value::as_array)
+                .is_none_or(|ev| {
+                    ev.iter()
+                        .find(|e| e.get("path").and_then(Value::as_str) == Some("package.json"))
+                        .is_none_or(|e| {
+                            let expected = e.get("digest").and_then(Value::as_str);
+                            let actual = sha256_file_streaming(&root.join("package.json")).ok();
+                            expected.is_some() && expected == actual.as_deref()
+                        })
+                });
+            let pkg_script_cmd =
+                read_bounded_utf8(&root.join("package.json"), MAX_INIT_MANIFEST_BYTES)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| {
+                        v.get("scripts")
+                            .and_then(|s| s.get("test"))
+                            .and_then(Value::as_str)
+                            .and_then(parse_init_script)
+                    });
+            pkg_evidence_unchanged && pkg_script_cmd.as_ref() != Some(&parsed_cfg_cmd)
+        };
 
-        if pkg_script_cmd.as_ref() != Some(&parsed_cfg_cmd) {
+        if explicitly_recorded || legacy_unchanged_override {
             opts.test_command = Some(cfg_cmd.clone());
             custom_test_cmd_placeholder = Some("<test-command.json>".to_string());
         }
@@ -1400,14 +1500,16 @@ fn initialize_repository_cli(
         .cloned()
         .collect();
 
-    let mut contents: HashMap<String, String> = HashMap::new();
-    let mut evidence_bytes: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut manifest_contents: HashMap<String, String> = HashMap::new();
+    let mut test_specifiers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut evidence_digests: HashMap<String, String> = HashMap::new();
     let mut unreadable_evidence: BTreeSet<String> = BTreeSet::new();
     for file in &in_scope_files {
-        if init_evidence_kind(file).is_some() || file == "package.json" || file == "pyproject.toml"
-        {
-            let bytes = match fs::read(root.join(file)) {
-                Ok(b) => b,
+        let ev_kind = init_evidence_kind(file);
+        if ev_kind.is_some() || file == "package.json" || file == "pyproject.toml" {
+            let full_path = root.join(file);
+            let digest = match sha256_file_streaming(&full_path) {
+                Ok(d) => d,
                 Err(e) if options.dry_run => {
                     let _ = writeln!(
                         io::stderr(),
@@ -1418,16 +1520,61 @@ fn initialize_repository_cli(
                 }
                 Err(e) => return Err(format!("{file}: {e}")),
             };
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            evidence_bytes.insert(file.clone(), bytes);
-            contents.insert(file.clone(), text);
+            evidence_digests.insert(file.clone(), digest);
+
+            if ev_kind == Some("PACKAGE_MANIFEST")
+                || file == "package.json"
+                || file == "pyproject.toml"
+            {
+                let text = match read_bounded_utf8(&full_path, MAX_INIT_MANIFEST_BYTES) {
+                    Ok(t) => t,
+                    Err(_) if options.dry_run => {
+                        unreadable_evidence.insert(file.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(format!("{file}: {e}")),
+                };
+                manifest_contents.insert(file.clone(), text);
+            } else if ev_kind == Some("TEST_SOURCE") {
+                let lower = file.to_ascii_lowercase();
+                let is_js = matches!(
+                    Path::new(&lower).extension().and_then(|e| e.to_str()),
+                    Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
+                );
+                if is_js {
+                    let text = match read_bounded_utf8(&full_path, MAX_INIT_TEST_SOURCE_BYTES) {
+                        Ok(t) => t,
+                        Err(_) if options.dry_run => {
+                            unreadable_evidence.insert(file.clone());
+                            continue;
+                        }
+                        Err(e) => return Err(format!("{file}: {e}")),
+                    };
+                    if let Ok(specs) = init_javascript_module_specifiers(&text, file) {
+                        let relevant: Vec<String> = specs
+                            .into_iter()
+                            .filter(|s| {
+                                s == "node:test"
+                                    || s == "bun:test"
+                                    || s == "vitest"
+                                    || s.starts_with("@vitest/")
+                                    || s == "jest"
+                                    || s.starts_with("@jest/")
+                            })
+                            .collect();
+                        if !relevant.is_empty() {
+                            test_specifiers.insert(file.clone(), relevant);
+                        }
+                    }
+                }
+            }
         }
     }
     if !unreadable_evidence.is_empty() {
         in_scope_files.retain(|f| !unreadable_evidence.contains(f));
     }
 
-    let package_doc: Option<Map<String, Value>> = match contents.get("package.json") {
+    let package_doc: Option<Map<String, Value>> = match manifest_contents.get("package.json") {
         None => None,
         Some(raw) => match serde_json::from_str::<Value>(raw) {
             Ok(Value::Object(obj)) => Some(obj),
@@ -1488,7 +1635,7 @@ fn initialize_repository_cli(
             manager_facts.insert(manager.to_string());
         }
     }
-    if let Some(pyproject) = contents.get("pyproject.toml") {
+    if let Some(pyproject) = manifest_contents.get("pyproject.toml") {
         if pyproject.contains("[tool.uv]") {
             manager_facts.insert("uv".to_string());
         }
@@ -1570,35 +1717,26 @@ fn initialize_repository_cli(
         }
     }
 
-    for (file, content) in &contents {
-        if init_evidence_kind(file) != Some("TEST_SOURCE")
-            && file != "pyproject.toml"
-            && file != "requirements.txt"
-        {
+    for file in &in_scope_files {
+        if init_evidence_kind(file) != Some("TEST_SOURCE") {
             continue;
         }
         let lower = file.to_ascii_lowercase();
-        let is_js = matches!(
-            Path::new(&lower).extension().and_then(|e| e.to_str()),
-            Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
-        );
-        if is_js {
-            if let Ok(specs) = init_javascript_module_specifiers(content, file) {
-                if specs.iter().any(|s| s == "node:test") {
-                    record_fw("node:test", file);
-                }
-                if specs
-                    .iter()
-                    .any(|s| s == "vitest" || s.starts_with("@vitest/"))
-                {
-                    record_fw("vitest", file);
-                }
-                if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
-                    record_fw("jest", file);
-                }
-                if specs.iter().any(|s| s == "bun:test") {
-                    record_fw("bun:test", file);
-                }
+        if let Some(specs) = test_specifiers.get(file) {
+            if specs.iter().any(|s| s == "node:test") {
+                record_fw("node:test", file);
+            }
+            if specs
+                .iter()
+                .any(|s| s == "vitest" || s.starts_with("@vitest/"))
+            {
+                record_fw("vitest", file);
+            }
+            if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
+                record_fw("jest", file);
+            }
+            if specs.iter().any(|s| s == "bun:test") {
+                record_fw("bun:test", file);
             }
         } else if lower.ends_with(".py") {
             let base = lower.rsplit('/').next().unwrap_or(&lower);
@@ -1632,7 +1770,7 @@ fn initialize_repository_cli(
             record_fw("pytest", "package.json");
         }
     }
-    if let Some(pyproject) = contents.get("pyproject.toml")
+    if let Some(pyproject) = manifest_contents.get("pyproject.toml")
         && (pyproject.contains("[tool.pytest.") || pyproject.contains("[tool.pytest]"))
     {
         record_fw("pytest", "pyproject.toml");
@@ -1885,7 +2023,7 @@ fn initialize_repository_cli(
                 adapter = Some(val);
                 adapter_recommendation = "operator-supplied";
                 adapter_evidence_path = Some(rel.clone());
-                evidence_bytes.insert(rel, bytes);
+                evidence_digests.insert(rel, sha256_bytes(&bytes));
             }
             Err(code) => {
                 let det = json!({
@@ -1923,14 +2061,11 @@ fn initialize_repository_cli(
                 if !init_bun_test_source(f) {
                     return false;
                 }
-                let content = contents.get(*f).map(String::as_str).unwrap_or("");
-                init_javascript_module_specifiers(content, f)
-                    .map(|specs| {
-                        specs
-                            .iter()
-                            .any(|s| matches!(s.as_str(), "bun:test" | "vitest" | "@jest/globals"))
-                    })
-                    .unwrap_or(false)
+                test_specifiers.get(*f).is_some_and(|specs| {
+                    specs
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "bun:test" | "vitest" | "@jest/globals"))
+                })
             })
             .cloned()
             .collect();
@@ -2000,7 +2135,7 @@ fn initialize_repository_cli(
 
     let mut evidence = Vec::with_capacity(evidence_files.len());
     for file in &evidence_files {
-        let bytes = evidence_bytes
+        let digest = evidence_digests
             .get(file)
             .ok_or_else(|| "INIT_EVIDENCE_SNAPSHOT_INCONSISTENT".to_string())?;
         let kind = if adapter_evidence_path.as_deref() == Some(file.as_str()) {
@@ -2010,7 +2145,7 @@ fn initialize_repository_cli(
         };
         evidence.push(json!({
             "path": file,
-            "digest": sha256_bytes(bytes),
+            "digest": digest,
             "kind": kind,
         }));
     }
@@ -2195,6 +2330,7 @@ fn initialize_repository_cli(
                 return Err(err.to_string());
             }
         }
+        sync_explicit_test_command_marker(&root, &config_digest, options.test_command.is_some());
     }
 
     Ok((
@@ -6448,6 +6584,72 @@ mod tests {
             other => panic!("expected Outdated with --package-manager npm, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&no_lock_repo);
+
+        // 5c. Changing `scripts.test` on a default (non-override) repo MUST be detected as drift
+        //     and `init --update` MUST adopt the new `scripts.test` instead of preserving the stale command!
+        let script_drift_repo = temp_cli_dir("script-drift-default");
+        fs::write(
+            script_drift_repo.join("package.json"),
+            r#"{"name":"script-drift","scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(script_drift_repo.join("package-lock.json"), "{}").unwrap();
+        fs::create_dir_all(script_drift_repo.join("test")).unwrap();
+        fs::write(
+            script_drift_repo.join("test/a.test.js"),
+            "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('a', () => assert.equal(1, 1));\n",
+        )
+        .unwrap();
+        let sd_str = script_drift_repo.to_string_lossy().into_owned();
+        let (sd_init, _) = initialize_repository_cli(
+            &sd_str,
+            &CliInitOptions {
+                dry_run: false,
+                ..CliInitOptions::default()
+            },
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(sd_init["status"], "CREATED", "{sd_init}");
+        fs::write(
+            script_drift_repo.join("package.json"),
+            r#"{"name":"script-drift","scripts":{"test":"node --test --test-concurrency=1"}}"#,
+        )
+        .unwrap();
+        match check_existing_config_status(&script_drift_repo, ".") {
+            Some(ExistingConfigStatus::Outdated { reason_code, .. }) => {
+                assert_eq!(reason_code, "CONFIG_CONFLICT");
+            }
+            other => {
+                panic!("expected Outdated(CONFIG_CONFLICT) on scripts.test change, got {other:?}")
+            }
+        }
+        let mut sd_cache = None;
+        let mut sd_out = Vec::new();
+        let mut sd_err = Vec::new();
+        let sd_code = handle_command(
+            "init",
+            &s_args(&["init", &sd_str, "--update"]),
+            &script_drift_repo,
+            &mut sd_cache,
+            &mut sd_out,
+            &mut sd_err,
+        );
+        assert_eq!(sd_code, Some(ExitCode::SUCCESS));
+        let sd_cfg = fs::read_to_string(script_drift_repo.join(INIT_CONFIG_FILE)).unwrap();
+        assert!(
+            sd_cfg.contains("--test-concurrency=1"),
+            "init --update must adopt updated scripts.test on non-override repo: {sd_cfg}"
+        );
+        // Verify streaming SHA-256 matches in-memory sha256_bytes across multiple 16 KiB chunks.
+        let chunk_file = script_drift_repo.join("multi-chunk.bin");
+        let payload = vec![0x5Au8; 40 * 1024 + 17];
+        fs::write(&chunk_file, &payload).unwrap();
+        assert_eq!(
+            sha256_file_streaming(&chunk_file).unwrap(),
+            sha256_bytes(&payload)
+        );
+        let _ = fs::remove_dir_all(&script_drift_repo);
 
         // 6. Operator-supplied `--adapter-config` must NOT be falsely flagged as Outdated when unchanged,
         //    and if drifted must preserve `--adapter-config` in the suggested update command!

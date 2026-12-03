@@ -1028,7 +1028,8 @@ pub fn run_start_with_style(
         ),
     };
     let campaign_file = discover_campaign_file(&root);
-    let existing_config_status = if inspection_error.is_none() {
+    let existing_config_status = if inspection_error.is_none() && !truncated && file_count <= 20_000
+    {
         engine_cli::check_existing_config_status(&root, &repo_display)
     } else {
         None
