@@ -1490,16 +1490,21 @@ fn render_guided_human(
                     )
                 );
             }
-            if let Some(ExistingConfigStatus::Outdated { diff, .. }) = existing_config_status {
+            if let Some(ExistingConfigStatus::Outdated { reason_code, diff }) =
+                existing_config_status
+            {
+                let target_file = if reason_code == "CONFIG_CONFLICT" {
+                    "assertledger.config.json"
+                } else {
+                    "assertledger.lock.json"
+                };
                 let preview = diff.first().map(|d| format!(" ({d})")).unwrap_or_default();
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {}",
                     style.bold_yellow("!"),
                     "Configuration locale",
-                    style.yellow(&format!(
-                        "assertledger.config.json n'est plus a jour{preview}"
-                    ))
+                    style.yellow(&format!("{target_file} n'est plus a jour{preview}"))
                 );
             }
 
@@ -1857,14 +1862,21 @@ fn render_guided_human(
                     )
                 );
             }
-            if let Some(ExistingConfigStatus::Outdated { diff, .. }) = existing_config_status {
+            if let Some(ExistingConfigStatus::Outdated { reason_code, diff }) =
+                existing_config_status
+            {
+                let target_file = if reason_code == "CONFIG_CONFLICT" {
+                    "assertledger.config.json"
+                } else {
+                    "assertledger.lock.json"
+                };
                 let preview = diff.first().map(|d| format!(" ({d})")).unwrap_or_default();
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {}",
                     style.bold_yellow("!"),
                     "Local configuration",
-                    style.yellow(&format!("assertledger.config.json is out of date{preview}"))
+                    style.yellow(&format!("{target_file} is out of date{preview}"))
                 );
             }
 

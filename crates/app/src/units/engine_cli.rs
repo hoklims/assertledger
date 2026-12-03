@@ -819,6 +819,34 @@ fn result_updatable_conflict_reasons(result: &Value) -> Vec<String> {
         .collect()
 }
 
+fn is_ci_env_value(val: Option<&str>) -> bool {
+    val.map(str::trim).is_some_and(|v| {
+        !v.is_empty() && !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+    })
+}
+
+fn is_ci_or_non_interactive_env() -> bool {
+    const CI_VARS: &[&str] = &[
+        "CI",
+        "GITHUB_ACTIONS",
+        "GITLAB_CI",
+        "CIRCLECI",
+        "BUILDKITE",
+        "TF_BUILD",
+        "JENKINS_URL",
+        "TRAVIS",
+    ];
+    if CI_VARS
+        .iter()
+        .any(|k| is_ci_env_value(std::env::var(k).ok().as_deref()))
+    {
+        return true;
+    }
+    std::env::var("TERM")
+        .ok()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
+}
+
 pub(crate) fn check_existing_config_status(root: &Path) -> Option<ExistingConfigStatus> {
     if !root.join(INIT_CONFIG_FILE).is_file() {
         return None;
@@ -836,6 +864,17 @@ pub(crate) fn check_existing_config_status(root: &Path) -> Option<ExistingConfig
     let status = result.get("status").and_then(Value::as_str)?;
     if status == "UNCHANGED" {
         return Some(ExistingConfigStatus::UpToDate);
+    }
+    if status == "WOULD_CREATE" {
+        if diff.is_empty() {
+            diff.push(format!(
+                "{INIT_LOCK_FILE}: repository evidence changed -> regenerate lockfile"
+            ));
+        }
+        return Some(ExistingConfigStatus::Outdated {
+            reason_code: "LOCK_DRIFT".to_string(),
+            diff,
+        });
     }
     let reasons = result_updatable_conflict_reasons(&result);
     if let Some(first_reason) = reasons.into_iter().next() {
@@ -4045,6 +4084,7 @@ fn handle_command_with_tty(
                 && !brief_mode
                 && is_tty
                 && io::stdin().is_terminal()
+                && !is_ci_or_non_interactive_env()
                 && !updatable_reasons.is_empty()
             {
                 let mut stdin_lock = io::stdin().lock();
@@ -6061,6 +6101,29 @@ mod tests {
             initialize_repository_cli(&root_str, &check_opts, &mut after_diff).unwrap();
         assert_eq!(after["status"], "UNCHANGED");
         assert!(after_diff.is_empty());
+
+        // 4. Lock-only drift (evidence changes while config stays identical) must be detected as Outdated, not Absent!
+        fs::write(repo.join("bun.lock"), "# updated lockfile content\n").unwrap();
+        match check_existing_config_status(&repo) {
+            Some(ExistingConfigStatus::Outdated { reason_code, diff }) => {
+                assert_eq!(reason_code, "LOCK_DRIFT");
+                assert!(
+                    diff.iter().any(|l| l.contains(INIT_LOCK_FILE)),
+                    "lock drift diff should reference lockfile: {diff:?}"
+                );
+            }
+            other => panic!("expected Outdated(LOCK_DRIFT), got {other:?}"),
+        }
+
+        // 5. CI env detector suppresses prompts on truthy values and allows false/0/empty.
+        assert!(is_ci_env_value(Some("true")));
+        assert!(is_ci_env_value(Some("1")));
+        assert!(is_ci_env_value(Some("YES")));
+        assert!(!is_ci_env_value(None));
+        assert!(!is_ci_env_value(Some("")));
+        assert!(!is_ci_env_value(Some("false")));
+        assert!(!is_ci_env_value(Some("0")));
+        assert!(!is_ci_env_value(Some("no")));
 
         let _ = fs::remove_dir_all(&repo);
     }
