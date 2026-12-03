@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.5.1] - 2026-12-03
+
+AssertLedger v3.5.1 resolves structural friction on existing and polyglot repositories:
+
+- **Silent noisy/cache subtrees (`engine_rs::scan`)**: `PermissionDenied` or traversal errors
+  inside standard excluded build/cache/venv directories (such as `.pytest_cache`, `.venv`,
+  `target`, `node_modules`) are now pruned cleanly instead of emitting false-positive warnings.
+- **Non-destructive coexistence with existing `.git/hooks/pre-push` (`plug` & `start`)**:
+  In `Auto` mode (`assertledger start`, `assertledger plug .`), a pre-existing user-owned
+  `.git/hooks/pre-push` (Husky, `pre-commit`, `prek`, `lefthook`, or custom script) is preserved
+  untouched (`SKIP_EXISTING`) with a clear chaining hint instead of blocking installation of AI
+  assistant skills, read-only MCP configs, and Claude/Cursor hooks. Explicit `--harness git` still
+  reports `CONFLICT` and never overwrites user hooks.
+- **Polyglot `doctor` disambiguation & accurate `--brief` output**:
+  - `--package-manager <pm>` now disambiguates polyglot repositories with multiple detected lockfiles
+    (symmetric with `--framework`).
+  - `doctor --brief` now reads `detections.framework` / `detections.packageManager`, translates all
+    ambiguity/missing-config reason codes into plain FR/EN, and emits tailored next-step flags.
+
 ## [3.5.0] - 2026-12-03
 
 AssertLedger v3.5.0 introduces a **universal, `.gitignore`-aware, resilient repository scanner**

@@ -371,6 +371,11 @@ enum PlannedWrite {
         executable: bool,
         created_by_assertledger: bool,
     },
+    SkipExisting {
+        rel_path: String,
+        kind: String,
+        detail: String,
+    },
     Conflict {
         rel_path: String,
         kind: String,
@@ -987,9 +992,12 @@ pub fn plug_repository_with_gate(
     }
 
     // 6. Git pre-push hook (only when `.git` directory exists; advisory by default).
+    // In `Auto` mode, a pre-existing user-owned `.git/hooks/pre-push` (e.g. husky, pre-commit,
+    // prek, lefthook) is preserved untouched via `SKIP_EXISTING` so it does not block plugging
+    // AI assistants; explicit `--harness git` still reports `CONFLICT`.
     if harness_set.contains(&Harness::Git) {
         if root.join(".git").is_dir() {
-            planned.push(plan_managed_text_file(
+            let planned_git = plan_managed_text_file(
                 &root,
                 GIT_HOOK_REL_PATH,
                 "git-pre-push-hook",
@@ -997,7 +1005,31 @@ pub fn plug_repository_with_gate(
                 &git_pre_push_hook_content(gate),
                 true,
                 &prev_lock_map,
-            )?);
+            )?;
+            let planned_git = match planned_git {
+                PlannedWrite::Conflict {
+                    rel_path,
+                    kind,
+                    detail,
+                } if matches!(selection, HarnessSelection::Auto)
+                    && detail == "existing user-owned file without AssertLedger marker" =>
+                {
+                    let chain_cmd = if gate {
+                        "assertledger hook git --strict"
+                    } else {
+                        "assertledger hook git"
+                    };
+                    PlannedWrite::SkipExisting {
+                        rel_path,
+                        kind,
+                        detail: format!(
+                            "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
+                        ),
+                    }
+                }
+                other => other,
+            };
+            planned.push(planned_git);
         } else if matches!(selection, HarnessSelection::Single(Harness::Git)) {
             planned.push(PlannedWrite::Conflict {
                 rel_path: GIT_HOOK_REL_PATH.to_string(),
@@ -1036,6 +1068,18 @@ pub fn plug_repository_with_gate(
                     detail: None,
                 });
             }
+            PlannedWrite::SkipExisting {
+                rel_path,
+                kind,
+                detail,
+            } => {
+                actions.push(PlugActionItem {
+                    path: rel_path.clone(),
+                    kind: kind.clone(),
+                    action: "SKIP_EXISTING".to_string(),
+                    detail: Some(detail.clone()),
+                });
+            }
             PlannedWrite::Conflict {
                 rel_path,
                 kind,
@@ -1054,9 +1098,9 @@ pub fn plug_repository_with_gate(
 
     let mode = if write { "write" } else { "dry-run" }.to_string();
     let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
-    let has_blocking_hook = actions
-        .iter()
-        .any(|a| is_blocking_hook_path(&a.path) && a.action != "CONFLICT");
+    let has_blocking_hook = actions.iter().any(|a| {
+        is_blocking_hook_path(&a.path) && !matches!(a.action.as_str(), "CONFLICT" | "SKIP_EXISTING")
+    });
     let effective_gate = gate && has_blocking_hook;
 
     if !conflicts.is_empty() {
@@ -1135,7 +1179,9 @@ pub fn plug_repository_with_gate(
                     },
                 );
             }
-            PlannedWrite::AlreadyInstalledExternal { .. } | PlannedWrite::Conflict { .. } => {}
+            PlannedWrite::AlreadyInstalledExternal { .. }
+            | PlannedWrite::SkipExisting { .. }
+            | PlannedWrite::Conflict { .. } => {}
         }
     }
 

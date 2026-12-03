@@ -408,7 +408,7 @@ fn count_pending_plug_changes(plug: &PlugResult) -> usize {
         .filter(|a| {
             !matches!(
                 a.action.to_ascii_uppercase().as_str(),
-                "UNCHANGED" | "SKIP" | "ABSENT"
+                "UNCHANGED" | "SKIP" | "SKIP_EXISTING" | "ABSENT"
             )
         })
         .count()
@@ -1445,6 +1445,21 @@ fn render_guided_human(
                     style.yellow(&format!("({pending} fichier(s) prets a brancher)"))
                 );
             }
+            if plug
+                .actions
+                .iter()
+                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
+            {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Hook Git pre-push",
+                    style.yellow(
+                        "deja present (conserve intact — ajoutez 'assertledger hook git' dans votre hook si souhaite)"
+                    )
+                );
+            }
 
             let proof_label = match proof {
                 ProofStepResult::ReplayedExisting {
@@ -1783,6 +1798,21 @@ fn render_guided_human(
                     "Assistants & hooks",
                     format_list(&plug.harnesses, "universal skill"),
                     style.yellow(&format!("({pending} file(s) ready to configure)"))
+                );
+            }
+            if plug
+                .actions
+                .iter()
+                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
+            {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Git pre-push hook",
+                    style.yellow(
+                        "already present (kept untouched — add 'assertledger hook git' to your hook manager if desired)"
+                    )
                 );
             }
 

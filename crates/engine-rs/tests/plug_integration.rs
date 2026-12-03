@@ -258,9 +258,42 @@ fn detects_conflicts_on_mcp_json_and_git_hook_without_overwriting() {
     let user_hook = "#!/bin/sh\necho user custom pre-push\n";
     fs::write(repo_c.path().join(GIT_HOOK_REL_PATH), user_hook).unwrap();
 
-    let res_c = plug_repository(repo_c.path(), HarnessSelection::Auto, true).expect("conflict c");
-    assert_eq!(res_c.status, "CONFLICT");
-    assert!(res_c.conflicts.contains(&GIT_HOOK_REL_PATH.to_string()));
+    // Explicit `--harness git` MUST still report CONFLICT and never overwrite the user's hook.
+    let res_c_git = plug_repository(repo_c.path(), HarnessSelection::Single(Harness::Git), true)
+        .expect("conflict c git");
+    assert_eq!(res_c_git.status, "CONFLICT");
+    assert!(res_c_git.conflicts.contains(&GIT_HOOK_REL_PATH.to_string()));
+    assert_eq!(
+        fs::read_to_string(repo_c.path().join(GIT_HOOK_REL_PATH)).unwrap(),
+        user_hook
+    );
+
+    // Auto mode preserves the user's pre-push hook (`SKIP_EXISTING`) while cleanly plugging the
+    // portable skill and read-only MCP config!
+    let res_c_auto = plug_repository(repo_c.path(), HarnessSelection::Auto, true)
+        .expect("auto skip existing git hook");
+    assert_eq!(res_c_auto.status, "WRITTEN");
+    assert!(res_c_auto.conflicts.is_empty());
+    assert!(
+        res_c_auto
+            .actions
+            .iter()
+            .any(|a| a.path == GIT_HOOK_REL_PATH && a.action == "SKIP_EXISTING"),
+        "pre-existing user hook must be reported as SKIP_EXISTING: {:?}",
+        res_c_auto.actions
+    );
+    assert_eq!(
+        fs::read_to_string(repo_c.path().join(GIT_HOOK_REL_PATH)).unwrap(),
+        user_hook,
+        "user hook must remain 100% untouched"
+    );
+    assert!(repo_c.path().join(SKILL_REL_PATH).is_file());
+    assert!(repo_c.path().join(".mcp.json").is_file());
+
+    // Unplug MUST still leave the user's pre-existing hook 100% intact!
+    let unplugged_c =
+        unplug_repository(repo_c.path(), HarnessSelection::Auto, true).expect("unplug c");
+    assert_eq!(unplugged_c.status, "REMOVED");
     assert_eq!(
         fs::read_to_string(repo_c.path().join(GIT_HOOK_REL_PATH)).unwrap(),
         user_hook
