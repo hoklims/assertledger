@@ -915,9 +915,10 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
         }
     }
 
-    // Preserve an operator-supplied `--test-command-json` when the config/lock pair is
-    // self-consistent and `package.json` evidence has not drifted, so unchanged
-    // custom-command configs are never flagged as OUTDATED or clobbered on update.
+    // Preserve an operator-supplied `--test-command-json` whenever the config/lock pair
+    // is self-consistent and the recorded command differs from `package.json`'s `scripts.test`.
+    // Unrelated edits to `package.json` (e.g., version bumps or dependencies) still trigger
+    // lockfile regeneration via evidence digests without clobbering the custom command.
     if lock_matches_config
         && let Some(cfg_cmd) = cfg_obj.get("testCommand")
         && let Some(parsed_cfg_cmd) = safe_init_command(cfg_cmd)
@@ -932,23 +933,7 @@ fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>
                     .and_then(parse_init_script)
             });
 
-        let pkg_evidence_unchanged = lock_val
-            .as_ref()
-            .and_then(|v| v.get("evidence"))
-            .and_then(Value::as_array)
-            .is_none_or(|ev| {
-                ev.iter()
-                    .find(|e| e.get("path").and_then(Value::as_str) == Some("package.json"))
-                    .is_none_or(|e| {
-                        let expected = e.get("digest").and_then(Value::as_str);
-                        let actual = fs::read(root.join("package.json"))
-                            .ok()
-                            .map(|b| sha256_bytes(&b));
-                        expected.is_some() && expected == actual.as_deref()
-                    })
-            });
-
-        if pkg_evidence_unchanged && pkg_script_cmd.as_ref() != Some(&parsed_cfg_cmd) {
+        if pkg_script_cmd.as_ref() != Some(&parsed_cfg_cmd) {
             opts.test_command = Some(cfg_cmd.clone());
             custom_test_cmd_placeholder = Some("<test-command.json>".to_string());
         }
@@ -6390,7 +6375,13 @@ mod tests {
             "interactive update must keep custom testCommand AND add new test file: {preserved_cfg}"
         );
 
-        // Explicit `init . --update` via CLI handler must also preserve recorded custom testCommand!
+        // Explicit `init . --update` via CLI handler must also preserve recorded custom testCommand
+        // even after an unrelated package.json edit (e.g., version bump)!
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"demo","version":"1.0.1","scripts":{"test":"bun test"}}"#,
+        )
+        .unwrap();
         fs::write(
             repo.join("tests/four.test.ts"),
             "import { test, expect } from 'bun:test';\ntest('4', () => expect(4).toBe(4));\n",
