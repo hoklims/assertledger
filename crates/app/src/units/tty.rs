@@ -147,7 +147,7 @@ impl Style {
     ) -> String {
         let header_content = title.chars().count()
             + right_label.chars().count()
-            + if right_label.is_empty() { 4 } else { 7 };
+            + if right_label.is_empty() { 6 } else { 9 };
         let body_max = body_lines
             .iter()
             .map(|l| Self::visible_len(l) + 4)
@@ -156,7 +156,7 @@ impl Style {
         let width = min_width.max(header_content).max(body_max);
 
         let top = if right_label.is_empty() {
-            let dashes = width.saturating_sub(title.chars().count() + 4);
+            let dashes = width.saturating_sub(title.chars().count() + 5).max(1);
             format!(
                 "{} {} {}",
                 self.dim("╭─"),
@@ -165,7 +165,7 @@ impl Style {
             )
         } else {
             let dashes = width
-                .saturating_sub(title.chars().count() + right_label.chars().count() + 7)
+                .saturating_sub(title.chars().count() + right_label.chars().count() + 8)
                 .max(1);
             format!(
                 "{} {} {} {} {}",
