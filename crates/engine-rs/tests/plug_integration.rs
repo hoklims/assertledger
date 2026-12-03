@@ -459,4 +459,29 @@ fn plug_gate_fails_closed_in_git_hook_and_requires_installed_hook_for_gate_statu
         hook.contains("exit 1"),
         "gated hook must fail closed if assertledger is not on PATH: {hook}"
     );
+
+    // 3. Advisory Git hook + subsequent `--harness codex --write --gate` must NOT claim gate=true.
+    let mixed = TempRepo::new("plug-gate-advisory-git-then-codex");
+    fs::create_dir_all(mixed.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::create_dir_all(mixed.path().join(".codex")).expect("mkdir .codex");
+    let adv_git = plug_repository_with_gate(
+        mixed.path(),
+        HarnessSelection::Single(Harness::Git),
+        true,
+        false,
+    )
+    .expect("advisory git");
+    assert!(!adv_git.gate);
+    let codex_gate = plug_repository_with_gate(
+        mixed.path(),
+        HarnessSelection::Single(Harness::Codex),
+        true,
+        true,
+    )
+    .expect("codex gate");
+    assert!(
+        !codex_gate.gate,
+        "untouched advisory Git hook must not be treated as active gate"
+    );
+    assert!(!read_plug_gate_status(mixed.path()));
 }

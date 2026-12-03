@@ -115,6 +115,10 @@ fn start_write_demo_gate_matrix_and_shell_safe_quoting() {
     assert_eq!(parsed["step3Proof"]["isolation"], "UNSANDBOXED");
     assert_eq!(parsed["step3Proof"]["scope"], "SHIPPED_FIXTURE_ONLY");
     assert_eq!(parsed["step3Proof"]["valid"], true);
+    assert_eq!(
+        parsed["maturity"]["checks"]["validProofPresent"], false,
+        "shipped fixture demo must stay separate from repository proof readiness"
+    );
     assert!(report.is_file(), "Simple View HTML report must be written");
     assert!(dir.join(".agents/skills/assertledger/SKILL.md").is_file());
     assert!(dir.join(".mcp.json").is_file());
@@ -262,6 +266,35 @@ fn start_ignores_config_file_uses_container_flags_and_handles_proof_errors() {
             .any(|c| c == "assertledger verify request.json --json > manifest.json"),
         "container campaign should omit --allow-unsafe-execution and save manifest.json: {cmds:?}"
     );
+
+    // Cross-directory invocation must cd into the inspected repo before running verify
+    let caller = temp_repo("verify-cross-cwd");
+    let cross_verify = Command::new(bin())
+        .args([
+            "start",
+            dir.to_str().expect("utf8"),
+            "--json",
+            "--lang",
+            "en",
+        ])
+        .current_dir(&caller)
+        .output()
+        .expect("cross-dir start with campaign");
+    assert!(cross_verify.status.success());
+    let cross_json: Value = serde_json::from_slice(&cross_verify.stdout).expect("parse json");
+    let cross_cmds: Vec<String> = cross_json["nextCommands"]
+        .as_array()
+        .expect("nextCommands")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(
+        cross_cmds.iter().any(|c| c.starts_with("cd ")
+            && c.ends_with("&& assertledger verify request.json --json > manifest.json")),
+        "cross-dir campaign command must run from inspected repo: {cross_cmds:?}"
+    );
+    let _ = fs::remove_dir_all(&caller);
 
     // Plug with --gate, then place a corrupt manifest: must NOT claim hardened!
     let plug_gate = Command::new(bin())

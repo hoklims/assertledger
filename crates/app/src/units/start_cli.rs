@@ -493,6 +493,25 @@ struct RecommendedAction {
     command: String,
 }
 
+fn format_verify_campaign_cmd(repo_display: &str, camp: &DiscoveredCampaign) -> String {
+    let camp_arg = quote_cli_arg(&camp.rel_path);
+    let verify_part = match camp.isolation_kind.as_str() {
+        "container" => format!("assertledger verify {camp_arg} --json > manifest.json"),
+        "windows-native" => format!(
+            "assertledger verify --allow-windows-native-execution {camp_arg} --json > manifest.json"
+        ),
+        _ => format!(
+            "assertledger verify --allow-unsafe-execution {camp_arg} --json > manifest.json"
+        ),
+    };
+    if repo_display == "." {
+        verify_part
+    } else {
+        let repo_arg = format_repo_arg(repo_display);
+        format!("cd {repo_arg} && {verify_part}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_recommended_actions(
     repo_display: &str,
@@ -539,21 +558,10 @@ fn build_recommended_actions(
     match proof {
         ProofStepResult::OptInNeeded => {
             if let Some(camp) = campaign_file {
-                let camp_arg = format_manifest_arg(repo_display, &camp.rel_path);
-                let out_arg = format_manifest_arg(repo_display, "manifest.json");
-                let verify_cmd = match camp.isolation_kind.as_str() {
-                    "container" => format!("assertledger verify {camp_arg} --json > {out_arg}"),
-                    "windows-native" => format!(
-                        "assertledger verify --allow-windows-native-execution {camp_arg} --json > {out_arg}"
-                    ),
-                    _ => format!(
-                        "assertledger verify --allow-unsafe-execution {camp_arg} --json > {out_arg}"
-                    ),
-                };
                 actions.push(RecommendedAction {
                     label_fr: "Lancer la passe de verification".to_string(),
                     label_en: "Run verification pass".to_string(),
-                    command: verify_cmd,
+                    command: format_verify_campaign_cmd(repo_display, camp),
                 });
             }
             if plug.mode == "dry-run" && pending > 0 {
@@ -613,11 +621,22 @@ fn build_recommended_actions(
                     command: format!("assertledger start{repo_prefix} --write {lang_flag}"),
                 });
             }
-            if !gate_enabled {
+            if let Some(camp) = campaign_file {
                 actions.push(RecommendedAction {
-                    label_fr: "Activer le gate bloquant (hooks)".to_string(),
-                    label_en: "Enable blocking hook gate".to_string(),
-                    command: format!("assertledger plug {repo_arg} --write --gate"),
+                    label_fr: "Prouver ce projet (passe reelle)".to_string(),
+                    label_en: "Prove this repository".to_string(),
+                    command: format_verify_campaign_cmd(repo_display, camp),
+                });
+            } else {
+                let check_cmd = if repo_display == "." {
+                    "assertledger check --dry-run".to_string()
+                } else {
+                    format!("cd {repo_arg} && assertledger check --dry-run")
+                };
+                actions.push(RecommendedAction {
+                    label_fr: "Preparer une preuve sur ce projet".to_string(),
+                    label_en: "Prepare a real repository proof".to_string(),
+                    command: check_cmd,
                 });
             }
         }
@@ -1030,15 +1049,14 @@ pub fn run_start_with_style(
     let is_plugged = inspection_error.is_none()
         && plug_res.status != "CONFLICT"
         && (plug_res.mode == "write" || pending_plug == 0);
-    let has_valid_proof = match &proof_res {
+    let has_valid_proof = matches!(
+        &proof_res,
         ProofStepResult::ReplayedExisting {
-            valid,
-            decision_verified,
+            valid: true,
+            decision_verified: true,
             ..
-        } => *valid && *decision_verified,
-        ProofStepResult::RanFixtureDemo { valid, .. } => *valid,
-        _ => false,
-    };
+        }
+    );
     let maturity = MaturityAssessment::compute(
         !frameworks.is_empty(),
         test_file_count > 0,

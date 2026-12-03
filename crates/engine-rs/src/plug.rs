@@ -151,9 +151,31 @@ fn is_blocking_hook_path(rel_path: &str) -> bool {
     )
 }
 
+fn blocking_hook_strict_marker(rel_path: &str) -> Option<&'static str> {
+    match rel_path {
+        GIT_HOOK_REL_PATH => Some("assertledger hook git --strict"),
+        ".claude/settings.json" => Some("assertledger hook claude-code --strict"),
+        ".cursor/hooks.json" => Some("assertledger hook cursor --strict"),
+        _ => None,
+    }
+}
+
+fn has_active_blocking_hook_on_disk<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    paths.into_iter().any(|rel_path| {
+        let Some(marker) = blocking_hook_strict_marker(rel_path) else {
+            return false;
+        };
+        fs::read_to_string(root.join(rel_path))
+            .map(|content| content.contains(marker))
+            .unwrap_or(false)
+    })
+}
+
 /// Returns `true` when `.assertledger/plug.lock.json` records `gate: true` AND at least one
-/// managed blocking hook file (`.git/hooks/pre-push`, `.claude/settings.json`, or
-/// `.cursor/hooks.json`) is tracked in the lockfile and present on disk.
+/// tracked blocking hook file on disk is actually configured in `--strict` mode.
 pub fn read_plug_gate_status(root: &Path) -> bool {
     let Ok(Some(lock)) = read_existing_lock(root) else {
         return false;
@@ -161,9 +183,7 @@ pub fn read_plug_gate_status(root: &Path) -> bool {
     if !lock.gate {
         return false;
     }
-    lock.entries
-        .iter()
-        .any(|entry| is_blocking_hook_path(&entry.path) && root.join(&entry.path).is_file())
+    has_active_blocking_hook_on_disk(root, lock.entries.iter().map(|entry| entry.path.as_str()))
 }
 
 /// Auto-detects present AI harnesses and Git in `root`.
@@ -1119,10 +1139,8 @@ pub fn plug_repository_with_gate(
         }
     }
 
-    let lock_has_blocking_hook = merged_entries
-        .keys()
-        .any(|path| is_blocking_hook_path(path));
-    let final_gate = gate && lock_has_blocking_hook;
+    let final_gate =
+        has_active_blocking_hook_on_disk(&root, merged_entries.keys().map(String::as_str));
 
     let lock_file = PlugLockFile {
         schema_version: "1.0.0".to_string(),
