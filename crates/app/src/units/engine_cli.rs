@@ -582,6 +582,7 @@ pub(crate) enum ExistingConfigStatus {
     Outdated {
         reason_code: String,
         diff: Vec<String>,
+        update_command: String,
     },
 }
 
@@ -847,24 +848,149 @@ fn is_ci_or_non_interactive_env() -> bool {
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("dumb"))
 }
 
-pub(crate) fn check_existing_config_status(root: &Path) -> Option<ExistingConfigStatus> {
-    if !root.join(INIT_CONFIG_FILE).is_file() {
-        return None;
-    }
-    let root_str = root.to_string_lossy().into_owned();
-    let opts = CliInitOptions {
+fn recover_operator_init_options(root: &Path) -> (CliInitOptions, Option<String>) {
+    let mut opts = CliInitOptions {
         dry_run: true,
         update: false,
         ..CliInitOptions::default()
     };
+    let mut custom_test_cmd_placeholder: Option<String> = None;
+
+    let Ok(cfg_raw) = fs::read_to_string(root.join(INIT_CONFIG_FILE)) else {
+        return (opts, None);
+    };
+    let Ok(cfg_val) = serde_json::from_str::<Value>(&cfg_raw) else {
+        return (opts, None);
+    };
+    let Some(cfg_obj) = cfg_val.as_object() else {
+        return (opts, None);
+    };
+
+    let lock_val = fs::read_to_string(root.join(INIT_LOCK_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+
+    if let Some(evidence) = lock_val
+        .as_ref()
+        .and_then(|v| v.get("evidence"))
+        .and_then(Value::as_array)
+    {
+        for entry in evidence {
+            if entry.get("kind").and_then(Value::as_str) == Some("ADAPTER_CONFIG")
+                && let Some(path) = entry.get("path").and_then(Value::as_str)
+                && !path.is_empty()
+            {
+                opts.adapter_config_path = Some(path.to_string());
+                break;
+            }
+        }
+    }
+
+    // Preserve an operator-supplied `--test-command-json` when `package.json` evidence
+    // has not drifted, so unchanged custom-command configs are never flagged as OUTDATED.
+    if let Some(cfg_cmd) = cfg_obj.get("testCommand")
+        && let Some(parsed_cfg_cmd) = safe_init_command(cfg_cmd)
+    {
+        let pkg_script_cmd = fs::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("scripts")
+                    .and_then(|s| s.get("test"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_init_script)
+            });
+
+        let pkg_evidence_unchanged = lock_val
+            .as_ref()
+            .and_then(|v| v.get("evidence"))
+            .and_then(Value::as_array)
+            .is_none_or(|ev| {
+                ev.iter()
+                    .find(|e| e.get("path").and_then(Value::as_str) == Some("package.json"))
+                    .is_none_or(|e| {
+                        let expected = e.get("digest").and_then(Value::as_str);
+                        let actual = fs::read(root.join("package.json"))
+                            .ok()
+                            .map(|b| sha256_bytes(&b));
+                        expected.is_some() && expected == actual.as_deref()
+                    })
+            });
+
+        if pkg_evidence_unchanged && pkg_script_cmd.as_ref() != Some(&parsed_cfg_cmd) {
+            opts.test_command = Some(cfg_cmd.clone());
+            custom_test_cmd_placeholder = Some("<test-command.json>".to_string());
+        }
+    }
+
+    (opts, custom_test_cmd_placeholder)
+}
+
+pub(crate) fn check_existing_config_status(
+    root: &Path,
+    repo_display: &str,
+) -> Option<ExistingConfigStatus> {
+    if !root.join(INIT_CONFIG_FILE).is_file() {
+        return None;
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let (mut opts, custom_test_cmd_placeholder) = recover_operator_init_options(root);
     let mut diff = Vec::new();
-    let Ok((result, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) else {
+    let Ok((mut result, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) else {
         return None;
     };
+
+    // On polyglot repositories where an operator previously disambiguated via `--framework`
+    // or `--package-manager`, replay those recorded choices if default detection is ambiguous.
+    let initial_reasons: Vec<String> = result
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if initial_reasons.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "PACKAGE_MANAGER_AMBIGUOUS" | "FRAMEWORK_AMBIGUOUS"
+        )
+    }) && let Ok(cfg_raw) = fs::read_to_string(root.join(INIT_CONFIG_FILE))
+        && let Ok(Value::Object(cfg_obj)) = serde_json::from_str::<Value>(&cfg_raw)
+    {
+        let mut retried = false;
+        if initial_reasons
+            .iter()
+            .any(|c| c == "PACKAGE_MANAGER_AMBIGUOUS")
+            && let Some(pm) = cfg_obj.get("packageManager").and_then(Value::as_str)
+            && is_init_package_manager(pm)
+        {
+            opts.package_manager = Some(pm.to_string());
+            retried = true;
+        }
+        if initial_reasons.iter().any(|c| c == "FRAMEWORK_AMBIGUOUS")
+            && let Some(fw) = cfg_obj.get("framework").and_then(Value::as_str)
+            && is_init_framework(fw)
+        {
+            opts.framework = Some(fw.to_string());
+            retried = true;
+        }
+        if retried {
+            diff.clear();
+            if let Ok((res2, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) {
+                result = res2;
+            }
+        }
+    }
+
     let status = result.get("status").and_then(Value::as_str)?;
     if status == "UNCHANGED" {
         return Some(ExistingConfigStatus::UpToDate);
     }
+    let update_command =
+        format_init_update_command(repo_display, &opts, custom_test_cmd_placeholder.as_deref());
     if status == "WOULD_CREATE" {
         if diff.is_empty() {
             diff.push(format!(
@@ -874,6 +1000,7 @@ pub(crate) fn check_existing_config_status(root: &Path) -> Option<ExistingConfig
         return Some(ExistingConfigStatus::Outdated {
             reason_code: "LOCK_DRIFT".to_string(),
             diff,
+            update_command,
         });
     }
     let reasons = result_updatable_conflict_reasons(&result);
@@ -881,6 +1008,7 @@ pub(crate) fn check_existing_config_status(root: &Path) -> Option<ExistingConfig
         return Some(ExistingConfigStatus::Outdated {
             reason_code: first_reason,
             diff,
+            update_command,
         });
     }
     None
@@ -6104,8 +6232,10 @@ mod tests {
 
         // 4. Lock-only drift (evidence changes while config stays identical) must be detected as Outdated, not Absent!
         fs::write(repo.join("bun.lock"), "# updated lockfile content\n").unwrap();
-        match check_existing_config_status(&repo) {
-            Some(ExistingConfigStatus::Outdated { reason_code, diff }) => {
+        match check_existing_config_status(&repo, ".") {
+            Some(ExistingConfigStatus::Outdated {
+                reason_code, diff, ..
+            }) => {
                 assert_eq!(reason_code, "LOCK_DRIFT");
                 assert!(
                     diff.iter().any(|l| l.contains(INIT_LOCK_FILE)),
@@ -6115,7 +6245,71 @@ mod tests {
             other => panic!("expected Outdated(LOCK_DRIFT), got {other:?}"),
         }
 
-        // 5. CI env detector suppresses prompts on truthy values and allows false/0/empty.
+        // 5. Operator-supplied `--test-command-json` must NOT be falsely flagged as Outdated when unchanged!
+        let custom_cmd = json!({ "executable": "bun", "arguments": ["test", "--bail"] });
+        let custom_opts = CliInitOptions {
+            dry_run: false,
+            update: true,
+            test_command: Some(custom_cmd),
+            ..CliInitOptions::default()
+        };
+        let (custom_created, _) =
+            initialize_repository_cli(&root_str, &custom_opts, &mut Vec::new()).unwrap();
+        assert_eq!(custom_created["status"], "CREATED");
+        assert_eq!(
+            check_existing_config_status(&repo, "."),
+            Some(ExistingConfigStatus::UpToDate),
+            "unchanged repo with custom --test-command-json must be UpToDate"
+        );
+
+        // 6. Operator-supplied `--adapter-config` must NOT be falsely flagged as Outdated when unchanged,
+        //    and if drifted must preserve `--adapter-config` in the suggested update command!
+        let adapter_file = repo.join("custom-adapter.json");
+        fs::write(
+            &adapter_file,
+            json!({
+                "kind": "testforge-command",
+                "executable": "bun",
+                "arguments": ["test", "tests/one.test.ts"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let adapter_opts = CliInitOptions {
+            dry_run: false,
+            update: true,
+            adapter_config_path: Some("custom-adapter.json".to_string()),
+            ..CliInitOptions::default()
+        };
+        let (adapter_created, _) =
+            initialize_repository_cli(&root_str, &adapter_opts, &mut Vec::new()).unwrap();
+        assert_eq!(adapter_created["status"], "CREATED", "{adapter_created}");
+        assert_eq!(
+            check_existing_config_status(&repo, "."),
+            Some(ExistingConfigStatus::UpToDate),
+            "unchanged repo with --adapter-config must be UpToDate"
+        );
+        fs::write(
+            &adapter_file,
+            json!({
+                "kind": "testforge-command",
+                "executable": "bun",
+                "arguments": ["test", "tests/one.test.ts", "tests/two.test.ts"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        match check_existing_config_status(&repo, ".") {
+            Some(ExistingConfigStatus::Outdated { update_command, .. }) => {
+                assert!(
+                    update_command.contains("--adapter-config custom-adapter.json"),
+                    "update command should preserve --adapter-config: {update_command}"
+                );
+            }
+            other => panic!("expected Outdated with --adapter-config preserved, got {other:?}"),
+        }
+
+        // 7. CI env detector suppresses prompts on truthy values and allows false/0/empty.
         assert!(is_ci_env_value(Some("true")));
         assert!(is_ci_env_value(Some("1")));
         assert!(is_ci_env_value(Some("YES")));

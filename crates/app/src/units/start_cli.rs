@@ -515,14 +515,11 @@ fn build_recommended_actions(
         return actions;
     }
 
-    if matches!(
-        existing_config_status,
-        Some(ExistingConfigStatus::Outdated { .. })
-    ) {
+    if let Some(ExistingConfigStatus::Outdated { update_command, .. }) = existing_config_status {
         actions.push(RecommendedAction {
             label_fr: "Mettre a jour la configuration".to_string(),
             label_en: "Update local configuration".to_string(),
-            command: format!("assertledger init {repo_arg} --update"),
+            command: update_command.clone(),
         });
     }
 
@@ -1032,7 +1029,7 @@ pub fn run_start_with_style(
     };
     let campaign_file = discover_campaign_file(&root);
     let existing_config_status = if inspection_error.is_none() {
-        engine_cli::check_existing_config_status(&root)
+        engine_cli::check_existing_config_status(&root, &repo_display)
     } else {
         None
     };
@@ -1490,8 +1487,9 @@ fn render_guided_human(
                     )
                 );
             }
-            if let Some(ExistingConfigStatus::Outdated { reason_code, diff }) =
-                existing_config_status
+            if let Some(ExistingConfigStatus::Outdated {
+                reason_code, diff, ..
+            }) = existing_config_status
             {
                 let target_file = if reason_code == "CONFIG_CONFLICT" {
                     "assertledger.config.json"
@@ -1862,8 +1860,9 @@ fn render_guided_human(
                     )
                 );
             }
-            if let Some(ExistingConfigStatus::Outdated { reason_code, diff }) =
-                existing_config_status
+            if let Some(ExistingConfigStatus::Outdated {
+                reason_code, diff, ..
+            }) = existing_config_status
             {
                 let target_file = if reason_code == "CONFIG_CONFLICT" {
                     "assertledger.config.json"
