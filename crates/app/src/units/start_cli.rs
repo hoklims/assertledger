@@ -35,6 +35,7 @@ use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
+use crate::units::engine_cli::{self, ExistingConfigStatus};
 use crate::units::tty::{self, Style};
 use crate::units::view_cli;
 
@@ -476,6 +477,7 @@ fn format_verify_campaign_cmd(repo_display: &str, camp: &DiscoveredCampaign) -> 
 fn build_recommended_actions(
     repo_display: &str,
     inspection_error: Option<&str>,
+    existing_config_status: Option<&ExistingConfigStatus>,
     plug: &PlugResult,
     proof: &ProofStepResult,
     campaign_file: Option<&DiscoveredCampaign>,
@@ -511,6 +513,17 @@ fn build_recommended_actions(
             command: format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
         });
         return actions;
+    }
+
+    if matches!(
+        existing_config_status,
+        Some(ExistingConfigStatus::Outdated { .. })
+    ) {
+        actions.push(RecommendedAction {
+            label_fr: "Mettre a jour la configuration".to_string(),
+            label_en: "Update local configuration".to_string(),
+            command: format!("assertledger init {repo_arg} --update"),
+        });
     }
 
     let pending = count_pending_plug_changes(plug);
@@ -1018,6 +1031,11 @@ pub fn run_start_with_style(
         ),
     };
     let campaign_file = discover_campaign_file(&root);
+    let existing_config_status = if inspection_error.is_none() {
+        engine_cli::check_existing_config_status(&root)
+    } else {
+        None
+    };
 
     // Plug & Play (dry-run by default; refuse writes if repository inspection failed)
     let allow_plug_write = opts.write && inspection_error.is_none();
@@ -1103,6 +1121,7 @@ pub fn run_start_with_style(
     let recommended = build_recommended_actions(
         &repo_display,
         inspection_error.as_deref(),
+        existing_config_status.as_ref(),
         &plug_res,
         &proof_res,
         campaign_file.as_ref(),
@@ -1162,6 +1181,13 @@ pub fn run_start_with_style(
             }),
         };
 
+        let (local_config_status, local_config_diff): (&str, &[String]) =
+            match existing_config_status.as_ref() {
+                Some(ExistingConfigStatus::UpToDate) => ("UP_TO_DATE", &[]),
+                Some(ExistingConfigStatus::Outdated { diff, .. }) => ("OUTDATED", diff.as_slice()),
+                None => ("ABSENT", &[]),
+            };
+
         let payload = json!({
             "schemaVersion": "1.0.0",
             "version": version_rs::ASSERTLEDGER_VERSION,
@@ -1197,6 +1223,8 @@ pub fn run_start_with_style(
                 "scanElapsedMs": scan_elapsed_ms,
                 "campaignFile": campaign_file.as_ref().map(|c| c.rel_path.as_str()),
                 "gateEnabled": gate_enabled,
+                "localConfigStatus": local_config_status,
+                "localConfigDiff": local_config_diff,
             },
             "step2Plug": plug_res,
             "step3Proof": proof_json,
@@ -1228,6 +1256,7 @@ pub fn run_start_with_style(
             &unreadable_paths,
             truncated,
             campaign_file.as_ref(),
+            existing_config_status.as_ref(),
             inspection_error.as_deref(),
             &maturity,
             &plug_res,
@@ -1303,6 +1332,7 @@ fn render_guided_human(
     unreadable_paths: &[SkippedEntry],
     truncated: bool,
     campaign_file: Option<&DiscoveredCampaign>,
+    existing_config_status: Option<&ExistingConfigStatus>,
     inspection_error: Option<&str>,
     maturity: &MaturityAssessment,
     plug: &PlugResult,
@@ -1458,6 +1488,18 @@ fn render_guided_human(
                     style.yellow(
                         "deja present (conserve intact — ajoutez 'assertledger hook git' dans votre hook si souhaite)"
                     )
+                );
+            }
+            if let Some(ExistingConfigStatus::Outdated { diff, .. }) = existing_config_status {
+                let preview = diff.first().map(|d| format!(" ({d})")).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Configuration locale",
+                    style.yellow(&format!(
+                        "assertledger.config.json n'est plus a jour{preview}"
+                    ))
                 );
             }
 
@@ -1813,6 +1855,16 @@ fn render_guided_human(
                     style.yellow(
                         "already present (kept untouched — add 'assertledger hook git' to your hook manager if desired)"
                     )
+                );
+            }
+            if let Some(ExistingConfigStatus::Outdated { diff, .. }) = existing_config_status {
+                let preview = diff.first().map(|d| format!(" ({d})")).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Local configuration",
+                    style.yellow(&format!("assertledger.config.json is out of date{preview}"))
                 );
             }
 

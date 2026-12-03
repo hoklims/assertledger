@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.6.0] - 2026-12-03
+
+AssertLedger v3.6.0 adds **proactive configuration diffing and interactive updates** whenever an
+existing `assertledger.config.json` or `assertledger.lock.json` is out of date:
+
+- **Clear configuration diffing (`doctor`, `doctor --brief`, `start`)**:
+  When an existing `assertledger.config.json` differs from the freshly detected initialization plan
+  (for example after adding new test files or switching frameworks), AssertLedger now computes and
+  displays the exact field-level differences instead of reporting an opaque `CONFIG_CONFLICT`.
+- **Proactive interactive update prompt in `assertledger doctor`**:
+  On interactive TTY terminals (never in `--json`, `--brief`, pipes, CI, or MCP), `assertledger doctor`
+  now proactively asks whether to update the outdated configuration immediately (`[o/N]` in FR,
+  `[y/N]` in EN, default No for safety) and exits `0` once updated.
+- **Explicit `assertledger init [root] --update` flag**:
+  Updates an existing `assertledger.config.json` and `assertledger.lock.json` atomically (and supports
+  `--dry-run --update` for previews), while keeping `assertledger init` without `--update` strictly
+  fail-closed (`CONFIG_CONFLICT`) and always refusing unsafe symlink paths (`INIT_MANAGED_PATH_UNSAFE`).
+- **Outdated config visibility in `assertledger start`**:
+  When `assertledger.config.json` exists and is stale, `assertledger start` surfaces a non-blocking
+  advisory in `[1/3]` (and `localConfigStatus: "OUTDATED"` in `--json`) and recommends
+  `assertledger init . --update` in `[3/3]`.
+
 ## [3.5.1] - 2026-12-03
 
 AssertLedger v3.5.1 resolves structural friction on existing and polyglot repositories:

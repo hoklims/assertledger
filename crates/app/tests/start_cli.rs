@@ -502,3 +502,173 @@ fn start_and_doctor_handle_existing_git_hook_and_polyglot_disambiguation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn outdated_config_shows_diff_recommends_update_and_updates_cleanly_across_start_doctor_init() {
+    let dir = temp_repo("outdated-config-update");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"outdated-demo","scripts":{"test":"bun test"}}"#,
+    )
+    .expect("package.json");
+    fs::write(dir.join("bun.lock"), "").expect("bun.lock");
+    fs::create_dir_all(dir.join("tests")).expect("tests");
+    fs::write(
+        dir.join("tests/first.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('first', () => expect(1).toBe(1));\n",
+    )
+    .expect("first.test.ts");
+
+    // 1. Initial `assertledger init .` creates config + lockfile cleanly.
+    let init1 = Command::new(bin())
+        .args(["init", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("init1");
+    assert!(
+        init1.status.success(),
+        "initial init must succeed: {}",
+        String::from_utf8_lossy(&init1.stderr)
+    );
+    let initial_cfg = fs::read_to_string(dir.join("assertledger.config.json")).unwrap();
+
+    // 2. Add a new test file so assertledger.config.json becomes outdated.
+    fs::write(
+        dir.join("tests/extra.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('extra', () => expect(2).toBe(2));\n",
+    )
+    .expect("extra.test.ts");
+
+    // 3. `assertledger start --lang fr` surfaces outdated local config + update command.
+    let start_fr = Command::new(bin())
+        .args(["start", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("start fr");
+    assert!(start_fr.status.success());
+    let start_fr_text = String::from_utf8_lossy(&start_fr.stdout);
+    assert!(
+        start_fr_text.contains("Configuration locale")
+            && start_fr_text.contains("n'est plus a jour"),
+        "start should warn about outdated config: {start_fr_text}"
+    );
+    assert!(
+        start_fr_text.contains("assertledger init . --update"),
+        "start should recommend 'assertledger init . --update': {start_fr_text}"
+    );
+
+    let start_json_out = Command::new(bin())
+        .args(["start", "--json"])
+        .current_dir(&dir)
+        .output()
+        .expect("start json");
+    assert!(start_json_out.status.success());
+    let start_json: Value =
+        serde_json::from_slice(&start_json_out.stdout).expect("parse start json");
+    assert_eq!(start_json["step1Doctor"]["localConfigStatus"], "OUTDATED");
+    assert!(
+        !start_json["step1Doctor"]["localConfigDiff"]
+            .as_array()
+            .expect("localConfigDiff")
+            .is_empty()
+    );
+
+    // 4. `assertledger doctor . --brief --lang fr` shows diff + direct update command (never hangs).
+    let doc_brief = Command::new(bin())
+        .args(["doctor", ".", "--brief", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("doctor brief");
+    assert_eq!(doc_brief.status.code(), Some(4));
+    let brief_text = String::from_utf8_lossy(&doc_brief.stdout);
+    assert!(
+        brief_text.contains("Ecart :") && brief_text.contains("tests/extra.test.ts"),
+        "brief must show config diff: {brief_text}"
+    );
+    assert!(
+        brief_text.contains("assertledger init . --update"),
+        "brief must recommend init --update: {brief_text}"
+    );
+
+    // 5. `assertledger doctor .` in non-TTY shows diff and Next safe action without blocking stdin.
+    let doc_full = Command::new(bin())
+        .args(["doctor", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("doctor full");
+    assert_eq!(doc_full.status.code(), Some(4));
+    let full_text = String::from_utf8_lossy(&doc_full.stdout);
+    assert!(
+        full_text.contains("Configuration differences:")
+            && full_text.contains("tests/extra.test.ts"),
+        "doctor text must print configuration differences: {full_text}"
+    );
+    assert!(
+        full_text.contains("Next safe action: assertledger init . --update"),
+        "doctor text must point to init --update: {full_text}"
+    );
+
+    // 6. `assertledger init .` WITHOUT `--update` keeps strict CONFIG_CONFLICT protection.
+    let init_conflict = Command::new(bin())
+        .args(["init", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("init conflict");
+    assert_eq!(init_conflict.status.code(), Some(4));
+    assert_eq!(
+        fs::read_to_string(dir.join("assertledger.config.json")).unwrap(),
+        initial_cfg
+    );
+
+    // 7. `assertledger init . --dry-run --update` previews update without modifying disk.
+    let init_dry = Command::new(bin())
+        .args(["init", ".", "--dry-run", "--update"])
+        .current_dir(&dir)
+        .output()
+        .expect("init dry update");
+    assert!(init_dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&init_dry.stdout).expect("parse dry json");
+    assert_eq!(dry_json["status"], "WOULD_CREATE");
+    assert_eq!(
+        fs::read_to_string(dir.join("assertledger.config.json")).unwrap(),
+        initial_cfg
+    );
+
+    // 8. `assertledger init . --update` atomically updates config + lockfile.
+    let init_update = Command::new(bin())
+        .args(["init", ".", "--update"])
+        .current_dir(&dir)
+        .output()
+        .expect("init update");
+    assert!(
+        init_update.status.success(),
+        "init --update failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init_update.stdout),
+        String::from_utf8_lossy(&init_update.stderr)
+    );
+    let upd_json: Value = serde_json::from_slice(&init_update.stdout).expect("parse upd json");
+    assert_eq!(upd_json["status"], "CREATED");
+    let updated_cfg = fs::read_to_string(dir.join("assertledger.config.json")).unwrap();
+    assert!(updated_cfg.contains("tests/extra.test.ts"));
+
+    // 9. Subsequent `doctor --brief --lang fr` and `start --json` report UP_TO_DATE / OK!
+    let doc_ok = Command::new(bin())
+        .args(["doctor", ".", "--brief", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("doctor ok");
+    assert!(doc_ok.status.success());
+    assert!(String::from_utf8_lossy(&doc_ok.stdout).contains("[OK] Depot pret pour AssertLedger"));
+
+    let start_after = Command::new(bin())
+        .args(["start", "--json"])
+        .current_dir(&dir)
+        .output()
+        .expect("start after");
+    assert!(start_after.status.success());
+    let after_json: Value =
+        serde_json::from_slice(&start_after.stdout).expect("parse start after json");
+    assert_eq!(after_json["step1Doctor"]["localConfigStatus"], "UP_TO_DATE");
+
+    let _ = fs::remove_dir_all(&dir);
+}

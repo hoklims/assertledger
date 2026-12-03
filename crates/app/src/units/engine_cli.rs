@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -568,11 +568,283 @@ const INIT_FRAMEWORKS: &[&str] = &["node:test", "vitest", "jest", "bun:test", "p
 #[derive(Debug, Clone, Default)]
 struct CliInitOptions {
     dry_run: bool,
+    update: bool,
     exclude: Option<Vec<String>>,
     framework: Option<String>,
     package_manager: Option<String>,
     adapter_config_path: Option<String>,
     test_command: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExistingConfigStatus {
+    UpToDate,
+    Outdated {
+        reason_code: String,
+        diff: Vec<String>,
+    },
+}
+
+fn quote_cli_display_arg(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let safe_bare = value.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '\\' | ':' | '-' | '_' | '@')
+    });
+    if safe_bare {
+        value.to_string()
+    } else {
+        #[cfg(windows)]
+        let escaped = value.replace('\'', "''");
+        #[cfg(not(windows))]
+        let escaped = value.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
+fn build_init_update_args(
+    root_display: &str,
+    options: &CliInitOptions,
+    test_command_path: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["init".to_string(), root_display.to_string()];
+    if let Some(ref fw) = options.framework {
+        args.push("--framework".to_string());
+        args.push(fw.clone());
+    }
+    if let Some(ref pm) = options.package_manager {
+        args.push("--package-manager".to_string());
+        args.push(pm.clone());
+    }
+    if let Some(ref ac) = options.adapter_config_path {
+        args.push("--adapter-config".to_string());
+        args.push(ac.clone());
+    }
+    if let Some(tcp) = test_command_path {
+        args.push("--test-command-json".to_string());
+        args.push(tcp.to_string());
+    }
+    if let Some(ref excludes) = options.exclude {
+        for ex in excludes {
+            args.push("--exclude".to_string());
+            args.push(ex.clone());
+        }
+    }
+    args.push("--update".to_string());
+    args
+}
+
+fn format_init_update_command(
+    root_display: &str,
+    options: &CliInitOptions,
+    test_command_path: Option<&str>,
+) -> String {
+    let args = build_init_update_args(root_display, options, test_command_path);
+    let rendered: Vec<String> = args.iter().map(|a| quote_cli_display_arg(a)).collect();
+    format!("assertledger {}", rendered.join(" "))
+}
+
+fn compact_json_preview(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            if s.chars().count() > 48 {
+                let head: String = s.chars().take(45).collect();
+                format!("\"{head}...\"")
+            } else {
+                format!("\"{s}\"")
+            }
+        }
+        Value::Array(arr) => format!("[{} item(s)]", arr.len()),
+        Value::Object(map) => format!("{{{} field(s)}}", map.len()),
+    }
+}
+
+fn summarize_string_array_diff(path: &str, old_arr: &[Value], new_arr: &[Value]) -> Option<String> {
+    let old_strs: Vec<&str> = old_arr.iter().filter_map(Value::as_str).collect();
+    let new_strs: Vec<&str> = new_arr.iter().filter_map(Value::as_str).collect();
+    if old_strs.len() != old_arr.len() || new_strs.len() != new_arr.len() {
+        return None;
+    }
+    let old_set: BTreeSet<&str> = old_strs.iter().copied().collect();
+    let new_set: BTreeSet<&str> = new_strs.iter().copied().collect();
+    let added: Vec<&str> = new_set.difference(&old_set).copied().collect();
+    let removed: Vec<&str> = old_set.difference(&new_set).copied().collect();
+
+    if added.is_empty() && removed.is_empty() {
+        return Some(format!("{path}: order changed ({} entries)", new_arr.len()));
+    }
+
+    let mut parts = Vec::new();
+    if !added.is_empty() {
+        let preview = if added.len() <= 2 {
+            format!(" ({})", added.join(", "))
+        } else {
+            format!(" ({}, ...)", added[..2].join(", "))
+        };
+        parts.push(format!("+{} added{preview}", added.len()));
+    }
+    if !removed.is_empty() {
+        let preview = if removed.len() <= 2 {
+            format!(" ({})", removed.join(", "))
+        } else {
+            format!(" ({}, ...)", removed[..2].join(", "))
+        };
+        parts.push(format!("-{} removed{preview}", removed.len()));
+    }
+    Some(format!(
+        "{path}: {} -> {} entries ({})",
+        old_arr.len(),
+        new_arr.len(),
+        parts.join(", ")
+    ))
+}
+
+fn collect_object_diff(
+    prefix: &str,
+    old_obj: &Map<String, Value>,
+    new_obj: &Map<String, Value>,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    for k in old_obj.keys() {
+        keys.insert(k.as_str());
+    }
+    for k in new_obj.keys() {
+        keys.insert(k.as_str());
+    }
+
+    for key in keys {
+        let path = if prefix.is_empty() {
+            key.to_string()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match (old_obj.get(key), new_obj.get(key)) {
+            (None, Some(new_val)) => {
+                out.push(format!("+ {path}: {}", compact_json_preview(new_val)));
+            }
+            (Some(old_val), None) => {
+                out.push(format!("- {path}: {}", compact_json_preview(old_val)));
+            }
+            (Some(old_val), Some(new_val)) if old_val != new_val => {
+                if depth < 2
+                    && let (Some(o_map), Some(n_map)) = (old_val.as_object(), new_val.as_object())
+                {
+                    collect_object_diff(&path, o_map, n_map, depth + 1, out);
+                } else if let (Some(o_arr), Some(n_arr)) = (old_val.as_array(), new_val.as_array())
+                    && let Some(line) = summarize_string_array_diff(&path, o_arr, n_arr)
+                {
+                    out.push(line);
+                } else {
+                    out.push(format!(
+                        "{path}: {} -> {}",
+                        compact_json_preview(old_val),
+                        compact_json_preview(new_val)
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Produces concise, deterministic human-readable diff lines between an existing
+/// `assertledger.config.json` and the freshly detected initialization configuration.
+fn summarize_config_diff(existing_raw: &str, proposed_raw: &str) -> Vec<String> {
+    const MAX_LINES: usize = 8;
+    let Ok(Value::Object(old_obj)) = serde_json::from_str::<Value>(existing_raw) else {
+        return vec![format!(
+            "{INIT_CONFIG_FILE}: invalid JSON -> valid generated configuration"
+        )];
+    };
+    let Ok(Value::Object(new_obj)) = serde_json::from_str::<Value>(proposed_raw) else {
+        return vec![format!(
+            "{INIT_CONFIG_FILE}: content differs from generated configuration"
+        )];
+    };
+
+    let mut lines = Vec::new();
+    collect_object_diff("", &old_obj, &new_obj, 0, &mut lines);
+    if lines.is_empty() {
+        lines.push(format!(
+            "{INIT_CONFIG_FILE}: formatting or key order differs from canonical configuration"
+        ));
+    } else if lines.len() > MAX_LINES {
+        let extra = lines.len() - MAX_LINES;
+        lines.truncate(MAX_LINES);
+        lines.push(format!("... (+{extra} more change(s))"));
+    }
+    lines
+}
+
+fn is_affirmative_answer(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "o" | "oui" | "y" | "yes"
+    )
+}
+
+fn is_updatable_config_reason(code: &str) -> bool {
+    matches!(
+        code,
+        "CONFIG_CONFLICT" | "LOCK_INVALID" | "LOCK_CONFIG_MISMATCH"
+    )
+}
+
+fn result_updatable_conflict_reasons(result: &Value) -> Vec<String> {
+    if result.get("status").and_then(Value::as_str) != Some("CONFLICT") {
+        return Vec::new();
+    }
+    let codes: Vec<String> = result
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if codes.iter().any(|c| c == "INIT_MANAGED_PATH_UNSAFE") {
+        return Vec::new();
+    }
+    codes
+        .into_iter()
+        .filter(|c| is_updatable_config_reason(c))
+        .collect()
+}
+
+pub(crate) fn check_existing_config_status(root: &Path) -> Option<ExistingConfigStatus> {
+    if !root.join(INIT_CONFIG_FILE).is_file() {
+        return None;
+    }
+    let root_str = root.to_string_lossy().into_owned();
+    let opts = CliInitOptions {
+        dry_run: true,
+        update: false,
+        ..CliInitOptions::default()
+    };
+    let mut diff = Vec::new();
+    let Ok((result, _)) = initialize_repository_cli(&root_str, &opts, &mut diff) else {
+        return None;
+    };
+    let status = result.get("status").and_then(Value::as_str)?;
+    if status == "UNCHANGED" {
+        return Some(ExistingConfigStatus::UpToDate);
+    }
+    let reasons = result_updatable_conflict_reasons(&result);
+    if let Some(first_reason) = reasons.into_iter().next() {
+        return Some(ExistingConfigStatus::Outdated {
+            reason_code: first_reason,
+            diff,
+        });
+    }
+    None
 }
 
 fn is_init_package_manager(value: &str) -> bool {
@@ -829,6 +1101,7 @@ enum ManagedFileState {
 fn initialize_repository_cli(
     requested_root: &str,
     options: &CliInitOptions,
+    config_diff_out: &mut Vec<String>,
 ) -> Result<(Value, Option<RepositoryLinkAssessment>), String> {
     let root = match node_realpath(Path::new(requested_root)) {
         Ok(p) if fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) => p,
@@ -1603,18 +1876,20 @@ fn initialize_repository_cli(
         _ => None,
     };
 
-    if existing_config
-        .as_deref()
-        .is_some_and(|c| c != config_content.as_str())
+    if let Some(ref existing_cfg) = existing_config
+        && existing_cfg != &config_content
     {
-        let mut det = detections;
-        if let Some(obj) = det.as_object_mut() {
-            obj.insert("reasonCodes".to_string(), json!(["CONFIG_CONFLICT"]));
+        config_diff_out.extend(summarize_config_diff(existing_cfg, &config_content));
+        if !options.update {
+            let mut det = detections;
+            if let Some(obj) = det.as_object_mut() {
+                obj.insert("reasonCodes".to_string(), json!(["CONFIG_CONFLICT"]));
+            }
+            return Ok((
+                init_terminal_result("CONFLICT", det, &["CONFIG_CONFLICT".to_string()]),
+                link_assessment,
+            ));
         }
-        return Ok((
-            init_terminal_result("CONFLICT", det, &["CONFIG_CONFLICT".to_string()]),
-            link_assessment,
-        ));
     }
 
     if let Some(ref lock_raw) = existing_lock {
@@ -1626,24 +1901,42 @@ fn initialize_repository_cli(
         });
         match existing_cfg_digest {
             None => {
-                let mut det = detections;
-                if let Some(obj) = det.as_object_mut() {
-                    obj.insert("reasonCodes".to_string(), json!(["LOCK_INVALID"]));
+                if config_diff_out.is_empty() {
+                    config_diff_out.push(format!(
+                        "{INIT_LOCK_FILE}: invalid JSON -> regenerate lockfile"
+                    ));
                 }
-                return Ok((
-                    init_terminal_result("CONFLICT", det, &["LOCK_INVALID".to_string()]),
-                    link_assessment,
-                ));
+                if !options.update {
+                    let mut det = detections;
+                    if let Some(obj) = det.as_object_mut() {
+                        obj.insert("reasonCodes".to_string(), json!(["LOCK_INVALID"]));
+                    }
+                    return Ok((
+                        init_terminal_result("CONFLICT", det, &["LOCK_INVALID".to_string()]),
+                        link_assessment,
+                    ));
+                }
             }
             Some(d) if d != config_digest => {
-                let mut det = detections;
-                if let Some(obj) = det.as_object_mut() {
-                    obj.insert("reasonCodes".to_string(), json!(["LOCK_CONFIG_MISMATCH"]));
+                if config_diff_out.is_empty() {
+                    config_diff_out.push(format!(
+                        "{INIT_LOCK_FILE}: configDigest mismatch -> regenerate lockfile"
+                    ));
                 }
-                return Ok((
-                    init_terminal_result("CONFLICT", det, &["LOCK_CONFIG_MISMATCH".to_string()]),
-                    link_assessment,
-                ));
+                if !options.update {
+                    let mut det = detections;
+                    if let Some(obj) = det.as_object_mut() {
+                        obj.insert("reasonCodes".to_string(), json!(["LOCK_CONFIG_MISMATCH"]));
+                    }
+                    return Ok((
+                        init_terminal_result(
+                            "CONFLICT",
+                            det,
+                            &["LOCK_CONFIG_MISMATCH".to_string()],
+                        ),
+                        link_assessment,
+                    ));
+                }
             }
             Some(_) => {}
         }
@@ -1668,7 +1961,7 @@ fn initialize_repository_cli(
     }
 
     let mut actions = Vec::new();
-    if existing_config.is_none() {
+    if existing_config.as_deref() != Some(config_content.as_str()) {
         actions.push(json!({ "kind": "CREATE", "path": INIT_CONFIG_FILE }));
     }
     if existing_lock.is_none() {
@@ -1686,6 +1979,17 @@ fn initialize_repository_cli(
                 .map_err(|e| e.to_string())?;
             f.write_all(config_content.as_bytes())
                 .map_err(|e| e.to_string())?;
+        } else if existing_config.as_deref() != Some(config_content.as_str()) {
+            let tmp = root.join(format!(
+                ".assertledger-config-{}-{}.tmp",
+                std::process::id(),
+                INIT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::write(&tmp, config_content.as_bytes()).map_err(|e| e.to_string())?;
+            if let Err(err) = fs::rename(&tmp, root.join(INIT_CONFIG_FILE)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.to_string());
+            }
         }
         if existing_lock.as_deref() != Some(lock_content.as_str()) {
             let tmp = root.join(format!(
@@ -1694,7 +1998,10 @@ fn initialize_repository_cli(
                 INIT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
             ));
             fs::write(&tmp, lock_content.as_bytes()).map_err(|e| e.to_string())?;
-            fs::rename(&tmp, root.join(INIT_LOCK_FILE)).map_err(|e| e.to_string())?;
+            if let Err(err) = fs::rename(&tmp, root.join(INIT_LOCK_FILE)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(err.to_string());
+            }
         }
     }
 
@@ -2269,6 +2576,7 @@ fn setup_repository_cli(
             dry_run: true,
             ..CliInitOptions::default()
         },
+        &mut Vec::new(),
     )?;
     let init_plan = setup_init_result(init_plan_raw);
     let init_status = init_plan
@@ -2500,6 +2808,7 @@ fn setup_repository_cli(
             dry_run: false,
             ..CliInitOptions::default()
         },
+        &mut Vec::new(),
     )?;
     let applied_init = setup_init_result(applied_init_raw);
     let applied_init_status = applied_init
@@ -3323,7 +3632,13 @@ fn render_runtime_doctor_text(
     }
 }
 
-fn render_static_doctor_text(result: &Value, stdout: &mut impl Write, use_color: bool) {
+fn render_static_doctor_text(
+    result: &Value,
+    config_diff: &[String],
+    suggested_update_cmd: Option<&str>,
+    stdout: &mut impl Write,
+    use_color: bool,
+) {
     let style = Style::new(use_color);
     let status = result.get("status").and_then(Value::as_str).unwrap_or("");
     let reason_codes: Vec<String> = result
@@ -3380,23 +3695,34 @@ fn render_static_doctor_text(result: &Value, stdout: &mut impl Write, use_color:
     let rendered_diag = render_diagnostics_slice(&reason_codes).unwrap_or_default();
     lines.push(rendered_diag);
 
-    let first_cmd = result
-        .get("nextCommands")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first());
-    let next_exec = first_cmd
-        .and_then(|c| c.get("executable"))
-        .and_then(Value::as_str)
-        .unwrap_or("assertledger");
-    let next_args: Vec<&str> = first_cmd
-        .and_then(|c| c.get("arguments"))
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    lines.push(format!(
-        "Next safe action: {next_exec} {}",
-        next_args.join(" ")
-    ));
+    if !config_diff.is_empty() {
+        lines.push("Configuration differences:".to_string());
+        for entry in config_diff {
+            lines.push(format!("  - {entry}"));
+        }
+    }
+
+    if let Some(update_cmd) = suggested_update_cmd {
+        lines.push(format!("Next safe action: {update_cmd}"));
+    } else {
+        let first_cmd = result
+            .get("nextCommands")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first());
+        let next_exec = first_cmd
+            .and_then(|c| c.get("executable"))
+            .and_then(Value::as_str)
+            .unwrap_or("assertledger");
+        let next_args: Vec<&str> = first_cmd
+            .and_then(|c| c.get("arguments"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        lines.push(format!(
+            "Next safe action: {next_exec} {}",
+            next_args.join(" ")
+        ));
+    }
     lines.push(
         "Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization."
             .to_string(),
@@ -3406,6 +3732,95 @@ fn render_static_doctor_text(result: &Value, stdout: &mut impl Write, use_color:
     );
     lines.push(String::new());
     let _ = stdout.write_all(lines.join("\n").as_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_interactive_config_update_prompt<R: BufRead, W: Write>(
+    root_str: &str,
+    root_display: &str,
+    base_opts: &CliInitOptions,
+    test_command_path: Option<&str>,
+    conflict_reasons: &[String],
+    lang: Lang,
+    style: Style,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<bool, String> {
+    let target_file = if conflict_reasons.iter().any(|c| c == "CONFIG_CONFLICT") {
+        INIT_CONFIG_FILE
+    } else {
+        INIT_LOCK_FILE
+    };
+    let update_cmd = format_init_update_command(root_display, base_opts, test_command_path);
+
+    let (lead, question) = match lang {
+        Lang::Fr => (
+            format!("Je vois que {target_file} existe deja et n'est plus a jour."),
+            "Voulez-vous le mettre a jour maintenant ? [o/N] ",
+        ),
+        Lang::En => (
+            format!("An existing {target_file} is out of date."),
+            "Would you like to update it now? [y/N] ",
+        ),
+    };
+    let _ = writeln!(writer);
+    let _ = writeln!(writer, "{}", style.bold_yellow(&lead));
+    let _ = write!(writer, "{question}");
+    let _ = writer.flush();
+
+    let mut answer = String::new();
+    let _ = reader.take(256).read_line(&mut answer);
+    if !is_affirmative_answer(&answer) {
+        let skipped = match lang {
+            Lang::Fr => format!(
+                "Mise a jour ignoree (aucun fichier modifie). Pour mettre a jour plus tard : {update_cmd}"
+            ),
+            Lang::En => {
+                format!("Update skipped (no files modified). To update later: {update_cmd}")
+            }
+        };
+        let _ = writeln!(writer, "{}", style.dim(&skipped));
+        return Ok(false);
+    }
+
+    let update_opts = CliInitOptions {
+        dry_run: false,
+        update: true,
+        ..base_opts.clone()
+    };
+    let mut unused_diff = Vec::new();
+    let (updated_result, _) = initialize_repository_cli(root_str, &update_opts, &mut unused_diff)?;
+    let updated_status = updated_result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("CONFLICT");
+    if matches!(updated_status, "CREATED" | "UNCHANGED") {
+        let msg = match lang {
+            Lang::Fr => format!(
+                "{} Configuration mise a jour ({INIT_CONFIG_FILE} + {INIT_LOCK_FILE}).",
+                style.bold_green("[OK]")
+            ),
+            Lang::En => format!(
+                "{} Configuration updated ({INIT_CONFIG_FILE} + {INIT_LOCK_FILE}).",
+                style.bold_green("[OK]")
+            ),
+        };
+        let _ = writeln!(writer, "{msg}");
+        Ok(true)
+    } else {
+        let msg = match lang {
+            Lang::Fr => format!(
+                "{} Impossible de mettre a jour la configuration (statut : {updated_status}).",
+                style.bold_red("[NON]")
+            ),
+            Lang::En => format!(
+                "{} Could not update configuration (status: {updated_status}).",
+                style.bold_red("[FAIL]")
+            ),
+        };
+        let _ = writeln!(writer, "{msg}");
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -3576,6 +3991,7 @@ fn handle_command_with_tty(
             };
             let opts = CliInitOptions {
                 dry_run: true,
+                update: false,
                 exclude: if exclude.is_empty() {
                     None
                 } else {
@@ -3586,22 +4002,68 @@ fn handle_command_with_tty(
                 adapter_config_path,
                 test_command,
             };
-            let (result, link_assessment) = match initialize_repository_cli(&root_str, &opts) {
-                Ok(pair) => pair,
-                Err(err) => return Some(emit_engine_error(&err, stderr)),
-            };
+            let mut config_diff = Vec::new();
+            let (result, link_assessment) =
+                match initialize_repository_cli(&root_str, &opts, &mut config_diff) {
+                    Ok(pair) => pair,
+                    Err(err) => return Some(emit_engine_error(&err, stderr)),
+                };
             if let Some(detail) = render_link_assessment(link_assessment.as_ref()) {
                 let _ = writeln!(stderr, "{detail}");
             }
+            let updatable_reasons = result_updatable_conflict_reasons(&result);
+            let suggested_update_cmd = if !updatable_reasons.is_empty() {
+                Some(format_init_update_command(
+                    root_argument.unwrap_or("."),
+                    &opts,
+                    command_path.as_deref(),
+                ))
+            } else {
+                None
+            };
             if json_mode {
                 let _ = write_json_value(stdout, &result);
             } else if brief_mode {
-                let rendered = brief::render_doctor_static_brief(&result, lang);
+                let rendered = brief::render_doctor_static_brief_with_diff(
+                    &result,
+                    &config_diff,
+                    suggested_update_cmd.as_deref(),
+                    lang,
+                );
                 let _ = stdout.write_all(rendered.as_bytes());
             } else {
-                render_static_doctor_text(&result, stdout, use_color);
+                render_static_doctor_text(
+                    &result,
+                    &config_diff,
+                    suggested_update_cmd.as_deref(),
+                    stdout,
+                    use_color,
+                );
             }
             let status = result.get("status").and_then(Value::as_str);
+            if !json_mode
+                && !brief_mode
+                && is_tty
+                && io::stdin().is_terminal()
+                && !updatable_reasons.is_empty()
+            {
+                let mut stdin_lock = io::stdin().lock();
+                match run_interactive_config_update_prompt(
+                    &root_str,
+                    root_argument.unwrap_or("."),
+                    &opts,
+                    command_path.as_deref(),
+                    &updatable_reasons,
+                    lang,
+                    Style::new(use_color),
+                    &mut stdin_lock,
+                    stdout,
+                ) {
+                    Ok(true) => return Some(ExitCode::SUCCESS),
+                    Ok(false) => return Some(ExitCode::from(4)),
+                    Err(err) => return Some(emit_engine_error(&err, stderr)),
+                }
+            }
             Some(match status {
                 Some("BLOCKED") => ExitCode::from(3),
                 Some("CONFLICT") => ExitCode::from(4),
@@ -4030,7 +4492,7 @@ fn handle_command_with_tty(
                 "--test-command-json",
                 "--exclude",
             ];
-            let boolean_flags = ["--dry-run", "--json"];
+            let boolean_flags = ["--dry-run", "--json", "--update"];
             let mut root_argument = ".".to_string();
             let mut root_seen = false;
             let mut index = 1;
@@ -4084,6 +4546,7 @@ fn handle_command_with_tty(
             };
             let opts = CliInitOptions {
                 dry_run: has_flag("--dry-run"),
+                update: has_flag("--update"),
                 exclude: if exclude.is_empty() {
                     None
                 } else {
@@ -4094,7 +4557,7 @@ fn handle_command_with_tty(
                 adapter_config_path,
                 test_command,
             };
-            let (result, _) = match initialize_repository_cli(&root_str, &opts) {
+            let (result, _) = match initialize_repository_cli(&root_str, &opts, &mut Vec::new()) {
                 Ok(pair) => pair,
                 Err(err) => return Some(emit_engine_error(&err, stderr)),
             };
@@ -5452,5 +5915,153 @@ mod tests {
             "report HTML should embed the verified manifest digest"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn summarize_config_diff_reports_nested_and_array_changes_and_invalid_json() {
+        let old = json!({
+            "schemaVersion": "1.0.0",
+            "framework": "node:test",
+            "adapter": {
+                "kind": "node-test",
+                "baseTestFiles": ["test/a.test.js"]
+            }
+        })
+        .to_string();
+        let new = json!({
+            "schemaVersion": "2.0.0",
+            "framework": "bun:test",
+            "adapter": {
+                "kind": "bun-test",
+                "baseTestFiles": ["test/a.test.js", "test/b.test.ts"]
+            }
+        })
+        .to_string();
+        let diff = summarize_config_diff(&old, &new);
+        assert!(
+            diff.iter()
+                .any(|l| l.contains("schemaVersion: \"1.0.0\" -> \"2.0.0\"")),
+            "diff={diff:?}"
+        );
+        assert!(
+            diff.iter()
+                .any(|l| l
+                    .contains("adapter.baseTestFiles: 1 -> 2 entries (+1 added (test/b.test.ts))")),
+            "diff={diff:?}"
+        );
+
+        let bad_diff = summarize_config_diff("{ not valid json", &new);
+        assert_eq!(bad_diff.len(), 1);
+        assert!(bad_diff[0].contains("invalid JSON"));
+    }
+
+    #[test]
+    fn interactive_config_update_prompt_respects_default_no_and_applies_on_affirmative() {
+        let repo = temp_cli_dir("interactive-config-update");
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"bun test"}}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("bun.lock"), "").unwrap();
+        fs::create_dir_all(repo.join("tests")).unwrap();
+        fs::write(
+            repo.join("tests/one.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('1', () => expect(1).toBe(1));\n",
+        )
+        .unwrap();
+
+        let root_str = repo.to_string_lossy().into_owned();
+        let init_opts = CliInitOptions {
+            dry_run: false,
+            update: false,
+            ..CliInitOptions::default()
+        };
+        let (created, _) =
+            initialize_repository_cli(&root_str, &init_opts, &mut Vec::new()).unwrap();
+        assert_eq!(created["status"], "CREATED");
+        let original_cfg = fs::read_to_string(repo.join(INIT_CONFIG_FILE)).unwrap();
+
+        // Drift the repository by adding a second test file.
+        fs::write(
+            repo.join("tests/two.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('2', () => expect(2).toBe(2));\n",
+        )
+        .unwrap();
+
+        let check_opts = CliInitOptions {
+            dry_run: true,
+            update: false,
+            ..CliInitOptions::default()
+        };
+        let mut diff = Vec::new();
+        let (conflict, _) = initialize_repository_cli(&root_str, &check_opts, &mut diff).unwrap();
+        assert_eq!(conflict["status"], "CONFLICT");
+        assert!(
+            contracts_rs::parsers::repository::parse_versioned_repository_init_result(&conflict)
+                .is_ok(),
+            "CONFLICT result must stay schema-valid: {conflict}"
+        );
+        assert!(
+            diff.iter().any(|line| line.contains("tests/two.test.ts")),
+            "diff should mention added test file: {diff:?}"
+        );
+        let reasons = result_updatable_conflict_reasons(&conflict);
+        assert_eq!(reasons, vec!["CONFIG_CONFLICT".to_string()]);
+
+        // 1. Default empty answer (Enter) -> No, file stays untouched.
+        let mut empty_in = io::Cursor::new(b"\n");
+        let mut out_no = Vec::new();
+        let applied_no = run_interactive_config_update_prompt(
+            &root_str,
+            ".",
+            &check_opts,
+            None,
+            &reasons,
+            Lang::Fr,
+            Style::new(false),
+            &mut empty_in,
+            &mut out_no,
+        )
+        .unwrap();
+        assert!(!applied_no);
+        assert_eq!(
+            fs::read_to_string(repo.join(INIT_CONFIG_FILE)).unwrap(),
+            original_cfg
+        );
+        let text_no = String::from_utf8_lossy(&out_no);
+        assert!(text_no.contains("Voulez-vous le mettre a jour maintenant ? [o/N]"));
+        assert!(text_no.contains("assertledger init . --update"));
+
+        // 2. Affirmative French answer ("o") -> updates config + lockfile cleanly!
+        let mut yes_in = io::Cursor::new(b"o\n");
+        let mut out_yes = Vec::new();
+        let applied_yes = run_interactive_config_update_prompt(
+            &root_str,
+            ".",
+            &check_opts,
+            None,
+            &reasons,
+            Lang::Fr,
+            Style::new(false),
+            &mut yes_in,
+            &mut out_yes,
+        )
+        .unwrap();
+        assert!(applied_yes);
+        let updated_cfg = fs::read_to_string(repo.join(INIT_CONFIG_FILE)).unwrap();
+        assert_ne!(updated_cfg, original_cfg);
+        assert!(updated_cfg.contains("tests/two.test.ts"));
+        let text_yes = String::from_utf8_lossy(&out_yes);
+        assert!(text_yes.contains("[OK] Configuration mise a jour"));
+
+        // 3. Subsequent doctor check must be UNCHANGED!
+        let mut after_diff = Vec::new();
+        let (after, _) =
+            initialize_repository_cli(&root_str, &check_opts, &mut after_diff).unwrap();
+        assert_eq!(after["status"], "UNCHANGED");
+        assert!(after_diff.is_empty());
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }
