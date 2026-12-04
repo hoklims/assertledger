@@ -4040,12 +4040,8 @@ fn run_interactive_progression(
                 stdout,
             );
             let mut force_editor_mode = false;
-            const MAX_RECOVERY_ROUNDS: usize = 5;
 
-            for _round in 0..MAX_RECOVERY_ROUNDS {
-                let Some((provider, maybe_bin)) = pending_choice.take() else {
-                    break;
-                };
+            while let Some((provider, maybe_bin)) = pending_choice.take() {
                 chosen_provider = Some(provider);
                 save_provider_preference(tone, lang, provider, prefs_dir_override);
 
@@ -4086,7 +4082,8 @@ fn run_interactive_progression(
 
                     let run_summary = ai_runner::run_provider_cli(&spec, root, lang, style, stdout);
                     let secs = (run_summary.elapsed_ms / 1000).max(1);
-                    let stalled = run_summary.error.is_some() || run_summary.made_no_progress();
+                    let stalled = run_summary.error.is_some()
+                        || (spec.structured_telemetry && run_summary.made_no_progress());
                     if stalled {
                         let _ = writeln!(stdout);
                         let headline = match lang {
