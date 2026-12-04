@@ -1,5 +1,32 @@
 # Changelog
 
+## [3.9.0] - 2026-12-04
+
+AssertLedger v3.9.0 redesigns the onboarding & verification workflow around the **Unix philosophy**
+— small, composable, single-purpose primitives instead of spawning fragile vendor AI CLIs:
+
+- **Three new composable Unix primitives (`unix_cli.rs`)**:
+  - `assertledger status [repo] [--tone human|dev] [--json] [--lang fr|en]`: instant read-only
+    **AssertLedger Label (X/5)** status with strict Unix exit codes (`0` = 5/5 labeled, `1` = not
+    labeled yet, `2` = invalid/tampered proof or conflict).
+  - `assertledger prompt [repo] [--focus proof|hygiene|all] [--copy] [--json] [--lang fr|en]`:
+    emits a short, surgical prompt targeting **one fast cryptographic proof** (instead of running
+    monorepo-wide CI gates) cleanly on `stdout` so you can pipe it anywhere (`assertledger prompt |
+    clip`, `assertledger prompt | pbcopy`, `assertledger prompt | codex exec -`, `assertledger
+    prompt | claude -p`).
+  - `assertledger watch [repo] [--interval MS] [--timeout SECS] [--once] [--json] [--lang fr|en]`:
+    passive live observer that tracks test-hygiene updates while your AI assistant works in its own
+    native IDE/terminal, then automatically replays and verifies `.assertledger/last-manifest.json`
+    the moment it lands.
+- **Slimmed `assertledger start` + zero AI subprocess surface**:
+  - Removed all vendor AI CLI spawning (`ai_runner.rs`, JSONL parsers, `--provider`, and Windows
+    Codex sandbox workarounds). `start` is now a clean Unix composition facade (`status` ->
+    `prompt` + clipboard/pipe handoff -> passive `watch` -> multi-provider `plug --write --gate`).
+- **Resilient `audit` / `init` walker (`engine-rs/src/engine.rs`)**:
+  - Gracefully skips `PermissionDenied` on ephemeral tool-cache directories (`.pytest_cache`,
+    `__pycache__`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.venv`, `.assertledger`) while preserving
+    all portable audit-v2 exclusion contracts intact.
+
 ## [3.8.2] - 2026-12-04
 
 AssertLedger v3.8.2 diagnoses OpenAI Codex CLI Windows sandbox infrastructure failures cleanly and

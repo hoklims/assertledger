@@ -6,7 +6,7 @@
 class Assertledger < Formula
   desc "Fail-closed, cryptographically replayable proof engine for AI-generated tests"
   homepage "https://hoklims.github.io/assertledger/"
-  version "3.8.2"
+  version "3.9.0"
   license "MIT"
 
   on_macos do
