@@ -1618,7 +1618,7 @@ pub fn run_start_interactive(
 
         if effective_interactive && inspection_error.is_none() && plug_res.status != "CONFLICT" {
             let allow_external_exec = prefs_dir_override.is_none();
-            if run_interactive_progression(
+            if let Some(updated_proof_failed) = run_interactive_progression(
                 &rt,
                 &root,
                 lang,
@@ -1641,7 +1641,7 @@ pub fn run_start_interactive(
                 stdin,
                 stdout,
             ) {
-                proof_failed = false;
+                proof_failed = updated_proof_failed;
             }
         }
     }
@@ -3799,11 +3799,12 @@ fn run_interactive_progression(
     maturity: &MaturityAssessment,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
-) -> bool {
+) -> Option<bool> {
     let mut has_valid_proof_now = maturity.has_valid_proof;
     let mut gate_enabled_now = maturity.gate_enabled;
     let mut has_framework_now = maturity.has_framework;
     let mut has_tests_now = maturity.has_tests;
+    let mut refreshed_proof_failed: Option<bool> = None;
     let mut chosen_provider = explicit_provider.or_else(|| {
         saved_prefs
             .provider
@@ -4052,6 +4053,7 @@ fn run_interactive_progression(
                             ..
                         } => {
                             has_valid_proof_now = true;
+                            refreshed_proof_failed = Some(false);
                             let _ = writeln!(stdout);
                             let matrix = render_three_worlds_matrix(&manifest, lang, style);
                             for line in matrix {
@@ -4071,6 +4073,19 @@ fn run_interactive_progression(
                                 style.bold_green("★"),
                                 style.bold_green(&msg)
                             );
+                        }
+                        ProofStepResult::ReplayedExisting { .. } | ProofStepResult::Error(_) => {
+                            refreshed_proof_failed = Some(true);
+                            let msg = match lang {
+                                Lang::Fr => {
+                                    "Le manifeste trouve est invalide ou non verifie. Corrige-le puis relance 'assertledger start'."
+                                }
+                                Lang::En => {
+                                    "The manifest found is invalid or unverified. Fix it and re-run 'assertledger start'."
+                                }
+                            };
+                            let _ =
+                                writeln!(stdout, "  {} {}", style.bold_red("✗"), style.red(msg));
                         }
                         _ => {
                             let msg = match lang {
@@ -4376,7 +4391,7 @@ fn run_interactive_progression(
             }
         }
     }
-    has_valid_proof_now
+    refreshed_proof_failed
 }
 
 pub fn run_start_command(args: &[String]) -> i32 {
