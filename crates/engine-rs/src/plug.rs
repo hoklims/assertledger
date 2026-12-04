@@ -589,24 +589,11 @@ fn plan_optional_skill_mirror(
                 detail: "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md".to_string(),
             })
         }
-        Err(err) if err.starts_with("PLUG_SYMLINK_REFUSED:") => {
-            let parent_shares_portable = Path::new(rel_path)
-                .parent()
-                .and_then(Path::parent)
-                .and_then(|skills_dir| fs::canonicalize(root.join(skills_dir)).ok())
-                .zip(fs::canonicalize(root.join(".agents/skills")).ok())
-                .is_some_and(|(a, b)| a == b);
-            let detail = if parent_shares_portable {
-                "shared via symlink/junction with .agents/skills (already covered by portable skill)"
-            } else {
-                "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md"
-            };
-            Ok(PlannedWrite::SkipExisting {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                detail: detail.to_string(),
-            })
-        }
+        Err(err) if err.starts_with("PLUG_SYMLINK_REFUSED:") => Ok(PlannedWrite::SkipExisting {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md".to_string(),
+        }),
         other => other,
     }
 }
