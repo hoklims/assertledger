@@ -3930,7 +3930,7 @@ fn run_interactive_progression(
                             style,
                             stdout,
                         ) {
-                            WatchOutcome::Verified { .. } => {
+                            Ok(WatchOutcome::Verified { .. }) => {
                                 if let Ok(after_scan) = inspect_repository_universal(
                                     root,
                                     &RepositoryScanOptions::default(),
@@ -3943,7 +3943,15 @@ fn run_interactive_progression(
                                 refreshed_proof_failed = Some(false);
                                 break;
                             }
-                            WatchOutcome::TimedOut { .. } => {}
+                            Ok(WatchOutcome::TimedOut { .. }) => {}
+                            Err(err) => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} {}",
+                                    style.bold_red("✗"),
+                                    style.red(&err)
+                                );
+                            }
                         }
                     }
                     ProofWaitChoice::VerifyNow => {
@@ -4358,6 +4366,38 @@ pub fn run_start_command(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
+pub(crate) fn cached_verified_fixture_manifest() -> &'static Value {
+    static MANIFEST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        rt.block_on(run_fixture_demo_with(None, true, move |req| {
+            let sink = Arc::clone(&cap_clone);
+            async move {
+                let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
+                *sink.lock().unwrap() = Some(m.clone());
+                Ok(m)
+            }
+        }))
+        .expect("fixture manifest");
+        let manifest = captured.lock().unwrap().clone().expect("manifest");
+        assert_eq!(
+            manifest
+                .get("decision")
+                .and_then(|d| d.get("status"))
+                .and_then(Value::as_str),
+            Some("VERIFIED"),
+            "fixture manifest must be VERIFIED"
+        );
+        manifest
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4635,37 +4675,6 @@ mod tests {
         assert!(repo.join(".agents/skills/assertledger/SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    fn cached_verified_fixture_manifest() -> &'static Value {
-        static MANIFEST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-        MANIFEST.get_or_init(|| {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("rt");
-            let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-            let cap_clone = Arc::clone(&captured);
-            rt.block_on(run_fixture_demo_with(None, true, move |req| {
-                let sink = Arc::clone(&cap_clone);
-                async move {
-                    let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
-                    *sink.lock().unwrap() = Some(m.clone());
-                    Ok(m)
-                }
-            }))
-            .expect("fixture manifest");
-            let manifest = captured.lock().unwrap().clone().expect("manifest");
-            assert_eq!(
-                manifest
-                    .get("decision")
-                    .and_then(|d| d.get("status"))
-                    .and_then(Value::as_str),
-                Some("VERIFIED"),
-                "fixture manifest must be VERIFIED"
-            );
-            manifest
-        })
     }
 
     #[test]

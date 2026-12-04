@@ -671,6 +671,28 @@ fn replay_discovered_manifest_offline(root: &Path, lang: Lang) -> ProofStepResul
     }
 }
 
+fn classify_proof_status(proof: &ProofStepResult) -> (bool, bool, bool, Option<String>) {
+    match proof {
+        ProofStepResult::ReplayedExisting {
+            label,
+            valid: true,
+            decision_verified: true,
+            ..
+        } => (true, false, false, Some(label.clone())),
+        ProofStepResult::ReplayedExisting {
+            label,
+            valid: true,
+            decision_verified: false,
+            ..
+        } => (false, false, true, Some(label.clone())),
+        ProofStepResult::ReplayedExisting { label, .. } => {
+            (false, true, false, Some(label.clone()))
+        }
+        ProofStepResult::Error(_) => (false, true, false, None),
+        _ => (false, false, false, None),
+    }
+}
+
 pub fn run_status_command(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let is_tty = io::stdout().is_terminal();
@@ -748,17 +770,8 @@ pub fn run_status_with(
     let is_plugged = plug.status != "CONFLICT" && pending_plug == 0;
     let proof = replay_discovered_manifest_offline(&root, lang);
 
-    let (has_valid_proof, proof_error, proof_label) = match &proof {
-        ProofStepResult::ReplayedExisting {
-            label,
-            valid: true,
-            decision_verified: true,
-            ..
-        } => (true, false, Some(label.clone())),
-        ProofStepResult::ReplayedExisting { label, .. } => (false, true, Some(label.clone())),
-        ProofStepResult::Error(_) => (false, true, None),
-        _ => (false, false, None),
-    };
+    let (has_valid_proof, proof_error, proof_unverified_decision, proof_label) =
+        classify_proof_status(&proof);
 
     let maturity = MaturityAssessment::compute(
         !scan.detected_test_frameworks.is_empty(),
@@ -801,6 +814,7 @@ pub fn run_status_with(
             "testHygiene": scan.test_hygiene,
             "proofManifest": proof_label,
             "proofError": proof_error,
+            "proofUnverifiedDecision": proof_unverified_decision,
             "plugStatus": plug.status,
             "nextCommands": next_commands,
         });
@@ -882,6 +896,11 @@ pub fn run_status_with(
                     "Preuve cryptographique",
                     if maturity.has_valid_proof {
                         style.bold_green(proof_label.as_deref().unwrap_or("verifiee"))
+                    } else if proof_unverified_decision {
+                        style.yellow(&format!(
+                            "{} (intacte mais non VERIFIED)",
+                            proof_label.as_deref().unwrap_or("preuve")
+                        ))
                     } else if proof_error {
                         style.bold_red("invalide ou alteree")
                     } else {
@@ -938,6 +957,11 @@ pub fn run_status_with(
                     "Cryptographic proof",
                     if maturity.has_valid_proof {
                         style.bold_green(proof_label.as_deref().unwrap_or("verified"))
+                    } else if proof_unverified_decision {
+                        style.yellow(&format!(
+                            "{} (intact but decision is not VERIFIED)",
+                            proof_label.as_deref().unwrap_or("manifest")
+                        ))
                     } else if proof_error {
                         style.bold_red("invalid or tampered")
                     } else {
@@ -1127,25 +1151,13 @@ pub fn watch_for_verified_proof(
     lang: Lang,
     style: Style,
     stdout: &mut impl Write,
-) -> WatchOutcome {
+) -> Result<WatchOutcome, String> {
+    let initial_scan = inspect_repository_universal(root, &RepositoryScanOptions::default())?;
     let started = Instant::now();
-    let initial_scan = inspect_repository_universal(root, &RepositoryScanOptions::default()).ok();
-    let mut last_tests = initial_scan
-        .as_ref()
-        .map(|s| s.test_file_count)
-        .unwrap_or(0);
-    let mut last_skipped = initial_scan
-        .as_ref()
-        .map(|s| s.test_hygiene.skipped_tests)
-        .unwrap_or(0);
-    let mut last_trivial = initial_scan
-        .as_ref()
-        .map(|s| s.test_hygiene.trivial_assertions)
-        .unwrap_or(0);
-    let mut last_empty = initial_scan
-        .as_ref()
-        .map(|s| s.test_hygiene.empty_test_files)
-        .unwrap_or(0);
+    let mut last_tests = initial_scan.test_file_count;
+    let mut last_skipped = initial_scan.test_hygiene.skipped_tests;
+    let mut last_trivial = initial_scan.test_hygiene.trivial_assertions;
+    let mut last_empty = initial_scan.test_hygiene.empty_test_files;
 
     let mut last_stamp: Option<ManifestStamp> = None;
     let mut poll_count: u64 = 0;
@@ -1197,10 +1209,10 @@ pub fn watch_for_verified_proof(
                         );
                         let _ = stdout.flush();
                     }
-                    return WatchOutcome::Verified {
+                    return Ok(WatchOutcome::Verified {
                         label,
                         elapsed_secs,
-                    };
+                    });
                 }
                 ProofStepResult::ReplayedExisting { label, .. } if !json_mode => {
                     let ts = style.dim(&format!("[{:>2}s]", started.elapsed().as_secs()));
@@ -1225,17 +1237,17 @@ pub fn watch_for_verified_proof(
         }
 
         if once {
-            return WatchOutcome::TimedOut {
+            return Ok(WatchOutcome::TimedOut {
                 elapsed_secs: started.elapsed().as_secs(),
-            };
+            });
         }
 
         if let Some(limit) = timeout
             && started.elapsed() >= limit
         {
-            return WatchOutcome::TimedOut {
+            return Ok(WatchOutcome::TimedOut {
                 elapsed_secs: started.elapsed().as_secs(),
-            };
+            });
         }
 
         // Rescan test hygiene gently every 3rd poll to show live progress without busy CPU.
@@ -1276,9 +1288,9 @@ pub fn watch_for_verified_proof(
             None => interval,
         };
         if sleep_dur.is_zero() {
-            return WatchOutcome::TimedOut {
+            return Ok(WatchOutcome::TimedOut {
                 elapsed_secs: started.elapsed().as_secs(),
-            };
+            });
         }
         thread::sleep(sleep_dur);
     }
@@ -1346,7 +1358,7 @@ pub fn run_watch_with(
     } else {
         None
     };
-    let outcome = watch_for_verified_proof(
+    let outcome = match watch_for_verified_proof(
         &root,
         Duration::from_millis(opts.interval_ms),
         timeout,
@@ -1355,7 +1367,13 @@ pub fn run_watch_with(
         lang,
         style,
         stdout,
-    );
+    ) {
+        Ok(o) => o,
+        Err(msg) => {
+            let _ = writeln!(stderr, "Failed to inspect repository: {msg}");
+            return 2;
+        }
+    };
 
     match outcome {
         WatchOutcome::Verified {
@@ -1551,33 +1569,10 @@ mod tests {
         // 5. Real verified proof + active blocking gate -> `watch --once` exits 0 AND `status` exits 0 (5/5)
         fs::create_dir_all(base.join(".git/hooks")).expect("mkdir .git/hooks");
         plug_repository_with_gate(&base, HarnessSelection::Auto, true, true).expect("plug gate");
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let cap_clone = std::sync::Arc::clone(&captured);
-        rt.block_on(engine_rs::demo::run_fixture_demo_with(
-            None,
-            true,
-            move |req| {
-                let sink = std::sync::Arc::clone(&cap_clone);
-                async move {
-                    let m = engine_runtime_rs::verify::verify_campaign(
-                        req,
-                        &engine_runtime_rs::verify::VerifyCampaignOptions::default(),
-                    )
-                    .await?;
-                    *sink.lock().unwrap() = Some(m.clone());
-                    Ok(m)
-                }
-            },
-        ))
-        .expect("fixture demo");
-        let real_manifest = captured.lock().unwrap().clone().expect("real manifest");
+        let real_manifest = start_cli::cached_verified_fixture_manifest();
         fs::write(
             base.join(".assertledger/last-manifest.json"),
-            serde_json::to_string_pretty(&real_manifest).unwrap(),
+            serde_json::to_string_pretty(real_manifest).unwrap(),
         )
         .expect("write real manifest");
 
@@ -1605,6 +1600,43 @@ mod tests {
         let s3_json: Value = serde_json::from_slice(&s3_out).expect("status json");
         assert_eq!(s3_json["labeled"], true);
         assert_eq!(s3_json["score"], 5);
+        assert_eq!(s3_json["proofError"], false);
+        assert_eq!(s3_json["proofUnverifiedDecision"], false);
+
+        // 6. Intact manifest whose decision is not VERIFIED (e.g. REJECTED / INCONCLUSIVE) must
+        //    classify as unverified (exit 1), NOT corrupted/tampered (exit 2).
+        let unverified_intact = ProofStepResult::ReplayedExisting {
+            label: ".assertledger/last-manifest.json".to_string(),
+            valid: true,
+            decision_verified: false,
+            brief_summary: String::new(),
+            manifest: Value::Null,
+        };
+        assert_eq!(
+            classify_proof_status(&unverified_intact),
+            (
+                false,
+                false,
+                true,
+                Some(".assertledger/last-manifest.json".to_string())
+            )
+        );
+        let tampered = ProofStepResult::ReplayedExisting {
+            label: ".assertledger/last-manifest.json".to_string(),
+            valid: false,
+            decision_verified: false,
+            brief_summary: String::new(),
+            manifest: Value::Null,
+        };
+        assert_eq!(
+            classify_proof_status(&tampered),
+            (
+                false,
+                true,
+                false,
+                Some(".assertledger/last-manifest.json".to_string())
+            )
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
