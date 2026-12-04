@@ -189,6 +189,7 @@ pub struct ProviderCommandSpec {
     pub args: Vec<String>,
     pub stdin_prompt: Option<String>,
     pub display_command: String,
+    pub structured_telemetry: bool,
 }
 
 pub fn build_provider_command(
@@ -223,6 +224,7 @@ pub fn build_provider_command(
                 args,
                 stdin_prompt: Some(prompt.to_string()),
                 display_command,
+                structured_telemetry: true,
             }
         }
         AiProvider::ClaudeCode => ProviderCommandSpec {
@@ -235,24 +237,28 @@ pub fn build_provider_command(
             ],
             stdin_prompt: Some(prompt.to_string()),
             display_command: "claude -p --output-format stream-json --verbose".to_string(),
+            structured_telemetry: true,
         },
         AiProvider::Antigravity => ProviderCommandSpec {
             program: executable.to_path_buf(),
             args: vec!["-p".to_string(), prompt.to_string()],
             stdin_prompt: None,
             display_command: "agy -p <prompt>".to_string(),
+            structured_telemetry: false,
         },
         AiProvider::Cursor => ProviderCommandSpec {
             program: executable.to_path_buf(),
             args: vec!["-p".to_string(), prompt.to_string()],
             stdin_prompt: None,
             display_command: "cursor-agent -p <prompt>".to_string(),
+            structured_telemetry: false,
         },
         AiProvider::Gemini => ProviderCommandSpec {
             program: executable.to_path_buf(),
             args: vec!["-p".to_string(), prompt.to_string()],
             stdin_prompt: None,
             display_command: "gemini -p <prompt>".to_string(),
+            structured_telemetry: false,
         },
     }
 }
