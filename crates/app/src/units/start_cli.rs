@@ -4676,6 +4676,37 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn cached_verified_fixture_manifest() -> &'static Value {
+        static MANIFEST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        MANIFEST.get_or_init(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+            let cap_clone = Arc::clone(&captured);
+            rt.block_on(run_fixture_demo_with(None, true, move |req| {
+                let sink = Arc::clone(&cap_clone);
+                async move {
+                    let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
+                    *sink.lock().unwrap() = Some(m.clone());
+                    Ok(m)
+                }
+            }))
+            .expect("fixture manifest");
+            let manifest = captured.lock().unwrap().clone().expect("manifest");
+            assert_eq!(
+                manifest
+                    .get("decision")
+                    .and_then(|d| d.get("status"))
+                    .and_then(Value::as_str),
+                Some("VERIFIED"),
+                "fixture manifest must be VERIFIED"
+            );
+            manifest
+        })
+    }
+
     #[test]
     fn interactive_start_promotes_verified_repo_to_five_out_of_five_label() {
         let base = std::env::temp_dir().join(format!(
@@ -4710,26 +4741,10 @@ mod tests {
         // Pre-plug without gate (advisory)
         plug_repository_with_gate(&repo, HarnessSelection::Auto, true, false).expect("plug");
 
-        // Generate a real cryptographically valid manifest using the built-in fixture
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let cap_clone = Arc::clone(&captured);
-        rt.block_on(run_fixture_demo_with(None, true, move |req| {
-            let sink = Arc::clone(&cap_clone);
-            async move {
-                let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
-                *sink.lock().unwrap() = Some(m.clone());
-                Ok(m)
-            }
-        }))
-        .expect("fixture manifest");
-        let manifest = captured.lock().unwrap().clone().expect("manifest");
+        let manifest = cached_verified_fixture_manifest();
         fs::write(
             repo.join("preuve.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
+            serde_json::to_string_pretty(manifest).unwrap(),
         )
         .expect("write preuve.json");
 
@@ -4808,25 +4823,10 @@ mod tests {
 
         plug_repository_with_gate(&repo, HarnessSelection::Auto, true, false).expect("plug");
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("rt");
-        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let cap_clone = Arc::clone(&captured);
-        rt.block_on(run_fixture_demo_with(None, true, move |req| {
-            let sink = Arc::clone(&cap_clone);
-            async move {
-                let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
-                *sink.lock().unwrap() = Some(m.clone());
-                Ok(m)
-            }
-        }))
-        .expect("fixture manifest");
-        let manifest = captured.lock().unwrap().clone().expect("manifest");
+        let manifest = cached_verified_fixture_manifest();
         fs::write(
             repo.join("preuve.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
+            serde_json::to_string_pretty(manifest).unwrap(),
         )
         .expect("write preuve.json");
 

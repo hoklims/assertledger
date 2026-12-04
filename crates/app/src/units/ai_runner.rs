@@ -527,6 +527,27 @@ pub fn apply_stream_events(
     let _ = stdout.flush();
 }
 
+const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Reads a stream to EOF (preventing broken-pipe termination of noisy child processes) while
+/// retaining at most `limit` bytes in memory.
+fn drain_reader_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < limit {
+                    let take = n.min(limit - captured.len());
+                    captured.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    captured
+}
+
 /// Runs the selected subscription AI provider CLI directly (argv-only, no shell) and streams
 /// live progress to `stdout`.
 pub fn run_provider_cli(
@@ -570,11 +591,11 @@ pub fn run_provider_cli(
         drop(stdin_pipe);
     }
 
-    // Drain stderr in a bounded background thread to prevent pipe deadlocks.
+    // Drain stderr completely to EOF in a background thread while capping retained diagnostics
+    // to MAX_STDERR_CAPTURE_BYTES so noisy providers never hit EPIPE or cause pipe deadlocks.
     let stderr_handle = child.stderr.take().map(|err_pipe| {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+            let buf = drain_reader_bounded(err_pipe, MAX_STDERR_CAPTURE_BYTES);
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
@@ -629,19 +650,12 @@ pub fn run_provider_cli(
     summary
 }
 
-/// Best-effort OS clipboard copy (argv-only, zero shell interpolation) for IDE-based providers
-/// such as Antigravity IDE or Cursor IDE.
+/// Best-effort OS clipboard copy using direct, non-shell executables only (`clip.exe` on Windows,
+/// `pbcopy` on macOS, `wl-copy` / `xclip` / `xsel` on Linux) for IDE-based providers such as
+/// Antigravity IDE or Cursor IDE.
 pub fn try_copy_to_clipboard(text: &str) -> bool {
     #[cfg(windows)]
-    let candidates: &[(&str, &[&str])] = &[(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Set-Clipboard -Value ([Console]::In.ReadToEnd())",
-        ],
-    )];
+    let candidates: &[(&str, &[&str])] = &[("clip.exe", &[])];
 
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
@@ -652,6 +666,20 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
         ("xclip", &["-selection", "clipboard"]),
         ("xsel", &["--clipboard", "--input"]),
     ];
+
+    #[cfg(windows)]
+    let payload: Vec<u8> = {
+        // Windows clip.exe natively decodes UTF-16LE when prefixed with a BOM (0xFF, 0xFE),
+        // preserving full Unicode / French accents without invoking any shell interpreter.
+        let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+        bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes
+    };
+    #[cfg(not(windows))]
+    let payload: Vec<u8> = text.as_bytes().to_vec();
 
     for (prog, args) in candidates {
         let Ok(mut child) = Command::new(prog)
@@ -664,7 +692,7 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
             continue;
         };
         if let Some(mut stdin_pipe) = child.stdin.take() {
-            let _ = stdin_pipe.write_all(text.as_bytes());
+            let _ = stdin_pipe.write_all(&payload);
             let _ = stdin_pipe.flush();
             drop(stdin_pipe);
         }
@@ -758,5 +786,18 @@ mod tests {
         let rendered = String::from_utf8_lossy(&out);
         assert!(rendered.contains("tests/bot.py"), "{rendered}");
         assert!(rendered.contains("pytest -q"), "{rendered}");
+    }
+
+    #[test]
+    fn drain_reader_bounded_reads_past_limit_to_eof_without_truncating_pipe() {
+        let noisy = vec![b'x'; MAX_STDERR_CAPTURE_BYTES * 3 + 123];
+        let mut cursor = std::io::Cursor::new(noisy.as_slice());
+        let captured = drain_reader_bounded(&mut cursor, MAX_STDERR_CAPTURE_BYTES);
+        assert_eq!(captured.len(), MAX_STDERR_CAPTURE_BYTES);
+        assert_eq!(
+            cursor.position() as usize,
+            noisy.len(),
+            "reader must be drained all the way to EOF"
+        );
     }
 }
