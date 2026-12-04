@@ -37,6 +37,7 @@ use engine_rs::engine::{
 use engine_rs::git_regression::{
     GitRegressionContainerOptions, GitRegressionOptions, render_git_regression_summary,
 };
+use engine_rs::plug::{HarnessSelection, plug_repository_with_gate, read_plug_gate_status};
 use engine_rs::runtime_doctor::RuntimeDoctorResult;
 use engine_rs::setup::{RepositorySetupArtifact, RepositorySetupResult, RepositorySetupRollback};
 use engine_rs::test_closure::init_javascript_module_specifiers;
@@ -609,10 +610,11 @@ fn quote_cli_display_arg(value: &str) -> String {
     }
 }
 
-fn build_init_update_args(
+fn build_init_args(
     root_display: &str,
     options: &CliInitOptions,
     test_command_path: Option<&str>,
+    include_update: bool,
 ) -> Vec<String> {
     let mut args = vec!["init".to_string(), root_display.to_string()];
     if let Some(ref fw) = options.framework {
@@ -637,8 +639,21 @@ fn build_init_update_args(
             args.push(ex.clone());
         }
     }
-    args.push("--update".to_string());
+    if include_update {
+        args.push("--update".to_string());
+    }
     args
+}
+
+fn format_init_command(
+    root_display: &str,
+    options: &CliInitOptions,
+    test_command_path: Option<&str>,
+    include_update: bool,
+) -> String {
+    let args = build_init_args(root_display, options, test_command_path, include_update);
+    let rendered: Vec<String> = args.iter().map(|a| quote_cli_display_arg(a)).collect();
+    format!("assertledger {}", rendered.join(" "))
 }
 
 fn format_init_update_command(
@@ -646,9 +661,7 @@ fn format_init_update_command(
     options: &CliInitOptions,
     test_command_path: Option<&str>,
 ) -> String {
-    let args = build_init_update_args(root_display, options, test_command_path);
-    let rendered: Vec<String> = args.iter().map(|a| quote_cli_display_arg(a)).collect();
-    format!("assertledger {}", rendered.join(" "))
+    format_init_command(root_display, options, test_command_path, true)
 }
 
 fn compact_json_preview(val: &Value) -> String {
@@ -4010,10 +4023,217 @@ fn render_runtime_doctor_text(
     }
 }
 
+fn extract_ready_config_summary(result: &Value) -> (Option<String>, Option<String>, Option<usize>) {
+    let det = result.get("detections").and_then(Value::as_object);
+    let framework = det
+        .and_then(|d| d.get("framework"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let package_manager = det
+        .and_then(|d| d.get("packageManager"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let base_test_count = result
+        .get("files")
+        .and_then(Value::as_array)
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|f| f.get("path").and_then(Value::as_str) == Some(INIT_CONFIG_FILE))
+        })
+        .and_then(|f| f.get("content").and_then(Value::as_str))
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|cfg| {
+            cfg.get("adapter")
+                .and_then(|a| a.get("baseTestFiles"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+        });
+    (framework, package_manager, base_test_count)
+}
+
+fn render_doctor_post_ready_guidance(
+    root: &Path,
+    root_display: &str,
+    result: &Value,
+    init_create_cmd: Option<&str>,
+    lang: Lang,
+    style: Style,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let (framework, package_manager, base_test_count) = extract_ready_config_summary(result);
+
+    if let Some(fw) = framework {
+        let mut details = Vec::new();
+        if let Some(pm) = package_manager {
+            details.push(pm);
+        }
+        if let Some(count) = base_test_count {
+            details.push(match lang {
+                Lang::Fr => format!("{count} fichier(s) de test de reference"),
+                Lang::En => format!("{count} base test file(s)"),
+            });
+        }
+        let suffix = if details.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", details.join(" · "))
+        };
+        let recap = match lang {
+            Lang::Fr => format!("  Pret : {fw}{suffix}"),
+            Lang::En => format!("  Ready: {fw}{suffix}"),
+        };
+        lines.push(style.dim(&recap));
+    }
+
+    let repo_arg = quote_cli_display_arg(root_display);
+    let repo_prefix = if root_display == "." {
+        String::new()
+    } else {
+        format!(" {repo_arg}")
+    };
+    let lang_flag = match lang {
+        Lang::Fr => "--lang fr",
+        Lang::En => "--lang en",
+    };
+
+    let config_on_disk = root.join(INIT_CONFIG_FILE).is_file();
+    let gate_enabled = read_plug_gate_status(root);
+    let gate_flag = if gate_enabled { " --gate" } else { "" };
+    let plug_preview =
+        plug_repository_with_gate(root, HarnessSelection::Auto, false, gate_enabled).ok();
+    let plug_has_conflict = plug_preview
+        .as_ref()
+        .is_some_and(|p| p.status == "CONFLICT");
+    let plug_pending = plug_preview
+        .as_ref()
+        .map(|p| {
+            p.actions
+                .iter()
+                .filter(|a| {
+                    a.action.eq_ignore_ascii_case("CREATE")
+                        || a.action.eq_ignore_ascii_case("UPDATE")
+                        || a.action.eq_ignore_ascii_case("MERGE")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    lines.push(String::new());
+    lines.push(style.bold(match lang {
+        Lang::Fr => "Et ensuite ?",
+        Lang::En => "Next steps:",
+    }));
+
+    let mut push_step = |label: &str, cmd: String, is_prompt: bool| {
+        let rendered_cmd = if is_prompt {
+            style.dim(&cmd)
+        } else {
+            style.cyan(&cmd)
+        };
+        lines.push(format!(
+            "  {} {:<36} {}",
+            style.bold_cyan("→"),
+            label,
+            rendered_cmd
+        ));
+    };
+
+    if !config_on_disk {
+        let cmd = init_create_cmd
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("assertledger init {repo_arg}"));
+        match lang {
+            Lang::Fr => push_step("Ecrire la configuration locale", cmd, false),
+            Lang::En => push_step("Write local configuration", cmd, false),
+        }
+    }
+
+    if plug_has_conflict {
+        match lang {
+            Lang::Fr => push_step(
+                "Inspecter les conflits d'integration",
+                format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
+                false,
+            ),
+            Lang::En => push_step(
+                "Inspect integration conflicts",
+                format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
+                false,
+            ),
+        }
+    } else if plug_pending > 0 {
+        match lang {
+            Lang::Fr => push_step(
+                "Brancher vos assistants IA",
+                format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
+                false,
+            ),
+            Lang::En => push_step(
+                "Plug your AI assistants",
+                format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
+                false,
+            ),
+        }
+    } else {
+        match lang {
+            Lang::Fr => push_step(
+                "Ouvrir le tableau de bord",
+                format!("assertledger start{repo_prefix} {lang_flag}"),
+                false,
+            ),
+            Lang::En => push_step(
+                "Open the project dashboard",
+                format!("assertledger start{repo_prefix} {lang_flag}"),
+                false,
+            ),
+        }
+    }
+
+    if config_on_disk {
+        match lang {
+            Lang::Fr => push_step(
+                "Tester votre runner (UNSANDBOXED)",
+                format!(
+                    "assertledger doctor {repo_arg} --runtime --allow-unsafe-execution --brief {lang_flag}"
+                ),
+                false,
+            ),
+            Lang::En => push_step(
+                "Verify local runner (UNSANDBOXED)",
+                format!(
+                    "assertledger doctor {repo_arg} --runtime --allow-unsafe-execution --brief {lang_flag}"
+                ),
+                false,
+            ),
+        }
+    }
+
+    match lang {
+        Lang::Fr => push_step(
+            "Dans votre assistant IA",
+            "\"Prouve mes derniers correctifs avec AssertLedger\"".to_string(),
+            true,
+        ),
+        Lang::En => push_step(
+            "In your AI assistant",
+            "\"Prove my latest bug fixes with AssertLedger\"".to_string(),
+            true,
+        ),
+    }
+
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_static_doctor_text(
+    root: &Path,
+    root_display: &str,
     result: &Value,
     config_diff: &[String],
+    init_create_cmd: Option<&str>,
     suggested_update_cmd: Option<&str>,
+    lang: Lang,
     stdout: &mut impl Write,
     use_color: bool,
 ) {
@@ -4030,16 +4250,26 @@ fn render_static_doctor_text(
         })
         .unwrap_or_default();
     let reasons = if reason_codes.is_empty() {
-        "none".to_string()
+        match lang {
+            Lang::Fr => "aucun".to_string(),
+            Lang::En => "none".to_string(),
+        }
     } else {
         reason_codes.join(", ")
     };
 
-    let mut lines = vec![
-        style.verdict_header("AssertLedger doctor", status),
-        format!("Status: {status}"),
-        format!("Reason codes: {reasons}"),
-    ];
+    let mut lines = match lang {
+        Lang::Fr => vec![
+            style.verdict_header("AssertLedger doctor", status),
+            format!("Statut : {status}"),
+            format!("Codes : {reasons}"),
+        ],
+        Lang::En => vec![
+            style.verdict_header("AssertLedger doctor", status),
+            format!("Status: {status}"),
+            format!("Reason codes: {reasons}"),
+        ],
+    };
 
     if result.get("schemaVersion").and_then(Value::as_str) == Some("3.0.0")
         && let Some(detected) = result.get("detectedFrameworks").and_then(Value::as_array)
@@ -4056,32 +4286,66 @@ fn render_static_doctor_text(
                         .collect()
                 })
                 .unwrap_or_default();
-            lines.push(format!("Detected {fw}: {}", files.join(", ")));
+            let prefix = match lang {
+                Lang::Fr => "Detecte",
+                Lang::En => "Detected",
+            };
+            lines.push(format!("{prefix} {fw}: {}", files.join(", ")));
         }
     }
 
-    let req_inputs: Vec<&str> = result
-        .get("requiredOperatorInputs")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    lines.push(format!(
-        "Required operator inputs: {}",
-        req_inputs.join(", ")
-    ));
-
-    let rendered_diag = render_diagnostics_slice(&reason_codes).unwrap_or_default();
-    lines.push(rendered_diag);
+    if lang == Lang::En {
+        let req_inputs: Vec<&str> = result
+            .get("requiredOperatorInputs")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        lines.push(format!(
+            "Required operator inputs: {}",
+            req_inputs.join(", ")
+        ));
+        let rendered_diag = render_diagnostics_slice(&reason_codes).unwrap_or_default();
+        if !rendered_diag.is_empty() {
+            lines.push(rendered_diag);
+        }
+    } else if !reason_codes.is_empty() {
+        let translated: Vec<String> = reason_codes
+            .iter()
+            .map(|code| brief::translate_reason_code(code, Lang::Fr))
+            .collect();
+        lines.push(format!("Cause : {}", translated.join(" ; ")));
+    }
 
     if !config_diff.is_empty() {
-        lines.push("Configuration differences:".to_string());
+        lines.push(
+            match lang {
+                Lang::Fr => "Differences de configuration :",
+                Lang::En => "Configuration differences:",
+            }
+            .to_string(),
+        );
         for entry in config_diff {
             lines.push(format!("  - {entry}"));
         }
     }
 
+    let is_ready = matches!(status, "UNCHANGED" | "WOULD_CREATE" | "CREATED")
+        && suggested_update_cmd.is_none();
+
     if let Some(update_cmd) = suggested_update_cmd {
-        lines.push(format!("Next safe action: {update_cmd}"));
+        lines.push(match lang {
+            Lang::Fr => format!("Prochaine action sure : {update_cmd}"),
+            Lang::En => format!("Next safe action: {update_cmd}"),
+        });
+    } else if is_ready {
+        lines.extend(render_doctor_post_ready_guidance(
+            root,
+            root_display,
+            result,
+            init_create_cmd,
+            lang,
+            style,
+        ));
     } else {
         let first_cmd = result
             .get("nextCommands")
@@ -4096,18 +4360,44 @@ fn render_static_doctor_text(
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        lines.push(format!(
-            "Next safe action: {next_exec} {}",
-            next_args.join(" ")
-        ));
+        lines.push(match lang {
+            Lang::Fr => format!(
+                "Prochaine action sure : {next_exec} {}",
+                next_args.join(" ")
+            ),
+            Lang::En => format!("Next safe action: {next_exec} {}", next_args.join(" ")),
+        });
     }
-    lines.push(
-        "Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization."
-            .to_string(),
-    );
-    lines.push(
-        "This static diagnostic does not prove campaign evidence or MCP connectivity.".to_string(),
-    );
+
+    lines.push(String::new());
+    match lang {
+        Lang::Fr => {
+            lines.push(
+                style
+                    .dim(
+                        "Limite d'execution : la verification locale reste UNSANDBOXED et exige votre accord explicite.",
+                    )
+                    .to_string(),
+            );
+            lines.push(
+                style
+                    .dim(
+                        "Ce diagnostic statique ne prouve pas encore une campagne ni la connexion MCP.",
+                    )
+                    .to_string(),
+            );
+        }
+        Lang::En => {
+            lines.push(
+                "Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization."
+                    .to_string(),
+            );
+            lines.push(
+                "This static diagnostic does not prove campaign evidence or MCP connectivity."
+                    .to_string(),
+            );
+        }
+    }
     lines.push(String::new());
     let _ = stdout.write_all(lines.join("\n").as_bytes());
 }
@@ -4191,6 +4481,16 @@ fn run_interactive_config_update_prompt<R: BufRead, W: Write>(
             ),
         };
         let _ = writeln!(writer, "{msg}");
+        for line in render_doctor_post_ready_guidance(
+            Path::new(root_str),
+            root_display,
+            &updated_result,
+            None,
+            lang,
+            style,
+        ) {
+            let _ = writeln!(writer, "{line}");
+        }
         Ok(true)
     } else {
         let msg = match lang {
@@ -4433,10 +4733,20 @@ fn handle_command_with_tty(
                 );
                 let _ = stdout.write_all(rendered.as_bytes());
             } else {
+                let init_create_cmd = format_init_command(
+                    root_argument.unwrap_or("."),
+                    &opts,
+                    effective_test_cmd_path,
+                    false,
+                );
                 render_static_doctor_text(
+                    &root,
+                    root_argument.unwrap_or("."),
                     &result,
                     &config_diff,
+                    Some(&init_create_cmd),
                     suggested_update_cmd.as_deref(),
+                    lang,
                     stdout,
                     use_color,
                 );
@@ -6472,6 +6782,19 @@ mod tests {
         assert!(updated_cfg.contains("tests/two.test.ts"));
         let text_yes = String::from_utf8_lossy(&out_yes);
         assert!(text_yes.contains("[OK] Configuration mise a jour"));
+        assert!(
+            text_yes.contains("Pret : bun:test (bun · 2 fichier(s) de test de reference)"),
+            "post-update output must summarize ready config: {text_yes}"
+        );
+        assert!(
+            text_yes.contains("Et ensuite ?")
+                && text_yes.contains("assertledger start --write --lang fr")
+                && text_yes.contains(
+                    "assertledger doctor . --runtime --allow-unsafe-execution --brief --lang fr"
+                )
+                && text_yes.contains("Prouve mes derniers correctifs avec AssertLedger"),
+            "post-update output must guide user to concrete next steps: {text_yes}"
+        );
 
         // 3. Subsequent doctor check must be UNCHANGED!
         let mut after_diff = Vec::new();
@@ -6795,6 +7118,31 @@ mod tests {
         assert!(!is_ci_env_value(Some("false")));
         assert!(!is_ci_env_value(Some("0")));
         assert!(!is_ci_env_value(Some("no")));
+
+        // When blocking gate is already active and a new assistant has a MERGE-only settings file,
+        // guidance must detect the pending MERGE and preserve `--gate` in `start --write --gate`!
+        fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        let _ = plug_repository_with_gate(&repo, HarnessSelection::Auto, true, true).unwrap();
+        assert!(read_plug_gate_status(&repo));
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(
+            repo.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":[]}}"#,
+        )
+        .unwrap();
+        let gated_lines = render_doctor_post_ready_guidance(
+            &repo,
+            ".",
+            &created,
+            None,
+            Lang::Fr,
+            Style::new(false),
+        );
+        let gated_text = gated_lines.join("\n");
+        assert!(
+            gated_text.contains("assertledger start --write --gate --lang fr"),
+            "guidance must count MERGE actions and preserve active --gate: {gated_text}"
+        );
 
         let _ = fs::remove_dir_all(&repo);
     }

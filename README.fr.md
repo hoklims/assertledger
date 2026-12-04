@@ -9,9 +9,9 @@ Vous obtenez un verdict, les observations qui le justifient et un fichier de pre
 
 [Démarrage rapide](#démarrage-rapide-3-étapes) · [Installation](#installation) · [Explorateur de preuves](#explorateur-de-preuves-interactif-assertledger-view) · [Essayer l’exemple](#essayer-lexemple) · [Utiliser votre dépôt](#utiliser-votre-dépôt) · [Agents IA et MCP](#connexion-en-un-clic-aux-agents-ia-et-mcp) · [Action GitHub](#action-github-officielle) · [Documentation](#documentation)
 
-**v3.6.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · Modernisation `start` · Gate `--gate` · MCP Apps (`SEP-1865`) · MIT**
+**v3.6.1 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · Modernisation `start` · Gate `--gate` · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.6.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
+AssertLedger v3.6.1 est distribué sous forme de binaire natif autonome (`assertledger`, avec
 l’alias historique `testforge`), compilé depuis un workspace Cargo de 12 crates (`Cargo.toml` +
 `crates/*`). Installer ou contribuer à AssertLedger ne nécessite **aucun outil Node.js ni
 TypeScript** : Node.js, Bun ou Docker ne servent que de runtimes cibles pour exécuter les suites de
@@ -82,7 +82,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, édition 2024) :
   ```sh
-  git clone --branch v3.6.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.6.1 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```

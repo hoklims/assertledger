@@ -1,5 +1,24 @@
 # Changelog
 
+## [3.6.1] - 2026-12-04
+
+AssertLedger v3.6.1 eliminates dead ends after `assertledger doctor` diagnostics and interactive
+configuration updates:
+
+- **Guided post-update & ready next steps (`doctor`)**:
+  - Immediately after accepting an interactive update (`[OK] Configuration mise a jour`), `doctor`
+    now displays a concise summary of what is configured (framework, package manager, base test
+    file count) followed by tailored, copy-pasteable next steps (`start --write` if assistants are
+    not plugged yet or `start` if already wired, `doctor --runtime --allow-unsafe-execution`, and
+    the ready-to-paste AI assistant prompt).
+  - When `doctor` is already ready (`UNCHANGED` / `WOULD_CREATE`), human mode now shows the same
+    guided next steps (preserving any `--framework`/`--package-manager` flags on `init` if config
+    has not been written yet) instead of dead-ending on `assertledger audit . --json`.
+- **Consistent FR/EN localization in `doctor` human mode**:
+  - Passing `--lang fr` now localizes `doctor` labels, translated causes, configuration diffs, and
+    execution-limit disclosures cleanly in French while keeping `--json` and `--brief` contracts
+    unchanged.
+
 ## [3.6.0] - 2026-12-03
 
 AssertLedger v3.6.0 adds **proactive configuration diffing and interactive updates** whenever an
