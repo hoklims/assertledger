@@ -230,7 +230,7 @@ Guide the user cleanly to a **5/5 AssertLedger Label** with minimal friction:
 2. **Produce ONE fast, real cryptographic proof** (when `proofVerified` is `false`)
    - Stay **strictly surgical**: target **ONE** fast, concrete regression fix or unit test.
    - **DO NOT** run slow monorepo-wide CI/lint gates or rewrite intentionally skipped legacy tests.
-   - If an eligible recent Git fix exists, run `assertledger check`; otherwise build a minimal targeted `assertledger verify` campaign and save the JSON manifest to `.assertledger/last-manifest.json`.
+   - If an eligible recent Git fix exists, run `assertledger check` and copy `.assertledger/check-evidence/manifest.json` to `.assertledger/last-manifest.json`; otherwise build a minimal targeted `assertledger verify` campaign and save the JSON manifest to `.assertledger/last-manifest.json`.
    - Verify the manifest offline with `assertledger replay .assertledger/last-manifest.json --brief`.
    - Present the 3-world result clearly (fixed code passes, real bug caught by assertion, neutral change stays green).
 

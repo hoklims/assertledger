@@ -21,6 +21,7 @@ const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 
 const MANIFEST_DISCOVERY_CANDIDATES: &[&str] = &[
     ".assertledger/last-manifest.json",
+    ".assertledger/check-evidence/manifest.json",
     "preuve.json",
     "manifest.json",
     "proof.json",
