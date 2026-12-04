@@ -98,7 +98,22 @@ impl AiProvider {
     }
 }
 
-/// Pure-Rust PATH lookup (never spawns `which` or `where`).
+fn resolve_absolute_executable(candidate: PathBuf) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+        return canon;
+    }
+    if candidate.is_absolute() {
+        candidate
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(candidate)
+    } else {
+        candidate
+    }
+}
+
+/// Pure-Rust PATH lookup (never spawns `which` or `where`), resolving matched executables
+/// to absolute paths so changing `current_dir` to another repository cannot hijack or break
+/// relative `PATH` entries (e.g. `./bin`).
 pub fn find_executable_on_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
@@ -113,14 +128,14 @@ pub fn find_executable_on_path(binary_name: &str) -> Option<PathBuf> {
     for dir in std::env::split_paths(&path_var) {
         let direct = dir.join(binary_name);
         if direct.is_file() {
-            return Some(direct);
+            return Some(resolve_absolute_executable(direct));
         }
         #[cfg(windows)]
         {
             for ext in &extensions {
                 let candidate = dir.join(format!("{binary_name}{ext}"));
                 if candidate.is_file() {
-                    return Some(candidate);
+                    return Some(resolve_absolute_executable(candidate));
                 }
             }
         }
@@ -548,6 +563,40 @@ fn drain_reader_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
     captured
 }
 
+const MAX_STDOUT_LINE_BYTES: usize = 64 * 1024;
+
+/// Reads one newline-delimited line as raw bytes while capping retained memory at `limit` bytes.
+/// Excess bytes on oversized lines are still drained until `\n` or EOF, and UTF-8 decoding is
+/// lossy so splitting a multibyte character at `limit` never aborts or drops the provider pipe.
+fn read_bounded_line_lossy(reader: &mut impl BufRead, limit: usize) -> Option<String> {
+    let mut captured = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        saw_any = true;
+        let newline_pos = buf.iter().position(|&b| b == b'\n');
+        let consume_len = newline_pos.map_or(buf.len(), |idx| idx + 1);
+        if captured.len() < limit {
+            let take = consume_len.min(limit - captured.len());
+            captured.extend_from_slice(&buf[..take]);
+        }
+        reader.consume(consume_len);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+    if !saw_any {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&captured).into_owned())
+    }
+}
+
 /// Runs the selected subscription AI provider CLI directly (argv-only, no shell) and streams
 /// live progress to `stdout`.
 pub fn run_provider_cli(
@@ -602,24 +651,17 @@ pub fn run_provider_cli(
 
     if let Some(out_pipe) = child.stdout.take() {
         let mut reader = BufReader::new(out_pipe);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match reader.by_ref().take(64 * 1024).read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let events = parse_stream_line(&line);
-                    if !events.is_empty() {
-                        apply_stream_events(
-                            &events,
-                            started.elapsed().as_secs(),
-                            lang,
-                            style,
-                            &mut summary,
-                            stdout,
-                        );
-                    }
-                }
+        while let Some(line) = read_bounded_line_lossy(&mut reader, MAX_STDOUT_LINE_BYTES) {
+            let events = parse_stream_line(&line);
+            if !events.is_empty() {
+                apply_stream_events(
+                    &events,
+                    started.elapsed().as_secs(),
+                    lang,
+                    style,
+                    &mut summary,
+                    stdout,
+                );
             }
         }
     }
@@ -799,5 +841,19 @@ mod tests {
             noisy.len(),
             "reader must be drained all the way to EOF"
         );
+    }
+
+    #[test]
+    fn read_bounded_line_lossy_handles_split_multibyte_utf8_and_drains_remaining_lines() {
+        let mut stream = vec![b'a'; 15];
+        stream.extend_from_slice("é".as_bytes()); // bytes 15..17 -> split across limit=16
+        stream.extend_from_slice(b"tail\nsecond line\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(stream));
+
+        let first = read_bounded_line_lossy(&mut reader, 16).expect("first line");
+        assert!(first.starts_with("aaaaaaaaaaaaaaa"), "{first}");
+        let second = read_bounded_line_lossy(&mut reader, 16).expect("second line");
+        assert_eq!(second, "second line\n");
+        assert!(read_bounded_line_lossy(&mut reader, 16).is_none());
     }
 }

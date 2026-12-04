@@ -1450,7 +1450,7 @@ pub fn run_start_interactive(
     let next_cmds: Vec<String> = recommended.iter().map(|a| a.command.clone()).collect();
 
     let has_conflict = plug_res.status == "CONFLICT";
-    let proof_failed = match &proof_res {
+    let mut proof_failed = match &proof_res {
         ProofStepResult::ReplayedExisting {
             valid,
             decision_verified,
@@ -1618,7 +1618,7 @@ pub fn run_start_interactive(
 
         if effective_interactive && inspection_error.is_none() && plug_res.status != "CONFLICT" {
             let allow_external_exec = prefs_dir_override.is_none();
-            run_interactive_progression(
+            if run_interactive_progression(
                 &rt,
                 &root,
                 lang,
@@ -1640,7 +1640,9 @@ pub fn run_start_interactive(
                 &maturity,
                 stdin,
                 stdout,
-            );
+            ) {
+                proof_failed = false;
+            }
         }
     }
 
@@ -3797,7 +3799,7 @@ fn run_interactive_progression(
     maturity: &MaturityAssessment,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
-) {
+) -> bool {
     let mut has_valid_proof_now = maturity.has_valid_proof;
     let mut gate_enabled_now = maturity.gate_enabled;
     let mut has_framework_now = maturity.has_framework;
@@ -4374,6 +4376,7 @@ fn run_interactive_progression(
             }
         }
     }
+    has_valid_proof_now
 }
 
 pub fn run_start_command(args: &[String]) -> i32 {
