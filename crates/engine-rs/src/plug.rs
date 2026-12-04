@@ -22,6 +22,9 @@ use crate::common::{node_realpath, sha256_bytes};
 
 pub const PLUG_LOCK_REL_PATH: &str = ".assertledger/plug.lock.json";
 pub const SKILL_REL_PATH: &str = ".agents/skills/assertledger/SKILL.md";
+pub const CLAUDE_SKILL_REL_PATH: &str = ".claude/skills/assertledger/SKILL.md";
+pub const CURSOR_SKILL_REL_PATH: &str = ".cursor/skills/assertledger/SKILL.md";
+pub const VSCODE_PROMPT_REL_PATH: &str = ".github/prompts/assertledger.prompt.md";
 pub const SKILL_MARKER: &str = "<!-- assertledger-managed-skill -->";
 pub const GIT_HOOK_REL_PATH: &str = ".git/hooks/pre-push";
 pub const GIT_HOOK_MARKER: &str = "# assertledger-managed-hook";
@@ -210,30 +213,77 @@ pub fn detect_harnesses(root: &Path) -> Vec<Harness> {
     detected
 }
 
+fn skill_runbook_body() -> &'static str {
+    "\
+# AssertLedger — Guided Label Workflow (`/assertledger`)
+
+Run the subcommand requested in `$ARGUMENTS` (default to **`start`** when no argument is given). Always reply in the user's language in plain, human-friendly terms.
+
+## `/assertledger start` (default)
+Guide the user cleanly to a **5/5 AssertLedger Label** with minimal friction:
+
+1. **Check current status (read-only)**
+   - Run `assertledger status --json`.
+   - Summarize the current Label score (`X/5`) and what is missing in 2–3 plain lines.
+   - If the repository is already `5/5`, celebrate the active AssertLedger Label and offer to prove a recent fix or open the visual report (`assertledger view .assertledger/last-manifest.json --open`).
+
+2. **Produce ONE fast, real cryptographic proof** (when `proofVerified` is `false`)
+   - Stay **strictly surgical**: target **ONE** fast, concrete regression fix or unit test.
+   - **DO NOT** run slow monorepo-wide CI/lint gates or rewrite intentionally skipped legacy tests.
+   - If an eligible recent Git fix exists, run `assertledger check`; otherwise build a minimal targeted `assertledger verify` campaign and save the JSON manifest to `.assertledger/last-manifest.json`.
+   - Verify the manifest offline with `assertledger replay .assertledger/last-manifest.json --brief`.
+   - Present the 3-world result clearly (fixed code passes, real bug caught by assertion, neutral change stays green).
+
+3. **Offer to lock in continuous protection (5/5)** (once `proofVerified` is `true` and `blockingGateActive` is `false`)
+   - Ask the user ONE simple confirmation question:
+     *\"Your proof is verified (4/5)! Shall I enable the continuous protection gate (`assertledger install --gate`) so your project gets the ★ 5/5 AssertLedger Label?\"*
+   - On confirmation, run `assertledger install --gate` and re-check `assertledger status`.
+   - If a user-owned `.git/hooks/pre-push` was preserved untouched, do NOT overwrite it; show the single line (`assertledger hook git --strict`) they can optionally add.
+
+## `/assertledger status`
+- Run `assertledger status` and explain the result in plain language.
+
+## `/assertledger gate`
+- Check `assertledger status --json` first: only enable the blocking gate once `proofVerified` is `true`, then run `assertledger install --gate`.
+
+## Hard Integrity Rules
+- Operational errors (`PROCESS_CRASH`, `TIMEOUT`, `COMPILE_ERROR`, `COLLECTION_ERROR`, `EXECUTION_ERROR`) **NEVER** count as bug detection.
+- Never edit or fabricate a proof manifest by hand.
+- Keep MCP strictly read-only (`assertledger mcp --root .`).
+"
+}
+
 fn portable_skill_content() -> String {
     format!(
         "\
 ---
 name: assertledger
-description: Verify regression fixes with cryptographic proof manifests using AssertLedger (read-only MCP & advisory hooks).
+description: >-
+  Guide the repository to a 5/5 AssertLedger Label: inspect tests, produce ONE fast
+  cryptographically verified proof manifest, and enable continuous protection hooks.
+  Supports `/assertledger start`, `/assertledger status`, and `/assertledger gate`.
+argument-hint: \"[start|status|gate]\"
 ---
 {SKILL_MARKER}
 
-# AssertLedger Skill
+{}",
+        skill_runbook_body()
+    )
+}
 
-Use AssertLedger to prove that a regression test fails on the bug, passes on the fix, and stays green on neutral changes.
+fn vscode_prompt_content() -> String {
+    format!(
+        "\
+---
+name: assertledger
+description: \"Guide this repository to a 5/5 AssertLedger Label (status, ONE fast cryptographic proof, continuous gate).\"
+argument-hint: \"[start|status|gate]\"
+agent: \"agent\"
+---
+{SKILL_MARKER}
 
-## Rules
-- Operational errors (`PROCESS_CRASH`, `TIMEOUT`, `COMPILE_ERROR`, `COLLECTION_ERROR`, `EXECUTION_ERROR`) NEVER count as bug detection.
-- Keep MCP strictly read-only (`assertledger mcp --root .`).
-- Use `--brief` for concise human-readable summaries.
-
-## Useful Commands
-- `assertledger demo --allow-unsafe-execution --brief` — run the disposable fixture demo.
-- `assertledger replay <manifest.json> --brief` — verify a sealed proof manifest offline.
-- `assertledger view <manifest.json> --open` — inspect proof evidence interactively.
-- `assertledger doctor --brief` — check repository readiness.
-"
+{}",
+        skill_runbook_body()
     )
 }
 
@@ -449,7 +499,11 @@ fn plan_managed_text_file(
                     executable,
                     created_by_assertledger: created,
                 })
-            } else if kind == "skill" && is_existing_assertledger_skill(&existing_text) {
+            } else if matches!(
+                kind,
+                "skill" | "claude-skill" | "cursor-skill" | "vscode-prompt"
+            ) && is_existing_assertledger_skill(&existing_text)
+            {
                 Ok(PlannedWrite::AlreadyInstalledExternal {
                     rel_path: rel_path.to_string(),
                     kind: kind.to_string(),
@@ -922,7 +976,8 @@ pub fn plug_repository_with_gate(
     };
     let include_root_mcp_always =
         matches!(selection, HarnessSelection::Auto | HarnessSelection::All);
-    let preserve_existing_git_hook = matches!(selection, HarnessSelection::Auto);
+    let preserve_existing_git_hook =
+        matches!(selection, HarnessSelection::Auto | HarnessSelection::All);
     let require_git_dir = matches!(selection, HarnessSelection::Single(Harness::Git));
 
     plug_repository_internal(
@@ -1015,7 +1070,7 @@ fn plug_repository_internal(
         )?);
     }
 
-    // 3. Cursor MCP & non-blocking stop hook.
+    // 3. Cursor MCP, unified `/assertledger` skill (Cursor 2.4+), & stop hook.
     if harness_set.contains(&Harness::Cursor) {
         planned.push(plan_mcp_json_merge(
             root,
@@ -1025,10 +1080,19 @@ fn plug_repository_internal(
             read_only_mcp_entry(),
             &prev_lock_map,
         )?);
+        planned.push(plan_managed_text_file(
+            root,
+            CURSOR_SKILL_REL_PATH,
+            "cursor-skill",
+            SKILL_MARKER,
+            &portable_skill_content(),
+            false,
+            &prev_lock_map,
+        )?);
         planned.push(plan_cursor_hooks_merge(root, gate, &prev_lock_map)?);
     }
 
-    // 4. VS Code read-only MCP config.
+    // 4. VS Code read-only MCP config & Copilot Chat `/assertledger` prompt file.
     if harness_set.contains(&Harness::Vscode) {
         planned.push(plan_mcp_json_merge(
             root,
@@ -1038,10 +1102,28 @@ fn plug_repository_internal(
             vscode_read_only_mcp_entry(),
             &prev_lock_map,
         )?);
+        planned.push(plan_managed_text_file(
+            root,
+            VSCODE_PROMPT_REL_PATH,
+            "vscode-prompt",
+            SKILL_MARKER,
+            &vscode_prompt_content(),
+            false,
+            &prev_lock_map,
+        )?);
     }
 
-    // 5. Claude Code Stop hook (advisory by default; --strict when gate == true).
+    // 5. Claude Code unified `/assertledger` skill & Stop hook (advisory by default; --strict when gate == true).
     if harness_set.contains(&Harness::ClaudeCode) {
+        planned.push(plan_managed_text_file(
+            root,
+            CLAUDE_SKILL_REL_PATH,
+            "claude-skill",
+            SKILL_MARKER,
+            &portable_skill_content(),
+            false,
+            &prev_lock_map,
+        )?);
         planned.push(plan_claude_settings_merge(root, gate, &prev_lock_map)?);
     }
 
@@ -1271,15 +1353,20 @@ fn entry_matches_selection(entry: &PlugLockEntry, selection: HarnessSelection) -
         HarnessSelection::Auto | HarnessSelection::All => true,
         HarnessSelection::Single(harness) => match harness {
             Harness::ClaudeCode => {
-                matches!(entry.kind.as_str(), "claude-stop-hook" | "mcp-server")
+                matches!(
+                    entry.kind.as_str(),
+                    "claude-stop-hook" | "claude-skill" | "mcp-server"
+                )
             }
             Harness::Cursor => {
                 matches!(
                     entry.kind.as_str(),
-                    "cursor-stop-hook" | "cursor-mcp-server"
+                    "cursor-stop-hook" | "cursor-skill" | "cursor-mcp-server"
                 )
             }
-            Harness::Vscode => entry.kind == "vscode-mcp-server",
+            Harness::Vscode => {
+                matches!(entry.kind.as_str(), "vscode-mcp-server" | "vscode-prompt")
+            }
             Harness::Codex | Harness::Antigravity => {
                 matches!(entry.kind.as_str(), "mcp-server" | "skill")
             }

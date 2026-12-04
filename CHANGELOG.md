@@ -1,5 +1,31 @@
 # Changelog
 
+## [3.10.0] - 2026-12-04
+
+AssertLedger v3.10.0 introduces the zero-friction **`assertledger install` → `/assertledger start`**
+workflow using modern 2026 unified Agent Skills & slash-command standards across every major AI
+coding assistant:
+
+- **First-class `assertledger install` and `assertledger uninstall` (`plug_cli.rs`)**:
+  - `assertledger install` applies repository integrations immediately by default (`--dry-run` to
+    preview, `--all` for all assistants, `--gate` for blocking verification hooks) and points the
+    user directly to `/assertledger start` inside their native AI assistant.
+  - `assertledger uninstall` cleanly removes unmodified AssertLedger-managed artifacts verified by
+    `.assertledger/plug.lock.json` SHA-256 digests, never deleting user-modified files.
+  - Legacy `assertledger plug` / `unplug` remain 100% backward-compatible (dry-run by default).
+- **Native 2026 `/assertledger` slash-command skills & prompts (`plug.rs`)**:
+  - `.agents/skills/assertledger/SKILL.md` (portable Open Agent Skills standard: Antigravity
+    `/assertledger`, Codex `$assertledger`, OpenCode, Windsurf).
+  - `.claude/skills/assertledger/SKILL.md` (Claude Code unified slash-command skill:
+    `/assertledger start|status|gate` with `$ARGUMENTS` and `argument-hint`).
+  - `.cursor/skills/assertledger/SKILL.md` (Cursor 2.4+ unified slash-command skill:
+    `/assertledger start`).
+  - `.github/prompts/assertledger.prompt.md` (VS Code / GitHub Copilot Chat prompt file with
+    `agent: "agent"`).
+  - The guided `/assertledger start` runbook runs `assertledger status --json`, targets ONE fast
+    cryptographic proof (without running slow monorepo-wide CI gates), replays offline, and asks
+    once in chat before enabling `assertledger install --gate` for a **5/5 AssertLedger Label**.
+
 ## [3.9.0] - 2026-12-04
 
 AssertLedger v3.9.0 redesigns the onboarding & verification workflow around the **Unix philosophy**

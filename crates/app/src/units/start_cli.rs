@@ -3679,28 +3679,28 @@ fn run_unix_prompt_handoff(
         (Lang::Fr, true) => {
             let _ = writeln!(
                 stdout,
-                "{} Prompt copie dans ton presse-papiers ! Colle-le dans ton assistant IA (Antigravity, Cursor, Codex, Claude Code...).",
+                "{} Prompt copie dans ton presse-papiers ! Colle-le dans le CHAT de ton assistant IA (pas dans ce terminal), ou tape '/assertledger start' dans ton assistant.",
                 style.bold_green("✓")
             );
         }
         (Lang::En, true) => {
             let _ = writeln!(
                 stdout,
-                "{} Prompt copied to your clipboard! Paste it into your AI assistant (Antigravity, Cursor, Codex, Claude Code...).",
+                "{} Prompt copied to your clipboard! Paste it into your AI assistant CHAT (not this terminal), or simply run '/assertledger start' inside your assistant.",
                 style.bold_green("✓")
             );
         }
         (Lang::Fr, false) => {
             let _ = writeln!(
                 stdout,
-                "{} Copie le prompt ci-dessus dans ton assistant IA, ou pipe-le en CLI :",
+                "{} Copie le prompt ci-dessus dans le CHAT de ton assistant IA (ou lance '/assertledger start' apres 'assertledger install') :",
                 style.bold_cyan("→")
             );
         }
         (Lang::En, false) => {
             let _ = writeln!(
                 stdout,
-                "{} Paste the prompt above into your AI assistant, or pipe it via CLI:",
+                "{} Paste the prompt above into your AI assistant CHAT (or run '/assertledger start' after 'assertledger install'):",
                 style.bold_cyan("→")
             );
         }

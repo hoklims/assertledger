@@ -56,6 +56,20 @@ pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
             let code = hook_cli::run_hook_command(&rest);
             Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
+        "install" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = plug_cli::run_install_command(false, &rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "uninstall" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = plug_cli::run_install_command(true, &rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
         "plug" => {
             let Some(rest) = collect_utf8_args(matches) else {
                 return Some(ExitCode::from(64));
