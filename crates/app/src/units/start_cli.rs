@@ -36,7 +36,7 @@ use engine_rs::scan::{
 use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
-use crate::units::ai_runner::{self, AiProvider};
+use crate::units::ai_runner::{self, AiProvider, ProviderExecutionMode, SandboxBlockKind};
 use crate::units::brief::{self, Lang};
 use crate::units::engine_cli::{self, ExistingConfigStatus};
 use crate::units::prefs::{self, Tone, UserPreferences};
@@ -3850,19 +3850,158 @@ fn run_editor_prompt_flow(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostPassRecoveryAction {
+    RetryCodexUnsandboxed,
     EditorClipboard,
     SwitchProvider,
     ConfigureSetupNow,
     Finish,
 }
 
+fn render_codex_sandbox_block_diagnostic(
+    kind: SandboxBlockKind,
+    exec_mode: ProviderExecutionMode,
+    lang: Lang,
+    style: Style,
+    stdout: &mut impl Write,
+) {
+    let cause = match (kind, lang) {
+        (SandboxBlockKind::WindowsAclSetupRefresh, Lang::Fr) => {
+            "Cause identifiee : le sandbox Windows (elevated) de Codex echoue a modifier les permissions ACL de ce dossier (`os error 5` / `setup refresh had errors`) — bug connu d'OpenAI Codex sous Windows, pas un bug de ton projet."
+        }
+        (SandboxBlockKind::WindowsAclSetupRefresh, Lang::En) => {
+            "Identified cause: Codex's Windows elevated sandbox failed to update folder ACLs (`os error 5` / `setup refresh had errors`) — a known OpenAI Codex Windows issue, not a bug in your repository."
+        }
+        (SandboxBlockKind::WindowsSplitRoots, Lang::Fr) => {
+            "Cause identifiee : le sandbox Windows non-eleve de Codex refuse les racines d'ecriture separees (`split writable root sets`) sur ce poste."
+        }
+        (SandboxBlockKind::WindowsSplitRoots, Lang::En) => {
+            "Identified cause: Codex's Windows unelevated sandbox refused split writable root sets on this machine."
+        }
+        (SandboxBlockKind::WindowsChildInit, Lang::Fr) => {
+            "Cause identifiee : le conteneur Windows de Codex (MXC / ConPTY) echoue a initialiser le shell enfant (`0xC0000142` / `-1073741502`)."
+        }
+        (SandboxBlockKind::WindowsChildInit, Lang::En) => {
+            "Identified cause: Codex's Windows container sandbox (MXC / ConPTY) failed to initialize the child shell (`0xC0000142` / `-1073741502`)."
+        }
+        (SandboxBlockKind::GenericSandboxBlock, Lang::Fr) => {
+            "Cause identifiee : le sandbox local de Codex bloque le demarrage du terminal sur ce poste."
+        }
+        (SandboxBlockKind::GenericSandboxBlock, Lang::En) => {
+            "Identified cause: Codex's local sandbox is blocking terminal startup on this machine."
+        }
+    };
+    let _ = writeln!(
+        stdout,
+        "  {} {}",
+        style.bold_yellow("!"),
+        style.yellow(cause)
+    );
+
+    let permanent_fix = match lang {
+        Lang::Fr => {
+            "Pour reparer Codex durablement : 'winget upgrade OpenAI.Codex' (ou rends ton compte Windows proprietaire du dossier puis lance 'codex sandbox setup --elevated --current-user')."
+        }
+        Lang::En => {
+            "Permanent Codex fix: run 'winget upgrade OpenAI.Codex' (or take ownership of the repo folder and run 'codex sandbox setup --elevated --current-user')."
+        }
+    };
+    let _ = writeln!(stdout, "  {} {}", style.dim("·"), style.dim(permanent_fix));
+
+    let tip = match (exec_mode, lang) {
+        (ProviderExecutionMode::Sandboxed, Lang::Fr) => {
+            "Pour debloquer tout de suite : choisis [1] pour relancer Codex en mode local non-sandboxe (UNSANDBOXED sur ce depot de confiance), ou [2] pour le mode editeur."
+        }
+        (ProviderExecutionMode::Sandboxed, Lang::En) => {
+            "To unblock right now: choose [1] to relaunch Codex in trusted-local UNSANDBOXED mode on this repository, or [2] for editor mode."
+        }
+        (ProviderExecutionMode::TrustedLocalUnsandboxed, Lang::Fr) => {
+            "Conseil : choisis [1] ci-dessous pour basculer en mode editeur (prompt copie dans le presse-papiers)."
+        }
+        (ProviderExecutionMode::TrustedLocalUnsandboxed, Lang::En) => {
+            "Tip: choose [1] below to switch to editor mode (prompt copied to your clipboard)."
+        }
+    };
+    let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), tip);
+}
+
 fn prompt_post_pass_recovery(
+    offer_unsandboxed_codex: bool,
     lang: Lang,
     style: Style,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
 ) -> PostPassRecoveryAction {
     let _ = writeln!(stdout);
+    if offer_unsandboxed_codex {
+        match lang {
+            Lang::Fr => {
+                let _ = writeln!(stdout, "{}", style.bold("Que veux-tu faire maintenant ?"));
+                let _ = writeln!(
+                    stdout,
+                    "  {} Relancer Codex en mode local non-sandboxe {}",
+                    style.bold_yellow("[1]"),
+                    style.dim("(UNSANDBOXED — code local de confiance uniquement)")
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Basculer en mode editeur {}",
+                    style.bold_cyan("[2]"),
+                    style.dim("(copier le prompt dans le presse-papiers et verifier ici)")
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Essayer un autre fournisseur d'abonnement",
+                    style.cyan("[3]")
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Configurer / verifier le maintien du Label (assistants & hooks) des maintenant",
+                    style.cyan("[4]")
+                );
+                let _ = writeln!(stdout, "  {} Terminer pour l'instant", style.dim("[0]"));
+                let _ = write!(stdout, "Ton choix [2] : ");
+            }
+            Lang::En => {
+                let _ = writeln!(stdout, "{}", style.bold("What would you like to do next?"));
+                let _ = writeln!(
+                    stdout,
+                    "  {} Relaunch Codex in local non-sandboxed mode {}",
+                    style.bold_yellow("[1]"),
+                    style.dim("(UNSANDBOXED — trusted local code only)")
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Switch to editor mode {}",
+                    style.bold_cyan("[2]"),
+                    style.dim("(copy prompt to clipboard and verify right here)")
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Try another AI subscription provider",
+                    style.cyan("[3]")
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Set up / review Label maintenance (assistants & hooks) right now",
+                    style.cyan("[4]")
+                );
+                let _ = writeln!(stdout, "  {} Finish for now", style.dim("[0]"));
+                let _ = write!(stdout, "Your choice [2]: ");
+            }
+        }
+        let _ = stdout.flush();
+        let Some(ans) = read_bounded_line(stdin) else {
+            return PostPassRecoveryAction::Finish;
+        };
+        return match ans.to_ascii_lowercase().as_str() {
+            "1" | "unsandboxed" | "local" => PostPassRecoveryAction::RetryCodexUnsandboxed,
+            "" | "2" | "editeur" | "editor" => PostPassRecoveryAction::EditorClipboard,
+            "3" | "autre" | "provider" => PostPassRecoveryAction::SwitchProvider,
+            "4" | "setup" | "hooks" | "config" => PostPassRecoveryAction::ConfigureSetupNow,
+            _ => PostPassRecoveryAction::Finish,
+        };
+    }
+
     match lang {
         Lang::Fr => {
             let _ = writeln!(stdout, "{}", style.bold("Que veux-tu faire maintenant ?"));
@@ -4040,17 +4179,27 @@ fn run_interactive_progression(
                 stdout,
             );
             let mut force_editor_mode = false;
+            let mut next_exec_mode = ProviderExecutionMode::Sandboxed;
 
             while let Some((provider, maybe_bin)) = pending_choice.take() {
                 chosen_provider = Some(provider);
                 save_provider_preference(tone, lang, provider, prefs_dir_override);
 
+                let current_exec_mode = next_exec_mode;
+                next_exec_mode = ProviderExecutionMode::Sandboxed;
+
                 let use_cli_bin = if force_editor_mode { None } else { maybe_bin };
                 force_editor_mode = false;
+                let mut offer_unsandboxed_codex = false;
 
-                let proceed_to_recheck = if let Some(bin_path) = use_cli_bin {
-                    let spec =
-                        ai_runner::build_provider_command(provider, &bin_path, root, &full_prompt);
+                let proceed_to_recheck = if let Some(ref bin_path) = use_cli_bin {
+                    let spec = ai_runner::build_provider_command_with_mode(
+                        provider,
+                        bin_path,
+                        root,
+                        &full_prompt,
+                        current_exec_mode,
+                    );
                     let _ = writeln!(stdout);
                     match lang {
                         Lang::Fr => {
@@ -4121,15 +4270,29 @@ fn run_interactive_progression(
                                 let _ = writeln!(stdout, "    {}", style.dim(line));
                             }
                         }
-                        let tip = match lang {
-                            Lang::Fr => {
-                                "Conseil : si le sandbox local du CLI bloque le terminal, choisis [1] ci-dessous pour copier le prompt directement dans ton editeur."
-                            }
-                            Lang::En => {
-                                "Tip: if the local CLI sandbox blocks the terminal, pick [1] below to copy the prompt straight into your editor."
-                            }
-                        };
-                        let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), tip);
+                        if let Some(block_kind) =
+                            ai_runner::detect_codex_sandbox_block(provider, &run_summary)
+                        {
+                            render_codex_sandbox_block_diagnostic(
+                                block_kind,
+                                current_exec_mode,
+                                lang,
+                                style,
+                                stdout,
+                            );
+                            offer_unsandboxed_codex =
+                                current_exec_mode == ProviderExecutionMode::Sandboxed;
+                        } else {
+                            let tip = match lang {
+                                Lang::Fr => {
+                                    "Conseil : si le sandbox local du CLI bloque le terminal, choisis [1] ci-dessous pour copier le prompt directement dans ton editeur."
+                                }
+                                Lang::En => {
+                                    "Tip: if the local CLI sandbox blocks the terminal, pick [1] below to copy the prompt straight into your editor."
+                                }
+                            };
+                            let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), tip);
+                        }
                     } else {
                         match lang {
                             Lang::Fr => {
@@ -4244,28 +4407,59 @@ fn run_interactive_progression(
                 }
 
                 // Never drop the user at a dead end when proof is still missing!
-                match prompt_post_pass_recovery(lang, style, stdin, stdout) {
-                    PostPassRecoveryAction::EditorClipboard => {
-                        force_editor_mode = true;
-                        pending_choice = Some((provider, None));
+                let mut exit_wizard = false;
+                loop {
+                    match prompt_post_pass_recovery(
+                        offer_unsandboxed_codex,
+                        lang,
+                        style,
+                        stdin,
+                        stdout,
+                    ) {
+                        PostPassRecoveryAction::RetryCodexUnsandboxed => {
+                            let confirm_prompt = match lang {
+                                Lang::Fr => {
+                                    "Confirmer la relance de Codex sans son sandbox Windows sur ce depot local de confiance ? [o/N] "
+                                }
+                                Lang::En => {
+                                    "Confirm relaunching Codex without its Windows sandbox on this trusted local repository? [y/N] "
+                                }
+                            };
+                            if prompt_yes_no(confirm_prompt, stdin, stdout) {
+                                next_exec_mode = ProviderExecutionMode::TrustedLocalUnsandboxed;
+                                pending_choice = Some((provider, use_cli_bin.clone()));
+                                break;
+                            }
+                        }
+                        PostPassRecoveryAction::EditorClipboard => {
+                            force_editor_mode = true;
+                            pending_choice = Some((provider, None));
+                            break;
+                        }
+                        PostPassRecoveryAction::SwitchProvider => {
+                            pending_choice = prompt_subscription_provider(
+                                chosen_provider,
+                                &detected,
+                                lang,
+                                style,
+                                stdin,
+                                stdout,
+                            );
+                            break;
+                        }
+                        PostPassRecoveryAction::ConfigureSetupNow => {
+                            force_setup_stage = true;
+                            exit_wizard = true;
+                            break;
+                        }
+                        PostPassRecoveryAction::Finish => {
+                            exit_wizard = true;
+                            break;
+                        }
                     }
-                    PostPassRecoveryAction::SwitchProvider => {
-                        pending_choice = prompt_subscription_provider(
-                            chosen_provider,
-                            &detected,
-                            lang,
-                            style,
-                            stdin,
-                            stdout,
-                        );
-                    }
-                    PostPassRecoveryAction::ConfigureSetupNow => {
-                        force_setup_stage = true;
-                        break;
-                    }
-                    PostPassRecoveryAction::Finish => {
-                        break;
-                    }
+                }
+                if exit_wizard {
+                    break;
                 }
             }
         }
@@ -5161,5 +5355,69 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_pass_recovery_menu_keeps_safe_default_when_codex_unsandboxed_retry_is_offered() {
+        let style = Style::new(false);
+
+        // Bare Enter must default to SAFE editor mode, never UNSANDBOXED execution!
+        let mut out = Vec::new();
+        let mut stdin = io::Cursor::new(b"\n".as_slice());
+        assert_eq!(
+            prompt_post_pass_recovery(true, Lang::Fr, style, &mut stdin, &mut out),
+            PostPassRecoveryAction::EditorClipboard
+        );
+        let menu_text = String::from_utf8_lossy(&out);
+        assert!(menu_text.contains("UNSANDBOXED"), "{menu_text}");
+        assert!(menu_text.contains("Ton choix [2] :"), "{menu_text}");
+
+        // Explicit "1" selects RetryCodexUnsandboxed; "3" SwitchProvider; "4" ConfigureSetupNow
+        let mut stdin_1 = io::Cursor::new(b"1\n".as_slice());
+        assert_eq!(
+            prompt_post_pass_recovery(true, Lang::En, style, &mut stdin_1, &mut Vec::new()),
+            PostPassRecoveryAction::RetryCodexUnsandboxed
+        );
+        let mut stdin_3 = io::Cursor::new(b"3\n".as_slice());
+        assert_eq!(
+            prompt_post_pass_recovery(true, Lang::En, style, &mut stdin_3, &mut Vec::new()),
+            PostPassRecoveryAction::SwitchProvider
+        );
+        let mut stdin_4 = io::Cursor::new(b"4\n".as_slice());
+        assert_eq!(
+            prompt_post_pass_recovery(true, Lang::En, style, &mut stdin_4, &mut Vec::new()),
+            PostPassRecoveryAction::ConfigureSetupNow
+        );
+        let mut stdin_eof = io::Cursor::new(b"".as_slice());
+        assert_eq!(
+            prompt_post_pass_recovery(true, Lang::Fr, style, &mut stdin_eof, &mut Vec::new()),
+            PostPassRecoveryAction::Finish
+        );
+
+        // Standard 4-option menu when unsandboxed Codex retry is not offered
+        let mut stdin_std = io::Cursor::new(b"1\n".as_slice());
+        assert_eq!(
+            prompt_post_pass_recovery(false, Lang::Fr, style, &mut stdin_std, &mut Vec::new()),
+            PostPassRecoveryAction::EditorClipboard
+        );
+
+        // Diagnostic output mentions permanent Windows Codex fix
+        let mut diag_out = Vec::new();
+        render_codex_sandbox_block_diagnostic(
+            SandboxBlockKind::WindowsAclSetupRefresh,
+            ProviderExecutionMode::Sandboxed,
+            Lang::Fr,
+            style,
+            &mut diag_out,
+        );
+        let diag_text = String::from_utf8_lossy(&diag_out);
+        assert!(
+            diag_text.contains("setup refresh had errors"),
+            "{diag_text}"
+        );
+        assert!(
+            diag_text.contains("winget upgrade OpenAI.Codex"),
+            "{diag_text}"
+        );
     }
 }
