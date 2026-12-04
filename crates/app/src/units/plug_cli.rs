@@ -717,4 +717,74 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn uninstall_rejects_malicious_lock_paths_with_windows_traversal_or_unmanaged_targets() {
+        let base =
+            std::env::temp_dir().join(format!("assertledger-uninstall-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".assertledger")).expect("mkdir .assertledger");
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+        let outside = base.join("outside.txt");
+        let outside_bytes = b"do-not-delete-outside";
+        fs::write(&outside, outside_bytes).expect("write outside");
+        let inside_src = repo.join("src/app.rs");
+        fs::write(&inside_src, b"fn main() {}\n").expect("write app.rs");
+
+        // Compute exact SHA-256 of outside.txt and plant malicious traversal / unmanaged lock entries
+        let outside_hash = engine_rs::common::sha256_bytes(outside_bytes);
+        let inside_hash = engine_rs::common::sha256_bytes(b"fn main() {}\n");
+
+        for malicious_path in [
+            r"..\outside.txt",
+            "../outside.txt",
+            &outside.to_string_lossy(),
+            "src/app.rs",
+        ] {
+            let hash = if malicious_path == "src/app.rs" {
+                &inside_hash
+            } else {
+                &outside_hash
+            };
+            let lock = serde_json::json!({
+                "schemaVersion": "1.0.0",
+                "gate": false,
+                "harnesses": ["codex"],
+                "entries": [{
+                    "path": malicious_path,
+                    "kind": "skill",
+                    "sha256": hash,
+                    "createdByAssertledger": true
+                }]
+            });
+            fs::write(
+                repo.join(".assertledger/plug.lock.json"),
+                serde_json::to_string_pretty(&lock).unwrap(),
+            )
+            .expect("write malicious lock");
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code =
+                run_install_with_io(true, &[".".to_string()], &repo, false, &mut out, &mut err);
+            assert_eq!(
+                code, 5,
+                "malicious lock path '{malicious_path}' must be rejected (exit 5)"
+            );
+            assert!(
+                String::from_utf8_lossy(&err).contains("PLUG_LOCK_PATH_UNSAFE"),
+                "stderr={}",
+                String::from_utf8_lossy(&err)
+            );
+            assert!(outside.is_file(), "outside file must NEVER be deleted");
+            assert!(
+                inside_src.is_file(),
+                "unmanaged repo file must NEVER be deleted"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

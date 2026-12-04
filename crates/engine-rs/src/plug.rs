@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -364,16 +364,48 @@ fn format_pretty_json(value: &Value) -> Result<String, String> {
     Ok(format!("{serialized}\n"))
 }
 
+fn is_allowed_managed_path(rel_path: &str) -> bool {
+    matches!(
+        rel_path,
+        SKILL_REL_PATH
+            | CLAUDE_SKILL_REL_PATH
+            | CURSOR_SKILL_REL_PATH
+            | VSCODE_PROMPT_REL_PATH
+            | ".mcp.json"
+            | ".cursor/mcp.json"
+            | ".vscode/mcp.json"
+            | ".claude/settings.json"
+            | ".cursor/hooks.json"
+            | GIT_HOOK_REL_PATH
+    )
+}
+
 fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String> {
+    if rel_path.is_empty()
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains(':')
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+    {
+        return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
+    }
+    let parsed_rel = Path::new(rel_path);
     let mut cur = root.to_path_buf();
-    for segment in rel_path.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
+    let mut component_count = 0usize;
+    for comp in parsed_rel.components() {
+        let Component::Normal(segment) = comp else {
+            return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
+        };
+        let seg_str = segment.to_string_lossy();
+        if seg_str.is_empty() || seg_str == "." || seg_str == ".." {
             return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
         }
+        component_count += 1;
         cur.push(segment);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if crate::scan::is_symlink_or_reparse_dir(&meta) {
                     return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
                 }
             }
@@ -381,10 +413,14 @@ fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String
             Err(err) => return Err(err.to_string()),
         }
     }
+    if component_count == 0 {
+        return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
+    }
     Ok(())
 }
 
 fn read_existing_lock(root: &Path) -> Result<Option<PlugLockFile>, String> {
+    check_no_symlink_components(root, PLUG_LOCK_REL_PATH)?;
     let lock_path = root.join(PLUG_LOCK_REL_PATH);
     match fs::symlink_metadata(&lock_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1514,6 +1550,9 @@ pub fn unplug_repository(
 
     let mut plans: Vec<PlannedUnplug> = Vec::with_capacity(targeted.len());
     for entry in targeted {
+        if !is_allowed_managed_path(&entry.path) {
+            return Err(format!("PLUG_LOCK_PATH_UNSAFE: {}", entry.path));
+        }
         check_no_symlink_components(&root, &entry.path)?;
         let full = root.join(&entry.path);
         match fs::symlink_metadata(&full) {
