@@ -4,7 +4,10 @@
 //! Security & honesty invariants:
 //! - `#![forbid(unsafe_code)]`
 //! - Strictly argv-only `Command::new(...)` — NEVER spawns a shell (`sh -c` / `cmd /C`).
-//! - Never passes `--dangerously-bypass-approvals-and-sandbox` or disables sandboxing.
+//! - Never passes `--dangerously-bypass-approvals-and-sandbox` (`--yolo`).
+//! - Uses sandboxed execution (`--sandbox workspace-write` for Codex) by default; any unsandboxed
+//!   trusted-local retry (`--sandbox danger-full-access`) requires explicit interactive opt-in after
+//!   a verified local CLI sandbox infrastructure failure.
 //! - Prompts are passed over stdin when supported (`codex exec -`, `claude -p`) to avoid OS
 //!   command-line length/quoting pitfalls on Windows.
 //! - Never executes any provider unless the user explicitly opts in during an interactive session.
@@ -182,6 +185,57 @@ pub fn detect_installed_providers() -> Vec<(AiProvider, Option<PathBuf>)> {
         .collect()
 }
 
+/// Strips the Windows extended-length verbatim path prefix (`\\?\` / `\\?\UNC\`) that
+/// `std::fs::canonicalize` adds on Windows, since many external CLIs mis-handle verbatim paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        local.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Returns the canonical repository path with exact OS directory casing (avoiding Windows
+/// split-root casing mismatches in `codex exec --cd`) and without Windows verbatim `\\?\` prefixes.
+fn canonical_cli_path(root: &Path) -> String {
+    let resolved = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(&raw)
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
+/// Execution isolation mode for provider CLI launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderExecutionMode {
+    /// Default sandboxed execution (`--sandbox workspace-write` for Codex).
+    Sandboxed,
+    /// Explicitly operator-authorized trusted-local execution (`--sandbox danger-full-access` for
+    /// Codex) offered only after interactive confirmation when the OS sandbox fails to initialize.
+    TrustedLocalUnsandboxed,
+}
+
+/// Classification of a local Codex CLI sandbox startup failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxBlockKind {
+    /// Windows `elevated` sandbox failed ACL setup refresh (`helper_unknown_error` / `os error 5`).
+    WindowsAclSetupRefresh,
+    /// Windows `unelevated` sandbox refused split writable root sets.
+    WindowsSplitRoots,
+    /// Windows `mxc` / ConPTY child process failed DLL initialization (`0xC0000142` / `-1073741502`).
+    WindowsChildInit,
+    /// Generic Codex local sandbox startup block preventing any command from executing.
+    GenericSandboxBlock,
+}
+
 /// Argv-only specification for launching a provider CLI without any shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCommandSpec {
@@ -192,21 +246,42 @@ pub struct ProviderCommandSpec {
     pub structured_telemetry: bool,
 }
 
+#[cfg(test)]
 pub fn build_provider_command(
     provider: AiProvider,
     executable: &Path,
     root: &Path,
     prompt: &str,
 ) -> ProviderCommandSpec {
-    let root_str = root.to_string_lossy().into_owned();
+    build_provider_command_with_mode(
+        provider,
+        executable,
+        root,
+        prompt,
+        ProviderExecutionMode::Sandboxed,
+    )
+}
+
+pub fn build_provider_command_with_mode(
+    provider: AiProvider,
+    executable: &Path,
+    root: &Path,
+    prompt: &str,
+    mode: ProviderExecutionMode,
+) -> ProviderCommandSpec {
+    let root_str = canonical_cli_path(root);
     match provider {
         AiProvider::Codex => {
+            let sandbox_arg = match mode {
+                ProviderExecutionMode::Sandboxed => "workspace-write",
+                ProviderExecutionMode::TrustedLocalUnsandboxed => "danger-full-access",
+            };
             let mut args = vec![
                 "exec".to_string(),
                 "--cd".to_string(),
                 root_str,
                 "--sandbox".to_string(),
-                "workspace-write".to_string(),
+                sandbox_arg.to_string(),
                 "--json".to_string(),
             ];
             let outside_git = !is_inside_git_worktree(root);
@@ -214,11 +289,18 @@ pub fn build_provider_command(
                 args.push("--skip-git-repo-check".to_string());
             }
             args.push("-".to_string());
-            let display_command = if outside_git {
-                "codex exec --sandbox workspace-write --json --skip-git-repo-check -".to_string()
+            let skip_flag = if outside_git {
+                " --skip-git-repo-check"
             } else {
-                "codex exec --sandbox workspace-write --json -".to_string()
+                ""
             };
+            let unsandboxed_suffix = match mode {
+                ProviderExecutionMode::Sandboxed => "",
+                ProviderExecutionMode::TrustedLocalUnsandboxed => " · UNSANDBOXED",
+            };
+            let display_command = format!(
+                "codex exec --sandbox {sandbox_arg} --json{skip_flag} -{unsandboxed_suffix}"
+            );
             ProviderCommandSpec {
                 program: executable.to_path_buf(),
                 args,
@@ -352,6 +434,7 @@ pub enum LiveProgressEvent {
     TestCommand(String),
     ProofCommand(String),
     ShellCommand(String),
+    CommandSucceeded,
     CommandFailed(i32),
     AssistantNote { short: String, full: String },
     TurnCompleted,
@@ -361,11 +444,15 @@ pub enum LiveProgressEvent {
 pub struct AiRunSummary {
     pub steps: usize,
     pub files_touched: BTreeSet<String>,
+    pub attempted_commands: usize,
+    pub succeeded_commands: usize,
     pub test_commands_run: usize,
     pub proof_commands_run: usize,
     pub failed_commands: usize,
+    pub failed_exit_codes: Vec<i32>,
     pub last_note: Option<String>,
     pub last_full_message: Option<String>,
+    pub stderr_snippet: Option<String>,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub error: Option<String>,
@@ -373,8 +460,77 @@ pub struct AiRunSummary {
 
 impl AiRunSummary {
     pub fn made_no_progress(&self) -> bool {
-        self.files_touched.is_empty() && self.test_commands_run == 0 && self.proof_commands_run == 0
+        if !self.files_touched.is_empty() {
+            return false;
+        }
+        if self.test_commands_run == 0 && self.proof_commands_run == 0 {
+            return true;
+        }
+        // Distinguish attempted test/proof commands from actual progress: if every attempted
+        // command failed and none succeeded (e.g., Windows sandbox blocked `bun test` on startup),
+        // treat the run as having made zero progress so stalled diagnostics & recovery trigger.
+        self.failed_commands > 0
+            && self.succeeded_commands == 0
+            && self.failed_commands >= self.attempted_commands
     }
+}
+
+/// Detects well-known Codex CLI local sandbox infrastructure failures (especially on Windows)
+/// when the provider made zero progress.
+pub fn detect_codex_sandbox_block(
+    provider: AiProvider,
+    summary: &AiRunSummary,
+) -> Option<SandboxBlockKind> {
+    if provider != AiProvider::Codex || !summary.made_no_progress() {
+        return None;
+    }
+    let mut combined = String::new();
+    if let Some(msg) = summary.last_full_message.as_deref() {
+        combined.push_str(msg);
+        combined.push('\n');
+    }
+    if let Some(err) = summary.error.as_deref() {
+        combined.push_str(err);
+        combined.push('\n');
+    }
+    if let Some(stderr) = summary.stderr_snippet.as_deref() {
+        combined.push_str(stderr);
+    }
+    let lower = combined.to_ascii_lowercase();
+
+    if lower.contains("helper_unknown_error")
+        || lower.contains("setup refresh had errors")
+        || lower.contains("open acl target for update")
+        || lower.contains("write_dac")
+        || lower.contains("helper_sandbox_lock_failed")
+        || lower.contains("sandbox provisioning")
+    {
+        return Some(SandboxBlockKind::WindowsAclSetupRefresh);
+    }
+    if lower.contains("split writable root sets") || lower.contains("refusing to run unsandboxed") {
+        return Some(SandboxBlockKind::WindowsSplitRoots);
+    }
+    if summary.failed_exit_codes.contains(&-1073741502)
+        || lower.contains("-1073741502")
+        || lower.contains("0xc0000142")
+        || lower.contains("status_dll_init_failed")
+    {
+        return Some(SandboxBlockKind::WindowsChildInit);
+    }
+    let has_negative_exit = summary.failed_exit_codes.iter().any(|&c| c < 0);
+    let mentions_sandbox_or_terminal_block = lower.contains("sandbox")
+        || lower.contains("accès refusé")
+        || lower.contains("acces refuse")
+        || lower.contains("access denied")
+        || (lower.contains("terminal")
+            && (lower.contains("échoue")
+                || lower.contains("echoue")
+                || lower.contains("bloqu")
+                || lower.contains("failed")));
+    if summary.failed_commands > 0 && has_negative_exit && mentions_sandbox_or_terminal_block {
+        return Some(SandboxBlockKind::GenericSandboxBlock);
+    }
+    None
 }
 
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
@@ -509,9 +665,12 @@ pub fn parse_stream_line(line: &str) -> Vec<LiveProgressEvent> {
                         events.push(classify_command_event(cmd));
                     } else if event_type == "item.completed"
                         && let Some(code) = item.get("exit_code").and_then(Value::as_i64)
-                        && code != 0
                     {
-                        events.push(LiveProgressEvent::CommandFailed(code as i32));
+                        if code == 0 {
+                            events.push(LiveProgressEvent::CommandSucceeded);
+                        } else {
+                            events.push(LiveProgressEvent::CommandFailed(code as i32));
+                        }
                     }
                 }
                 "file_change" => {
@@ -614,6 +773,7 @@ pub fn apply_stream_events(
             }
             LiveProgressEvent::TestCommand(cmd) => {
                 summary.steps += 1;
+                summary.attempted_commands += 1;
                 summary.test_commands_run += 1;
                 let label = match lang {
                     Lang::Fr => "Tests",
@@ -628,6 +788,7 @@ pub fn apply_stream_events(
             }
             LiveProgressEvent::ProofCommand(cmd) => {
                 summary.steps += 1;
+                summary.attempted_commands += 1;
                 summary.proof_commands_run += 1;
                 let label = match lang {
                     Lang::Fr => "Preuve AssertLedger",
@@ -642,10 +803,17 @@ pub fn apply_stream_events(
             }
             LiveProgressEvent::ShellCommand(cmd) => {
                 summary.steps += 1;
+                summary.attempted_commands += 1;
                 let _ = writeln!(stdout, "  {ts} {} {}", style.dim("·"), style.dim(cmd));
+            }
+            LiveProgressEvent::CommandSucceeded => {
+                summary.succeeded_commands += 1;
             }
             LiveProgressEvent::CommandFailed(code) => {
                 summary.failed_commands += 1;
+                if summary.failed_exit_codes.len() < 32 {
+                    summary.failed_exit_codes.push(*code);
+                }
                 let msg = match lang {
                     Lang::Fr => format!("Commande bloquee ou en echec (code {code})"),
                     Lang::En => format!("Command blocked or failed (exit {code})"),
@@ -798,6 +966,10 @@ pub fn run_provider_cli(
     let stderr_text = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
+    let stderr_clean = sanitize_multiline_message(&stderr_text, 1000);
+    if !stderr_clean.is_empty() {
+        summary.stderr_snippet = Some(stderr_clean);
+    }
 
     summary.elapsed_ms = started.elapsed().as_millis() as u64;
     match status {
@@ -1060,5 +1232,135 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_and_unsandboxed_opt_in_mode_behave_safely() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\D:\dofus_battlebot"),
+            r"D:\dofus_battlebot"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\repo"),
+            r"\\server\share\repo"
+        );
+        assert_eq!(strip_windows_verbatim_prefix("/tmp/repo"), "/tmp/repo");
+
+        let unsandboxed = build_provider_command_with_mode(
+            AiProvider::Codex,
+            Path::new("/usr/bin/codex"),
+            Path::new("/tmp/repo"),
+            "prompt",
+            ProviderExecutionMode::TrustedLocalUnsandboxed,
+        );
+        assert!(unsandboxed.args.contains(&"danger-full-access".to_string()));
+        assert!(
+            !unsandboxed
+                .args
+                .iter()
+                .any(|a| a.contains("dangerously-bypass-approvals")),
+            "must never pass --dangerously-bypass-approvals-and-sandbox"
+        );
+        assert!(unsandboxed.display_command.contains("UNSANDBOXED"));
+    }
+
+    #[test]
+    fn detects_codex_windows_sandbox_infrastructure_blocks_only_when_no_progress() {
+        let mut acl_summary = AiRunSummary {
+            failed_commands: 2,
+            failed_exit_codes: vec![-1, -1],
+            last_full_message: Some(
+                "L'execution locale echoue avec `helper_unknown_error: setup refresh had errors`."
+                    .to_string(),
+            ),
+            ..AiRunSummary::default()
+        };
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &acl_summary),
+            Some(SandboxBlockKind::WindowsAclSetupRefresh)
+        );
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::ClaudeCode, &acl_summary),
+            None,
+            "Codex sandbox classifier must not fire for other providers"
+        );
+
+        // Once Codex actually edited a file, do not misclassify as a startup sandbox crash.
+        acl_summary
+            .files_touched
+            .insert("tests/unit.test.ts".to_string());
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &acl_summary),
+            None
+        );
+
+        let split_roots = AiRunSummary {
+            stderr_snippet: Some(
+                "UnsupportedOperation(\"windows unelevated restricted-token sandbox cannot enforce split writable root sets directly; refusing to run unsandboxed\")".to_string(),
+            ),
+            ..AiRunSummary::default()
+        };
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &split_roots),
+            Some(SandboxBlockKind::WindowsSplitRoots)
+        );
+
+        let mxc_init = AiRunSummary {
+            failed_commands: 2,
+            failed_exit_codes: vec![-1073741502],
+            ..AiRunSummary::default()
+        };
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &mxc_init),
+            Some(SandboxBlockKind::WindowsChildInit)
+        );
+
+        // Regression guard: if Codex first attempts `bun test` and the Windows sandbox blocks it
+        // immediately with exit_code -1, attempted commands must NOT mask zero actual progress.
+        let mut blocked_test_run = AiRunSummary::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"bun test"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":-1}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Failed with helper_unknown_error: setup refresh had errors"}}"#,
+        ] {
+            apply_stream_events(
+                &parse_stream_line(line),
+                1,
+                Lang::En,
+                Style::new(false),
+                &mut blocked_test_run,
+                &mut out,
+            );
+        }
+        assert!(
+            blocked_test_run.made_no_progress(),
+            "blocked test attempt with zero successes must count as no progress"
+        );
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &blocked_test_run),
+            Some(SandboxBlockKind::WindowsAclSetupRefresh)
+        );
+
+        // By contrast, once `bun test` completes with exit_code 0, progress was genuinely made.
+        let mut succeeded_test_run = AiRunSummary::default();
+        for line in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"bun test"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}"#,
+        ] {
+            apply_stream_events(
+                &parse_stream_line(line),
+                1,
+                Lang::En,
+                Style::new(false),
+                &mut succeeded_test_run,
+                &mut out,
+            );
+        }
+        assert!(!succeeded_test_run.made_no_progress());
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &succeeded_test_run),
+            None
+        );
     }
 }
