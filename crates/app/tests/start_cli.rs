@@ -651,7 +651,7 @@ fn outdated_config_shows_diff_recommends_update_and_updates_cleanly_across_start
     let updated_cfg = fs::read_to_string(dir.join("assertledger.config.json")).unwrap();
     assert!(updated_cfg.contains("tests/extra.test.ts"));
 
-    // 9. Subsequent `doctor --brief --lang fr` and `start --json` report UP_TO_DATE / OK!
+    // 9. Subsequent `doctor --brief --lang fr`, `doctor . --lang fr`, and `start --json` report UP_TO_DATE / OK!
     let doc_ok = Command::new(bin())
         .args(["doctor", ".", "--brief", "--lang", "fr"])
         .current_dir(&dir)
@@ -659,6 +659,25 @@ fn outdated_config_shows_diff_recommends_update_and_updates_cleanly_across_start
         .expect("doctor ok");
     assert!(doc_ok.status.success());
     assert!(String::from_utf8_lossy(&doc_ok.stdout).contains("[OK] Depot pret pour AssertLedger"));
+
+    let doc_fr_full = Command::new(bin())
+        .args(["doctor", ".", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("doctor fr full");
+    assert!(doc_fr_full.status.success());
+    let doc_fr_text = String::from_utf8_lossy(&doc_fr_full.stdout);
+    assert!(
+        doc_fr_text.contains("Statut : UNCHANGED")
+            && doc_fr_text.contains("Pret : bun:test (bun · 2 fichier(s) de test de reference)")
+            && doc_fr_text.contains("Et ensuite ?")
+            && doc_fr_text.contains("assertledger start --write --lang fr")
+            && doc_fr_text.contains(
+                "assertledger doctor . --runtime --allow-unsafe-execution --brief --lang fr"
+            )
+            && !doc_fr_text.contains("audit . --json"),
+        "human doctor --lang fr must guide the user instead of dead-ending on audit --json: {doc_fr_text}"
+    );
 
     let start_after = Command::new(bin())
         .args(["start", "--json"])
