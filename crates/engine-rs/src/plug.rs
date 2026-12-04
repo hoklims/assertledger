@@ -920,10 +920,64 @@ pub fn plug_repository_with_gate(
         HarnessSelection::All => Harness::all().to_vec(),
         HarnessSelection::Single(h) => vec![h],
     };
+    let include_root_mcp_always =
+        matches!(selection, HarnessSelection::Auto | HarnessSelection::All);
+    let preserve_existing_git_hook = matches!(selection, HarnessSelection::Auto);
+    let require_git_dir = matches!(selection, HarnessSelection::Single(Harness::Git));
+
+    plug_repository_internal(
+        &root,
+        &harnesses,
+        include_root_mcp_always,
+        preserve_existing_git_hook,
+        require_git_dir,
+        write,
+        gate,
+    )
+}
+
+/// Executes `assertledger plug` for an explicit list of selected harnesses (e.g. from the
+/// interactive `start` wizard). Preserves an existing user-owned `.git/hooks/pre-push` hook
+/// (`SKIP_EXISTING`) unless `Git` is the sole selected harness.
+pub fn plug_repository_for_harnesses(
+    requested_root: &Path,
+    selected_harnesses: &[Harness],
+    write: bool,
+    gate: bool,
+) -> Result<PlugResult, String> {
+    let root = node_realpath(requested_root).map_err(|e| e.to_string())?;
+    let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+
+    let unique: BTreeSet<Harness> = selected_harnesses.iter().copied().collect();
+    let harnesses: Vec<Harness> = unique.into_iter().collect();
+    let git_only = harnesses.len() == 1 && harnesses[0] == Harness::Git;
+    plug_repository_internal(
+        &root,
+        &harnesses,
+        harnesses.is_empty(),
+        !git_only,
+        git_only,
+        write,
+        gate,
+    )
+}
+
+fn plug_repository_internal(
+    root: &Path,
+    harnesses: &[Harness],
+    include_root_mcp_always: bool,
+    preserve_existing_git_hook: bool,
+    require_git_dir: bool,
+    write: bool,
+    gate: bool,
+) -> Result<PlugResult, String> {
     let harness_set: BTreeSet<Harness> = harnesses.iter().copied().collect();
     let harness_names: Vec<String> = harnesses.iter().map(|h| h.as_str().to_string()).collect();
 
-    let prev_lock_map: BTreeMap<String, PlugLockEntry> = read_existing_lock(&root)?
+    let prev_lock_map: BTreeMap<String, PlugLockEntry> = read_existing_lock(root)?
         .map(|lock| {
             lock.entries
                 .into_iter()
@@ -936,7 +990,7 @@ pub fn plug_repository_with_gate(
 
     // 1. Always manage portable skill `.agents/skills/assertledger/SKILL.md`.
     planned.push(plan_managed_text_file(
-        &root,
+        root,
         SKILL_REL_PATH,
         "skill",
         SKILL_MARKER,
@@ -946,13 +1000,13 @@ pub fn plug_repository_with_gate(
     )?);
 
     // 2. Project-level read-only `.mcp.json` when applicable.
-    let include_root_mcp = matches!(selection, HarnessSelection::Auto | HarnessSelection::All)
+    let include_root_mcp = include_root_mcp_always
         || harness_set.contains(&Harness::ClaudeCode)
         || harness_set.contains(&Harness::Codex)
         || harness_set.contains(&Harness::Antigravity);
     if include_root_mcp {
         planned.push(plan_mcp_json_merge(
-            &root,
+            root,
             ".mcp.json",
             "mcp-server",
             "mcpServers",
@@ -964,20 +1018,20 @@ pub fn plug_repository_with_gate(
     // 3. Cursor MCP & non-blocking stop hook.
     if harness_set.contains(&Harness::Cursor) {
         planned.push(plan_mcp_json_merge(
-            &root,
+            root,
             ".cursor/mcp.json",
             "cursor-mcp-server",
             "mcpServers",
             read_only_mcp_entry(),
             &prev_lock_map,
         )?);
-        planned.push(plan_cursor_hooks_merge(&root, gate, &prev_lock_map)?);
+        planned.push(plan_cursor_hooks_merge(root, gate, &prev_lock_map)?);
     }
 
     // 4. VS Code read-only MCP config.
     if harness_set.contains(&Harness::Vscode) {
         planned.push(plan_mcp_json_merge(
-            &root,
+            root,
             ".vscode/mcp.json",
             "vscode-mcp-server",
             "servers",
@@ -988,17 +1042,17 @@ pub fn plug_repository_with_gate(
 
     // 5. Claude Code Stop hook (advisory by default; --strict when gate == true).
     if harness_set.contains(&Harness::ClaudeCode) {
-        planned.push(plan_claude_settings_merge(&root, gate, &prev_lock_map)?);
+        planned.push(plan_claude_settings_merge(root, gate, &prev_lock_map)?);
     }
 
     // 6. Git pre-push hook (only when `.git` directory exists; advisory by default).
-    // In `Auto` mode, a pre-existing user-owned `.git/hooks/pre-push` (e.g. husky, pre-commit,
-    // prek, lefthook) is preserved untouched via `SKIP_EXISTING` so it does not block plugging
-    // AI assistants; explicit `--harness git` still reports `CONFLICT`.
+    // When `preserve_existing_git_hook` is true, a pre-existing user-owned `.git/hooks/pre-push`
+    // (e.g. husky, pre-commit, prek, lefthook) is preserved untouched via `SKIP_EXISTING` so it
+    // does not block plugging AI assistants; explicit `--harness git` still reports `CONFLICT`.
     if harness_set.contains(&Harness::Git) {
         if root.join(".git").is_dir() {
             let planned_git = plan_managed_text_file(
-                &root,
+                root,
                 GIT_HOOK_REL_PATH,
                 "git-pre-push-hook",
                 GIT_HOOK_MARKER,
@@ -1011,7 +1065,7 @@ pub fn plug_repository_with_gate(
                     rel_path,
                     kind,
                     detail,
-                } if matches!(selection, HarnessSelection::Auto)
+                } if preserve_existing_git_hook
                     && detail == "existing user-owned file without AssertLedger marker" =>
                 {
                     let chain_cmd = if gate {
@@ -1030,7 +1084,7 @@ pub fn plug_repository_with_gate(
                 other => other,
             };
             planned.push(planned_git);
-        } else if matches!(selection, HarnessSelection::Single(Harness::Git)) {
+        } else if require_git_dir {
             planned.push(PlannedWrite::Conflict {
                 rel_path: GIT_HOOK_REL_PATH.to_string(),
                 kind: "git-pre-push-hook".to_string(),
@@ -1135,7 +1189,7 @@ pub fn plug_repository_with_gate(
 
     // Apply all writes and build updated ownership lockfile.
     let mut merged_entries: BTreeMap<String, PlugLockEntry> = prev_lock_map;
-    let mut lock_harnesses: BTreeSet<String> = read_existing_lock(&root)?
+    let mut lock_harnesses: BTreeSet<String> = read_existing_lock(root)?
         .map(|l| l.harnesses.into_iter().collect())
         .unwrap_or_default();
     for h in &harness_names {
@@ -1152,7 +1206,7 @@ pub fn plug_repository_with_gate(
                 created_by_assertledger,
                 ..
             } => {
-                write_file_safe(&root, rel_path, content, *executable)?;
+                write_file_safe(root, rel_path, content, *executable)?;
                 merged_entries.insert(
                     rel_path.clone(),
                     PlugLockEntry {
@@ -1186,7 +1240,7 @@ pub fn plug_repository_with_gate(
     }
 
     let final_gate =
-        has_active_blocking_hook_on_disk(&root, merged_entries.keys().map(String::as_str));
+        has_active_blocking_hook_on_disk(root, merged_entries.keys().map(String::as_str));
 
     let lock_file = PlugLockFile {
         schema_version: "1.0.0".to_string(),
@@ -1196,7 +1250,7 @@ pub fn plug_repository_with_gate(
     };
     let lock_json =
         format_pretty_json(&serde_json::to_value(&lock_file).map_err(|e| e.to_string())?)?;
-    write_file_safe(&root, PLUG_LOCK_REL_PATH, lock_json.as_bytes(), false)?;
+    write_file_safe(root, PLUG_LOCK_REL_PATH, lock_json.as_bytes(), false)?;
 
     Ok(PlugResult {
         schema_version: "1.0.0".to_string(),

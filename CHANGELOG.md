@@ -1,5 +1,32 @@
 # Changelog
 
+## [3.8.0] - 2026-12-04
+
+AssertLedger v3.8.0 turns `assertledger start` into a complete end-to-end guided wizard from
+initial checkup to automated **AssertLedger Label (5/5)** maintenance:
+
+- **Subscription AI provider launcher & live progress tracking (`ai_runner.rs`)**:
+  - Interactive `assertledger start` now asks which AI subscription provider you use (**Codex**,
+    **Claude Code**, **Antigravity**, **Cursor**, or **Gemini CLI**), detects installed CLIs on
+    `PATH` in pure Rust, and saves your preferred provider in `preferences.json`.
+  - When a CLI is available (`codex`, `claude`, `agy`, `cursor-agent`, `gemini`), AssertLedger
+    launches the tailored coverage & verification prompt directly (argv-only, no shell, sandboxed
+    `workspace-write` for Codex) and streams real-time progress (edited files, test runs, proof
+    commands, elapsed time).
+  - For editor-based providers (such as Antigravity IDE or Cursor IDE), AssertLedger copies the
+    tailored prompt to your clipboard, displays a clean copy box, and waits for Enter to verify.
+  - Immediately after the pass, AssertLedger shows a before/after hygiene & test-count summary and
+    cryptographically verifies `.assertledger/last-manifest.json` (or `preuve.json`) before awarding
+    the **AssertLedger Label** (zero fake labels).
+- **Transparent multi-provider Label maintenance setup (`plug_repository_for_harnesses`)**:
+  - Once verified (or when installing early), `start` asks if you want to maintain the Label over
+    time, explains every artifact that will be configured (portable skill, read-only MCP, automatic
+    hooks with `--strict` gate, 100% reversible), lets you select any combination of providers
+    (`Codex`, `Claude Code`, `Antigravity`, `Cursor`, `VS Code`, `Git`), applies the setup
+    atomically while preserving any existing user-owned Git `pre-push` hook, and confirms once
+    automated protection is active.
+- **New `start` CLI flags**: `--provider <name>` and `--no-prompt`.
+
 ## [3.7.0] - 2026-12-04
 
 AssertLedger v3.7.0 introduces a guided human-friendly `start` experience toward the
