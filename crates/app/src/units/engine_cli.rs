@@ -4098,13 +4098,10 @@ fn render_doctor_post_ready_guidance(
     };
 
     let config_on_disk = root.join(INIT_CONFIG_FILE).is_file();
-    let plug_preview = plug_repository_with_gate(
-        root,
-        HarnessSelection::Auto,
-        false,
-        read_plug_gate_status(root),
-    )
-    .ok();
+    let gate_enabled = read_plug_gate_status(root);
+    let gate_flag = if gate_enabled { " --gate" } else { "" };
+    let plug_preview =
+        plug_repository_with_gate(root, HarnessSelection::Auto, false, gate_enabled).ok();
     let plug_has_conflict = plug_preview
         .as_ref()
         .is_some_and(|p| p.status == "CONFLICT");
@@ -4116,6 +4113,7 @@ fn render_doctor_post_ready_guidance(
                 .filter(|a| {
                     a.action.eq_ignore_ascii_case("CREATE")
                         || a.action.eq_ignore_ascii_case("UPDATE")
+                        || a.action.eq_ignore_ascii_case("MERGE")
                 })
                 .count()
         })
@@ -4168,12 +4166,12 @@ fn render_doctor_post_ready_guidance(
         match lang {
             Lang::Fr => push_step(
                 "Brancher vos assistants IA",
-                format!("assertledger start{repo_prefix} --write {lang_flag}"),
+                format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
                 false,
             ),
             Lang::En => push_step(
                 "Plug your AI assistants",
-                format!("assertledger start{repo_prefix} --write {lang_flag}"),
+                format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
                 false,
             ),
         }
@@ -7120,6 +7118,31 @@ mod tests {
         assert!(!is_ci_env_value(Some("false")));
         assert!(!is_ci_env_value(Some("0")));
         assert!(!is_ci_env_value(Some("no")));
+
+        // When blocking gate is already active and a new assistant has a MERGE-only settings file,
+        // guidance must detect the pending MERGE and preserve `--gate` in `start --write --gate`!
+        fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        let _ = plug_repository_with_gate(&repo, HarnessSelection::Auto, true, true).unwrap();
+        assert!(read_plug_gate_status(&repo));
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(
+            repo.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":[]}}"#,
+        )
+        .unwrap();
+        let gated_lines = render_doctor_post_ready_guidance(
+            &repo,
+            ".",
+            &created,
+            None,
+            Lang::Fr,
+            Style::new(false),
+        );
+        let gated_text = gated_lines.join("\n");
+        assert!(
+            gated_text.contains("assertledger start --write --gate --lang fr"),
+            "guidance must count MERGE actions and preserve active --gate: {gated_text}"
+        );
 
         let _ = fs::remove_dir_all(&repo);
     }
