@@ -111,9 +111,35 @@ fn resolve_absolute_executable(candidate: PathBuf) -> PathBuf {
     }
 }
 
-/// Pure-Rust PATH lookup (never spawns `which` or `where`), resolving matched executables
-/// to absolute paths so changing `current_dir` to another repository cannot hijack or break
-/// relative `PATH` entries (e.g. `./bin`).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+fn is_inside_git_worktree(dir: &Path) -> bool {
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path.join(".git").exists() {
+            return true;
+        }
+        current = path.parent();
+    }
+    false
+}
+
+/// Pure-Rust PATH lookup (never spawns `which` or `where`), checking executable permissions on
+/// Unix and resolving matched executables to absolute paths so changing `current_dir` to another
+/// repository cannot hijack or break relative `PATH` entries (e.g. `./bin`).
 pub fn find_executable_on_path(binary_name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
@@ -127,14 +153,14 @@ pub fn find_executable_on_path(binary_name: &str) -> Option<PathBuf> {
 
     for dir in std::env::split_paths(&path_var) {
         let direct = dir.join(binary_name);
-        if direct.is_file() {
+        if is_executable_file(&direct) {
             return Some(resolve_absolute_executable(direct));
         }
         #[cfg(windows)]
         {
             for ext in &extensions {
                 let candidate = dir.join(format!("{binary_name}{ext}"));
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return Some(resolve_absolute_executable(candidate));
                 }
             }
@@ -173,20 +199,32 @@ pub fn build_provider_command(
 ) -> ProviderCommandSpec {
     let root_str = root.to_string_lossy().into_owned();
     match provider {
-        AiProvider::Codex => ProviderCommandSpec {
-            program: executable.to_path_buf(),
-            args: vec![
+        AiProvider::Codex => {
+            let mut args = vec![
                 "exec".to_string(),
                 "--cd".to_string(),
                 root_str,
                 "--sandbox".to_string(),
                 "workspace-write".to_string(),
                 "--json".to_string(),
-                "-".to_string(),
-            ],
-            stdin_prompt: Some(prompt.to_string()),
-            display_command: "codex exec --sandbox workspace-write --json -".to_string(),
-        },
+            ];
+            let outside_git = !is_inside_git_worktree(root);
+            if outside_git {
+                args.push("--skip-git-repo-check".to_string());
+            }
+            args.push("-".to_string());
+            let display_command = if outside_git {
+                "codex exec --sandbox workspace-write --json --skip-git-repo-check -".to_string()
+            } else {
+                "codex exec --sandbox workspace-write --json -".to_string()
+            };
+            ProviderCommandSpec {
+                program: executable.to_path_buf(),
+                args,
+                stdin_prompt: Some(prompt.to_string()),
+                display_command,
+            }
+        }
         AiProvider::ClaudeCode => ProviderCommandSpec {
             program: executable.to_path_buf(),
             args: vec![
@@ -855,5 +893,46 @@ mod tests {
         let second = read_bounded_line_lossy(&mut reader, 16).expect("second line");
         assert_eq!(second, "second line\n");
         assert!(read_bounded_line_lossy(&mut reader, 16).is_none());
+    }
+
+    #[test]
+    fn codex_command_adds_skip_git_repo_check_only_outside_git_worktree() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-codex-git-check-{}",
+            std::process::id()
+        ));
+        let non_git = base.join("plain");
+        let git_repo = base.join("with-git");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&non_git).expect("mkdir non_git");
+        std::fs::create_dir_all(git_repo.join(".git")).expect("mkdir .git");
+
+        let spec_plain = build_provider_command(
+            AiProvider::Codex,
+            Path::new("/usr/bin/codex"),
+            &non_git,
+            "prompt",
+        );
+        assert!(
+            spec_plain
+                .args
+                .contains(&"--skip-git-repo-check".to_string()),
+            "non-git project should pass --skip-git-repo-check: {:?}",
+            spec_plain.args
+        );
+
+        let spec_git = build_provider_command(
+            AiProvider::Codex,
+            Path::new("/usr/bin/codex"),
+            &git_repo,
+            "prompt",
+        );
+        assert!(
+            !spec_git.args.contains(&"--skip-git-repo-check".to_string()),
+            "git repo should omit --skip-git-repo-check: {:?}",
+            spec_git.args
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
