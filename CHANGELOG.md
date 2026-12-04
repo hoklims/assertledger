@@ -1,5 +1,35 @@
 # Changelog
 
+## [3.7.0] - 2026-12-04
+
+AssertLedger v3.7.0 introduces a guided human-friendly `start` experience toward the
+**AssertLedger Label (5/5)**, read-only static test-hygiene inspection, persistent tone &
+language preferences, and fixes `--help` across `check` and engine subcommands:
+
+- **Human-friendly mode (`--tone human|dev`) & one-time saved preferences (`prefs`)**:
+  - First interactive TTY run of `assertledger start` asks once for your preferred display style
+    (`human` plain language vs. `dev` technical dashboard) and language (`fr` / `en`), saving the
+    choice atomically in a symlink-safe user preferences file (`%LOCALAPPDATA%\AssertLedger\preferences.json`
+    on Windows, `$XDG_CONFIG_HOME/assertledger/preferences.json` or `~/.config/assertledger/preferences.json`
+    on Unix; overridable via `ASSERTLEDGER_CONFIG_DIR`).
+  - Interactive `doctor` and `demo` sessions automatically respect the saved language, while
+    non-TTY scripts, CI environments, and `--json` stay 100% deterministic and never prompt.
+- **Read-only static test-hygiene audit (`engine-rs::scan`)**:
+  - Bounded, zero-execution static inspection across JS/TS, Python, Rust, and Go test files spots
+    skipped/disabled tests (`test.skip`, `@pytest.mark.skip`, `#[ignore]`, `t.Skip`), trivial
+    assertions (`expect(true).toBe(true)`, `assert True`, `assert!(true)`), and assertion-less test
+    files, surfacing concrete `file:line` examples in `start` and `start --json` (`step1Doctor.testHygiene`).
+- **Proactive interactive progression to the 5/5 AssertLedger Label (`start`)**:
+  - On interactive terminals, `start` proactively offers to update outdated local config, install
+    AssertLedger on the repository (assistants + non-destructive hooks) with live score updates and
+    a tailored copy-paste AI assistant prompt referencing real findings, and promote verified `4/5`
+    repositories to `5/5` (`--gate`) once a real proof passes.
+- **Subcommand `--help` / `-h` bugfix**:
+  - `assertledger check --help` (and `-h`) now prints dedicated usage & examples and exits `0`
+    instead of printing `Refusing trusted-local execution without --allow-unsafe-execution.`.
+  - Added dedicated `--help` / `-h` support to `doctor`, `init`, `demo`, `verify`, `replay`, and
+    all engine/core subcommands.
+
 ## [3.6.1] - 2026-12-04
 
 AssertLedger v3.6.1 eliminates dead ends after `assertledger doctor` diagnostics and interactive

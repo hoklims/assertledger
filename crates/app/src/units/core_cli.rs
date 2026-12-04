@@ -419,6 +419,14 @@ fn handle_command_with_tty(
     is_tty: bool,
     use_color: bool,
 ) -> Option<ExitCode> {
+    if argv.get(1..).is_some_and(|rest| {
+        rest.iter()
+            .any(|a| a.as_os_str() == OsStr::new("--help") || a.as_os_str() == OsStr::new("-h"))
+    }) {
+        let _ = stdout.write_all(USAGE.as_bytes());
+        return Some(ExitCode::SUCCESS);
+    }
+
     let positional = positional_arguments(argv, &[]);
     let json_flag = argv.iter().any(|a| a.as_os_str() == OsStr::new("--json"));
 

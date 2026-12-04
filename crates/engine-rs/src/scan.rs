@@ -34,6 +34,14 @@ pub const DEFAULT_MAX_FILES: usize = 100_000;
 pub const DEFAULT_MAX_INSPECT_BYTES: u64 = 256 * 1024;
 /// Maximum number of source/test code files whose content headers are sampled for framework clues.
 const MAX_CONTENT_SAMPLE_FILES: usize = 400;
+/// Maximum number of test files scanned for read-only static test-hygiene findings.
+const MAX_HYGIENE_TEST_FILES: usize = 2_000;
+/// Per-file read ceiling (64 KiB) for static test-hygiene inspection.
+const MAX_HYGIENE_FILE_BYTES: u64 = 64 * 1024;
+/// Total read budget (8 MiB) across all test files during static hygiene inspection.
+const MAX_HYGIENE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of concrete `path:line` example findings returned in the summary.
+const MAX_HYGIENE_SAMPLE_FINDINGS: usize = 5;
 
 /// Unambiguously generated, VCS, cache, or virtual-environment directories pruned by default
 /// even when a repository has no `.gitignore`.
@@ -110,6 +118,32 @@ impl Default for RepositoryScanOptions {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestHygieneFinding {
+    pub kind: String,
+    pub path: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestHygieneSummary {
+    pub scanned_test_files: usize,
+    pub skipped_tests: usize,
+    pub trivial_assertions: usize,
+    pub empty_test_files: usize,
+    pub sample_findings: Vec<TestHygieneFinding>,
+    pub budget_reached: bool,
+}
+
+impl TestHygieneSummary {
+    pub fn total_findings(&self) -> usize {
+        self.skipped_tests + self.trivial_assertions + self.empty_test_files
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepositoryScanReport {
@@ -128,6 +162,7 @@ pub struct RepositoryScanReport {
     pub skipped_noisy_dirs: Vec<String>,
     pub truncated: bool,
     pub elapsed_ms: u64,
+    pub test_hygiene: TestHygieneSummary,
 }
 
 #[cfg(windows)]
@@ -203,15 +238,411 @@ fn classify_io_reason(err: &std::io::Error) -> String {
     }
 }
 
-fn read_bounded_utf8_text(path: &Path, max_bytes: u64) -> Result<Option<String>, std::io::Error> {
+fn read_bounded_utf8_text_with_truncation(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Option<(String, bool)>, std::io::Error> {
     let file = File::open(path)?;
     let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    let was_truncated = (buf.len() as u64) > max_bytes;
+    if was_truncated {
+        buf.truncate(max_bytes as usize);
+    }
     let probe_len = buf.len().min(512);
     if buf[..probe_len].contains(&0) {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    Ok(Some((
+        String::from_utf8_lossy(&buf).into_owned(),
+        was_truncated,
+    )))
+}
+
+fn read_bounded_utf8_text(path: &Path, max_bytes: u64) -> Result<Option<String>, std::io::Error> {
+    Ok(read_bounded_utf8_text_with_truncation(path, max_bytes)?.map(|(text, _)| text))
+}
+
+fn contains_word_prefixed_token(haystack: &str, token: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(token) {
+        let idx = start + offset;
+        let prev_ok = idx == 0
+            || !haystack[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if prev_ok {
+            return true;
+        }
+        start = idx + token.len();
+    }
+    false
+}
+
+fn matches_python_decorator_exact(line: &str, decorator: &str) -> bool {
+    let Some(rest) = line.strip_prefix(decorator) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with('(')
+        || rest.starts_with('#')
+        || rest.starts_with(|c: char| c.is_ascii_whitespace())
+}
+
+fn is_unconditional_python_skip(trimmed: &str) -> bool {
+    matches_python_decorator_exact(trimmed, "@pytest.mark.skip")
+        || matches_python_decorator_exact(trimmed, "@unittest.skip")
+        || contains_word_prefixed_token(trimmed, "pytest.skip(")
+}
+
+fn truncate_snippet(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn push_hygiene_sample(
+    summary: &mut TestHygieneSummary,
+    kind: &str,
+    path: &str,
+    line: usize,
+    snippet: &str,
+) {
+    if summary.sample_findings.len() < MAX_HYGIENE_SAMPLE_FINDINGS {
+        summary.sample_findings.push(TestHygieneFinding {
+            kind: kind.to_string(),
+            path: path.to_string(),
+            line,
+            snippet: truncate_snippet(snippet, 72),
+        });
+    }
+}
+
+#[derive(Debug, Default)]
+enum MultiLineState {
+    #[default]
+    Code,
+    BlockComment,
+    RustRawString(usize),
+    PythonTripleQuote(u8),
+    JsTemplateString,
+}
+
+/// Strips string literal bodies and comments from a single source line while tracking multi-line
+/// block comments, Rust raw strings (`r#"..."#`), Python triple-quoted strings, and JS/TS template
+/// literals. String delimiters are preserved as empty quotes so call shapes like `test.skip("")`
+/// stay intact while string contents never trigger false-positive skip/tautology findings.
+fn strip_strings_and_comments_line(
+    line: &str,
+    is_py: bool,
+    is_rs: bool,
+    is_js_ts: bool,
+    state: &mut MultiLineState,
+) -> String {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        match *state {
+            MultiLineState::BlockComment => {
+                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    *state = MultiLineState::Code;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::RustRawString(hashes) => {
+                if bytes[i] == b'"' {
+                    let mut h = 0;
+                    while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
+                        h += 1;
+                    }
+                    if h == hashes {
+                        out.push('"');
+                        *state = MultiLineState::Code;
+                        i += 1 + hashes;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            MultiLineState::PythonTripleQuote(quote) => {
+                if i + 2 < len
+                    && bytes[i] == quote
+                    && bytes[i + 1] == quote
+                    && bytes[i + 2] == quote
+                {
+                    out.push(quote as char);
+                    *state = MultiLineState::Code;
+                    i += 3;
+                } else if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::JsTemplateString => {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else if bytes[i] == b'`' {
+                    out.push('`');
+                    *state = MultiLineState::Code;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::Code => {
+                let b = bytes[i];
+                // Line comments
+                if is_py && b == b'#' {
+                    break;
+                }
+                if !is_py && i + 1 < len && b == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                }
+                // Block comment start (JS/TS, Rust, Go)
+                if !is_py && i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
+                    *state = MultiLineState::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                // Rust raw string start: `r"..."`, `r#"..."#`, `br#"..."#`
+                if is_rs && (b == b'r' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'r')) {
+                    let prev_is_ident =
+                        i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                    if !prev_is_ident {
+                        let r_pos = if b == b'b' { i + 1 } else { i };
+                        let mut j = r_pos + 1;
+                        let mut hashes = 0;
+                        while j < len && bytes[j] == b'#' {
+                            hashes += 1;
+                            j += 1;
+                        }
+                        if j < len && bytes[j] == b'"' {
+                            out.push('"');
+                            *state = MultiLineState::RustRawString(hashes);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+                // Python triple-quoted strings (`"""` or `'''`)
+                if is_py
+                    && (b == b'"' || b == b'\'')
+                    && i + 2 < len
+                    && bytes[i + 1] == b
+                    && bytes[i + 2] == b
+                {
+                    out.push(b as char);
+                    *state = MultiLineState::PythonTripleQuote(b);
+                    i += 3;
+                    continue;
+                }
+                // JS/TS template literal (`` `...` ``)
+                if is_js_ts && b == b'`' {
+                    out.push('`');
+                    *state = MultiLineState::JsTemplateString;
+                    i += 1;
+                    continue;
+                }
+                // Single-line string literal (`"..."`, and `'...'` in JS/TS/Python; skip `'a` in Rust)
+                if b == b'"' || (!is_rs && b == b'\'') {
+                    let quote = b;
+                    out.push(quote as char);
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                        } else if bytes[i] == quote {
+                            out.push(quote as char);
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                // Copy UTF-8 character safely
+                if let Some(ch) = line[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Read-only static test-hygiene analyzer across JS/TS, Python, Rust, and Go test files.
+/// Never executes code and intentionally uses conservative patterns to avoid false positives.
+fn analyze_test_file_hygiene(
+    rel: &str,
+    text: &str,
+    file_truncated: bool,
+    summary: &mut TestHygieneSummary,
+) {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let is_js_ts = matches!(
+        ext.as_str(),
+        "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
+    );
+    let is_py = ext == "py";
+    let is_rs = ext == "rs";
+    let is_go = ext == "go";
+    if !(is_js_ts || is_py || is_rs || is_go) {
+        return;
+    }
+
+    summary.scanned_test_files += 1;
+    let mut has_test_decl = false;
+    let mut has_assertion_token = false;
+    let mut lexer_state = MultiLineState::Code;
+
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let raw_trimmed = line.trim();
+        let stripped =
+            strip_strings_and_comments_line(line, is_py, is_rs, is_js_ts, &mut lexer_state);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let compact: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let lower = trimmed.to_ascii_lowercase();
+
+        // Detect test declarations (to distinguish real test files from helpers/fixtures).
+        if !has_test_decl {
+            let line_declares_test = (is_js_ts
+                && (contains_word_prefixed_token(trimmed, "test(")
+                    || contains_word_prefixed_token(trimmed, "it(")
+                    || contains_word_prefixed_token(trimmed, "test.each(")
+                    || contains_word_prefixed_token(trimmed, "it.each(")))
+                || (is_py && trimmed.starts_with("def test_"))
+                || (is_rs && (trimmed.contains("#[test]") || trimmed.contains("::test]")))
+                || (is_go && trimmed.starts_with("func Test"));
+            if line_declares_test {
+                has_test_decl = true;
+            }
+        }
+
+        // Detect recognizable assertion tokens (broad to keep empty-file alerts conservative).
+        if !has_assertion_token
+            && (lower.contains("expect(")
+                || lower.contains("assert")
+                || lower.contains("should")
+                || lower.contains(".tobe")
+                || lower.contains(".toequal")
+                || lower.contains(".tomatch")
+                || lower.contains(".tothrow")
+                || lower.contains("rejects")
+                || lower.contains("resolves")
+                || lower.contains("panic!(")
+                || lower.contains("should_panic")
+                || lower.contains("t.error")
+                || lower.contains("t.fatal")
+                || lower.contains("t.fail")
+                || lower.contains("require.")
+                || lower.contains("pytest.raises")
+                || lower.contains("pytest.warns")
+                || lower.contains("pytest.fail")
+                || lower.contains("pytest.deprecated_call")
+                || lower.contains("fail("))
+        {
+            has_assertion_token = true;
+        }
+
+        // 1. Skipped / disabled tests
+        let is_skipped = if is_js_ts {
+            trimmed.contains("test.skip(")
+                || trimmed.contains("it.skip(")
+                || trimmed.contains("describe.skip(")
+                || trimmed.contains("test.todo(")
+                || trimmed.contains("it.todo(")
+                || contains_word_prefixed_token(trimmed, "xit(")
+                || contains_word_prefixed_token(trimmed, "xtest(")
+                || contains_word_prefixed_token(trimmed, "xdescribe(")
+        } else if is_py {
+            is_unconditional_python_skip(trimmed)
+        } else if is_rs {
+            trimmed.starts_with("#[ignore")
+        } else if is_go {
+            trimmed.contains("t.Skip(")
+                || trimmed.contains("t.Skipf(")
+                || trimmed.contains("t.SkipNow(")
+        } else {
+            false
+        };
+        if is_skipped {
+            summary.skipped_tests += 1;
+            push_hygiene_sample(summary, "SKIPPED_TEST", rel, line_no, raw_trimmed);
+            continue;
+        }
+
+        // 2. Trivially weak / tautological assertions
+        let is_trivial = if is_js_ts {
+            compact.contains("expect(true).tobe(true)")
+                || compact.contains("expect(false).tobe(false)")
+                || compact.contains("expect(1).tobe(1)")
+                || compact.contains("expect(true).toequal(true)")
+                || compact.contains("expect(true).tobetruthy()")
+                || compact.contains("assert.ok(true)")
+                || compact.contains("assert.strictequal(true,true)")
+                || compact.contains("assert.strictequal(1,1)")
+        } else if is_py {
+            trimmed == "assert True"
+                || trimmed.starts_with("assert True,")
+                || trimmed == "assert 1 == 1"
+                || compact.contains("self.asserttrue(true)")
+                || compact.contains("self.assertequal(1,1)")
+        } else if is_rs {
+            compact.contains("assert!(true)")
+                || compact.contains("assert_eq!(true,true)")
+                || compact.contains("assert_eq!(1,1)")
+                || compact.contains("assert_eq!(0,0)")
+        } else {
+            false
+        };
+        if is_trivial {
+            summary.trivial_assertions += 1;
+            push_hygiene_sample(summary, "TRIVIAL_ASSERTION", rel, line_no, raw_trimmed);
+        }
+    }
+
+    // 3. Test file with test declarations but zero recognizable assertions
+    if has_test_decl && !has_assertion_token && !file_truncated {
+        summary.empty_test_files += 1;
+        push_hygiene_sample(
+            summary,
+            "EMPTY_TEST_FILE",
+            rel,
+            1,
+            "test declarations without recognizable assertions",
+        );
+    }
 }
 
 pub fn language_for_file(rel: &str) -> Option<&'static str> {
@@ -780,6 +1211,8 @@ pub fn inspect_repository_universal(
     let mut test_file_count = 0usize;
     let mut sampled_code_files = 0usize;
     let mut inline_rust_test_files = 0usize;
+    let mut test_hygiene = TestHygieneSummary::default();
+    let mut hygiene_bytes_read = 0usize;
 
     let mut deferred_code_samples: Vec<&str> = Vec::new();
     for rel in &files {
@@ -812,7 +1245,45 @@ pub fn inspect_repository_universal(
             Path::new(&lower).extension().and_then(|e| e.to_str()),
             Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "py" | "rs" | "go")
         );
-        if is_test && sampled_code_files < MAX_CONTENT_SAMPLE_FILES {
+        if is_test && is_samplable_code {
+            let need_framework_sample = sampled_code_files < MAX_CONTENT_SAMPLE_FILES;
+            let can_hygiene_scan = test_hygiene.scanned_test_files < MAX_HYGIENE_TEST_FILES
+                && hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
+            if need_framework_sample || can_hygiene_scan {
+                if need_framework_sample {
+                    sampled_code_files += 1;
+                }
+                let sample_cap = options.max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
+                match read_bounded_utf8_text_with_truncation(&root.join(rel), sample_cap) {
+                    Ok(Some((text, file_truncated))) => {
+                        if need_framework_sample {
+                            let mut inline_rust = false;
+                            detect_frameworks_from_code_sample(
+                                rel,
+                                &text,
+                                &mut frameworks,
+                                &mut inline_rust,
+                            );
+                        }
+                        if can_hygiene_scan {
+                            hygiene_bytes_read = hygiene_bytes_read.saturating_add(text.len());
+                            analyze_test_file_hygiene(
+                                rel,
+                                &text,
+                                file_truncated,
+                                &mut test_hygiene,
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        unreadable_map.insert(rel.clone(), classify_io_reason(&err));
+                    }
+                }
+            } else {
+                test_hygiene.budget_reached = true;
+            }
+        } else if is_test && sampled_code_files < MAX_CONTENT_SAMPLE_FILES {
             sampled_code_files += 1;
             let sample_cap = options.max_inspect_bytes.min(64 * 1024);
             match read_bounded_utf8_text(&root.join(rel), sample_cap) {
@@ -842,13 +1313,21 @@ pub fn inspect_repository_universal(
             break;
         }
         sampled_code_files += 1;
-        let sample_cap = options.max_inspect_bytes.min(64 * 1024);
-        match read_bounded_utf8_text(&root.join(rel), sample_cap) {
-            Ok(Some(text)) => {
+        let sample_cap = options.max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
+        match read_bounded_utf8_text_with_truncation(&root.join(rel), sample_cap) {
+            Ok(Some((text, file_truncated))) => {
                 let mut inline_rust = false;
                 detect_frameworks_from_code_sample(rel, &text, &mut frameworks, &mut inline_rust);
                 if inline_rust {
                     inline_rust_test_files += 1;
+                    let can_hygiene_scan = test_hygiene.scanned_test_files < MAX_HYGIENE_TEST_FILES
+                        && hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
+                    if can_hygiene_scan {
+                        hygiene_bytes_read = hygiene_bytes_read.saturating_add(text.len());
+                        analyze_test_file_hygiene(rel, &text, file_truncated, &mut test_hygiene);
+                    } else {
+                        test_hygiene.budget_reached = true;
+                    }
                 }
             }
             Ok(None) => {}
@@ -897,6 +1376,7 @@ pub fn inspect_repository_universal(
         skipped_noisy_dirs: skipped_noisy_dirs.into_iter().collect(),
         truncated,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        test_hygiene,
     })
 }
 
@@ -1051,4 +1531,221 @@ pub fn walk_files_resilient(
         links: links.into_iter().collect(),
         unreadable_paths,
     })
+}
+
+#[cfg(test)]
+mod hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn test_hygiene_detects_skipped_trivial_and_empty_tests_without_false_positives() {
+        let mut summary = TestHygieneSummary::default();
+
+        // JS/TS: skipped, trivial, comment ignored, and `exit()` must NOT match `xit()`
+        analyze_test_file_hygiene(
+            "tests/auth.test.ts",
+            r#"
+import { test, expect } from "bun:test";
+// test.skip("commented out")
+test.skip("temporarily disabled", () => {
+  expect(1).toBe(2);
+});
+test("weak check", () => {
+  process.exit(0);
+  expect(true).toBe(true);
+});
+"#,
+            false,
+            &mut summary,
+        );
+        assert_eq!(summary.scanned_test_files, 1);
+        assert_eq!(summary.skipped_tests, 1);
+        assert_eq!(summary.trivial_assertions, 1);
+        assert_eq!(summary.empty_test_files, 0);
+
+        // Python: unconditional @pytest.mark.skip + @unittest.skip + assert True,
+        // while conditional decorators (@pytest.mark.skipif, @unittest.skipIf, @unittest.skipUnless)
+        // must NOT be counted as skipped tests.
+        analyze_test_file_hygiene(
+            "tests/test_bot.py",
+            r#"
+import pytest
+import unittest
+# assert True
+@pytest.mark.skip(reason="todo")
+def test_skip_me():
+    assert 2 + 2 == 4
+
+@pytest.mark.skipif(False, reason="conditional")
+def test_conditional_pytest():
+    assert 2 + 2 == 4
+
+@unittest.skipIf(False, "conditional")
+def test_conditional_unittest_if():
+    assert 2 + 2 == 4
+
+@unittest.skipUnless(True, "enabled")
+def test_conditional_unittest_unless():
+    assert 2 + 2 == 4
+
+def test_tautology():
+    assert True
+"#,
+            false,
+            &mut summary,
+        );
+        assert_eq!(summary.scanned_test_files, 2);
+        assert_eq!(summary.skipped_tests, 2);
+        assert_eq!(summary.trivial_assertions, 2);
+        assert_eq!(summary.empty_test_files, 0);
+
+        // Rust: #[ignore] + assert!(true)
+        analyze_test_file_hygiene(
+            "tests/engine_test.rs",
+            r#"
+#[test]
+#[ignore]
+fn ignored_case() {
+    assert_eq!(2 + 2, 4);
+}
+
+#[test]
+fn weak_case() {
+    assert!(true);
+}
+"#,
+            false,
+            &mut summary,
+        );
+        assert_eq!(summary.scanned_test_files, 3);
+        assert_eq!(summary.skipped_tests, 3);
+        assert_eq!(summary.trivial_assertions, 3);
+        assert_eq!(summary.empty_test_files, 0);
+
+        // Empty test file (test decl, zero assertions)
+        analyze_test_file_hygiene(
+            "tests/empty.test.js",
+            r#"
+import { test } from "node:test";
+test("does nothing", () => {
+  const x = 1 + 1;
+});
+"#,
+            false,
+            &mut summary,
+        );
+        assert_eq!(summary.empty_test_files, 1);
+        assert_eq!(summary.sample_findings.len(), MAX_HYGIENE_SAMPLE_FINDINGS);
+
+        // Truncated test file must NOT false-positive as empty_test_files
+        let mut trunc_summary = TestHygieneSummary::default();
+        analyze_test_file_hygiene(
+            "tests/huge.test.js",
+            "test('big', () => { const a = 1; });",
+            true,
+            &mut trunc_summary,
+        );
+        assert_eq!(trunc_summary.empty_test_files, 0);
+
+        // Python tests using pytest.raises / pytest.warns must NOT false-positive as empty_test_files
+        let mut py_raises_summary = TestHygieneSummary::default();
+        analyze_test_file_hygiene(
+            "tests/test_errors.py",
+            r#"
+import pytest
+
+def test_invalid_integer():
+    with pytest.raises(ValueError):
+        int("not an integer")
+
+def test_warning():
+    with pytest.warns(UserWarning):
+        import warnings
+        warnings.warn("careful", UserWarning)
+"#,
+            false,
+            &mut py_raises_summary,
+        );
+        assert_eq!(py_raises_summary.empty_test_files, 0);
+        assert_eq!(py_raises_summary.total_findings(), 0);
+
+        // String literals, template literals, and Rust raw strings must NOT trigger false positives
+        let mut string_literal_summary = TestHygieneSummary::default();
+        analyze_test_file_hygiene(
+            "tests/renderer.test.ts",
+            r#"
+import { test, expect } from "bun:test";
+test("renders code example", () => {
+  expect(render()).toBe('expect(true).toBe(true)');
+  expect(renderSkip()).toContain("test.skip('ignored')");
+  expect(renderTpl()).toBe(`expect(1).toBe(1)`);
+});
+"#,
+            false,
+            &mut string_literal_summary,
+        );
+        analyze_test_file_hygiene(
+            "tests/rust_strings_test.rs",
+            r##"
+#[test]
+fn checks_rendered_rust_example() {
+    let fixture = r#"
+#[ignore]
+assert!(true);
+"#;
+    assert!(fixture.contains("assert!(true)"));
+}
+"##,
+            false,
+            &mut string_literal_summary,
+        );
+        assert_eq!(string_literal_summary.skipped_tests, 0);
+        assert_eq!(string_literal_summary.trivial_assertions, 0);
+        assert_eq!(string_literal_summary.empty_test_files, 0);
+    }
+
+    #[test]
+    fn universal_scan_includes_inline_rust_tests_in_hygiene_summary() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-inline-rust-hygiene-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"inline-demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(
+            dir.join("src/lib.rs"),
+            r#"
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn skipped_unit() {
+        assert_eq!(super::add(1, 2), 3);
+    }
+
+    #[test]
+    fn weak_unit() {
+        assert!(true);
+    }
+}
+"#,
+        )
+        .expect("write src/lib.rs");
+
+        let report =
+            inspect_repository_universal(&dir, &RepositoryScanOptions::default()).expect("scan");
+        assert_eq!(report.test_hygiene.scanned_test_files, 1);
+        assert_eq!(report.test_hygiene.skipped_tests, 1);
+        assert_eq!(report.test_hygiene.trivial_assertions, 1);
+        assert_eq!(report.test_hygiene.empty_test_files, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
