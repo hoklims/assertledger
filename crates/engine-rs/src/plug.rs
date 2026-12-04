@@ -555,6 +555,62 @@ fn plan_managed_text_file(
     }
 }
 
+/// Plans a harness-specific skill/prompt mirror (`.claude/skills/assertledger/SKILL.md`,
+/// `.cursor/skills/assertledger/SKILL.md`, `.github/prompts/assertledger.prompt.md`).
+///
+/// Security invariant: NEVER writes through a symlink or Windows NTFS directory junction.
+/// In multi-agent repositories where `.claude/skills` or `.cursor/skills` is symlinked/junctioned
+/// (commonly to `.agents/skills` or a shared user-managed skills directory), gracefully preserves
+/// the link via `SkipExisting` instead of aborting the entire `install`/`plug` operation.
+fn plan_optional_skill_mirror(
+    root: &Path,
+    rel_path: &str,
+    kind: &str,
+    desired_content: &str,
+    prev_lock: &BTreeMap<String, PlugLockEntry>,
+) -> Result<PlannedWrite, String> {
+    match plan_managed_text_file(
+        root,
+        rel_path,
+        kind,
+        SKILL_MARKER,
+        desired_content,
+        false,
+        prev_lock,
+    ) {
+        Ok(PlannedWrite::Conflict {
+            rel_path,
+            kind,
+            detail,
+        }) if detail == "target exists and is not a regular file" => {
+            Ok(PlannedWrite::SkipExisting {
+                rel_path,
+                kind,
+                detail: "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md".to_string(),
+            })
+        }
+        Err(err) if err.starts_with("PLUG_SYMLINK_REFUSED:") => {
+            let parent_shares_portable = Path::new(rel_path)
+                .parent()
+                .and_then(Path::parent)
+                .and_then(|skills_dir| fs::canonicalize(root.join(skills_dir)).ok())
+                .zip(fs::canonicalize(root.join(".agents/skills")).ok())
+                .is_some_and(|(a, b)| a == b);
+            let detail = if parent_shares_portable {
+                "shared via symlink/junction with .agents/skills (already covered by portable skill)"
+            } else {
+                "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md"
+            };
+            Ok(PlannedWrite::SkipExisting {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: detail.to_string(),
+            })
+        }
+        other => other,
+    }
+}
+
 fn plan_mcp_json_merge(
     root: &Path,
     rel_path: &str,
@@ -1116,13 +1172,11 @@ fn plug_repository_internal(
             read_only_mcp_entry(),
             &prev_lock_map,
         )?);
-        planned.push(plan_managed_text_file(
+        planned.push(plan_optional_skill_mirror(
             root,
             CURSOR_SKILL_REL_PATH,
             "cursor-skill",
-            SKILL_MARKER,
             &portable_skill_content(),
-            false,
             &prev_lock_map,
         )?);
         planned.push(plan_cursor_hooks_merge(root, gate, &prev_lock_map)?);
@@ -1138,26 +1192,22 @@ fn plug_repository_internal(
             vscode_read_only_mcp_entry(),
             &prev_lock_map,
         )?);
-        planned.push(plan_managed_text_file(
+        planned.push(plan_optional_skill_mirror(
             root,
             VSCODE_PROMPT_REL_PATH,
             "vscode-prompt",
-            SKILL_MARKER,
             &vscode_prompt_content(),
-            false,
             &prev_lock_map,
         )?);
     }
 
     // 5. Claude Code unified `/assertledger` skill & Stop hook (advisory by default; --strict when gate == true).
     if harness_set.contains(&Harness::ClaudeCode) {
-        planned.push(plan_managed_text_file(
+        planned.push(plan_optional_skill_mirror(
             root,
             CLAUDE_SKILL_REL_PATH,
             "claude-skill",
-            SKILL_MARKER,
             &portable_skill_content(),
-            false,
             &prev_lock_map,
         )?);
         planned.push(plan_claude_settings_merge(root, gate, &prev_lock_map)?);

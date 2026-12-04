@@ -237,7 +237,7 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
     let skipped_git = result
         .actions
         .iter()
-        .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
+        .any(|a| a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
 
     if result.status == "CONFLICT" {
         match lang {
@@ -785,6 +785,75 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_succeeds_cleanly_when_claude_skills_dir_is_symlink_or_windows_junction() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-install-symlink-skills-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".agents/skills")).expect("mkdir .agents/skills");
+        fs::create_dir_all(base.join(".claude")).expect("mkdir .claude");
+
+        let target = base.join(".agents/skills");
+        let link = base.join(".claude/skills");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(&target, &link).is_err() {
+                let status = std::process::Command::new("cmd.exe")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&target)
+                    .status()
+                    .expect("run mklink /J");
+                assert!(status.success(), "mklink /J failed");
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_install_with_io(
+            false,
+            &[".".to_string(), "--lang".to_string(), "fr".to_string()],
+            &base,
+            false,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/assertledger start"), "{text}");
+        assert!(
+            !text.contains("Hook Git pre-push existant"),
+            "symlinked skills dir must NOT trigger fake git hook notice: {text}"
+        );
+        assert!(base.join(".agents/skills/assertledger/SKILL.md").is_file());
+        assert!(base.join(".claude/settings.json").is_file());
+        assert!(base.join(".mcp.json").is_file());
+
+        // Uninstall also succeeds cleanly without touching the symlink itself
+        let mut un_out = Vec::new();
+        let mut un_err = Vec::new();
+        let un_code = run_install_with_io(
+            true,
+            &[".".to_string()],
+            &base,
+            false,
+            &mut un_out,
+            &mut un_err,
+        );
+        assert_eq!(un_code, 0, "stderr={}", String::from_utf8_lossy(&un_err));
+        assert!(!base.join(".agents/skills/assertledger/SKILL.md").exists());
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.10.1] - 2026-12-05
+
+AssertLedger v3.10.1 fixes `assertledger install` / `plug` on multi-agent repositories where
+`.claude/skills`, `.cursor/skills`, or `.github/prompts` is a symlink or Windows NTFS junction
+(commonly pointing to `.agents/skills` or a shared skills directory):
+
+- **Safe symlink/junction handling for harness skill mirrors (`plug.rs`, `plug_cli.rs`, `start_cli.rs`)**:
+  - Preserves symlinked/junctioned harness skill directories untouched via `SKIP_EXISTING` without
+    ever writing through a symlink or aborting the rest of `assertledger install` (portable skill
+    `.agents/skills/assertledger/SKILL.md`, read-only MCP configs, and hooks still install cleanly).
+  - Scoped Git `pre-push` hook skip notices strictly to `kind == "git-pre-push-hook"` so skipped
+    symlinked skill mirrors never trigger a misleading Git hook warning.
+
 ## [3.10.0] - 2026-12-04
 
 AssertLedger v3.10.0 introduces the zero-friction **`assertledger install` → `/assertledger start`**
