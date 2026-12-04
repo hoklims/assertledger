@@ -434,6 +434,7 @@ pub enum LiveProgressEvent {
     TestCommand(String),
     ProofCommand(String),
     ShellCommand(String),
+    CommandSucceeded,
     CommandFailed(i32),
     AssistantNote { short: String, full: String },
     TurnCompleted,
@@ -443,6 +444,8 @@ pub enum LiveProgressEvent {
 pub struct AiRunSummary {
     pub steps: usize,
     pub files_touched: BTreeSet<String>,
+    pub attempted_commands: usize,
+    pub succeeded_commands: usize,
     pub test_commands_run: usize,
     pub proof_commands_run: usize,
     pub failed_commands: usize,
@@ -457,7 +460,18 @@ pub struct AiRunSummary {
 
 impl AiRunSummary {
     pub fn made_no_progress(&self) -> bool {
-        self.files_touched.is_empty() && self.test_commands_run == 0 && self.proof_commands_run == 0
+        if !self.files_touched.is_empty() {
+            return false;
+        }
+        if self.test_commands_run == 0 && self.proof_commands_run == 0 {
+            return true;
+        }
+        // Distinguish attempted test/proof commands from actual progress: if every attempted
+        // command failed and none succeeded (e.g., Windows sandbox blocked `bun test` on startup),
+        // treat the run as having made zero progress so stalled diagnostics & recovery trigger.
+        self.failed_commands > 0
+            && self.succeeded_commands == 0
+            && self.failed_commands >= self.attempted_commands
     }
 }
 
@@ -651,9 +665,12 @@ pub fn parse_stream_line(line: &str) -> Vec<LiveProgressEvent> {
                         events.push(classify_command_event(cmd));
                     } else if event_type == "item.completed"
                         && let Some(code) = item.get("exit_code").and_then(Value::as_i64)
-                        && code != 0
                     {
-                        events.push(LiveProgressEvent::CommandFailed(code as i32));
+                        if code == 0 {
+                            events.push(LiveProgressEvent::CommandSucceeded);
+                        } else {
+                            events.push(LiveProgressEvent::CommandFailed(code as i32));
+                        }
                     }
                 }
                 "file_change" => {
@@ -756,6 +773,7 @@ pub fn apply_stream_events(
             }
             LiveProgressEvent::TestCommand(cmd) => {
                 summary.steps += 1;
+                summary.attempted_commands += 1;
                 summary.test_commands_run += 1;
                 let label = match lang {
                     Lang::Fr => "Tests",
@@ -770,6 +788,7 @@ pub fn apply_stream_events(
             }
             LiveProgressEvent::ProofCommand(cmd) => {
                 summary.steps += 1;
+                summary.attempted_commands += 1;
                 summary.proof_commands_run += 1;
                 let label = match lang {
                     Lang::Fr => "Preuve AssertLedger",
@@ -784,7 +803,11 @@ pub fn apply_stream_events(
             }
             LiveProgressEvent::ShellCommand(cmd) => {
                 summary.steps += 1;
+                summary.attempted_commands += 1;
                 let _ = writeln!(stdout, "  {ts} {} {}", style.dim("·"), style.dim(cmd));
+            }
+            LiveProgressEvent::CommandSucceeded => {
+                summary.succeeded_commands += 1;
             }
             LiveProgressEvent::CommandFailed(code) => {
                 summary.failed_commands += 1;
@@ -1290,6 +1313,54 @@ mod tests {
         assert_eq!(
             detect_codex_sandbox_block(AiProvider::Codex, &mxc_init),
             Some(SandboxBlockKind::WindowsChildInit)
+        );
+
+        // Regression guard: if Codex first attempts `bun test` and the Windows sandbox blocks it
+        // immediately with exit_code -1, attempted commands must NOT mask zero actual progress.
+        let mut blocked_test_run = AiRunSummary::default();
+        let mut out = Vec::new();
+        for line in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"bun test"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":-1}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Failed with helper_unknown_error: setup refresh had errors"}}"#,
+        ] {
+            apply_stream_events(
+                &parse_stream_line(line),
+                1,
+                Lang::En,
+                Style::new(false),
+                &mut blocked_test_run,
+                &mut out,
+            );
+        }
+        assert!(
+            blocked_test_run.made_no_progress(),
+            "blocked test attempt with zero successes must count as no progress"
+        );
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &blocked_test_run),
+            Some(SandboxBlockKind::WindowsAclSetupRefresh)
+        );
+
+        // By contrast, once `bun test` completes with exit_code 0, progress was genuinely made.
+        let mut succeeded_test_run = AiRunSummary::default();
+        for line in [
+            r#"{"type":"item.started","item":{"type":"command_execution","command":"bun test"}}"#,
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":0}}"#,
+        ] {
+            apply_stream_events(
+                &parse_stream_line(line),
+                1,
+                Lang::En,
+                Style::new(false),
+                &mut succeeded_test_run,
+                &mut out,
+            );
+        }
+        assert!(!succeeded_test_run.made_no_progress());
+        assert_eq!(
+            detect_codex_sandbox_block(AiProvider::Codex, &succeeded_test_run),
+            None
         );
     }
 }

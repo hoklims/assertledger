@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.8.2] - 2026-12-04
+
+AssertLedger v3.8.2 diagnoses OpenAI Codex CLI Windows sandbox infrastructure failures cleanly and
+offers explicit, fail-closed recovery right inside `assertledger start`:
+
+- **Windows Codex sandbox diagnostics & opt-in recovery (`ai_runner.rs`, `start_cli.rs`)**:
+  - Passes canonical OS-cased repository paths (with Windows verbatim `\\?\` prefixes stripped) to
+    `codex exec --cd` to prevent split-root casing mismatches on Windows.
+  - Always captures bounded stderr diagnostics and distinguishes attempted commands from actually
+    completed commands so blocked test/proof commands (`exit_code: -1`, `helper_unknown_error: setup
+    refresh had errors`, `split writable root sets`, `0xC0000142`) are never miscounted as progress.
+  - Displays a clear French/English root-cause diagnosis plus the permanent Codex repair command
+    (`winget upgrade OpenAI.Codex` / folder ownership + `codex sandbox setup --elevated --current-user`).
+  - Offers `[1] Relaunch Codex in local non-sandboxed mode (UNSANDBOXED)` with safe default `[2]`
+    (editor mode) on bare Enter and an explicit `[o/N]` / `[y/N]` confirmation before running
+    `--sandbox danger-full-access`. Never passes `--dangerously-bypass-approvals-and-sandbox`.
+
 ## [3.8.1] - 2026-12-04
 
 AssertLedger v3.8.1 eliminates dead ends in the interactive `assertledger start` AI wizard and
