@@ -3568,28 +3568,82 @@ fn run_interactive_progression(
         };
         if prompt_yes_no(prompt, stdin, stdout) {
             match plug_repository_with_gate(root, HarnessSelection::Auto, true, true) {
-                Ok(applied) if applied.status != "CONFLICT" => match lang {
-                    Lang::Fr => {
-                        let _ = writeln!(
-                            stdout,
-                            "{} {}",
-                            style.bold_green("★"),
-                            style.bold_green(
-                                "Projet labellise AssertLedger (5/5) ! Preuve verifiee et protection active pour tes prochains commits."
-                            )
-                        );
+                Ok(applied)
+                    if applied.status != "CONFLICT"
+                        && applied.gate
+                        && read_plug_gate_status(root) =>
+                {
+                    match lang {
+                        Lang::Fr => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} {}",
+                                style.bold_green("★"),
+                                style.bold_green(
+                                    "Projet labellise AssertLedger (5/5) ! Preuve verifiee et protection active pour tes prochains commits."
+                                )
+                            );
+                        }
+                        Lang::En => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} {}",
+                                style.bold_green("★"),
+                                style.bold_green(
+                                    "AssertLedger Labeled Repository (5/5)! Proof verified and continuous protection active."
+                                )
+                            );
+                        }
                     }
-                    Lang::En => {
-                        let _ = writeln!(
-                            stdout,
-                            "{} {}",
-                            style.bold_green("★"),
-                            style.bold_green(
-                                "AssertLedger Labeled Repository (5/5)! Proof verified and continuous protection active."
-                            )
-                        );
+                }
+                Ok(applied) if applied.status != "CONFLICT" => {
+                    let skipped_git_hook = applied
+                        .actions
+                        .iter()
+                        .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
+                    match (lang, skipped_git_hook) {
+                        (Lang::Fr, true) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Le gate bloquant n'est pas encore actif car ton hook Git pre-push existant a ete conserve intact.",
+                                style.bold_yellow("[INFO]")
+                            );
+                            let _ = writeln!(
+                                stdout,
+                                "  {} Ajoute '{}' dans ton hook pre-push (ou configure un assistant IA avec hooks) pour activer la protection 5/5.",
+                                style.bold_cyan("→"),
+                                style.cyan("assertledger hook git --strict")
+                            );
+                        }
+                        (Lang::En, true) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Blocking gate is not active yet because your existing Git pre-push hook was kept untouched.",
+                                style.bold_yellow("[INFO]")
+                            );
+                            let _ = writeln!(
+                                stdout,
+                                "  {} Add '{}' to your pre-push hook (or configure an AI harness with hooks) to activate 5/5 protection.",
+                                style.bold_cyan("→"),
+                                style.cyan("assertledger hook git --strict")
+                            );
+                        }
+                        (Lang::Fr, false) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Le gate bloquant n'a pas pu etre active automatiquement (aucun hook gere par AssertLedger sur ce depot).",
+                                style.bold_yellow("[INFO]")
+                            );
+                        }
+                        (Lang::En, false) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Blocking gate could not be enabled automatically (no AssertLedger-managed hook is active on this repo).",
+                                style.bold_yellow("[INFO]")
+                            );
+                        }
                     }
-                },
+                }
                 Ok(_) | Err(_) => {
                     let msg = match lang {
                         Lang::Fr => "Activation du gate ignoree (conflit detecte).",
@@ -3969,6 +4023,95 @@ mod tests {
             "{text}"
         );
         assert!(read_plug_gate_status(&repo), "gate must now be enabled");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_gate_prompt_does_not_claim_5_of_5_when_custom_git_hook_kept_untouched() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-start-custom-hook-gate-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let prefs_dir = base.join("prefs");
+        fs::create_dir_all(repo.join(".git/hooks")).expect("mkdir .git/hooks");
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+        fs::create_dir_all(&prefs_dir).expect("mkdir prefs");
+        prefs::save_user_preferences_to_dir(
+            &prefs_dir,
+            &UserPreferences {
+                tone: Some(Tone::Human),
+                lang: Some(Lang::Fr),
+            },
+        )
+        .expect("save prefs");
+        let custom_hook = "#!/bin/sh\necho user-owned-pre-push\n";
+        fs::write(repo.join(".git/hooks/pre-push"), custom_hook).expect("write custom hook");
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"custom-hook","scripts":{"test":"bun test"}}"#,
+        )
+        .expect("pkg");
+        fs::write(
+            repo.join("tests/app.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('real', () => expect(2 + 2).toBe(4));\n",
+        )
+        .expect("test");
+
+        plug_repository_with_gate(&repo, HarnessSelection::Auto, true, false).expect("plug");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        rt.block_on(run_fixture_demo_with(None, true, move |req| {
+            let sink = Arc::clone(&cap_clone);
+            async move {
+                let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
+                *sink.lock().unwrap() = Some(m.clone());
+                Ok(m)
+            }
+        }))
+        .expect("fixture manifest");
+        let manifest = captured.lock().unwrap().clone().expect("manifest");
+        fs::write(
+            repo.join("preuve.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .expect("write preuve.json");
+
+        let mut stdin = io::Cursor::new(b"o\n".as_slice());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_start_interactive(
+            &[".".to_string()],
+            &repo,
+            false,
+            true,
+            Some(&prefs_dir),
+            &mut stdin,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            !text.contains("Projet labellise AssertLedger (5/5)"),
+            "must NOT claim 5/5 when custom pre-push hook prevented gate activation: {text}"
+        );
+        assert!(
+            text.contains("assertledger hook git --strict"),
+            "must explain how to chain the strict git hook: {text}"
+        );
+        assert!(!read_plug_gate_status(&repo), "gate must still be false");
+        assert_eq!(
+            fs::read_to_string(repo.join(".git/hooks/pre-push")).unwrap(),
+            custom_hook,
+            "user-owned pre-push hook must remain untouched"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

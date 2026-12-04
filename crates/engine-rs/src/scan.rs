@@ -281,6 +281,22 @@ fn contains_word_prefixed_token(haystack: &str, token: &str) -> bool {
     false
 }
 
+fn matches_python_decorator_exact(line: &str, decorator: &str) -> bool {
+    let Some(rest) = line.strip_prefix(decorator) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with('(')
+        || rest.starts_with('#')
+        || rest.starts_with(|c: char| c.is_ascii_whitespace())
+}
+
+fn is_unconditional_python_skip(trimmed: &str) -> bool {
+    matches_python_decorator_exact(trimmed, "@pytest.mark.skip")
+        || matches_python_decorator_exact(trimmed, "@unittest.skip")
+        || contains_word_prefixed_token(trimmed, "pytest.skip(")
+}
+
 fn truncate_snippet(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {
@@ -407,9 +423,7 @@ fn analyze_test_file_hygiene(
                 || contains_word_prefixed_token(trimmed, "xtest(")
                 || contains_word_prefixed_token(trimmed, "xdescribe(")
         } else if is_py {
-            trimmed.contains("@pytest.mark.skip")
-                || trimmed.contains("@unittest.skip")
-                || trimmed.contains("pytest.skip(")
+            is_unconditional_python_skip(trimmed)
         } else if is_rs {
             trimmed.starts_with("#[ignore")
         } else if is_go {
@@ -1379,14 +1393,29 @@ test("weak check", () => {
         assert_eq!(summary.trivial_assertions, 1);
         assert_eq!(summary.empty_test_files, 0);
 
-        // Python: @pytest.mark.skip + assert True
+        // Python: unconditional @pytest.mark.skip + @unittest.skip + assert True,
+        // while conditional decorators (@pytest.mark.skipif, @unittest.skipIf, @unittest.skipUnless)
+        // must NOT be counted as skipped tests.
         analyze_test_file_hygiene(
             "tests/test_bot.py",
             r#"
 import pytest
+import unittest
 # assert True
 @pytest.mark.skip(reason="todo")
 def test_skip_me():
+    assert 2 + 2 == 4
+
+@pytest.mark.skipif(False, reason="conditional")
+def test_conditional_pytest():
+    assert 2 + 2 == 4
+
+@unittest.skipIf(False, "conditional")
+def test_conditional_unittest_if():
+    assert 2 + 2 == 4
+
+@unittest.skipUnless(True, "enabled")
+def test_conditional_unittest_unless():
     assert 2 + 2 == 4
 
 def test_tautology():
