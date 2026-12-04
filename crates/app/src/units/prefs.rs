@@ -67,6 +67,7 @@ pub fn env_tone() -> Option<Tone> {
 pub struct UserPreferences {
     pub tone: Option<Tone>,
     pub lang: Option<Lang>,
+    pub provider: Option<String>,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -164,7 +165,17 @@ pub fn load_user_preferences_from_dir(dir: &Path) -> UserPreferences {
         .get("lang")
         .and_then(Value::as_str)
         .and_then(|s| brief::parse_lang(s).ok());
-    UserPreferences { tone, lang }
+    let provider = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 32)
+        .map(str::to_ascii_lowercase);
+    UserPreferences {
+        tone,
+        lang,
+        provider,
+    }
 }
 
 /// Loads user preferences when `is_tty == true` OR `ASSERTLEDGER_CONFIG_DIR` is explicitly set.
@@ -217,6 +228,7 @@ pub fn save_user_preferences_to_dir(
         "schemaVersion": "1.0.0",
         "tone": prefs.tone.map(Tone::as_str),
         "lang": prefs.lang.map(|l| match l { Lang::Fr => "fr", Lang::En => "en" }),
+        "provider": prefs.provider,
     });
     let mut bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("Failed to serialize preferences: {e}"))?;
@@ -320,6 +332,7 @@ mod tests {
         let first = UserPreferences {
             tone: Some(Tone::Human),
             lang: Some(Lang::Fr),
+            provider: Some("codex".to_string()),
         };
         let saved = save_user_preferences_to_dir(&dir, &first).expect("save first");
         assert!(saved.is_file());
@@ -328,6 +341,7 @@ mod tests {
         let second = UserPreferences {
             tone: Some(Tone::Dev),
             lang: Some(Lang::En),
+            provider: Some("antigravity".to_string()),
         };
         save_user_preferences_to_dir(&dir, &second).expect("overwrite second");
         assert_eq!(load_user_preferences_from_dir(&dir), second);
@@ -376,6 +390,7 @@ mod tests {
                 &UserPreferences {
                     tone: Some(Tone::Dev),
                     lang: Some(Lang::En),
+                    provider: None,
                 }
             )
             .is_err()
@@ -400,6 +415,7 @@ mod tests {
                 &UserPreferences {
                     tone: Some(Tone::Dev),
                     lang: Some(Lang::En),
+                    provider: None,
                 }
             )
             .is_err()

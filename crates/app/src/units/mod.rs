@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 
+pub mod ai_runner;
 pub mod brief;
 pub mod cli_misc;
 mod contracts;

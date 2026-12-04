@@ -26,7 +26,8 @@ use core_rs::evidence::replay_evidence_manifest;
 use engine_rs::common::node_realpath;
 use engine_rs::demo::run_fixture_demo_with;
 use engine_rs::plug::{
-    HarnessSelection, PlugResult, plug_repository_with_gate, read_plug_gate_status,
+    Harness, HarnessSelection, PlugResult, detect_harnesses, plug_repository_for_harnesses,
+    plug_repository_with_gate, read_plug_gate_status,
 };
 use engine_rs::scan::{
     LanguageStat, RepositoryScanOptions, SkippedEntry, TestHygieneSummary,
@@ -35,6 +36,7 @@ use engine_rs::scan::{
 use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
+use crate::units::ai_runner::{self, AiProvider};
 use crate::units::brief::{self, Lang};
 use crate::units::engine_cli::{self, ExistingConfigStatus};
 use crate::units::prefs::{self, Tone, UserPreferences};
@@ -70,6 +72,8 @@ Options:
   --out <file.html>           Write the Simple View Proof Explorer HTML report to this path
   --json                      Emit pure machine-readable JSON output (no ANSI colors)
   --tone <human|dev>          Output style: human (plain language) or dev (technical dashboard)
+  --provider <name>           Pre-select AI subscription provider (codex|claude-code|antigravity|cursor|gemini)
+  --no-prompt                 Disable interactive wizard prompts even on a terminal
   --lang <fr|en>              Output language (defaults to saved preference / ASSERTLEDGER_LANG / LANG)
   -h, --help                  Show this help message
 ";
@@ -84,6 +88,8 @@ struct StartOptions {
     out_path: Option<PathBuf>,
     json: bool,
     tone: Option<Tone>,
+    provider: Option<AiProvider>,
+    no_prompt: bool,
     lang: Option<Lang>,
     help: bool,
 }
@@ -135,6 +141,30 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, String> {
                     return Err("Missing value for --out".to_string());
                 }
                 opts.out_path = Some(PathBuf::from(val));
+                idx += 1;
+            }
+            "--no-prompt" => {
+                opts.no_prompt = true;
+                idx += 1;
+            }
+            "--provider" => {
+                if opts.provider.is_some() {
+                    return Err("Duplicate --provider flag".to_string());
+                }
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("Missing value for --provider".to_string());
+                };
+                if val.starts_with('-') {
+                    return Err(format!("Invalid value for --provider: '{val}'"));
+                }
+                opts.provider = Some(AiProvider::parse(val)?);
+                idx += 2;
+            }
+            other if other.starts_with("--provider=") => {
+                if opts.provider.is_some() {
+                    return Err("Duplicate --provider flag".to_string());
+                }
+                opts.provider = Some(AiProvider::parse(&other["--provider=".len()..])?);
                 idx += 1;
             }
             "--tone" => {
@@ -951,12 +981,13 @@ fn prompt_yes_no(prompt: &str, stdin: &mut impl BufRead, stdout: &mut impl Write
 
 fn prompt_initial_preferences(
     explicit_lang: Option<Lang>,
-    saved_lang: Option<Lang>,
+    saved_prefs: &UserPreferences,
     prefs_dir_override: Option<&Path>,
     style: Style,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
 ) -> (Tone, Lang) {
+    let saved_lang = saved_prefs.lang;
     let has_lang_hint = explicit_lang.is_some()
         || saved_lang.is_some()
         || std::env::var("ASSERTLEDGER_LANG")
@@ -1049,6 +1080,7 @@ fn prompt_initial_preferences(
         let new_prefs = UserPreferences {
             tone: Some(tone),
             lang: Some(lang),
+            provider: saved_prefs.provider.clone(),
         };
         let save_res = match prefs_dir_override {
             Some(dir) => prefs::save_user_preferences_to_dir(dir, &new_prefs),
@@ -1195,6 +1227,7 @@ pub fn run_start_interactive(
         return 64;
     }
 
+    let effective_interactive = interactive && !opts.no_prompt;
     let saved_prefs = match prefs_dir_override {
         Some(dir) => prefs::load_user_preferences_from_dir(dir),
         None => prefs::load_user_preferences_for_session(interactive),
@@ -1203,14 +1236,14 @@ pub fn run_start_interactive(
     let style = Style::new(color);
 
     let (tone, lang) = if !opts.json
-        && interactive
+        && effective_interactive
         && opts.tone.is_none()
         && env_tone.is_none()
         && saved_prefs.tone.is_none()
     {
         prompt_initial_preferences(
             opts.lang,
-            saved_prefs.lang,
+            &saved_prefs,
             prefs_dir_override,
             style,
             stdin,
@@ -1583,8 +1616,10 @@ pub fn run_start_interactive(
             ),
         }
 
-        if interactive && inspection_error.is_none() && plug_res.status != "CONFLICT" {
+        if effective_interactive && inspection_error.is_none() && plug_res.status != "CONFLICT" {
+            let allow_external_exec = prefs_dir_override.is_none();
             run_interactive_progression(
+                &rt,
                 &root,
                 lang,
                 tone,
@@ -1592,6 +1627,12 @@ pub fn run_start_interactive(
                 opts.write,
                 opts.gate,
                 effective_gate_request,
+                opts.provider,
+                &saved_prefs,
+                prefs_dir_override,
+                allow_external_exec,
+                &frameworks,
+                test_file_count,
                 existing_config_status.as_ref(),
                 &test_hygiene,
                 &plug_res,
@@ -3387,8 +3428,355 @@ fn render_guided_human_friendly(
     }
 }
 
+fn save_provider_preference(
+    tone: Tone,
+    lang: Lang,
+    provider: AiProvider,
+    prefs_dir_override: Option<&Path>,
+) {
+    let updated = UserPreferences {
+        tone: Some(tone),
+        lang: Some(lang),
+        provider: Some(provider.as_str().to_string()),
+    };
+    let _ = match prefs_dir_override {
+        Some(dir) => prefs::save_user_preferences_to_dir(dir, &updated),
+        None => prefs::save_user_preferences(&updated),
+    };
+}
+
+fn parse_harness_selection_input(raw: &str, default_harnesses: &[Harness]) -> Vec<Harness> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default_harnesses.to_vec();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "a" | "all" | "tous" | "tout") {
+        return Harness::all().to_vec();
+    }
+    let mut selected = Vec::new();
+    for token in lower.split(|c: char| c == ',' || c.is_ascii_whitespace() || c == ';') {
+        let tok = token.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let mapped = match tok {
+            "1" | "codex" | "openai" => Some(Harness::Codex),
+            "2" | "claude" | "claude-code" | "anthropic" => Some(Harness::ClaudeCode),
+            "3" | "antigravity" | "agy" | "gemini" => Some(Harness::Antigravity),
+            "4" | "cursor" => Some(Harness::Cursor),
+            "5" | "vscode" | "vs-code" => Some(Harness::Vscode),
+            "6" | "git" | "pre-push" => Some(Harness::Git),
+            _ => None,
+        };
+        if let Some(h) = mapped
+            && !selected.contains(&h)
+        {
+            selected.push(h);
+        }
+    }
+    if selected.is_empty() {
+        default_harnesses.to_vec()
+    } else {
+        selected
+    }
+}
+
+fn prompt_subscription_provider(
+    preferred: Option<AiProvider>,
+    detected: &[(AiProvider, Option<PathBuf>)],
+    lang: Lang,
+    style: Style,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> Option<(AiProvider, Option<PathBuf>)> {
+    let default_idx = preferred
+        .and_then(|p| detected.iter().position(|(cand, _)| *cand == p))
+        .or_else(|| detected.iter().position(|(_, bin)| bin.is_some()))
+        .unwrap_or(0);
+
+    let _ = writeln!(stdout);
+    match lang {
+        Lang::Fr => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                style.bold(
+                    "Quel fournisseur d'abonnement utilises-tu pour lancer la passe de couverture & validation ?"
+                )
+            );
+        }
+        Lang::En => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                style.bold(
+                    "Which AI subscription provider do you use to run the coverage & verification pass?"
+                )
+            );
+        }
+    }
+    for (idx, (provider, bin)) in detected.iter().enumerate() {
+        let num = idx + 1;
+        let badge = match (bin.is_some(), lang) {
+            (true, Lang::Fr) => style.bold_green("✓ CLI detecte (lancement direct)"),
+            (true, Lang::En) => style.bold_green("✓ CLI detected (direct launch)"),
+            (false, Lang::Fr) => style.dim("○ mode editeur (prompt pret a coller)"),
+            (false, Lang::En) => style.dim("○ editor mode (ready-to-paste prompt)"),
+        };
+        let num_str = if idx == default_idx {
+            style.bold_cyan(&format!("[{num}]"))
+        } else {
+            style.cyan(&format!("[{num}]"))
+        };
+        let _ = writeln!(
+            stdout,
+            "  {} {:<25} {}",
+            num_str,
+            provider.display_name(),
+            badge
+        );
+    }
+    let cancel_label = match lang {
+        Lang::Fr => "Passer cette etape",
+        Lang::En => "Skip this step",
+    };
+    let _ = writeln!(stdout, "  {} {cancel_label}", style.dim("[0]"));
+    let default_num = default_idx + 1;
+    let prompt_label = match lang {
+        Lang::Fr => format!("Ton choix [{default_num}] : "),
+        Lang::En => format!("Your choice [{default_num}]: "),
+    };
+    let _ = write!(stdout, "{prompt_label}");
+    let _ = stdout.flush();
+
+    let answer = read_bounded_line(stdin)?;
+    let lower = answer.to_ascii_lowercase();
+    if matches!(lower.as_str(), "0" | "q" | "quit" | "non" | "no" | "skip") {
+        return None;
+    }
+    if lower.is_empty() {
+        return detected.get(default_idx).cloned();
+    }
+    if let Ok(num) = lower.parse::<usize>()
+        && num >= 1
+        && num <= detected.len()
+    {
+        return detected.get(num - 1).cloned();
+    }
+    if let Ok(parsed) = AiProvider::parse(&lower) {
+        return detected.iter().find(|(p, _)| *p == parsed).cloned();
+    }
+    detected.get(default_idx).cloned()
+}
+
+fn render_before_after_delta(
+    stdout: &mut impl Write,
+    lang: Lang,
+    style: Style,
+    before_tests: u64,
+    after_tests: u64,
+    before_hygiene: &TestHygieneSummary,
+    after_hygiene: &TestHygieneSummary,
+) {
+    let fmt_arrow = |before: usize, after: usize, lower_is_better: bool| -> String {
+        let base = format!("{before} → {after}");
+        if lower_is_better {
+            if after < before {
+                style.bold_green(&format!("{base} ✓"))
+            } else if after == 0 {
+                style.green(&format!("{base} ✓"))
+            } else {
+                style.yellow(&base)
+            }
+        } else if after > before {
+            style.bold_green(&format!("{base} ✓"))
+        } else {
+            style.dim(&base)
+        }
+    };
+    let _ = writeln!(stdout);
+    match lang {
+        Lang::Fr => {
+            let _ = writeln!(stdout, "{}", style.bold("Bilan avant / apres la passe :"));
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Fichiers de test",
+                fmt_arrow(before_tests as usize, after_tests as usize, false)
+            );
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Tests desactives",
+                fmt_arrow(
+                    before_hygiene.skipped_tests,
+                    after_hygiene.skipped_tests,
+                    true
+                )
+            );
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Assertions triviales",
+                fmt_arrow(
+                    before_hygiene.trivial_assertions,
+                    after_hygiene.trivial_assertions,
+                    true
+                )
+            );
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Fichiers sans assertion",
+                fmt_arrow(
+                    before_hygiene.empty_test_files,
+                    after_hygiene.empty_test_files,
+                    true
+                )
+            );
+        }
+        Lang::En => {
+            let _ = writeln!(stdout, "{}", style.bold("Before / after pass summary:"));
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Test files",
+                fmt_arrow(before_tests as usize, after_tests as usize, false)
+            );
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Skipped tests",
+                fmt_arrow(
+                    before_hygiene.skipped_tests,
+                    after_hygiene.skipped_tests,
+                    true
+                )
+            );
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Trivial assertions",
+                fmt_arrow(
+                    before_hygiene.trivial_assertions,
+                    after_hygiene.trivial_assertions,
+                    true
+                )
+            );
+            let _ = writeln!(
+                stdout,
+                "  · {:<24} {}",
+                "Assertion-less files",
+                fmt_arrow(
+                    before_hygiene.empty_test_files,
+                    after_hygiene.empty_test_files,
+                    true
+                )
+            );
+        }
+    }
+}
+
+fn prompt_target_setup_harnesses(
+    root: &Path,
+    chosen_provider: Option<AiProvider>,
+    lang: Lang,
+    style: Style,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> Vec<Harness> {
+    let mut defaults = detect_harnesses(root);
+    if let Some(prov) = chosen_provider {
+        let h = prov.default_harness();
+        if !defaults.contains(&h) {
+            defaults.push(h);
+        }
+    }
+    if root.join(".git").is_dir() && !defaults.contains(&Harness::Git) {
+        defaults.push(Harness::Git);
+    }
+    if defaults.is_empty() {
+        defaults.push(Harness::Codex);
+    }
+    let default_names: Vec<&str> = defaults.iter().map(|h| h.as_str()).collect();
+    let default_preview = default_names.join(", ");
+
+    let _ = writeln!(stdout);
+    match lang {
+        Lang::Fr => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                style.bold(
+                    "Sur quel(s) fournisseur(s) veux-tu configurer AssertLedger ? (ex. 1,2,3 ou 'tous', Entree = selection par defaut)"
+                )
+            );
+            let _ = writeln!(stdout, "  {} Codex (OpenAI)", style.cyan("[1]"));
+            let _ = writeln!(
+                stdout,
+                "  {} Claude Code (Anthropic)  {}",
+                style.cyan("[2]"),
+                style.dim("+ hook Stop automatique")
+            );
+            let _ = writeln!(stdout, "  {} Antigravity (Google)", style.cyan("[3]"));
+            let _ = writeln!(
+                stdout,
+                "  {} Cursor                   {}",
+                style.cyan("[4]"),
+                style.dim("+ hook Stop automatique")
+            );
+            let _ = writeln!(stdout, "  {} VS Code", style.cyan("[5]"));
+            let _ = writeln!(
+                stdout,
+                "  {} Hook Git (pre-push)      {}",
+                style.cyan("[6]"),
+                style.dim("(conserve ton hook existant intact)")
+            );
+            let _ = writeln!(stdout, "  {} Tous les fournisseurs", style.cyan("[a]"));
+            let _ = write!(stdout, "Ton choix [{default_preview}] : ");
+        }
+        Lang::En => {
+            let _ = writeln!(
+                stdout,
+                "{}",
+                style.bold(
+                    "Which provider(s) do you want to set up AssertLedger for? (e.g. 1,2,3 or 'all', Enter = default)"
+                )
+            );
+            let _ = writeln!(stdout, "  {} Codex (OpenAI)", style.cyan("[1]"));
+            let _ = writeln!(
+                stdout,
+                "  {} Claude Code (Anthropic)  {}",
+                style.cyan("[2]"),
+                style.dim("+ automatic Stop hook")
+            );
+            let _ = writeln!(stdout, "  {} Antigravity (Google)", style.cyan("[3]"));
+            let _ = writeln!(
+                stdout,
+                "  {} Cursor                   {}",
+                style.cyan("[4]"),
+                style.dim("+ automatic Stop hook")
+            );
+            let _ = writeln!(stdout, "  {} VS Code", style.cyan("[5]"));
+            let _ = writeln!(
+                stdout,
+                "  {} Git pre-push hook        {}",
+                style.cyan("[6]"),
+                style.dim("(keeps any existing hook untouched)")
+            );
+            let _ = writeln!(stdout, "  {} All providers", style.cyan("[a]"));
+            let _ = write!(stdout, "Your choice [{default_preview}]: ");
+        }
+    }
+    let _ = stdout.flush();
+    let answer = read_bounded_line(stdin).unwrap_or_default();
+    parse_harness_selection_input(&answer, &defaults)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_interactive_progression(
+    rt: &tokio::runtime::Runtime,
     root: &Path,
     lang: Lang,
     tone: Tone,
@@ -3396,18 +3784,32 @@ fn run_interactive_progression(
     already_wrote: bool,
     already_gated: bool,
     effective_gate_request: bool,
+    explicit_provider: Option<AiProvider>,
+    saved_prefs: &UserPreferences,
+    prefs_dir_override: Option<&Path>,
+    allow_external_exec: bool,
+    frameworks: &[String],
+    initial_test_file_count: u64,
     existing_config_status: Option<&ExistingConfigStatus>,
-    test_hygiene: &TestHygieneSummary,
-    plug: &PlugResult,
+    initial_hygiene: &TestHygieneSummary,
+    _plug: &PlugResult,
     pending_plug: usize,
     maturity: &MaturityAssessment,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
 ) {
-    let mut is_plugged_now = maturity.is_plugged;
+    let mut has_valid_proof_now = maturity.has_valid_proof;
     let mut gate_enabled_now = maturity.gate_enabled;
+    let mut has_framework_now = maturity.has_framework;
+    let mut has_tests_now = maturity.has_tests;
+    let mut chosen_provider = explicit_provider.or_else(|| {
+        saved_prefs
+            .provider
+            .as_deref()
+            .and_then(|s| AiProvider::parse(s).ok())
+    });
 
-    // 1. Offer to update outdated local AssertLedger config in place
+    // Stage 1: Offer to update outdated local AssertLedger config in place
     if matches!(
         existing_config_status,
         Some(ExistingConfigStatus::Outdated { .. })
@@ -3447,54 +3849,480 @@ fn run_interactive_progression(
         }
     }
 
-    // 2. Offer to install AssertLedger on the repo right now (assistants + non-destructive hooks)
-    if !already_wrote && pending_plug > 0 {
+    // Stage 2: Subscription AI coverage & verification pass with live progress tracking
+    if !has_valid_proof_now {
         let _ = writeln!(stdout);
-        let harnesses = format_list(&plug.harnesses, "skill universel");
-        let prompt = match (lang, tone) {
-            (Lang::Fr, Tone::Human) => format!(
-                "Tu veux que je m'installe sur ton repo ({harnesses}) maintenant pour que ton assistant IA puisse corriger ces points ? [o/N] "
-            ),
-            (Lang::Fr, Tone::Dev) => {
-                format!("Brancher AssertLedger sur ce depot ({harnesses}) maintenant ? [o/N] ")
+        let launch_prompt = match (lang, tone) {
+            (Lang::Fr, Tone::Human) => {
+                "Veux-tu lancer maintenant une passe de couverture & validation avec ton assistant IA pour viser le Label AssertLedger ? [o/N] "
             }
-            (Lang::En, Tone::Human) => format!(
-                "Want me to install AssertLedger on your repo ({harnesses}) now so your AI assistant can fix these findings? [y/N] "
-            ),
+            (Lang::Fr, Tone::Dev) => {
+                "Lancer une passe de couverture & preuve via votre assistant IA maintenant ? [o/N] "
+            }
+            (Lang::En, Tone::Human) => {
+                "Want to launch a test coverage & verification pass with your AI assistant now to earn the AssertLedger Label? [y/N] "
+            }
             (Lang::En, Tone::Dev) => {
-                format!("Plug AssertLedger into this repository ({harnesses}) now? [y/N] ")
+                "Launch a coverage & proof pass via your AI assistant now? [y/N] "
             }
         };
-        if prompt_yes_no(&prompt, stdin, stdout) {
-            match plug_repository_with_gate(
-                root,
-                HarnessSelection::Auto,
-                true,
-                effective_gate_request,
-            ) {
-                Ok(applied) if applied.status != "CONFLICT" => {
-                    is_plugged_now = true;
-                    gate_enabled_now = read_plug_gate_status(root);
-                    let updated = MaturityAssessment::compute(
-                        maturity.has_framework,
-                        maturity.has_tests,
-                        is_plugged_now,
-                        maturity.has_valid_proof,
-                        gate_enabled_now,
-                    );
-                    let ai_prompt = build_ai_assistant_prompt(test_hygiene, lang);
+        if prompt_yes_no(launch_prompt, stdin, stdout) {
+            let detected = if allow_external_exec {
+                ai_runner::detect_installed_providers()
+            } else {
+                AiProvider::ALL.iter().copied().map(|p| (p, None)).collect()
+            };
+            if let Some((provider, maybe_bin)) =
+                prompt_subscription_provider(chosen_provider, &detected, lang, style, stdin, stdout)
+            {
+                chosen_provider = Some(provider);
+                save_provider_preference(tone, lang, provider, prefs_dir_override);
+
+                let project_name = root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("repository");
+                let full_prompt = ai_runner::build_detailed_coverage_prompt(
+                    project_name,
+                    frameworks,
+                    initial_test_file_count,
+                    initial_hygiene,
+                    lang,
+                );
+
+                let proceed_to_recheck = if let Some(bin_path) = maybe_bin {
+                    let spec =
+                        ai_runner::build_provider_command(provider, &bin_path, root, &full_prompt);
+                    let _ = writeln!(stdout);
                     match lang {
                         Lang::Fr => {
                             let _ = writeln!(
                                 stdout,
-                                "{} Installe sur ton repo ({} fichiers) ! Note : {}/{} ({} %).",
-                                style.bold_green("[OK]"),
-                                applied.actions.len(),
-                                updated.score,
-                                updated.max_score,
-                                updated.percent
+                                "{} Lancement de {} ({})...",
+                                style.bold_cyan("▶"),
+                                style.bold(provider.display_name()),
+                                style.dim(&spec.display_command)
                             );
-                            if !maturity.has_valid_proof {
+                            let _ = writeln!(
+                                stdout,
+                                "  {} Suivi de l'avancement en direct :",
+                                style.dim("·")
+                            );
+                        }
+                        Lang::En => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Launching {} ({})...",
+                                style.bold_cyan("▶"),
+                                style.bold(provider.display_name()),
+                                style.dim(&spec.display_command)
+                            );
+                            let _ = writeln!(stdout, "  {} Live progress:", style.dim("·"));
+                        }
+                    }
+                    let _ = stdout.flush();
+
+                    let run_summary = ai_runner::run_provider_cli(&spec, root, lang, style, stdout);
+                    let secs = (run_summary.elapsed_ms / 1000).max(1);
+                    if let Some(err) = run_summary.error {
+                        let _ = writeln!(
+                            stdout,
+                            "  {} {} ({err})",
+                            style.bold_yellow("!"),
+                            match lang {
+                                Lang::Fr => "La commande IA s'est terminee avec une alerte",
+                                Lang::En => "AI provider command ended with a warning",
+                            }
+                        );
+                    } else {
+                        match lang {
+                            Lang::Fr => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Passe terminee en {secs}s ({} fichier(s) touche(s), {} lancement(s) de tests, {} commande(s) de preuve).",
+                                    style.bold_green("✓"),
+                                    run_summary.files_touched.len(),
+                                    run_summary.test_commands_run,
+                                    run_summary.proof_commands_run
+                                );
+                            }
+                            Lang::En => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Pass finished in {secs}s ({} file(s) edited, {} test run(s), {} proof command(s)).",
+                                    style.bold_green("✓"),
+                                    run_summary.files_touched.len(),
+                                    run_summary.test_commands_run,
+                                    run_summary.proof_commands_run
+                                );
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    let copied =
+                        allow_external_exec && ai_runner::try_copy_to_clipboard(&full_prompt);
+                    let _ = writeln!(stdout);
+                    let prompt_lines: Vec<String> =
+                        full_prompt.lines().map(ToOwned::to_owned).collect();
+                    let box_title = match lang {
+                        Lang::Fr => format!("Prompt pret pour {}", provider.display_name()),
+                        Lang::En => format!("Ready prompt for {}", provider.display_name()),
+                    };
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        style.panel_box(&box_title, "AssertLedger", &prompt_lines, 74)
+                    );
+                    match (lang, copied) {
+                        (Lang::Fr, true) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Prompt copie dans ton presse-papiers ! Colle-le dans {}.",
+                                style.bold_green("✓"),
+                                style.bold(provider.display_name())
+                            );
+                        }
+                        (Lang::En, true) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Prompt copied to your clipboard! Paste it into {}.",
+                                style.bold_green("✓"),
+                                style.bold(provider.display_name())
+                            );
+                        }
+                        (Lang::Fr, false) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Copie-colle le prompt ci-dessus dans {}.",
+                                style.bold_cyan("→"),
+                                style.bold(provider.display_name())
+                            );
+                        }
+                        (Lang::En, false) => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Copy-paste the prompt above into {}.",
+                                style.bold_cyan("→"),
+                                style.bold(provider.display_name())
+                            );
+                        }
+                    }
+                    let wait_prompt = match lang {
+                        Lang::Fr => {
+                            "Appuie sur Entree des que ton assistant a termine pour verifier la couverture et le Label (ou 'q' pour passer) : "
+                        }
+                        Lang::En => {
+                            "Press Enter once your assistant finishes to verify coverage and award the Label (or 'q' to skip): "
+                        }
+                    };
+                    let _ = write!(stdout, "{wait_prompt}");
+                    let _ = stdout.flush();
+                    matches!(
+                        read_bounded_line(stdin),
+                        Some(ans) if !matches!(ans.to_ascii_lowercase().as_str(), "q" | "quit")
+                    )
+                };
+
+                if proceed_to_recheck {
+                    if let Ok(after_scan) =
+                        inspect_repository_universal(root, &RepositoryScanOptions::default())
+                    {
+                        has_framework_now = !after_scan.detected_test_frameworks.is_empty();
+                        has_tests_now = after_scan.test_file_count > 0;
+                        render_before_after_delta(
+                            stdout,
+                            lang,
+                            style,
+                            initial_test_file_count,
+                            after_scan.test_file_count as u64,
+                            initial_hygiene,
+                            &after_scan.test_hygiene,
+                        );
+                    }
+                    let after_proof = run_step3_proof(rt, root, false, lang);
+                    match after_proof {
+                        ProofStepResult::ReplayedExisting {
+                            label,
+                            valid: true,
+                            decision_verified: true,
+                            manifest,
+                            ..
+                        } => {
+                            has_valid_proof_now = true;
+                            let _ = writeln!(stdout);
+                            let matrix = render_three_worlds_matrix(&manifest, lang, style);
+                            for line in matrix {
+                                let _ = writeln!(stdout, "{line}");
+                            }
+                            let msg = match lang {
+                                Lang::Fr => format!(
+                                    "Preuve cryptographique verifiee ({label}) ! Ton projet est valide et pret pour le Label AssertLedger !"
+                                ),
+                                Lang::En => format!(
+                                    "Cryptographic proof verified ({label})! Your project is verified and ready for the AssertLedger Label!"
+                                ),
+                            };
+                            let _ = writeln!(
+                                stdout,
+                                "  {} {}",
+                                style.bold_green("★"),
+                                style.bold_green(&msg)
+                            );
+                        }
+                        _ => {
+                            let msg = match lang {
+                                Lang::Fr => {
+                                    "Aucune preuve cryptographique validee n'a encore ete enregistree dans .assertledger/last-manifest.json (ou preuve.json). Relance 'assertledger start' des qu'elle est generee."
+                                }
+                                Lang::En => {
+                                    "No verified proof manifest was recorded yet at .assertledger/last-manifest.json (or preuve.json). Re-run 'assertledger start' once it is generated."
+                                }
+                            };
+                            let _ = writeln!(
+                                stdout,
+                                "  {} {}",
+                                style.bold_yellow("!"),
+                                style.yellow(msg)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage 3: Maintain the AssertLedger Label over time (transparent preview + multi-provider setup)
+    let needs_maintain_setup = (!already_wrote && pending_plug > 0)
+        || (has_valid_proof_now && !gate_enabled_now && !already_gated);
+    if needs_maintain_setup {
+        let _ = writeln!(stdout);
+        let desired_gate = has_valid_proof_now || effective_gate_request;
+        let maintain_prompt = match (lang, has_valid_proof_now) {
+            (Lang::Fr, true) => {
+                "Veux-tu maintenir ce Label AssertLedger automatiquement dans le temps (sur tous tes prochains commits) ? [o/N] "
+            }
+            (Lang::En, true) => {
+                "Want to maintain this AssertLedger Label automatically over time (on all future commits)? [y/N] "
+            }
+            (Lang::Fr, false) => {
+                "Veux-tu installer AssertLedger sur ton repo maintenant pour automatiser la suite dans tes assistants et hooks ? [o/N] "
+            }
+            (Lang::En, false) => {
+                "Want to install AssertLedger on your repo now so your assistants and hooks are automated? [y/N] "
+            }
+        };
+
+        if prompt_yes_no(maintain_prompt, stdin, stdout) {
+            // Transparent preview of everything that will be configured
+            let _ = writeln!(stdout);
+            match lang {
+                Lang::Fr => {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        style.bold("Voici exactement ce qui va etre configure sur ton projet :")
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "  {} Skill portable AssertLedger ({})",
+                        style.bold_cyan("·"),
+                        style.dim(".agents/skills/assertledger/SKILL.md")
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "  {} Connexion MCP en lecture seule ({})",
+                        style.bold_cyan("·"),
+                        style.dim(".mcp.json / .cursor/mcp.json / .vscode/mcp.json")
+                    );
+                    let hook_mode = if desired_gate {
+                        "gate bloquant (--strict)"
+                    } else {
+                        "surveillance douce (non bloquante)"
+                    };
+                    let _ = writeln!(
+                        stdout,
+                        "  {} Hooks automatiques ({hook_mode}) — sans jamais ecraser un hook Git existant",
+                        style.bold_cyan("·")
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "  {} 100 % reversible a tout moment via '{}'",
+                        style.bold_cyan("·"),
+                        style.dim("assertledger unplug . --write")
+                    );
+                }
+                Lang::En => {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        style.bold("Here is exactly what will be set up on your project:")
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "  {} Portable AssertLedger skill ({})",
+                        style.bold_cyan("·"),
+                        style.dim(".agents/skills/assertledger/SKILL.md")
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "  {} Read-only MCP connection ({})",
+                        style.bold_cyan("·"),
+                        style.dim(".mcp.json / .cursor/mcp.json / .vscode/mcp.json")
+                    );
+                    let hook_mode = if desired_gate {
+                        "blocking gate (--strict)"
+                    } else {
+                        "advisory mode (non-blocking)"
+                    };
+                    let _ = writeln!(
+                        stdout,
+                        "  {} Automatic hooks ({hook_mode}) — never overwrites an existing Git hook",
+                        style.bold_cyan("·")
+                    );
+                    let _ = writeln!(
+                        stdout,
+                        "  {} 100% reversible anytime via '{}'",
+                        style.bold_cyan("·"),
+                        style.dim("assertledger unplug . --write")
+                    );
+                }
+            }
+
+            let selected_harnesses =
+                prompt_target_setup_harnesses(root, chosen_provider, lang, style, stdin, stdout);
+            match plug_repository_for_harnesses(root, &selected_harnesses, true, desired_gate) {
+                Ok(applied) if applied.status != "CONFLICT" => {
+                    gate_enabled_now = applied.gate && read_plug_gate_status(root);
+                    let updated = MaturityAssessment::compute(
+                        has_framework_now,
+                        has_tests_now,
+                        true,
+                        has_valid_proof_now,
+                        gate_enabled_now,
+                    );
+                    let _ = writeln!(stdout);
+                    for item in &applied.actions {
+                        if item.action.eq_ignore_ascii_case("SKIP_EXISTING") {
+                            let _ = writeln!(
+                                stdout,
+                                "  {} {} {}",
+                                style.bold_yellow("!"),
+                                item.path,
+                                style.yellow(&format!(
+                                    "({})",
+                                    item.detail.as_deref().unwrap_or("preserved")
+                                ))
+                            );
+                        } else {
+                            let _ = writeln!(
+                                stdout,
+                                "  {} {} {}",
+                                style.bold_green("✓"),
+                                item.path,
+                                style.dim(&format!("[{}]", item.action))
+                            );
+                        }
+                    }
+                    let _ = writeln!(stdout);
+
+                    if has_valid_proof_now && gate_enabled_now {
+                        match lang {
+                            Lang::Fr => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} {}",
+                                    style.bold_green("★"),
+                                    style.bold_green(
+                                        "C'est configure ! Ton projet est labellise AssertLedger (5/5)."
+                                    )
+                                );
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {}",
+                                    style.green(
+                                        "Tu n'as plus rien a faire : tes assistants et hooks maintiennent automatiquement le label sur tes prochains commits."
+                                    )
+                                );
+                            }
+                            Lang::En => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} {}",
+                                    style.bold_green("★"),
+                                    style.bold_green(
+                                        "All set! Your repository is AssertLedger Labeled (5/5)."
+                                    )
+                                );
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {}",
+                                    style.green(
+                                        "Nothing else to do: your assistants and hooks now automatically maintain the label on future commits."
+                                    )
+                                );
+                            }
+                        }
+                    } else if has_valid_proof_now && !gate_enabled_now {
+                        let skipped_git_hook = applied
+                            .actions
+                            .iter()
+                            .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
+                        match (lang, skipped_git_hook) {
+                            (Lang::Fr, true) => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} Configuration installee (4/5), mais le gate bloquant n'est pas encore actif car ton hook Git pre-push existant a ete conserve intact.",
+                                    style.bold_yellow("[INFO]")
+                                );
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Ajoute '{}' dans ton hook pre-push (ou active Claude Code / Cursor) pour passer a 5/5.",
+                                    style.bold_cyan("→"),
+                                    style.cyan("assertledger hook git --strict")
+                                );
+                            }
+                            (Lang::En, true) => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} Setup applied (4/5), but the blocking gate is not active yet because your existing Git pre-push hook was kept untouched.",
+                                    style.bold_yellow("[INFO]")
+                                );
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Add '{}' to your pre-push hook (or enable Claude Code / Cursor) to reach 5/5.",
+                                    style.bold_cyan("→"),
+                                    style.cyan("assertledger hook git --strict")
+                                );
+                            }
+                            (Lang::Fr, false) => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} Configuration installee (4/5). Ajoute un hook bloquant (Claude Code, Cursor ou Git pre-push) pour activer la protection continue 5/5.",
+                                    style.bold_yellow("[INFO]")
+                                );
+                            }
+                            (Lang::En, false) => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} Setup applied (4/5). Add a blocking hook harness (Claude Code, Cursor, or Git pre-push) to enable 5/5 continuous protection.",
+                                    style.bold_yellow("[INFO]")
+                                );
+                            }
+                        }
+                    } else {
+                        let ai_prompt = build_ai_assistant_prompt(initial_hygiene, lang);
+                        match lang {
+                            Lang::Fr => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} C'est configure sur ton repo ({} fichiers) ! Note : {}/{} ({} %).",
+                                    style.bold_green("[OK]"),
+                                    applied.actions.len(),
+                                    updated.score,
+                                    updated.max_score,
+                                    updated.percent
+                                );
                                 let _ = writeln!(
                                     stdout,
                                     "  {} Colle cette phrase dans ton assistant IA pour passer a 4/5 :",
@@ -3507,18 +4335,16 @@ fn run_interactive_progression(
                                     style.dim("·")
                                 );
                             }
-                        }
-                        Lang::En => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Installed on your repo ({} files)! Score: {}/{} ({}%).",
-                                style.bold_green("[OK]"),
-                                applied.actions.len(),
-                                updated.score,
-                                updated.max_score,
-                                updated.percent
-                            );
-                            if !maturity.has_valid_proof {
+                            Lang::En => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "{} Setup applied ({} files)! Score: {}/{} ({}%).",
+                                    style.bold_green("[OK]"),
+                                    applied.actions.len(),
+                                    updated.score,
+                                    updated.max_score,
+                                    updated.percent
+                                );
                                 let _ = writeln!(
                                     stdout,
                                     "  {} Paste this into your AI assistant to reach 4/5:",
@@ -3542,112 +4368,6 @@ fn run_interactive_progression(
                         Lang::En => {
                             "Installation skipped (conflict detected — no files overwritten)."
                         }
-                    };
-                    let _ = writeln!(stdout, "{} {}", style.bold_yellow("[INFO]"), msg);
-                }
-            }
-        }
-    }
-
-    // 3. Once proof is verified (4/5) and repo is plugged, offer to enable the blocking gate -> 5/5!
-    if maturity.has_valid_proof && is_plugged_now && !gate_enabled_now && !already_gated {
-        let _ = writeln!(stdout);
-        let prompt = match (lang, tone) {
-            (Lang::Fr, Tone::Human) => {
-                "Ta preuve est validee (4/5) ! Veux-tu activer la protection continue (gate) pour passer a 5/5 (Label AssertLedger ★) ? [o/N] "
-            }
-            (Lang::Fr, Tone::Dev) => {
-                "Preuve validee (4/5). Activer le gate bloquant (--gate) pour passer a 5/5 ? [o/N] "
-            }
-            (Lang::En, Tone::Human) => {
-                "Your proof is verified (4/5)! Enable continuous protection (gate) now to reach 5/5 (AssertLedger Label ★)? [y/N] "
-            }
-            (Lang::En, Tone::Dev) => {
-                "Proof verified (4/5). Enable blocking hook gate (--gate) to reach 5/5? [y/N] "
-            }
-        };
-        if prompt_yes_no(prompt, stdin, stdout) {
-            match plug_repository_with_gate(root, HarnessSelection::Auto, true, true) {
-                Ok(applied)
-                    if applied.status != "CONFLICT"
-                        && applied.gate
-                        && read_plug_gate_status(root) =>
-                {
-                    match lang {
-                        Lang::Fr => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} {}",
-                                style.bold_green("★"),
-                                style.bold_green(
-                                    "Projet labellise AssertLedger (5/5) ! Preuve verifiee et protection active pour tes prochains commits."
-                                )
-                            );
-                        }
-                        Lang::En => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} {}",
-                                style.bold_green("★"),
-                                style.bold_green(
-                                    "AssertLedger Labeled Repository (5/5)! Proof verified and continuous protection active."
-                                )
-                            );
-                        }
-                    }
-                }
-                Ok(applied) if applied.status != "CONFLICT" => {
-                    let skipped_git_hook = applied
-                        .actions
-                        .iter()
-                        .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
-                    match (lang, skipped_git_hook) {
-                        (Lang::Fr, true) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Le gate bloquant n'est pas encore actif car ton hook Git pre-push existant a ete conserve intact.",
-                                style.bold_yellow("[INFO]")
-                            );
-                            let _ = writeln!(
-                                stdout,
-                                "  {} Ajoute '{}' dans ton hook pre-push (ou configure un assistant IA avec hooks) pour activer la protection 5/5.",
-                                style.bold_cyan("→"),
-                                style.cyan("assertledger hook git --strict")
-                            );
-                        }
-                        (Lang::En, true) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Blocking gate is not active yet because your existing Git pre-push hook was kept untouched.",
-                                style.bold_yellow("[INFO]")
-                            );
-                            let _ = writeln!(
-                                stdout,
-                                "  {} Add '{}' to your pre-push hook (or configure an AI harness with hooks) to activate 5/5 protection.",
-                                style.bold_cyan("→"),
-                                style.cyan("assertledger hook git --strict")
-                            );
-                        }
-                        (Lang::Fr, false) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Le gate bloquant n'a pas pu etre active automatiquement (aucun hook gere par AssertLedger sur ce depot).",
-                                style.bold_yellow("[INFO]")
-                            );
-                        }
-                        (Lang::En, false) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Blocking gate could not be enabled automatically (no AssertLedger-managed hook is active on this repo).",
-                                style.bold_yellow("[INFO]")
-                            );
-                        }
-                    }
-                }
-                Ok(_) | Err(_) => {
-                    let msg = match lang {
-                        Lang::Fr => "Activation du gate ignoree (conflit detecte).",
-                        Lang::En => "Gate activation skipped (conflict detected).",
                     };
                     let _ = writeln!(stdout, "{} {}", style.bold_yellow("[INFO]"), msg);
                 }
@@ -3879,8 +4599,8 @@ mod tests {
         )
         .expect("test file");
 
-        // Run 1: First-run prompt chooses [1] French Human, declines install ("n")
-        let mut stdin1 = io::Cursor::new(b"1\nn\n".as_slice());
+        // Run 1: First-run prompt chooses [1] French Human, declines AI pass ("n") and setup ("n")
+        let mut stdin1 = io::Cursor::new(b"1\nn\nn\n".as_slice());
         let mut out1 = Vec::new();
         let mut err1 = Vec::new();
         let code1 = run_start_interactive(
@@ -3901,7 +4621,11 @@ mod tests {
         assert!(text1.contains("Points a renforcer"), "{text1}");
         assert!(text1.contains("tests/feature.test.ts"), "{text1}");
         assert!(
-            text1.contains("Tu veux que je m'installe sur ton repo"),
+            text1.contains("passe de couverture & validation avec ton assistant IA"),
+            "{text1}"
+        );
+        assert!(
+            text1.contains("Veux-tu installer AssertLedger sur ton repo"),
             "{text1}"
         );
         assert!(
@@ -3913,8 +4637,9 @@ mod tests {
         assert_eq!(saved.tone, Some(Tone::Human));
         assert_eq!(saved.lang, Some(Lang::Fr));
 
-        // Run 2: Preference is remembered (NO style prompt), user confirms install ("o")
-        let mut stdin2 = io::Cursor::new(b"o\n".as_slice());
+        // Run 2: Preference is remembered (NO style prompt); declines AI pass ("n"),
+        // accepts setup ("o"), and picks Codex + Antigravity ("1,3")
+        let mut stdin2 = io::Cursor::new(b"n\no\n1,3\n".as_slice());
         let mut out2 = Vec::new();
         let mut err2 = Vec::new();
         let code2 = run_start_interactive(
@@ -3933,7 +4658,14 @@ mod tests {
             !text2.contains("Choisis ton style"),
             "must not re-prompt style once saved: {text2}"
         );
-        assert!(text2.contains("[OK] Installe sur ton repo"), "{text2}");
+        assert!(
+            text2.contains("Voici exactement ce qui va etre configure"),
+            "{text2}"
+        );
+        assert!(
+            text2.contains("[OK] C'est configure sur ton repo"),
+            "{text2}"
+        );
         assert!(text2.contains("Note : 3/5 (60 %)"), "{text2}");
         assert!(
             repo.join(".mcp.json").is_file(),
@@ -3960,6 +4692,7 @@ mod tests {
             &UserPreferences {
                 tone: Some(Tone::Human),
                 lang: Some(Lang::Fr),
+                provider: None,
             },
         )
         .expect("save prefs");
@@ -4000,8 +4733,8 @@ mod tests {
         )
         .expect("write preuve.json");
 
-        // Run interactive start at 4/5 and confirm gate activation ("o")
-        let mut stdin = io::Cursor::new(b"o\n".as_slice());
+        // Run interactive start at 4/5: confirm maintaining label ("o") and pick Codex + Claude Code + Git ("1,2,6")
+        let mut stdin = io::Cursor::new(b"o\n1,2,6\n".as_slice());
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_start_interactive(
@@ -4017,12 +4750,25 @@ mod tests {
         assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("4/5"), "{text}");
-        assert!(text.contains("Ta preuve est validee (4/5)"), "{text}");
         assert!(
-            text.contains("Projet labellise AssertLedger (5/5)"),
+            text.contains("maintenir ce Label AssertLedger automatiquement"),
             "{text}"
         );
+        assert!(
+            text.contains("Voici exactement ce qui va etre configure"),
+            "{text}"
+        );
+        assert!(
+            text.contains("C'est configure ! Ton projet est labellise AssertLedger (5/5)"),
+            "{text}"
+        );
+        assert!(text.contains("Tu n'as plus rien a faire"), "{text}");
         assert!(read_plug_gate_status(&repo), "gate must now be enabled");
+        assert!(
+            fs::read_to_string(repo.join(".claude/settings.json"))
+                .unwrap()
+                .contains("assertledger hook claude-code --strict")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4043,6 +4789,7 @@ mod tests {
             &UserPreferences {
                 tone: Some(Tone::Human),
                 lang: Some(Lang::Fr),
+                provider: None,
             },
         )
         .expect("save prefs");
@@ -4083,7 +4830,8 @@ mod tests {
         )
         .expect("write preuve.json");
 
-        let mut stdin = io::Cursor::new(b"o\n".as_slice());
+        // Confirm maintaining label ("o") and pick Codex + Git ("1,6") — no Claude/Cursor hook
+        let mut stdin = io::Cursor::new(b"o\n1,6\n".as_slice());
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_start_interactive(
@@ -4099,7 +4847,7 @@ mod tests {
         assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
         let text = String::from_utf8_lossy(&out);
         assert!(
-            !text.contains("Projet labellise AssertLedger (5/5)"),
+            !text.contains("labellise AssertLedger (5/5)"),
             "must NOT claim 5/5 when custom pre-push hook prevented gate activation: {text}"
         );
         assert!(
@@ -4111,6 +4859,114 @@ mod tests {
             fs::read_to_string(repo.join(".git/hooks/pre-push")).unwrap(),
             custom_hook,
             "user-owned pre-push hook must remain untouched"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_wizard_subscription_provider_prompt_delta_and_no_prompt_flag() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-start-wizard-provider-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let prefs_dir = base.join("prefs");
+        fs::create_dir_all(repo.join(".git/hooks")).expect("mkdir .git/hooks");
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+        fs::create_dir_all(&prefs_dir).expect("mkdir prefs");
+        prefs::save_user_preferences_to_dir(
+            &prefs_dir,
+            &UserPreferences {
+                tone: Some(Tone::Human),
+                lang: Some(Lang::Fr),
+                provider: None,
+            },
+        )
+        .expect("save prefs");
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"wizard","scripts":{"test":"bun test"}}"#,
+        )
+        .expect("pkg");
+        fs::write(
+            repo.join("tests/check.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest.skip('wip', () => {});\n",
+        )
+        .expect("test");
+
+        // 1. --no-prompt must skip all wizard prompts even when interactive == true
+        let mut stdin_np = io::Cursor::new(b"o\n".as_slice());
+        let mut out_np = Vec::new();
+        let mut err_np = Vec::new();
+        let code_np = run_start_interactive(
+            &[".".to_string(), "--no-prompt".to_string()],
+            &repo,
+            false,
+            true,
+            Some(&prefs_dir),
+            &mut stdin_np,
+            &mut out_np,
+            &mut err_np,
+        );
+        assert_eq!(code_np, 0);
+        let text_np = String::from_utf8_lossy(&out_np);
+        assert!(
+            !text_np.contains("Quel fournisseur d'abonnement"),
+            "--no-prompt must not ask provider: {text_np}"
+        );
+
+        // 2. Full wizard: accept AI pass ("o"), pick [3] Antigravity, press Enter to recheck,
+        //    then accept setup ("o") and pick Codex + Antigravity + Cursor ("1,3,4")
+        let mut stdin = io::Cursor::new(b"o\n3\n\no\n1,3,4\n".as_slice());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_start_interactive(
+            &[".".to_string()],
+            &repo,
+            false,
+            true,
+            Some(&prefs_dir),
+            &mut stdin,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Quel fournisseur d'abonnement"), "{text}");
+        assert!(
+            text.contains("Prompt pret pour Antigravity (Google)"),
+            "{text}"
+        );
+        assert!(text.contains("Bilan avant / apres la passe"), "{text}");
+        assert!(text.contains("Sur quel(s) fournisseur(s)"), "{text}");
+        assert!(repo.join(".mcp.json").is_file());
+        assert!(repo.join(".cursor/mcp.json").is_file());
+        assert!(repo.join(".cursor/hooks.json").is_file());
+        assert_eq!(
+            prefs::load_user_preferences_from_dir(&prefs_dir)
+                .provider
+                .as_deref(),
+            Some("antigravity")
+        );
+
+        // 3. Multi-harness parser coverage
+        assert_eq!(
+            parse_harness_selection_input("1,2,3,6", &[Harness::Codex]),
+            vec![
+                Harness::Codex,
+                Harness::ClaudeCode,
+                Harness::Antigravity,
+                Harness::Git
+            ]
+        );
+        assert_eq!(
+            parse_harness_selection_input("tous", &[Harness::Codex]),
+            Harness::all().to_vec()
+        );
+        assert_eq!(
+            parse_harness_selection_input("", &[Harness::Antigravity]),
+            vec![Harness::Antigravity]
         );
 
         let _ = fs::remove_dir_all(&base);
