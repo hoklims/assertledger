@@ -57,6 +57,7 @@ use crate::units::cli_misc::{
     format_v8_json_parse_error, format_zod_issues_json_object_error,
     format_zod_pretty_object_error,
 };
+use crate::units::prefs;
 use crate::units::tty::{self, Style};
 use crate::units::usage::USAGE;
 
@@ -866,7 +867,7 @@ fn is_ci_env_value(val: Option<&str>) -> bool {
     })
 }
 
-fn is_ci_or_non_interactive_env() -> bool {
+pub(crate) fn is_ci_or_non_interactive_env() -> bool {
     const CI_VARS: &[&str] = &[
         "CI",
         "GITHUB_ACTIONS",
@@ -1091,10 +1092,9 @@ fn recover_operator_init_options(root: &Path) -> CliInitOptions {
     opts
 }
 
-pub(crate) fn check_existing_config_status(
+fn resolve_existing_config_init_options(
     root: &Path,
-    repo_display: &str,
-) -> Option<ExistingConfigStatus> {
+) -> Option<(CliInitOptions, Value, Vec<String>)> {
     if !root.join(INIT_CONFIG_FILE).is_file() {
         return None;
     }
@@ -1160,6 +1160,14 @@ pub(crate) fn check_existing_config_status(
         }
     }
 
+    Some((opts, result, diff))
+}
+
+pub(crate) fn check_existing_config_status(
+    root: &Path,
+    repo_display: &str,
+) -> Option<ExistingConfigStatus> {
+    let (opts, result, mut diff) = resolve_existing_config_init_options(root)?;
     let status = result.get("status").and_then(Value::as_str)?;
     if status == "UNCHANGED" {
         return Some(ExistingConfigStatus::UpToDate);
@@ -1186,6 +1194,23 @@ pub(crate) fn check_existing_config_status(
         });
     }
     None
+}
+
+/// Applies an atomic in-place update of `assertledger.config.json` and `assertledger.lock.json`,
+/// preserving recorded operator overrides (`--framework`, `--package-manager`, custom test command,
+/// adapter config). Returns `Ok(true)` when updated/unchanged, `Ok(false)` when update cannot proceed.
+pub(crate) fn apply_existing_config_update(root: &Path) -> Result<bool, String> {
+    let Some((mut opts, _, _)) = resolve_existing_config_init_options(root) else {
+        return Ok(false);
+    };
+    opts.dry_run = false;
+    opts.update = true;
+    opts.max_test_source_bytes = Some(MAX_INIT_TEST_SOURCE_BYTES);
+    let root_str = root.to_string_lossy().into_owned();
+    let mut diff = Vec::new();
+    let (updated, _) = initialize_repository_cli(&root_str, &opts, &mut diff)?;
+    let status = updated.get("status").and_then(Value::as_str).unwrap_or("");
+    Ok(matches!(status, "CREATED" | "UPDATED" | "UNCHANGED"))
 }
 
 fn is_init_package_manager(value: &str) -> bool {
@@ -4529,6 +4554,159 @@ fn handle_command(
     )
 }
 
+const CHECK_USAGE: &str = "\
+Usage: assertledger check [repository] [options]
+
+Prove that a regression test catches a real bug across 3 Git worlds:
+  1. FIXED CODE  (--after REF, default HEAD)   : your test must PASS
+  2. KNOWN BUG   (--before REF, default HEAD~1): your test must CATCH the bug
+  3. NEUTRAL     (--neutral REF)               : unrelated code must stay PASS
+
+Required options:
+  --test <path>                  Regression test file to qualify
+  --neutral <git-ref>            Neutral Git commit/ref unrelated to the bug
+  --neutral-reason <text>        Short explanation of why the neutral ref is unrelated
+
+Execution mode (choose one):
+  --dry-run                      Preview the 3-world plan without running any code
+  --container-image <img@sha256> Run inside an isolated container image (recommended)
+  --allow-unsafe-execution       Run locally (UNSANDBOXED) on reviewed code only
+
+Additional options:
+  --before <git-ref>             Buggy commit ref (defaults to HEAD~1)
+  --after <git-ref>              Fixed commit ref (defaults to HEAD)
+  --base-test <path>             Optional baseline test file (repeatable)
+  --out <relative-dir>           Directory inside the repo to save proof artifacts
+  --brief | --json               Compact summary or machine-readable JSON output
+  --lang <fr|en>                 Output language
+  -h, --help                     Show this help message
+
+Example (safe dry-run):
+  assertledger check . --before HEAD~1 --after HEAD --neutral HEAD~2 \\
+    --neutral-reason \"unrelated commit\" --test tests/fix.test.js --dry-run
+";
+
+const DOCTOR_USAGE: &str = "\
+Usage: assertledger doctor [repository] [options]
+
+Inspect static repository readiness without modifying files (or run controlled
+runtime probes with --runtime --allow-unsafe-execution).
+
+Options:
+  --framework <id>               Explicit test framework override
+  --package-manager <id>         Explicit package manager override (bun, npm, pnpm, yarn, ...)
+  --test-command-json <path>     Custom test command JSON file
+  --adapter-config <path>        Custom adapter configuration path
+  --exclude <name>               Additional directory/file name to exclude (repeatable)
+  --runtime                      Run controlled runtime runner probes
+  --allow-unsafe-execution       Authorize UNSANDBOXED local runtime probes (with --runtime)
+  --brief | --json               Compact summary or machine-readable JSON output
+  --lang <fr|en>                 Output language
+  -h, --help                     Show this help message
+";
+
+const INIT_USAGE: &str = "\
+Usage: assertledger init [repository] [options]
+
+Detect and write (or update) portable AssertLedger initialization files
+(assertledger.config.json and assertledger.lock.json).
+
+Options:
+  --dry-run                      Preview initialization without writing files
+  --update                       Atomically update existing config & lockfile in place
+  --framework <id>               Explicit test framework override
+  --package-manager <id>         Explicit package manager override
+  --test-command-json <path>     Custom test command JSON file
+  --adapter-config <path>        Custom adapter configuration path
+  --exclude <name>               Additional directory/file name to exclude (repeatable)
+  --json                         Emit machine-readable JSON output
+  -h, --help                     Show this help message
+";
+
+const DEMO_USAGE: &str = "\
+Usage: assertledger demo --allow-unsafe-execution [options]
+
+Run the built-in 3-world fixture in a disposable temporary workspace (UNSANDBOXED)
+to see how AssertLedger separates a strong regression test from a weak one.
+
+Options:
+  --allow-unsafe-execution       Explicitly authorize local fixture execution
+  --report-html <path>           Write an interactive Proof Explorer HTML report
+  --brief | --json               Compact summary or machine-readable JSON output
+  --lang <fr|en>                 Output language
+  -h, --help                     Show this help message
+";
+
+const VERIFY_USAGE: &str = "\
+Usage: assertledger verify [request.json|-] [options]
+
+Execute a v2-v5 verification campaign and emit a cryptographically sealed
+evidence manifest.
+
+Options:
+  --container-runtime <json>     Container runtime argv JSON
+  --container-transport <mode>   Container transport mode
+  --allow-unsafe-execution       Authorize UNSANDBOXED trusted-local execution
+  --allow-windows-native-execution
+                                 Authorize declared Windows-native execution
+  --report-html <path>           Write an interactive Proof Explorer HTML report
+  --brief | --json               Compact summary or machine-readable JSON output
+  --lang <fr|en>                 Output language
+  -h, --help                     Show this help message
+";
+
+fn is_subcommand_help_request(argv: &[String]) -> bool {
+    let mut index = 1;
+    while index < argv.len() {
+        let arg = argv[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if matches!(
+            arg,
+            "--before"
+                | "--after"
+                | "--neutral"
+                | "--neutral-reason"
+                | "--test"
+                | "--base-test"
+                | "--out"
+                | "--container-image"
+                | "--container-runtime"
+                | "--container-transport"
+                | "--framework"
+                | "--package-manager"
+                | "--test-command-json"
+                | "--adapter-config"
+                | "--exclude"
+                | "--lang"
+                | "--client"
+                | "--report-html"
+                | "--verification-request"
+                | "--env"
+        ) {
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
+fn subcommand_help_text(command: &str) -> &'static str {
+    match command {
+        "check" => CHECK_USAGE,
+        "doctor" => DOCTOR_USAGE,
+        "init" => INIT_USAGE,
+        "demo" => DEMO_USAGE,
+        "verify" => VERIFY_USAGE,
+        _ => USAGE,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_command_with_tty(
     command: &str,
@@ -4540,6 +4718,11 @@ fn handle_command_with_tty(
     is_tty: bool,
     use_color: bool,
 ) -> Option<ExitCode> {
+    if is_subcommand_help_request(argv) {
+        let _ = stdout.write_all(subcommand_help_text(command).as_bytes());
+        return Some(ExitCode::SUCCESS);
+    }
+
     let has_flag = |name: &str| argv.iter().any(|a| a == name);
     let positional = positional_arguments(argv, &[]);
 
@@ -4606,7 +4789,8 @@ fn handle_command_with_tty(
             let allow_unsafe = seen_flags.contains("--allow-unsafe-execution");
             let brief_mode = seen_flags.contains("--brief");
             let json_mode = seen_flags.contains("--json");
-            let lang = brief::resolve_lang(explicit_lang);
+            let saved_prefs = prefs::load_user_preferences_for_session(is_tty);
+            let lang = prefs::resolve_lang_with_prefs(explicit_lang, saved_prefs.lang);
             let exclude = repeated_flag_values(argv, "--exclude");
             if usage_error || (brief_mode && json_mode) {
                 let _ = stderr.write_all(USAGE.as_bytes());
@@ -4948,7 +5132,8 @@ fn handle_command_with_tty(
             if brief_mode && json_mode {
                 invalid_args = true;
             }
-            let lang = brief::resolve_lang(explicit_lang);
+            let saved_prefs = prefs::load_user_preferences_for_session(is_tty);
+            let lang = prefs::resolve_lang_with_prefs(explicit_lang, saved_prefs.lang);
             if invalid_args {
                 if has_flag("--json") {
                     let _ = write_json_value(

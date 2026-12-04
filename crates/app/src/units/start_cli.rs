@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -29,13 +29,15 @@ use engine_rs::plug::{
     HarnessSelection, PlugResult, plug_repository_with_gate, read_plug_gate_status,
 };
 use engine_rs::scan::{
-    LanguageStat, RepositoryScanOptions, SkippedEntry, inspect_repository_universal,
+    LanguageStat, RepositoryScanOptions, SkippedEntry, TestHygieneSummary,
+    inspect_repository_universal,
 };
 use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
 use crate::units::engine_cli::{self, ExistingConfigStatus};
+use crate::units::prefs::{self, Tone, UserPreferences};
 use crate::units::tty::{self, Style};
 use crate::units::view_cli;
 
@@ -67,7 +69,8 @@ Options:
   --open                      Open the Simple View Proof Explorer in the default browser
   --out <file.html>           Write the Simple View Proof Explorer HTML report to this path
   --json                      Emit pure machine-readable JSON output (no ANSI colors)
-  --lang <fr|en>              Output language (defaults to ASSERTLEDGER_LANG / LC_ALL / LANG)
+  --tone <human|dev>          Output style: human (plain language) or dev (technical dashboard)
+  --lang <fr|en>              Output language (defaults to saved preference / ASSERTLEDGER_LANG / LANG)
   -h, --help                  Show this help message
 ";
 
@@ -80,6 +83,7 @@ struct StartOptions {
     open: bool,
     out_path: Option<PathBuf>,
     json: bool,
+    tone: Option<Tone>,
     lang: Option<Lang>,
     help: bool,
 }
@@ -131,6 +135,26 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, String> {
                     return Err("Missing value for --out".to_string());
                 }
                 opts.out_path = Some(PathBuf::from(val));
+                idx += 1;
+            }
+            "--tone" => {
+                if opts.tone.is_some() {
+                    return Err("Duplicate --tone flag".to_string());
+                }
+                let Some(val) = args.get(idx + 1) else {
+                    return Err("Missing value for --tone".to_string());
+                };
+                if val.starts_with('-') {
+                    return Err(format!("Invalid value for --tone: '{val}'"));
+                }
+                opts.tone = Some(prefs::parse_tone(val)?);
+                idx += 2;
+            }
+            other if other.starts_with("--tone=") => {
+                if opts.tone.is_some() {
+                    return Err("Duplicate --tone flag".to_string());
+                }
+                opts.tone = Some(prefs::parse_tone(&other["--tone=".len()..])?);
                 idx += 1;
             }
             "--lang" => {
@@ -905,19 +929,249 @@ fn render_three_worlds_matrix(manifest: &Value, lang: Lang, style: Style) -> Vec
     lines
 }
 
-pub fn run_start_with_io(
-    args: &[String],
-    cwd: &Path,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> i32 {
-    run_start_with_style(args, cwd, tty::color_enabled(), stdout, stderr)
+fn read_bounded_line(stdin: &mut impl BufRead) -> Option<String> {
+    let mut raw = String::new();
+    match stdin.take(256).read_line(&mut raw) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(raw.trim().to_string()),
+    }
 }
 
+fn prompt_yes_no(prompt: &str, stdin: &mut impl BufRead, stdout: &mut impl Write) -> bool {
+    let _ = write!(stdout, "{prompt}");
+    let _ = stdout.flush();
+    let Some(answer) = read_bounded_line(stdin) else {
+        return false;
+    };
+    matches!(
+        answer.to_ascii_lowercase().as_str(),
+        "o" | "oui" | "y" | "yes"
+    )
+}
+
+fn prompt_initial_preferences(
+    explicit_lang: Option<Lang>,
+    saved_lang: Option<Lang>,
+    prefs_dir_override: Option<&Path>,
+    style: Style,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> (Tone, Lang) {
+    let has_lang_hint = explicit_lang.is_some()
+        || saved_lang.is_some()
+        || std::env::var("ASSERTLEDGER_LANG")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+
+    let (tone, lang, got_input) = if !has_lang_hint {
+        let _ = writeln!(
+            stdout,
+            "{}",
+            style.bold(
+                "Bienvenue dans AssertLedger ! Choisis ton style d'affichage (memorise pour la suite) :"
+            )
+        );
+        let _ = writeln!(
+            stdout,
+            "  {} Francais — Langage humain {}",
+            style.bold_cyan("[1]"),
+            style.dim("(recommande)")
+        );
+        let _ = writeln!(stdout, "  {} English  — Human-friendly", style.cyan("[2]"));
+        let _ = writeln!(
+            stdout,
+            "  {} Francais — Mode developpeur",
+            style.cyan("[3]")
+        );
+        let _ = writeln!(stdout, "  {} English  — Developer mode", style.cyan("[4]"));
+        let _ = write!(stdout, "Ton choix [1] : ");
+        let _ = stdout.flush();
+
+        match read_bounded_line(stdin) {
+            None => (Tone::Human, brief::resolve_lang(None), false),
+            Some(ans) => match ans.to_ascii_lowercase().as_str() {
+                "" | "1" | "fr" | "humain" => (Tone::Human, Lang::Fr, true),
+                "2" | "en" | "human" => (Tone::Human, Lang::En, true),
+                "3" => (Tone::Dev, Lang::Fr, true),
+                "4" | "dev" => (Tone::Dev, Lang::En, true),
+                _ => (Tone::Human, Lang::Fr, true),
+            },
+        }
+    } else {
+        let lang = prefs::resolve_lang_with_prefs(explicit_lang, saved_lang);
+        match lang {
+            Lang::Fr => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    style.bold(
+                        "Bienvenue dans AssertLedger ! Quel style d'affichage preferes-tu ? (memorise pour la suite)"
+                    )
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Langage humain {}",
+                    style.bold_cyan("[1]"),
+                    style.dim("(recommande)")
+                );
+                let _ = writeln!(stdout, "  {} Mode developpeur", style.cyan("[2]"));
+                let _ = write!(stdout, "Ton choix [1] : ");
+            }
+            Lang::En => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    style.bold(
+                        "Welcome to AssertLedger! Which output style do you prefer? (saved for next runs)"
+                    )
+                );
+                let _ = writeln!(
+                    stdout,
+                    "  {} Human-friendly {}",
+                    style.bold_cyan("[1]"),
+                    style.dim("(recommended)")
+                );
+                let _ = writeln!(stdout, "  {} Developer mode", style.cyan("[2]"));
+                let _ = write!(stdout, "Your choice [1]: ");
+            }
+        }
+        let _ = stdout.flush();
+        match read_bounded_line(stdin) {
+            None => (Tone::Human, lang, false),
+            Some(ans) => match ans.to_ascii_lowercase().as_str() {
+                "2" | "dev" | "developer" | "developpeur" => (Tone::Dev, lang, true),
+                _ => (Tone::Human, lang, true),
+            },
+        }
+    };
+
+    if got_input {
+        let new_prefs = UserPreferences {
+            tone: Some(tone),
+            lang: Some(lang),
+        };
+        let save_res = match prefs_dir_override {
+            Some(dir) => prefs::save_user_preferences_to_dir(dir, &new_prefs),
+            None => prefs::save_user_preferences(&new_prefs),
+        };
+        if save_res.is_ok() {
+            let note = match lang {
+                Lang::Fr => {
+                    "✓ Style memorise (modifiable a tout moment avec --tone human|dev et --lang fr|en)."
+                }
+                Lang::En => {
+                    "✓ Preference saved (change anytime with --tone human|dev and --lang fr|en)."
+                }
+            };
+            let _ = writeln!(stdout, "{}", style.dim(note));
+            let _ = writeln!(stdout);
+        }
+    }
+
+    (tone, lang)
+}
+
+fn format_hygiene_breakdown(hygiene: &TestHygieneSummary, lang: Lang) -> String {
+    let mut parts = Vec::new();
+    match lang {
+        Lang::Fr => {
+            if hygiene.skipped_tests > 0 {
+                parts.push(format!("{} test(s) desactive(s)", hygiene.skipped_tests));
+            }
+            if hygiene.trivial_assertions > 0 {
+                parts.push(format!(
+                    "{} verification(s) triviale(s)",
+                    hygiene.trivial_assertions
+                ));
+            }
+            if hygiene.empty_test_files > 0 {
+                parts.push(format!(
+                    "{} fichier(s) de test sans assertion",
+                    hygiene.empty_test_files
+                ));
+            }
+        }
+        Lang::En => {
+            if hygiene.skipped_tests > 0 {
+                parts.push(format!("{} skipped test(s)", hygiene.skipped_tests));
+            }
+            if hygiene.trivial_assertions > 0 {
+                parts.push(format!(
+                    "{} trivial assertion(s)",
+                    hygiene.trivial_assertions
+                ));
+            }
+            if hygiene.empty_test_files > 0 {
+                parts.push(format!(
+                    "{} assertion-less test file(s)",
+                    hygiene.empty_test_files
+                ));
+            }
+        }
+    }
+    parts.join(", ")
+}
+
+fn build_ai_assistant_prompt(hygiene: &TestHygieneSummary, lang: Lang) -> String {
+    let example_hint = hygiene
+        .sample_findings
+        .first()
+        .map(|f| format!("{}:{}", f.path, f.line));
+    match (lang, hygiene.total_findings() > 0, example_hint) {
+        (Lang::Fr, true, Some(loc)) => format!(
+            "\"Fais une passe qualite sur mes tests avec AssertLedger : corrige les tests desactives ou trop faibles reperes (ex. {loc}) et genere une preuve verifiee.\""
+        ),
+        (Lang::Fr, true, None) => {
+            "\"Fais une passe qualite sur mes tests avec AssertLedger : corrige les tests desactives ou trop faibles reperes et genere une preuve verifiee.\""
+                .to_string()
+        }
+        (Lang::Fr, false, _) => {
+            "\"Renforce mes tests avec AssertLedger et genere une preuve verifiee sur mon dernier correctif.\""
+                .to_string()
+        }
+        (Lang::En, true, Some(loc)) => format!(
+            "\"Run a test quality pass with AssertLedger: fix the skipped or weak tests spotted (e.g. {loc}) and generate a verified proof.\""
+        ),
+        (Lang::En, true, None) => {
+            "\"Run a test quality pass with AssertLedger: fix the skipped or weak tests spotted and generate a verified proof.\""
+                .to_string()
+        }
+        (Lang::En, false, _) => {
+            "\"Strengthen my tests with AssertLedger and generate a verified proof for my latest bug fix.\""
+                .to_string()
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn run_start_with_style(
     args: &[String],
     cwd: &Path,
     color: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> i32 {
+    let mut empty_stdin = io::Cursor::new(&[][..]);
+    run_start_interactive(
+        args,
+        cwd,
+        color,
+        false,
+        None,
+        &mut empty_stdin,
+        stdout,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_start_interactive(
+    args: &[String],
+    cwd: &Path,
+    color: bool,
+    interactive: bool,
+    prefs_dir_override: Option<&Path>,
+    stdin: &mut impl BufRead,
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> i32 {
@@ -941,7 +1195,37 @@ pub fn run_start_with_style(
         return 64;
     }
 
-    let lang = brief::resolve_lang(opts.lang);
+    let saved_prefs = match prefs_dir_override {
+        Some(dir) => prefs::load_user_preferences_from_dir(dir),
+        None => prefs::load_user_preferences_for_session(interactive),
+    };
+    let env_tone = prefs::env_tone();
+    let style = Style::new(color);
+
+    let (tone, lang) = if !opts.json
+        && interactive
+        && opts.tone.is_none()
+        && env_tone.is_none()
+        && saved_prefs.tone.is_none()
+    {
+        prompt_initial_preferences(
+            opts.lang,
+            saved_prefs.lang,
+            prefs_dir_override,
+            style,
+            stdin,
+            stdout,
+        )
+    } else {
+        let resolved_lang = prefs::resolve_lang_with_prefs(opts.lang, saved_prefs.lang);
+        let resolved_tone = opts
+            .tone
+            .or(env_tone)
+            .or(saved_prefs.tone)
+            .unwrap_or(Tone::Dev);
+        (resolved_tone, resolved_lang)
+    };
+
     let repo_display = opts
         .repository
         .as_ref()
@@ -992,6 +1276,7 @@ pub fn run_start_with_style(
         skipped_noisy_dirs,
         truncated,
         scan_elapsed_ms,
+        test_hygiene,
         inspection_error,
     ) = match scan_res {
         Ok(rep) => (
@@ -1008,6 +1293,7 @@ pub fn run_start_with_style(
             rep.skipped_noisy_dirs,
             rep.truncated,
             rep.elapsed_ms,
+            rep.test_hygiene,
             None,
         ),
         Err(err) => (
@@ -1024,6 +1310,7 @@ pub fn run_start_with_style(
             Vec::new(),
             false,
             0,
+            TestHygieneSummary::default(),
             Some(err),
         ),
     };
@@ -1189,6 +1476,7 @@ pub fn run_start_with_style(
         let payload = json!({
             "schemaVersion": "1.0.0",
             "version": version_rs::ASSERTLEDGER_VERSION,
+            "tone": tone.as_str(),
             "repository": root.to_string_lossy(),
             "maturity": {
                 "score": maturity.score,
@@ -1219,6 +1507,7 @@ pub fn run_start_with_style(
                 "skippedNoisyDirs": skipped_noisy_dirs,
                 "truncated": truncated,
                 "scanElapsedMs": scan_elapsed_ms,
+                "testHygiene": test_hygiene,
                 "campaignFile": campaign_file.as_ref().map(|c| c.rel_path.as_str()),
                 "gateEnabled": gate_enabled,
                 "localConfigStatus": local_config_status,
@@ -1237,33 +1526,81 @@ pub fn run_start_with_style(
             serde_json::to_string(&payload).unwrap_or_default()
         );
     } else {
-        let style = Style::new(color);
-        render_guided_human(
-            stdout,
-            lang,
-            style,
-            &root,
-            &repo_display,
-            file_count,
-            source_file_count,
-            test_file_count,
-            &languages,
-            &frameworks,
-            has_git,
-            &skipped_symlinks,
-            &unreadable_paths,
-            truncated,
-            campaign_file.as_ref(),
-            existing_config_status.as_ref(),
-            inspection_error.as_deref(),
-            &maturity,
-            &plug_res,
-            &proof_res,
-            report_path.as_deref(),
-            browser_opened,
-            report_error.as_deref(),
-            &recommended,
-        );
+        match tone {
+            Tone::Human => render_guided_human_friendly(
+                stdout,
+                lang,
+                style,
+                &root,
+                &repo_display,
+                file_count,
+                source_file_count,
+                test_file_count,
+                &languages,
+                &frameworks,
+                has_git,
+                &skipped_symlinks,
+                &unreadable_paths,
+                truncated,
+                &test_hygiene,
+                campaign_file.as_ref(),
+                existing_config_status.as_ref(),
+                inspection_error.as_deref(),
+                &maturity,
+                &plug_res,
+                &proof_res,
+                report_path.as_deref(),
+                browser_opened,
+                report_error.as_deref(),
+                &recommended,
+            ),
+            Tone::Dev => render_guided_human(
+                stdout,
+                lang,
+                style,
+                &root,
+                &repo_display,
+                file_count,
+                source_file_count,
+                test_file_count,
+                &languages,
+                &frameworks,
+                has_git,
+                &skipped_symlinks,
+                &unreadable_paths,
+                truncated,
+                &test_hygiene,
+                campaign_file.as_ref(),
+                existing_config_status.as_ref(),
+                inspection_error.as_deref(),
+                &maturity,
+                &plug_res,
+                &proof_res,
+                report_path.as_deref(),
+                browser_opened,
+                report_error.as_deref(),
+                &recommended,
+            ),
+        }
+
+        if interactive && inspection_error.is_none() && plug_res.status != "CONFLICT" {
+            run_interactive_progression(
+                &root,
+                lang,
+                tone,
+                style,
+                opts.write,
+                opts.gate,
+                effective_gate_request,
+                existing_config_status.as_ref(),
+                &test_hygiene,
+                &plug_res,
+                pending_plug,
+                &maturity,
+                stdin,
+                stdout,
+            );
+        }
     }
 
     if inspection_error.is_some() || has_conflict || proof_failed || report_error.is_some() {
@@ -1329,6 +1666,7 @@ fn render_guided_human(
     skipped_symlinks: &[String],
     unreadable_paths: &[SkippedEntry],
     truncated: bool,
+    test_hygiene: &TestHygieneSummary,
     campaign_file: Option<&DiscoveredCampaign>,
     existing_config_status: Option<&ExistingConfigStatus>,
     inspection_error: Option<&str>,
@@ -1411,6 +1749,21 @@ fn render_guided_human(
                     format_list(frameworks, "aucun detecte"),
                     style.dim(&detail)
                 );
+                if test_hygiene.total_findings() > 0 {
+                    let breakdown = format_hygiene_breakdown(test_hygiene, lang);
+                    let sample = test_hygiene
+                        .sample_findings
+                        .first()
+                        .map(|f| format!(" (ex. {}:{})", f.path, f.line))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_yellow("!"),
+                        "Hygiene des tests",
+                        style.yellow(&format!("{breakdown}{sample}"))
+                    );
+                }
                 if let Some((total, preview)) =
                     format_skipped_preview(skipped_symlinks, unreadable_paths)
                 {
@@ -1784,6 +2137,21 @@ fn render_guided_human(
                     format_list(frameworks, "none detected"),
                     style.dim(&detail)
                 );
+                if test_hygiene.total_findings() > 0 {
+                    let breakdown = format_hygiene_breakdown(test_hygiene, lang);
+                    let sample = test_hygiene
+                        .sample_findings
+                        .first()
+                        .map(|f| format!(" (e.g. {}:{})", f.path, f.line))
+                        .unwrap_or_default();
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_yellow("!"),
+                        "Test hygiene",
+                        style.yellow(&format!("{breakdown}{sample}"))
+                    );
+                }
                 if let Some((total, preview)) =
                     format_skipped_preview(skipped_symlinks, unreadable_paths)
                 {
@@ -2098,11 +2466,1160 @@ fn render_guided_human(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_guided_human_friendly(
+    out: &mut impl Write,
+    lang: Lang,
+    style: Style,
+    root: &Path,
+    repo_display: &str,
+    file_count: u64,
+    source_file_count: u64,
+    test_file_count: u64,
+    languages: &[LanguageStat],
+    frameworks: &[String],
+    has_git: bool,
+    skipped_symlinks: &[String],
+    unreadable_paths: &[SkippedEntry],
+    truncated: bool,
+    test_hygiene: &TestHygieneSummary,
+    campaign_file: Option<&DiscoveredCampaign>,
+    existing_config_status: Option<&ExistingConfigStatus>,
+    inspection_error: Option<&str>,
+    maturity: &MaturityAssessment,
+    plug: &PlugResult,
+    proof: &ProofStepResult,
+    report_path: Option<&Path>,
+    browser_opened: bool,
+    report_error: Option<&str>,
+    recommended: &[RecommendedAction],
+) {
+    let pending = count_pending_plug_changes(plug);
+    let repo_arg = format_repo_arg(repo_display);
+    let project_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repository");
+    let title = format!("AssertLedger {}", version_rs::ASSERTLEDGER_VERSION);
+    let bar = style.progress_bar(maturity.score, maturity.max_score, 10);
+    let ai_prompt = build_ai_assistant_prompt(test_hygiene, lang);
+
+    match lang {
+        Lang::Fr => {
+            let status_line = if maturity.has_valid_proof && maturity.gate_enabled {
+                format!(
+                    "Protection          {}",
+                    style.bold_green("★ Projet labellise AssertLedger (gate actif)")
+                )
+            } else if maturity.gate_enabled {
+                format!(
+                    "Protection          {}",
+                    style.bold_green("Protection continue active (gate)")
+                )
+            } else if maturity.is_plugged {
+                format!(
+                    "Protection          {}",
+                    style.yellow("Surveillance douce (non bloquante)")
+                )
+            } else {
+                format!("Protection          {}", style.dim("Pas encore installee"))
+            };
+            let score_line = format!(
+                "Label AssertLedger  {bar}  {}  {}",
+                style.bold(&format!("{}/{}", maturity.score, maturity.max_score)),
+                style.dim(&format!("({} %)", maturity.percent))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                style.panel_box(&title, project_name, &[score_line, status_line], 68)
+            );
+            let _ = writeln!(out);
+
+            // [1/3] Bilan de ton projet
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[1/3]"),
+                style.bold("Bilan de ton projet")
+            );
+            if let Some(err) = inspection_error {
+                let readable = brief::translate_reason_code(err, lang);
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    style.bold_red("✗"),
+                    style.red(&format!("Je n'ai pas pu lire ce dossier : {readable}"))
+                );
+            } else {
+                let lang_prefix = format_top_languages(languages);
+                let trunc_note = if truncated { "+" } else { "" };
+                let detail = if lang_prefix.is_empty() {
+                    format!(
+                        "({test_file_count} fichiers de test sur {file_count}{trunc_note} fichiers, {source_file_count} code)"
+                    )
+                } else {
+                    format!(
+                        "({lang_prefix} · {test_file_count} tests sur {file_count}{trunc_note} fichiers)"
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    check_mark(maturity.has_framework, style),
+                    "Tes tests",
+                    format_list(frameworks, "aucun outil de test detecte"),
+                    style.dim(&detail)
+                );
+
+                let hygiene_plus = if test_hygiene.budget_reached { "+" } else { "" };
+                if test_hygiene.total_findings() > 0 {
+                    let breakdown = format_hygiene_breakdown(test_hygiene, lang);
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {} {}",
+                        style.bold_yellow("!"),
+                        "Points a renforcer",
+                        style.yellow(&breakdown),
+                        style.dim(&format!(
+                            "({}{hygiene_plus} fichiers inspectes)",
+                            test_hygiene.scanned_test_files
+                        ))
+                    );
+                    for finding in test_hygiene.sample_findings.iter().take(3) {
+                        let _ = writeln!(
+                            out,
+                            "      {} {}:{} — {}",
+                            style.dim("·"),
+                            finding.path,
+                            finding.line,
+                            style.dim(&finding.snippet)
+                        );
+                    }
+                } else if test_hygiene.scanned_test_files > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_green("✓"),
+                        "Hygiene des tests",
+                        style.dim(&format!(
+                            "aucun test desactive ni verification triviale repere ({}{hygiene_plus} fichiers inspectes)",
+                            test_hygiene.scanned_test_files
+                        ))
+                    );
+                }
+
+                if let Some((total, preview)) =
+                    format_skipped_preview(skipped_symlinks, unreadable_paths)
+                {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_yellow("!"),
+                        "Elements ignores",
+                        style.yellow(&format!("{total} entree(s) : {preview}"))
+                    );
+                }
+            }
+
+            if inspection_error.is_some() {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "Assistants IA",
+                    style.red("installation mise en pause tant que la lecture echoue")
+                );
+            } else if plug.status == "CONFLICT" {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "Assistants IA",
+                    style.red(&format!(
+                        "conflit sur {} (rien n'a ete ecrase)",
+                        plug.conflicts.join(", ")
+                    ))
+                );
+            } else if plug.mode == "write" {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "Assistants IA",
+                    format_list(&plug.harnesses, "skill universel"),
+                    style.dim(&format!(
+                        "(installe : {} fichiers, reversible via 'assertledger unplug {repo_arg} --write')",
+                        plug.actions.len()
+                    ))
+                );
+            } else if pending == 0 {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "Assistants IA",
+                    format_list(&plug.harnesses, "skill universel"),
+                    style.dim(&format!(
+                        "(deja installe : {} fichiers)",
+                        plug.actions.len()
+                    ))
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    style.dim("○"),
+                    "Assistants IA",
+                    format_list(&plug.harnesses, "skill universel"),
+                    style.yellow(&format!("(pret a installer : {pending} fichier(s))"))
+                );
+            }
+
+            if plug
+                .actions
+                .iter()
+                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
+            {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Ton hook Git",
+                    style.yellow("deja present et laisse intact (rien d'ecrase)")
+                );
+            }
+
+            if let Some(ExistingConfigStatus::Outdated {
+                reason_code, diff, ..
+            }) = existing_config_status
+            {
+                let target_file = if reason_code == "CONFIG_CONFLICT" {
+                    "assertledger.config.json"
+                } else {
+                    "assertledger.lock.json"
+                };
+                let preview = diff.first().map(|d| format!(" ({d})")).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Configuration locale",
+                    style.yellow(&format!("{target_file} n'est plus a jour{preview}"))
+                );
+            }
+
+            let proof_label = match proof {
+                ProofStepResult::ReplayedExisting {
+                    label,
+                    valid: true,
+                    decision_verified: true,
+                    ..
+                } => format!("{label} {}", style.bold_green("(verifiee et intacte)")),
+                ProofStepResult::ReplayedExisting { label, .. } => {
+                    format!(
+                        "{label} {}",
+                        style.bold_red("(preuve invalide ou modifiee)")
+                    )
+                }
+                ProofStepResult::RanFixtureDemo { valid: true, .. } => {
+                    style.bold_green("demo validee (exemple integre execute en local)")
+                }
+                ProofStepResult::RanFixtureDemo { valid: false, .. } => {
+                    style.bold_red("demo echouee")
+                }
+                ProofStepResult::OptInNeeded => {
+                    style.yellow("pas encore de preuve validee sur ce projet")
+                }
+                ProofStepResult::Error(err) => style.bold_red(err),
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.has_valid_proof, style),
+                "Preuve du projet",
+                proof_label
+            );
+
+            let gate_detail = if maturity.gate_enabled {
+                style.bold_green("active (verifie tes prochains commits)")
+            } else {
+                style.dim("desactivee (s'active apres ta preuve pour passer a 5/5)")
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.gate_enabled, style),
+                "Protection continue",
+                gate_detail
+            );
+            let _ = writeln!(out);
+
+            // [2/3] Objectif 5/5 — Label AssertLedger
+            match proof {
+                ProofStepResult::ReplayedExisting {
+                    label,
+                    valid,
+                    manifest,
+                    brief_summary,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Resultat de ta preuve (3 mondes)"),
+                        style.dim(&format!("({label})"))
+                    );
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                        if *valid {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_green("✓"),
+                                style.green("Preuve intacte — aucune modification detectee")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_red("✗"),
+                                style.red("Preuve invalide ou alteree")
+                            );
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
+                    }
+                }
+                ProofStepResult::RanFixtureDemo {
+                    manifest,
+                    brief_summary,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Demo des 3 mondes"),
+                        style.yellow("(exemple integre execute en local — UNSANDBOXED)")
+                    );
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  {} Dans ton assistant IA pour prouver TON projet : {}",
+                        style.bold_cyan("→"),
+                        style.dim(&ai_prompt)
+                    );
+                }
+                ProofStepResult::OptInNeeded => {
+                    let _ = writeln!(
+                        out,
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Objectif 5/5 — Label AssertLedger")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} Inspection en lecture seule : aucun code n'est execute sans ton accord.",
+                        style.dim("·")
+                    );
+                    if test_hygiene.total_findings() > 0 {
+                        let _ = writeln!(
+                            out,
+                            "  {} J'ai repere {} point(s) concret(s) a renforcer dans tes tests.",
+                            style.bold_yellow("→"),
+                            test_hygiene.total_findings()
+                        );
+                    } else if let Some(camp) = campaign_file {
+                        let _ = writeln!(
+                            out,
+                            "  {} Une campagne de verification est deja prete : {}",
+                            style.bold_cyan("→"),
+                            style.bold(&camp.rel_path)
+                        );
+                    } else if has_git {
+                        let _ = writeln!(
+                            out,
+                            "  {} Ton depot Git est pret : ton assistant IA peut prouver tes tests en 1 passe.",
+                            style.bold_cyan("→")
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  {} Phrase prete a coller dans ton assistant IA :",
+                        style.bold_cyan("→")
+                    );
+                    let _ = writeln!(out, "      {}", style.cyan(&ai_prompt));
+                    let _ = writeln!(
+                        out,
+                        "  {} Une fois ta preuve validee (4/5), active le gate → {}",
+                        style.dim("·"),
+                        style.bold_green("★ 5/5 Projet labellise AssertLedger")
+                    );
+                }
+                ProofStepResult::Error(err) => {
+                    let _ = writeln!(
+                        out,
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Verification du projet")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(&format!("Impossible de lire la preuve : {err}"))
+                    );
+                }
+            }
+
+            if let Some(path) = report_path {
+                let opened_note = if browser_opened {
+                    " (ouvert dans ton navigateur)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "  {} Rapport Vue Simple : {}{}",
+                    style.bold_green("✓"),
+                    path.display(),
+                    opened_note
+                );
+            }
+            if let Some(err) = report_error {
+                let _ = writeln!(out, "  {} Rapport visuel : {err}", style.yellow("!"));
+            }
+
+            // [3/3] Prochaine etape
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[3/3]"),
+                style.bold("Prochaine etape")
+            );
+            if recommended.is_empty() {
+                if maturity.has_valid_proof && maturity.gate_enabled && inspection_error.is_none() {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_green("★"),
+                        style.bold_green(
+                            "Bravo ! Ton projet est labellise AssertLedger (5/5) : preuves verifiees et protection active."
+                        )
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(
+                            "Corrige le probleme signale ci-dessus puis relance 'assertledger start'."
+                        )
+                    );
+                }
+            } else {
+                for act in recommended {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<34} {}",
+                        style.bold_cyan("→"),
+                        act.label_fr,
+                        style.cyan(&act.command)
+                    );
+                }
+            }
+        }
+        Lang::En => {
+            let status_line = if maturity.has_valid_proof && maturity.gate_enabled {
+                format!(
+                    "Protection          {}",
+                    style.bold_green("★ AssertLedger Labeled (gate active)")
+                )
+            } else if maturity.gate_enabled {
+                format!(
+                    "Protection          {}",
+                    style.bold_green("Continuous protection active (gate)")
+                )
+            } else if maturity.is_plugged {
+                format!(
+                    "Protection          {}",
+                    style.yellow("Gentle check (non-blocking)")
+                )
+            } else {
+                format!("Protection          {}", style.dim("Not installed yet"))
+            };
+            let score_line = format!(
+                "AssertLedger Label  {bar}  {}  {}",
+                style.bold(&format!("{}/{}", maturity.score, maturity.max_score)),
+                style.dim(&format!("({}%)", maturity.percent))
+            );
+            let _ = writeln!(
+                out,
+                "{}",
+                style.panel_box(&title, project_name, &[score_line, status_line], 68)
+            );
+            let _ = writeln!(out);
+
+            // [1/3] Project checkup
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[1/3]"),
+                style.bold("Project checkup")
+            );
+            if let Some(err) = inspection_error {
+                let readable = brief::translate_reason_code(err, lang);
+                let _ = writeln!(
+                    out,
+                    "  {} {}",
+                    style.bold_red("✗"),
+                    style.red(&format!("Could not inspect this folder: {readable}"))
+                );
+            } else {
+                let lang_prefix = format_top_languages(languages);
+                let trunc_note = if truncated { "+" } else { "" };
+                let detail = if lang_prefix.is_empty() {
+                    format!(
+                        "({test_file_count} test files out of {file_count}{trunc_note} files, {source_file_count} source)"
+                    )
+                } else {
+                    format!(
+                        "({lang_prefix} · {test_file_count} tests out of {file_count}{trunc_note} files)"
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    check_mark(maturity.has_framework, style),
+                    "Your tests",
+                    format_list(frameworks, "no test runner detected"),
+                    style.dim(&detail)
+                );
+
+                let hygiene_plus = if test_hygiene.budget_reached { "+" } else { "" };
+                if test_hygiene.total_findings() > 0 {
+                    let breakdown = format_hygiene_breakdown(test_hygiene, lang);
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {} {}",
+                        style.bold_yellow("!"),
+                        "Things to strengthen",
+                        style.yellow(&breakdown),
+                        style.dim(&format!(
+                            "({}{hygiene_plus} files scanned)",
+                            test_hygiene.scanned_test_files
+                        ))
+                    );
+                    for finding in test_hygiene.sample_findings.iter().take(3) {
+                        let _ = writeln!(
+                            out,
+                            "      {} {}:{} — {}",
+                            style.dim("·"),
+                            finding.path,
+                            finding.line,
+                            style.dim(&finding.snippet)
+                        );
+                    }
+                } else if test_hygiene.scanned_test_files > 0 {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_green("✓"),
+                        "Test hygiene",
+                        style.dim(&format!(
+                            "no skipped tests or trivial assertions spotted ({}{hygiene_plus} files scanned)",
+                            test_hygiene.scanned_test_files
+                        ))
+                    );
+                }
+
+                if let Some((total, preview)) =
+                    format_skipped_preview(skipped_symlinks, unreadable_paths)
+                {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<22} {}",
+                        style.bold_yellow("!"),
+                        "Skipped entries",
+                        style.yellow(&format!("{total} entry(ies): {preview}"))
+                    );
+                }
+            }
+
+            if inspection_error.is_some() {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "AI assistants",
+                    style.red("paused setup until inspection succeeds")
+                );
+            } else if plug.status == "CONFLICT" {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_red("✗"),
+                    "AI assistants",
+                    style.red(&format!(
+                        "conflict on {} (no files overwritten)",
+                        plug.conflicts.join(", ")
+                    ))
+                );
+            } else if plug.mode == "write" {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "AI assistants",
+                    format_list(&plug.harnesses, "universal skill"),
+                    style.dim(&format!(
+                        "(installed: {} files, reversible via 'assertledger unplug {repo_arg} --write')",
+                        plug.actions.len()
+                    ))
+                );
+            } else if pending == 0 {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    style.bold_green("✓"),
+                    "AI assistants",
+                    format_list(&plug.harnesses, "universal skill"),
+                    style.dim(&format!(
+                        "(already installed: {} files)",
+                        plug.actions.len()
+                    ))
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {} {}",
+                    style.dim("○"),
+                    "AI assistants",
+                    format_list(&plug.harnesses, "universal skill"),
+                    style.yellow(&format!("(ready to install: {pending} file(s))"))
+                );
+            }
+
+            if plug
+                .actions
+                .iter()
+                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
+            {
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Your Git hook",
+                    style.yellow("already present and left untouched")
+                );
+            }
+
+            if let Some(ExistingConfigStatus::Outdated {
+                reason_code, diff, ..
+            }) = existing_config_status
+            {
+                let target_file = if reason_code == "CONFIG_CONFLICT" {
+                    "assertledger.config.json"
+                } else {
+                    "assertledger.lock.json"
+                };
+                let preview = diff.first().map(|d| format!(" ({d})")).unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "  {} {:<22} {}",
+                    style.bold_yellow("!"),
+                    "Local configuration",
+                    style.yellow(&format!("{target_file} is out of date{preview}"))
+                );
+            }
+
+            let proof_label = match proof {
+                ProofStepResult::ReplayedExisting {
+                    label,
+                    valid: true,
+                    decision_verified: true,
+                    ..
+                } => format!("{label} {}", style.bold_green("(verified and intact)")),
+                ProofStepResult::ReplayedExisting { label, .. } => {
+                    format!("{label} {}", style.bold_red("(invalid or modified proof)"))
+                }
+                ProofStepResult::RanFixtureDemo { valid: true, .. } => {
+                    style.bold_green("demo passed (built-in example run locally)")
+                }
+                ProofStepResult::RanFixtureDemo { valid: false, .. } => {
+                    style.bold_red("demo failed")
+                }
+                ProofStepResult::OptInNeeded => {
+                    style.yellow("no verified proof recorded for this project yet")
+                }
+                ProofStepResult::Error(err) => style.bold_red(err),
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.has_valid_proof, style),
+                "Project proof",
+                proof_label
+            );
+
+            let gate_detail = if maturity.gate_enabled {
+                style.bold_green("active (protects your upcoming commits)")
+            } else {
+                style.dim("inactive (turn on after your proof to hit 5/5)")
+            };
+            let _ = writeln!(
+                out,
+                "  {} {:<22} {}",
+                check_mark(maturity.gate_enabled, style),
+                "Continuous gate",
+                gate_detail
+            );
+            let _ = writeln!(out);
+
+            // [2/3] Road to 5/5 — AssertLedger Label
+            match proof {
+                ProofStepResult::ReplayedExisting {
+                    label,
+                    valid,
+                    manifest,
+                    brief_summary,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Your proof result (3 worlds)"),
+                        style.dim(&format!("({label})"))
+                    );
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                        if *valid {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_green("✓"),
+                                style.green("Proof intact — zero tampering detected")
+                            );
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "  {} {}",
+                                style.bold_red("✗"),
+                                style.red("Invalid or tampered proof")
+                            );
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
+                    }
+                }
+                ProofStepResult::RanFixtureDemo {
+                    manifest,
+                    brief_summary,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "{} {} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("3-Worlds Demo"),
+                        style.yellow("(built-in example run locally — UNSANDBOXED)")
+                    );
+                    let matrix = render_three_worlds_matrix(manifest, lang, style);
+                    if !matrix.is_empty() {
+                        for line in matrix {
+                            let _ = writeln!(out, "{line}");
+                        }
+                    } else {
+                        for line in brief_summary.lines() {
+                            let _ = writeln!(out, "  {line}");
+                        }
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  {} Paste in your AI assistant to prove YOUR project: {}",
+                        style.bold_cyan("→"),
+                        style.dim(&ai_prompt)
+                    );
+                }
+                ProofStepResult::OptInNeeded => {
+                    let _ = writeln!(
+                        out,
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Road to 5/5 — AssertLedger Label")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} Read-only checkup: no code runs without your explicit approval.",
+                        style.dim("·")
+                    );
+                    if test_hygiene.total_findings() > 0 {
+                        let _ = writeln!(
+                            out,
+                            "  {} Spotted {} concrete thing(s) to strengthen in your tests.",
+                            style.bold_yellow("→"),
+                            test_hygiene.total_findings()
+                        );
+                    } else if let Some(camp) = campaign_file {
+                        let _ = writeln!(
+                            out,
+                            "  {} A verification campaign is already ready: {}",
+                            style.bold_cyan("→"),
+                            style.bold(&camp.rel_path)
+                        );
+                    } else if has_git {
+                        let _ = writeln!(
+                            out,
+                            "  {} Your Git repo is ready: your AI assistant can prove your tests in one pass.",
+                            style.bold_cyan("→")
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "  {} Copy-paste this into your AI assistant:",
+                        style.bold_cyan("→")
+                    );
+                    let _ = writeln!(out, "      {}", style.cyan(&ai_prompt));
+                    let _ = writeln!(
+                        out,
+                        "  {} Once your proof passes (4/5), enable the gate → {}",
+                        style.dim("·"),
+                        style.bold_green("★ 5/5 AssertLedger Labeled Repository")
+                    );
+                }
+                ProofStepResult::Error(err) => {
+                    let _ = writeln!(
+                        out,
+                        "{} {}",
+                        style.bold_cyan("[2/3]"),
+                        style.bold("Project verification")
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(&format!("Could not verify proof: {err}"))
+                    );
+                }
+            }
+
+            if let Some(path) = report_path {
+                let opened_note = if browser_opened {
+                    " (opened in your browser)"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    out,
+                    "  {} Simple View report: {}{}",
+                    style.bold_green("✓"),
+                    path.display(),
+                    opened_note
+                );
+            }
+            if let Some(err) = report_error {
+                let _ = writeln!(out, "  {} Visual report: {err}", style.yellow("!"));
+            }
+
+            // [3/3] Next step
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold_cyan("[3/3]"),
+                style.bold("Next step")
+            );
+            if recommended.is_empty() {
+                if maturity.has_valid_proof && maturity.gate_enabled && inspection_error.is_none() {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_green("★"),
+                        style.bold_green(
+                            "Awesome! Your repository is AssertLedger Labeled (5/5): verified proof and active protection."
+                        )
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {} {}",
+                        style.bold_red("✗"),
+                        style.red(
+                            "Fix the issue reported above and run 'assertledger start' again."
+                        )
+                    );
+                }
+            } else {
+                for act in recommended {
+                    let _ = writeln!(
+                        out,
+                        "  {} {:<34} {}",
+                        style.bold_cyan("→"),
+                        act.label_en,
+                        style.cyan(&act.command)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_interactive_progression(
+    root: &Path,
+    lang: Lang,
+    tone: Tone,
+    style: Style,
+    already_wrote: bool,
+    already_gated: bool,
+    effective_gate_request: bool,
+    existing_config_status: Option<&ExistingConfigStatus>,
+    test_hygiene: &TestHygieneSummary,
+    plug: &PlugResult,
+    pending_plug: usize,
+    maturity: &MaturityAssessment,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) {
+    let mut is_plugged_now = maturity.is_plugged;
+    let mut gate_enabled_now = maturity.gate_enabled;
+
+    // 1. Offer to update outdated local AssertLedger config in place
+    if matches!(
+        existing_config_status,
+        Some(ExistingConfigStatus::Outdated { .. })
+    ) {
+        let _ = writeln!(stdout);
+        let prompt = match (lang, tone) {
+            (Lang::Fr, Tone::Human) => {
+                "Ta config AssertLedger n'est plus a jour. Veux-tu que je la mette a jour maintenant ? [o/N] "
+            }
+            (Lang::Fr, Tone::Dev) => "Mettre a jour assertledger.config.json maintenant ? [o/N] ",
+            (Lang::En, Tone::Human) => {
+                "Your AssertLedger config is out of date. Update it now? [y/N] "
+            }
+            (Lang::En, Tone::Dev) => "Update assertledger.config.json now? [y/N] ",
+        };
+        if prompt_yes_no(prompt, stdin, stdout) {
+            match engine_cli::apply_existing_config_update(root) {
+                Ok(true) => {
+                    let msg = match lang {
+                        Lang::Fr => "Configuration mise a jour.",
+                        Lang::En => "Configuration updated.",
+                    };
+                    let _ = writeln!(stdout, "{} {}", style.bold_green("[OK]"), msg);
+                }
+                Ok(false) | Err(_) => {
+                    let msg = match lang {
+                        Lang::Fr => {
+                            "Mise a jour automatique ignoree (lancez 'assertledger doctor .' pour le detail)."
+                        }
+                        Lang::En => {
+                            "Automatic update skipped (run 'assertledger doctor .' for details)."
+                        }
+                    };
+                    let _ = writeln!(stdout, "{} {}", style.bold_yellow("[INFO]"), msg);
+                }
+            }
+        }
+    }
+
+    // 2. Offer to install AssertLedger on the repo right now (assistants + non-destructive hooks)
+    if !already_wrote && pending_plug > 0 {
+        let _ = writeln!(stdout);
+        let harnesses = format_list(&plug.harnesses, "skill universel");
+        let prompt = match (lang, tone) {
+            (Lang::Fr, Tone::Human) => format!(
+                "Tu veux que je m'installe sur ton repo ({harnesses}) maintenant pour que ton assistant IA puisse corriger ces points ? [o/N] "
+            ),
+            (Lang::Fr, Tone::Dev) => {
+                format!("Brancher AssertLedger sur ce depot ({harnesses}) maintenant ? [o/N] ")
+            }
+            (Lang::En, Tone::Human) => format!(
+                "Want me to install AssertLedger on your repo ({harnesses}) now so your AI assistant can fix these findings? [y/N] "
+            ),
+            (Lang::En, Tone::Dev) => {
+                format!("Plug AssertLedger into this repository ({harnesses}) now? [y/N] ")
+            }
+        };
+        if prompt_yes_no(&prompt, stdin, stdout) {
+            match plug_repository_with_gate(
+                root,
+                HarnessSelection::Auto,
+                true,
+                effective_gate_request,
+            ) {
+                Ok(applied) if applied.status != "CONFLICT" => {
+                    is_plugged_now = true;
+                    gate_enabled_now = read_plug_gate_status(root);
+                    let updated = MaturityAssessment::compute(
+                        maturity.has_framework,
+                        maturity.has_tests,
+                        is_plugged_now,
+                        maturity.has_valid_proof,
+                        gate_enabled_now,
+                    );
+                    let ai_prompt = build_ai_assistant_prompt(test_hygiene, lang);
+                    match lang {
+                        Lang::Fr => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Installe sur ton repo ({} fichiers) ! Note : {}/{} ({} %).",
+                                style.bold_green("[OK]"),
+                                applied.actions.len(),
+                                updated.score,
+                                updated.max_score,
+                                updated.percent
+                            );
+                            if !maturity.has_valid_proof {
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Colle cette phrase dans ton assistant IA pour passer a 4/5 :",
+                                    style.bold_cyan("→")
+                                );
+                                let _ = writeln!(stdout, "      {}", style.cyan(&ai_prompt));
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Ensuite relance 'assertledger start' pour activer le gate et decrocher le Label 5/5 ★ !",
+                                    style.dim("·")
+                                );
+                            }
+                        }
+                        Lang::En => {
+                            let _ = writeln!(
+                                stdout,
+                                "{} Installed on your repo ({} files)! Score: {}/{} ({}%).",
+                                style.bold_green("[OK]"),
+                                applied.actions.len(),
+                                updated.score,
+                                updated.max_score,
+                                updated.percent
+                            );
+                            if !maturity.has_valid_proof {
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Paste this into your AI assistant to reach 4/5:",
+                                    style.bold_cyan("→")
+                                );
+                                let _ = writeln!(stdout, "      {}", style.cyan(&ai_prompt));
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} Then re-run 'assertledger start' to enable the gate and earn the 5/5 Label ★!",
+                                    style.dim("·")
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(_) | Err(_) => {
+                    let msg = match lang {
+                        Lang::Fr => {
+                            "Installation ignoree (conflit detecte — aucun fichier ecrase)."
+                        }
+                        Lang::En => {
+                            "Installation skipped (conflict detected — no files overwritten)."
+                        }
+                    };
+                    let _ = writeln!(stdout, "{} {}", style.bold_yellow("[INFO]"), msg);
+                }
+            }
+        }
+    }
+
+    // 3. Once proof is verified (4/5) and repo is plugged, offer to enable the blocking gate -> 5/5!
+    if maturity.has_valid_proof && is_plugged_now && !gate_enabled_now && !already_gated {
+        let _ = writeln!(stdout);
+        let prompt = match (lang, tone) {
+            (Lang::Fr, Tone::Human) => {
+                "Ta preuve est validee (4/5) ! Veux-tu activer la protection continue (gate) pour passer a 5/5 (Label AssertLedger ★) ? [o/N] "
+            }
+            (Lang::Fr, Tone::Dev) => {
+                "Preuve validee (4/5). Activer le gate bloquant (--gate) pour passer a 5/5 ? [o/N] "
+            }
+            (Lang::En, Tone::Human) => {
+                "Your proof is verified (4/5)! Enable continuous protection (gate) now to reach 5/5 (AssertLedger Label ★)? [y/N] "
+            }
+            (Lang::En, Tone::Dev) => {
+                "Proof verified (4/5). Enable blocking hook gate (--gate) to reach 5/5? [y/N] "
+            }
+        };
+        if prompt_yes_no(prompt, stdin, stdout) {
+            match plug_repository_with_gate(root, HarnessSelection::Auto, true, true) {
+                Ok(applied) if applied.status != "CONFLICT" => match lang {
+                    Lang::Fr => {
+                        let _ = writeln!(
+                            stdout,
+                            "{} {}",
+                            style.bold_green("★"),
+                            style.bold_green(
+                                "Projet labellise AssertLedger (5/5) ! Preuve verifiee et protection active pour tes prochains commits."
+                            )
+                        );
+                    }
+                    Lang::En => {
+                        let _ = writeln!(
+                            stdout,
+                            "{} {}",
+                            style.bold_green("★"),
+                            style.bold_green(
+                                "AssertLedger Labeled Repository (5/5)! Proof verified and continuous protection active."
+                            )
+                        );
+                    }
+                },
+                Ok(_) | Err(_) => {
+                    let msg = match lang {
+                        Lang::Fr => "Activation du gate ignoree (conflit detecte).",
+                        Lang::En => "Gate activation skipped (conflict detected).",
+                    };
+                    let _ = writeln!(stdout, "{} {}", style.bold_yellow("[INFO]"), msg);
+                }
+            }
+        }
+    }
+}
+
 pub fn run_start_command(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let interactive = tty::stdout_is_terminal()
+        && io::stdin().is_terminal()
+        && !engine_cli::is_ci_or_non_interactive_env();
+    let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    run_start_with_io(args, &cwd, &mut stdout, &mut stderr)
+    run_start_interactive(
+        args,
+        &cwd,
+        tty::color_enabled(),
+        interactive,
+        None,
+        &mut stdin,
+        &mut stdout,
+        &mut stderr,
+    )
 }
 
 #[cfg(test)]
@@ -2267,5 +3784,192 @@ mod tests {
             candidate_worlds_outcome(&multi_world, "c1", &["n1", "n2"], false),
             Some("ASSERTION_FAILURE")
         );
+    }
+
+    #[test]
+    fn parses_tone_flag_and_rejects_duplicate_or_invalid() {
+        let ok = parse_start_args(&["--tone".to_string(), "human".to_string()]).unwrap();
+        assert_eq!(ok.tone, Some(Tone::Human));
+        let ok2 = parse_start_args(&["--tone=dev".to_string()]).unwrap();
+        assert_eq!(ok2.tone, Some(Tone::Dev));
+        assert!(parse_start_args(&["--tone".to_string(), "robot".to_string()]).is_err());
+        assert!(
+            parse_start_args(&[
+                "--tone".to_string(),
+                "human".to_string(),
+                "--tone".to_string(),
+                "dev".to_string()
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn interactive_first_run_saves_preferences_and_guides_repo_install() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-start-interactive-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let prefs_dir = base.join("prefs");
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+        fs::create_dir_all(&prefs_dir).expect("mkdir prefs");
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"vibedemo","scripts":{"test":"bun test"}}"#,
+        )
+        .expect("pkg");
+        fs::write(
+            repo.join("tests/feature.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest.skip('wip', () => {});\ntest('weak', () => expect(true).toBe(true));\n",
+        )
+        .expect("test file");
+
+        // Run 1: First-run prompt chooses [1] French Human, declines install ("n")
+        let mut stdin1 = io::Cursor::new(b"1\nn\n".as_slice());
+        let mut out1 = Vec::new();
+        let mut err1 = Vec::new();
+        let code1 = run_start_interactive(
+            &[".".to_string()],
+            &repo,
+            false,
+            true,
+            Some(&prefs_dir),
+            &mut stdin1,
+            &mut out1,
+            &mut err1,
+        );
+        assert_eq!(code1, 0, "stderr={}", String::from_utf8_lossy(&err1));
+        let text1 = String::from_utf8_lossy(&out1);
+        assert!(text1.contains("Choisis ton style"), "{text1}");
+        assert!(text1.contains("Label AssertLedger"), "{text1}");
+        assert!(text1.contains("[1/3] Bilan de ton projet"), "{text1}");
+        assert!(text1.contains("Points a renforcer"), "{text1}");
+        assert!(text1.contains("tests/feature.test.ts"), "{text1}");
+        assert!(
+            text1.contains("Tu veux que je m'installe sur ton repo"),
+            "{text1}"
+        );
+        assert!(
+            !repo.join(".mcp.json").exists(),
+            "declined install must not write"
+        );
+
+        let saved = prefs::load_user_preferences_from_dir(&prefs_dir);
+        assert_eq!(saved.tone, Some(Tone::Human));
+        assert_eq!(saved.lang, Some(Lang::Fr));
+
+        // Run 2: Preference is remembered (NO style prompt), user confirms install ("o")
+        let mut stdin2 = io::Cursor::new(b"o\n".as_slice());
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = run_start_interactive(
+            &[".".to_string()],
+            &repo,
+            false,
+            true,
+            Some(&prefs_dir),
+            &mut stdin2,
+            &mut out2,
+            &mut err2,
+        );
+        assert_eq!(code2, 0, "stderr={}", String::from_utf8_lossy(&err2));
+        let text2 = String::from_utf8_lossy(&out2);
+        assert!(
+            !text2.contains("Choisis ton style"),
+            "must not re-prompt style once saved: {text2}"
+        );
+        assert!(text2.contains("[OK] Installe sur ton repo"), "{text2}");
+        assert!(text2.contains("Note : 3/5 (60 %)"), "{text2}");
+        assert!(
+            repo.join(".mcp.json").is_file(),
+            "install must write .mcp.json"
+        );
+        assert!(repo.join(".agents/skills/assertledger/SKILL.md").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn interactive_start_promotes_verified_repo_to_five_out_of_five_label() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-start-gate-5of5-{}",
+            std::process::id()
+        ));
+        let repo = base.join("repo");
+        let prefs_dir = base.join("prefs");
+        fs::create_dir_all(repo.join(".git/hooks")).expect("mkdir .git/hooks");
+        fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+        fs::create_dir_all(&prefs_dir).expect("mkdir prefs");
+        prefs::save_user_preferences_to_dir(
+            &prefs_dir,
+            &UserPreferences {
+                tone: Some(Tone::Human),
+                lang: Some(Lang::Fr),
+            },
+        )
+        .expect("save prefs");
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"labeled","scripts":{"test":"bun test"}}"#,
+        )
+        .expect("pkg");
+        fs::write(
+            repo.join("tests/app.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('real', () => expect(2 + 2).toBe(4));\n",
+        )
+        .expect("test");
+
+        // Pre-plug without gate (advisory)
+        plug_repository_with_gate(&repo, HarnessSelection::Auto, true, false).expect("plug");
+
+        // Generate a real cryptographically valid manifest using the built-in fixture
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        rt.block_on(run_fixture_demo_with(None, true, move |req| {
+            let sink = Arc::clone(&cap_clone);
+            async move {
+                let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
+                *sink.lock().unwrap() = Some(m.clone());
+                Ok(m)
+            }
+        }))
+        .expect("fixture manifest");
+        let manifest = captured.lock().unwrap().clone().expect("manifest");
+        fs::write(
+            repo.join("preuve.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .expect("write preuve.json");
+
+        // Run interactive start at 4/5 and confirm gate activation ("o")
+        let mut stdin = io::Cursor::new(b"o\n".as_slice());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_start_interactive(
+            &[".".to_string()],
+            &repo,
+            false,
+            true,
+            Some(&prefs_dir),
+            &mut stdin,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("4/5"), "{text}");
+        assert!(text.contains("Ta preuve est validee (4/5)"), "{text}");
+        assert!(
+            text.contains("Projet labellise AssertLedger (5/5)"),
+            "{text}"
+        );
+        assert!(read_plug_gate_status(&repo), "gate must now be enabled");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

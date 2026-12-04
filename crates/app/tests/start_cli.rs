@@ -691,3 +691,129 @@ fn outdated_config_shows_diff_recommends_update_and_updates_cleanly_across_start
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn check_and_engine_subcommands_handle_help_flags_cleanly() {
+    for (subcmd, expected) in [
+        ("check", "Usage: assertledger check"),
+        ("doctor", "Usage: assertledger doctor"),
+        ("init", "Usage: assertledger init"),
+        ("demo", "Usage: assertledger demo"),
+        ("verify", "Usage: assertledger verify"),
+        ("replay", "Usage: assertledger <command>"),
+    ] {
+        for flag in ["--help", "-h"] {
+            let out = Command::new(bin())
+                .args([subcmd, flag])
+                .output()
+                .expect("run subcommand help");
+            assert!(
+                out.status.success(),
+                "{subcmd} {flag} must exit 0; stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stdout.contains(expected),
+                "{subcmd} {flag} stdout missing '{expected}': {stdout}"
+            );
+            assert!(
+                !stderr.contains("Refusing trusted-local execution"),
+                "{subcmd} {flag} must never refuse execution: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
+fn start_human_tone_test_hygiene_and_saved_prefs_override() {
+    let dir = temp_repo("human-tone-hygiene");
+    let prefs_dir = temp_repo("human-tone-prefs");
+    fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"vibecoder","scripts":{"test":"bun test"}}"#,
+    )
+    .expect("pkg");
+    fs::write(
+        dir.join("tests/sample.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest.skip('todo later', () => {});\ntest('tautology', () => expect(true).toBe(true));\n",
+    )
+    .expect("sample test");
+
+    // 1. Explicit --tone human --lang fr renders warm French checkup with concrete hygiene findings
+    let human_fr = Command::new(bin())
+        .args(["start", ".", "--tone", "human", "--lang", "fr"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start human fr");
+    assert!(human_fr.status.success());
+    let text_fr = String::from_utf8_lossy(&human_fr.stdout);
+    assert!(text_fr.contains("Label AssertLedger"), "{text_fr}");
+    assert!(text_fr.contains("[1/3] Bilan de ton projet"), "{text_fr}");
+    assert!(text_fr.contains("Points a renforcer"), "{text_fr}");
+    assert!(text_fr.contains("tests/sample.test.ts"), "{text_fr}");
+    assert!(
+        text_fr.contains("Objectif 5/5 — Label AssertLedger"),
+        "{text_fr}"
+    );
+    assert!(
+        !text_fr.contains("Choisis ton style"),
+        "piped non-TTY start must never prompt: {text_fr}"
+    );
+
+    // 2. JSON output exposes tone and testHygiene summary
+    let json_out = Command::new(bin())
+        .args(["start", ".", "--tone", "human", "--json"])
+        .current_dir(&dir)
+        .output()
+        .expect("run start json");
+    assert!(json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).expect("parse json");
+    assert_eq!(parsed["tone"], "human");
+    assert_eq!(parsed["step1Doctor"]["testHygiene"]["scannedTestFiles"], 1);
+    assert_eq!(parsed["step1Doctor"]["testHygiene"]["skippedTests"], 1);
+    assert_eq!(parsed["step1Doctor"]["testHygiene"]["trivialAssertions"], 1);
+    assert_eq!(parsed["step1Doctor"]["testHygiene"]["emptyTestFiles"], 0);
+
+    // 3. Saved preferences via ASSERTLEDGER_CONFIG_DIR apply when flags are omitted,
+    //    and explicit CLI flags override saved preferences cleanly.
+    fs::write(
+        prefs_dir.join("preferences.json"),
+        r#"{"schemaVersion":"1.0.0","tone":"human","lang":"fr"}"#,
+    )
+    .expect("write prefs");
+    let from_prefs = Command::new(bin())
+        .args(["start", "."])
+        .current_dir(&dir)
+        .env("ASSERTLEDGER_CONFIG_DIR", &prefs_dir)
+        .env_remove("ASSERTLEDGER_LANG")
+        .env_remove("ASSERTLEDGER_TONE")
+        .output()
+        .expect("run start with saved prefs");
+    assert!(from_prefs.status.success());
+    let prefs_text = String::from_utf8_lossy(&from_prefs.stdout);
+    assert!(prefs_text.contains("Label AssertLedger"), "{prefs_text}");
+    assert!(
+        prefs_text.contains("[1/3] Bilan de ton projet"),
+        "{prefs_text}"
+    );
+
+    let overridden = Command::new(bin())
+        .args(["start", ".", "--tone", "dev", "--lang", "en"])
+        .current_dir(&dir)
+        .env("ASSERTLEDGER_CONFIG_DIR", &prefs_dir)
+        .output()
+        .expect("run start overriding prefs");
+    assert!(overridden.status.success());
+    let over_text = String::from_utf8_lossy(&overridden.stdout);
+    assert!(over_text.contains("Maturity score"), "{over_text}");
+    assert!(
+        over_text.contains("[1/3] Doctor & Modernization"),
+        "{over_text}"
+    );
+
+    let _ = fs::remove_dir_all(&prefs_dir);
+    let _ = fs::remove_dir_all(&dir);
+}

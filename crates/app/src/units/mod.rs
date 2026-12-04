@@ -20,6 +20,7 @@ pub mod explain;
 pub mod hook_cli;
 pub mod mcp_cli;
 pub mod plug_cli;
+pub mod prefs;
 pub mod schema;
 pub mod start_cli;
 pub mod tty;
