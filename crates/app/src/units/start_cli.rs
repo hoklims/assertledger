@@ -3777,6 +3777,149 @@ fn prompt_target_setup_harnesses(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn run_editor_prompt_flow(
+    provider: AiProvider,
+    full_prompt: &str,
+    allow_external_exec: bool,
+    lang: Lang,
+    style: Style,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> bool {
+    let copied = allow_external_exec && ai_runner::try_copy_to_clipboard(full_prompt);
+    let _ = writeln!(stdout);
+    let prompt_lines: Vec<String> = full_prompt.lines().map(ToOwned::to_owned).collect();
+    let box_title = match lang {
+        Lang::Fr => format!("Prompt pret pour {}", provider.display_name()),
+        Lang::En => format!("Ready prompt for {}", provider.display_name()),
+    };
+    let _ = writeln!(
+        stdout,
+        "{}",
+        style.panel_box(&box_title, "AssertLedger", &prompt_lines, 74)
+    );
+    match (lang, copied) {
+        (Lang::Fr, true) => {
+            let _ = writeln!(
+                stdout,
+                "{} Prompt copie dans ton presse-papiers ! Colle-le dans {}.",
+                style.bold_green("✓"),
+                style.bold(provider.display_name())
+            );
+        }
+        (Lang::En, true) => {
+            let _ = writeln!(
+                stdout,
+                "{} Prompt copied to your clipboard! Paste it into {}.",
+                style.bold_green("✓"),
+                style.bold(provider.display_name())
+            );
+        }
+        (Lang::Fr, false) => {
+            let _ = writeln!(
+                stdout,
+                "{} Copie-colle le prompt ci-dessus dans {}.",
+                style.bold_cyan("→"),
+                style.bold(provider.display_name())
+            );
+        }
+        (Lang::En, false) => {
+            let _ = writeln!(
+                stdout,
+                "{} Copy-paste the prompt above into {}.",
+                style.bold_cyan("→"),
+                style.bold(provider.display_name())
+            );
+        }
+    }
+    let wait_prompt = match lang {
+        Lang::Fr => {
+            "Appuie sur Entree des que ton assistant a termine pour verifier la couverture et le Label (ou 'q' pour passer) : "
+        }
+        Lang::En => {
+            "Press Enter once your assistant finishes to verify coverage and award the Label (or 'q' to skip): "
+        }
+    };
+    let _ = write!(stdout, "{wait_prompt}");
+    let _ = stdout.flush();
+    matches!(
+        read_bounded_line(stdin),
+        Some(ans) if !matches!(ans.to_ascii_lowercase().as_str(), "q" | "quit")
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostPassRecoveryAction {
+    EditorClipboard,
+    SwitchProvider,
+    ConfigureSetupNow,
+    Finish,
+}
+
+fn prompt_post_pass_recovery(
+    lang: Lang,
+    style: Style,
+    stdin: &mut impl BufRead,
+    stdout: &mut impl Write,
+) -> PostPassRecoveryAction {
+    let _ = writeln!(stdout);
+    match lang {
+        Lang::Fr => {
+            let _ = writeln!(stdout, "{}", style.bold("Que veux-tu faire maintenant ?"));
+            let _ = writeln!(
+                stdout,
+                "  {} Basculer en mode editeur {}",
+                style.bold_cyan("[1]"),
+                style.dim("(copier le prompt dans le presse-papiers et verifier ici)")
+            );
+            let _ = writeln!(
+                stdout,
+                "  {} Essayer un autre fournisseur d'abonnement",
+                style.cyan("[2]")
+            );
+            let _ = writeln!(
+                stdout,
+                "  {} Configurer / verifier le maintien du Label (assistants & hooks) des maintenant",
+                style.cyan("[3]")
+            );
+            let _ = writeln!(stdout, "  {} Terminer pour l'instant", style.dim("[0]"));
+            let _ = write!(stdout, "Ton choix [1] : ");
+        }
+        Lang::En => {
+            let _ = writeln!(stdout, "{}", style.bold("What would you like to do next?"));
+            let _ = writeln!(
+                stdout,
+                "  {} Switch to editor mode {}",
+                style.bold_cyan("[1]"),
+                style.dim("(copy prompt to clipboard and verify right here)")
+            );
+            let _ = writeln!(
+                stdout,
+                "  {} Try another AI subscription provider",
+                style.cyan("[2]")
+            );
+            let _ = writeln!(
+                stdout,
+                "  {} Set up / review Label maintenance (assistants & hooks) right now",
+                style.cyan("[3]")
+            );
+            let _ = writeln!(stdout, "  {} Finish for now", style.dim("[0]"));
+            let _ = write!(stdout, "Your choice [1]: ");
+        }
+    }
+    let _ = stdout.flush();
+    let Some(ans) = read_bounded_line(stdin) else {
+        return PostPassRecoveryAction::Finish;
+    };
+    match ans.to_ascii_lowercase().as_str() {
+        "" | "1" | "editeur" | "editor" => PostPassRecoveryAction::EditorClipboard,
+        "2" | "autre" | "provider" => PostPassRecoveryAction::SwitchProvider,
+        "3" | "setup" | "hooks" | "config" => PostPassRecoveryAction::ConfigureSetupNow,
+        _ => PostPassRecoveryAction::Finish,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_interactive_progression(
     rt: &tokio::runtime::Runtime,
     root: &Path,
@@ -3805,6 +3948,7 @@ fn run_interactive_progression(
     let mut has_framework_now = maturity.has_framework;
     let mut has_tests_now = maturity.has_tests;
     let mut refreshed_proof_failed: Option<bool> = None;
+    let mut force_setup_stage = false;
     let mut chosen_provider = explicit_provider.or_else(|| {
         saved_prefs
             .provider
@@ -3852,7 +3996,7 @@ fn run_interactive_progression(
         }
     }
 
-    // Stage 2: Subscription AI coverage & verification pass with live progress tracking
+    // Stage 2: Subscription AI coverage & verification pass with live progress + guided recovery
     if !has_valid_proof_now {
         let _ = writeln!(stdout);
         let launch_prompt = match (lang, tone) {
@@ -3875,25 +4019,36 @@ fn run_interactive_progression(
             } else {
                 AiProvider::ALL.iter().copied().map(|p| (p, None)).collect()
             };
-            if let Some((provider, maybe_bin)) =
-                prompt_subscription_provider(chosen_provider, &detected, lang, style, stdin, stdout)
-            {
+            let project_name = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("repository");
+            let full_prompt = ai_runner::build_detailed_coverage_prompt(
+                project_name,
+                frameworks,
+                initial_test_file_count,
+                initial_hygiene,
+                lang,
+            );
+
+            let mut pending_choice = prompt_subscription_provider(
+                chosen_provider,
+                &detected,
+                lang,
+                style,
+                stdin,
+                stdout,
+            );
+            let mut force_editor_mode = false;
+
+            while let Some((provider, maybe_bin)) = pending_choice.take() {
                 chosen_provider = Some(provider);
                 save_provider_preference(tone, lang, provider, prefs_dir_override);
 
-                let project_name = root
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("repository");
-                let full_prompt = ai_runner::build_detailed_coverage_prompt(
-                    project_name,
-                    frameworks,
-                    initial_test_file_count,
-                    initial_hygiene,
-                    lang,
-                );
+                let use_cli_bin = if force_editor_mode { None } else { maybe_bin };
+                force_editor_mode = false;
 
-                let proceed_to_recheck = if let Some(bin_path) = maybe_bin {
+                let proceed_to_recheck = if let Some(bin_path) = use_cli_bin {
                     let spec =
                         ai_runner::build_provider_command(provider, &bin_path, root, &full_prompt);
                     let _ = writeln!(stdout);
@@ -3927,16 +4082,54 @@ fn run_interactive_progression(
 
                     let run_summary = ai_runner::run_provider_cli(&spec, root, lang, style, stdout);
                     let secs = (run_summary.elapsed_ms / 1000).max(1);
-                    if let Some(err) = run_summary.error {
+                    let stalled = run_summary.error.is_some()
+                        || (spec.structured_telemetry && run_summary.made_no_progress());
+                    if stalled {
+                        let _ = writeln!(stdout);
+                        let headline = match lang {
+                            Lang::Fr => format!(
+                                "La passe automatique via {} n'a pas pu aboutir ({secs}s · {} fichier(s) touche(s), {} test(s), {} preuve(s)).",
+                                provider.display_name(),
+                                run_summary.files_touched.len(),
+                                run_summary.test_commands_run,
+                                run_summary.proof_commands_run
+                            ),
+                            Lang::En => format!(
+                                "Automatic pass via {} did not complete ({secs}s · {} file(s) edited, {} test run(s), {} proof run(s)).",
+                                provider.display_name(),
+                                run_summary.files_touched.len(),
+                                run_summary.test_commands_run,
+                                run_summary.proof_commands_run
+                            ),
+                        };
                         let _ = writeln!(
                             stdout,
-                            "  {} {} ({err})",
+                            "  {} {}",
                             style.bold_yellow("!"),
-                            match lang {
-                                Lang::Fr => "La commande IA s'est terminee avec une alerte",
-                                Lang::En => "AI provider command ended with a warning",
-                            }
+                            style.yellow(&headline)
                         );
+                        if let Some(err) = run_summary.error.as_deref() {
+                            let _ = writeln!(stdout, "    {}", style.dim(err));
+                        }
+                        if let Some(full_msg) = run_summary.last_full_message.as_deref() {
+                            let header = match lang {
+                                Lang::Fr => "Detail renvoye par l'assistant :",
+                                Lang::En => "Full assistant message:",
+                            };
+                            let _ = writeln!(stdout, "  {}", style.bold(header));
+                            for line in full_msg.lines() {
+                                let _ = writeln!(stdout, "    {}", style.dim(line));
+                            }
+                        }
+                        let tip = match lang {
+                            Lang::Fr => {
+                                "Conseil : si le sandbox local du CLI bloque le terminal, choisis [1] ci-dessous pour copier le prompt directement dans ton editeur."
+                            }
+                            Lang::En => {
+                                "Tip: if the local CLI sandbox blocks the terminal, pick [1] below to copy the prompt straight into your editor."
+                            }
+                        };
+                        let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), tip);
                     } else {
                         match lang {
                             Lang::Fr => {
@@ -3963,67 +4156,14 @@ fn run_interactive_progression(
                     }
                     true
                 } else {
-                    let copied =
-                        allow_external_exec && ai_runner::try_copy_to_clipboard(&full_prompt);
-                    let _ = writeln!(stdout);
-                    let prompt_lines: Vec<String> =
-                        full_prompt.lines().map(ToOwned::to_owned).collect();
-                    let box_title = match lang {
-                        Lang::Fr => format!("Prompt pret pour {}", provider.display_name()),
-                        Lang::En => format!("Ready prompt for {}", provider.display_name()),
-                    };
-                    let _ = writeln!(
+                    run_editor_prompt_flow(
+                        provider,
+                        &full_prompt,
+                        allow_external_exec,
+                        lang,
+                        style,
+                        stdin,
                         stdout,
-                        "{}",
-                        style.panel_box(&box_title, "AssertLedger", &prompt_lines, 74)
-                    );
-                    match (lang, copied) {
-                        (Lang::Fr, true) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Prompt copie dans ton presse-papiers ! Colle-le dans {}.",
-                                style.bold_green("✓"),
-                                style.bold(provider.display_name())
-                            );
-                        }
-                        (Lang::En, true) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Prompt copied to your clipboard! Paste it into {}.",
-                                style.bold_green("✓"),
-                                style.bold(provider.display_name())
-                            );
-                        }
-                        (Lang::Fr, false) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Copie-colle le prompt ci-dessus dans {}.",
-                                style.bold_cyan("→"),
-                                style.bold(provider.display_name())
-                            );
-                        }
-                        (Lang::En, false) => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Copy-paste the prompt above into {}.",
-                                style.bold_cyan("→"),
-                                style.bold(provider.display_name())
-                            );
-                        }
-                    }
-                    let wait_prompt = match lang {
-                        Lang::Fr => {
-                            "Appuie sur Entree des que ton assistant a termine pour verifier la couverture et le Label (ou 'q' pour passer) : "
-                        }
-                        Lang::En => {
-                            "Press Enter once your assistant finishes to verify coverage and award the Label (or 'q' to skip): "
-                        }
-                    };
-                    let _ = write!(stdout, "{wait_prompt}");
-                    let _ = stdout.flush();
-                    matches!(
-                        read_bounded_line(stdin),
-                        Some(ans) if !matches!(ans.to_ascii_lowercase().as_str(), "q" | "quit")
                     )
                 };
 
@@ -4073,16 +4213,13 @@ fn run_interactive_progression(
                                 style.bold_green("★"),
                                 style.bold_green(&msg)
                             );
+                            break;
                         }
                         ProofStepResult::ReplayedExisting { .. } | ProofStepResult::Error(_) => {
                             refreshed_proof_failed = Some(true);
                             let msg = match lang {
-                                Lang::Fr => {
-                                    "Le manifeste trouve est invalide ou non verifie. Corrige-le puis relance 'assertledger start'."
-                                }
-                                Lang::En => {
-                                    "The manifest found is invalid or unverified. Fix it and re-run 'assertledger start'."
-                                }
+                                Lang::Fr => "Le manifeste trouve est invalide ou non verifie.",
+                                Lang::En => "The manifest found is invalid or unverified.",
                             };
                             let _ =
                                 writeln!(stdout, "  {} {}", style.bold_red("✗"), style.red(msg));
@@ -4090,10 +4227,10 @@ fn run_interactive_progression(
                         _ => {
                             let msg = match lang {
                                 Lang::Fr => {
-                                    "Aucune preuve cryptographique validee n'a encore ete enregistree dans .assertledger/last-manifest.json (ou preuve.json). Relance 'assertledger start' des qu'elle est generee."
+                                    "Aucune preuve cryptographique validee n'a encore ete enregistree dans .assertledger/last-manifest.json (ou preuve.json)."
                                 }
                                 Lang::En => {
-                                    "No verified proof manifest was recorded yet at .assertledger/last-manifest.json (or preuve.json). Re-run 'assertledger start' once it is generated."
+                                    "No verified proof manifest was recorded yet at .assertledger/last-manifest.json (or preuve.json)."
                                 }
                             };
                             let _ = writeln!(
@@ -4105,32 +4242,63 @@ fn run_interactive_progression(
                         }
                     }
                 }
+
+                // Never drop the user at a dead end when proof is still missing!
+                match prompt_post_pass_recovery(lang, style, stdin, stdout) {
+                    PostPassRecoveryAction::EditorClipboard => {
+                        force_editor_mode = true;
+                        pending_choice = Some((provider, None));
+                    }
+                    PostPassRecoveryAction::SwitchProvider => {
+                        pending_choice = prompt_subscription_provider(
+                            chosen_provider,
+                            &detected,
+                            lang,
+                            style,
+                            stdin,
+                            stdout,
+                        );
+                    }
+                    PostPassRecoveryAction::ConfigureSetupNow => {
+                        force_setup_stage = true;
+                        break;
+                    }
+                    PostPassRecoveryAction::Finish => {
+                        break;
+                    }
+                }
             }
         }
     }
 
     // Stage 3: Maintain the AssertLedger Label over time (transparent preview + multi-provider setup)
-    let needs_maintain_setup = (!already_wrote && pending_plug > 0)
+    let needs_maintain_setup = force_setup_stage
+        || (!already_wrote && pending_plug > 0)
         || (has_valid_proof_now && !gate_enabled_now && !already_gated);
     if needs_maintain_setup {
-        let _ = writeln!(stdout);
         let desired_gate = has_valid_proof_now || effective_gate_request;
-        let maintain_prompt = match (lang, has_valid_proof_now) {
-            (Lang::Fr, true) => {
-                "Veux-tu maintenir ce Label AssertLedger automatiquement dans le temps (sur tous tes prochains commits) ? [o/N] "
-            }
-            (Lang::En, true) => {
-                "Want to maintain this AssertLedger Label automatically over time (on all future commits)? [y/N] "
-            }
-            (Lang::Fr, false) => {
-                "Veux-tu installer AssertLedger sur ton repo maintenant pour automatiser la suite dans tes assistants et hooks ? [o/N] "
-            }
-            (Lang::En, false) => {
-                "Want to install AssertLedger on your repo now so your assistants and hooks are automated? [y/N] "
-            }
+        let confirmed_setup = if force_setup_stage {
+            true
+        } else {
+            let _ = writeln!(stdout);
+            let maintain_prompt = match (lang, has_valid_proof_now) {
+                (Lang::Fr, true) => {
+                    "Veux-tu maintenir ce Label AssertLedger automatiquement dans le temps (sur tous tes prochains commits) ? [o/N] "
+                }
+                (Lang::En, true) => {
+                    "Want to maintain this AssertLedger Label automatically over time (on all future commits)? [y/N] "
+                }
+                (Lang::Fr, false) => {
+                    "Veux-tu installer AssertLedger sur ton repo maintenant pour automatiser la suite dans tes assistants et hooks ? [o/N] "
+                }
+                (Lang::En, false) => {
+                    "Want to install AssertLedger on your repo now so your assistants and hooks are automated? [y/N] "
+                }
+            };
+            prompt_yes_no(maintain_prompt, stdin, stdout)
         };
 
-        if prompt_yes_no(maintain_prompt, stdin, stdout) {
+        if confirmed_setup {
             // Transparent preview of everything that will be configured
             let _ = writeln!(stdout);
             match lang {
@@ -4935,8 +5103,8 @@ mod tests {
         );
 
         // 2. Full wizard: accept AI pass ("o"), pick [3] Antigravity, press Enter to recheck,
-        //    then accept setup ("o") and pick Codex + Antigravity + Cursor ("1,3,4")
-        let mut stdin = io::Cursor::new(b"o\n3\n\no\n1,3,4\n".as_slice());
+        //    then from the recovery menu choose [3] Configure setup now and pick Codex + Antigravity + Cursor ("1,3,4")
+        let mut stdin = io::Cursor::new(b"o\n3\n\n3\n1,3,4\n".as_slice());
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_start_interactive(
@@ -4957,6 +5125,11 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("Bilan avant / apres la passe"), "{text}");
+        assert!(
+            text.contains("Que veux-tu faire maintenant ?"),
+            "wizard must offer guided recovery menu instead of dropping the user: {text}"
+        );
+        assert!(text.contains("Basculer en mode editeur"), "{text}");
         assert!(text.contains("Sur quel(s) fournisseur(s)"), "{text}");
         assert!(repo.join(".mcp.json").is_file());
         assert!(repo.join(".cursor/mcp.json").is_file());
