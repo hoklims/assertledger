@@ -407,6 +407,10 @@ fn analyze_test_file_hygiene(
                 || lower.contains("t.fatal")
                 || lower.contains("t.fail")
                 || lower.contains("require.")
+                || lower.contains("pytest.raises")
+                || lower.contains("pytest.warns")
+                || lower.contains("pytest.fail")
+                || lower.contains("pytest.deprecated_call")
                 || lower.contains("fail("))
         {
             has_assertion_token = true;
@@ -1476,5 +1480,27 @@ test("does nothing", () => {
             &mut trunc_summary,
         );
         assert_eq!(trunc_summary.empty_test_files, 0);
+
+        // Python tests using pytest.raises / pytest.warns must NOT false-positive as empty_test_files
+        let mut py_raises_summary = TestHygieneSummary::default();
+        analyze_test_file_hygiene(
+            "tests/test_errors.py",
+            r#"
+import pytest
+
+def test_invalid_integer():
+    with pytest.raises(ValueError):
+        int("not an integer")
+
+def test_warning():
+    with pytest.warns(UserWarning):
+        import warnings
+        warnings.warn("careful", UserWarning)
+"#,
+            false,
+            &mut py_raises_summary,
+        );
+        assert_eq!(py_raises_summary.empty_test_files, 0);
+        assert_eq!(py_raises_summary.total_findings(), 0);
     }
 }
