@@ -346,7 +346,8 @@ pub enum LiveProgressEvent {
     TestCommand(String),
     ProofCommand(String),
     ShellCommand(String),
-    AssistantNote(String),
+    CommandFailed(i32),
+    AssistantNote { short: String, full: String },
     TurnCompleted,
 }
 
@@ -356,10 +357,18 @@ pub struct AiRunSummary {
     pub files_touched: BTreeSet<String>,
     pub test_commands_run: usize,
     pub proof_commands_run: usize,
+    pub failed_commands: usize,
     pub last_note: Option<String>,
+    pub last_full_message: Option<String>,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub error: Option<String>,
+}
+
+impl AiRunSummary {
+    pub fn made_no_progress(&self) -> bool {
+        self.files_touched.is_empty() && self.test_commands_run == 0 && self.proof_commands_run == 0
+    }
 }
 
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
@@ -380,9 +389,65 @@ fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn sanitize_multiline_message(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        // Strip ANSI escape sequences if any
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for seq_c in chars.by_ref() {
+                if seq_c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\n' {
+            cleaned.push('\n');
+        } else if c == '\r' || c == '\t' {
+            cleaned.push(' ');
+        } else if !c.is_control() {
+            cleaned.push(c);
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Extracts the meaningful inner command from common shell wrappers like
+/// `"C:\...\pwsh.exe" -NoProfile -Command "bun test"` or `/bin/bash -lc "pytest"` so live
+/// progress stays human-readable instead of displaying noisy executable paths.
+fn unwrap_shell_command(cmd: &str) -> &str {
+    let trimmed = cmd.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in [" -command ", " -lc ", " -c ", " /c "] {
+        if let Some(pos) = lower.find(marker) {
+            let inner = trimmed[pos + marker.len()..].trim();
+            let unquoted = inner
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(inner)
+                .trim();
+            if !unquoted.is_empty() {
+                return unquoted;
+            }
+        }
+    }
+    trimmed
+}
+
 fn classify_command_event(cmd: &str) -> LiveProgressEvent {
-    let lower = cmd.to_ascii_lowercase();
-    let short = sanitize_single_line(cmd, 72);
+    let inner = unwrap_shell_command(cmd);
+    let lower = inner.to_ascii_lowercase();
+    let short = sanitize_single_line(inner, 78);
     if lower.contains("assertledger")
         && (lower.contains("check") || lower.contains("verify") || lower.contains("replay"))
     {
@@ -402,6 +467,15 @@ fn classify_command_event(cmd: &str) -> LiveProgressEvent {
     } else {
         LiveProgressEvent::ShellCommand(short)
     }
+}
+
+fn make_assistant_note(raw: &str) -> Option<LiveProgressEvent> {
+    let short = sanitize_single_line(raw, 96);
+    if short.is_empty() {
+        return None;
+    }
+    let full = sanitize_multiline_message(raw, 1500);
+    Some(LiveProgressEvent::AssistantNote { short, full })
 }
 
 /// Parses one stdout line from `codex exec --json`, `claude --output-format stream-json`,
@@ -427,6 +501,11 @@ pub fn parse_stream_line(line: &str) -> Vec<LiveProgressEvent> {
                         && let Some(cmd) = item.get("command").and_then(Value::as_str)
                     {
                         events.push(classify_command_event(cmd));
+                    } else if event_type == "item.completed"
+                        && let Some(code) = item.get("exit_code").and_then(Value::as_i64)
+                        && code != 0
+                    {
+                        events.push(LiveProgressEvent::CommandFailed(code as i32));
                     }
                 }
                 "file_change" => {
@@ -443,11 +522,10 @@ pub fn parse_stream_line(line: &str) -> Vec<LiveProgressEvent> {
                     }
                 }
                 "agent_message" => {
-                    if let Some(text) = item.get("text").and_then(Value::as_str) {
-                        let note = sanitize_single_line(text, 88);
-                        if !note.is_empty() {
-                            events.push(LiveProgressEvent::AssistantNote(note));
-                        }
+                    if let Some(text) = item.get("text").and_then(Value::as_str)
+                        && let Some(ev) = make_assistant_note(text)
+                    {
+                        events.push(ev);
                     }
                 }
                 _ => {}
@@ -485,21 +563,18 @@ pub fn parse_stream_line(line: &str) -> Vec<LiveProgressEvent> {
                     }
                 } else if btype == "text"
                     && let Some(text) = block.get("text").and_then(Value::as_str)
+                    && let Some(ev) = make_assistant_note(text)
                 {
-                    let note = sanitize_single_line(text, 88);
-                    if !note.is_empty() {
-                        events.push(LiveProgressEvent::AssistantNote(note));
-                    }
+                    events.push(ev);
                 }
             }
             return events;
         }
         if event_type == "result" {
-            if let Some(res) = obj.get("result").and_then(Value::as_str) {
-                let note = sanitize_single_line(res, 88);
-                if !note.is_empty() {
-                    events.push(LiveProgressEvent::AssistantNote(note));
-                }
+            if let Some(res) = obj.get("result").and_then(Value::as_str)
+                && let Some(ev) = make_assistant_note(res)
+            {
+                events.push(ev);
             }
             events.push(LiveProgressEvent::TurnCompleted);
             return events;
@@ -508,12 +583,7 @@ pub fn parse_stream_line(line: &str) -> Vec<LiveProgressEvent> {
     }
 
     // Plain-text fallback
-    let note = sanitize_single_line(trimmed, 88);
-    if !note.is_empty() {
-        vec![LiveProgressEvent::AssistantNote(note)]
-    } else {
-        Vec::new()
-    }
+    make_assistant_note(trimmed).into_iter().collect()
 }
 
 pub fn apply_stream_events(
@@ -568,9 +638,23 @@ pub fn apply_stream_events(
                 summary.steps += 1;
                 let _ = writeln!(stdout, "  {ts} {} {}", style.dim("·"), style.dim(cmd));
             }
-            LiveProgressEvent::AssistantNote(note) => {
-                summary.last_note = Some(note.clone());
-                let _ = writeln!(stdout, "  {ts} {} {note}", style.dim("·"));
+            LiveProgressEvent::CommandFailed(code) => {
+                summary.failed_commands += 1;
+                let msg = match lang {
+                    Lang::Fr => format!("Commande bloquee ou en echec (code {code})"),
+                    Lang::En => format!("Command blocked or failed (exit {code})"),
+                };
+                let _ = writeln!(
+                    stdout,
+                    "  {ts} {} {}",
+                    style.bold_yellow("!"),
+                    style.yellow(&msg)
+                );
+            }
+            LiveProgressEvent::AssistantNote { short, full } => {
+                summary.last_note = Some(short.clone());
+                summary.last_full_message = Some(full.clone());
+                let _ = writeln!(stdout, "  {ts} {} {short}", style.dim("·"));
             }
             LiveProgressEvent::TurnCompleted => {
                 summary.steps += 1;
@@ -824,6 +908,42 @@ mod tests {
         assert_eq!(
             parse_stream_line(codex_cmd),
             vec![LiveProgressEvent::TestCommand("bun test".to_string())]
+        );
+
+        let wrapped_pwsh = r#"{"type":"item.started","item":{"type":"command_execution","command":"\"C:\\Users\\Guillaume\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe\" -NoProfile -Command \"bun test\""}}"#;
+        assert_eq!(
+            parse_stream_line(wrapped_pwsh),
+            vec![LiveProgressEvent::TestCommand("bun test".to_string())]
+        );
+
+        let failed_cmd =
+            r#"{"type":"item.completed","item":{"type":"command_execution","exit_code":1}}"#;
+        assert_eq!(
+            parse_stream_line(failed_cmd),
+            vec![LiveProgressEvent::CommandFailed(1)]
+        );
+
+        let long_msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"La passe est bloquee par l'environnement d'execution : le terminal echoue a demarrer a cause du sandbox Windows local.\nDetail complet conserve."}}"#;
+        let parsed_msg = parse_stream_line(long_msg);
+        assert_eq!(parsed_msg.len(), 1);
+        let mut msg_summary = AiRunSummary::default();
+        let mut msg_out = Vec::new();
+        apply_stream_events(
+            &parsed_msg,
+            2,
+            Lang::Fr,
+            Style::new(false),
+            &mut msg_summary,
+            &mut msg_out,
+        );
+        assert!(msg_summary.made_no_progress());
+        assert!(
+            msg_summary
+                .last_full_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("Detail complet conserve."),
+            "must retain full untruncated assistant message"
         );
 
         let codex_proof = r#"{"type":"item.started","item":{"type":"command_execution","command":"assertledger check . --dry-run"}}"#;

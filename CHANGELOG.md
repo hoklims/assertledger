@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.8.1] - 2026-12-04
+
+AssertLedger v3.8.1 eliminates dead ends in the interactive `assertledger start` AI wizard and
+improves live progress readability on Windows:
+
+- **Guided recovery menu instead of dead ends (`start_cli.rs`)**:
+  - When an automatic provider pass finishes without producing a verified proof (for example when a
+    local CLI sandbox blocks terminal startup), AssertLedger no longer prints a misleading green
+    checkmark or drops the user back to the shell.
+  - Displays the full untruncated assistant message explaining the block and immediately offers a
+    clear recovery menu: `[1]` switch to editor mode (copy prompt to clipboard & verify right
+    here), `[2]` try another subscription provider, `[3]` configure/review Label maintenance hooks
+    & assistants right now, or `[0]` finish for now.
+- **Readable live command progress (`ai_runner.rs`)**:
+  - Unwraps noisy shell wrappers (`pwsh.exe -Command "..."`, `bash -lc "..."`) before displaying
+    and classifying live test/proof commands, and surfaces non-zero command failures explicitly.
+
 ## [3.8.0] - 2026-12-04
 
 AssertLedger v3.8.0 turns `assertledger start` into a complete end-to-end guided wizard from
