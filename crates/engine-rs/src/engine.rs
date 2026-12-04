@@ -151,7 +151,21 @@ fn walk_visit(
     };
     let dir_label = if rel_dir.is_empty() { "." } else { rel_dir };
     let mut names: Vec<String> = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{dir_label}: {e}"))? {
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && !rel_dir.is_empty()
+                && dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(crate::scan::is_standard_noisy_dir_name) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(format!("{dir_label}: {e}")),
+    };
+    for entry in entries {
         let entry = entry.map_err(|e| format!("{dir_label}: {e}"))?;
         names.push(entry.file_name().to_string_lossy().into_owned());
     }
@@ -174,7 +188,16 @@ fn walk_visit(
             continue;
         }
         let full = root.join(&relative);
-        let meta = std::fs::symlink_metadata(&full).map_err(|e| format!("{relative}: {e}"))?;
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && crate::scan::is_standard_noisy_dir_name(&name) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("{relative}: {e}")),
+        };
         let key = portable_path_key(&relative)?;
         if let Some(existing) = spellings.get(&key)
             && existing != &relative

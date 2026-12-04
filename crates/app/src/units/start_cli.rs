@@ -36,11 +36,13 @@ use engine_rs::scan::{
 use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
-use crate::units::ai_runner::{self, AiProvider, ProviderExecutionMode, SandboxBlockKind};
+use std::time::Duration;
+
 use crate::units::brief::{self, Lang};
 use crate::units::engine_cli::{self, ExistingConfigStatus};
 use crate::units::prefs::{self, Tone, UserPreferences};
 use crate::units::tty::{self, Style};
+use crate::units::unix_cli::{self, PromptFocus, WatchOutcome};
 use crate::units::view_cli;
 
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
@@ -72,8 +74,7 @@ Options:
   --out <file.html>           Write the Simple View Proof Explorer HTML report to this path
   --json                      Emit pure machine-readable JSON output (no ANSI colors)
   --tone <human|dev>          Output style: human (plain language) or dev (technical dashboard)
-  --provider <name>           Pre-select AI subscription provider (codex|claude-code|antigravity|cursor|gemini)
-  --no-prompt                 Disable interactive wizard prompts even on a terminal
+  --no-prompt                 Disable interactive prompts even on a terminal
   --lang <fr|en>              Output language (defaults to saved preference / ASSERTLEDGER_LANG / LANG)
   -h, --help                  Show this help message
 ";
@@ -88,7 +89,6 @@ struct StartOptions {
     out_path: Option<PathBuf>,
     json: bool,
     tone: Option<Tone>,
-    provider: Option<AiProvider>,
     no_prompt: bool,
     lang: Option<Lang>,
     help: bool,
@@ -147,26 +147,6 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, String> {
                 opts.no_prompt = true;
                 idx += 1;
             }
-            "--provider" => {
-                if opts.provider.is_some() {
-                    return Err("Duplicate --provider flag".to_string());
-                }
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --provider".to_string());
-                };
-                if val.starts_with('-') {
-                    return Err(format!("Invalid value for --provider: '{val}'"));
-                }
-                opts.provider = Some(AiProvider::parse(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--provider=") => {
-                if opts.provider.is_some() {
-                    return Err("Duplicate --provider flag".to_string());
-                }
-                opts.provider = Some(AiProvider::parse(&other["--provider=".len()..])?);
-                idx += 1;
-            }
             "--tone" => {
                 if opts.tone.is_some() {
                     return Err("Duplicate --tone flag".to_string());
@@ -223,7 +203,7 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, String> {
     Ok(opts)
 }
 
-fn discover_manifest(root: &Path) -> Option<(PathBuf, String)> {
+pub(crate) fn discover_manifest(root: &Path) -> Option<(PathBuf, String)> {
     for rel in MANIFEST_CANDIDATES {
         let candidate = root.join(rel);
         if candidate.is_file() {
@@ -234,12 +214,12 @@ fn discover_manifest(root: &Path) -> Option<(PathBuf, String)> {
 }
 
 #[derive(Debug, Clone)]
-struct DiscoveredCampaign {
-    rel_path: String,
-    isolation_kind: String,
+pub(crate) struct DiscoveredCampaign {
+    pub(crate) rel_path: String,
+    pub(crate) isolation_kind: String,
 }
 
-fn discover_campaign_file(root: &Path) -> Option<DiscoveredCampaign> {
+pub(crate) fn discover_campaign_file(root: &Path) -> Option<DiscoveredCampaign> {
     for rel in CAMPAIGN_CANDIDATES {
         let full = root.join(rel);
         if !full.is_file() {
@@ -270,19 +250,19 @@ fn discover_campaign_file(root: &Path) -> Option<DiscoveredCampaign> {
     None
 }
 
-struct MaturityAssessment {
-    score: usize,
-    max_score: usize,
-    percent: usize,
-    has_framework: bool,
-    has_tests: bool,
-    is_plugged: bool,
-    has_valid_proof: bool,
-    gate_enabled: bool,
+pub(crate) struct MaturityAssessment {
+    pub(crate) score: usize,
+    pub(crate) max_score: usize,
+    pub(crate) percent: usize,
+    pub(crate) has_framework: bool,
+    pub(crate) has_tests: bool,
+    pub(crate) is_plugged: bool,
+    pub(crate) has_valid_proof: bool,
+    pub(crate) gate_enabled: bool,
 }
 
 impl MaturityAssessment {
-    fn compute(
+    pub(crate) fn compute(
         has_framework: bool,
         has_tests: bool,
         is_plugged: bool,
@@ -312,7 +292,7 @@ impl MaturityAssessment {
     }
 }
 
-enum ProofStepResult {
+pub(crate) enum ProofStepResult {
     ReplayedExisting {
         label: String,
         valid: bool,
@@ -457,7 +437,7 @@ fn format_list(items: &[String], empty_label: &str) -> String {
     }
 }
 
-fn count_pending_plug_changes(plug: &PlugResult) -> usize {
+pub(crate) fn count_pending_plug_changes(plug: &PlugResult) -> usize {
     plug.actions
         .iter()
         .filter(|a| {
@@ -855,7 +835,11 @@ fn render_candidate_verdict(
     }
 }
 
-fn render_three_worlds_matrix(manifest: &Value, lang: Lang, style: Style) -> Vec<String> {
+pub(crate) fn render_three_worlds_matrix(
+    manifest: &Value,
+    lang: Lang,
+    style: Style,
+) -> Vec<String> {
     let Some(candidates) = manifest.get("candidates").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -1627,11 +1611,10 @@ pub fn run_start_interactive(
                 opts.write,
                 opts.gate,
                 effective_gate_request,
-                opts.provider,
-                &saved_prefs,
-                prefs_dir_override,
                 allow_external_exec,
                 &frameworks,
+                has_git,
+                campaign_file.as_ref(),
                 test_file_count,
                 existing_config_status.as_ref(),
                 &test_hygiene,
@@ -3430,23 +3413,6 @@ fn render_guided_human_friendly(
     }
 }
 
-fn save_provider_preference(
-    tone: Tone,
-    lang: Lang,
-    provider: AiProvider,
-    prefs_dir_override: Option<&Path>,
-) {
-    let updated = UserPreferences {
-        tone: Some(tone),
-        lang: Some(lang),
-        provider: Some(provider.as_str().to_string()),
-    };
-    let _ = match prefs_dir_override {
-        Some(dir) => prefs::save_user_preferences_to_dir(dir, &updated),
-        None => prefs::save_user_preferences(&updated),
-    };
-}
-
 fn parse_harness_selection_input(raw: &str, default_harnesses: &[Harness]) -> Vec<Harness> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3482,94 +3448,6 @@ fn parse_harness_selection_input(raw: &str, default_harnesses: &[Harness]) -> Ve
     } else {
         selected
     }
-}
-
-fn prompt_subscription_provider(
-    preferred: Option<AiProvider>,
-    detected: &[(AiProvider, Option<PathBuf>)],
-    lang: Lang,
-    style: Style,
-    stdin: &mut impl BufRead,
-    stdout: &mut impl Write,
-) -> Option<(AiProvider, Option<PathBuf>)> {
-    let default_idx = preferred
-        .and_then(|p| detected.iter().position(|(cand, _)| *cand == p))
-        .or_else(|| detected.iter().position(|(_, bin)| bin.is_some()))
-        .unwrap_or(0);
-
-    let _ = writeln!(stdout);
-    match lang {
-        Lang::Fr => {
-            let _ = writeln!(
-                stdout,
-                "{}",
-                style.bold(
-                    "Quel fournisseur d'abonnement utilises-tu pour lancer la passe de couverture & validation ?"
-                )
-            );
-        }
-        Lang::En => {
-            let _ = writeln!(
-                stdout,
-                "{}",
-                style.bold(
-                    "Which AI subscription provider do you use to run the coverage & verification pass?"
-                )
-            );
-        }
-    }
-    for (idx, (provider, bin)) in detected.iter().enumerate() {
-        let num = idx + 1;
-        let badge = match (bin.is_some(), lang) {
-            (true, Lang::Fr) => style.bold_green("✓ CLI detecte (lancement direct)"),
-            (true, Lang::En) => style.bold_green("✓ CLI detected (direct launch)"),
-            (false, Lang::Fr) => style.dim("○ mode editeur (prompt pret a coller)"),
-            (false, Lang::En) => style.dim("○ editor mode (ready-to-paste prompt)"),
-        };
-        let num_str = if idx == default_idx {
-            style.bold_cyan(&format!("[{num}]"))
-        } else {
-            style.cyan(&format!("[{num}]"))
-        };
-        let _ = writeln!(
-            stdout,
-            "  {} {:<25} {}",
-            num_str,
-            provider.display_name(),
-            badge
-        );
-    }
-    let cancel_label = match lang {
-        Lang::Fr => "Passer cette etape",
-        Lang::En => "Skip this step",
-    };
-    let _ = writeln!(stdout, "  {} {cancel_label}", style.dim("[0]"));
-    let default_num = default_idx + 1;
-    let prompt_label = match lang {
-        Lang::Fr => format!("Ton choix [{default_num}] : "),
-        Lang::En => format!("Your choice [{default_num}]: "),
-    };
-    let _ = write!(stdout, "{prompt_label}");
-    let _ = stdout.flush();
-
-    let answer = read_bounded_line(stdin)?;
-    let lower = answer.to_ascii_lowercase();
-    if matches!(lower.as_str(), "0" | "q" | "quit" | "non" | "no" | "skip") {
-        return None;
-    }
-    if lower.is_empty() {
-        return detected.get(default_idx).cloned();
-    }
-    if let Ok(num) = lower.parse::<usize>()
-        && num >= 1
-        && num <= detected.len()
-    {
-        return detected.get(num - 1).cloned();
-    }
-    if let Ok(parsed) = AiProvider::parse(&lower) {
-        return detected.iter().find(|(p, _)| *p == parsed).cloned();
-    }
-    detected.get(default_idx).cloned()
 }
 
 fn render_before_after_delta(
@@ -3682,19 +3560,12 @@ fn render_before_after_delta(
 
 fn prompt_target_setup_harnesses(
     root: &Path,
-    chosen_provider: Option<AiProvider>,
     lang: Lang,
     style: Style,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
 ) -> Vec<Harness> {
     let mut defaults = detect_harnesses(root);
-    if let Some(prov) = chosen_provider {
-        let h = prov.default_harness();
-        if !defaults.contains(&h) {
-            defaults.push(h);
-        }
-    }
     if root.join(".git").is_dir() && !defaults.contains(&Harness::Git) {
         defaults.push(Harness::Git);
     }
@@ -3776,249 +3647,123 @@ fn prompt_target_setup_harnesses(
     parse_harness_selection_input(&answer, &defaults)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProofWaitChoice {
+    VerifyNow,
+    WatchLive,
+    Skip,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_editor_prompt_flow(
-    provider: AiProvider,
+fn run_unix_prompt_handoff(
     full_prompt: &str,
     allow_external_exec: bool,
     lang: Lang,
     style: Style,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
-) -> bool {
-    let copied = allow_external_exec && ai_runner::try_copy_to_clipboard(full_prompt);
+) -> ProofWaitChoice {
+    let copied = allow_external_exec && unix_cli::try_copy_to_clipboard(full_prompt);
     let _ = writeln!(stdout);
     let prompt_lines: Vec<String> = full_prompt.lines().map(ToOwned::to_owned).collect();
     let box_title = match lang {
-        Lang::Fr => format!("Prompt pret pour {}", provider.display_name()),
-        Lang::En => format!("Ready prompt for {}", provider.display_name()),
+        Lang::Fr => "Prompt cible AssertLedger (assertledger prompt)",
+        Lang::En => "Focused AssertLedger prompt (assertledger prompt)",
     };
     let _ = writeln!(
         stdout,
         "{}",
-        style.panel_box(&box_title, "AssertLedger", &prompt_lines, 74)
+        style.panel_box(box_title, "Unix pipe ready", &prompt_lines, 74)
     );
     match (lang, copied) {
         (Lang::Fr, true) => {
             let _ = writeln!(
                 stdout,
-                "{} Prompt copie dans ton presse-papiers ! Colle-le dans {}.",
-                style.bold_green("✓"),
-                style.bold(provider.display_name())
+                "{} Prompt copie dans ton presse-papiers ! Colle-le dans ton assistant IA (Antigravity, Cursor, Codex, Claude Code...).",
+                style.bold_green("✓")
             );
         }
         (Lang::En, true) => {
             let _ = writeln!(
                 stdout,
-                "{} Prompt copied to your clipboard! Paste it into {}.",
-                style.bold_green("✓"),
-                style.bold(provider.display_name())
+                "{} Prompt copied to your clipboard! Paste it into your AI assistant (Antigravity, Cursor, Codex, Claude Code...).",
+                style.bold_green("✓")
             );
         }
         (Lang::Fr, false) => {
             let _ = writeln!(
                 stdout,
-                "{} Copie-colle le prompt ci-dessus dans {}.",
-                style.bold_cyan("→"),
-                style.bold(provider.display_name())
+                "{} Copie le prompt ci-dessus dans ton assistant IA, ou pipe-le en CLI :",
+                style.bold_cyan("→")
             );
         }
         (Lang::En, false) => {
             let _ = writeln!(
                 stdout,
-                "{} Copy-paste the prompt above into {}.",
-                style.bold_cyan("→"),
-                style.bold(provider.display_name())
+                "{} Paste the prompt above into your AI assistant, or pipe it via CLI:",
+                style.bold_cyan("→")
             );
         }
     }
+    let _ = writeln!(
+        stdout,
+        "  {} {}  |  {}",
+        style.dim("Unix :"),
+        style.cyan("assertledger prompt | codex exec -"),
+        style.cyan("assertledger prompt | claude -p")
+    );
     let wait_prompt = match lang {
         Lang::Fr => {
-            "Appuie sur Entree des que ton assistant a termine pour verifier la couverture et le Label (ou 'q' pour passer) : "
+            "Appuie sur Entree pour verifier la preuve maintenant, 'w' pour surveiller en direct (assertledger watch), ou 'q' pour passer : "
         }
         Lang::En => {
-            "Press Enter once your assistant finishes to verify coverage and award the Label (or 'q' to skip): "
+            "Press Enter to verify proof now, 'w' to watch live (assertledger watch), or 'q' to skip: "
         }
     };
     let _ = write!(stdout, "{wait_prompt}");
     let _ = stdout.flush();
-    matches!(
-        read_bounded_line(stdin),
-        Some(ans) if !matches!(ans.to_ascii_lowercase().as_str(), "q" | "quit")
-    )
+    match read_bounded_line(stdin) {
+        Some(ans) => match ans.to_ascii_lowercase().as_str() {
+            "q" | "quit" | "skip" => ProofWaitChoice::Skip,
+            "w" | "watch" => ProofWaitChoice::WatchLive,
+            _ => ProofWaitChoice::VerifyNow,
+        },
+        None => ProofWaitChoice::Skip,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PostPassRecoveryAction {
-    RetryCodexUnsandboxed,
-    EditorClipboard,
-    SwitchProvider,
+enum PostCheckAction {
+    VerifyAgain,
+    WatchLive,
     ConfigureSetupNow,
     Finish,
 }
 
-fn render_codex_sandbox_block_diagnostic(
-    kind: SandboxBlockKind,
-    exec_mode: ProviderExecutionMode,
-    lang: Lang,
-    style: Style,
-    stdout: &mut impl Write,
-) {
-    let cause = match (kind, lang) {
-        (SandboxBlockKind::WindowsAclSetupRefresh, Lang::Fr) => {
-            "Cause identifiee : le sandbox Windows (elevated) de Codex echoue a modifier les permissions ACL de ce dossier (`os error 5` / `setup refresh had errors`) — bug connu d'OpenAI Codex sous Windows, pas un bug de ton projet."
-        }
-        (SandboxBlockKind::WindowsAclSetupRefresh, Lang::En) => {
-            "Identified cause: Codex's Windows elevated sandbox failed to update folder ACLs (`os error 5` / `setup refresh had errors`) — a known OpenAI Codex Windows issue, not a bug in your repository."
-        }
-        (SandboxBlockKind::WindowsSplitRoots, Lang::Fr) => {
-            "Cause identifiee : le sandbox Windows non-eleve de Codex refuse les racines d'ecriture separees (`split writable root sets`) sur ce poste."
-        }
-        (SandboxBlockKind::WindowsSplitRoots, Lang::En) => {
-            "Identified cause: Codex's Windows unelevated sandbox refused split writable root sets on this machine."
-        }
-        (SandboxBlockKind::WindowsChildInit, Lang::Fr) => {
-            "Cause identifiee : le conteneur Windows de Codex (MXC / ConPTY) echoue a initialiser le shell enfant (`0xC0000142` / `-1073741502`)."
-        }
-        (SandboxBlockKind::WindowsChildInit, Lang::En) => {
-            "Identified cause: Codex's Windows container sandbox (MXC / ConPTY) failed to initialize the child shell (`0xC0000142` / `-1073741502`)."
-        }
-        (SandboxBlockKind::GenericSandboxBlock, Lang::Fr) => {
-            "Cause identifiee : le sandbox local de Codex bloque le demarrage du terminal sur ce poste."
-        }
-        (SandboxBlockKind::GenericSandboxBlock, Lang::En) => {
-            "Identified cause: Codex's local sandbox is blocking terminal startup on this machine."
-        }
-    };
-    let _ = writeln!(
-        stdout,
-        "  {} {}",
-        style.bold_yellow("!"),
-        style.yellow(cause)
-    );
-
-    let permanent_fix = match lang {
-        Lang::Fr => {
-            "Pour reparer Codex durablement : 'winget upgrade OpenAI.Codex' (ou rends ton compte Windows proprietaire du dossier puis lance 'codex sandbox setup --elevated --current-user')."
-        }
-        Lang::En => {
-            "Permanent Codex fix: run 'winget upgrade OpenAI.Codex' (or take ownership of the repo folder and run 'codex sandbox setup --elevated --current-user')."
-        }
-    };
-    let _ = writeln!(stdout, "  {} {}", style.dim("·"), style.dim(permanent_fix));
-
-    let tip = match (exec_mode, lang) {
-        (ProviderExecutionMode::Sandboxed, Lang::Fr) => {
-            "Pour debloquer tout de suite : choisis [1] pour relancer Codex en mode local non-sandboxe (UNSANDBOXED sur ce depot de confiance), ou [2] pour le mode editeur."
-        }
-        (ProviderExecutionMode::Sandboxed, Lang::En) => {
-            "To unblock right now: choose [1] to relaunch Codex in trusted-local UNSANDBOXED mode on this repository, or [2] for editor mode."
-        }
-        (ProviderExecutionMode::TrustedLocalUnsandboxed, Lang::Fr) => {
-            "Conseil : choisis [1] ci-dessous pour basculer en mode editeur (prompt copie dans le presse-papiers)."
-        }
-        (ProviderExecutionMode::TrustedLocalUnsandboxed, Lang::En) => {
-            "Tip: choose [1] below to switch to editor mode (prompt copied to your clipboard)."
-        }
-    };
-    let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), tip);
-}
-
-fn prompt_post_pass_recovery(
-    offer_unsandboxed_codex: bool,
+fn prompt_post_check_next(
     lang: Lang,
     style: Style,
     stdin: &mut impl BufRead,
     stdout: &mut impl Write,
-) -> PostPassRecoveryAction {
+) -> PostCheckAction {
     let _ = writeln!(stdout);
-    if offer_unsandboxed_codex {
-        match lang {
-            Lang::Fr => {
-                let _ = writeln!(stdout, "{}", style.bold("Que veux-tu faire maintenant ?"));
-                let _ = writeln!(
-                    stdout,
-                    "  {} Relancer Codex en mode local non-sandboxe {}",
-                    style.bold_yellow("[1]"),
-                    style.dim("(UNSANDBOXED — code local de confiance uniquement)")
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} Basculer en mode editeur {}",
-                    style.bold_cyan("[2]"),
-                    style.dim("(copier le prompt dans le presse-papiers et verifier ici)")
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} Essayer un autre fournisseur d'abonnement",
-                    style.cyan("[3]")
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} Configurer / verifier le maintien du Label (assistants & hooks) des maintenant",
-                    style.cyan("[4]")
-                );
-                let _ = writeln!(stdout, "  {} Terminer pour l'instant", style.dim("[0]"));
-                let _ = write!(stdout, "Ton choix [2] : ");
-            }
-            Lang::En => {
-                let _ = writeln!(stdout, "{}", style.bold("What would you like to do next?"));
-                let _ = writeln!(
-                    stdout,
-                    "  {} Relaunch Codex in local non-sandboxed mode {}",
-                    style.bold_yellow("[1]"),
-                    style.dim("(UNSANDBOXED — trusted local code only)")
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} Switch to editor mode {}",
-                    style.bold_cyan("[2]"),
-                    style.dim("(copy prompt to clipboard and verify right here)")
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} Try another AI subscription provider",
-                    style.cyan("[3]")
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} Set up / review Label maintenance (assistants & hooks) right now",
-                    style.cyan("[4]")
-                );
-                let _ = writeln!(stdout, "  {} Finish for now", style.dim("[0]"));
-                let _ = write!(stdout, "Your choice [2]: ");
-            }
-        }
-        let _ = stdout.flush();
-        let Some(ans) = read_bounded_line(stdin) else {
-            return PostPassRecoveryAction::Finish;
-        };
-        return match ans.to_ascii_lowercase().as_str() {
-            "1" | "unsandboxed" | "local" => PostPassRecoveryAction::RetryCodexUnsandboxed,
-            "" | "2" | "editeur" | "editor" => PostPassRecoveryAction::EditorClipboard,
-            "3" | "autre" | "provider" => PostPassRecoveryAction::SwitchProvider,
-            "4" | "setup" | "hooks" | "config" => PostPassRecoveryAction::ConfigureSetupNow,
-            _ => PostPassRecoveryAction::Finish,
-        };
-    }
-
     match lang {
         Lang::Fr => {
             let _ = writeln!(stdout, "{}", style.bold("Que veux-tu faire maintenant ?"));
             let _ = writeln!(
                 stdout,
-                "  {} Basculer en mode editeur {}",
-                style.bold_cyan("[1]"),
-                style.dim("(copier le prompt dans le presse-papiers et verifier ici)")
+                "  {} Re-verifier la preuve maintenant",
+                style.bold_cyan("[1]")
             );
             let _ = writeln!(
                 stdout,
-                "  {} Essayer un autre fournisseur d'abonnement",
-                style.cyan("[2]")
+                "  {} Surveiller en direct jusqu'a arrivee de la preuve {}",
+                style.cyan("[2]"),
+                style.dim("(assertledger watch)")
             );
             let _ = writeln!(
                 stdout,
-                "  {} Configurer / verifier le maintien du Label (assistants & hooks) des maintenant",
+                "  {} Configurer / verifier les assistants & hooks des maintenant",
                 style.cyan("[3]")
             );
             let _ = writeln!(stdout, "  {} Terminer pour l'instant", style.dim("[0]"));
@@ -4026,20 +3771,16 @@ fn prompt_post_pass_recovery(
         }
         Lang::En => {
             let _ = writeln!(stdout, "{}", style.bold("What would you like to do next?"));
+            let _ = writeln!(stdout, "  {} Re-check proof now", style.bold_cyan("[1]"));
             let _ = writeln!(
                 stdout,
-                "  {} Switch to editor mode {}",
-                style.bold_cyan("[1]"),
-                style.dim("(copy prompt to clipboard and verify right here)")
+                "  {} Watch live until the proof arrives {}",
+                style.cyan("[2]"),
+                style.dim("(assertledger watch)")
             );
             let _ = writeln!(
                 stdout,
-                "  {} Try another AI subscription provider",
-                style.cyan("[2]")
-            );
-            let _ = writeln!(
-                stdout,
-                "  {} Set up / review Label maintenance (assistants & hooks) right now",
+                "  {} Set up / review assistants & hooks right now",
                 style.cyan("[3]")
             );
             let _ = writeln!(stdout, "  {} Finish for now", style.dim("[0]"));
@@ -4048,13 +3789,13 @@ fn prompt_post_pass_recovery(
     }
     let _ = stdout.flush();
     let Some(ans) = read_bounded_line(stdin) else {
-        return PostPassRecoveryAction::Finish;
+        return PostCheckAction::Finish;
     };
     match ans.to_ascii_lowercase().as_str() {
-        "" | "1" | "editeur" | "editor" => PostPassRecoveryAction::EditorClipboard,
-        "2" | "autre" | "provider" => PostPassRecoveryAction::SwitchProvider,
-        "3" | "setup" | "hooks" | "config" => PostPassRecoveryAction::ConfigureSetupNow,
-        _ => PostPassRecoveryAction::Finish,
+        "" | "1" | "check" | "verifier" => PostCheckAction::VerifyAgain,
+        "2" | "w" | "watch" => PostCheckAction::WatchLive,
+        "3" | "setup" | "hooks" | "config" => PostCheckAction::ConfigureSetupNow,
+        _ => PostCheckAction::Finish,
     }
 }
 
@@ -4068,11 +3809,10 @@ fn run_interactive_progression(
     already_wrote: bool,
     already_gated: bool,
     effective_gate_request: bool,
-    explicit_provider: Option<AiProvider>,
-    saved_prefs: &UserPreferences,
-    prefs_dir_override: Option<&Path>,
     allow_external_exec: bool,
     frameworks: &[String],
+    has_git: bool,
+    campaign_file: Option<&DiscoveredCampaign>,
     initial_test_file_count: u64,
     existing_config_status: Option<&ExistingConfigStatus>,
     initial_hygiene: &TestHygieneSummary,
@@ -4088,12 +3828,6 @@ fn run_interactive_progression(
     let mut has_tests_now = maturity.has_tests;
     let mut refreshed_proof_failed: Option<bool> = None;
     let mut force_setup_stage = false;
-    let mut chosen_provider = explicit_provider.or_else(|| {
-        saved_prefs
-            .provider
-            .as_deref()
-            .and_then(|s| AiProvider::parse(s).ok())
-    });
 
     // Stage 1: Offer to update outdated local AssertLedger config in place
     if matches!(
@@ -4135,331 +3869,186 @@ fn run_interactive_progression(
         }
     }
 
-    // Stage 2: Subscription AI coverage & verification pass with live progress + guided recovery
+    // Stage 2: Pure Unix handoff — copy surgical prompt + verify or watch passively (ZERO AI CLI spawning)
     if !has_valid_proof_now {
         let _ = writeln!(stdout);
         let launch_prompt = match (lang, tone) {
             (Lang::Fr, Tone::Human) => {
-                "Veux-tu lancer maintenant une passe de couverture & validation avec ton assistant IA pour viser le Label AssertLedger ? [o/N] "
+                "Veux-tu preparer le prompt cible pour ton assistant IA et verifier la preuve ici pour viser le Label AssertLedger ? [o/N] "
             }
             (Lang::Fr, Tone::Dev) => {
-                "Lancer une passe de couverture & preuve via votre assistant IA maintenant ? [o/N] "
+                "Generer le prompt cible ('assertledger prompt') et verifier la preuve maintenant ? [o/N] "
             }
             (Lang::En, Tone::Human) => {
-                "Want to launch a test coverage & verification pass with your AI assistant now to earn the AssertLedger Label? [y/N] "
+                "Want to copy the focused prompt for your AI assistant and verify the proof right here for the AssertLedger Label? [y/N] "
             }
             (Lang::En, Tone::Dev) => {
-                "Launch a coverage & proof pass via your AI assistant now? [y/N] "
+                "Generate the focused prompt ('assertledger prompt') and verify proof now? [y/N] "
             }
         };
         if prompt_yes_no(launch_prompt, stdin, stdout) {
-            let detected = if allow_external_exec {
-                ai_runner::detect_installed_providers()
-            } else {
-                AiProvider::ALL.iter().copied().map(|p| (p, None)).collect()
-            };
             let project_name = root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("repository");
-            let full_prompt = ai_runner::build_detailed_coverage_prompt(
+            let full_prompt = unix_cli::build_surgical_prompt(
                 project_name,
                 frameworks,
                 initial_test_file_count,
+                has_git,
+                campaign_file,
                 initial_hygiene,
+                PromptFocus::Proof,
                 lang,
             );
 
-            let mut pending_choice = prompt_subscription_provider(
-                chosen_provider,
-                &detected,
+            let mut next_wait = run_unix_prompt_handoff(
+                &full_prompt,
+                allow_external_exec,
                 lang,
                 style,
                 stdin,
                 stdout,
             );
-            let mut force_editor_mode = false;
-            let mut next_exec_mode = ProviderExecutionMode::Sandboxed;
 
-            while let Some((provider, maybe_bin)) = pending_choice.take() {
-                chosen_provider = Some(provider);
-                save_provider_preference(tone, lang, provider, prefs_dir_override);
-
-                let current_exec_mode = next_exec_mode;
-                next_exec_mode = ProviderExecutionMode::Sandboxed;
-
-                let use_cli_bin = if force_editor_mode { None } else { maybe_bin };
-                force_editor_mode = false;
-                let mut offer_unsandboxed_codex = false;
-
-                let proceed_to_recheck = if let Some(ref bin_path) = use_cli_bin {
-                    let spec = ai_runner::build_provider_command_with_mode(
-                        provider,
-                        bin_path,
-                        root,
-                        &full_prompt,
-                        current_exec_mode,
-                    );
-                    let _ = writeln!(stdout);
-                    match lang {
-                        Lang::Fr => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Lancement de {} ({})...",
-                                style.bold_cyan("▶"),
-                                style.bold(provider.display_name()),
-                                style.dim(&spec.display_command)
-                            );
-                            let _ = writeln!(
-                                stdout,
-                                "  {} Suivi de l'avancement en direct :",
-                                style.dim("·")
-                            );
-                        }
-                        Lang::En => {
-                            let _ = writeln!(
-                                stdout,
-                                "{} Launching {} ({})...",
-                                style.bold_cyan("▶"),
-                                style.bold(provider.display_name()),
-                                style.dim(&spec.display_command)
-                            );
-                            let _ = writeln!(stdout, "  {} Live progress:", style.dim("·"));
-                        }
-                    }
-                    let _ = stdout.flush();
-
-                    let run_summary = ai_runner::run_provider_cli(&spec, root, lang, style, stdout);
-                    let secs = (run_summary.elapsed_ms / 1000).max(1);
-                    let stalled = run_summary.error.is_some()
-                        || (spec.structured_telemetry && run_summary.made_no_progress());
-                    if stalled {
-                        let _ = writeln!(stdout);
-                        let headline = match lang {
-                            Lang::Fr => format!(
-                                "La passe automatique via {} n'a pas pu aboutir ({secs}s · {} fichier(s) touche(s), {} test(s), {} preuve(s)).",
-                                provider.display_name(),
-                                run_summary.files_touched.len(),
-                                run_summary.test_commands_run,
-                                run_summary.proof_commands_run
-                            ),
-                            Lang::En => format!(
-                                "Automatic pass via {} did not complete ({secs}s · {} file(s) edited, {} test run(s), {} proof run(s)).",
-                                provider.display_name(),
-                                run_summary.files_touched.len(),
-                                run_summary.test_commands_run,
-                                run_summary.proof_commands_run
-                            ),
-                        };
-                        let _ = writeln!(
-                            stdout,
-                            "  {} {}",
-                            style.bold_yellow("!"),
-                            style.yellow(&headline)
-                        );
-                        if let Some(err) = run_summary.error.as_deref() {
-                            let _ = writeln!(stdout, "    {}", style.dim(err));
-                        }
-                        if let Some(full_msg) = run_summary.last_full_message.as_deref() {
-                            let header = match lang {
-                                Lang::Fr => "Detail renvoye par l'assistant :",
-                                Lang::En => "Full assistant message:",
-                            };
-                            let _ = writeln!(stdout, "  {}", style.bold(header));
-                            for line in full_msg.lines() {
-                                let _ = writeln!(stdout, "    {}", style.dim(line));
-                            }
-                        }
-                        if let Some(block_kind) =
-                            ai_runner::detect_codex_sandbox_block(provider, &run_summary)
-                        {
-                            render_codex_sandbox_block_diagnostic(
-                                block_kind,
-                                current_exec_mode,
-                                lang,
-                                style,
-                                stdout,
-                            );
-                            offer_unsandboxed_codex =
-                                current_exec_mode == ProviderExecutionMode::Sandboxed;
+            loop {
+                match next_wait {
+                    ProofWaitChoice::Skip => break,
+                    ProofWaitChoice::WatchLive => {
+                        let watch_timeout = if allow_external_exec {
+                            None
                         } else {
-                            let tip = match lang {
-                                Lang::Fr => {
-                                    "Conseil : si le sandbox local du CLI bloque le terminal, choisis [1] ci-dessous pour copier le prompt directement dans ton editeur."
-                                }
-                                Lang::En => {
-                                    "Tip: if the local CLI sandbox blocks the terminal, pick [1] below to copy the prompt straight into your editor."
-                                }
-                            };
-                            let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), tip);
-                        }
-                    } else {
-                        match lang {
-                            Lang::Fr => {
-                                let _ = writeln!(
-                                    stdout,
-                                    "  {} Passe terminee en {secs}s ({} fichier(s) touche(s), {} lancement(s) de tests, {} commande(s) de preuve).",
-                                    style.bold_green("✓"),
-                                    run_summary.files_touched.len(),
-                                    run_summary.test_commands_run,
-                                    run_summary.proof_commands_run
-                                );
-                            }
-                            Lang::En => {
-                                let _ = writeln!(
-                                    stdout,
-                                    "  {} Pass finished in {secs}s ({} file(s) edited, {} test run(s), {} proof command(s)).",
-                                    style.bold_green("✓"),
-                                    run_summary.files_touched.len(),
-                                    run_summary.test_commands_run,
-                                    run_summary.proof_commands_run
-                                );
-                            }
-                        }
-                    }
-                    true
-                } else {
-                    run_editor_prompt_flow(
-                        provider,
-                        &full_prompt,
-                        allow_external_exec,
-                        lang,
-                        style,
-                        stdin,
-                        stdout,
-                    )
-                };
-
-                if proceed_to_recheck {
-                    if let Ok(after_scan) =
-                        inspect_repository_universal(root, &RepositoryScanOptions::default())
-                    {
-                        has_framework_now = !after_scan.detected_test_frameworks.is_empty();
-                        has_tests_now = after_scan.test_file_count > 0;
-                        render_before_after_delta(
-                            stdout,
+                            Some(Duration::from_millis(10))
+                        };
+                        match unix_cli::watch_for_verified_proof(
+                            root,
+                            Duration::from_secs(2),
+                            watch_timeout,
+                            !allow_external_exec,
+                            false,
                             lang,
                             style,
-                            initial_test_file_count,
-                            after_scan.test_file_count as u64,
-                            initial_hygiene,
-                            &after_scan.test_hygiene,
-                        );
-                    }
-                    let after_proof = run_step3_proof(rt, root, false, lang);
-                    match after_proof {
-                        ProofStepResult::ReplayedExisting {
-                            label,
-                            valid: true,
-                            decision_verified: true,
-                            manifest,
-                            ..
-                        } => {
-                            has_valid_proof_now = true;
-                            refreshed_proof_failed = Some(false);
-                            let _ = writeln!(stdout);
-                            let matrix = render_three_worlds_matrix(&manifest, lang, style);
-                            for line in matrix {
-                                let _ = writeln!(stdout, "{line}");
+                            stdout,
+                        ) {
+                            Ok(WatchOutcome::Verified { .. }) => {
+                                if let Ok(after_scan) = inspect_repository_universal(
+                                    root,
+                                    &RepositoryScanOptions::default(),
+                                ) {
+                                    has_framework_now =
+                                        !after_scan.detected_test_frameworks.is_empty();
+                                    has_tests_now = after_scan.test_file_count > 0;
+                                }
+                                has_valid_proof_now = true;
+                                refreshed_proof_failed = Some(false);
+                                break;
                             }
-                            let msg = match lang {
-                                Lang::Fr => format!(
-                                    "Preuve cryptographique verifiee ({label}) ! Ton projet est valide et pret pour le Label AssertLedger !"
-                                ),
-                                Lang::En => format!(
-                                    "Cryptographic proof verified ({label})! Your project is verified and ready for the AssertLedger Label!"
-                                ),
-                            };
-                            let _ = writeln!(
-                                stdout,
-                                "  {} {}",
-                                style.bold_green("★"),
-                                style.bold_green(&msg)
-                            );
-                            break;
+                            Ok(WatchOutcome::TimedOut { .. }) => {}
+                            Err(err) => {
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} {}",
+                                    style.bold_red("✗"),
+                                    style.red(&err)
+                                );
+                            }
                         }
-                        ProofStepResult::ReplayedExisting { .. } | ProofStepResult::Error(_) => {
-                            refreshed_proof_failed = Some(true);
-                            let msg = match lang {
-                                Lang::Fr => "Le manifeste trouve est invalide ou non verifie.",
-                                Lang::En => "The manifest found is invalid or unverified.",
-                            };
-                            let _ =
-                                writeln!(stdout, "  {} {}", style.bold_red("✗"), style.red(msg));
-                        }
-                        _ => {
-                            let msg = match lang {
-                                Lang::Fr => {
-                                    "Aucune preuve cryptographique validee n'a encore ete enregistree dans .assertledger/last-manifest.json (ou preuve.json)."
-                                }
-                                Lang::En => {
-                                    "No verified proof manifest was recorded yet at .assertledger/last-manifest.json (or preuve.json)."
-                                }
-                            };
-                            let _ = writeln!(
+                    }
+                    ProofWaitChoice::VerifyNow => {
+                        if let Ok(after_scan) =
+                            inspect_repository_universal(root, &RepositoryScanOptions::default())
+                        {
+                            has_framework_now = !after_scan.detected_test_frameworks.is_empty();
+                            has_tests_now = after_scan.test_file_count > 0;
+                            render_before_after_delta(
                                 stdout,
-                                "  {} {}",
-                                style.bold_yellow("!"),
-                                style.yellow(msg)
+                                lang,
+                                style,
+                                initial_test_file_count,
+                                after_scan.test_file_count as u64,
+                                initial_hygiene,
+                                &after_scan.test_hygiene,
                             );
+                        }
+                        let after_proof = run_step3_proof(rt, root, false, lang);
+                        match after_proof {
+                            ProofStepResult::ReplayedExisting {
+                                label,
+                                valid: true,
+                                decision_verified: true,
+                                manifest,
+                                ..
+                            } => {
+                                has_valid_proof_now = true;
+                                refreshed_proof_failed = Some(false);
+                                let _ = writeln!(stdout);
+                                for line in render_three_worlds_matrix(&manifest, lang, style) {
+                                    let _ = writeln!(stdout, "{line}");
+                                }
+                                let msg = match lang {
+                                    Lang::Fr => format!(
+                                        "Preuve cryptographique verifiee ({label}) ! Ton projet est valide et pret pour le Label AssertLedger !"
+                                    ),
+                                    Lang::En => format!(
+                                        "Cryptographic proof verified ({label})! Your project is verified and ready for the AssertLedger Label!"
+                                    ),
+                                };
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} {}",
+                                    style.bold_green("★"),
+                                    style.bold_green(&msg)
+                                );
+                                break;
+                            }
+                            ProofStepResult::ReplayedExisting { .. }
+                            | ProofStepResult::Error(_) => {
+                                refreshed_proof_failed = Some(true);
+                                let msg = match lang {
+                                    Lang::Fr => "Le manifeste trouve est invalide ou non verifie.",
+                                    Lang::En => "The manifest found is invalid or unverified.",
+                                };
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} {}",
+                                    style.bold_red("✗"),
+                                    style.red(msg)
+                                );
+                            }
+                            _ => {
+                                let msg = match lang {
+                                    Lang::Fr => {
+                                        "Aucune preuve cryptographique validee n'a encore ete enregistree dans .assertledger/last-manifest.json (ou preuve.json)."
+                                    }
+                                    Lang::En => {
+                                        "No verified proof manifest was recorded yet at .assertledger/last-manifest.json (or preuve.json)."
+                                    }
+                                };
+                                let _ = writeln!(
+                                    stdout,
+                                    "  {} {}",
+                                    style.bold_yellow("!"),
+                                    style.yellow(msg)
+                                );
+                            }
                         }
                     }
                 }
 
-                // Never drop the user at a dead end when proof is still missing!
-                let mut exit_wizard = false;
-                loop {
-                    match prompt_post_pass_recovery(
-                        offer_unsandboxed_codex,
-                        lang,
-                        style,
-                        stdin,
-                        stdout,
-                    ) {
-                        PostPassRecoveryAction::RetryCodexUnsandboxed => {
-                            let confirm_prompt = match lang {
-                                Lang::Fr => {
-                                    "Confirmer la relance de Codex sans son sandbox Windows sur ce depot local de confiance ? [o/N] "
-                                }
-                                Lang::En => {
-                                    "Confirm relaunching Codex without its Windows sandbox on this trusted local repository? [y/N] "
-                                }
-                            };
-                            if prompt_yes_no(confirm_prompt, stdin, stdout) {
-                                next_exec_mode = ProviderExecutionMode::TrustedLocalUnsandboxed;
-                                pending_choice = Some((provider, use_cli_bin.clone()));
-                                break;
-                            }
-                        }
-                        PostPassRecoveryAction::EditorClipboard => {
-                            force_editor_mode = true;
-                            pending_choice = Some((provider, None));
-                            break;
-                        }
-                        PostPassRecoveryAction::SwitchProvider => {
-                            pending_choice = prompt_subscription_provider(
-                                chosen_provider,
-                                &detected,
-                                lang,
-                                style,
-                                stdin,
-                                stdout,
-                            );
-                            break;
-                        }
-                        PostPassRecoveryAction::ConfigureSetupNow => {
-                            force_setup_stage = true;
-                            exit_wizard = true;
-                            break;
-                        }
-                        PostPassRecoveryAction::Finish => {
-                            exit_wizard = true;
-                            break;
-                        }
+                match prompt_post_check_next(lang, style, stdin, stdout) {
+                    PostCheckAction::VerifyAgain => {
+                        next_wait = ProofWaitChoice::VerifyNow;
                     }
-                }
-                if exit_wizard {
-                    break;
+                    PostCheckAction::WatchLive => {
+                        next_wait = ProofWaitChoice::WatchLive;
+                    }
+                    PostCheckAction::ConfigureSetupNow => {
+                        force_setup_stage = true;
+                        break;
+                    }
+                    PostCheckAction::Finish => {
+                        break;
+                    }
                 }
             }
         }
@@ -4569,7 +4158,7 @@ fn run_interactive_progression(
             }
 
             let selected_harnesses =
-                prompt_target_setup_harnesses(root, chosen_provider, lang, style, stdin, stdout);
+                prompt_target_setup_harnesses(root, lang, style, stdin, stdout);
             match plug_repository_for_harnesses(root, &selected_harnesses, true, desired_gate) {
                 Ok(applied) if applied.status != "CONFLICT" => {
                     gate_enabled_now = applied.gate && read_plug_gate_status(root);
@@ -4774,6 +4363,38 @@ pub fn run_start_command(args: &[String]) -> i32 {
         &mut stdout,
         &mut stderr,
     )
+}
+
+#[cfg(test)]
+pub(crate) fn cached_verified_fixture_manifest() -> &'static Value {
+    static MANIFEST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let cap_clone = Arc::clone(&captured);
+        rt.block_on(run_fixture_demo_with(None, true, move |req| {
+            let sink = Arc::clone(&cap_clone);
+            async move {
+                let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
+                *sink.lock().unwrap() = Some(m.clone());
+                Ok(m)
+            }
+        }))
+        .expect("fixture manifest");
+        let manifest = captured.lock().unwrap().clone().expect("manifest");
+        assert_eq!(
+            manifest
+                .get("decision")
+                .and_then(|d| d.get("status"))
+                .and_then(Value::as_str),
+            Some("VERIFIED"),
+            "fixture manifest must be VERIFIED"
+        );
+        manifest
+    })
 }
 
 #[cfg(test)]
@@ -5001,7 +4622,7 @@ mod tests {
         assert!(text1.contains("Points a renforcer"), "{text1}");
         assert!(text1.contains("tests/feature.test.ts"), "{text1}");
         assert!(
-            text1.contains("passe de couverture & validation avec ton assistant IA"),
+            text1.contains("preparer le prompt cible pour ton assistant IA"),
             "{text1}"
         );
         assert!(
@@ -5054,37 +4675,6 @@ mod tests {
         assert!(repo.join(".agents/skills/assertledger/SKILL.md").is_file());
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    fn cached_verified_fixture_manifest() -> &'static Value {
-        static MANIFEST: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
-        MANIFEST.get_or_init(|| {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .expect("rt");
-            let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-            let cap_clone = Arc::clone(&captured);
-            rt.block_on(run_fixture_demo_with(None, true, move |req| {
-                let sink = Arc::clone(&cap_clone);
-                async move {
-                    let m = verify_campaign(req, &VerifyCampaignOptions::default()).await?;
-                    *sink.lock().unwrap() = Some(m.clone());
-                    Ok(m)
-                }
-            }))
-            .expect("fixture manifest");
-            let manifest = captured.lock().unwrap().clone().expect("manifest");
-            assert_eq!(
-                manifest
-                    .get("decision")
-                    .and_then(|d| d.get("status"))
-                    .and_then(Value::as_str),
-                Some("VERIFIED"),
-                "fixture manifest must be VERIFIED"
-            );
-            manifest
-        })
     }
 
     #[test]
@@ -5245,9 +4835,9 @@ mod tests {
     }
 
     #[test]
-    fn interactive_wizard_subscription_provider_prompt_delta_and_no_prompt_flag() {
+    fn interactive_unix_handoff_delta_watch_and_no_prompt_flag() {
         let base = std::env::temp_dir().join(format!(
-            "assertledger-start-wizard-provider-{}",
+            "assertledger-start-unix-handoff-{}",
             std::process::id()
         ));
         let repo = base.join("repo");
@@ -5275,7 +4865,7 @@ mod tests {
         )
         .expect("test");
 
-        // 1. --no-prompt must skip all wizard prompts even when interactive == true
+        // 1. --no-prompt must skip all interactive prompts even when interactive == true
         let mut stdin_np = io::Cursor::new(b"o\n".as_slice());
         let mut out_np = Vec::new();
         let mut err_np = Vec::new();
@@ -5292,13 +4882,13 @@ mod tests {
         assert_eq!(code_np, 0);
         let text_np = String::from_utf8_lossy(&out_np);
         assert!(
-            !text_np.contains("Quel fournisseur d'abonnement"),
-            "--no-prompt must not ask provider: {text_np}"
+            !text_np.contains("preparer le prompt cible"),
+            "--no-prompt must not ask interactive prompt: {text_np}"
         );
 
-        // 2. Full wizard: accept AI pass ("o"), pick [3] Antigravity, press Enter to recheck,
-        //    then from the recovery menu choose [3] Configure setup now and pick Codex + Antigravity + Cursor ("1,3,4")
-        let mut stdin = io::Cursor::new(b"o\n3\n\n3\n1,3,4\n".as_slice());
+        // 2. Unix handoff flow: accept prompt ("o"), press Enter to check proof,
+        //    then choose [3] Configure setup now and pick Codex + Antigravity + Cursor ("1,3,4")
+        let mut stdin = io::Cursor::new(b"o\n\n3\n1,3,4\n".as_slice());
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_start_interactive(
@@ -5313,27 +4903,18 @@ mod tests {
         );
         assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
         let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("Quel fournisseur d'abonnement"), "{text}");
+        assert!(text.contains("Prompt cible AssertLedger"), "{text}");
         assert!(
-            text.contains("Prompt pret pour Antigravity (Google)"),
+            text.contains("assertledger prompt | codex exec -"),
             "{text}"
         );
         assert!(text.contains("Bilan avant / apres la passe"), "{text}");
-        assert!(
-            text.contains("Que veux-tu faire maintenant ?"),
-            "wizard must offer guided recovery menu instead of dropping the user: {text}"
-        );
-        assert!(text.contains("Basculer en mode editeur"), "{text}");
+        assert!(text.contains("Que veux-tu faire maintenant ?"), "{text}");
+        assert!(text.contains("assertledger watch"), "{text}");
         assert!(text.contains("Sur quel(s) fournisseur(s)"), "{text}");
         assert!(repo.join(".mcp.json").is_file());
         assert!(repo.join(".cursor/mcp.json").is_file());
         assert!(repo.join(".cursor/hooks.json").is_file());
-        assert_eq!(
-            prefs::load_user_preferences_from_dir(&prefs_dir)
-                .provider
-                .as_deref(),
-            Some("antigravity")
-        );
 
         // 3. Multi-harness parser coverage
         assert_eq!(
@@ -5355,69 +4936,5 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn post_pass_recovery_menu_keeps_safe_default_when_codex_unsandboxed_retry_is_offered() {
-        let style = Style::new(false);
-
-        // Bare Enter must default to SAFE editor mode, never UNSANDBOXED execution!
-        let mut out = Vec::new();
-        let mut stdin = io::Cursor::new(b"\n".as_slice());
-        assert_eq!(
-            prompt_post_pass_recovery(true, Lang::Fr, style, &mut stdin, &mut out),
-            PostPassRecoveryAction::EditorClipboard
-        );
-        let menu_text = String::from_utf8_lossy(&out);
-        assert!(menu_text.contains("UNSANDBOXED"), "{menu_text}");
-        assert!(menu_text.contains("Ton choix [2] :"), "{menu_text}");
-
-        // Explicit "1" selects RetryCodexUnsandboxed; "3" SwitchProvider; "4" ConfigureSetupNow
-        let mut stdin_1 = io::Cursor::new(b"1\n".as_slice());
-        assert_eq!(
-            prompt_post_pass_recovery(true, Lang::En, style, &mut stdin_1, &mut Vec::new()),
-            PostPassRecoveryAction::RetryCodexUnsandboxed
-        );
-        let mut stdin_3 = io::Cursor::new(b"3\n".as_slice());
-        assert_eq!(
-            prompt_post_pass_recovery(true, Lang::En, style, &mut stdin_3, &mut Vec::new()),
-            PostPassRecoveryAction::SwitchProvider
-        );
-        let mut stdin_4 = io::Cursor::new(b"4\n".as_slice());
-        assert_eq!(
-            prompt_post_pass_recovery(true, Lang::En, style, &mut stdin_4, &mut Vec::new()),
-            PostPassRecoveryAction::ConfigureSetupNow
-        );
-        let mut stdin_eof = io::Cursor::new(b"".as_slice());
-        assert_eq!(
-            prompt_post_pass_recovery(true, Lang::Fr, style, &mut stdin_eof, &mut Vec::new()),
-            PostPassRecoveryAction::Finish
-        );
-
-        // Standard 4-option menu when unsandboxed Codex retry is not offered
-        let mut stdin_std = io::Cursor::new(b"1\n".as_slice());
-        assert_eq!(
-            prompt_post_pass_recovery(false, Lang::Fr, style, &mut stdin_std, &mut Vec::new()),
-            PostPassRecoveryAction::EditorClipboard
-        );
-
-        // Diagnostic output mentions permanent Windows Codex fix
-        let mut diag_out = Vec::new();
-        render_codex_sandbox_block_diagnostic(
-            SandboxBlockKind::WindowsAclSetupRefresh,
-            ProviderExecutionMode::Sandboxed,
-            Lang::Fr,
-            style,
-            &mut diag_out,
-        );
-        let diag_text = String::from_utf8_lossy(&diag_out);
-        assert!(
-            diag_text.contains("setup refresh had errors"),
-            "{diag_text}"
-        );
-        assert!(
-            diag_text.contains("winget upgrade OpenAI.Codex"),
-            "{diag_text}"
-        );
     }
 }

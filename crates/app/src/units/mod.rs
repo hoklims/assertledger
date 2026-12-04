@@ -6,7 +6,6 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 
-pub mod ai_runner;
 pub mod brief;
 pub mod cli_misc;
 mod contracts;
@@ -25,6 +24,7 @@ pub mod prefs;
 pub mod schema;
 pub mod start_cli;
 pub mod tty;
+pub mod unix_cli;
 pub mod usage;
 pub mod version;
 pub mod view_cli;
@@ -75,6 +75,27 @@ pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
                 return Some(ExitCode::from(64));
             };
             let code = start_cli::run_start_command(&rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "status" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = unix_cli::run_status_command(&rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "prompt" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = unix_cli::run_prompt_command(&rest);
+            Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+        }
+        "watch" => {
+            let Some(rest) = collect_utf8_args(matches) else {
+                return Some(ExitCode::from(64));
+            };
+            let code = unix_cli::run_watch_command(&rest);
             Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
         "schema" => Some(contracts::run(command, matches)),

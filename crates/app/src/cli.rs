@@ -100,6 +100,7 @@ pub fn command() -> Command {
         .subcommand(Command::new("init").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("mcp").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("plug").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("prompt").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("profile").disable_help_flag(true).arg(rest()))
         .subcommand(
             Command::new("profile-replay")
@@ -137,8 +138,10 @@ pub fn command() -> Command {
         .subcommand(Command::new("schema").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("setup").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("start").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("status").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("unplug").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("verify").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("version").disable_help_flag(true).arg(rest()))
         .subcommand(Command::new("view").disable_help_flag(true).arg(rest()))
+        .subcommand(Command::new("watch").disable_help_flag(true).arg(rest()))
 }
