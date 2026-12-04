@@ -784,13 +784,13 @@ pub fn run_status_with(
 
     let mut next_commands: Vec<&str> = Vec::new();
     if !is_plugged {
-        next_commands.push("assertledger plug . --write");
+        next_commands.push("assertledger install");
     }
     if !has_valid_proof {
-        next_commands.push("assertledger prompt . --copy");
+        next_commands.push("/assertledger start   (in your AI assistant)");
         next_commands.push("assertledger watch .");
     } else if !gate_enabled {
-        next_commands.push("assertledger plug . --write --gate");
+        next_commands.push("assertledger install --gate");
     }
 
     if opts.json {
