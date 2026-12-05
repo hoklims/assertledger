@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "build-info-rs",
  "clap",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "build-info-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -198,7 +198,7 @@ checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "contracts-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "flate2",
  "indexmap",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "core-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "base64",
  "contracts-rs",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "diagnostics-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "contracts-rs",
  "serde",
@@ -408,7 +408,7 @@ dependencies = [
 
 [[package]]
 name = "engine-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "core-rs",
  "flate2",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "contracts-rs",
  "core-rs",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "evaluation-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "base64",
  "core-rs",
@@ -858,7 +858,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "mcp-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "build-info-rs",
  "contracts-rs",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "proof-planner-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -1143,7 +1143,7 @@ dependencies = [
 
 [[package]]
 name = "sdk-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "base64",
  "build-info-rs",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "version-rs"
-version = "3.10.1"
+version = "3.11.0"
 dependencies = [
  "serde_json",
 ]

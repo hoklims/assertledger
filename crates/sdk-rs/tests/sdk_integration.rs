@@ -99,7 +99,7 @@ fn assert_ledger_and_testforge_alias_identity_and_errors() {
 }
 
 #[test]
-fn explain_and_all_49_schemas() {
+fn explain_and_all_53_schemas() {
     let ledger = AssertLedger::new();
 
     let report = ledger
@@ -116,7 +116,7 @@ fn explain_and_all_49_schemas() {
     let invalid_diag = ledger.explain(&["invalid-lowercase!"]);
     assert!(invalid_diag.is_err());
 
-    assert_eq!(SchemaName::ALL.len(), 49);
+    assert_eq!(SchemaName::ALL.len(), 53);
     for &schema_name in SchemaName::ALL {
         let parsed = SchemaName::from_str(schema_name.as_str()).expect("roundtrip SchemaName");
         assert_eq!(parsed, schema_name);

@@ -351,7 +351,7 @@ fn all_57_embedded_schemas_match_locked_sha256_digests() {
 }
 
 #[test]
-fn cli_schema_lookup_exposes_all_49_names() {
+fn cli_schema_lookup_exposes_all_53_names() {
     let cli_names = [
         "qualification-plan",
         "qualification-execution-request",
@@ -384,6 +384,8 @@ fn cli_schema_lookup_exposes_all_49_names() {
         "verification-request",
         "verification-request-v2",
         "verification-request-v3",
+        "verification-request-v4",
+        "verification-request-v5",
         "repository-analysis",
         "repository-audit",
         "repository-audit-v2",
@@ -397,13 +399,15 @@ fn cli_schema_lookup_exposes_all_49_names() {
         "evidence-manifest",
         "evidence-manifest-v2",
         "evidence-manifest-v3",
+        "evidence-manifest-v4",
+        "evidence-manifest-v5",
         "replay-result",
         "evidence-provider-manifest",
         "evidence-export-request",
         "evidence-export",
         "evidence-export-replay-result",
     ];
-    assert_eq!(cli_names.len(), 49);
+    assert_eq!(cli_names.len(), 53);
     for name in cli_names {
         let val = schema_by_cli_name(name)
             .unwrap_or_else(|| panic!("missing CLI schema {name}"))

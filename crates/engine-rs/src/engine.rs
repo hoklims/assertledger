@@ -84,7 +84,14 @@ pub fn effective_excludes(request_excludes: &[String]) -> Result<HashSet<String>
         out.insert(portable_path_key(item)?);
     }
     for item in request_excludes {
-        out.insert(portable_path_key(item)?);
+        let normalized = item
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if !normalized.is_empty() {
+            out.insert(portable_path_key(&normalized)?);
+        }
     }
     Ok(out)
 }
@@ -184,6 +191,12 @@ fn walk_visit(
         }
         if let Ok(entry_key) = portable_path_key(&name)
             && excludes.contains(&entry_key)
+        {
+            continue;
+        }
+        if relative.contains('/')
+            && let Ok(rel_key) = portable_path_key(&relative)
+            && excludes.contains(&rel_key)
         {
             continue;
         }

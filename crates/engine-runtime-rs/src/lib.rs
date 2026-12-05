@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bun_native;
+pub mod bun_verify;
 pub mod container;
 pub mod demo;
 pub mod docker_stdio;
