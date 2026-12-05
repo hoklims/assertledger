@@ -1853,11 +1853,9 @@ fn render_guided_human(
                     style.yellow(&format!("({pending} fichier(s) prets a brancher)"))
                 );
             }
-            if plug
-                .actions
-                .iter()
-                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
-            {
+            if plug.actions.iter().any(|a| {
+                a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING")
+            }) {
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {}",
@@ -2241,11 +2239,9 @@ fn render_guided_human(
                     style.yellow(&format!("({pending} file(s) ready to configure)"))
                 );
             }
-            if plug
-                .actions
-                .iter()
-                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
-            {
+            if plug.actions.iter().any(|a| {
+                a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING")
+            }) {
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {}",
@@ -2703,11 +2699,9 @@ fn render_guided_human_friendly(
                 );
             }
 
-            if plug
-                .actions
-                .iter()
-                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
-            {
+            if plug.actions.iter().any(|a| {
+                a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING")
+            }) {
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {}",
@@ -3144,11 +3138,9 @@ fn render_guided_human_friendly(
                 );
             }
 
-            if plug
-                .actions
-                .iter()
-                .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
-            {
+            if plug.actions.iter().any(|a| {
+                a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING")
+            }) {
                 let _ = writeln!(
                     out,
                     "  {} {:<22} {}",
@@ -4233,10 +4225,10 @@ fn run_interactive_progression(
                             }
                         }
                     } else if has_valid_proof_now && !gate_enabled_now {
-                        let skipped_git_hook = applied
-                            .actions
-                            .iter()
-                            .any(|a| a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
+                        let skipped_git_hook = applied.actions.iter().any(|a| {
+                            a.kind == "git-pre-push-hook"
+                                && a.action.eq_ignore_ascii_case("SKIP_EXISTING")
+                        });
                         match (lang, skipped_git_hook) {
                             (Lang::Fr, true) => {
                                 let _ = writeln!(
