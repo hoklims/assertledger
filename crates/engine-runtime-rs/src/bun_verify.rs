@@ -37,6 +37,8 @@ import { createHmac, randomUUID } from "node:crypto";
 import { openSync, writeSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
+import * as assertionHelper from "./bun-assertions.mjs";
 
 const root = process.env.ASSERTLEDGER_BUN_ROOT;
 const eventsFile = process.env.ASSERTLEDGER_BUN_EVENTS_FILE;
@@ -54,8 +56,12 @@ const preloadPath = fileURLToPath(import.meta.url);
 const safeApply = Reflect.apply.bind(Reflect);
 const safeGet = Reflect.get.bind(Reflect);
 const ownDescriptor = Reflect.getOwnPropertyDescriptor.bind(Reflect);
+const ownDescriptors = Object.getOwnPropertyDescriptors.bind(Object);
 const prototypeOf = Reflect.getPrototypeOf.bind(Reflect);
+const isErrorInstance = Object.prototype.isPrototypeOf.bind(Error.prototype);
+const isProxy = types.isProxy.bind(types);
 const stringify = JSON.stringify.bind(JSON);
+const ANSI_SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "gu");
 
 function record(event) {
   const payload = stringify(event);
@@ -69,6 +75,27 @@ const runInTest = AsyncLocalStorage.prototype.run.bind(activeTestExecution);
 const issuedDuringTest = new WeakMap();
 const markIssuingTest = WeakMap.prototype.set.bind(issuedDuringTest);
 const issuingTest = WeakMap.prototype.get.bind(issuedDuringTest);
+
+// Provide documented `assertledger/bun` (and `testforge/bun`) `assertSame` helper.
+const rawAssertSame = assertionHelper.assertSame;
+const isAssertSameFailure = assertionHelper.isAssertSameFailure;
+function controlledAssertSame(...args) {
+  try {
+    return safeApply(rawAssertSame, undefined, args);
+  } catch (error) {
+    const id = currentTestId();
+    if (id !== undefined && isAssertSameFailure(error)) {
+      markIssuingTest(error, id);
+    }
+    throw error;
+  }
+}
+const bunAssertionsModule = () => ({
+  assertSame: controlledAssertSame,
+  isAssertSameFailure,
+});
+bunTest.mock.module("assertledger/bun", bunAssertionsModule);
+bunTest.mock.module("testforge/bun", bunAssertionsModule);
 
 // Snapshot Bun's built-in expect matchers at preload time before any repository code executes.
 const nativeExpect = bunTest.expect;
@@ -86,8 +113,30 @@ if (matcherProto !== null) {
 
 const matcherChains = new Set(["not", "resolves", "rejects"]);
 
-function isOwnedMatcherError(error) {
-  if (error === null || typeof error !== "object") return false;
+function hasActiveGetterOrProxy(value, seen = new WeakSet(), depth = 0) {
+  if (value === null || typeof value !== "object") return false;
+  if (depth > 32 || isProxy(value)) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  const descs = ownDescriptors(value);
+  for (const key of Reflect.ownKeys(descs)) {
+    const d = descs[key];
+    if (!("value" in d)) return true;
+    if (hasActiveGetterOrProxy(d.value, seen, depth + 1)) return true;
+  }
+  return false;
+}
+
+function failureFirstLine(error) {
+  const desc = ownDescriptor(error, "message");
+  const msg = typeof desc?.value === "string" ? desc.value : "";
+  const plain = msg.replace(ANSI_SGR, "");
+  return (plain.split(/\r?\n/u)[0] ?? "").trim();
+}
+
+function isOwnedMatcherError(error, matcherName, activeInput) {
+  if (activeInput) return false;
+  if (!isErrorInstance(error)) return false;
   if (
     error instanceof TypeError ||
     error instanceof ReferenceError ||
@@ -96,23 +145,28 @@ function isOwnedMatcherError(error) {
   ) {
     return false;
   }
-  return true;
+  const firstLine = failureFirstLine(error);
+  return firstLine.startsWith("expect(") || matcherName === "fail";
 }
 
-function wrapExpectation(expectation) {
+function wrapExpectation(expectation, actualActive) {
   return new Proxy(expectation, {
-    get(target, property, receiver) {
+    get(target, property) {
       const value = safeGet(target, property, target);
       if (typeof property === "string" && matcherChains.has(property)) {
-        return value && typeof value === "object" ? wrapExpectation(value) : value;
+        return value && typeof value === "object" ? wrapExpectation(value, actualActive) : value;
       }
       if (typeof property === "string" && typeof value === "function") {
         const expectedFn = builtInMatchers.get(property);
         if (expectedFn !== undefined && value === expectedFn) {
           return function (...args) {
             const id = currentTestId();
+            const isThrowMatcher = property === "toThrow" || property === "toThrowError";
+            const inputHasActiveCode =
+              !isThrowMatcher &&
+              (actualActive || args.some((arg) => hasActiveGetterOrProxy(arg)));
             const onFailure = (error) => {
-              if (id !== undefined && isOwnedMatcherError(error)) {
+              if (id !== undefined && isOwnedMatcherError(error, property, inputHasActiveCode)) {
                 markIssuingTest(error, id);
               }
               throw error;
@@ -136,7 +190,8 @@ function wrapExpectation(expectation) {
 
 const controlledExpect = new Proxy(nativeExpect, {
   apply(target, thisArg, args) {
-    return wrapExpectation(safeApply(target, thisArg, args));
+    const actualActive = args.length > 0 && hasActiveGetterOrProxy(args[0]);
+    return wrapExpectation(safeApply(target, thisArg, args), actualActive);
   },
   get(target, property, receiver) {
     return safeGet(target, property, receiver);
@@ -150,13 +205,20 @@ function wrapNodeAssert(nativeFn) {
   const wrapper = new Proxy(nativeFn, {
     apply(target, thisArg, args) {
       const id = currentTestId();
-      try {
-        return safeApply(target, thisArg, args);
-      } catch (error) {
+      const onFail = (error) => {
         if (id !== undefined && error instanceof AssertionError) {
           markIssuingTest(error, id);
         }
         throw error;
+      };
+      try {
+        const result = safeApply(target, thisArg, args);
+        if (result && typeof result.then === "function") {
+          return Promise.resolve(result).catch(onFail);
+        }
+        return result;
+      } catch (error) {
+        return onFail(error);
       }
     },
     get(target, property, receiver) {
@@ -211,33 +273,87 @@ function wrapRegistration(nativeFn, cache) {
       const callback = args[callbackIndex];
       const file = registrationFile();
       const wrappedArgs = [...args];
-      wrappedArgs[callbackIndex] = function (...cbArgs) {
-        const id = randomUUID();
-        record({ kind: "found", id, file });
-        return runInTest(id, () => {
-          const passed = (value) => {
-            record({ kind: "end", id, status: "pass" });
-            return value;
-          };
-          const failed = (error) => {
-            record({
-              kind: "end",
-              id,
-              status: "fail",
-              owned: issuingTest(error) === id,
-            });
-            throw error;
-          };
-          try {
-            const result = safeApply(callback, this, cbArgs);
-            return result && typeof result.then === "function"
-              ? Promise.resolve(result).then(passed, failed)
-              : passed(result);
-          } catch (error) {
-            return failed(error);
-          }
-        });
-      };
+      wrappedArgs[callbackIndex] =
+        callback.length > 0
+          ? function (done) {
+              const id = randomUUID();
+              record({ kind: "found", id, file });
+              let settled = false;
+              const wrappedDone = (error) => {
+                if (!settled) {
+                  settled = true;
+                  if (error !== undefined && error !== null) {
+                    record({
+                      kind: "end",
+                      id,
+                      status: "fail",
+                      owned: issuingTest(error) === id,
+                    });
+                  } else {
+                    record({ kind: "end", id, status: "pass" });
+                  }
+                }
+                return typeof done === "function" ? done(error) : undefined;
+              };
+              return runInTest(id, () => {
+                try {
+                  const result = safeApply(callback, this, [wrappedDone]);
+                  if (result && typeof result.then === "function") {
+                    return Promise.resolve(result).catch((error) => {
+                      if (!settled) {
+                        settled = true;
+                        record({
+                          kind: "end",
+                          id,
+                          status: "fail",
+                          owned: issuingTest(error) === id,
+                        });
+                      }
+                      throw error;
+                    });
+                  }
+                  return result;
+                } catch (error) {
+                  if (!settled) {
+                    settled = true;
+                    record({
+                      kind: "end",
+                      id,
+                      status: "fail",
+                      owned: issuingTest(error) === id,
+                    });
+                  }
+                  throw error;
+                }
+              });
+            }
+          : function () {
+              const id = randomUUID();
+              record({ kind: "found", id, file });
+              return runInTest(id, () => {
+                const passed = (value) => {
+                  record({ kind: "end", id, status: "pass" });
+                  return value;
+                };
+                const failed = (error) => {
+                  record({
+                    kind: "end",
+                    id,
+                    status: "fail",
+                    owned: issuingTest(error) === id,
+                  });
+                  throw error;
+                };
+                try {
+                  const result = safeApply(callback, this, []);
+                  return result && typeof result.then === "function"
+                    ? Promise.resolve(result).then(passed, failed)
+                    : passed(result);
+                } catch (error) {
+                  return failed(error);
+                }
+              });
+            };
       return safeApply(target, thisArg, wrappedArgs);
     },
     get(target, property, receiver) {
@@ -484,11 +600,15 @@ fn summarize_stderr(stderr: &str) -> String {
     }
     let first_lines: Vec<&str> = trimmed.lines().take(3).map(str::trim).collect();
     let joined = first_lines.join(" | ");
-    if joined.len() > 240 {
-        format!("{}...", &joined[..240])
-    } else {
-        joined
+    let mut truncated = String::new();
+    let mut chars = joined.chars();
+    for ch in chars.by_ref().take(240) {
+        truncated.push(ch);
     }
+    if chars.next().is_some() {
+        truncated.push_str("...");
+    }
+    truncated
 }
 
 fn detect_bun_syntax_or_compile_error(stderr: &str) -> bool {
@@ -531,8 +651,11 @@ pub async fn execute_bun_test_observation(
     }
 
     let preload_path = run_dir.join("bun-preload.mjs");
+    let assertions_path = run_dir.join("bun-assertions.mjs");
     let events_path = run_dir.join("bun-events.jsonl");
     let junit_path = run_dir.join("bun-junit.xml");
+    std::fs::write(&assertions_path, engine_rs::assets::BUN_ASSERTIONS_MJS)
+        .map_err(|e| format!("BUN_ASSERTIONS_WRITE_FAILED: {e}"))?;
     std::fs::write(&preload_path, BUN_VERIFY_PRELOAD_MJS)
         .map_err(|e| format!("BUN_PRELOAD_WRITE_FAILED: {e}"))?;
     let _ = std::fs::remove_file(&events_path);
@@ -1270,6 +1393,145 @@ mod tests {
             "diagnostic should name executable: {:?}",
             diagnostics
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn bun_test_rejects_getter_crash_preserves_done_callbacks_and_supports_assert_same_and_async_node_assert()
+     {
+        // UTF-8 safe truncation must never panic on multibyte characters around byte 240.
+        let multibyte = "é".repeat(300);
+        let summary = super::summarize_stderr(&multibyte);
+        assert!(summary.ends_with("..."));
+
+        if !bun_available() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-bun-review-fixes-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let run_dir = base.join("run");
+        std::fs::create_dir_all(base.join("tests")).expect("mkdir tests");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+
+        let mut env = indexmap::IndexMap::new();
+        for key in [
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+        ] {
+            if let Ok(v) = std::env::var(key) {
+                env.insert(key.to_string(), v);
+            }
+        }
+
+        std::fs::write(
+            base.join("tests/base.test.ts"),
+            "import { test, expect } from \"bun:test\";\ntest(\"ok\", () => { expect(1).toBe(1); });\n",
+        )
+        .unwrap();
+
+        // 1. Throwing getter inside expect(...).toEqual(...) MUST NOT be attributed as ASSERTION_FAILURE!
+        std::fs::write(
+            base.join("tests/getter-crash.test.ts"),
+            "import { test, expect } from \"bun:test\";\ntest(\"getter crash\", () => { expect({ get x() { throw new Error(\"expect(fake)\"); } }).toEqual({ x: 1 }); });\n",
+        )
+        .unwrap();
+        let getter_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/base.test.ts".to_string()],
+            &["tests/getter-crash.test.ts".to_string()],
+            true,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run getter crash");
+        assert_eq!(
+            getter_res.outcome, "PROCESS_CRASH",
+            "getter crash must be PROCESS_CRASH: {getter_res:?}"
+        );
+        assert!(!getter_res.attributed);
+
+        // 2. Callback-style done(err) test MUST NOT be recorded as PASS!
+        std::fs::write(
+            base.join("tests/done-fail.test.ts"),
+            "import { test } from \"bun:test\";\ntest(\"done fail\", (done) => { setTimeout(() => done(new Error(\"late\")), 10); });\n",
+        )
+        .unwrap();
+        let done_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/done-fail.test.ts".to_string()],
+            &[],
+            false,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run done-fail");
+        assert_ne!(
+            done_res.outcome, "PASS",
+            "failing done(err) test must never PASS: {done_res:?}"
+        );
+
+        // 3. Documented `assertledger/bun` assertSame helper is available and attributed!
+        std::fs::write(
+            base.join("tests/assert-same.test.ts"),
+            "import { test } from \"bun:test\";\nimport { assertSame } from \"assertledger/bun\";\ntest(\"assertSame\", () => { assertSame(1, 2); });\n",
+        )
+        .unwrap();
+        let same_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/base.test.ts".to_string()],
+            &["tests/assert-same.test.ts".to_string()],
+            true,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run assertSame");
+        assert_eq!(same_res.outcome, "ASSERTION_FAILURE", "{same_res:?}");
+        assert!(same_res.attributed);
+
+        // 4. Async node:assert/strict assert.rejects failure is attributed as ASSERTION_FAILURE!
+        std::fs::write(
+            base.join("tests/async-assert.test.ts"),
+            "import { test } from \"bun:test\";\nimport assert from \"node:assert/strict\";\ntest(\"async rejects\", async () => { await assert.rejects(Promise.resolve(42)); });\n",
+        )
+        .unwrap();
+        let async_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/base.test.ts".to_string()],
+            &["tests/async-assert.test.ts".to_string()],
+            true,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run async assert.rejects");
+        assert_eq!(async_res.outcome, "ASSERTION_FAILURE", "{async_res:?}");
+        assert!(async_res.attributed);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

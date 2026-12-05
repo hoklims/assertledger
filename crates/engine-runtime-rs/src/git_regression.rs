@@ -873,15 +873,19 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         }
 
         let is_container = container_cfg.is_some();
-        let is_bun_test = candidate_content.contains("\"bun:test\"")
-            || candidate_content.contains("'bun:test'")
+        let imports_bun_test = |source: &str, file: &str| {
+            engine_rs::test_closure::init_javascript_module_specifiers(source, file)
+                .ok()
+                .is_some_and(|specs| specs.iter().any(|spec| spec == "bun:test"))
+        };
+        let is_bun_test = imports_bun_test(&candidate_content, &test)
             || base_tests.iter().any(|bt| {
                 reference
                     .entries
                     .get(bt)
                     .and_then(|e| e.bytes.as_deref())
                     .and_then(|b| std::str::from_utf8(b).ok())
-                    .is_some_and(|s| s.contains("\"bun:test\"") || s.contains("'bun:test'"))
+                    .is_some_and(|s| imports_bun_test(s, bt))
             })
             || std::fs::read_to_string(repository.join("assertledger.config.json"))
                 .ok()

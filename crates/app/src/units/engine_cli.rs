@@ -3571,7 +3571,9 @@ fn is_supported_check_test_extension(test_path: &str) -> bool {
 fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &'static str {
     let full_test = repository.join(test_path);
     if let Ok(text) = fs::read_to_string(&full_test)
-        && (text.contains("\"bun:test\"") || text.contains("'bun:test'"))
+        && engine_rs::test_closure::init_javascript_module_specifiers(&text, test_path)
+            .ok()
+            .is_some_and(|specs| specs.iter().any(|spec| spec == "bun:test"))
     {
         return "bun-test";
     }
