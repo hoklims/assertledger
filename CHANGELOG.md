@@ -6,10 +6,11 @@ AssertLedger v3.12.0 adds first-class fail-closed **`cargo-test`** (Rust) and **
 verification adapters on additive schema `6.0.0`, Cargo/Vitest support in `check`, `doctor`, and
 `init`, and standalone proof-engine + custom-runner (`testforge-command`, e.g. Luau) guidance:
 
-- **Additive `v6.0.0` verification & manifest contracts (`contracts-rs`, `core-rs`, `sdk-rs`, `proof-explorer.html`)**:
-  - Added `verification-request.v6.json` and `evidence-manifest.v6.json` (all 57 v1–v5 schemas remain
-    byte-for-byte immutable and SHA-256 locked; 59 embedded schemas / 55 CLI schema names total).
-  - Exposed `verification-request-v6` and `evidence-manifest-v6` via `assertledger schema` and SDK `SchemaName`.
+- **Additive `v6.0.0` verification & manifest contracts + `v4.0.0` init contracts (`contracts-rs`, `core-rs`, `sdk-rs`, `proof-explorer.html`)**:
+  - Added `verification-request.v6.json`, `evidence-manifest.v6.json`, `repository-init-config.v4.json`,
+    `repository-init-lock.v4.json`, and `repository-init-result.v4.json` (all 57 v1–v5 schemas remain
+    byte-for-byte immutable and SHA-256 locked; 62 embedded schemas / 58 CLI schema names total).
+  - Exposed `verification-request-v6`, `evidence-manifest-v6`, and `repository-init-*-v4` via `assertledger schema` and SDK `SchemaName`.
 - **Native fail-closed `cargo-test` adapter (`cargo_verify.rs`, `verify.rs`, `git_regression.rs`)**:
   - Argv-only `cargo test --no-fail-fast` execution with isolated per-run `CARGO_TARGET_DIR`
     (zero repo `target/` mutation, no Windows `LNK1104` linker lock races, parallel-safe).

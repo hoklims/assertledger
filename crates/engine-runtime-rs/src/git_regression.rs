@@ -1070,6 +1070,11 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         let verify_opts = VerifyCampaignOptions {
             container_runtime_command: rt_cmd,
             container_transport: rt_transport,
+            vitest_dependency_root: if is_vitest {
+                Some(repository.clone())
+            } else {
+                None
+            },
         };
         let mut source_manifest =
             with_runtime_trace(&forbidden, || verify_campaign(request.clone(), &verify_opts))

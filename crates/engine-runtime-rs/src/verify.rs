@@ -47,6 +47,7 @@ static CAMPAIGN_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct VerifyCampaignOptions {
     pub container_runtime_command: Option<Vec<String>>,
     pub container_transport: Option<String>,
+    pub vitest_dependency_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,7 +587,12 @@ pub async fn verify_campaign_with_diagnostics(
     }
 
     let env_map = Arc::new(environment_from_allowlist(&allowlist));
-    let repo_root_arc = Arc::new(root.clone());
+    let vitest_root_arc = Arc::new(
+        options
+            .vitest_dependency_root
+            .clone()
+            .unwrap_or_else(|| root.clone()),
+    );
     let snapshot_dir = Arc::new(snapshot_dir);
     let inventory_files = Arc::new(inventory.files);
     let adapter_kind_owned = Arc::new(adapter_kind.to_string());
@@ -610,7 +616,7 @@ pub async fn verify_campaign_with_diagnostics(
     for spec in run_specs {
         let permit_sem = Arc::clone(&semaphore);
         let campaign_root_clone: PathBuf = campaign_root.clone();
-        let repo_root_clone = Arc::clone(&repo_root_arc);
+        let repo_root_clone = Arc::clone(&vitest_root_arc);
         let snapshot_dir_clone = Arc::clone(&snapshot_dir);
         let inventory_files_clone = Arc::clone(&inventory_files);
         let env_map_clone = Arc::clone(&env_map);

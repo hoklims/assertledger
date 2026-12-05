@@ -14,6 +14,7 @@ pub const VERIFICATION_SCHEMA_VERSION_V4: &str = "4.0.0";
 pub const VERIFICATION_SCHEMA_VERSION_V5: &str = "5.0.0";
 pub const VERIFICATION_SCHEMA_VERSION_V6: &str = "6.0.0";
 pub const REPOSITORY_INIT_SCHEMA_VERSION_V2: &str = "2.0.0";
+pub const REPOSITORY_INIT_SCHEMA_VERSION_V4: &str = "4.0.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObservationOutcome {
@@ -1235,10 +1236,23 @@ pub struct RepositoryInitConfigV2 {
     pub candidate_roots: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryInitConfigV4 {
+    pub schema_version: String,
+    pub repository: RepositoryV1,
+    pub package_manager: String,
+    pub framework: String,
+    pub test_command: StructuredCommand,
+    pub adapter: AdapterV6,
+    pub candidate_roots: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionedRepositoryInitConfig {
     V1(RepositoryInitConfig),
     V2(RepositoryInitConfigV2),
+    V4(RepositoryInitConfigV4),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1313,4 +1327,5 @@ pub enum VersionedRepositoryInitResult {
     V1(RepositoryInitResult),
     V2(RepositoryInitResult),
     V3(RepositoryInitResultV3),
+    V4(RepositoryInitResult),
 }

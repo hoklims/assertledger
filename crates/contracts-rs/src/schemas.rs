@@ -73,16 +73,22 @@ pub const RAW_REPOSITORY_INIT_CONFIG_V1: &str =
     include_str!("../schemas/repository-init-config.v1.json");
 pub const RAW_REPOSITORY_INIT_CONFIG_V2: &str =
     include_str!("../schemas/repository-init-config.v2.json");
+pub const RAW_REPOSITORY_INIT_CONFIG_V4: &str =
+    include_str!("../schemas/repository-init-config.v4.json");
 pub const RAW_REPOSITORY_INIT_LOCK_V1: &str =
     include_str!("../schemas/repository-init-lock.v1.json");
 pub const RAW_REPOSITORY_INIT_LOCK_V2: &str =
     include_str!("../schemas/repository-init-lock.v2.json");
+pub const RAW_REPOSITORY_INIT_LOCK_V4: &str =
+    include_str!("../schemas/repository-init-lock.v4.json");
 pub const RAW_REPOSITORY_INIT_RESULT_V1: &str =
     include_str!("../schemas/repository-init-result.v1.json");
 pub const RAW_REPOSITORY_INIT_RESULT_V2: &str =
     include_str!("../schemas/repository-init-result.v2.json");
 pub const RAW_REPOSITORY_INIT_RESULT_V3: &str =
     include_str!("../schemas/repository-init-result.v3.json");
+pub const RAW_REPOSITORY_INIT_RESULT_V4: &str =
+    include_str!("../schemas/repository-init-result.v4.json");
 pub const RAW_EVIDENCE_MANIFEST_V1: &str = include_str!("../schemas/evidence-manifest.v1.json");
 pub const RAW_EVIDENCE_MANIFEST_V2: &str = include_str!("../schemas/evidence-manifest.v2.json");
 pub const RAW_EVIDENCE_MANIFEST_V3: &str = include_str!("../schemas/evidence-manifest.v3.json");
@@ -303,6 +309,11 @@ schema_accessors!(
         "repository-init-config.v2.json"
     ),
     (
+        RAW_REPOSITORY_INIT_CONFIG_V4,
+        repository_init_config_v4_json_schema,
+        "repository-init-config.v4.json"
+    ),
+    (
         RAW_REPOSITORY_INIT_LOCK_V1,
         repository_init_lock_json_schema,
         "repository-init-lock.v1.json"
@@ -311,6 +322,11 @@ schema_accessors!(
         RAW_REPOSITORY_INIT_LOCK_V2,
         repository_init_lock_v2_json_schema,
         "repository-init-lock.v2.json"
+    ),
+    (
+        RAW_REPOSITORY_INIT_LOCK_V4,
+        repository_init_lock_v4_json_schema,
+        "repository-init-lock.v4.json"
     ),
     (
         RAW_REPOSITORY_INIT_RESULT_V1,
@@ -326,6 +342,11 @@ schema_accessors!(
         RAW_REPOSITORY_INIT_RESULT_V3,
         repository_init_result_v3_json_schema,
         "repository-init-result.v3.json"
+    ),
+    (
+        RAW_REPOSITORY_INIT_RESULT_V4,
+        repository_init_result_v4_json_schema,
+        "repository-init-result.v4.json"
     ),
     (
         RAW_EVIDENCE_MANIFEST_V1,
@@ -510,11 +531,14 @@ pub fn schema_by_cli_name(name: &str) -> Option<Result<Value, String>> {
         "repository-audit-v2" => Some(repository_audit_v2_json_schema()),
         "repository-init-config" => Some(repository_init_config_json_schema()),
         "repository-init-config-v2" => Some(repository_init_config_v2_json_schema()),
+        "repository-init-config-v4" => Some(repository_init_config_v4_json_schema()),
         "repository-init-lock" => Some(repository_init_lock_json_schema()),
         "repository-init-lock-v2" => Some(repository_init_lock_v2_json_schema()),
+        "repository-init-lock-v4" => Some(repository_init_lock_v4_json_schema()),
         "repository-init-result" => Some(repository_init_result_json_schema()),
         "repository-init-result-v2" => Some(repository_init_result_v2_json_schema()),
         "repository-init-result-v3" => Some(repository_init_result_v3_json_schema()),
+        "repository-init-result-v4" => Some(repository_init_result_v4_json_schema()),
         "evidence-manifest" => Some(evidence_manifest_json_schema()),
         "evidence-manifest-v2" => Some(evidence_manifest_v2_json_schema()),
         "evidence-manifest-v3" => Some(evidence_manifest_v3_json_schema()),

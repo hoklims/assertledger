@@ -858,6 +858,7 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
     );
     let cargo_json: Value =
         serde_json::from_slice(&doc_cargo.stdout).expect("parse doctor cargo json");
+    assert_eq!(cargo_json["schemaVersion"], "4.0.0");
     assert_eq!(cargo_json["status"], "WOULD_CREATE");
     assert_eq!(cargo_json["detections"]["packageManager"], "cargo");
     assert_eq!(cargo_json["detections"]["framework"], "cargo:test");
@@ -865,6 +866,23 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
         cargo_json["detections"]["adapterRecommendation"],
         "cargo-test"
     );
+    contracts_rs::parsers::repository::parse_versioned_repository_init_result(&cargo_json)
+        .expect("Cargo doctor output must round-trip through repository init result contract");
+    for file in cargo_json["files"].as_array().expect("planned files") {
+        let content: Value =
+            serde_json::from_str(file["content"].as_str().expect("content")).expect("json");
+        match file["path"].as_str().expect("path") {
+            "assertledger.config.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_config(&content)
+                    .expect("Cargo init config must validate cleanly");
+            }
+            "assertledger.lock.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_lock(&content)
+                    .expect("Cargo init lock must validate cleanly");
+            }
+            other => panic!("unexpected init file: {other}"),
+        }
+    }
 
     let check_cargo = Command::new(bin())
         .args([
@@ -931,10 +949,28 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
     );
     let vitest_json: Value =
         serde_json::from_slice(&doc_vitest.stdout).expect("parse doctor vitest json");
+    assert_eq!(vitest_json["schemaVersion"], "4.0.0");
     assert_eq!(vitest_json["status"], "WOULD_CREATE");
     assert_eq!(vitest_json["detections"]["packageManager"], "pnpm");
     assert_eq!(vitest_json["detections"]["framework"], "vitest");
     assert_eq!(vitest_json["detections"]["adapterRecommendation"], "vitest");
+    contracts_rs::parsers::repository::parse_versioned_repository_init_result(&vitest_json)
+        .expect("Vitest doctor output must round-trip through repository init result contract");
+    for file in vitest_json["files"].as_array().expect("planned files") {
+        let content: Value =
+            serde_json::from_str(file["content"].as_str().expect("content")).expect("json");
+        match file["path"].as_str().expect("path") {
+            "assertledger.config.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_config(&content)
+                    .expect("Vitest init config must validate cleanly");
+            }
+            "assertledger.lock.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_lock(&content)
+                    .expect("Vitest init lock must validate cleanly");
+            }
+            other => panic!("unexpected init file: {other}"),
+        }
+    }
 
     let check_vitest = Command::new(bin())
         .args([

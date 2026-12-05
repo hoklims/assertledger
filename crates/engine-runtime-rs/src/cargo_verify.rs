@@ -5,11 +5,16 @@
 //! - Uses a run-scoped `CARGO_TARGET_DIR` inside each isolated `run_dir` so runs never mutate
 //!   the repository's `target/`, never share stale artifacts across worlds, and avoid Windows
 //!   linker lock (`LNK1104`) races across consecutive builds.
+//! - Base/control tests and candidate tests execute in separate scoped invocations: candidate
+//!   tests run strictly against their originating Cargo target (`--test <stem>`, `--lib`,
+//!   `--bin <stem>`, `--bins`) with `--exact <qualified_test_name>` so existing tests sharing a
+//!   function suffix can NEVER be misattributed to a candidate.
 //! - Compilation errors (`error[E...]`, `could not compile`) map to `COMPILE_FAILURE` (unattributed).
-//! - Non-assertion panics (`unwrap()`, `index out of bounds`, `todo!()`, etc.) map to `PROCESS_CRASH`
-//!   (unattributed) — NEVER `ASSERTION_FAILURE`.
-//! - Only genuine Rust assertion failures (`assert!`, `assert_eq!`, `assert_ne!`) inside declared
-//!   candidate test functions are attributed as `ASSERTION_FAILURE`.
+//! - Captured user `println!` output before libtest's final `thread '<name>' ... panicked at <file>`
+//!   header is completely ignored; non-assertion panics (`unwrap()`, `index out of bounds`,
+//!   `todo!()`, generic `panic!(...)`, etc.) map to `PROCESS_CRASH` (unattributed).
+//! - Only genuine Rust assertion failures (`assert!`, `assert_eq!`, `assert_ne!`) originating from
+//!   a declared candidate file inside the candidate's own target are attributed as `ASSERTION_FAILURE`.
 
 #![forbid(unsafe_code)]
 
@@ -17,9 +22,10 @@ use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult
 use engine_rs::adapters::runtime_facts::{
     RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
 };
+use engine_rs::common::sha256_bytes;
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -44,35 +50,162 @@ pub struct CargoVerifyOutcome {
     pub diagnostic: Option<String>,
 }
 
-/// Extracts Rust `#[test]` / `#[tokio::test]` / `#[async_std::test]` / `#[rstest]` function names
-/// from candidate Rust source files for deterministic test filtering and attribution.
-pub fn extract_rust_test_names(source: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CargoTargetKind {
+    Integration(String),
+    Lib,
+    Bin(String),
+    Bins,
+}
+
+fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec<String>)> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if !norm.ends_with(".rs") {
+        return None;
+    }
+    let parts: Vec<&str> = norm.split('/').collect();
+    if parts.len() >= 2 && parts[parts.len() - 2] == "tests" {
+        let stem = parts[parts.len() - 1].strip_suffix(".rs")?;
+        if !stem.is_empty() && stem != "mod" && stem != "common" && is_safe_cargo_value(stem) {
+            return Some((CargoTargetKind::Integration(stem.to_string()), Vec::new()));
+        }
+        return None;
+    }
+    // Locate `src/` segment (root `src/...` or workspace member `crates/<pkg>/src/...`).
+    let src_idx = parts.iter().rposition(|&p| p == "src")?;
+    let sub = &parts[src_idx + 1..];
+    if sub.is_empty() {
+        return None;
+    }
+    if sub == ["lib.rs"] {
+        return Some((CargoTargetKind::Lib, Vec::new()));
+    }
+    if sub == ["main.rs"] {
+        return Some((CargoTargetKind::Bins, Vec::new()));
+    }
+    if sub.len() == 2 && sub[0] == "bin" {
+        let stem = sub[1].strip_suffix(".rs")?;
+        if !stem.is_empty() && is_safe_cargo_value(stem) {
+            return Some((CargoTargetKind::Bin(stem.to_string()), Vec::new()));
+        }
+        return None;
+    }
+    // Library submodule: `src/a/b.rs` -> prefix `["a", "b"]`; `src/a/mod.rs` -> prefix `["a"]`.
+    let mut prefix: Vec<String> = Vec::new();
+    for (idx, seg) in sub.iter().enumerate() {
+        if idx + 1 == sub.len() {
+            let stem = seg.strip_suffix(".rs")?;
+            if stem != "mod" && !stem.is_empty() {
+                prefix.push(stem.to_string());
+            }
+        } else if !seg.is_empty() {
+            prefix.push((*seg).to_string());
+        }
+    }
+    Some((CargoTargetKind::Lib, prefix))
+}
+
+/// Strips single-line and multi-line comments and string literal interiors from one line
+/// for lightweight brace-depth and `mod` block tracking.
+fn strip_comments_and_strings_for_braces(line: &str, in_block_comment: &mut bool) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < bytes.len() {
+        if *in_block_comment {
+            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        // Handle char literals like `'{'` or `'}'` so they do not perturb brace depth.
+        if bytes[i] == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn parse_inline_mod_decl(cleaned: &str) -> Option<(String, bool)> {
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let mod_pos = tokens.iter().position(|&t| t == "mod")?;
+    // Ensure only optional visibility tokens precede `mod` (avoids matching `fn mod_x` or expressions).
+    let before = &tokens[..mod_pos];
+    if !before
+        .iter()
+        .all(|&t| t == "pub" || t.starts_with("pub(") || t == "unsafe" || t.starts_with("#["))
+    {
+        return None;
+    }
+    let raw_name = tokens.get(mod_pos + 1)?;
+    if cleaned.contains(';') && !cleaned.contains('{') {
+        return None;
+    }
+    let ident: String = raw_name
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty() {
+        return None;
+    }
+    Some((ident, cleaned.contains('{')))
+}
+
+/// Extracts module-qualified Rust `#[test]` / `#[tokio::test]` / `#[async_std::test]` / `#[rstest]`
+/// function names from a Rust source file with an optional file-level module prefix.
+pub fn extract_rust_qualified_tests(file_prefix: &[String], source: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut pending_test_attr = false;
+    let mut pending_mod_name: Option<String> = None;
+    let mut mod_stack: Vec<(String, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
     let mut in_block_comment = false;
 
     for raw_line in source.lines() {
-        let mut line = raw_line.trim();
-        if in_block_comment {
-            if let Some(end_idx) = line.find("*/") {
-                line = line[end_idx + 2..].trim();
-                in_block_comment = false;
-            } else {
-                continue;
-            }
-        }
-        if line.starts_with("//") || line.is_empty() {
+        let cleaned = strip_comments_and_strings_for_braces(raw_line, &mut in_block_comment);
+        let mut line = cleaned.trim();
+        if line.is_empty() {
             continue;
         }
-        if let Some(start_idx) = line.find("/*") {
-            if !line[start_idx + 2..].contains("*/") {
-                in_block_comment = true;
-            }
-            line = line[..start_idx].trim();
-            if line.is_empty() {
-                continue;
-            }
-        }
+
         if line.starts_with("#[") {
             let mut rest = line;
             while let Some(after_open) = rest.strip_prefix("#[") {
@@ -93,27 +226,57 @@ pub fn extract_rust_test_names(source: &str) -> Vec<String> {
                     break;
                 }
             }
-            if rest.is_empty() {
-                continue;
-            }
             line = rest;
         }
-        if pending_test_attr {
-            // Strip optional visibility / async / unsafe prefixes before `fn <ident>`.
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if let Some(fn_pos) = tokens.iter().position(|&t| t == "fn")
-                && let Some(raw_ident) = tokens.get(fn_pos + 1)
-            {
-                let ident: String = raw_ident
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !ident.is_empty() {
-                    names.push(ident);
+
+        if !line.is_empty() {
+            if let Some((mod_name, has_open_brace)) = parse_inline_mod_decl(line) {
+                if has_open_brace {
+                    mod_stack.push((mod_name, brace_depth + 1));
+                } else {
+                    pending_mod_name = Some(mod_name);
                 }
-                pending_test_attr = false;
-            } else if line.contains('{') || line.contains(';') {
-                pending_test_attr = false;
+            } else if pending_mod_name.is_some() && line.contains('{') {
+                if let Some(mod_name) = pending_mod_name.take() {
+                    mod_stack.push((mod_name, brace_depth + 1));
+                }
+            } else if pending_mod_name.is_some() && line.contains(';') {
+                pending_mod_name = None;
+            }
+
+            if pending_test_attr {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                if let Some(fn_pos) = tokens.iter().position(|&t| t == "fn")
+                    && let Some(raw_ident) = tokens.get(fn_pos + 1)
+                {
+                    let ident: String = raw_ident
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !ident.is_empty() {
+                        let mut full_parts: Vec<&str> =
+                            file_prefix.iter().map(String::as_str).collect();
+                        for (m, _) in &mod_stack {
+                            full_parts.push(m.as_str());
+                        }
+                        full_parts.push(&ident);
+                        names.push(full_parts.join("::"));
+                    }
+                    pending_test_attr = false;
+                } else if line.contains('{') || line.contains(';') {
+                    pending_test_attr = false;
+                }
+            }
+        }
+
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                while mod_stack.last().is_some_and(|(_, d)| *d > brace_depth) {
+                    mod_stack.pop();
+                }
             }
         }
     }
@@ -123,20 +286,9 @@ pub fn extract_rust_test_names(source: &str) -> Vec<String> {
     names
 }
 
-fn integration_test_stem_from_path(rel_path: &str) -> Option<String> {
-    let norm = rel_path.replace('\\', "/");
-    if !norm.ends_with(".rs") {
-        return None;
-    }
-    let parts: Vec<&str> = norm.split('/').collect();
-    // Matches `tests/<stem>.rs` or `crates/<pkg>/tests/<stem>.rs`
-    if parts.len() >= 2 && parts[parts.len() - 2] == "tests" {
-        let stem = parts[parts.len() - 1].strip_suffix(".rs")?;
-        if !stem.is_empty() && stem != "mod" && stem != "common" {
-            return Some(stem.to_string());
-        }
-    }
-    None
+/// Extracts unqualified/module-qualified Rust test names from a standalone source string.
+pub fn extract_rust_test_names(source: &str) -> Vec<String> {
+    extract_rust_qualified_tests(&[], source)
 }
 
 fn is_safe_cargo_arg(arg: &str) -> bool {
@@ -153,6 +305,8 @@ fn detect_cargo_compile_failure(stderr: &str) -> bool {
         || stderr.contains("error: failed to parse manifest")
         || stderr.contains("error: failed to select a version")
         || stderr.contains("error: no test target named")
+        || stderr.contains("error: no lib target")
+        || stderr.contains("error: no bin target")
 }
 
 fn summarize_text(text: &str) -> String {
@@ -178,10 +332,100 @@ fn summarize_text(text: &str) -> String {
     out
 }
 
+/// Parses a Rust libtest panic header line:
+/// `thread '<name>' panicked at <file>:<line>:<col>:`
+/// or `thread '<name>' (<tid>) panicked at <file>:<line>:<col>:`
+/// returning `(thread_name, panic_file_path)`.
+fn parse_panic_header_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("thread '")?;
+    let name_end = rest.find('\'')?;
+    let thread_name = &rest[..name_end];
+    let after_name = &rest[name_end + 1..];
+    let after_panicked = if let Some(loc) = after_name.strip_prefix(" panicked at ") {
+        loc
+    } else {
+        let tid_rest = after_name.strip_prefix(" (")?;
+        let close_paren = tid_rest.find(") panicked at ")?;
+        let tid = &tid_rest[..close_paren];
+        if tid.is_empty() || !tid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        &tid_rest[close_paren + ") panicked at ".len()..]
+    };
+    let loc = after_panicked.strip_suffix(':')?;
+    // Strip trailing `:<line>:<col>`
+    let (before_col, col) = loc.rsplit_once(':')?;
+    let (file_part, line_num) = before_col.rsplit_once(':')?;
+    if file_part.is_empty()
+        || !col.bytes().all(|b| b.is_ascii_digit())
+        || !line_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((thread_name, file_part))
+}
+
+fn panic_file_matches_candidates(panic_file: &str, candidate_rel_paths: &[String]) -> bool {
+    let norm_panic = panic_file.replace('\\', "/");
+    let norm_panic = norm_panic.trim_start_matches("./");
+    let panic_cmp = if cfg!(windows) {
+        norm_panic.to_ascii_lowercase()
+    } else {
+        norm_panic.to_string()
+    };
+    candidate_rel_paths.iter().any(|cand| {
+        let norm_cand = cand.replace('\\', "/");
+        let norm_cand = norm_cand.trim_start_matches("./");
+        let cand_cmp = if cfg!(windows) {
+            norm_cand.to_ascii_lowercase()
+        } else {
+            norm_cand.to_string()
+        };
+        panic_cmp == cand_cmp || cand_cmp.ends_with(&format!("/{panic_cmp}"))
+    })
+}
+
 /// Checks whether a libtest failure stdout block represents a genuine Rust assertion failure
-/// (`assert!`, `assert_eq!`, `assert_ne!`, `debug_assert*!`) rather than a runtime crash/panic.
-fn is_rust_assertion_failure_block(block: &str) -> bool {
-    // Explicitly reject classic non-assertion runtime panics even if user code prints words.
+/// (`assert!`, `assert_eq!`, `assert_ne!`) originating from a declared candidate file.
+///
+/// Safety invariant:
+/// - Captured user `println!` stdout BEFORE the final `thread '<test_name>' ... panicked at <file>:<line>:<col>:`
+///   header is completely ignored so `println!("assertion failed: ..."); panic!("crash");` NEVER
+///   forges `ASSERTION_FAILURE`.
+/// - Only the first non-empty panic payload line immediately following that final panic header
+///   is inspected, and its source file must belong to `candidate_rel_paths`.
+fn is_rust_assertion_failure_block(
+    test_name: &str,
+    block: &str,
+    candidate_rel_paths: &[String],
+) -> bool {
+    let lines: Vec<&str> = block.lines().collect();
+    let mut last_header: Option<(usize, &str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((thread_name, panic_file)) = parse_panic_header_line(line)
+            && thread_name == test_name
+        {
+            last_header = Some((idx, panic_file));
+        }
+    }
+    let Some((header_idx, panic_file)) = last_header else {
+        return false;
+    };
+    if !candidate_rel_paths.is_empty()
+        && !panic_file_matches_candidates(panic_file, candidate_rel_paths)
+    {
+        return false;
+    }
+
+    let first_payload_line = lines[header_idx + 1..]
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("note: run with `RUST_BACKTRACE="));
+    let Some(payload) = first_payload_line else {
+        return false;
+    };
+
     let crash_markers = [
         "index out of bounds",
         "called `Option::unwrap()` on a `None` value",
@@ -195,15 +439,15 @@ fn is_rust_assertion_failure_block(block: &str) -> bool {
         "not implemented",
         "entered unreachable code",
     ];
-    if crash_markers.iter().any(|m| block.contains(m)) {
+    if crash_markers.iter().any(|m| payload.contains(m)) {
         return false;
     }
-    // Standard Rust `assert_eq!` / `assert_ne!` (1.73+ and legacy) and `assert!`:
-    block.contains("assertion `left == right` failed")
-        || block.contains("assertion `left != right` failed")
-        || block.contains("assertion failed:")
-        || block.contains("assertion left == right failed")
-        || block.contains("assertion left != right failed")
+
+    payload.starts_with("assertion `left == right` failed")
+        || payload.starts_with("assertion `left != right` failed")
+        || payload.starts_with("assertion failed:")
+        || payload.starts_with("assertion left == right failed")
+        || payload.starts_with("assertion left != right failed")
 }
 
 #[derive(Debug, Default)]
@@ -225,8 +469,7 @@ fn parse_libtest_stdout(stdout: &str) -> ParsedCargoTestOutput {
     for line in stdout.lines() {
         let trimmed = line.trim_end_matches('\r');
 
-        // Failure detail sections:
-        // ---- test_name stdout ----
+        // Failure detail sections: `---- test_name stdout ----`
         if let Some(rest) = trimmed.strip_prefix("---- ")
             && let Some(name) = rest.strip_suffix(" stdout ----")
         {
@@ -268,7 +511,7 @@ fn parse_libtest_stdout(stdout: &str) -> ParsedCargoTestOutput {
             }
         }
 
-        // Summary line: `test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s`
+        // Summary line: `test result: ok. 2 passed; 0 failed; ...`
         if let Some(rest) = trimmed.strip_prefix("test result: ")
             && let Some((_, stats)) = rest.split_once(". ")
         {
@@ -294,12 +537,24 @@ fn parse_libtest_stdout(stdout: &str) -> ParsedCargoTestOutput {
     out
 }
 
-fn test_matches_candidate(full_test_name: &str, candidate_names: &HashSet<String>) -> bool {
-    if candidate_names.contains(full_test_name) {
-        return true;
+fn push_common_cargo_args(
+    args: &mut Vec<String>,
+    cfg: &CargoVerifyConfig<'_>,
+) -> Result<(), String> {
+    if let Some(pkg) = cfg.package {
+        if !is_safe_cargo_value(pkg) {
+            return Err("CARGO_PACKAGE_INVALID".to_string());
+        }
+        args.push("-p".to_string());
+        args.push(pkg.to_string());
     }
-    let short = full_test_name.rsplit("::").next().unwrap_or(full_test_name);
-    candidate_names.contains(short)
+    for extra in cfg.extra_args {
+        if !is_safe_cargo_arg(extra) {
+            return Err("CARGO_EXTRA_ARG_INVALID".to_string());
+        }
+        args.push(extra.clone());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,67 +582,6 @@ pub async fn execute_cargo_test_observation(
         });
     }
 
-    let base_test_set: HashSet<&str> = cfg.base_tests.iter().map(String::as_str).collect();
-    let mut cand_test_names: HashSet<String> = HashSet::new();
-    let mut cand_integration_targets: Vec<String> = Vec::new();
-    if has_candidate {
-        for f in cand_files {
-            if let Some(p) = f.get("path").and_then(Value::as_str)
-                && let Some(stem) = integration_test_stem_from_path(p)
-                && !cand_integration_targets.contains(&stem)
-            {
-                cand_integration_targets.push(stem);
-            }
-            if let Some(content) = f.get("content").and_then(Value::as_str) {
-                for name in extract_rust_test_names(content) {
-                    if !base_test_set.contains(name.as_str()) {
-                        cand_test_names.insert(name);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
-    if let Some(pkg) = cfg.package {
-        if !is_safe_cargo_value(pkg) {
-            return Err("CARGO_PACKAGE_INVALID".to_string());
-        }
-        args.push("-p".to_string());
-        args.push(pkg.to_string());
-    }
-    if let Some(target) = cfg.test_target {
-        if !is_safe_cargo_value(target) {
-            return Err("CARGO_TEST_TARGET_INVALID".to_string());
-        }
-        args.push("--test".to_string());
-        args.push(target.to_string());
-        for cand_target in &cand_integration_targets {
-            if cand_target != target && is_safe_cargo_value(cand_target) {
-                args.push("--test".to_string());
-                args.push(cand_target.clone());
-            }
-        }
-    }
-    for extra in cfg.extra_args {
-        if !is_safe_cargo_arg(extra) {
-            return Err("CARGO_EXTRA_ARG_INVALID".to_string());
-        }
-        args.push(extra.clone());
-    }
-
-    args.push("--".to_string());
-    args.push("--test-threads=1".to_string());
-    let mut filters: Vec<String> = cfg.base_tests.to_vec();
-    let mut sorted_cands: Vec<String> = cand_test_names.iter().cloned().collect();
-    sorted_cands.sort();
-    for c in sorted_cands {
-        if !filters.contains(&c) {
-            filters.push(c);
-        }
-    }
-    args.extend(filters);
-
     let run_target_dir = run_dir.join("cargo-target");
     let mut env = env_map.clone();
     env.insert(
@@ -399,32 +593,51 @@ pub async fn execute_cargo_test_observation(
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let proc_res: ProcessResult = run_process(ProcessInput {
+    let cwd = canonical_workspace.to_string_lossy().into_owned();
+
+    // ---- Pass 1: Execute base/control tests ONLY (never passes candidate filters) ----
+    let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
+    push_common_cargo_args(&mut base_args, cfg)?;
+    if let Some(target) = cfg.test_target {
+        if !is_safe_cargo_value(target) {
+            return Err("CARGO_TEST_TARGET_INVALID".to_string());
+        }
+        base_args.push("--test".to_string());
+        base_args.push(target.to_string());
+    }
+    base_args.push("--".to_string());
+    base_args.push("--test-threads=1".to_string());
+    base_args.extend(cfg.base_tests.iter().cloned());
+
+    let base_proc: ProcessResult = run_process(ProcessInput {
         executable: cfg.executable.to_string(),
-        args,
-        cwd: canonical_workspace.to_string_lossy().into_owned(),
-        environment: env,
+        args: base_args,
+        cwd: cwd.clone(),
+        environment: env.clone(),
         timeout_ms,
         maximum_output_bytes: max_output_bytes,
     })
     .await?;
 
-    if proc_res.outcome == ProcessOutcome::Timeout {
+    let mut total_duration_ms = base_proc.duration_ms;
+    let mut combined_stdout = base_proc.stdout.text.as_bytes().to_vec();
+    let mut combined_stderr = base_proc.stderr.text.as_bytes().to_vec();
+
+    if base_proc.outcome == ProcessOutcome::Timeout {
         return Ok(CargoVerifyOutcome {
             outcome: "TIMEOUT".to_string(),
             tests_discovered: 0,
             candidate_tests_discovered: 0,
             attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
             diagnostic: None,
         });
     }
-
-    if proc_res.outcome == ProcessOutcome::InfraError {
-        let reason = proc_res
+    if base_proc.outcome == ProcessOutcome::InfraError {
+        let reason = base_proc
             .error
             .clone()
             .unwrap_or_else(|| "process spawn failed".to_string());
@@ -433,43 +646,45 @@ pub async fn execute_cargo_test_observation(
             tests_discovered: 0,
             candidate_tests_discovered: 0,
             attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
             diagnostic: Some(format!(
                 "cargo-test failed to launch '{}': {reason} (check executable and PATH/CARGO_HOME/RUSTUP_HOME in environmentAllowlist)",
                 cfg.executable
             )),
         });
     }
-
-    if proc_res.exit_code != Some(0) && detect_cargo_compile_failure(&proc_res.stderr.text) {
+    if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
         return Ok(CargoVerifyOutcome {
             outcome: "COMPILE_FAILURE".to_string(),
             tests_discovered: 0,
             candidate_tests_discovered: 0,
             attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
             diagnostic: None,
         });
     }
 
-    let parsed = parse_libtest_stdout(&proc_res.stdout.text);
-    if parsed.summary_count == 0 {
-        let stderr_hint = summarize_text(&proc_res.stderr.text);
+    let base_parsed = parse_libtest_stdout(&base_proc.stdout.text);
+    if base_parsed.summary_count == 0
+        || (base_parsed.passed.len() as u64) != base_parsed.summary_passed
+        || (base_parsed.failed.len() as u64) != base_parsed.summary_failed
+    {
+        let stderr_hint = summarize_text(&base_proc.stderr.text);
         let diag = if stderr_hint.is_empty() {
             format!(
-                "cargo-test produced no libtest summary (exitCode={:?})",
-                proc_res.exit_code
+                "cargo-test base run produced invalid/truncated libtest output (exitCode={:?})",
+                base_proc.exit_code
             )
         } else {
             format!(
-                "cargo-test produced no libtest summary (exitCode={:?}); stderr: {stderr_hint}",
-                proc_res.exit_code
+                "cargo-test base run produced invalid/truncated libtest output (exitCode={:?}); stderr: {stderr_hint}",
+                base_proc.exit_code
             )
         };
         return Ok(CargoVerifyOutcome {
@@ -477,59 +692,186 @@ pub async fn execute_cargo_test_observation(
             tests_discovered: 0,
             candidate_tests_discovered: 0,
             attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
             diagnostic: Some(diag),
         });
     }
 
-    let observed_passed = parsed.passed.len() as u64;
-    let observed_failed = parsed.failed.len() as u64;
-    if observed_passed != parsed.summary_passed || observed_failed != parsed.summary_failed {
-        return Ok(CargoVerifyOutcome {
-            outcome: "INFRA_ERROR".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: Some(format!(
-                "cargo-test output truncated or inconsistent (lines passed={observed_passed}/failed={observed_failed}, summary passed={}/failed={}; increase budgets.maximumOutputBytes if needed)",
-                parsed.summary_passed, parsed.summary_failed
-            )),
-        });
-    }
+    let base_executed = (base_parsed.passed.len() + base_parsed.failed.len()) as u64;
+    let non_candidate_failure_count = base_parsed.failed.len() as u64;
+    let mut final_exit_code = base_proc.exit_code;
 
-    let total_executed = observed_passed + observed_failed;
+    // ---- Pass 2: Execute candidate tests strictly scoped to each candidate's target + `--exact` ----
     let mut candidate_tests_discovered = 0u64;
     let mut candidate_failure_count = 0u64;
     let mut candidate_owned_failures = 0u64;
-    let mut non_candidate_failure_count = 0u64;
 
-    for name in &parsed.passed {
-        if has_candidate && test_matches_candidate(name, &cand_test_names) {
-            candidate_tests_discovered += 1;
-        }
-    }
-    for name in &parsed.failed {
-        let is_cand = has_candidate && test_matches_candidate(name, &cand_test_names);
-        if is_cand {
-            candidate_tests_discovered += 1;
-            candidate_failure_count += 1;
-            if let Some(block) = parsed.failure_blocks.get(name)
-                && is_rust_assertion_failure_block(block)
-            {
-                candidate_owned_failures += 1;
+    if has_candidate {
+        let base_test_set: HashSet<&str> = cfg.base_tests.iter().map(String::as_str).collect();
+        let mut target_groups: BTreeMap<CargoTargetKind, Vec<String>> = BTreeMap::new();
+        let mut cand_rel_paths: Vec<String> = Vec::new();
+
+        for f in cand_files {
+            let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            cand_rel_paths.push(rel_path.to_string());
+            let Some((target_kind, file_prefix)) = target_and_file_module_prefix(rel_path) else {
+                continue;
+            };
+            let Some(content) = f.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            let qualified = extract_rust_qualified_tests(&file_prefix, content);
+            let entry = target_groups.entry(target_kind).or_default();
+            for qname in qualified {
+                // Exclude any test that is already declared as a base test.
+                if !base_test_set.contains(qname.as_str()) && !entry.contains(&qname) {
+                    entry.push(qname);
+                }
             }
-        } else {
-            non_candidate_failure_count += 1;
+        }
+
+        for (target_kind, mut exact_names) in target_groups {
+            exact_names.sort();
+            exact_names.dedup();
+            if exact_names.is_empty() {
+                continue;
+            }
+            let mut cand_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
+            push_common_cargo_args(&mut cand_args, cfg)?;
+            match &target_kind {
+                CargoTargetKind::Integration(stem) => {
+                    cand_args.push("--test".to_string());
+                    cand_args.push(stem.clone());
+                }
+                CargoTargetKind::Lib => {
+                    cand_args.push("--lib".to_string());
+                }
+                CargoTargetKind::Bin(stem) => {
+                    cand_args.push("--bin".to_string());
+                    cand_args.push(stem.clone());
+                }
+                CargoTargetKind::Bins => {
+                    cand_args.push("--bins".to_string());
+                }
+            }
+            cand_args.push("--".to_string());
+            cand_args.push("--test-threads=1".to_string());
+            cand_args.push("--exact".to_string());
+            cand_args.extend(exact_names.iter().cloned());
+
+            let cand_proc: ProcessResult = run_process(ProcessInput {
+                executable: cfg.executable.to_string(),
+                args: cand_args,
+                cwd: cwd.clone(),
+                environment: env.clone(),
+                timeout_ms,
+                maximum_output_bytes: max_output_bytes,
+            })
+            .await?;
+
+            total_duration_ms = total_duration_ms.saturating_add(cand_proc.duration_ms);
+            combined_stdout.extend_from_slice(cand_proc.stdout.text.as_bytes());
+            combined_stderr.extend_from_slice(cand_proc.stderr.text.as_bytes());
+            if final_exit_code == Some(0) && cand_proc.exit_code != Some(0) {
+                final_exit_code = cand_proc.exit_code;
+            }
+
+            if cand_proc.outcome == ProcessOutcome::Timeout {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "TIMEOUT".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
+            if cand_proc.outcome == ProcessOutcome::InfraError {
+                let reason = cand_proc
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "process spawn failed".to_string());
+                return Ok(CargoVerifyOutcome {
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: Some(format!(
+                        "cargo-test candidate run failed to launch: {reason}"
+                    )),
+                });
+            }
+            if cand_proc.exit_code != Some(0)
+                && detect_cargo_compile_failure(&cand_proc.stderr.text)
+            {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "COMPILE_FAILURE".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
+
+            let cand_parsed = parse_libtest_stdout(&cand_proc.stdout.text);
+            if cand_parsed.summary_count == 0
+                || (cand_parsed.passed.len() as u64) != cand_parsed.summary_passed
+                || (cand_parsed.failed.len() as u64) != cand_parsed.summary_failed
+            {
+                let stderr_hint = summarize_text(&cand_proc.stderr.text);
+                return Ok(CargoVerifyOutcome {
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: Some(format!(
+                        "cargo-test candidate run produced invalid/truncated libtest output (exitCode={:?}; stderr={stderr_hint})",
+                        cand_proc.exit_code
+                    )),
+                });
+            }
+
+            let exact_set: HashSet<&str> = exact_names.iter().map(String::as_str).collect();
+            for name in &cand_parsed.passed {
+                if exact_set.contains(name.as_str()) {
+                    candidate_tests_discovered += 1;
+                }
+            }
+            for name in &cand_parsed.failed {
+                if exact_set.contains(name.as_str()) {
+                    candidate_tests_discovered += 1;
+                    candidate_failure_count += 1;
+                    if let Some(block) = cand_parsed.failure_blocks.get(name)
+                        && is_rust_assertion_failure_block(name, block, &cand_rel_paths)
+                    {
+                        candidate_owned_failures += 1;
+                    }
+                }
+            }
         }
     }
 
+    let total_executed = base_executed + candidate_tests_discovered;
     let candidate_failures_all_assertions =
         candidate_failure_count > 0 && candidate_owned_failures == candidate_failure_count;
 
@@ -537,7 +879,7 @@ pub async fn execute_cargo_test_observation(
         facts_version: RUNTIME_FACTS_VERSION.to_string(),
         report_valid: true,
         has_candidate,
-        process_exited_zero: proc_res.exit_code == Some(0),
+        process_exited_zero: final_exit_code == Some(0),
         candidate_tests_discovered: candidate_tests_discovered as f64,
         non_candidate_failure_count: non_candidate_failure_count as f64,
         candidate_collection_failure_count: 0.0,
@@ -552,14 +894,14 @@ pub async fn execute_cargo_test_observation(
         tests_discovered: total_executed,
         candidate_tests_discovered,
         attributed: normalized.attributed,
-        duration_ms: proc_res.duration_ms,
-        exit_code: proc_res.exit_code,
-        stdout_digest: proc_res.stdout.digest,
-        stderr_digest: proc_res.stderr.digest,
+        duration_ms: total_duration_ms,
+        exit_code: final_exit_code,
+        stdout_digest: sha256_bytes(&combined_stdout),
+        stderr_digest: sha256_bytes(&combined_stderr),
         diagnostic: if normalized.outcome.as_str() == "INFRA_ERROR" {
             Some(format!(
                 "cargo-test normalized to INFRA_ERROR (exitCode={:?}, tests={total_executed}, candTests={candidate_tests_discovered})",
-                proc_res.exit_code
+                final_exit_code
             ))
         } else {
             None
@@ -572,34 +914,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_rust_test_names_and_distinguishes_assertions_from_panics() {
+    fn extracts_qualified_rust_test_names_and_rejects_stdout_spoofing() {
         let src = r#"
 // #[test] fn commented_out() {}
 #[test]
 fn adds_positive_numbers() {
     assert_eq!(2 + 2, 4);
 }
-#[tokio::test]
-pub async fn async_regression_check() {
-    assert!(true);
+mod nested {
+    #[tokio::test]
+    pub async fn async_regression_check() {
+        assert!(true);
+    }
 }
 "#;
         assert_eq!(
             extract_rust_test_names(src),
-            vec!["adds_positive_numbers", "async_regression_check"]
+            vec!["adds_positive_numbers", "nested::async_regression_check"]
         );
 
+        let cands = vec!["tests/regression.rs".to_string()];
+        // 1. Genuine assertion in candidate file -> true
         assert!(is_rust_assertion_failure_block(
-            "thread 'adds_positive_numbers' panicked at src/lib.rs:5:9:\nassertion `left == right` failed\n  left: -1\n right: 5\n"
+            "adds_positive_numbers",
+            "thread 'adds_positive_numbers' (1234) panicked at tests/regression.rs:5:9:\nassertion `left == right` failed\n  left: -1\n right: 5\n",
+            &cands,
         ));
         assert!(is_rust_assertion_failure_block(
-            "thread 'x' panicked at src/lib.rs:3:5:\nassertion failed: result.is_ok()\n"
+            "x",
+            "thread 'x' panicked at tests\\regression.rs:3:5:\nassertion failed: result.is_ok()\n",
+            &cands,
+        ));
+
+        // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "spoofed",
+            "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:10:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            &cands,
+        ));
+
+        // 3. Even printing a fake panic header before a real panic -> LAST header wins -> false!
+        assert!(!is_rust_assertion_failure_block(
+            "spoofed",
+            "thread 'spoofed' panicked at tests/regression.rs:1:1:\nassertion failed: fake\nthread 'spoofed' (42) panicked at tests/regression.rs:12:5:\nbackend unavailable\n",
+            &cands,
+        ));
+
+        // 4. Assertion inside production code (src/lib.rs), NOT in candidate file -> false!
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at src/lib.rs:3:5:\nassertion failed: internal_invariant\n",
+            &cands,
+        ));
+
+        // 5. Classic runtime panics -> false
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at tests/regression.rs:3:5:\ncalled `Option::unwrap()` on a `None` value\n",
+            &cands,
         ));
         assert!(!is_rust_assertion_failure_block(
-            "thread 'x' panicked at src/lib.rs:3:5:\ncalled `Option::unwrap()` on a `None` value\n"
-        ));
-        assert!(!is_rust_assertion_failure_block(
-            "thread 'x' panicked at src/lib.rs:3:5:\nindex out of bounds: the len is 1 but the index is 2\n"
+            "x",
+            "thread 'x' panicked at tests/regression.rs:3:5:\nindex out of bounds: the len is 1 but the index is 2\n",
+            &cands,
         ));
     }
 
@@ -629,7 +1006,9 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(parsed.summary_passed, 1);
         assert_eq!(parsed.summary_failed, 1);
         assert!(is_rust_assertion_failure_block(
-            parsed.failure_blocks.get("regression_check").unwrap()
+            "regression_check",
+            parsed.failure_blocks.get("regression_check").unwrap(),
+            &["tests/regression.rs".to_string()],
         ));
     }
 
@@ -643,7 +1022,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     }
 
     #[tokio::test]
-    async fn live_cargo_test_v6_campaign_verifies_and_rejects_panics() {
+    async fn live_cargo_test_v6_campaign_verifies_rejects_panics_and_prevents_name_collision() {
         use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
         use core_rs::evidence::replay_evidence_manifest;
         use serde_json::json;
@@ -668,6 +1047,14 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "#[test]\nfn base_positive_value() {\n    assert_eq!(demo_calc::clamp_non_negative(5), 5);\n}\n",
         )
         .expect("write base.rs");
+        // Pre-existing unrelated integration test sharing the function name `same_name_collision`
+        // that fails on `bug` world: a weak candidate adding `tests/weak_collision.rs::same_name_collision`
+        // MUST NOT inherit this failure!
+        std::fs::write(
+            dir.join("tests/old.rs"),
+            "#[test]\nfn same_name_collision() {\n    assert_eq!(demo_calc::clamp_non_negative(-7), 0);\n}\n",
+        )
+        .expect("write old.rs");
 
         let allowlist = vec![
             "PATH",
@@ -697,14 +1084,14 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "environmentAllowlist": allowlist
             },
             "budgets": {
-                "maximumCandidates": 2,
+                "maximumCandidates": 4,
                 "maximumWorlds": 3,
                 "maximumExecutions": 30,
                 "maximumRepositoryFiles": 100,
                 "maximumRepositoryBytes": 1_048_576,
                 "maximumWorldOverlayBytes": 65_536,
                 "maximumCandidateBytes": 65_536,
-                "maximumTotalCandidateBytes": 131_072,
+                "maximumTotalCandidateBytes": 262_144,
                 "timeoutMsPerExecution": 60_000,
                 "maximumOutputBytes": 262_144
             },
@@ -756,10 +1143,17 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                     }]
                 },
                 {
-                    "id": "crash-unwrap",
+                    "id": "stdout-spoof-panic",
                     "files": [{
-                        "path": "tests/crash_regression.rs",
-                        "content": "#[test]\nfn panics_with_unwrap_on_bug() {\n    let v = demo_calc::clamp_non_negative(-7);\n    let opt: Option<i32> = if v == 0 { Some(0) } else { None };\n    let _ = opt.unwrap();\n}\n"
+                        "path": "tests/spoof_panic.rs",
+                        "content": "#[test]\nfn spoofs_assertion_stdout_then_panics() {\n    if demo_calc::clamp_non_negative(-7) != 0 {\n        println!(\"assertion failed: earlier diagnostic\");\n        panic!(\"backend unavailable\");\n    }\n}\n"
+                    }]
+                },
+                {
+                    "id": "weak-name-collision",
+                    "files": [{
+                        "path": "tests/weak_collision.rs",
+                        "content": "#[test]\nfn same_name_collision() {\n    assert_eq!(demo_calc::clamp_non_negative(5), 5);\n}\n"
                     }]
                 }
             ],
@@ -784,14 +1178,22 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             manifest["decision"]["selectedCandidateIds"],
             json!(["real-assertion"])
         );
-        // Verify the unwrap()-crashing candidate was classified as PROCESS_CRASH (NOT VERIFIED)
         let obs = manifest["observations"].as_array().expect("observations");
-        let crash_obs = obs
+
+        // 1. stdout-spoofed runtime panic MUST be classified as PROCESS_CRASH (NOT VERIFIED)
+        let spoof_obs = obs
             .iter()
-            .find(|o| o["candidateId"] == "crash-unwrap" && o["worldId"] == "bug")
-            .expect("crash observation");
-        assert_eq!(crash_obs["outcome"], "PROCESS_CRASH");
-        assert_eq!(crash_obs["attributed"], false);
+            .find(|o| o["candidateId"] == "stdout-spoof-panic" && o["worldId"] == "bug")
+            .expect("spoof observation");
+        assert_eq!(spoof_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(spoof_obs["attributed"], false);
+
+        // 2. Weak candidate sharing a function name with failing tests/old.rs MUST PASS on bug -> WEAK_ORACLE!
+        let weak_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "weak-name-collision" && o["worldId"] == "bug")
+            .expect("weak collision observation");
+        assert_eq!(weak_obs["outcome"], "PASS");
 
         let replayed = replay_evidence_manifest(&manifest);
         assert!(

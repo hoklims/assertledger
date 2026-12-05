@@ -1245,12 +1245,21 @@ fn init_empty_detections(reason_codes: &[&str]) -> Value {
 }
 
 fn init_terminal_result(status: &str, detections: Value, reason_codes: &[String]) -> Value {
-    let extended_built_in = matches!(
-        detections
-            .get("adapterRecommendation")
-            .and_then(Value::as_str),
-        Some("bun-test" | "cargo-test" | "vitest")
-    );
+    let rec = detections
+        .get("adapterRecommendation")
+        .and_then(Value::as_str);
+    let pm = detections.get("packageManager").and_then(Value::as_str);
+    let fw = detections.get("framework").and_then(Value::as_str);
+    let schema_ver = if matches!(rec, Some("cargo-test" | "vitest"))
+        || pm == Some("cargo")
+        || fw == Some("cargo:test")
+    {
+        "4.0.0"
+    } else if rec == Some("bun-test") {
+        "2.0.0"
+    } else {
+        "1.0.0"
+    };
     let mut dedup_reasons: Vec<String> = reason_codes.to_vec();
     dedup_reasons.sort_by(|a, b| compare_ordinal(a, b));
     dedup_reasons.dedup();
@@ -1268,7 +1277,7 @@ fn init_terminal_result(status: &str, detections: Value, reason_codes: &[String]
     }
 
     json!({
-        "schemaVersion": if extended_built_in { "2.0.0" } else { "1.0.0" },
+        "schemaVersion": schema_ver,
         "status": status,
         "reasonCodes": dedup_reasons,
         "detections": det,
@@ -2266,11 +2275,18 @@ fn initialize_repository_cli(
         ));
     };
 
-    let extended_built_in = matches!(
+    let schema_ver = if matches!(
         adapter_val.get("kind").and_then(Value::as_str),
-        Some("bun-test" | "cargo-test" | "vitest")
-    );
-    let schema_ver = if extended_built_in { "2.0.0" } else { "1.0.0" };
+        Some("cargo-test" | "vitest")
+    ) || package_manager == "cargo"
+        || framework == "cargo:test"
+    {
+        "4.0.0"
+    } else if adapter_val.get("kind").and_then(Value::as_str) == Some("bun-test") {
+        "2.0.0"
+    } else {
+        "1.0.0"
+    };
     let config_val = json!({
         "schemaVersion": schema_ver,
         "repository": { "root": ".", "exclude": repository_exclude },
@@ -6466,6 +6482,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             let runtime_options = VerifyCampaignOptions {
                 container_runtime_command,
                 container_transport,
+                vitest_dependency_root: None,
             };
             let (result, infra_diagnostics) = match block_on_future(
                 verify_campaign_with_diagnostics(authorized, &runtime_options),
