@@ -11,7 +11,7 @@ description = "Agentic corpus evaluation and provenance replay for AssertLedger"
 [dependencies]
 base64 = "0.22"
 core-rs = { path = "../core-rs" }
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 sha2 = "0.10"
