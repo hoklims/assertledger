@@ -259,8 +259,10 @@ function registrationFile() {
   return "";
 }
 
-function wrapRegistration(nativeFn, cache) {
-  if (cache.has(nativeFn)) return cache.get(nativeFn);
+function wrapRegistration(nativeFn, cache, isTemplated = false) {
+  const cacheKey = isTemplated ? "templated" : "plain";
+  let bucket = cache.get(nativeFn);
+  if (bucket && bucket[cacheKey]) return bucket[cacheKey];
   const wrapper = new Proxy(nativeFn, {
     apply(target, thisArg, args) {
       const callbackIndex = args.findIndex(
@@ -268,13 +270,15 @@ function wrapRegistration(nativeFn, cache) {
       );
       if (callbackIndex < 0) {
         const result = safeApply(target, thisArg, args);
-        return typeof result === "function" ? wrapRegistration(result, cache) : result;
+        return typeof result === "function"
+          ? wrapRegistration(result, cache, isTemplated)
+          : result;
       }
       const callback = args[callbackIndex];
       const file = registrationFile();
       const wrappedArgs = [...args];
       wrappedArgs[callbackIndex] =
-        callback.length > 0
+        !isTemplated && callback.length > 0
           ? function (done) {
               const id = randomUUID();
               record({ kind: "found", id, file });
@@ -327,7 +331,7 @@ function wrapRegistration(nativeFn, cache) {
                 }
               });
             }
-          : function () {
+          : function (...cbArgs) {
               const id = randomUUID();
               record({ kind: "found", id, file });
               return runInTest(id, () => {
@@ -345,7 +349,7 @@ function wrapRegistration(nativeFn, cache) {
                   throw error;
                 };
                 try {
-                  const result = safeApply(callback, this, []);
+                  const result = safeApply(callback, this, cbArgs);
                   return result && typeof result.then === "function"
                     ? Promise.resolve(result).then(passed, failed)
                     : passed(result);
@@ -356,17 +360,22 @@ function wrapRegistration(nativeFn, cache) {
             };
       return safeApply(target, thisArg, wrappedArgs);
     },
-    get(target, property, receiver) {
+    get(target, property) {
       const value = safeGet(target, property, target);
       if (property === "skip" || property === "todo") {
         return typeof value === "function" ? value.bind(target) : value;
       }
+      const nextTemplated = isTemplated || property === "each";
       return typeof value === "function" && property !== "constructor"
-        ? wrapRegistration(value.bind(target), cache)
+        ? wrapRegistration(value.bind(target), cache, nextTemplated)
         : value;
     },
   });
-  cache.set(nativeFn, wrapper);
+  if (!bucket) {
+    bucket = {};
+    cache.set(nativeFn, bucket);
+  }
+  bucket[cacheKey] = wrapper;
   return wrapper;
 }
 
@@ -375,23 +384,67 @@ function wrapHook(nativeHook) {
     if (typeof callback !== "function") {
       return safeApply(nativeHook, bunTest, [callback, ...options]);
     }
-    const wrappedCallback = function (...args) {
-      const failed = (error) => {
-        record({ kind: "hook-error" });
-        throw error;
-      };
-      try {
-        const result = safeApply(callback, this, args);
-        return result && typeof result.then === "function"
-          ? Promise.resolve(result).catch(failed)
-          : result;
-      } catch (error) {
-        return failed(error);
-      }
-    };
+    const wrappedCallback =
+      callback.length > 0
+        ? function (done) {
+            let settled = false;
+            const wrappedDone = (error) => {
+              if (!settled) {
+                settled = true;
+                if (error !== undefined && error !== null) {
+                  record({ kind: "hook-error" });
+                }
+              }
+              return typeof done === "function" ? done(error) : undefined;
+            };
+            try {
+              const result = safeApply(callback, this, [wrappedDone]);
+              if (result && typeof result.then === "function") {
+                return Promise.resolve(result).catch((error) => {
+                  if (!settled) {
+                    settled = true;
+                    record({ kind: "hook-error" });
+                  }
+                  throw error;
+                });
+              }
+              return result;
+            } catch (error) {
+              if (!settled) {
+                settled = true;
+                record({ kind: "hook-error" });
+              }
+              throw error;
+            }
+          }
+        : function () {
+            const failed = (error) => {
+              record({ kind: "hook-error" });
+              throw error;
+            };
+            try {
+              const result = safeApply(callback, this, []);
+              return result && typeof result.then === "function"
+                ? Promise.resolve(result).catch(failed)
+                : result;
+            } catch (error) {
+              return failed(error);
+            }
+          };
     return safeApply(nativeHook, bunTest, [wrappedCallback, ...options]);
   };
 }
+
+process.on("uncaughtExceptionMonitor", () => {
+  if (currentTestId() === undefined) {
+    record({ kind: "hook-error" });
+  }
+});
+process.on("unhandledRejection", () => {
+  if (currentTestId() === undefined) {
+    record({ kind: "hook-error" });
+  }
+});
 
 const regCache = new WeakMap();
 const wrappedTest = wrapRegistration(bunTest.test, regCache);
@@ -616,6 +669,24 @@ fn detect_bun_syntax_or_compile_error(stderr: &str) -> bool {
         || stderr.contains("ParseError:")
         || stderr.contains("error: Expected ")
         || stderr.contains("error: Unexpected ")
+}
+
+fn strip_ansi_sgr(text: &str) -> String {
+    let re = regex::Regex::new("\x1b\\[[0-9;]*m");
+    match re {
+        Ok(r) => r.replace_all(text, "").into_owned(),
+        Err(_) => text.to_string(),
+    }
+}
+
+fn detect_bun_operational_or_collection_error(stderr: &str) -> bool {
+    let plain = strip_ansi_sgr(stderr);
+    if plain.contains("Unhandled error between tests") {
+        return true;
+    }
+    regex::Regex::new(r"(?m)^\s*[1-9][0-9]*\s+errors?\s*$")
+        .map(|re| re.is_match(&plain))
+        .unwrap_or(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1027,9 +1098,13 @@ pub async fn execute_bun_test_observation(
     let mut candidate_owned_failures = 0u64;
     let mut non_candidate_failure_count = 0u64;
     let mut total_failures = 0u64;
+    let mut observed_files: HashSet<String> = HashSet::new();
 
     for (id, (passed, owned)) in &ended_results {
         let file_key = found_files.get(id).map(String::as_str).unwrap_or("");
+        if !file_key.is_empty() {
+            observed_files.insert(file_key.to_string());
+        }
         let is_cand = has_candidate && cand_keys.contains(file_key);
         if is_cand {
             candidate_tests_discovered += 1;
@@ -1057,6 +1132,18 @@ pub async fn execute_bun_test_observation(
         ));
     }
 
+    let missing_candidate_file = has_candidate
+        && !cand_keys.is_empty()
+        && cand_keys.iter().any(|k| !observed_files.contains(k));
+    let operational_collection_error =
+        detect_bun_operational_or_collection_error(&proc_res.stderr.text)
+            || (missing_candidate_file && proc_res.exit_code != Some(0));
+    let candidate_collection_failure_count = if operational_collection_error {
+        1.0
+    } else {
+        0.0
+    };
+
     let candidate_failures_all_assertions =
         candidate_failure_count > 0 && candidate_owned_failures == candidate_failure_count;
 
@@ -1067,7 +1154,7 @@ pub async fn execute_bun_test_observation(
         process_exited_zero: proc_res.exit_code == Some(0),
         candidate_tests_discovered: candidate_tests_discovered as f64,
         non_candidate_failure_count: non_candidate_failure_count as f64,
-        candidate_collection_failure_count: 0.0,
+        candidate_collection_failure_count,
         candidate_compile_failure_count: 0.0,
         candidate_failure_count: candidate_failure_count as f64,
         candidate_failures_all_assertions,
@@ -1531,6 +1618,89 @@ mod tests {
         .expect("run async assert.rejects");
         assert_eq!(async_res.outcome, "ASSERTION_FAILURE", "{async_res:?}");
         assert!(async_res.attributed);
+
+        // 5. Parameterized test.each preserves table arguments and passes cleanly!
+        std::fs::write(
+            base.join("tests/each.test.ts"),
+            "import { test, expect } from \"bun:test\";\ntest.each([1, 2])(\"num %i\", (v) => { expect(typeof v).toBe(\"number\"); });\n",
+        )
+        .unwrap();
+        let each_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/each.test.ts".to_string()],
+            &[],
+            false,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run test.each");
+        assert_eq!(
+            each_res.outcome, "PASS",
+            "test.each must pass: {each_res:?}"
+        );
+        assert_eq!(each_res.tests_discovered, 2);
+
+        // 6. Callback-style beforeEach(done => ...) failure is NOT masked as PASS!
+        std::fs::write(
+            base.join("tests/hook-done-fail.test.ts"),
+            "import { test, beforeEach, expect } from \"bun:test\";\nbeforeEach((done) => { setTimeout(() => done(new Error(\"setup failed\")), 10); });\ntest(\"body\", () => { expect(1).toBe(1); });\n",
+        )
+        .unwrap();
+        let hook_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/hook-done-fail.test.ts".to_string()],
+            &[],
+            false,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run beforeEach done fail");
+        assert_ne!(
+            hook_res.outcome, "PASS",
+            "failing beforeEach(done) must never PASS: {hook_res:?}"
+        );
+
+        // 7. Mixed candidate: one file has assertion failure AND second file has collection error
+        //    MUST be rejected as COLLECTION_FAILURE (never attributed ASSERTION_FAILURE)!
+        std::fs::write(
+            base.join("tests/cand-assert.test.ts"),
+            "import { test, expect } from \"bun:test\";\ntest(\"fails\", () => { expect(1).toBe(2); });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("tests/cand-broken-import.test.ts"),
+            "import { missing } from \"./does-not-exist-xyz\";\nexport const x = missing;\n",
+        )
+        .unwrap();
+        let mixed_res = super::execute_bun_test_observation(
+            "bun",
+            &["tests/base.test.ts".to_string()],
+            &[
+                "tests/cand-assert.test.ts".to_string(),
+                "tests/cand-broken-import.test.ts".to_string(),
+            ],
+            true,
+            &base,
+            &run_dir,
+            &env,
+            15_000,
+            65_536,
+        )
+        .await
+        .expect("run mixed assertion + collection error");
+        assert_eq!(
+            mixed_res.outcome, "COLLECTION_FAILURE",
+            "mixed assertion + collection error must be COLLECTION_FAILURE: {mixed_res:?}"
+        );
+        assert!(!mixed_res.attributed);
 
         let _ = std::fs::remove_dir_all(&base);
     }
