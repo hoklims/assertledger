@@ -1,5 +1,40 @@
 # Changelog
 
+## [3.11.0] - 2026-12-05
+
+AssertLedger v3.11.0 delivers first-class cross-platform **`bun-test`** execution on Windows,
+macOS, and Linux, actionable `INFRA_ERROR` diagnostics, and major monorepo ergonomic and speed
+improvements from real-world Windows/Bun field testing:
+
+- **Cross-platform `bun-test` adapter in `assertledger verify` (`bun_verify.rs`, `verify.rs`)**:
+  - Implemented native `bun-test` execution using controlled run-scoped preload + HMAC-SHA256
+    signed event log + Bun native JUnit XML cross-checking (zero Unix-only `fd 3`/`fd 4` pipes,
+    works across Bun versions on Windows, macOS, and Linux).
+  - Surfaces explicit `[INFRA_ERROR diagnostic]` causes on `stderr` (spawn failures, missing
+    reports, unsupported adapters) while keeping `stdout` 100% pure replayable JSON.
+- **Upgraded `assertledger check` (`git_regression.rs`, `engine_cli.rs`)**:
+  - Added `.ts`/`.mts`/`.cts` and `bun:test` auto-detection alongside `node:test`.
+  - Validates test extensions and isolation conflicts during `--dry-run` (fail-fast).
+  - Emits structured JSON error payloads (`reasonCode`, `explanation`, `nextAction`) when `--json`
+    is passed.
+  - Ranks auto-detected `baseTestFiles` by directory/package proximity (capped at 5 nearest with an
+    explicit `baseTestSelectionNote`) instead of pulling 500+ monorepo tests into a single check.
+- **Fast, aligned `assertledger doctor --runtime` (`runtime_doctor.rs`, `engine_cli.rs`)**:
+  - Reuses static `doctor` configuration inspection and configured excludes (eliminating multi-minute
+    full-monorepo scans and contradictions with static `doctor --json`), fails fast when
+    unauthorized or uninitialized with exact reason details, and runs live Bun runtime probes on
+    `bun:test` repositories.
+- **Structured `audit` and full v4/v5 schema exposure**:
+  - `audit --emit-verification-request` now emits a structured JSON error (`INIT_REQUIRED` /
+    `auditReasonCodes`) on `stderr` instead of exiting silently.
+  - Exposed `verification-request-v4`, `verification-request-v5`, `evidence-manifest-v4`, and
+    `evidence-manifest-v5` in `assertledger schema` and SDK `SchemaName` (53 schemas total).
+- **Monorepo performance (`engine.rs`, `verify.rs`)**:
+  - Added subpath matching in `repository.exclude` (e.g. `rust/target`, `packages/heavy`).
+  - Auto-excludes heavy build/cache directories (`.assertledger`, `target`, `.venv`, `.pytest_cache`,
+    `__pycache__`, `.mypy_cache`, `.ruff_cache`, `.tox`) in `verify` unless explicitly referenced,
+    and fixed ancestor directory traversal for v5 `repository.include`.
+
 ## [3.10.1] - 2026-12-05
 
 AssertLedger v3.10.1 fixes `assertledger install` / `plug` on multi-agent repositories where

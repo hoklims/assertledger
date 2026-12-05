@@ -656,7 +656,13 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
     };
 
     let test = assert_safe_relative_path(&options.test, &[".".to_string()])?;
-    if !(test.ends_with(".cjs") || test.ends_with(".mjs") || test.ends_with(".js")) {
+    if !(test.ends_with(".cjs")
+        || test.ends_with(".mjs")
+        || test.ends_with(".js")
+        || test.ends_with(".ts")
+        || test.ends_with(".mts")
+        || test.ends_with(".cts"))
+    {
         return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
     }
     let mut base_tests = Vec::with_capacity(options.base_tests.len());
@@ -867,17 +873,52 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         }
 
         let is_container = container_cfg.is_some();
+        let imports_bun_test = |source: &str, file: &str| {
+            engine_rs::test_closure::init_javascript_module_specifiers(source, file)
+                .ok()
+                .is_some_and(|specs| specs.iter().any(|spec| spec == "bun:test"))
+        };
+        let is_bun_test = imports_bun_test(&candidate_content, &test)
+            || base_tests.iter().any(|bt| {
+                reference
+                    .entries
+                    .get(bt)
+                    .and_then(|e| e.bytes.as_deref())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .is_some_and(|s| imports_bun_test(s, bt))
+            })
+            || std::fs::read_to_string(repository.join("assertledger.config.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| {
+                    v.get("adapter")
+                        .and_then(|a| a.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(|k| k == "bun-test")
+                })
+                .unwrap_or(false);
+        if is_bun_test && is_container {
+            return Err("GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED".to_string());
+        }
         let limits = ContainerLimits::default();
         let request = json!({
-            "schemaVersion": if is_container { "2.0.0" } else { "1.0.0" },
+            "schemaVersion": if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
             "repository": {
                 "root": snapshot.to_string_lossy(),
-                "exclude": ["node_modules", ".git", ".testforge"],
+                "exclude": ["node_modules", ".git", ".testforge", ".assertledger"],
             },
-            "adapter": {
-                "kind": "node-test",
-                "executable": "node",
-                "baseTestFiles": base_tests,
+            "adapter": if is_bun_test {
+                json!({
+                    "kind": "bun-test",
+                    "executable": "bun",
+                    "baseTestFiles": base_tests,
+                })
+            } else {
+                json!({
+                    "kind": "node-test",
+                    "executable": "node",
+                    "baseTestFiles": base_tests,
+                })
             },
             "isolation": if let Some((ref img, _, _)) = container_cfg {
                 json!({
@@ -885,6 +926,14 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
                     "image": img,
                     "environment": [],
                     "limits": limits,
+                })
+            } else if is_bun_test {
+                json!({
+                    "kind": "trusted-local",
+                    "acknowledgedUnsafeExecution": true,
+                    "environmentAllowlist": [
+                        "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"
+                    ],
                 })
             } else {
                 json!({
@@ -993,9 +1042,11 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
             lims.push(Value::String(
                 "Git regression qualification covers committed revisions only; dirty checkout content is ignored.".to_string(),
             ));
-            lims.push(Value::String(
-                "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies.".to_string(),
-            ));
+            lims.push(Value::String(if is_bun_test {
+                "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies.".to_string()
+            } else {
+                "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies.".to_string()
+            }));
             lims.push(Value::String(if neutral.tree == reference.tree {
                 "The neutral control repeats the fixed tree and provides no independent robustness evidence.".to_string()
             } else {

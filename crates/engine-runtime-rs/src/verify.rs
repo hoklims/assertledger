@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::bun_verify::execute_bun_test_observation;
 use crate::container::{
     ContainerBackend, ContainerExecution, prepare_container_backend, run_container_execution,
 };
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
 use core_rs::evidence::{decide_evidence, seal_manifest_artifact};
+use engine_rs::adapters::bun_test_profile::bun_test_adapter_profile;
 use engine_rs::adapters::node_test_profile::node_test_adapter_profile;
 use engine_rs::adapters::node_test_reporter::NODE_TEST_REPORTER_SOURCE;
 use engine_rs::adapters::node_test_runtime::parse_reporter_document;
@@ -115,6 +117,17 @@ fn resolve_campaign_concurrency(is_container: bool) -> usize {
     cpus.clamp(1, cap)
 }
 
+const VERIFY_DEFAULT_HEAVY_EXCLUDES: &[&str] = &[
+    ".assertledger",
+    ".pytest_cache",
+    "__pycache__",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".venv",
+    "target",
+];
+
 fn path_matches_include(rel: &str, includes: &[String]) -> bool {
     let norm = rel.replace('\\', "/");
     includes.iter().any(|inc| {
@@ -123,6 +136,27 @@ fn path_matches_include(rel: &str, includes: &[String]) -> bool {
             return true;
         }
         norm == clean || norm.starts_with(&format!("{clean}/"))
+    })
+}
+
+fn path_may_enter_include(rel: &str, includes: &[String]) -> bool {
+    let norm = rel.replace('\\', "/");
+    includes.iter().any(|inc| {
+        let clean = inc.replace('\\', "/").trim_end_matches('/').to_string();
+        if clean.is_empty() {
+            return true;
+        }
+        norm == clean
+            || norm.starts_with(&format!("{clean}/"))
+            || clean.starts_with(&format!("{norm}/"))
+    })
+}
+
+fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
+    paths.iter().any(|p| {
+        p.replace('\\', "/")
+            .split('/')
+            .any(|seg| seg.eq_ignore_ascii_case(dir_name))
     })
 }
 
@@ -162,6 +196,14 @@ pub async fn verify_campaign(
     request: Value,
     options: &VerifyCampaignOptions,
 ) -> Result<Value, String> {
+    let (manifest, _diagnostics) = verify_campaign_with_diagnostics(request, options).await?;
+    Ok(manifest)
+}
+
+pub async fn verify_campaign_with_diagnostics(
+    request: Value,
+    options: &VerifyCampaignOptions,
+) -> Result<(Value, Vec<String>), String> {
     let schema_version = request
         .get("schemaVersion")
         .and_then(Value::as_str)
@@ -248,7 +290,6 @@ pub async fn verify_campaign(
                 .collect()
         })
         .unwrap_or_default();
-    let excludes = effective_excludes(&repo_excludes)?;
     let repo_includes: Vec<String> = if schema_version == "5.0.0" {
         let mut inc: Vec<String> = repo
             .get("include")
@@ -266,12 +307,48 @@ pub async fn verify_campaign(
     } else {
         Vec::new()
     };
-    let include_filter = |rel: &str| path_matches_include(rel, &repo_includes);
-    let inventory = if repo_includes.is_empty() {
+    let declared_base_tests: Vec<String> = request
+        .get("adapter")
+        .and_then(|a| a.get("baseTestFiles"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let declared_cand_roots: Vec<String> = request
+        .get("candidateRoots")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut combined_excludes = repo_excludes.clone();
+    for heavy in VERIFY_DEFAULT_HEAVY_EXCLUDES {
+        if !is_referenced_by_paths(heavy, &repo_includes)
+            && !is_referenced_by_paths(heavy, &declared_base_tests)
+            && !is_referenced_by_paths(heavy, &declared_cand_roots)
+        {
+            combined_excludes.push((*heavy).to_string());
+        }
+    }
+    let excludes = effective_excludes(&combined_excludes)?;
+    let include_enter_filter = |rel: &str| path_may_enter_include(rel, &repo_includes);
+    let mut inventory = if repo_includes.is_empty() {
         walk_files(&root, &excludes, false, None)?
     } else {
-        walk_files(&root, &excludes, false, Some(&include_filter))?
+        walk_files(&root, &excludes, false, Some(&include_enter_filter))?
     };
+    if !repo_includes.is_empty() {
+        inventory
+            .files
+            .retain(|rel| path_matches_include(rel, &repo_includes));
+    }
 
     let budgets = request
         .get("budgets")
@@ -479,9 +556,10 @@ pub async fn verify_campaign(
     let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some());
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
+    type ObservationSlot = (ObservationRecord, Option<String>);
     let total_runs = run_specs.len();
-    let mut ordered_slots: Vec<Option<ObservationRecord>> = vec![None; total_runs];
-    let mut join_set: JoinSet<(usize, Result<ObservationRecord, String>)> = JoinSet::new();
+    let mut ordered_slots: Vec<Option<ObservationSlot>> = vec![None; total_runs];
+    let mut join_set: JoinSet<(usize, Result<ObservationSlot, String>)> = JoinSet::new();
 
     for spec in run_specs {
         let permit_sem = Arc::clone(&semaphore);
@@ -569,10 +647,15 @@ pub async fn verify_campaign(
     if let Some(err) = exec_err {
         return Err(err);
     }
-    let observations: Vec<ObservationRecord> = ordered_slots
-        .into_iter()
-        .map(|slot| slot.ok_or_else(|| "CAMPAIGN_OBSERVATION_MISSING".to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut observations: Vec<ObservationRecord> = Vec::with_capacity(total_runs);
+    let mut diagnostics: Vec<String> = Vec::new();
+    for slot in ordered_slots {
+        let (obs, diag) = slot.ok_or_else(|| "CAMPAIGN_OBSERVATION_MISSING".to_string())?;
+        if let Some(d) = diag {
+            diagnostics.push(format!("{}: {d}", obs.run_id));
+        }
+        observations.push(obs);
+    }
 
     let mut evidence_worlds: Vec<Value> = Vec::with_capacity(worlds.len());
     let mut context_worlds: Vec<Value> = Vec::with_capacity(worlds.len());
@@ -668,6 +751,12 @@ pub async fn verify_campaign(
         "node-test" => json!({
             "kind": "node-test",
             "profile": profile,
+            "requestedExecutable": adapter_exec,
+            "baseTestFiles": base_test_files_owned.as_ref(),
+        }),
+        "bun-test" => json!({
+            "kind": "bun-test",
+            "profile": bun_test_adapter_profile(),
             "requestedExecutable": adapter_exec,
             "baseTestFiles": base_test_files_owned.as_ref(),
         }),
@@ -794,7 +883,8 @@ pub async fn verify_campaign(
         obj.insert("isolation".into(), isolation_summary);
         obj.insert("limitations".into(), json!(limitations));
     }
-    seal_manifest_artifact(&manifest)
+    let sealed = seal_manifest_artifact(&manifest)?;
+    Ok((sealed, diagnostics))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,7 +904,7 @@ async fn execute_single_observation(
     timeout_ms: u64,
     max_output_bytes: usize,
     container_backend: Option<&ContainerBackend>,
-) -> Result<ObservationRecord, String> {
+) -> Result<(ObservationRecord, Option<String>), String> {
     let has_candidate = candidate_id.is_some();
     let cand_rel_paths: Vec<String> = cand_files
         .iter()
@@ -905,36 +995,48 @@ async fn execute_single_observation(
         };
 
         if proc_res.outcome == ProcessOutcome::Timeout {
-            return Ok(ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: "TIMEOUT".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: non_negative_exit_code(proc_res.exit_code),
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-            });
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "TIMEOUT".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: proc_res.duration_ms,
+                    exit_code: non_negative_exit_code(proc_res.exit_code),
+                    stdout_digest: proc_res.stdout.digest,
+                    stderr_digest: proc_res.stderr.digest,
+                },
+                None,
+            ));
         }
         if proc_res.outcome == ProcessOutcome::InfraError {
-            return Ok(ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: non_negative_exit_code(proc_res.exit_code),
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-            });
+            let reason = proc_res
+                .error
+                .clone()
+                .unwrap_or_else(|| "process spawn failed".to_string());
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: proc_res.duration_ms,
+                    exit_code: non_negative_exit_code(proc_res.exit_code),
+                    stdout_digest: proc_res.stdout.digest,
+                    stderr_digest: proc_res.stderr.digest,
+                },
+                Some(format!(
+                    "node-test failed to launch '{adapter_exec}': {reason}"
+                )),
+            ));
         }
 
         let doc = parse_reporter_document(report_value.as_ref());
@@ -965,20 +1067,111 @@ async fn execute_single_observation(
             },
         };
         let normalized = normalize_runtime_facts(&facts)?;
-        return Ok(ObservationRecord {
-            run_id: run_id.to_string(),
-            candidate_id: candidate_id.map(String::from),
-            world_id: world_id.to_string(),
-            attempt,
-            outcome: normalized.outcome.as_str().to_string(),
-            tests_discovered: doc.as_ref().map_or(0, |d| d.tests_discovered),
-            candidate_tests_discovered: doc.as_ref().map_or(0, |d| d.candidate_tests_discovered),
-            attributed: normalized.attributed,
-            duration_ms: proc_res.duration_ms,
-            exit_code: non_negative_exit_code(proc_res.exit_code),
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-        });
+        let diag = if normalized.outcome.as_str() == "INFRA_ERROR" {
+            let stderr_preview = proc_res
+                .stderr
+                .text
+                .lines()
+                .take(2)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Some(if doc.is_none() {
+                if stderr_preview.is_empty() {
+                    format!(
+                        "node-test did not produce a valid reporter JSON (exitCode={:?})",
+                        proc_res.exit_code
+                    )
+                } else {
+                    format!(
+                        "node-test did not produce a valid reporter JSON (exitCode={:?}); stderr: {stderr_preview}",
+                        proc_res.exit_code
+                    )
+                }
+            } else {
+                format!(
+                    "node-test report normalized to INFRA_ERROR (exitCode={:?})",
+                    proc_res.exit_code
+                )
+            })
+        } else {
+            None
+        };
+        return Ok((
+            ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome: normalized.outcome.as_str().to_string(),
+                tests_discovered: doc.as_ref().map_or(0, |d| d.tests_discovered),
+                candidate_tests_discovered: doc
+                    .as_ref()
+                    .map_or(0, |d| d.candidate_tests_discovered),
+                attributed: normalized.attributed,
+                duration_ms: proc_res.duration_ms,
+                exit_code: non_negative_exit_code(proc_res.exit_code),
+                stdout_digest: proc_res.stdout.digest,
+                stderr_digest: proc_res.stderr.digest,
+            },
+            diag,
+        ));
+    }
+
+    if adapter_kind == "bun-test" {
+        if container_backend.is_some() {
+            let empty_digest = sha256_bytes(&[]);
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: 0,
+                    exit_code: None,
+                    stdout_digest: empty_digest.clone(),
+                    stderr_digest: empty_digest,
+                },
+                Some(
+                    "bun-test does not support container isolation directly; use trusted-local or windows-native isolation"
+                        .to_string(),
+                ),
+            ));
+        }
+        let bun_res = execute_bun_test_observation(
+            adapter_exec,
+            base_test_files,
+            &cand_rel_paths,
+            has_candidate,
+            workspace,
+            run_dir,
+            env_map,
+            timeout_ms,
+            max_output_bytes,
+        )
+        .await?;
+        return Ok((
+            ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome: bun_res.outcome,
+                tests_discovered: bun_res.tests_discovered,
+                candidate_tests_discovered: bun_res.candidate_tests_discovered,
+                attributed: bun_res.attributed,
+                duration_ms: bun_res.duration_ms,
+                exit_code: non_negative_exit_code(bun_res.exit_code),
+                stdout_digest: bun_res.stdout_digest,
+                stderr_digest: bun_res.stderr_digest,
+            },
+            bun_res.diagnostic,
+        ));
     }
 
     if adapter_kind == "testforge-command" {
@@ -1039,36 +1232,48 @@ async fn execute_single_observation(
         };
 
         if proc_res.outcome == ProcessOutcome::Timeout {
-            return Ok(ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: "TIMEOUT".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: non_negative_exit_code(proc_res.exit_code),
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-            });
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "TIMEOUT".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: proc_res.duration_ms,
+                    exit_code: non_negative_exit_code(proc_res.exit_code),
+                    stdout_digest: proc_res.stdout.digest,
+                    stderr_digest: proc_res.stderr.digest,
+                },
+                None,
+            ));
         }
         if proc_res.outcome == ProcessOutcome::InfraError {
-            return Ok(ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: non_negative_exit_code(proc_res.exit_code),
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-            });
+            let reason = proc_res
+                .error
+                .clone()
+                .unwrap_or_else(|| "process spawn failed".to_string());
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: proc_res.duration_ms,
+                    exit_code: non_negative_exit_code(proc_res.exit_code),
+                    stdout_digest: proc_res.stdout.digest,
+                    stderr_digest: proc_res.stderr.digest,
+                },
+                Some(format!(
+                    "testforge-command failed to launch '{adapter_exec}': {reason}"
+                )),
+            ));
         }
 
         let (outcome, tests_discovered, candidate_tests_discovered, attributed) =
@@ -1077,37 +1282,60 @@ async fn execute_single_observation(
                 has_candidate,
                 proc_res.exit_code,
             );
-        return Ok(ObservationRecord {
+        let diag = if outcome == "INFRA_ERROR" {
+            Some(if report_value.is_none() {
+                format!(
+                    "testforge-command did not write a valid TESTFORGE_RESULT_FILE JSON (exitCode={:?})",
+                    proc_res.exit_code
+                )
+            } else {
+                format!(
+                    "testforge-command report rejected fail-closed as INFRA_ERROR (exitCode={:?})",
+                    proc_res.exit_code
+                )
+            })
+        } else {
+            None
+        };
+        return Ok((
+            ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome,
+                tests_discovered,
+                candidate_tests_discovered,
+                attributed,
+                duration_ms: proc_res.duration_ms,
+                exit_code: non_negative_exit_code(proc_res.exit_code),
+                stdout_digest: proc_res.stdout.digest,
+                stderr_digest: proc_res.stderr.digest,
+            },
+            diag,
+        ));
+    }
+
+    let empty_digest = sha256_bytes(&[]);
+    Ok((
+        ObservationRecord {
             run_id: run_id.to_string(),
             candidate_id: candidate_id.map(String::from),
             world_id: world_id.to_string(),
             attempt,
-            outcome,
-            tests_discovered,
-            candidate_tests_discovered,
-            attributed,
-            duration_ms: proc_res.duration_ms,
-            exit_code: non_negative_exit_code(proc_res.exit_code),
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-        });
-    }
-
-    let empty_digest = sha256_bytes(&[]);
-    Ok(ObservationRecord {
-        run_id: run_id.to_string(),
-        candidate_id: candidate_id.map(String::from),
-        world_id: world_id.to_string(),
-        attempt,
-        outcome: "INFRA_ERROR".to_string(),
-        tests_discovered: 0,
-        candidate_tests_discovered: 0,
-        attributed: false,
-        duration_ms: 0,
-        exit_code: None,
-        stdout_digest: empty_digest.clone(),
-        stderr_digest: empty_digest,
-    })
+            outcome: "INFRA_ERROR".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: 0,
+            exit_code: None,
+            stdout_digest: empty_digest.clone(),
+            stderr_digest: empty_digest,
+        },
+        Some(format!(
+            "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, testforge-command)"
+        )),
+    ))
 }
 
 /// Strictly validates a `testforge-command` `1.0.0` result report fail-closed.

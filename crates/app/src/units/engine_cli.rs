@@ -38,7 +38,7 @@ use engine_rs::git_regression::{
     GitRegressionContainerOptions, GitRegressionOptions, render_git_regression_summary,
 };
 use engine_rs::plug::{HarnessSelection, plug_repository_with_gate, read_plug_gate_status};
-use engine_rs::runtime_doctor::RuntimeDoctorResult;
+use engine_rs::runtime_doctor::{InitConfigurationSummary, RuntimeDoctorResult};
 use engine_rs::setup::{RepositorySetupArtifact, RepositorySetupResult, RepositorySetupRollback};
 use engine_rs::test_closure::init_javascript_module_specifiers;
 use engine_rs::witness_import::{
@@ -46,8 +46,10 @@ use engine_rs::witness_import::{
 };
 use engine_runtime_rs::git_regression::{qualify_git_regression, qualify_git_regression_v2};
 use engine_runtime_rs::qualification::qualify_orchestration;
-use engine_runtime_rs::runtime_doctor::doctor_repository_runtime;
-use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
+use engine_runtime_rs::runtime_doctor::doctor_repository_runtime_with_summary;
+use engine_runtime_rs::verify::{
+    VerifyCampaignOptions, verify_campaign, verify_campaign_with_diagnostics,
+};
 use engine_runtime_rs::witness_import::import_witness;
 use serde_json::{Map, Value, json};
 
@@ -3526,6 +3528,8 @@ fn parse_client_arguments(argv: &[String], cwd: &Path, is_disconnect: bool) -> O
     })
 }
 
+const MAX_AUTO_BASE_TESTS: usize = 5;
+
 struct ParsedCheckArgs {
     repository: String,
     before: String,
@@ -3534,6 +3538,7 @@ struct ParsedCheckArgs {
     neutral_reason: String,
     test: String,
     base_tests: Vec<String>,
+    auto_base_tests_total: Option<usize>,
     out: String,
     dry_run: bool,
     container_image: Option<String>,
@@ -3541,8 +3546,110 @@ struct ParsedCheckArgs {
     container_transport: Option<String>,
 }
 
-fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> Vec<String> {
+fn common_dir_prefix_depth(a: &str, b: &str) -> usize {
+    let a_parts: Vec<&str> = a.split('/').collect();
+    let b_parts: Vec<&str> = b.split('/').collect();
+    let a_dir = &a_parts[..a_parts.len().saturating_sub(1)];
+    let b_dir = &b_parts[..b_parts.len().saturating_sub(1)];
+    a_dir
+        .iter()
+        .zip(b_dir.iter())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+fn is_supported_check_test_extension(test_path: &str) -> bool {
+    let norm = test_path.trim().replace('\\', "/");
+    norm.ends_with(".js")
+        || norm.ends_with(".mjs")
+        || norm.ends_with(".cjs")
+        || norm.ends_with(".ts")
+        || norm.ends_with(".mts")
+        || norm.ends_with(".cts")
+}
+
+fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &'static str {
+    let full_test = repository.join(test_path);
+    if let Ok(text) = fs::read_to_string(&full_test)
+        && engine_rs::test_closure::init_javascript_module_specifiers(&text, test_path)
+            .ok()
+            .is_some_and(|specs| specs.iter().any(|spec| spec == "bun:test"))
+    {
+        return "bun-test";
+    }
+    if let Ok(raw) = fs::read_to_string(repository.join(INIT_CONFIG_FILE))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && parsed
+            .get("adapter")
+            .and_then(|a| a.get("kind"))
+            .and_then(Value::as_str)
+            == Some("bun-test")
+    {
+        return "bun-test";
+    }
+    "node-test"
+}
+
+fn emit_check_error(
+    message: &str,
+    json_mode: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    if !json_mode {
+        return emit_engine_error(message, stderr);
+    }
+    let cleaned = message
+        .strip_prefix("TypeError: ")
+        .or_else(|| message.strip_prefix("Error: "))
+        .unwrap_or(message);
+    let (explanation, next_action) = match cleaned {
+        "GIT_REGRESSION_TEST_TYPE_UNSUPPORTED" => (
+            "Unsupported regression test file extension for 'assertledger check'. Supported extensions: .js, .mjs, .cjs, .ts, .mts, .cts.",
+            "Pass a supported JS/TS test file or run a full verification campaign with 'assertledger verify --json'.",
+        ),
+        "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED" => (
+            "Container isolation is not supported directly for bun:test inside 'assertledger check'.",
+            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a v4/v5 verification request.",
+        ),
+        "GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED" => (
+            "'assertledger check' requires a self-contained Git snapshot without runtime package.json dependencies.",
+            "Run 'assertledger verify' with a verification-request-v3/v5 JSON (using repository.include for monorepo packages) instead.",
+        ),
+        "MISSING_BASE_TEST" => (
+            "No --base-test file was provided and none could be detected from assertledger.config.json.",
+            "Pass one or more '--base-test PATH' flags (or run 'assertledger init' first).",
+        ),
+        "ISOLATION_MODE_CONFLICT" => (
+            "Conflicting isolation options: cannot combine --container-image with --allow-unsafe-execution.",
+            "Choose either --container-image NAME@sha256:DIGEST or --allow-unsafe-execution.",
+        ),
+        _ => (
+            "Git regression check failed with the reported reason code.",
+            "Inspect the reasonCode and arguments, or use 'assertledger verify' for custom multi-package campaigns.",
+        ),
+    };
+    let payload = json!({
+        "schemaVersion": "1.0.0",
+        "status": "ERROR",
+        "reasonCode": cleaned,
+        "explanation": explanation,
+        "nextAction": next_action,
+    });
+    let _ = write_json_value(stdout, &payload);
+    if is_validation_error_code(cleaned) {
+        ExitCode::from(4)
+    } else {
+        ExitCode::from(5)
+    }
+}
+
+fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> (Vec<String>, usize) {
     let normalized_target = regression_test.replace('\\', "/");
+    let target_ext = normalized_target
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
     let candidates = [
         repository.join(INIT_CONFIG_FILE),
         repository.join(".testforge").join("config.json"),
@@ -3562,17 +3669,44 @@ fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> Vec
         else {
             continue;
         };
-        let detected: Vec<String> = files
+        let mut detected: Vec<String> = files
             .iter()
             .filter_map(Value::as_str)
             .map(|entry| entry.trim().replace('\\', "/"))
-            .filter(|entry| !entry.is_empty() && entry != &normalized_target)
+            .filter(|entry| {
+                !entry.is_empty()
+                    && entry != &normalized_target
+                    && is_supported_check_test_extension(entry)
+            })
             .collect();
-        if !detected.is_empty() {
-            return detected;
+        let total = detected.len();
+        if total == 0 {
+            continue;
         }
+        if total > MAX_AUTO_BASE_TESTS {
+            // Rank nearest tests (same directory / same monorepo package first) to avoid
+            // pulling 500+ monorepo tests into a single check run.
+            detected.sort_by(|a, b| {
+                let da = common_dir_prefix_depth(a, &normalized_target);
+                let db = common_dir_prefix_depth(b, &normalized_target);
+                let ea = a
+                    .rsplit_once('.')
+                    .map(|(_, e)| e == target_ext)
+                    .unwrap_or(false);
+                let eb = b
+                    .rsplit_once('.')
+                    .map(|(_, e)| e == target_ext)
+                    .unwrap_or(false);
+                db.cmp(&da)
+                    .then_with(|| eb.cmp(&ea))
+                    .then_with(|| a.len().cmp(&b.len()))
+                    .then_with(|| a.cmp(b))
+            });
+            detected.truncate(MAX_AUTO_BASE_TESTS);
+        }
+        return (detected, total);
     }
-    Vec::new()
+    (Vec::new(), 0)
 }
 
 fn extract_brief_and_lang(argv: &[String]) -> Result<(bool, Lang), ()> {
@@ -3699,14 +3833,22 @@ fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs,
     let neutral = exactly_one("--neutral")?;
     let neutral_reason = exactly_one("--neutral-reason")?;
     let test = exactly_one("--test")?;
-    let base_tests = match values.get("--base-test") {
-        Some(explicit) if !explicit.is_empty() => explicit.clone(),
+    if !is_supported_check_test_extension(&test) {
+        return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+    }
+    let (base_tests, auto_base_tests_total) = match values.get("--base-test") {
+        Some(explicit) if !explicit.is_empty() => (explicit.clone(), None),
         _ => {
-            let detected = detect_configured_base_tests(&resolved_repo, &test);
+            let (detected, total) = detect_configured_base_tests(&resolved_repo, &test);
             if detected.is_empty() {
                 return Err("MISSING_BASE_TEST".to_string());
             }
-            detected
+            let note = if total > detected.len() {
+                Some(total)
+            } else {
+                None
+            };
+            (detected, note)
         }
     };
     let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
@@ -3723,6 +3865,7 @@ fn parse_check_arguments(argv: &[String], cwd: &Path) -> Result<ParsedCheckArgs,
         neutral_reason,
         test,
         base_tests,
+        auto_base_tests_total,
         out,
         dry_run,
         container_image,
@@ -4826,25 +4969,131 @@ fn handle_command_with_tty(
             let root = resolve_path_like_node(cwd, root_argument.unwrap_or("."));
             let root_str = root.to_string_lossy().into_owned();
             if runtime {
-                let result =
-                    match block_on_future(doctor_repository_runtime(&root_str, allow_unsafe))? {
+                let outcome = if !allow_unsafe {
+                    match block_on_future(doctor_repository_runtime_with_summary(
+                        &root_str,
+                        false,
+                        InitConfigurationSummary {
+                            status: "CONFLICT".to_string(),
+                            framework: None,
+                            adapter_recommendation: "unavailable".to_string(),
+                        },
+                        None,
+                    ))? {
                         Ok(res) => res,
                         Err(err) => return Some(emit_engine_error(&err, stderr)),
+                    }
+                } else {
+                    let configured_excludes = configured_repository_excludes(&root);
+                    let mut rt_opts = CliInitOptions {
+                        dry_run: true,
+                        update: false,
+                        max_test_source_bytes: None,
+                        exclude: if configured_excludes.is_empty() {
+                            None
+                        } else {
+                            Some(configured_excludes)
+                        },
+                        framework: None,
+                        package_manager: None,
+                        adapter_config_path: None,
+                        test_command: None,
                     };
+                    if root.join(INIT_CONFIG_FILE).is_file() {
+                        let recovered = recover_operator_init_options(&root);
+                        rt_opts.adapter_config_path = recovered.adapter_config_path;
+                        rt_opts.test_command = recovered.test_command;
+                    }
+                    let (summary, detail) = match initialize_repository_cli(
+                        &root_str,
+                        &rt_opts,
+                        &mut Vec::new(),
+                    ) {
+                        Ok((static_doc, _)) => {
+                            let status = static_doc
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("CONFLICT")
+                                .to_string();
+                            let framework = static_doc
+                                .get("detections")
+                                .and_then(|d| d.get("framework"))
+                                .and_then(Value::as_str)
+                                .map(String::from);
+                            let adapter_recommendation = static_doc
+                                .get("detections")
+                                .and_then(|d| d.get("adapterRecommendation"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("unavailable")
+                                .to_string();
+                            let reasons: Vec<String> = static_doc
+                                .get("reasonCodes")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(String::from)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let detail = if status != "UNCHANGED" {
+                                let missing_cfg = !root.join(INIT_CONFIG_FILE).is_file();
+                                let mut parts = vec![format!("static doctor status={status}")];
+                                if missing_cfg {
+                                    parts.push(
+                                            "assertledger.config.json not materialized — run 'assertledger init' first".to_string(),
+                                        );
+                                }
+                                if !reasons.is_empty() {
+                                    parts.push(format!("reasonCodes=[{}]", reasons.join(", ")));
+                                }
+                                Some(parts.join("; "))
+                            } else {
+                                None
+                            };
+                            (
+                                InitConfigurationSummary {
+                                    status,
+                                    framework,
+                                    adapter_recommendation,
+                                },
+                                detail,
+                            )
+                        }
+                        Err(err) => (
+                            InitConfigurationSummary {
+                                status: "CONFLICT".to_string(),
+                                framework: None,
+                                adapter_recommendation: "unavailable".to_string(),
+                            },
+                            Some(format!("static inspection failed: {err}")),
+                        ),
+                    };
+                    match block_on_future(doctor_repository_runtime_with_summary(
+                        &root_str, true, summary, detail,
+                    ))? {
+                        Ok(res) => res,
+                        Err(err) => return Some(emit_engine_error(&err, stderr)),
+                    }
+                };
+                let is_ready = outcome.status() == "READY";
                 if json_mode {
-                    match serde_json::to_value(&result) {
+                    match outcome.to_json_value() {
                         Ok(val) => {
                             let _ = write_json_value(stdout, &val);
                         }
                         Err(_) => return None,
                     }
-                } else if brief_mode {
-                    let rendered = brief::render_doctor_runtime_brief(&result, lang);
-                    let _ = stdout.write_all(rendered.as_bytes());
                 } else {
-                    render_runtime_doctor_text(&result, stdout, use_color);
+                    let render_res = outcome.into_render_result();
+                    if brief_mode {
+                        let rendered = brief::render_doctor_runtime_brief(&render_res, lang);
+                        let _ = stdout.write_all(rendered.as_bytes());
+                    } else {
+                        render_runtime_doctor_text(&render_res, stdout, use_color);
+                    }
                 }
-                return Some(if result.status == "READY" {
+                return Some(if is_ready {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::from(3)
@@ -5543,7 +5792,46 @@ fn handle_command_with_tty(
             let result = reorder_audit_result(raw);
             if has_flag("--emit-verification-request") {
                 match result.get("verificationRequest") {
-                    None | Some(Value::Null) => return Some(ExitCode::from(3)),
+                    None | Some(Value::Null) => {
+                        let mut reasons: Vec<String> = result
+                            .get("reasonCodes")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(String::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let init_missing = !root.join(INIT_CONFIG_FILE).is_file()
+                            && explicit_request.is_none()
+                            && !root.join("assertledger.request.json").is_file();
+                        let reason_code = if init_missing {
+                            "INIT_REQUIRED"
+                        } else {
+                            "AUDIT_VERIFICATION_REQUEST_UNAVAILABLE"
+                        };
+                        if reasons.is_empty() {
+                            reasons.push(reason_code.to_string());
+                        }
+                        let next_action = if init_missing {
+                            "Run 'assertledger init .' first (or pass --verification-request PATH) so AssertLedger can build a verification request."
+                        } else {
+                            "Run 'assertledger audit .' without --emit-verification-request to inspect the blocking audit diagnostics."
+                        };
+                        let err_payload = json!({
+                            "schemaVersion": "1.0.0",
+                            "status": "ERROR",
+                            "reasonCode": reason_code,
+                            "auditReasonCodes": reasons,
+                            "explanation": "Audit could not emit a verification request for this repository.",
+                            "nextAction": next_action,
+                        });
+                        if let Ok(line) = serde_json::to_string(&err_payload) {
+                            let _ = writeln!(stderr, "{line}");
+                        }
+                        return Some(ExitCode::from(3));
+                    }
                     Some(vr) => {
                         let _ = write_json_value(stdout, vr);
                         return Some(ExitCode::SUCCESS);
@@ -5559,7 +5847,16 @@ fn handle_command_with_tty(
             };
             let allow_unsafe = has_flag("--allow-unsafe-execution");
             let dry_run = has_flag("--dry-run");
+            let json_mode = has_flag("--json");
             if !dry_run && !allow_unsafe && !has_flag("--container-image") {
+                if json_mode {
+                    return Some(emit_check_error(
+                        "GIT_REGRESSION_UNSAFE_EXECUTION_NOT_ALLOWED",
+                        true,
+                        stdout,
+                        stderr,
+                    ));
+                }
                 let _ = stderr.write_all(
                     b"Refusing trusted-local execution without --allow-unsafe-execution.\n\
 Pass --container-image NAME@sha256:DIGEST to qualify inside an isolated container, \
@@ -5569,26 +5866,46 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             }
             let parsed = match parse_check_arguments(argv, cwd) {
                 Ok(p) => p,
-                Err(code) => return Some(emit_engine_error(&code, stderr)),
+                Err(code) => return Some(emit_check_error(&code, json_mode, stdout, stderr)),
             };
             if parsed.container_image.is_none()
                 && (parsed.container_runtime.is_some() || parsed.container_transport.is_some())
             {
-                return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+                return Some(emit_check_error(
+                    "ISOLATION_MODE_CONFLICT",
+                    json_mode,
+                    stdout,
+                    stderr,
+                ));
             }
             if parsed.container_image.is_some() && allow_unsafe {
-                return Some(emit_engine_error("ISOLATION_MODE_CONFLICT", stderr));
+                return Some(emit_check_error(
+                    "ISOLATION_MODE_CONFLICT",
+                    json_mode,
+                    stdout,
+                    stderr,
+                ));
+            }
+            let detected_adapter =
+                detect_check_adapter_kind(Path::new(&parsed.repository), &parsed.test);
+            if parsed.container_image.is_some() && detected_adapter == "bun-test" {
+                return Some(emit_check_error(
+                    "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED",
+                    json_mode,
+                    stdout,
+                    stderr,
+                ));
             }
             if parsed.dry_run {
                 if let Some(ref raw) = parsed.container_runtime
                     && let Err(code) = parse_container_runtime_command(&Value::String(raw.clone()))
                 {
-                    return Some(emit_engine_error(&code, stderr));
+                    return Some(emit_check_error(&code, json_mode, stdout, stderr));
                 }
                 if let Some(ref raw) = parsed.container_transport
                     && let Err(code) = parse_container_transport(&Value::String(raw.clone()))
                 {
-                    return Some(emit_engine_error(&code, stderr));
+                    return Some(emit_check_error(&code, json_mode, stdout, stderr));
                 }
                 let effective_after = parsed.after.as_deref().unwrap_or("HEAD");
                 let execution_mode = if parsed.container_image.is_some() {
@@ -5603,6 +5920,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                     "status": "DRY_RUN",
                     "mode": "dry-run",
                     "repository": parsed.repository,
+                    "adapter": detected_adapter,
                     "before": parsed.before,
                     "after": effective_after,
                     "neutral": parsed.neutral,
@@ -5612,12 +5930,24 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                     "out": parsed.out,
                     "executionMode": execution_mode,
                 });
+                if let Some(total) = parsed.auto_base_tests_total
+                    && let Some(obj) = plan.as_object_mut()
+                {
+                    obj.insert(
+                        "baseTestSelectionNote".to_string(),
+                        Value::String(format!(
+                            "Auto-selected {} nearest base test(s) out of {} configured; pass --base-test PATH to override.",
+                            parsed.base_tests.len(),
+                            total
+                        )),
+                    );
+                }
                 if let Some(ref image) = parsed.container_image
                     && let Some(obj) = plan.as_object_mut()
                 {
                     obj.insert("containerImage".to_string(), Value::String(image.clone()));
                 }
-                if has_flag("--json") {
+                if json_mode {
                     let _ = write_json_value(stdout, &plan);
                 } else if brief_mode {
                     let rendered = brief::render_check_dry_run_brief(&plan, lang);
@@ -5662,7 +5992,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 };
                 let result = match block_on_future(qualify_git_regression_v2(&options))? {
                     Ok(v) => v,
-                    Err(err) => return Some(emit_engine_error(&err, stderr)),
+                    Err(err) => return Some(emit_check_error(&err, json_mode, stdout, stderr)),
                 };
                 if has_flag("--json") {
                     let _ = write_json_value(stdout, &result);
@@ -5730,7 +6060,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             };
             let result = match block_on_future(qualify_git_regression(&options))? {
                 Ok(v) => v,
-                Err(err) => return Some(emit_engine_error(&err, stderr)),
+                Err(err) => return Some(emit_check_error(&err, json_mode, stdout, stderr)),
             };
             if has_flag("--json") {
                 let _ = write_json_value(stdout, &result);
@@ -6045,10 +6375,22 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 container_runtime_command,
                 container_transport,
             };
-            let result = match block_on_future(verify_campaign(authorized, &runtime_options))? {
+            let (result, infra_diagnostics) = match block_on_future(
+                verify_campaign_with_diagnostics(authorized, &runtime_options),
+            )? {
                 Ok(v) => v,
                 Err(err) => return Some(emit_engine_error(&err, stderr)),
             };
+            if !infra_diagnostics.is_empty() {
+                let mut seen: HashSet<String> = HashSet::new();
+                for diag in infra_diagnostics
+                    .iter()
+                    .filter(|d| seen.insert((*d).clone()))
+                    .take(6)
+                {
+                    let _ = writeln!(stderr, "[INFRA_ERROR diagnostic] {diag}");
+                }
+            }
             let mut resolved_report_path: Option<PathBuf> = None;
             if let Some(ref raw_path) = report_html_arg {
                 let manifest_json = match serialize_manifest_json(&result) {
@@ -7328,6 +7670,160 @@ mod tests {
             gated_text.contains("assertledger start --write --gate --lang fr"),
             "guidance must count MERGE actions and preserve active --gate: {gated_text}"
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn v3_11_check_dry_run_json_errors_proximity_base_tests_audit_and_subpath_excludes() {
+        let repo = temp_cli_dir("v3-11-field-report");
+        fs::create_dir_all(repo.join("packages/channel/src")).unwrap();
+        fs::create_dir_all(repo.join("packages/arena/src")).unwrap();
+        fs::create_dir_all(repo.join("rust/target")).unwrap();
+        fs::write(repo.join("package.json"), r#"{"name":"mono"}"#).unwrap();
+        fs::write(repo.join("rust/target/big.bin"), "ignored").unwrap();
+        fs::write(
+            repo.join("packages/channel/src/target.test.ts"),
+            "import { test, expect } from \"bun:test\"; test(\"x\", () => expect(1).toBe(1));\n",
+        )
+        .unwrap();
+
+        // 1. Subpath exclude skips rust/target cleanly
+        let ex = engine_rs::engine::effective_excludes(&["rust/target".to_string()]).unwrap();
+        let inv = engine_rs::engine::walk_files(&repo, &ex, false, None).unwrap();
+        assert!(
+            !inv.files.iter().any(|f| f.contains("rust/target")),
+            "subpath exclude must skip rust/target: {:?}",
+            inv.files
+        );
+
+        // 2. audit --emit-verification-request --no-git on uninitialized repo never exits silently
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdin = None;
+        let code = handle_command(
+            "audit",
+            &s_args(&[
+                "audit",
+                &repo.to_string_lossy(),
+                "--emit-verification-request",
+                "--no-git",
+            ]),
+            &repo,
+            &mut stdin,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(ExitCode::from(3)));
+        let err_text = String::from_utf8_lossy(&err);
+        let err_json: Value = serde_json::from_str(err_text.trim())
+            .unwrap_or_else(|e| panic!("audit stderr must be structured JSON ({e}): {err_text}"));
+        assert_eq!(err_json["status"].as_str(), Some("ERROR"));
+        assert_eq!(err_json["reasonCode"].as_str(), Some("INIT_REQUIRED"));
+
+        // 3. Configure 12 base tests across two packages; check --dry-run --json must:
+        //    - accept .test.ts and detect adapter="bun-test"
+        //    - cap auto-selected baseTests to 5 nearest (same package first!)
+        let mut base_files = Vec::new();
+        for i in 0..8 {
+            base_files.push(format!("packages/arena/src/a{i}.test.ts"));
+        }
+        for i in 0..4 {
+            base_files.push(format!("packages/channel/src/c{i}.test.ts"));
+        }
+        fs::write(
+            repo.join(INIT_CONFIG_FILE),
+            json!({
+                "adapter": {
+                    "kind": "bun-test",
+                    "executable": "bun",
+                    "baseTestFiles": base_files
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut dry_out = Vec::new();
+        let mut dry_err = Vec::new();
+        let dry_code = handle_command(
+            "check",
+            &s_args(&[
+                "check",
+                &repo.to_string_lossy(),
+                "--neutral",
+                "HEAD~2",
+                "--neutral-reason",
+                "refactor",
+                "--test",
+                "packages/channel/src/target.test.ts",
+                "--dry-run",
+                "--json",
+            ]),
+            &repo,
+            &mut stdin,
+            &mut dry_out,
+            &mut dry_err,
+        );
+        assert_eq!(
+            dry_code,
+            Some(ExitCode::SUCCESS),
+            "stderr={}",
+            String::from_utf8_lossy(&dry_err)
+        );
+        let plan: Value = serde_json::from_slice(&dry_out).expect("dry-run JSON");
+        assert_eq!(plan["adapter"].as_str(), Some("bun-test"));
+        let selected: Vec<&str> = plan["baseTests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(selected.len(), MAX_AUTO_BASE_TESTS);
+        assert!(
+            selected
+                .iter()
+                .take(4)
+                .all(|p| p.starts_with("packages/channel/")),
+            "nearest package tests must be selected first: {selected:?}"
+        );
+        assert!(
+            plan["baseTestSelectionNote"]
+                .as_str()
+                .is_some_and(|s| s.contains("out of 12")),
+            "plan={plan}"
+        );
+
+        // 4. Unsupported extension (.py) fails early EVEN on --dry-run, with structured JSON when --json is passed!
+        let mut bad_out = Vec::new();
+        let mut bad_err = Vec::new();
+        let bad_code = handle_command(
+            "check",
+            &s_args(&[
+                "check",
+                &repo.to_string_lossy(),
+                "--neutral",
+                "HEAD~2",
+                "--neutral-reason",
+                "refactor",
+                "--test",
+                "tests/foo.py",
+                "--dry-run",
+                "--json",
+            ]),
+            &repo,
+            &mut stdin,
+            &mut bad_out,
+            &mut bad_err,
+        );
+        assert_eq!(bad_code, Some(ExitCode::from(4)));
+        let bad_json: Value = serde_json::from_slice(&bad_out).expect("structured error JSON");
+        assert_eq!(bad_json["status"].as_str(), Some("ERROR"));
+        assert_eq!(
+            bad_json["reasonCode"].as_str(),
+            Some("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED")
+        );
+        assert!(bad_json["nextAction"].as_str().is_some());
 
         let _ = fs::remove_dir_all(&repo);
     }
