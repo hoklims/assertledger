@@ -204,7 +204,7 @@ impl From<ClientConnectionApplyError> for AssertLedgerError {
 /// Convenience result alias for SDK facade calls.
 pub type SdkResult<T> = Result<T, AssertLedgerError>;
 
-/// All 53 published JSON Schema identifiers exposed by `AssertLedger::schema`
+/// All 55 published JSON Schema identifiers exposed by `AssertLedger::schema`
 /// (`src/sdk/index.ts:182-231`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SchemaName {
@@ -241,6 +241,7 @@ pub enum SchemaName {
     VerificationRequestV3,
     VerificationRequestV4,
     VerificationRequestV5,
+    VerificationRequestV6,
     RepositoryAnalysis,
     RepositoryAudit,
     RepositoryAuditV2,
@@ -256,6 +257,7 @@ pub enum SchemaName {
     EvidenceManifestV3,
     EvidenceManifestV4,
     EvidenceManifestV5,
+    EvidenceManifestV6,
     ReplayResult,
     EvidenceProviderManifest,
     EvidenceExportRequest,
@@ -298,6 +300,7 @@ impl SchemaName {
         Self::VerificationRequestV3,
         Self::VerificationRequestV4,
         Self::VerificationRequestV5,
+        Self::VerificationRequestV6,
         Self::RepositoryAnalysis,
         Self::RepositoryAudit,
         Self::RepositoryAuditV2,
@@ -313,6 +316,7 @@ impl SchemaName {
         Self::EvidenceManifestV3,
         Self::EvidenceManifestV4,
         Self::EvidenceManifestV5,
+        Self::EvidenceManifestV6,
         Self::ReplayResult,
         Self::EvidenceProviderManifest,
         Self::EvidenceExportRequest,
@@ -363,6 +367,7 @@ impl SchemaName {
             Self::VerificationRequestV3 => "verification-request-v3",
             Self::VerificationRequestV4 => "verification-request-v4",
             Self::VerificationRequestV5 => "verification-request-v5",
+            Self::VerificationRequestV6 => "verification-request-v6",
             Self::RepositoryAnalysis => "repository-analysis",
             Self::RepositoryAudit => "repository-audit",
             Self::RepositoryAuditV2 => "repository-audit-v2",
@@ -378,6 +383,7 @@ impl SchemaName {
             Self::EvidenceManifestV3 => "evidence-manifest-v3",
             Self::EvidenceManifestV4 => "evidence-manifest-v4",
             Self::EvidenceManifestV5 => "evidence-manifest-v5",
+            Self::EvidenceManifestV6 => "evidence-manifest-v6",
             Self::ReplayResult => "replay-result",
             Self::EvidenceProviderManifest => "evidence-provider-manifest",
             Self::EvidenceExportRequest => "evidence-export-request",

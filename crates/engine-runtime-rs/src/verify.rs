@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 use crate::bun_verify::execute_bun_test_observation;
+use crate::cargo_verify::{CargoVerifyConfig, execute_cargo_test_observation};
 use crate::container::{
     ContainerBackend, ContainerExecution, prepare_container_backend, run_container_execution,
 };
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
+use crate::vitest_verify::execute_vitest_observation;
 use core_rs::evidence::{decide_evidence, seal_manifest_artifact};
 use engine_rs::adapters::bun_test_profile::bun_test_adapter_profile;
 use engine_rs::adapters::node_test_profile::node_test_adapter_profile;
@@ -290,7 +292,7 @@ pub async fn verify_campaign_with_diagnostics(
                 .collect()
         })
         .unwrap_or_default();
-    let repo_includes: Vec<String> = if schema_version == "5.0.0" {
+    let repo_includes: Vec<String> = if matches!(schema_version.as_str(), "5.0.0" | "6.0.0") {
         let mut inc: Vec<String> = repo
             .get("include")
             .and_then(Value::as_array)
@@ -403,10 +405,16 @@ pub async fn verify_campaign_with_diagnostics(
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or("node-test");
-    let adapter_exec = adapter
-        .get("executable")
-        .and_then(Value::as_str)
-        .unwrap_or("node");
+    let adapter_exec =
+        adapter
+            .get("executable")
+            .and_then(Value::as_str)
+            .unwrap_or(match adapter_kind {
+                "cargo-test" => "cargo",
+                "vitest" => "vitest",
+                "bun-test" => "bun",
+                _ => "node",
+            });
     let adapter_args: Vec<String> = adapter
         .get("arguments")
         .and_then(Value::as_array)
@@ -427,6 +435,38 @@ pub async fn verify_campaign_with_diagnostics(
                 .collect()
         })
         .unwrap_or_default();
+    let cargo_base_tests: Vec<String> = adapter
+        .get("baseTests")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let cargo_package: Option<String> = adapter
+        .get("package")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let cargo_test_target: Option<String> = adapter
+        .get("testTarget")
+        .and_then(Value::as_str)
+        .map(String::from);
+    let cargo_extra_args: Vec<String> = adapter
+        .get("extraArgs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let vitest_config: Option<String> = adapter
+        .get("config")
+        .and_then(Value::as_str)
+        .map(String::from);
 
     let worlds = request
         .get("worlds")
@@ -546,12 +586,18 @@ pub async fn verify_campaign_with_diagnostics(
     }
 
     let env_map = Arc::new(environment_from_allowlist(&allowlist));
+    let repo_root_arc = Arc::new(root.clone());
     let snapshot_dir = Arc::new(snapshot_dir);
     let inventory_files = Arc::new(inventory.files);
     let adapter_kind_owned = Arc::new(adapter_kind.to_string());
     let adapter_exec_owned = Arc::new(adapter_exec.to_string());
     let adapter_args_owned = Arc::new(adapter_args);
     let base_test_files_owned = Arc::new(base_test_files);
+    let cargo_base_tests_owned = Arc::new(cargo_base_tests);
+    let cargo_package_owned = Arc::new(cargo_package);
+    let cargo_test_target_owned = Arc::new(cargo_test_target);
+    let cargo_extra_args_owned = Arc::new(cargo_extra_args);
+    let vitest_config_owned = Arc::new(vitest_config);
     let container_backend_arc = container_backend.map(Arc::new);
     let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some());
     let semaphore = Arc::new(Semaphore::new(concurrency));
@@ -564,6 +610,7 @@ pub async fn verify_campaign_with_diagnostics(
     for spec in run_specs {
         let permit_sem = Arc::clone(&semaphore);
         let campaign_root_clone: PathBuf = campaign_root.clone();
+        let repo_root_clone = Arc::clone(&repo_root_arc);
         let snapshot_dir_clone = Arc::clone(&snapshot_dir);
         let inventory_files_clone = Arc::clone(&inventory_files);
         let env_map_clone = Arc::clone(&env_map);
@@ -571,6 +618,11 @@ pub async fn verify_campaign_with_diagnostics(
         let adapter_exec_clone = Arc::clone(&adapter_exec_owned);
         let adapter_args_clone = Arc::clone(&adapter_args_owned);
         let base_test_files_clone = Arc::clone(&base_test_files_owned);
+        let cargo_base_tests_clone = Arc::clone(&cargo_base_tests_owned);
+        let cargo_package_clone = Arc::clone(&cargo_package_owned);
+        let cargo_test_target_clone = Arc::clone(&cargo_test_target_owned);
+        let cargo_extra_args_clone = Arc::clone(&cargo_extra_args_owned);
+        let vitest_config_clone = Arc::clone(&vitest_config_owned);
         let container_backend_clone = container_backend_arc.as_ref().map(Arc::clone);
 
         join_set.spawn(async move {
@@ -606,7 +658,13 @@ pub async fn verify_campaign_with_diagnostics(
                         adapter_exec_clone.as_str(),
                         &adapter_args_clone,
                         &base_test_files_clone,
+                        &cargo_base_tests_clone,
+                        cargo_package_clone.as_deref(),
+                        cargo_test_target_clone.as_deref(),
+                        &cargo_extra_args_clone,
+                        vitest_config_clone.as_deref(),
                         &spec.cand_files,
+                        &repo_root_clone,
                         &ws,
                         &run_dir,
                         &env_map_clone,
@@ -720,7 +778,7 @@ pub async fn verify_campaign_with_diagnostics(
 
     let backend_required = matches!(
         schema_version.as_str(),
-        "2.0.0" | "3.0.0" | "4.0.0" | "5.0.0"
+        "2.0.0" | "3.0.0" | "4.0.0" | "5.0.0" | "6.0.0"
     );
     let mut execution_ctx = Map::new();
     execution_ctx.insert("isolation".into(), Value::String(isolation_level.into()));
@@ -760,6 +818,35 @@ pub async fn verify_campaign_with_diagnostics(
             "requestedExecutable": adapter_exec,
             "baseTestFiles": base_test_files_owned.as_ref(),
         }),
+        "cargo-test" => {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("cargo-test"));
+            m.insert("requestedExecutable".into(), json!(adapter_exec));
+            m.insert("baseTests".into(), json!(cargo_base_tests_owned.as_ref()));
+            if let Some(pkg) = cargo_package_owned.as_deref() {
+                m.insert("package".into(), json!(pkg));
+            }
+            if let Some(target) = cargo_test_target_owned.as_deref() {
+                m.insert("testTarget".into(), json!(target));
+            }
+            if !cargo_extra_args_owned.is_empty() {
+                m.insert("extraArgs".into(), json!(cargo_extra_args_owned.as_ref()));
+            }
+            Value::Object(m)
+        }
+        "vitest" => {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("vitest"));
+            m.insert("requestedExecutable".into(), json!(adapter_exec));
+            m.insert(
+                "baseTestFiles".into(),
+                json!(base_test_files_owned.as_ref()),
+            );
+            if let Some(cfg) = vitest_config_owned.as_deref() {
+                m.insert("config".into(), json!(cfg));
+            }
+            Value::Object(m)
+        }
         other => json!({
             "kind": other,
             "requestedExecutable": adapter_exec,
@@ -785,7 +872,7 @@ pub async fn verify_campaign_with_diagnostics(
     evidence_context.insert("execution".into(), Value::Object(execution_ctx));
     evidence_context.insert("worlds".into(), Value::Array(context_worlds));
 
-    if matches!(schema_version.as_str(), "4.0.0" | "5.0.0") {
+    if matches!(schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0") {
         let include_dependencies = repo
             .get("includeDependencies")
             .and_then(Value::as_bool)
@@ -797,7 +884,7 @@ pub async fn verify_campaign_with_diagnostics(
         );
         repo_ctx.insert("omittedLinks".into(), json!([]));
         repo_ctx.insert("git".into(), Value::Null);
-        if schema_version == "5.0.0" {
+        if matches!(schema_version.as_str(), "5.0.0" | "6.0.0") {
             let snapshot = repo
                 .get("snapshot")
                 .and_then(Value::as_str)
@@ -897,7 +984,13 @@ async fn execute_single_observation(
     adapter_exec: &str,
     adapter_args: &[String],
     base_test_files: &[String],
+    cargo_base_tests: &[String],
+    cargo_package: Option<&str>,
+    cargo_test_target: Option<&str>,
+    cargo_extra_args: &[String],
+    vitest_config: Option<&str>,
     cand_files: &[Value],
+    repo_root: &Path,
     workspace: &Path,
     run_dir: &Path,
     env_map: &IndexMap<String, String>,
@@ -1174,6 +1267,124 @@ async fn execute_single_observation(
         ));
     }
 
+    if adapter_kind == "cargo-test" {
+        if container_backend.is_some() {
+            let empty_digest = sha256_bytes(&[]);
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: 0,
+                    exit_code: None,
+                    stdout_digest: empty_digest.clone(),
+                    stderr_digest: empty_digest,
+                },
+                Some(
+                    "cargo-test does not support container isolation directly; use trusted-local or windows-native isolation"
+                        .to_string(),
+                ),
+            ));
+        }
+        let cfg = CargoVerifyConfig {
+            executable: adapter_exec,
+            base_tests: cargo_base_tests,
+            package: cargo_package,
+            test_target: cargo_test_target,
+            extra_args: cargo_extra_args,
+        };
+        let cargo_res = execute_cargo_test_observation(
+            &cfg,
+            cand_files,
+            has_candidate,
+            workspace,
+            run_dir,
+            env_map,
+            timeout_ms,
+            max_output_bytes,
+        )
+        .await?;
+        return Ok((
+            ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome: cargo_res.outcome,
+                tests_discovered: cargo_res.tests_discovered,
+                candidate_tests_discovered: cargo_res.candidate_tests_discovered,
+                attributed: cargo_res.attributed,
+                duration_ms: cargo_res.duration_ms,
+                exit_code: non_negative_exit_code(cargo_res.exit_code),
+                stdout_digest: cargo_res.stdout_digest,
+                stderr_digest: cargo_res.stderr_digest,
+            },
+            cargo_res.diagnostic,
+        ));
+    }
+
+    if adapter_kind == "vitest" {
+        if container_backend.is_some() {
+            let empty_digest = sha256_bytes(&[]);
+            return Ok((
+                ObservationRecord {
+                    run_id: run_id.to_string(),
+                    candidate_id: candidate_id.map(String::from),
+                    world_id: world_id.to_string(),
+                    attempt,
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: 0,
+                    exit_code: None,
+                    stdout_digest: empty_digest.clone(),
+                    stderr_digest: empty_digest,
+                },
+                Some(
+                    "vitest does not support container isolation directly; use trusted-local or windows-native isolation"
+                        .to_string(),
+                ),
+            ));
+        }
+        let vitest_res = execute_vitest_observation(
+            adapter_exec,
+            base_test_files,
+            vitest_config,
+            &cand_rel_paths,
+            has_candidate,
+            repo_root,
+            workspace,
+            run_dir,
+            env_map,
+            timeout_ms,
+            max_output_bytes,
+        )
+        .await?;
+        return Ok((
+            ObservationRecord {
+                run_id: run_id.to_string(),
+                candidate_id: candidate_id.map(String::from),
+                world_id: world_id.to_string(),
+                attempt,
+                outcome: vitest_res.outcome,
+                tests_discovered: vitest_res.tests_discovered,
+                candidate_tests_discovered: vitest_res.candidate_tests_discovered,
+                attributed: vitest_res.attributed,
+                duration_ms: vitest_res.duration_ms,
+                exit_code: non_negative_exit_code(vitest_res.exit_code),
+                stdout_digest: vitest_res.stdout_digest,
+                stderr_digest: vitest_res.stderr_digest,
+            },
+            vitest_res.diagnostic,
+        ));
+    }
+
     if adapter_kind == "testforge-command" {
         let (proc_res, report_value): (ProcessResult, Option<Value>) = if let Some(backend) =
             container_backend
@@ -1333,7 +1544,7 @@ async fn execute_single_observation(
             stderr_digest: empty_digest,
         },
         Some(format!(
-            "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, testforge-command)"
+            "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, testforge-command)"
         )),
     ))
 }

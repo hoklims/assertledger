@@ -60,6 +60,8 @@ pub const RAW_VERIFICATION_REQUEST_V4: &str =
     include_str!("../schemas/verification-request.v4.json");
 pub const RAW_VERIFICATION_REQUEST_V5: &str =
     include_str!("../schemas/verification-request.v5.json");
+pub const RAW_VERIFICATION_REQUEST_V6: &str =
+    include_str!("../schemas/verification-request.v6.json");
 pub const RAW_WITNESS_IMPORT_REQUEST_V1: &str =
     include_str!("../schemas/witness-import-request.v1.json");
 pub const RAW_WITNESS_IMPORT_REQUEST_V2: &str =
@@ -86,6 +88,7 @@ pub const RAW_EVIDENCE_MANIFEST_V2: &str = include_str!("../schemas/evidence-man
 pub const RAW_EVIDENCE_MANIFEST_V3: &str = include_str!("../schemas/evidence-manifest.v3.json");
 pub const RAW_EVIDENCE_MANIFEST_V4: &str = include_str!("../schemas/evidence-manifest.v4.json");
 pub const RAW_EVIDENCE_MANIFEST_V5: &str = include_str!("../schemas/evidence-manifest.v5.json");
+pub const RAW_EVIDENCE_MANIFEST_V6: &str = include_str!("../schemas/evidence-manifest.v6.json");
 pub const RAW_REPLAY_RESULT_V1: &str = include_str!("../schemas/replay-result.v1.json");
 pub const RAW_AGENTIC_CORPUS_ALLOCATION_REQUEST_V1: &str =
     include_str!("../schemas/agentic-corpus-allocation-request.v1.json");
@@ -260,6 +263,11 @@ schema_accessors!(
         "verification-request.v5.json"
     ),
     (
+        RAW_VERIFICATION_REQUEST_V6,
+        verification_request_v6_json_schema,
+        "verification-request.v6.json"
+    ),
+    (
         RAW_WITNESS_IMPORT_REQUEST_V1,
         witness_import_request_json_schema,
         "witness-import-request.v1.json"
@@ -343,6 +351,11 @@ schema_accessors!(
         RAW_EVIDENCE_MANIFEST_V5,
         evidence_manifest_v5_json_schema,
         "evidence-manifest.v5.json"
+    ),
+    (
+        RAW_EVIDENCE_MANIFEST_V6,
+        evidence_manifest_v6_json_schema,
+        "evidence-manifest.v6.json"
     ),
     (
         RAW_REPLAY_RESULT_V1,
@@ -491,6 +504,7 @@ pub fn schema_by_cli_name(name: &str) -> Option<Result<Value, String>> {
         "verification-request-v3" => Some(verification_request_v3_json_schema()),
         "verification-request-v4" => Some(verification_request_v4_json_schema()),
         "verification-request-v5" => Some(verification_request_v5_json_schema()),
+        "verification-request-v6" => Some(verification_request_v6_json_schema()),
         "repository-analysis" => Some(repository_analysis_json_schema()),
         "repository-audit" => Some(repository_audit_json_schema()),
         "repository-audit-v2" => Some(repository_audit_v2_json_schema()),
@@ -506,6 +520,7 @@ pub fn schema_by_cli_name(name: &str) -> Option<Result<Value, String>> {
         "evidence-manifest-v3" => Some(evidence_manifest_v3_json_schema()),
         "evidence-manifest-v4" => Some(evidence_manifest_v4_json_schema()),
         "evidence-manifest-v5" => Some(evidence_manifest_v5_json_schema()),
+        "evidence-manifest-v6" => Some(evidence_manifest_v6_json_schema()),
         "replay-result" => Some(replay_result_json_schema()),
         "evidence-provider-manifest" => Some(evidence_provider_manifest_json_schema()),
         "evidence-export-request" => Some(evidence_export_request_json_schema()),

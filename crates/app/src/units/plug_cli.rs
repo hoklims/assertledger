@@ -262,7 +262,53 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
     }
 
     if result.mode == "dry-run" {
-        return render_plug_human(result);
+        let cmd = if result.operation == "unplug" {
+            "assertledger uninstall"
+        } else {
+            "assertledger install"
+        };
+        let mut dry = Vec::new();
+        match lang {
+            Lang::Fr => {
+                dry.push(format!(
+                    "{} Apercu {} sur {} (aucun fichier modifie)",
+                    style.bold_cyan("·"),
+                    cmd,
+                    style.bold(repo_name)
+                ));
+            }
+            Lang::En => {
+                dry.push(format!(
+                    "{} Preview of {} on {} (no files modified)",
+                    style.bold_cyan("·"),
+                    cmd,
+                    style.bold(repo_name)
+                ));
+            }
+        }
+        for item in &result.actions {
+            match &item.detail {
+                Some(detail) => {
+                    dry.push(format!("  [{}] {} ({detail})", item.action, item.path));
+                }
+                None => {
+                    dry.push(format!("  [{}] {}", item.action, item.path));
+                }
+            }
+        }
+        match lang {
+            Lang::Fr => {
+                dry.push(format!(
+                    "Apercu uniquement : aucun fichier modifie. Lance '{cmd}' pour appliquer."
+                ));
+            }
+            Lang::En => {
+                dry.push(format!(
+                    "Dry-run only: no files modified. Re-run '{cmd}' to apply."
+                ));
+            }
+        }
+        return format!("{}\n", dry.join("\n"));
     }
 
     if result.operation == "unplug" {
@@ -847,6 +893,36 @@ mod tests {
 
         #[cfg(windows)]
         let _ = fs::remove_dir(&link);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_dry_run_renders_localized_install_hint() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-install-dry-run-fr-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_install_with_io(
+            false,
+            &[
+                ".".to_string(),
+                "--dry-run".to_string(),
+                "--lang".to_string(),
+                "fr".to_string(),
+            ],
+            &base,
+            false,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr={}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("assertledger install"), "{text}");
+        assert!(!text.contains("assertledger plug --write"), "{text}");
         let _ = fs::remove_dir_all(&base);
     }
 }

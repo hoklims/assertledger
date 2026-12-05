@@ -17,6 +17,7 @@ pub const EVIDENCE_SCHEMA_VERSION_V2: &str = "2.0.0";
 pub const EVIDENCE_SCHEMA_VERSION_V3: &str = "3.0.0";
 pub const EVIDENCE_SCHEMA_VERSION_V4: &str = "4.0.0";
 pub const EVIDENCE_SCHEMA_VERSION_V5: &str = "5.0.0";
+pub const EVIDENCE_SCHEMA_VERSION_V6: &str = "6.0.0";
 pub const EVIDENCE_POLICY_VERSION: &str = "1.0.0";
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -582,7 +583,10 @@ fn parse_repository_snapshot(
         ));
     };
     let links = sorted_unique_paths(obj.get("omittedLinks"), "omittedLinks", 10_000)?;
-    let extent = if schema_version == EVIDENCE_SCHEMA_VERSION_V5 {
+    let extent = if matches!(
+        schema_version,
+        EVIDENCE_SCHEMA_VERSION_V5 | EVIDENCE_SCHEMA_VERSION_V6
+    ) {
         Some(parse_repository_snapshot_extent(obj)?)
     } else {
         None
@@ -667,6 +671,7 @@ fn parse_evidence_context(
             | EVIDENCE_SCHEMA_VERSION_V3
             | EVIDENCE_SCHEMA_VERSION_V4
             | EVIDENCE_SCHEMA_VERSION_V5
+            | EVIDENCE_SCHEMA_VERSION_V6
     );
     if backend_required && execution.get("backend").and_then(as_plain_object).is_none() {
         return Err(EvidenceValidationError::new(
@@ -675,7 +680,7 @@ fn parse_evidence_context(
     }
     let repository_required = matches!(
         schema_version,
-        EVIDENCE_SCHEMA_VERSION_V4 | EVIDENCE_SCHEMA_VERSION_V5
+        EVIDENCE_SCHEMA_VERSION_V4 | EVIDENCE_SCHEMA_VERSION_V5 | EVIDENCE_SCHEMA_VERSION_V6
     );
     if repository_required && obj.get("repository").and_then(as_plain_object).is_none() {
         return Err(EvidenceValidationError::new(
@@ -804,6 +809,7 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
             | EVIDENCE_SCHEMA_VERSION_V3
             | EVIDENCE_SCHEMA_VERSION_V4
             | EVIDENCE_SCHEMA_VERSION_V5
+            | EVIDENCE_SCHEMA_VERSION_V6
     ) {
         return Err(EvidenceValidationError::new(format!(
             "Unsupported schemaVersion: {schema_version}"

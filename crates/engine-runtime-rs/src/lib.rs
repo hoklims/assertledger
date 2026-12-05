@@ -11,6 +11,7 @@
 
 pub mod bun_native;
 pub mod bun_verify;
+pub mod cargo_verify;
 pub mod container;
 pub mod demo;
 pub mod docker_stdio;
@@ -20,4 +21,5 @@ pub mod process;
 pub mod qualification;
 pub mod runtime_doctor;
 pub mod verify;
+pub mod vitest_verify;
 pub mod witness_import;

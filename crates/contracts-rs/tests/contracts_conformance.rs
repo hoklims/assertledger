@@ -247,8 +247,8 @@ fn schema_zod_211_case_oracle_corpus_matches_100_percent() {
 }
 
 #[test]
-fn all_57_embedded_schemas_match_locked_sha256_digests() {
-    assert_eq!(ALL_EMBEDDED_SCHEMAS.len(), 57);
+fn all_59_embedded_schemas_match_locked_sha256_digests() {
+    assert_eq!(ALL_EMBEDDED_SCHEMAS.len(), 59);
     let embedded_by_path: HashMap<String, &str> = ALL_EMBEDDED_SCHEMAS
         .iter()
         .map(|s| (format!("schemas/{}", s.filename), s.raw))
@@ -315,6 +315,14 @@ fn all_57_embedded_schemas_match_locked_sha256_digests() {
             "schemas/repository-audit.v2.json",
             "sha256:c65998d453aa2cc9e5ebb96ab1dc2a20123477b8d6fffde74a280911aa323600",
         ),
+        (
+            "schemas/verification-request.v6.json",
+            "sha256:208b8f56d17876176f7872b500a5009b3a028933de44983a3ce55ac0ba4411f0",
+        ),
+        (
+            "schemas/evidence-manifest.v6.json",
+            "sha256:9e663e6c3c8647300b5bc57d0492b14b36bba390d9db11cbad642f956862db02",
+        ),
     ];
     for &(p, expected_sha) in ADDITIVE_SCHEMA_LOCKS {
         let raw = embedded_by_path
@@ -330,8 +338,8 @@ fn all_57_embedded_schemas_match_locked_sha256_digests() {
 
     assert_eq!(
         locked_paths.len(),
-        57,
-        "every one of the 57 embedded schemas must be SHA-256 locked"
+        59,
+        "every one of the 59 embedded schemas must be SHA-256 locked"
     );
 
     // Verify all 57 match repo-root schemas/*.json byte-for-byte, parse cleanly, and format cleanly.
@@ -351,7 +359,7 @@ fn all_57_embedded_schemas_match_locked_sha256_digests() {
 }
 
 #[test]
-fn cli_schema_lookup_exposes_all_53_names() {
+fn cli_schema_lookup_exposes_all_55_names() {
     let cli_names = [
         "qualification-plan",
         "qualification-execution-request",
@@ -386,6 +394,7 @@ fn cli_schema_lookup_exposes_all_53_names() {
         "verification-request-v3",
         "verification-request-v4",
         "verification-request-v5",
+        "verification-request-v6",
         "repository-analysis",
         "repository-audit",
         "repository-audit-v2",
@@ -401,13 +410,14 @@ fn cli_schema_lookup_exposes_all_53_names() {
         "evidence-manifest-v3",
         "evidence-manifest-v4",
         "evidence-manifest-v5",
+        "evidence-manifest-v6",
         "replay-result",
         "evidence-provider-manifest",
         "evidence-export-request",
         "evidence-export",
         "evidence-export-replay-result",
     ];
-    assert_eq!(cli_names.len(), 53);
+    assert_eq!(cli_names.len(), 55);
     for name in cli_names {
         let val = schema_by_cli_name(name)
             .unwrap_or_else(|| panic!("missing CLI schema {name}"))
