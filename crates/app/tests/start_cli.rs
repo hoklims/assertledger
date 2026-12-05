@@ -912,6 +912,48 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
         serde_json::from_slice(&check_cargo.stdout).expect("parse check cargo json");
     assert_eq!(check_cargo_json["adapter"], "cargo-test");
 
+    // 1b. After `init .`, `assertledger check` WITHOUT `--base-test` auto-detects `tests/base.rs`!
+    let init_cargo = Command::new(bin())
+        .args(["init", ".", "--json"])
+        .current_dir(&cargo_dir)
+        .output()
+        .expect("init cargo");
+    assert!(
+        init_cargo.status.success(),
+        "init on Cargo repo should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init_cargo.stdout),
+        String::from_utf8_lossy(&init_cargo.stderr)
+    );
+    let check_cargo_auto = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD",
+            "--neutral-reason",
+            "neutral control",
+            "--test",
+            "tests/regression.rs",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&cargo_dir)
+        .output()
+        .expect("check auto-base cargo");
+    assert!(
+        check_cargo_auto.status.success(),
+        "check --dry-run without --base-test on initialized Cargo repo must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_cargo_auto.stdout),
+        String::from_utf8_lossy(&check_cargo_auto.stderr)
+    );
+    let check_cargo_auto_json: Value =
+        serde_json::from_slice(&check_cargo_auto.stdout).expect("parse auto check cargo json");
+    assert_eq!(check_cargo_auto_json["adapter"], "cargo-test");
+    assert_eq!(
+        check_cargo_auto_json["baseTests"],
+        serde_json::json!(["tests/base.rs"])
+    );
+
     // 2. Vitest repo -> doctor recommends vitest & check --dry-run detects vitest
     let vitest_dir = temp_repo("vitest-native-support");
     fs::create_dir_all(vitest_dir.join("tests")).expect("tests");

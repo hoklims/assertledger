@@ -3769,49 +3769,123 @@ fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> (Ve
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        let Some(files) = parsed
+        if let Some(files) = parsed
             .get("adapter")
             .and_then(|a| a.get("baseTestFiles"))
             .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        let mut detected: Vec<String> = files
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|entry| entry.trim().replace('\\', "/"))
-            .filter(|entry| {
-                !entry.is_empty()
-                    && entry != &normalized_target
-                    && is_supported_check_test_extension(entry)
-            })
-            .collect();
-        let total = detected.len();
-        if total == 0 {
-            continue;
+        {
+            let mut detected: Vec<String> = files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|entry| entry.trim().replace('\\', "/"))
+                .filter(|entry| {
+                    !entry.is_empty()
+                        && entry != &normalized_target
+                        && is_supported_check_test_extension(entry)
+                })
+                .collect();
+            let total = detected.len();
+            if total == 0 {
+                continue;
+            }
+            if total > MAX_AUTO_BASE_TESTS {
+                // Rank nearest tests (same directory / same monorepo package first) to avoid
+                // pulling 500+ monorepo tests into a single check run.
+                detected.sort_by(|a, b| {
+                    let da = common_dir_prefix_depth(a, &normalized_target);
+                    let db = common_dir_prefix_depth(b, &normalized_target);
+                    let ea = a
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == target_ext)
+                        .unwrap_or(false);
+                    let eb = b
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == target_ext)
+                        .unwrap_or(false);
+                    db.cmp(&da)
+                        .then_with(|| eb.cmp(&ea))
+                        .then_with(|| a.len().cmp(&b.len()))
+                        .then_with(|| a.cmp(b))
+                });
+                detected.truncate(MAX_AUTO_BASE_TESTS);
+            }
+            return (detected, total);
         }
-        if total > MAX_AUTO_BASE_TESTS {
-            // Rank nearest tests (same directory / same monorepo package first) to avoid
-            // pulling 500+ monorepo tests into a single check run.
-            detected.sort_by(|a, b| {
+
+        // Cargo init configs store Rust test function names in `adapter.baseTests`;
+        // resolve their originating `.rs` files in the repository so `assertledger check`
+        // auto-detects baseline Rust test files without requiring manual `--base-test`.
+        if normalized_target.ends_with(".rs")
+            && let Some(base_test_names) = parsed
+                .get("adapter")
+                .and_then(|a| a.get("baseTests"))
+                .and_then(Value::as_array)
+        {
+            let wanted: HashSet<&str> = base_test_names.iter().filter_map(Value::as_str).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let mut rs_files: Vec<String> = Vec::new();
+            let mut stack = vec![repository.to_path_buf()];
+            let mut visited = 0usize;
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if matches!(
+                        name_str.as_ref(),
+                        "target" | ".git" | "node_modules" | ".assertledger" | ".testforge"
+                    ) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        stack.push(path);
+                    } else if ft.is_file() && name_str.ends_with(".rs") {
+                        visited += 1;
+                        if visited > 512 {
+                            break;
+                        }
+                        let Ok(rel_path) = path.strip_prefix(repository) else {
+                            continue;
+                        };
+                        let rel = rel_path.to_string_lossy().replace('\\', "/");
+                        if rel == normalized_target {
+                            continue;
+                        }
+                        if let Ok(src) = read_bounded_utf8(&path, 262_144)
+                            && engine_runtime_rs::cargo_verify::extract_rust_test_names(&src)
+                                .iter()
+                                .any(|n| wanted.contains(n.as_str()))
+                        {
+                            rs_files.push(rel);
+                        }
+                    }
+                }
+            }
+            rs_files.sort_by(|a, b| {
                 let da = common_dir_prefix_depth(a, &normalized_target);
                 let db = common_dir_prefix_depth(b, &normalized_target);
-                let ea = a
-                    .rsplit_once('.')
-                    .map(|(_, e)| e == target_ext)
-                    .unwrap_or(false);
-                let eb = b
-                    .rsplit_once('.')
-                    .map(|(_, e)| e == target_ext)
-                    .unwrap_or(false);
-                db.cmp(&da)
-                    .then_with(|| eb.cmp(&ea))
-                    .then_with(|| a.len().cmp(&b.len()))
-                    .then_with(|| a.cmp(b))
+                db.cmp(&da).then_with(|| a.cmp(b))
             });
-            detected.truncate(MAX_AUTO_BASE_TESTS);
+            rs_files.dedup();
+            let total = rs_files.len();
+            if total > 0 {
+                if total > MAX_AUTO_BASE_TESTS {
+                    rs_files.truncate(MAX_AUTO_BASE_TESTS);
+                }
+                return (rs_files, total);
+            }
         }
-        return (detected, total);
     }
     (Vec::new(), 0)
 }

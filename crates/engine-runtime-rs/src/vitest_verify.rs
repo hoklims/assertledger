@@ -4,17 +4,20 @@
 //! - Strictly argv-only (`vitest run --reporter=json --reporter=<controlled-meta-reporter> --outputFile=...`
 //!   or `node <vitest.mjs> ...`), never spawns a shell or `.cmd` shim.
 //! - Attaches a run-scoped controlled Vitest reporter (`assertledger-vitest-reporter.mjs`) that
-//!   captures runner-level `unhandledErrors` via both `onFinished(files, errors)` (Vitest v1-v3)
-//!   and `onTestRunEnd(testModules, unhandledErrors)` (Vitest v3-v4), since Vitest's built-in
-//!   JSON reporter drops `unhandledErrors`.
+//!   inspects Vitest's structured `TestError` objects directly (in both `onFinished(files, errors)`
+//!   for Vitest v1-v3 and `onTestRunEnd(testModules, unhandledErrors)` for Vitest v3-v4):
+//!   1. Captures runner-level `unhandledErrors` (which Vitest's built-in JSON reporter drops).
+//!   2. Authenticates every failed test's structured assertion error metadata (`name === "AssertionError"`
+//!      AND real Chai/Vitest/Node assertion fields: `code === "ERR_ASSERTION"` OR `showDiff` /
+//!      `actual`+`expected` / `operator`), rejecting renamed plain `Error` / `TypeError` crashes.
+//!   3. Extracts the top user-code stack frame strictly from Vitest's runner-parsed `err.stacks`
+//!      array (NEVER by regex-scanning `error.message`), preventing message-injected fake frames
+//!      and rejecting `node:assert` failures thrown inside production code.
 //! - Inspects suite-level `message` errors unconditionally (even when `assertionResults` is
 //!   non-empty, e.g. failing `afterAll` hooks alongside an assertion failure) and fails closed.
 //! - Module load / transform / syntax failures map to `COMPILE_FAILURE` / `COLLECTION_FAILURE`
 //!   (unattributed).
-//! - Runtime crashes (`TypeError`, `ReferenceError`, `RangeError`, generic `Error`) map to
-//!   `PROCESS_CRASH` (unattributed) — NEVER `ASSERTION_FAILURE`.
-//! - Only genuine Vitest/Chai/Node `AssertionError` / `ERR_ASSERTION` failures inside declared
-//!   candidate files with zero runner/suite-level errors are attributed as `ASSERTION_FAILURE`.
+//! - Runtime crashes map to `PROCESS_CRASH` (unattributed) — NEVER `ASSERTION_FAILURE`.
 
 #![forbid(unsafe_code)]
 
@@ -24,27 +27,128 @@ use engine_rs::adapters::runtime_facts::{
 };
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
-const CONTROLLED_META_MAXIMUM_BYTES: usize = 64 * 1024;
+const CONTROLLED_META_MAXIMUM_BYTES: usize = 512 * 1024;
 
 const VITEST_META_REPORTER_SOURCE: &str = r#"import { writeFileSync } from "node:fs";
 const outPath = process.env.ASSERTLEDGER_VITEST_META_FILE;
+
+function isStructuredAssertionError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.name !== "AssertionError" && err.name !== "ChaiAssertionError") return false;
+  if (err.code === "ERR_ASSERTION") return true;
+  if (typeof err.showDiff === "boolean") return true;
+  if (
+    Object.prototype.hasOwnProperty.call(err, "actual") &&
+    Object.prototype.hasOwnProperty.call(err, "expected")
+  ) {
+    return true;
+  }
+  if (typeof err.operator === "string" && err.operator.length > 0) return true;
+  return false;
+}
+
+function topUserFrameFromStacks(err) {
+  const stacks = Array.isArray(err?.stacks) ? err.stacks : [];
+  for (const frame of stacks) {
+    const file = typeof frame?.file === "string" ? frame.file : "";
+    if (!file) continue;
+    if (file.startsWith("node:") || file.includes("node_modules/") || file.includes("node_modules\\")) {
+      continue;
+    }
+    const line = typeof frame?.line === "number" ? frame.line : 0;
+    const column = typeof frame?.column === "number" ? frame.column : 0;
+    if (line > 0) {
+      return { file, line, column };
+    }
+  }
+  return null;
+}
+
+function recordFailedTest(byFile, filePath, errors) {
+  if (!filePath) return;
+  const errList = Array.isArray(errors) ? errors : [];
+  const allStructured =
+    errList.length > 0 && errList.every((e) => isStructuredAssertionError(e));
+  const frameFiles = [];
+  let allHaveFrames = errList.length > 0;
+  for (const e of errList) {
+    const frame = topUserFrameFromStacks(e);
+    if (!frame) {
+      allHaveFrames = false;
+    } else {
+      frameFiles.push(frame.file);
+    }
+  }
+  if (!byFile[filePath]) byFile[filePath] = [];
+  byFile[filePath].push({
+    allStructuredAssertions: allStructured,
+    allHaveUserFrames: allHaveFrames,
+    frameFiles,
+  });
+}
+
+function walkLegacyTasks(tasks, filePath, byFile) {
+  if (!Array.isArray(tasks)) return;
+  for (const task of tasks) {
+    if (!task || typeof task !== "object") continue;
+    if (task.type === "test" && task.result?.state === "fail") {
+      recordFailedTest(byFile, filePath, task.result.errors);
+    }
+    if (Array.isArray(task.tasks)) {
+      walkLegacyTasks(task.tasks, filePath, byFile);
+    }
+  }
+}
+
 export default class AssertLedgerVitestReporter {
   constructor() {
     this.unhandledCount = 0;
+    this.failedByFile = {};
   }
-  onFinished(_files, errors) {
+  onFinished(files, errors) {
     if (Array.isArray(errors) && errors.length > 0) {
       this.unhandledCount = Math.max(this.unhandledCount, errors.length);
     }
+    if (Array.isArray(files)) {
+      const next = {};
+      for (const f of files) {
+        const fp = f?.filepath || f?.name || "";
+        walkLegacyTasks(f?.tasks, fp, next);
+      }
+      if (Object.keys(next).length > 0) {
+        this.failedByFile = next;
+      }
+    }
     this._flush();
   }
-  onTestRunEnd(_testModules, unhandledErrors) {
+  onTestRunEnd(testModules, unhandledErrors) {
     if (Array.isArray(unhandledErrors) && unhandledErrors.length > 0) {
       this.unhandledCount = Math.max(this.unhandledCount, unhandledErrors.length);
+    }
+    if (Array.isArray(testModules)) {
+      const next = {};
+      for (const mod of testModules) {
+        const fp = mod?.moduleId || mod?.filepath || mod?.name || "";
+        const children =
+          typeof mod?.children?.allTests === "function"
+            ? Array.from(mod.children.allTests())
+            : Array.isArray(mod?.failedTests)
+              ? mod.failedTests
+              : [];
+        for (const tc of children) {
+          const res = typeof tc?.result === "function" ? tc.result() : tc?.result;
+          if (res?.state === "failed" || res?.state === "fail") {
+            recordFailedTest(next, fp, res.errors);
+          }
+        }
+      }
+      if (Object.keys(next).length > 0) {
+        this.failedByFile = next;
+      }
     }
     this._flush();
   }
@@ -54,7 +158,8 @@ export default class AssertLedgerVitestReporter {
         outPath,
         JSON.stringify({
           reporterRan: true,
-          unhandledErrorCount: this.unhandledCount
+          unhandledErrorCount: this.unhandledCount,
+          failedByFile: this.failedByFile,
         })
       );
     }
@@ -73,6 +178,19 @@ pub struct VitestVerifyOutcome {
     pub stdout_digest: String,
     pub stderr_digest: String,
     pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ReporterFailedTest {
+    all_structured_assertions: bool,
+    all_have_user_frames: bool,
+    frame_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReporterMeta {
+    unhandled_error_count: u64,
+    failed_by_file: HashMap<String, Vec<ReporterFailedTest>>,
 }
 
 fn summarize_text(text: &str) -> String {
@@ -129,6 +247,18 @@ fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
     })
 }
 
+fn canonical_rel_key(raw: &str, workspace: &Path) -> String {
+    normalize_path_key(Path::new(raw), workspace).unwrap_or_else(|| {
+        let clean = raw.replace('\\', "/");
+        let clean = clean.trim_start_matches("./");
+        if cfg!(windows) {
+            clean.to_ascii_lowercase()
+        } else {
+            clean.to_string()
+        }
+    })
+}
+
 fn is_vitest_compile_error(message: &str) -> bool {
     message.contains("SyntaxError")
         || message.contains("Transform failed")
@@ -142,86 +272,10 @@ fn stderr_indicates_unhandled_error(stderr: &str) -> bool {
         || stderr.contains("Unhandled Errors")
 }
 
-/// Extracts the top user-code stack frame `(file_path, line_1based)` from a Vitest / Node
-/// failure message stack trace (skipping `node:internal/...` and `node_modules/...` frames).
-fn extract_top_user_stack_frame(msg: &str) -> Option<(String, usize)> {
-    for raw_line in msg.lines().skip(1) {
-        let trimmed = raw_line.trim();
-        let Some(after_at) = trimmed.strip_prefix("at ") else {
-            continue;
-        };
-        // Strip optional `fnName (` ... `)` wrapper
-        let loc = if let Some(open) = after_at.rfind('(')
-            && let Some(close) = after_at.rfind(')')
-            && close > open
-        {
-            &after_at[open + 1..close]
-        } else {
-            after_at
-        };
-        let loc = loc.strip_prefix("file:///").unwrap_or(loc);
-        let loc = loc.strip_prefix("file://").unwrap_or(loc);
-        if loc.starts_with("node:")
-            || loc.contains("node_modules/")
-            || loc.contains("node_modules\\")
-        {
-            continue;
-        }
-        // Parse trailing `:<line>:<col>`
-        let (before_col, col_str) = loc.rsplit_once(':')?;
-        let (file_part, line_str) = before_col.rsplit_once(':')?;
-        if file_part.is_empty() || !col_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(line_num) = line_str.parse::<usize>() else {
-            continue;
-        };
-        if line_num == 0 {
-            continue;
-        }
-        return Some((file_part.to_string(), line_num));
-    }
-    None
-}
-
-fn vitest_source_line_is_assertion_call(source: &str, line_num: usize) -> bool {
-    let Some(raw_line) = source.lines().nth(line_num.saturating_sub(1)) else {
-        return false;
-    };
-    let trimmed = raw_line.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("throw ")
-        || trimmed.contains("new Error")
-        || trimmed.contains(".name =")
-        || trimmed.contains(".name=")
-    {
-        return false;
-    }
-    trimmed.contains("expect(")
-        || trimmed.contains("expect.")
-        || trimmed.contains("expectTypeOf(")
-        || trimmed.contains("assert.")
-        || trimmed.contains("assert(")
-        || trimmed.contains("assertSame(")
-}
-
-/// Fail-closed check that every failure message in a Vitest `assertionResult` was thrown
-/// as a genuine Vitest/Chai/Node assertion error (`AssertionError` / `ERR_ASSERTION` /
-/// `ChaiAssertionError`) originating from an actual assertion call site inside a declared
-/// candidate file.
-///
-/// Safety invariants:
-/// - Inspects the thrown error header line (not compared diff values, so asserting on strings
-///   like `'TypeError: ...'` still works).
-/// - Requires a top user-code stack frame pointing to a declared candidate file (rejecting
-///   `node:assert` failures thrown inside production code).
-/// - Requires the candidate source line at that stack frame to invoke an assertion API
-///   (`expect(...)`, `assert.*`, `assert(...)`), rejecting forged `err.name = "AssertionError"; throw err;`.
-fn is_vitest_assertion_failure(
-    failure_messages: &[String],
-    cand_sources: &[(String, String)],
-    workspace: &Path,
-) -> bool {
+/// Checks the thrown error header line in Vitest JSON `failureMessages` as a secondary
+/// consistency guard (primary assertion provenance comes from the controlled reporter's
+/// structured `TestError` inspection + `err.stacks` frame attribution).
+fn failure_message_headers_are_assertions(failure_messages: &[String]) -> bool {
     if failure_messages.is_empty() {
         return false;
     }
@@ -249,42 +303,55 @@ fn is_vitest_assertion_failure(
         if !is_assertion {
             return false;
         }
-        // Require stack-frame + candidate-source-site provenance (fail closed when absent).
-        let Some((frame_file, line_num)) = extract_top_user_stack_frame(msg) else {
-            return false;
-        };
-        let frame_key =
-            normalize_path_key(Path::new(&frame_file), workspace).unwrap_or_else(|| {
-                let clean = frame_file.replace('\\', "/");
-                let clean = clean.trim_start_matches("./");
-                if cfg!(windows) {
-                    clean.to_ascii_lowercase()
-                } else {
-                    clean.to_string()
-                }
-            });
-        let matched_source = cand_sources.iter().find_map(|(rel, content)| {
-            let clean = rel.replace('\\', "/");
-            let clean = clean.trim_start_matches("./");
-            let rel_key = if cfg!(windows) {
-                clean.to_ascii_lowercase()
-            } else {
-                clean.to_string()
-            };
-            if frame_key == rel_key {
-                Some(content.as_str())
-            } else {
-                None
-            }
-        });
-        let Some(cand_src) = matched_source else {
-            return false;
-        };
-        if !vitest_source_line_is_assertion_call(cand_src, line_num) {
-            return false;
-        }
     }
     true
+}
+
+fn parse_reporter_meta(raw: &Value, workspace: &Path) -> Option<ReporterMeta> {
+    let obj = raw.as_object()?;
+    if obj.get("reporterRan").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let unhandled_error_count = obj.get("unhandledErrorCount").and_then(Value::as_u64)?;
+    let mut failed_by_file: HashMap<String, Vec<ReporterFailedTest>> = HashMap::new();
+    if let Some(map) = obj.get("failedByFile").and_then(Value::as_object) {
+        for (raw_file, arr_val) in map {
+            let key = canonical_rel_key(raw_file, workspace);
+            let mut items = Vec::new();
+            if let Some(arr) = arr_val.as_array() {
+                for item in arr {
+                    let all_structured = item
+                        .get("allStructuredAssertions")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let all_frames = item
+                        .get("allHaveUserFrames")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let frame_files: Vec<String> = item
+                        .get("frameFiles")
+                        .and_then(Value::as_array)
+                        .map(|farr| {
+                            farr.iter()
+                                .filter_map(Value::as_str)
+                                .map(|f| canonical_rel_key(f, workspace))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    items.push(ReporterFailedTest {
+                        all_structured_assertions: all_structured,
+                        all_have_user_frames: all_frames,
+                        frame_files,
+                    });
+                }
+            }
+            failed_by_file.insert(key, items);
+        }
+    }
+    Some(ReporterMeta {
+        unhandled_error_count,
+        failed_by_file,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,15 +368,10 @@ pub async fn execute_vitest_observation(
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> Result<VitestVerifyOutcome, String> {
-    let cand_sources: Vec<(String, String)> = cand_files
+    let cand_rel_paths: Vec<String> = cand_files
         .iter()
-        .filter_map(|f| {
-            let p = f.get("path").and_then(Value::as_str)?;
-            let c = f.get("content").and_then(Value::as_str)?;
-            Some((p.to_string(), c.to_string()))
-        })
+        .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
         .collect();
-    let cand_rel_paths: Vec<String> = cand_sources.iter().map(|(p, _)| p.clone()).collect();
     let mut test_files: Vec<String> = base_test_files.to_vec();
     for p in &cand_rel_paths {
         if !test_files.contains(p) {
@@ -480,16 +542,16 @@ pub async fn execute_vitest_observation(
         }
     };
 
-    // Fail-closed: require our controlled custom reporter to have executed and reported
-    // runner-level `unhandledErrorCount`.
-    let meta_unhandled_count = match std::fs::read(&meta_path) {
+    // Fail-closed: require our controlled custom reporter to have executed and recorded
+    // structured runner-level error and stack-frame provenance.
+    let meta = match std::fs::read(&meta_path) {
         Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => {
-            match serde_json::from_slice::<Value>(&b) {
-                Ok(v) if v.get("reporterRan").and_then(Value::as_bool) == Some(true) => v
-                    .get("unhandledErrorCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1),
-                _ => {
+            match serde_json::from_slice::<Value>(&b)
+                .ok()
+                .and_then(|v| parse_reporter_meta(&v, &canonical_workspace))
+            {
+                Some(m) => m,
+                None => {
                     return Ok(infra_with_diag(
                         &proc_res,
                         "vitest controlled reporter metadata was invalid",
@@ -507,8 +569,8 @@ pub async fn execute_vitest_observation(
 
     classify_vitest_report(
         &report,
-        meta_unhandled_count,
-        &cand_sources,
+        &meta,
+        &cand_rel_paths,
         has_candidate,
         &canonical_workspace,
         &proc_res,
@@ -517,8 +579,8 @@ pub async fn execute_vitest_observation(
 
 fn classify_vitest_report(
     report: &Value,
-    reporter_unhandled_errors: u64,
-    cand_sources: &[(String, String)],
+    meta: &ReporterMeta,
+    cand_rel_paths: &[String],
     has_candidate: bool,
     workspace: &Path,
     proc_res: &ProcessResult,
@@ -542,16 +604,16 @@ fn classify_vitest_report(
         ));
     };
 
-    let has_unhandled = reporter_unhandled_errors > 0
+    let has_unhandled = meta.unhandled_error_count > 0
         || obj
             .get("unhandledErrors")
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty())
         || stderr_indicates_unhandled_error(&proc_res.stderr.text);
 
-    let cand_keys: HashSet<String> = cand_sources
+    let cand_keys: HashSet<String> = cand_rel_paths
         .iter()
-        .map(|(p, _)| {
+        .map(|p| {
             let clean = p.replace('\\', "/");
             let clean = clean.trim_start_matches("./");
             if cfg!(windows) {
@@ -573,15 +635,7 @@ fn classify_vitest_report(
 
     for suite in test_results {
         let raw_name = suite.get("name").and_then(Value::as_str).unwrap_or("");
-        let suite_key = normalize_path_key(Path::new(raw_name), workspace).unwrap_or_else(|| {
-            let clean = raw_name.replace('\\', "/");
-            let clean = clean.trim_start_matches("./");
-            if cfg!(windows) {
-                clean.to_ascii_lowercase()
-            } else {
-                clean.to_string()
-            }
-        });
+        let suite_key = canonical_rel_key(raw_name, workspace);
         if !suite_key.is_empty() {
             observed_files.insert(suite_key.clone());
         }
@@ -618,6 +672,8 @@ fn classify_vitest_report(
             continue;
         }
 
+        let mut suite_cand_failures = 0usize;
+        let mut suite_cand_header_ok = true;
         for test_case in assertions {
             let status = test_case
                 .get("status")
@@ -643,13 +699,31 @@ fn classify_vitest_report(
                     .unwrap_or_default();
                 if is_cand {
                     candidate_failure_count += 1;
-                    if is_vitest_assertion_failure(&messages, cand_sources, workspace) {
-                        candidate_owned_failures += 1;
+                    suite_cand_failures += 1;
+                    if !failure_message_headers_are_assertions(&messages) {
+                        suite_cand_header_ok = false;
                     }
                 } else {
                     non_candidate_failure_count += 1;
                 }
             }
+        }
+
+        // Authenticate every candidate failure in this suite strictly against the controlled
+        // reporter's structured `TestError` records + runner-parsed `err.stacks` frames!
+        if is_cand
+            && suite_cand_failures > 0
+            && suite_cand_header_ok
+            && let Some(reported) = meta.failed_by_file.get(&suite_key)
+            && reported.len() == suite_cand_failures
+            && reported.iter().all(|r| {
+                r.all_structured_assertions
+                    && r.all_have_user_frames
+                    && !r.frame_files.is_empty()
+                    && r.frame_files.iter().all(|f| cand_keys.contains(f))
+            })
+        {
+            candidate_owned_failures += suite_cand_failures as u64;
         }
     }
 
@@ -752,23 +826,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vitest_classifier_attributes_assertions_and_rejects_crashes_hooks_and_unhandled_errors() {
-        let ws = Path::new("/repo/ws");
-        let cand_src = concat!(
-            "import { test, expect } from 'vitest';\n",
-            "test('reg', () => expect(-1).toBe(5));\n",
-            "test('spoof', () => { const e = new Error('boom'); e.name = 'AssertionError'; throw e; });\n",
-            "test('diff', () => assert.equal('TypeError: backend unavailable', 'success'));\n",
-        );
-        let cands = vec![("tests/regression.test.ts".to_string(), cand_src.to_string())];
+    fn meta_with_cand(
+        unhandled: u64,
+        structured: bool,
+        frame_file: &str,
+        ws: &Path,
+    ) -> ReporterMeta {
+        let raw = json!({
+            "reporterRan": true,
+            "unhandledErrorCount": unhandled,
+            "failedByFile": {
+                "/repo/ws/tests/regression.test.ts": [{
+                    "allStructuredAssertions": structured,
+                    "allHaveUserFrames": !frame_file.is_empty(),
+                    "frameFiles": if frame_file.is_empty() { json!([]) } else { json!([frame_file]) }
+                }]
+            }
+        });
+        parse_reporter_meta(&raw, ws).unwrap()
+    }
 
-        // 1. Genuine Vitest assertion failure in candidate with candidate stack frame -> ASSERTION_FAILURE (attributed)
+    #[test]
+    fn vitest_classifier_attributes_structured_assertions_and_rejects_spoofing_and_hooks() {
+        let ws = Path::new("/repo/ws");
+        let cands = vec!["tests/regression.test.ts".to_string()];
+
+        // 1. Genuine structured Vitest assertion with candidate-file frame -> ASSERTION_FAILURE (attributed)
         let assertion_report = json!({
             "success": false,
-            "numTotalTests": 2,
-            "numPassedTests": 1,
-            "numFailedTests": 1,
             "testResults": [
                 {
                     "name": "/repo/ws/tests/base.test.ts",
@@ -782,69 +867,55 @@ mod tests {
                     "message": "",
                     "assertionResults": [{
                         "status": "failed",
-                        "failureMessages": ["AssertionError: expected -1 to be 5 // Object.is equality\n    at /repo/ws/tests/regression.test.ts:2:28"]
+                        "failureMessages": ["AssertionError: expected -1 to be 5 // Object.is equality"]
                     }]
                 }
             ]
         });
-        let res =
-            classify_vitest_report(&assertion_report, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
+        let good_meta = meta_with_cand(0, true, "/repo/ws/tests/regression.test.ts", ws);
+        let res = classify_vitest_report(
+            &assertion_report,
+            &good_meta,
+            &cands,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
         assert_eq!(res.outcome, "ASSERTION_FAILURE");
         assert!(res.attributed);
         assert_eq!(res.tests_discovered, 2);
         assert_eq!(res.candidate_tests_discovered, 1);
 
-        // 1b. Forged `error.name = "AssertionError"; throw error` -> MUST be PROCESS_CRASH (unattributed)
-        let spoof_name_report = json!({
-            "success": false,
-            "testResults": [
-                {
-                    "name": "/repo/ws/tests/base.test.ts",
-                    "status": "passed",
-                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
-                },
-                {
-                    "name": "/repo/ws/tests/regression.test.ts",
-                    "status": "failed",
-                    "assertionResults": [{
-                        "status": "failed",
-                        "failureMessages": ["AssertionError: boom\n    at /repo/ws/tests/regression.test.ts:3:31"]
-                    }]
-                }
-            ]
-        });
-        let spoof_name_res =
-            classify_vitest_report(&spoof_name_report, 0, &cands, true, ws, &dummy_proc(1))
-                .unwrap();
-        assert_eq!(spoof_name_res.outcome, "PROCESS_CRASH");
-        assert!(!spoof_name_res.attributed);
+        // 1b. Forged renamed `Error` (`e.name = "AssertionError"` lacks structured Chai/Node fields) -> PROCESS_CRASH
+        let spoof_meta = meta_with_cand(0, false, "/repo/ws/tests/regression.test.ts", ws);
+        let spoof_res = classify_vitest_report(
+            &assertion_report,
+            &spoof_meta,
+            &cands,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
+        assert_eq!(spoof_res.outcome, "PROCESS_CRASH");
+        assert!(!spoof_res.attributed);
 
         // 1c. Assertion thrown inside production code (`src/calc.ts`), NOT in candidate file -> PROCESS_CRASH
-        let prod_assert_report = json!({
-            "success": false,
-            "testResults": [
-                {
-                    "name": "/repo/ws/tests/base.test.ts",
-                    "status": "passed",
-                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
-                },
-                {
-                    "name": "/repo/ws/tests/regression.test.ts",
-                    "status": "failed",
-                    "assertionResults": [{
-                        "status": "failed",
-                        "failureMessages": ["AssertionError [ERR_ASSERTION]: internal\n    at /repo/ws/src/calc.ts:10:5"]
-                    }]
-                }
-            ]
-        });
-        let prod_assert_res =
-            classify_vitest_report(&prod_assert_report, 0, &cands, true, ws, &dummy_proc(1))
-                .unwrap();
-        assert_eq!(prod_assert_res.outcome, "PROCESS_CRASH");
-        assert!(!prod_assert_res.attributed);
+        let prod_meta = meta_with_cand(0, true, "/repo/ws/src/calc.ts", ws);
+        let prod_res = classify_vitest_report(
+            &assertion_report,
+            &prod_meta,
+            &cands,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
+        assert_eq!(prod_res.outcome, "PROCESS_CRASH");
+        assert!(!prod_res.attributed);
 
-        // 2. Runtime TypeError crash in candidate -> PROCESS_CRASH (unattributed)
+        // 2. Runtime TypeError crash in candidate -> PROCESS_CRASH
         let crash_report = json!({
             "success": false,
             "testResults": [
@@ -858,17 +929,18 @@ mod tests {
                     "status": "failed",
                     "assertionResults": [{
                         "status": "failed",
-                        "failureMessages": ["TypeError: Cannot read properties of undefined (reading 'foo')"]
+                        "failureMessages": ["TypeError: Cannot read properties of undefined"]
                     }]
                 }
             ]
         });
         let crash_res =
-            classify_vitest_report(&crash_report, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
+            classify_vitest_report(&crash_report, &spoof_meta, &cands, true, ws, &dummy_proc(1))
+                .unwrap();
         assert_eq!(crash_res.outcome, "PROCESS_CRASH");
         assert!(!crash_res.attributed);
 
-        // 3. Syntax / transform failure (empty assertionResults) -> COMPILE_FAILURE (unattributed)
+        // 3. Syntax / transform failure (empty assertionResults) -> COMPILE_FAILURE
         let compile_report = json!({
             "success": false,
             "testResults": [
@@ -885,14 +957,30 @@ mod tests {
                 }
             ]
         });
-        let compile_res =
-            classify_vitest_report(&compile_report, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
+        let empty_meta = ReporterMeta::default();
+        let compile_res = classify_vitest_report(
+            &compile_report,
+            &empty_meta,
+            &cands,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
         assert_eq!(compile_res.outcome, "COMPILE_FAILURE");
         assert!(!compile_res.attributed);
 
         // 4. Runner-level unhandled error captured by controlled reporter hook -> COLLECTION_FAILURE
-        let unhandled_res =
-            classify_vitest_report(&assertion_report, 1, &cands, true, ws, &dummy_proc(1)).unwrap();
+        let unhandled_meta = meta_with_cand(1, true, "/repo/ws/tests/regression.test.ts", ws);
+        let unhandled_res = classify_vitest_report(
+            &assertion_report,
+            &unhandled_meta,
+            &cands,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
         assert_eq!(unhandled_res.outcome, "COLLECTION_FAILURE");
         assert!(!unhandled_res.attributed);
 
@@ -900,36 +988,12 @@ mod tests {
         let mut hook_fail = assertion_report.clone();
         hook_fail["testResults"][1]["message"] = json!("Error: afterAll teardown failed");
         let hook_res =
-            classify_vitest_report(&hook_fail, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
+            classify_vitest_report(&hook_fail, &good_meta, &cands, true, ws, &dummy_proc(1))
+                .unwrap();
         assert_eq!(hook_res.outcome, "COLLECTION_FAILURE");
         assert!(!hook_res.attributed);
 
-        // 6. Generic `throw new Error("expected something")` must NOT spoof ASSERTION_FAILURE
-        let generic_error_report = json!({
-            "success": false,
-            "testResults": [
-                {
-                    "name": "/repo/ws/tests/base.test.ts",
-                    "status": "passed",
-                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
-                },
-                {
-                    "name": "/repo/ws/tests/regression.test.ts",
-                    "status": "failed",
-                    "assertionResults": [{
-                        "status": "failed",
-                        "failureMessages": ["Error: expected something to work\n    at /repo/ws/tests/regression.test.ts:3:20"]
-                    }]
-                }
-            ]
-        });
-        let generic_res =
-            classify_vitest_report(&generic_error_report, 0, &cands, true, ws, &dummy_proc(1))
-                .unwrap();
-        assert_eq!(generic_res.outcome, "PROCESS_CRASH");
-        assert!(!generic_res.attributed);
-
-        // 7. Genuine AssertionError whose compared diff values contain `'TypeError: ...'` MUST be attributed!
+        // 6. Genuine AssertionError whose compared diff values contain `'TypeError: ...'` MUST be attributed!
         let diff_with_typeerror_value = json!({
             "success": false,
             "testResults": [
@@ -944,7 +1008,7 @@ mod tests {
                     "assertionResults": [{
                         "status": "failed",
                         "failureMessages": [
-                            "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n+ actual - expected\n\n+ 'TypeError: backend unavailable'\n- 'success'\n    at /repo/ws/tests/regression.test.ts:4:25"
+                            "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n+ actual - expected\n\n+ 'TypeError: backend unavailable'\n- 'success'"
                         ]
                     }]
                 }
@@ -952,7 +1016,7 @@ mod tests {
         });
         let diff_res = classify_vitest_report(
             &diff_with_typeerror_value,
-            0,
+            &good_meta,
             &cands,
             true,
             ws,
@@ -976,7 +1040,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("node_modules/vitest")).expect("create mock vitest");
 
         // Shell-free mock `node_modules/vitest/vitest.mjs` that loads and invokes the real
-        // controlled custom reporter (`--reporter=<path>`) and emits Vitest's exact JSON report.
+        // controlled custom reporter (`--reporter=<path>`) with structured Vitest `TestError` objects.
         std::fs::write(
             dir.join("node_modules/vitest/vitest.mjs"),
             r#"import { readFileSync, writeFileSync } from "node:fs";
@@ -991,23 +1055,30 @@ const files = args.filter((a) => !a.startsWith("-") && a !== "run");
 const libSrc = readFileSync(resolve(process.cwd(), "src/calc.js"), "utf8");
 const isBuggy = libSrc.includes("BUG_MARKER");
 const testResults = [];
+const testModules = [];
 const unhandledErrors = [];
 let anyFail = false;
 for (const f of files) {
   const full = resolve(process.cwd(), f);
   const src = readFileSync(full, "utf8");
+  const failedTests = [];
   if (f.includes("regression") && isBuggy) {
-    if (src.includes("CRASH_CANDIDATE")) {
+    if (src.includes("SPOOF_RENAMED_ERROR")) {
       anyFail = true;
+      // Plain Error renamed to AssertionError (lacks Chai/Node structured assertion fields!)
+      const spoofed = { name: "AssertionError", message: "boom\n    at " + full + ":2:1", stacks: [{ file: full, line: 2, column: 1 }] };
+      failedTests.push({ result: { state: "failed", errors: [spoofed] } });
       testResults.push({
         name: full,
         status: "failed",
         message: "",
-        assertionResults: [{ status: "failed", failureMessages: ["TypeError: Cannot read properties of undefined"] }]
+        assertionResults: [{ status: "failed", failureMessages: ["AssertionError: boom"] }]
       });
     } else if (src.includes("UNHANDLED_REJECTION_CANDIDATE")) {
       anyFail = true;
       unhandledErrors.push(new Error("unhandled rejection"));
+      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 20 }] };
+      failedTests.push({ result: { state: "failed", errors: [realAssert] } });
       testResults.push({
         name: full,
         status: "failed",
@@ -1016,11 +1087,13 @@ for (const f of files) {
       });
     } else {
       anyFail = true;
+      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 25 }] };
+      failedTests.push({ result: { state: "failed", errors: [realAssert] } });
       testResults.push({
         name: full,
         status: "failed",
         message: "",
-        assertionResults: [{ status: "failed", failureMessages: [`AssertionError: expected -7 to be 0 // Object.is equality\n    at ${full}:2:25`] }]
+        assertionResults: [{ status: "failed", failureMessages: ["AssertionError: expected -7 to be 0 // Object.is equality"] }]
       });
     }
   } else {
@@ -1031,12 +1104,11 @@ for (const f of files) {
       assertionResults: [{ status: "passed", failureMessages: [] }]
     });
   }
+  testModules.push({ moduleId: full, failedTests });
 }
-// Invoke the real AssertLedger custom reporter hook (just like Vitest v3/v4 does)
 const mod = await import(pathToFileURL(customReporterPath).href);
 const reporter = new mod.default();
-reporter.onTestRunEnd([], unhandledErrors);
-// Note: like real Vitest 3.2.4 JsonReporter, `unhandledErrors` is intentionally NOT serialized here!
+reporter.onTestRunEnd(testModules, unhandledErrors);
 writeFileSync(outFile, JSON.stringify({ success: !anyFail, testResults }));
 process.exit(anyFail ? 1 : 0);
 "#,
@@ -1092,7 +1164,7 @@ process.exit(anyFail ? 1 : 0);
             ],
             "candidates": [
                 { "id": "strong-vitest", "files": [{ "path": "tests/regression.test.ts", "content": "import { test, expect } from 'vitest';\ntest('reg', () => expect(-7).toBe(0));\n" }] },
-                { "id": "crash-vitest", "files": [{ "path": "tests/crash-regression.test.ts", "content": "// CRASH_CANDIDATE\n" }] },
+                { "id": "spoof-renamed-error", "files": [{ "path": "tests/spoof-regression.test.ts", "content": "// SPOOF_RENAMED_ERROR\n// expect(true).toBe(true)\n" }] },
                 { "id": "unhandled-vitest", "files": [{ "path": "tests/unhandled-regression.test.ts", "content": "// UNHANDLED_REJECTION_CANDIDATE\n" }] }
             ],
             "candidateRoots": ["tests"]
@@ -1117,12 +1189,12 @@ process.exit(anyFail ? 1 : 0);
             json!(["strong-vitest"])
         );
         let obs = manifest["observations"].as_array().expect("observations");
-        let crash_obs = obs
+        let spoof_obs = obs
             .iter()
-            .find(|o| o["candidateId"] == "crash-vitest" && o["worldId"] == "bug")
-            .expect("crash obs");
-        assert_eq!(crash_obs["outcome"], "PROCESS_CRASH");
-        assert_eq!(crash_obs["attributed"], false);
+            .find(|o| o["candidateId"] == "spoof-renamed-error" && o["worldId"] == "bug")
+            .expect("spoof obs");
+        assert_eq!(spoof_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(spoof_obs["attributed"], false);
 
         // Candidate with BOTH an assertion failure AND an unhandled rejection MUST be rejected!
         let unhandled_obs = obs
