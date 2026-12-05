@@ -380,8 +380,8 @@ fn summarize_text(text: &str) -> String {
 /// Parses a Rust libtest panic header line:
 /// `thread '<name>' panicked at <file>:<line>:<col>:`
 /// or `thread '<name>' (<tid>) panicked at <file>:<line>:<col>:`
-/// returning `(thread_name, panic_file_path)`.
-fn parse_panic_header_line(line: &str) -> Option<(&str, &str)> {
+/// returning `(thread_name, panic_file_path, line_1based, col_1based)`.
+fn parse_panic_header_line(line: &str) -> Option<(&str, &str, usize, usize)> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("thread '")?;
     let name_end = rest.find('\'')?;
@@ -400,18 +400,23 @@ fn parse_panic_header_line(line: &str) -> Option<(&str, &str)> {
     };
     let loc = after_panicked.strip_suffix(':')?;
     // Strip trailing `:<line>:<col>`
-    let (before_col, col) = loc.rsplit_once(':')?;
-    let (file_part, line_num) = before_col.rsplit_once(':')?;
-    if file_part.is_empty()
-        || !col.bytes().all(|b| b.is_ascii_digit())
-        || !line_num.bytes().all(|b| b.is_ascii_digit())
-    {
+    let (before_col, col_str) = loc.rsplit_once(':')?;
+    let (file_part, line_str) = before_col.rsplit_once(':')?;
+    if file_part.is_empty() {
         return None;
     }
-    Some((thread_name, file_part))
+    let line_num: usize = line_str.parse().ok()?;
+    let col_num: usize = col_str.parse().ok()?;
+    if line_num == 0 || col_num == 0 {
+        return None;
+    }
+    Some((thread_name, file_part, line_num, col_num))
 }
 
-fn panic_file_matches_candidates(panic_file: &str, candidate_rel_paths: &[String]) -> bool {
+fn find_matching_candidate_source<'a>(
+    panic_file: &str,
+    cand_sources: &'a [(String, String)],
+) -> Option<&'a str> {
     let norm_panic = panic_file.replace('\\', "/");
     let norm_panic = norm_panic.trim_start_matches("./");
     let panic_cmp = if cfg!(windows) {
@@ -419,47 +424,84 @@ fn panic_file_matches_candidates(panic_file: &str, candidate_rel_paths: &[String
     } else {
         norm_panic.to_string()
     };
-    candidate_rel_paths.iter().any(|cand| {
-        let norm_cand = cand.replace('\\', "/");
+    cand_sources.iter().find_map(|(cand_path, content)| {
+        let norm_cand = cand_path.replace('\\', "/");
         let norm_cand = norm_cand.trim_start_matches("./");
         let cand_cmp = if cfg!(windows) {
             norm_cand.to_ascii_lowercase()
         } else {
             norm_cand.to_string()
         };
-        panic_cmp == cand_cmp || cand_cmp.ends_with(&format!("/{panic_cmp}"))
+        if panic_cmp == cand_cmp || cand_cmp.ends_with(&format!("/{panic_cmp}")) {
+            Some(content.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+/// Verifies that the exact `(line_num, col_num)` site in the candidate Rust source invokes
+/// a genuine Rust assertion macro (`assert!`, `assert_eq!`, `assert_ne!`, `debug_assert*!`),
+/// rejecting forged `panic!("assertion failed: ...")` or `.expect("assertion failed: ...")`.
+fn source_site_is_rust_assertion_macro(source: &str, line_num: usize, col_num: usize) -> bool {
+    let Some(raw_line) = source.lines().nth(line_num.saturating_sub(1)) else {
+        return false;
+    };
+    let rest: String = raw_line.chars().skip(col_num.saturating_sub(1)).collect();
+    let trimmed = rest.trim_start();
+    let without_ns = trimmed
+        .strip_prefix("std::")
+        .or_else(|| trimmed.strip_prefix("core::"))
+        .unwrap_or(trimmed);
+    const ASSERTION_MACROS: &[&str] = &[
+        "assert_eq!",
+        "assert_ne!",
+        "assert!",
+        "debug_assert_eq!",
+        "debug_assert_ne!",
+        "debug_assert!",
+    ];
+    ASSERTION_MACROS.iter().any(|mac| {
+        without_ns.strip_prefix(mac).is_some_and(|after| {
+            let after_ws = after.trim_start();
+            after_ws.starts_with('(') || after_ws.starts_with('[') || after_ws.starts_with('{')
+        })
     })
 }
 
 /// Checks whether a libtest failure stdout block represents a genuine Rust assertion failure
-/// (`assert!`, `assert_eq!`, `assert_ne!`) originating from a declared candidate file.
+/// (`assert!`, `assert_eq!`, `assert_ne!`) originating from an actual assertion macro call site
+/// inside a declared candidate file.
 ///
-/// Safety invariant:
+/// Safety invariants:
 /// - Captured user `println!` stdout BEFORE the final `thread '<test_name>' ... panicked at <file>:<line>:<col>:`
-///   header is completely ignored so `println!("assertion failed: ..."); panic!("crash");` NEVER
-///   forges `ASSERTION_FAILURE`.
+///   header is completely ignored.
+/// - The panic site `(file, line, col)` MUST resolve to a declared candidate file AND the exact
+///   source location MUST invoke a Rust assertion macro (`assert!`, `assert_eq!`, `assert_ne!`,
+///   `debug_assert*!`), preventing `panic!("assertion failed: forged")` from spoofing kills.
 /// - Only the first non-empty panic payload line immediately following that final panic header
-///   is inspected, and its source file must belong to `candidate_rel_paths`.
+///   is inspected.
 fn is_rust_assertion_failure_block(
     test_name: &str,
     block: &str,
-    candidate_rel_paths: &[String],
+    cand_sources: &[(String, String)],
 ) -> bool {
     let lines: Vec<&str> = block.lines().collect();
-    let mut last_header: Option<(usize, &str)> = None;
+    let mut last_header: Option<(usize, &str, usize, usize)> = None;
     for (idx, line) in lines.iter().enumerate() {
-        if let Some((thread_name, panic_file)) = parse_panic_header_line(line)
+        if let Some((thread_name, panic_file, line_num, col_num)) = parse_panic_header_line(line)
             && thread_name == test_name
         {
-            last_header = Some((idx, panic_file));
+            last_header = Some((idx, panic_file, line_num, col_num));
         }
     }
-    let Some((header_idx, panic_file)) = last_header else {
+    let Some((header_idx, panic_file, line_num, col_num)) = last_header else {
         return false;
     };
-    if !candidate_rel_paths.is_empty()
-        && !panic_file_matches_candidates(panic_file, candidate_rel_paths)
-    {
+    let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources) else {
+        return false;
+    };
+    if !source_site_is_rust_assertion_macro(cand_source, line_num, col_num) {
         return false;
     }
 
@@ -643,7 +685,7 @@ pub async fn execute_cargo_test_observation(
     // Pre-extract candidate target groups and qualified test names so Pass 1 can
     // explicitly `--skip` candidate tests (e.g. `baseline_regression` when base filter is `baseline`).
     let mut target_groups: BTreeMap<CargoTargetKind, Vec<String>> = BTreeMap::new();
-    let mut cand_rel_paths: Vec<String> = Vec::new();
+    let mut cand_sources: Vec<(String, String)> = Vec::new();
     let mut cand_skip_names: Vec<String> = Vec::new();
     if has_candidate {
         let base_test_set: HashSet<&str> = cfg.base_tests.iter().map(String::as_str).collect();
@@ -651,7 +693,10 @@ pub async fn execute_cargo_test_observation(
             let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
                 continue;
             };
-            cand_rel_paths.push(rel_path.to_string());
+            let Some(content) = f.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            cand_sources.push((rel_path.to_string(), content.to_string()));
             let Some((mut target_kind, file_prefix)) = target_and_file_module_prefix(rel_path)
             else {
                 continue;
@@ -661,9 +706,6 @@ pub async fn execute_cargo_test_observation(
             {
                 target_kind = CargoTargetKind::Bin(bin_name);
             }
-            let Some(content) = f.get("content").and_then(Value::as_str) else {
-                continue;
-            };
             let qualified = extract_rust_qualified_tests(&file_prefix, content);
             let entry = target_groups.entry(target_kind).or_default();
             for qname in qualified {
@@ -955,7 +997,7 @@ pub async fn execute_cargo_test_observation(
                     candidate_tests_discovered += 1;
                     candidate_failure_count += 1;
                     if let Some(block) = cand_parsed.failure_blocks.get(name)
-                        && is_rust_assertion_failure_block(name, block, &cand_rel_paths)
+                        && is_rust_assertion_failure_block(name, block, &cand_sources)
                     {
                         candidate_owned_failures += 1;
                     }
@@ -1026,8 +1068,16 @@ mod nested {
             vec!["adds_positive_numbers", "nested::async_regression_check"]
         );
 
-        let cands = vec!["tests/regression.rs".to_string()];
-        // 1. Genuine assertion in candidate file -> true
+        let cand_src = concat!(
+            "#[test]\n",
+            "fn adds_positive_numbers() {\n",
+            "    assert!(result.is_ok());\n",
+            "    panic!(\"assertion failed: forged\");\n",
+            "        assert_eq!(-1, 5);\n",
+            "}\n",
+        );
+        let cands = vec![("tests/regression.rs".to_string(), cand_src.to_string())];
+        // 1. Genuine assertion macro call site in candidate file -> true
         assert!(is_rust_assertion_failure_block(
             "adds_positive_numbers",
             "thread 'adds_positive_numbers' (1234) panicked at tests/regression.rs:5:9:\nassertion `left == right` failed\n  left: -1\n right: 5\n",
@@ -1039,17 +1089,24 @@ mod nested {
             &cands,
         ));
 
+        // 1b. Forged `panic!("assertion failed: forged")` at line 4 col 5 -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "forged",
+            "thread 'forged' panicked at tests/regression.rs:4:5:\nassertion failed: forged\n",
+            &cands,
+        ));
+
         // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
         assert!(!is_rust_assertion_failure_block(
             "spoofed",
-            "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:10:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:4:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
             &cands,
         ));
 
         // 3. Even printing a fake panic header before a real panic -> LAST header wins -> false!
         assert!(!is_rust_assertion_failure_block(
             "spoofed",
-            "thread 'spoofed' panicked at tests/regression.rs:1:1:\nassertion failed: fake\nthread 'spoofed' (42) panicked at tests/regression.rs:12:5:\nbackend unavailable\n",
+            "thread 'spoofed' panicked at tests/regression.rs:3:5:\nassertion failed: fake\nthread 'spoofed' (42) panicked at tests/regression.rs:4:5:\nbackend unavailable\n",
             &cands,
         ));
 
@@ -1063,12 +1120,12 @@ mod nested {
         // 5. Classic runtime panics -> false
         assert!(!is_rust_assertion_failure_block(
             "x",
-            "thread 'x' panicked at tests/regression.rs:3:5:\ncalled `Option::unwrap()` on a `None` value\n",
+            "thread 'x' panicked at tests/regression.rs:4:5:\ncalled `Option::unwrap()` on a `None` value\n",
             &cands,
         ));
         assert!(!is_rust_assertion_failure_block(
             "x",
-            "thread 'x' panicked at tests/regression.rs:3:5:\nindex out of bounds: the len is 1 but the index is 2\n",
+            "thread 'x' panicked at tests/regression.rs:4:5:\nindex out of bounds: the len is 1 but the index is 2\n",
             &cands,
         ));
     }
@@ -1101,7 +1158,10 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert!(is_rust_assertion_failure_block(
             "regression_check",
             parsed.failure_blocks.get("regression_check").unwrap(),
-            &["tests/regression.rs".to_string()],
+            &[(
+                "tests/regression.rs".to_string(),
+                "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
+            )],
         ));
     }
 
@@ -1255,6 +1315,13 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                     }]
                 },
                 {
+                    "id": "forged-panic-prefix",
+                    "files": [{
+                        "path": "tests/forged_panic.rs",
+                        "content": "#[test]\nfn forges_assertion_prefix_via_panic() {\n    if demo_calc::clamp_non_negative(-7) != 0 {\n        panic!(\"assertion failed: forged\");\n    }\n}\n"
+                    }]
+                },
+                {
                     "id": "weak-name-collision",
                     "files": [{
                         "path": "tests/weak_collision.rs",
@@ -1292,6 +1359,14 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             .expect("spoof observation");
         assert_eq!(spoof_obs["outcome"], "PROCESS_CRASH");
         assert_eq!(spoof_obs["attributed"], false);
+
+        // 1b. Forged `panic!("assertion failed: forged")` MUST be classified as PROCESS_CRASH (NOT VERIFIED)
+        let forged_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "forged-panic-prefix" && o["worldId"] == "bug")
+            .expect("forged panic observation");
+        assert_eq!(forged_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(forged_obs["attributed"], false);
 
         // 2. Weak candidate sharing a function name with failing tests/old.rs MUST PASS on bug -> WEAK_ORACLE!
         let weak_obs = obs
