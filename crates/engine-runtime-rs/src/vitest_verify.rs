@@ -1,16 +1,20 @@
 //! Native fail-closed `vitest` verification adapter runner (Windows, macOS, Linux).
 //!
 //! Safety & integrity invariants:
-//! - Strictly argv-only (`vitest run --reporter=json --outputFile=...` or `node <vitest.mjs> ...`),
-//!   never spawns a shell or `.cmd` shim.
-//! - Parses Vitest's structured JSON report inside isolated `run_dir`, cross-checking counts
-//!   against process exit status and verifying zero `unhandledErrors`.
+//! - Strictly argv-only (`vitest run --reporter=json --reporter=<controlled-meta-reporter> --outputFile=...`
+//!   or `node <vitest.mjs> ...`), never spawns a shell or `.cmd` shim.
+//! - Attaches a run-scoped controlled Vitest reporter (`assertledger-vitest-reporter.mjs`) that
+//!   captures runner-level `unhandledErrors` via both `onFinished(files, errors)` (Vitest v1-v3)
+//!   and `onTestRunEnd(testModules, unhandledErrors)` (Vitest v3-v4), since Vitest's built-in
+//!   JSON reporter drops `unhandledErrors`.
+//! - Inspects suite-level `message` errors unconditionally (even when `assertionResults` is
+//!   non-empty, e.g. failing `afterAll` hooks alongside an assertion failure) and fails closed.
 //! - Module load / transform / syntax failures map to `COMPILE_FAILURE` / `COLLECTION_FAILURE`
 //!   (unattributed).
 //! - Runtime crashes (`TypeError`, `ReferenceError`, `RangeError`, generic `Error`) map to
 //!   `PROCESS_CRASH` (unattributed) — NEVER `ASSERTION_FAILURE`.
-//! - Only genuine Vitest/Chai/Node assertion failures inside declared candidate files are
-//!   attributed as `ASSERTION_FAILURE`.
+//! - Only genuine Vitest/Chai/Node `AssertionError` / `ERR_ASSERTION` failures inside declared
+//!   candidate files with zero runner/suite-level errors are attributed as `ASSERTION_FAILURE`.
 
 #![forbid(unsafe_code)]
 
@@ -24,6 +28,39 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
+const CONTROLLED_META_MAXIMUM_BYTES: usize = 64 * 1024;
+
+const VITEST_META_REPORTER_SOURCE: &str = r#"import { writeFileSync } from "node:fs";
+const outPath = process.env.ASSERTLEDGER_VITEST_META_FILE;
+export default class AssertLedgerVitestReporter {
+  constructor() {
+    this.unhandledCount = 0;
+  }
+  onFinished(_files, errors) {
+    if (Array.isArray(errors) && errors.length > 0) {
+      this.unhandledCount = Math.max(this.unhandledCount, errors.length);
+    }
+    this._flush();
+  }
+  onTestRunEnd(_testModules, unhandledErrors) {
+    if (Array.isArray(unhandledErrors) && unhandledErrors.length > 0) {
+      this.unhandledCount = Math.max(this.unhandledCount, unhandledErrors.length);
+    }
+    this._flush();
+  }
+  _flush() {
+    if (outPath) {
+      writeFileSync(
+        outPath,
+        JSON.stringify({
+          reporterRan: true,
+          unhandledErrorCount: this.unhandledCount
+        })
+      );
+    }
+  }
+}
+"#;
 
 #[derive(Debug, Clone)]
 pub struct VitestVerifyOutcome {
@@ -99,6 +136,12 @@ fn is_vitest_compile_error(message: &str) -> bool {
         || message.contains("Parse error")
 }
 
+fn stderr_indicates_unhandled_error(stderr: &str) -> bool {
+    stderr.contains("Unhandled Rejection")
+        || stderr.contains("Unhandled Error")
+        || stderr.contains("Unhandled Errors")
+}
+
 /// Fail-closed check that every failure message in a Vitest `assertionResult` comes from
 /// a genuine Vitest/Chai/Node assertion rather than an unhandled runtime error/crash.
 fn is_vitest_assertion_failure(failure_messages: &[String]) -> bool {
@@ -170,7 +213,11 @@ pub async fn execute_vitest_observation(
     }
 
     let report_path = run_dir.join("vitest-report.json");
+    let meta_path = run_dir.join("vitest-meta.json");
+    let reporter_path = run_dir.join("assertledger-vitest-reporter.mjs");
     let _ = std::fs::remove_file(&report_path);
+    let _ = std::fs::remove_file(&meta_path);
+    std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
@@ -193,6 +240,7 @@ pub async fn execute_vitest_observation(
 
     args.push("run".to_string());
     args.push("--reporter=json".to_string());
+    args.push(format!("--reporter={}", reporter_path.display()));
     args.push(format!("--outputFile={}", report_path.display()));
     if let Some(cfg) = config_path {
         let safe_cfg = engine_rs::common::assert_safe_relative_path(cfg, &[".".to_string()])?;
@@ -218,6 +266,10 @@ pub async fn execute_vitest_observation(
             repo_node_modules.to_string_lossy().into_owned(),
         );
     }
+    env.insert(
+        "ASSERTLEDGER_VITEST_META_FILE".to_string(),
+        meta_path.to_string_lossy().into_owned(),
+    );
     env.insert("CI".to_string(), "true".to_string());
     env.insert("NO_COLOR".to_string(), "1".to_string());
 
@@ -310,8 +362,34 @@ pub async fn execute_vitest_observation(
         }
     };
 
+    // Fail-closed: require our controlled custom reporter to have executed and reported
+    // runner-level `unhandledErrorCount`.
+    let meta_unhandled_count = match std::fs::read(&meta_path) {
+        Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => {
+            match serde_json::from_slice::<Value>(&b) {
+                Ok(v) if v.get("reporterRan").and_then(Value::as_bool) == Some(true) => v
+                    .get("unhandledErrorCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1),
+                _ => {
+                    return Ok(infra_with_diag(
+                        &proc_res,
+                        "vitest controlled reporter metadata was invalid",
+                    ));
+                }
+            }
+        }
+        _ => {
+            return Ok(infra_with_diag(
+                &proc_res,
+                "vitest controlled reporter did not emit metadata (runner-level errors cannot be audited)",
+            ));
+        }
+    };
+
     classify_vitest_report(
         &report,
+        meta_unhandled_count,
         cand_rel_paths,
         has_candidate,
         &canonical_workspace,
@@ -321,6 +399,7 @@ pub async fn execute_vitest_observation(
 
 fn classify_vitest_report(
     report: &Value,
+    reporter_unhandled_errors: u64,
     cand_rel_paths: &[String],
     has_candidate: bool,
     workspace: &Path,
@@ -345,10 +424,12 @@ fn classify_vitest_report(
         ));
     };
 
-    let has_unhandled = obj
-        .get("unhandledErrors")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
+    let has_unhandled = reporter_unhandled_errors > 0
+        || obj
+            .get("unhandledErrors")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+        || stderr_indicates_unhandled_error(&proc_res.stderr.text);
 
     let cand_keys: HashSet<String> = cand_rel_paths
         .iter()
@@ -395,13 +476,24 @@ fn classify_vitest_report(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        if suite_status == "failed" && assertions.is_empty() {
+        // Inspect suite-level errors unconditionally, EVEN when `assertionResults` is populated
+        // (e.g. a top-level `afterAll` / `beforeAll` hook failure alongside an assertion failure).
+        if suite_status == "failed" && !suite_msg.trim().is_empty() {
             if is_cand {
                 if is_vitest_compile_error(suite_msg) {
                     candidate_compile_failure_count += 1;
                 } else {
                     candidate_collection_failure_count += 1.0;
                 }
+            } else {
+                non_candidate_failure_count += 1;
+            }
+            if assertions.is_empty() {
+                continue;
+            }
+        } else if suite_status == "failed" && assertions.is_empty() {
+            if is_cand {
+                candidate_collection_failure_count += 1.0;
             } else {
                 non_candidate_failure_count += 1;
             }
@@ -543,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn vitest_classifier_attributes_assertions_and_rejects_crashes_and_compile_errors() {
+    fn vitest_classifier_attributes_assertions_and_rejects_crashes_hooks_and_unhandled_errors() {
         let ws = Path::new("/repo/ws");
 
         // 1. Genuine Vitest assertion failure in candidate -> ASSERTION_FAILURE (attributed)
@@ -556,11 +648,13 @@ mod tests {
                 {
                     "name": "/repo/ws/tests/base.test.ts",
                     "status": "passed",
+                    "message": "",
                     "assertionResults": [{ "status": "passed", "failureMessages": [] }]
                 },
                 {
                     "name": "/repo/ws/tests/regression.test.ts",
                     "status": "failed",
+                    "message": "",
                     "assertionResults": [{
                         "status": "failed",
                         "failureMessages": ["AssertionError: expected -1 to be 5 // Object.is equality"]
@@ -570,6 +664,7 @@ mod tests {
         });
         let res = classify_vitest_report(
             &assertion_report,
+            0,
             &["tests/regression.test.ts".to_string()],
             true,
             ws,
@@ -602,6 +697,7 @@ mod tests {
         });
         let crash_res = classify_vitest_report(
             &crash_report,
+            0,
             &["tests/regression.test.ts".to_string()],
             true,
             ws,
@@ -630,6 +726,7 @@ mod tests {
         });
         let compile_res = classify_vitest_report(
             &compile_report,
+            0,
             &["tests/regression.test.ts".to_string()],
             true,
             ws,
@@ -639,21 +736,35 @@ mod tests {
         assert_eq!(compile_res.outcome, "COMPILE_FAILURE");
         assert!(!compile_res.attributed);
 
-        // 4. Unhandled errors alongside assertion failure -> COLLECTION_FAILURE (unattributed)
-        let mut mixed = assertion_report.clone();
-        mixed["unhandledErrors"] = json!([{ "message": "boom" }]);
-        let mixed_res = classify_vitest_report(
-            &mixed,
+        // 4. Runner-level unhandled error captured by controlled reporter hook -> COLLECTION_FAILURE
+        let unhandled_res = classify_vitest_report(
+            &assertion_report,
+            1,
             &["tests/regression.test.ts".to_string()],
             true,
             ws,
             &dummy_proc(1),
         )
         .unwrap();
-        assert_eq!(mixed_res.outcome, "COLLECTION_FAILURE");
-        assert!(!mixed_res.attributed);
+        assert_eq!(unhandled_res.outcome, "COLLECTION_FAILURE");
+        assert!(!unhandled_res.attributed);
 
-        // 5. Generic `throw new Error("expected something")` must NOT spoof ASSERTION_FAILURE
+        // 5. Suite-level `afterAll` hook failure alongside populated assertionResults -> COLLECTION_FAILURE
+        let mut hook_fail = assertion_report.clone();
+        hook_fail["testResults"][1]["message"] = json!("Error: afterAll teardown failed");
+        let hook_res = classify_vitest_report(
+            &hook_fail,
+            0,
+            &["tests/regression.test.ts".to_string()],
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
+        assert_eq!(hook_res.outcome, "COLLECTION_FAILURE");
+        assert!(!hook_res.attributed);
+
+        // 6. Generic `throw new Error("expected something")` must NOT spoof ASSERTION_FAILURE
         let generic_error_report = json!({
             "success": false,
             "testResults": [
@@ -674,6 +785,7 @@ mod tests {
         });
         let generic_res = classify_vitest_report(
             &generic_error_report,
+            0,
             &["tests/regression.test.ts".to_string()],
             true,
             ws,
@@ -696,20 +808,23 @@ mod tests {
         std::fs::create_dir_all(dir.join("tests")).expect("create tests");
         std::fs::create_dir_all(dir.join("node_modules/vitest")).expect("create mock vitest");
 
-        // Shell-free mock `node_modules/vitest/vitest.mjs` that runs real JS checks and emits
-        // Vitest's exact `--reporter=json --outputFile=...` schema so we exercise the full
-        // v6 verify -> vitest.mjs resolution -> JSON classification -> manifest seal -> replay flow.
+        // Shell-free mock `node_modules/vitest/vitest.mjs` that loads and invokes the real
+        // controlled custom reporter (`--reporter=<path>`) and emits Vitest's exact JSON report.
         std::fs::write(
             dir.join("node_modules/vitest/vitest.mjs"),
             r#"import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 const args = process.argv.slice(2);
 const outArg = args.find((a) => a.startsWith("--outputFile="));
 const outFile = outArg.slice("--outputFile=".length);
+const customReporterArg = args.find((a) => a.startsWith("--reporter=") && a !== "--reporter=json");
+const customReporterPath = customReporterArg.slice("--reporter=".length);
 const files = args.filter((a) => !a.startsWith("-") && a !== "run");
 const libSrc = readFileSync(resolve(process.cwd(), "src/calc.js"), "utf8");
 const isBuggy = libSrc.includes("BUG_MARKER");
 const testResults = [];
+const unhandledErrors = [];
 let anyFail = false;
 for (const f of files) {
   const full = resolve(process.cwd(), f);
@@ -720,13 +835,24 @@ for (const f of files) {
       testResults.push({
         name: full,
         status: "failed",
+        message: "",
         assertionResults: [{ status: "failed", failureMessages: ["TypeError: Cannot read properties of undefined"] }]
+      });
+    } else if (src.includes("UNHANDLED_REJECTION_CANDIDATE")) {
+      anyFail = true;
+      unhandledErrors.push(new Error("unhandled rejection"));
+      testResults.push({
+        name: full,
+        status: "failed",
+        message: "",
+        assertionResults: [{ status: "failed", failureMessages: ["AssertionError: expected -7 to be 0"] }]
       });
     } else {
       anyFail = true;
       testResults.push({
         name: full,
         status: "failed",
+        message: "",
         assertionResults: [{ status: "failed", failureMessages: ["AssertionError: expected -7 to be 0 // Object.is equality"] }]
       });
     }
@@ -734,10 +860,16 @@ for (const f of files) {
     testResults.push({
       name: full,
       status: "passed",
+      message: "",
       assertionResults: [{ status: "passed", failureMessages: [] }]
     });
   }
 }
+// Invoke the real AssertLedger custom reporter hook (just like Vitest v3/v4 does)
+const mod = await import(pathToFileURL(customReporterPath).href);
+const reporter = new mod.default();
+reporter.onTestRunEnd([], unhandledErrors);
+// Note: like real Vitest 3.2.4 JsonReporter, `unhandledErrors` is intentionally NOT serialized here!
 writeFileSync(outFile, JSON.stringify({ success: !anyFail, testResults }));
 process.exit(anyFail ? 1 : 0);
 "#,
@@ -768,14 +900,14 @@ process.exit(anyFail ? 1 : 0);
                 "environmentAllowlist": ["PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP"]
             },
             "budgets": {
-                "maximumCandidates": 2,
+                "maximumCandidates": 3,
                 "maximumWorlds": 3,
                 "maximumExecutions": 30,
                 "maximumRepositoryFiles": 100,
                 "maximumRepositoryBytes": 1_048_576,
                 "maximumWorldOverlayBytes": 65_536,
                 "maximumCandidateBytes": 65_536,
-                "maximumTotalCandidateBytes": 131_072,
+                "maximumTotalCandidateBytes": 196_608,
                 "timeoutMsPerExecution": 15_000,
                 "maximumOutputBytes": 65_536
             },
@@ -793,7 +925,8 @@ process.exit(anyFail ? 1 : 0);
             ],
             "candidates": [
                 { "id": "strong-vitest", "files": [{ "path": "tests/regression.test.ts", "content": "import { test, expect } from 'vitest';\ntest('reg', () => expect(-7).toBe(0));\n" }] },
-                { "id": "crash-vitest", "files": [{ "path": "tests/crash-regression.test.ts", "content": "// CRASH_CANDIDATE\n" }] }
+                { "id": "crash-vitest", "files": [{ "path": "tests/crash-regression.test.ts", "content": "// CRASH_CANDIDATE\n" }] },
+                { "id": "unhandled-vitest", "files": [{ "path": "tests/unhandled-regression.test.ts", "content": "// UNHANDLED_REJECTION_CANDIDATE\n" }] }
             ],
             "candidateRoots": ["tests"]
         });
@@ -823,6 +956,14 @@ process.exit(anyFail ? 1 : 0);
             .expect("crash obs");
         assert_eq!(crash_obs["outcome"], "PROCESS_CRASH");
         assert_eq!(crash_obs["attributed"], false);
+
+        // Candidate with BOTH an assertion failure AND an unhandled rejection MUST be rejected!
+        let unhandled_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "unhandled-vitest" && o["worldId"] == "bug")
+            .expect("unhandled obs");
+        assert_eq!(unhandled_obs["outcome"], "COLLECTION_FAILURE");
+        assert_eq!(unhandled_obs["attributed"], false);
 
         let replayed = replay_evidence_manifest(&manifest);
         assert!(

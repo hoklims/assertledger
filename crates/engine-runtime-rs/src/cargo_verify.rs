@@ -309,6 +309,51 @@ fn detect_cargo_compile_failure(stderr: &str) -> bool {
         || stderr.contains("error: no bin target")
 }
 
+fn count_launched_cargo_harnesses(stderr: &str) -> u64 {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("Running ") || l.starts_with("Doc-tests "))
+        .count() as u64
+}
+
+fn detect_cargo_harness_abort(stderr: &str, summary_count: u64) -> bool {
+    if stderr.contains("process didn't exit successfully:") {
+        return true;
+    }
+    let launched = count_launched_cargo_harnesses(stderr);
+    launched > 0 && summary_count < launched
+}
+
+/// Resolves the default binary target name for `src/main.rs` from `Cargo.toml` so
+/// `cargo test` targets that single binary (`--bin <name>`) instead of `--bins`.
+fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let crate_dir = norm
+        .strip_suffix("src/main.rs")
+        .map(|prefix| workspace.join(prefix.trim_end_matches('/')))?;
+    let toml_text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let mut in_package = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = line.strip_prefix("name")
+            && let Some(val_part) = rest.trim_start().strip_prefix('=')
+        {
+            let trimmed = val_part.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn summarize_text(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -595,7 +640,50 @@ pub async fn execute_cargo_test_observation(
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
 
-    // ---- Pass 1: Execute base/control tests ONLY (never passes candidate filters) ----
+    // Pre-extract candidate target groups and qualified test names so Pass 1 can
+    // explicitly `--skip` candidate tests (e.g. `baseline_regression` when base filter is `baseline`).
+    let mut target_groups: BTreeMap<CargoTargetKind, Vec<String>> = BTreeMap::new();
+    let mut cand_rel_paths: Vec<String> = Vec::new();
+    let mut cand_skip_names: Vec<String> = Vec::new();
+    if has_candidate {
+        let base_test_set: HashSet<&str> = cfg.base_tests.iter().map(String::as_str).collect();
+        for f in cand_files {
+            let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            cand_rel_paths.push(rel_path.to_string());
+            let Some((mut target_kind, file_prefix)) = target_and_file_module_prefix(rel_path)
+            else {
+                continue;
+            };
+            if target_kind == CargoTargetKind::Bins
+                && let Some(bin_name) = resolve_default_bin_name(&canonical_workspace, rel_path)
+            {
+                target_kind = CargoTargetKind::Bin(bin_name);
+            }
+            let Some(content) = f.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            let qualified = extract_rust_qualified_tests(&file_prefix, content);
+            let entry = target_groups.entry(target_kind).or_default();
+            for qname in qualified {
+                if !base_test_set.contains(qname.as_str()) {
+                    if !entry.contains(&qname) {
+                        entry.push(qname.clone());
+                    }
+                    // Skip candidate tests in Pass 1 whenever `--skip <qname>` cannot suppress any base filter.
+                    if !cfg.base_tests.iter().any(|b| b.contains(&qname))
+                        && !cand_skip_names.contains(&qname)
+                    {
+                        cand_skip_names.push(qname);
+                    }
+                }
+            }
+        }
+        cand_skip_names.sort();
+    }
+
+    // ---- Pass 1: Execute base/control tests ONLY (explicitly skipping candidate tests) ----
     let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
     push_common_cargo_args(&mut base_args, cfg)?;
     if let Some(target) = cfg.test_target {
@@ -607,6 +695,10 @@ pub async fn execute_cargo_test_observation(
     }
     base_args.push("--".to_string());
     base_args.push("--test-threads=1".to_string());
+    for skip_name in &cand_skip_names {
+        base_args.push("--skip".to_string());
+        base_args.push(skip_name.clone());
+    }
     base_args.extend(cfg.base_tests.iter().cloned());
 
     let base_proc: ProcessResult = run_process(ProcessInput {
@@ -671,6 +763,19 @@ pub async fn execute_cargo_test_observation(
     }
 
     let base_parsed = parse_libtest_stdout(&base_proc.stdout.text);
+    if detect_cargo_harness_abort(&base_proc.stderr.text, base_parsed.summary_count) {
+        return Ok(CargoVerifyOutcome {
+            outcome: "PROCESS_CRASH".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: None,
+        });
+    }
     if base_parsed.summary_count == 0
         || (base_parsed.passed.len() as u64) != base_parsed.summary_passed
         || (base_parsed.failed.len() as u64) != base_parsed.summary_failed
@@ -710,31 +815,6 @@ pub async fn execute_cargo_test_observation(
     let mut candidate_owned_failures = 0u64;
 
     if has_candidate {
-        let base_test_set: HashSet<&str> = cfg.base_tests.iter().map(String::as_str).collect();
-        let mut target_groups: BTreeMap<CargoTargetKind, Vec<String>> = BTreeMap::new();
-        let mut cand_rel_paths: Vec<String> = Vec::new();
-
-        for f in cand_files {
-            let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            cand_rel_paths.push(rel_path.to_string());
-            let Some((target_kind, file_prefix)) = target_and_file_module_prefix(rel_path) else {
-                continue;
-            };
-            let Some(content) = f.get("content").and_then(Value::as_str) else {
-                continue;
-            };
-            let qualified = extract_rust_qualified_tests(&file_prefix, content);
-            let entry = target_groups.entry(target_kind).or_default();
-            for qname in qualified {
-                // Exclude any test that is already declared as a base test.
-                if !base_test_set.contains(qname.as_str()) && !entry.contains(&qname) {
-                    entry.push(qname);
-                }
-            }
-        }
-
         for (target_kind, mut exact_names) in target_groups {
             exact_names.sort();
             exact_names.dedup();
@@ -830,6 +910,19 @@ pub async fn execute_cargo_test_observation(
             }
 
             let cand_parsed = parse_libtest_stdout(&cand_proc.stdout.text);
+            if detect_cargo_harness_abort(&cand_proc.stderr.text, cand_parsed.summary_count) {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "PROCESS_CRASH".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
             if cand_parsed.summary_count == 0
                 || (cand_parsed.passed.len() as u64) != cand_parsed.summary_passed
                 || (cand_parsed.failed.len() as u64) != cand_parsed.summary_failed
@@ -1019,6 +1112,18 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert!(!is_safe_cargo_value("--manifest-path"));
         assert!(!is_safe_cargo_arg("--"));
         assert!(is_safe_cargo_value("my-crate"));
+
+        // Partial libtest output where 2 binaries were launched but only 1 finished (2nd aborted)
+        let aborted_stderr = "     Running unittests src/main.rs (target/debug/deps/app-1)\n     Running unittests src/bin/other.rs (target/debug/deps/other-2)\nerror: test failed, to rerun pass `--bin other`\n\nCaused by:\n  process didn't exit successfully: `target/debug/deps/other-2` (signal: 6, SIGABRT)\n";
+        assert!(detect_cargo_harness_abort(aborted_stderr, 1));
+        assert!(detect_cargo_harness_abort(
+            "     Running unittests src/main.rs (a)\n     Running unittests src/bin/other.rs (b)\n",
+            1
+        ));
+        assert!(!detect_cargo_harness_abort(
+            "     Running unittests src/main.rs (a)\n",
+            1
+        ));
     }
 
     #[tokio::test]
@@ -1139,7 +1244,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                     "id": "real-assertion",
                     "files": [{
                         "path": "tests/regression.rs",
-                        "content": "#[test]\nfn clamps_negative_to_zero() {\n    assert_eq!(demo_calc::clamp_non_negative(-7), 0);\n}\n"
+                        "content": "#[test]\nfn base_positive_value_regression() {\n    assert_eq!(demo_calc::clamp_non_negative(-7), 0);\n}\n"
                     }]
                 },
                 {
