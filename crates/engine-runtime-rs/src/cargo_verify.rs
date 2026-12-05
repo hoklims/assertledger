@@ -65,12 +65,43 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
         return None;
     }
     let parts: Vec<&str> = norm.split('/').collect();
-    if parts.len() >= 2 && parts[parts.len() - 2] == "tests" {
-        let stem = parts[parts.len() - 1].strip_suffix(".rs")?;
-        if !stem.is_empty() && stem != "mod" && stem != "common" && is_safe_cargo_value(stem) {
-            return Some((CargoTargetKind::Integration(stem.to_string()), Vec::new()));
+    if let Some(tests_idx) = parts.iter().rposition(|&p| p == "tests") {
+        let sub = &parts[tests_idx + 1..];
+        if sub.len() == 1 {
+            // `tests/<stem>.rs` -> integration target `--test <stem>`
+            let stem = sub[0].strip_suffix(".rs")?;
+            if !stem.is_empty() && stem != "mod" && stem != "common" && is_safe_cargo_value(stem) {
+                return Some((CargoTargetKind::Integration(stem.to_string()), Vec::new()));
+            }
+            return None;
         }
-        return None;
+        if sub.len() >= 2 {
+            // `tests/<dir>/main.rs` (Cargo nested integration target `--test <dir>`)
+            // or submodule `tests/<dir>/<submod>.rs` belonging to `--test <dir>`.
+            let dir_target = sub[0];
+            if dir_target.is_empty() || !is_safe_cargo_value(dir_target) {
+                return None;
+            }
+            let rest = &sub[1..];
+            if rest == ["main.rs"] {
+                return Some((
+                    CargoTargetKind::Integration(dir_target.to_string()),
+                    Vec::new(),
+                ));
+            }
+            let mut prefix: Vec<String> = Vec::new();
+            for (idx, seg) in rest.iter().enumerate() {
+                if idx + 1 == rest.len() {
+                    let stem = seg.strip_suffix(".rs")?;
+                    if stem != "mod" && !stem.is_empty() {
+                        prefix.push(stem.to_string());
+                    }
+                } else if !seg.is_empty() {
+                    prefix.push((*seg).to_string());
+                }
+            }
+            return Some((CargoTargetKind::Integration(dir_target.to_string()), prefix));
+        }
     }
     // Locate `src/` segment (root `src/...` or workspace member `crates/<pkg>/src/...`).
     let src_idx = parts.iter().rposition(|&p| p == "src")?;
@@ -440,33 +471,44 @@ fn find_matching_candidate_source<'a>(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustAssertionMacroKind {
+    BoolAssert,
+    EqualityAssert,
+}
+
 /// Verifies that the exact `(line_num, col_num)` site in the candidate Rust source invokes
 /// a genuine Rust assertion macro (`assert!`, `assert_eq!`, `assert_ne!`, `debug_assert*!`),
 /// rejecting forged `panic!("assertion failed: ...")` or `.expect("assertion failed: ...")`.
-fn source_site_is_rust_assertion_macro(source: &str, line_num: usize, col_num: usize) -> bool {
-    let Some(raw_line) = source.lines().nth(line_num.saturating_sub(1)) else {
-        return false;
-    };
+fn source_site_assertion_macro_kind(
+    source: &str,
+    line_num: usize,
+    col_num: usize,
+) -> Option<RustAssertionMacroKind> {
+    let raw_line = source.lines().nth(line_num.saturating_sub(1))?;
     let rest: String = raw_line.chars().skip(col_num.saturating_sub(1)).collect();
     let trimmed = rest.trim_start();
     let without_ns = trimmed
         .strip_prefix("std::")
         .or_else(|| trimmed.strip_prefix("core::"))
         .unwrap_or(trimmed);
-    const ASSERTION_MACROS: &[&str] = &[
-        "assert_eq!",
-        "assert_ne!",
-        "assert!",
-        "debug_assert_eq!",
-        "debug_assert_ne!",
-        "debug_assert!",
+    const MACROS: &[(&str, RustAssertionMacroKind)] = &[
+        ("assert_eq!", RustAssertionMacroKind::EqualityAssert),
+        ("assert_ne!", RustAssertionMacroKind::EqualityAssert),
+        ("debug_assert_eq!", RustAssertionMacroKind::EqualityAssert),
+        ("debug_assert_ne!", RustAssertionMacroKind::EqualityAssert),
+        ("assert!", RustAssertionMacroKind::BoolAssert),
+        ("debug_assert!", RustAssertionMacroKind::BoolAssert),
     ];
-    ASSERTION_MACROS.iter().any(|mac| {
-        without_ns.strip_prefix(mac).is_some_and(|after| {
+    for &(mac, kind) in MACROS {
+        if let Some(after) = without_ns.strip_prefix(mac) {
             let after_ws = after.trim_start();
-            after_ws.starts_with('(') || after_ws.starts_with('[') || after_ws.starts_with('{')
-        })
-    })
+            if after_ws.starts_with('(') || after_ws.starts_with('[') || after_ws.starts_with('{') {
+                return Some(kind);
+            }
+        }
+    }
+    None
 }
 
 /// Checks whether a libtest failure stdout block represents a genuine Rust assertion failure
@@ -474,36 +516,38 @@ fn source_site_is_rust_assertion_macro(source: &str, line_num: usize, col_num: u
 /// inside a declared candidate file.
 ///
 /// Safety invariants:
-/// - Captured user `println!` stdout BEFORE the final `thread '<test_name>' ... panicked at <file>:<line>:<col>:`
-///   header is completely ignored.
-/// - The panic site `(file, line, col)` MUST resolve to a declared candidate file AND the exact
-///   source location MUST invoke a Rust assertion macro (`assert!`, `assert_eq!`, `assert_ne!`,
-///   `debug_assert*!`), preventing `panic!("assertion failed: forged")` from spoofing kills.
-/// - Only the first non-empty panic payload line immediately following that final panic header
-///   is inspected.
+/// - Requires **exactly one** matching `thread '<test_name>' ... panicked at <file>:<line>:<col>:`
+///   header in the failure block so neither captured `println!` output nor an embedded fake header
+///   inside a `panic!(...)` message can forge assertion attribution.
+/// - The unique panic site `(file, line, col)` MUST resolve to a declared candidate file AND the
+///   exact source location MUST invoke a Rust assertion macro (`assert!`, `assert_eq!`,
+///   `assert_ne!`, `debug_assert*!`), preventing `panic!("assertion failed: forged")` from
+///   spoofing kills while supporting custom messages on `assert!(cond, "...")`.
 fn is_rust_assertion_failure_block(
     test_name: &str,
     block: &str,
     cand_sources: &[(String, String)],
 ) -> bool {
     let lines: Vec<&str> = block.lines().collect();
-    let mut last_header: Option<(usize, &str, usize, usize)> = None;
+    let mut matching_headers: Vec<(usize, &str, usize, usize)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         if let Some((thread_name, panic_file, line_num, col_num)) = parse_panic_header_line(line)
             && thread_name == test_name
         {
-            last_header = Some((idx, panic_file, line_num, col_num));
+            matching_headers.push((idx, panic_file, line_num, col_num));
         }
     }
-    let Some((header_idx, panic_file, line_num, col_num)) = last_header else {
+    // Fail closed if zero or multiple matching headers appear (ambiguous / spoofed stdout or payload).
+    if matching_headers.len() != 1 {
         return false;
-    };
+    }
+    let (header_idx, panic_file, line_num, col_num) = matching_headers[0];
     let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources) else {
         return false;
     };
-    if !source_site_is_rust_assertion_macro(cand_source, line_num, col_num) {
+    let Some(macro_kind) = source_site_assertion_macro_kind(cand_source, line_num, col_num) else {
         return false;
-    }
+    };
 
     let first_payload_line = lines[header_idx + 1..]
         .iter()
@@ -530,11 +574,18 @@ fn is_rust_assertion_failure_block(
         return false;
     }
 
-    payload.starts_with("assertion `left == right` failed")
-        || payload.starts_with("assertion `left != right` failed")
-        || payload.starts_with("assertion failed:")
-        || payload.starts_with("assertion left == right failed")
-        || payload.starts_with("assertion left != right failed")
+    match macro_kind {
+        RustAssertionMacroKind::EqualityAssert => {
+            payload.starts_with("assertion `left == right` failed")
+                || payload.starts_with("assertion `left != right` failed")
+                || payload.starts_with("assertion left == right failed")
+                || payload.starts_with("assertion left != right failed")
+        }
+        // `assert!(cond, "custom message")` emits only the custom message without `assertion failed:`;
+        // exact `(file, line, col)` macro provenance + unique panic header + crash-marker exclusion
+        // already guarantee this panic came directly from the candidate's `assert!` site.
+        RustAssertionMacroKind::BoolAssert => !payload.is_empty(),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1096,6 +1147,20 @@ mod nested {
             &cands,
         ));
 
+        // 1c. Genuine `assert!(cond, "custom message")` at line 3 col 5 -> MUST return true!
+        assert!(is_rust_assertion_failure_block(
+            "custom_msg",
+            "thread 'custom_msg' panicked at tests/regression.rs:3:5:\nclamp returned a negative value\n",
+            &cands,
+        ));
+
+        // 1d. Embedded fake header INSIDE a panic payload pointing at line 3 col 5 (`assert!`) -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "embedded_spoof",
+            "thread 'embedded_spoof' panicked at tests/regression.rs:4:5:\nfake\nthread 'embedded_spoof' panicked at tests/regression.rs:3:5:\nassertion failed: forged\n",
+            &cands,
+        ));
+
         // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
         assert!(!is_rust_assertion_failure_block(
             "spoofed",
@@ -1184,6 +1249,21 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "     Running unittests src/main.rs (a)\n",
             1
         ));
+        // Verify nested Cargo integration targets (`tests/candidates/main.rs` and submodules)
+        assert_eq!(
+            target_and_file_module_prefix("tests/candidates/main.rs"),
+            Some((
+                CargoTargetKind::Integration("candidates".to_string()),
+                Vec::new()
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("tests/candidates/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("candidates".to_string()),
+                vec!["regression".to_string()]
+            ))
+        );
     }
 
     #[tokio::test]

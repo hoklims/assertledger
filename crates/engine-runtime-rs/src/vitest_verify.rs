@@ -142,36 +142,145 @@ fn stderr_indicates_unhandled_error(stderr: &str) -> bool {
         || stderr.contains("Unhandled Errors")
 }
 
-/// Fail-closed check that every failure message in a Vitest `assertionResult` comes from
-/// a genuine Vitest/Chai/Node assertion rather than an unhandled runtime error/crash.
-fn is_vitest_assertion_failure(failure_messages: &[String]) -> bool {
+/// Extracts the top user-code stack frame `(file_path, line_1based)` from a Vitest / Node
+/// failure message stack trace (skipping `node:internal/...` and `node_modules/...` frames).
+fn extract_top_user_stack_frame(msg: &str) -> Option<(String, usize)> {
+    for raw_line in msg.lines().skip(1) {
+        let trimmed = raw_line.trim();
+        let Some(after_at) = trimmed.strip_prefix("at ") else {
+            continue;
+        };
+        // Strip optional `fnName (` ... `)` wrapper
+        let loc = if let Some(open) = after_at.rfind('(')
+            && let Some(close) = after_at.rfind(')')
+            && close > open
+        {
+            &after_at[open + 1..close]
+        } else {
+            after_at
+        };
+        let loc = loc.strip_prefix("file:///").unwrap_or(loc);
+        let loc = loc.strip_prefix("file://").unwrap_or(loc);
+        if loc.starts_with("node:")
+            || loc.contains("node_modules/")
+            || loc.contains("node_modules\\")
+        {
+            continue;
+        }
+        // Parse trailing `:<line>:<col>`
+        let (before_col, col_str) = loc.rsplit_once(':')?;
+        let (file_part, line_str) = before_col.rsplit_once(':')?;
+        if file_part.is_empty() || !col_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(line_num) = line_str.parse::<usize>() else {
+            continue;
+        };
+        if line_num == 0 {
+            continue;
+        }
+        return Some((file_part.to_string(), line_num));
+    }
+    None
+}
+
+fn vitest_source_line_is_assertion_call(source: &str, line_num: usize) -> bool {
+    let Some(raw_line) = source.lines().nth(line_num.saturating_sub(1)) else {
+        return false;
+    };
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("throw ")
+        || trimmed.contains("new Error")
+        || trimmed.contains(".name =")
+        || trimmed.contains(".name=")
+    {
+        return false;
+    }
+    trimmed.contains("expect(")
+        || trimmed.contains("expect.")
+        || trimmed.contains("expectTypeOf(")
+        || trimmed.contains("assert.")
+        || trimmed.contains("assert(")
+        || trimmed.contains("assertSame(")
+}
+
+/// Fail-closed check that every failure message in a Vitest `assertionResult` was thrown
+/// as a genuine Vitest/Chai/Node assertion error (`AssertionError` / `ERR_ASSERTION` /
+/// `ChaiAssertionError`) originating from an actual assertion call site inside a declared
+/// candidate file.
+///
+/// Safety invariants:
+/// - Inspects the thrown error header line (not compared diff values, so asserting on strings
+///   like `'TypeError: ...'` still works).
+/// - Requires a top user-code stack frame pointing to a declared candidate file (rejecting
+///   `node:assert` failures thrown inside production code).
+/// - Requires the candidate source line at that stack frame to invoke an assertion API
+///   (`expect(...)`, `assert.*`, `assert(...)`), rejecting forged `err.name = "AssertionError"; throw err;`.
+fn is_vitest_assertion_failure(
+    failure_messages: &[String],
+    cand_sources: &[(String, String)],
+    workspace: &Path,
+) -> bool {
     if failure_messages.is_empty() {
         return false;
     }
-    let crash_markers = [
+    let crash_prefixes = [
         "TypeError:",
         "ReferenceError:",
         "RangeError:",
         "SyntaxError:",
         "URIError:",
         "EvalError:",
+        "Error:",
         "Unhandled Error",
         "Test timed out",
     ];
     for msg in failure_messages {
-        let first_lines: String = msg.lines().take(4).collect::<Vec<_>>().join("\n");
-        let first_line = msg.lines().next().unwrap_or("").trim();
-        if crash_markers.iter().any(|m| first_lines.contains(m)) {
+        let Some(first_line) = msg.lines().map(str::trim).find(|l| !l.is_empty()) else {
+            return false;
+        };
+        if crash_prefixes.iter().any(|p| first_line.starts_with(p)) {
             return false;
         }
-        // Generic `Error:` (e.g. `throw new Error("expected ...")`) is a runtime crash, not an assertion.
-        if first_line.starts_with("Error:") {
-            return false;
-        }
-        let is_assertion = first_lines.contains("AssertionError")
-            || first_lines.contains("ERR_ASSERTION")
-            || first_lines.contains("ChaiAssertionError");
+        let is_assertion = first_line.starts_with("AssertionError")
+            || first_line.starts_with("ChaiAssertionError")
+            || first_line.contains("AssertionError [ERR_ASSERTION]");
         if !is_assertion {
+            return false;
+        }
+        // Require stack-frame + candidate-source-site provenance (fail closed when absent).
+        let Some((frame_file, line_num)) = extract_top_user_stack_frame(msg) else {
+            return false;
+        };
+        let frame_key =
+            normalize_path_key(Path::new(&frame_file), workspace).unwrap_or_else(|| {
+                let clean = frame_file.replace('\\', "/");
+                let clean = clean.trim_start_matches("./");
+                if cfg!(windows) {
+                    clean.to_ascii_lowercase()
+                } else {
+                    clean.to_string()
+                }
+            });
+        let matched_source = cand_sources.iter().find_map(|(rel, content)| {
+            let clean = rel.replace('\\', "/");
+            let clean = clean.trim_start_matches("./");
+            let rel_key = if cfg!(windows) {
+                clean.to_ascii_lowercase()
+            } else {
+                clean.to_string()
+            };
+            if frame_key == rel_key {
+                Some(content.as_str())
+            } else {
+                None
+            }
+        });
+        let Some(cand_src) = matched_source else {
+            return false;
+        };
+        if !vitest_source_line_is_assertion_call(cand_src, line_num) {
             return false;
         }
     }
@@ -183,7 +292,7 @@ pub async fn execute_vitest_observation(
     adapter_exec: &str,
     base_test_files: &[String],
     config_path: Option<&str>,
-    cand_rel_paths: &[String],
+    cand_files: &[Value],
     has_candidate: bool,
     repo_root: &Path,
     workspace: &Path,
@@ -192,8 +301,17 @@ pub async fn execute_vitest_observation(
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> Result<VitestVerifyOutcome, String> {
+    let cand_sources: Vec<(String, String)> = cand_files
+        .iter()
+        .filter_map(|f| {
+            let p = f.get("path").and_then(Value::as_str)?;
+            let c = f.get("content").and_then(Value::as_str)?;
+            Some((p.to_string(), c.to_string()))
+        })
+        .collect();
+    let cand_rel_paths: Vec<String> = cand_sources.iter().map(|(p, _)| p.clone()).collect();
     let mut test_files: Vec<String> = base_test_files.to_vec();
-    for p in cand_rel_paths {
+    for p in &cand_rel_paths {
         if !test_files.contains(p) {
             test_files.push(p.clone());
         }
@@ -390,7 +508,7 @@ pub async fn execute_vitest_observation(
     classify_vitest_report(
         &report,
         meta_unhandled_count,
-        cand_rel_paths,
+        &cand_sources,
         has_candidate,
         &canonical_workspace,
         &proc_res,
@@ -400,7 +518,7 @@ pub async fn execute_vitest_observation(
 fn classify_vitest_report(
     report: &Value,
     reporter_unhandled_errors: u64,
-    cand_rel_paths: &[String],
+    cand_sources: &[(String, String)],
     has_candidate: bool,
     workspace: &Path,
     proc_res: &ProcessResult,
@@ -431,9 +549,9 @@ fn classify_vitest_report(
             .is_some_and(|arr| !arr.is_empty())
         || stderr_indicates_unhandled_error(&proc_res.stderr.text);
 
-    let cand_keys: HashSet<String> = cand_rel_paths
+    let cand_keys: HashSet<String> = cand_sources
         .iter()
-        .map(|p| {
+        .map(|(p, _)| {
             let clean = p.replace('\\', "/");
             let clean = clean.trim_start_matches("./");
             if cfg!(windows) {
@@ -525,7 +643,7 @@ fn classify_vitest_report(
                     .unwrap_or_default();
                 if is_cand {
                     candidate_failure_count += 1;
-                    if is_vitest_assertion_failure(&messages) {
+                    if is_vitest_assertion_failure(&messages, cand_sources, workspace) {
                         candidate_owned_failures += 1;
                     }
                 } else {
@@ -637,8 +755,15 @@ mod tests {
     #[test]
     fn vitest_classifier_attributes_assertions_and_rejects_crashes_hooks_and_unhandled_errors() {
         let ws = Path::new("/repo/ws");
+        let cand_src = concat!(
+            "import { test, expect } from 'vitest';\n",
+            "test('reg', () => expect(-1).toBe(5));\n",
+            "test('spoof', () => { const e = new Error('boom'); e.name = 'AssertionError'; throw e; });\n",
+            "test('diff', () => assert.equal('TypeError: backend unavailable', 'success'));\n",
+        );
+        let cands = vec![("tests/regression.test.ts".to_string(), cand_src.to_string())];
 
-        // 1. Genuine Vitest assertion failure in candidate -> ASSERTION_FAILURE (attributed)
+        // 1. Genuine Vitest assertion failure in candidate with candidate stack frame -> ASSERTION_FAILURE (attributed)
         let assertion_report = json!({
             "success": false,
             "numTotalTests": 2,
@@ -657,24 +782,67 @@ mod tests {
                     "message": "",
                     "assertionResults": [{
                         "status": "failed",
-                        "failureMessages": ["AssertionError: expected -1 to be 5 // Object.is equality"]
+                        "failureMessages": ["AssertionError: expected -1 to be 5 // Object.is equality\n    at /repo/ws/tests/regression.test.ts:2:28"]
                     }]
                 }
             ]
         });
-        let res = classify_vitest_report(
-            &assertion_report,
-            0,
-            &["tests/regression.test.ts".to_string()],
-            true,
-            ws,
-            &dummy_proc(1),
-        )
-        .unwrap();
+        let res =
+            classify_vitest_report(&assertion_report, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
         assert_eq!(res.outcome, "ASSERTION_FAILURE");
         assert!(res.attributed);
         assert_eq!(res.tests_discovered, 2);
         assert_eq!(res.candidate_tests_discovered, 1);
+
+        // 1b. Forged `error.name = "AssertionError"; throw error` -> MUST be PROCESS_CRASH (unattributed)
+        let spoof_name_report = json!({
+            "success": false,
+            "testResults": [
+                {
+                    "name": "/repo/ws/tests/base.test.ts",
+                    "status": "passed",
+                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+                },
+                {
+                    "name": "/repo/ws/tests/regression.test.ts",
+                    "status": "failed",
+                    "assertionResults": [{
+                        "status": "failed",
+                        "failureMessages": ["AssertionError: boom\n    at /repo/ws/tests/regression.test.ts:3:31"]
+                    }]
+                }
+            ]
+        });
+        let spoof_name_res =
+            classify_vitest_report(&spoof_name_report, 0, &cands, true, ws, &dummy_proc(1))
+                .unwrap();
+        assert_eq!(spoof_name_res.outcome, "PROCESS_CRASH");
+        assert!(!spoof_name_res.attributed);
+
+        // 1c. Assertion thrown inside production code (`src/calc.ts`), NOT in candidate file -> PROCESS_CRASH
+        let prod_assert_report = json!({
+            "success": false,
+            "testResults": [
+                {
+                    "name": "/repo/ws/tests/base.test.ts",
+                    "status": "passed",
+                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+                },
+                {
+                    "name": "/repo/ws/tests/regression.test.ts",
+                    "status": "failed",
+                    "assertionResults": [{
+                        "status": "failed",
+                        "failureMessages": ["AssertionError [ERR_ASSERTION]: internal\n    at /repo/ws/src/calc.ts:10:5"]
+                    }]
+                }
+            ]
+        });
+        let prod_assert_res =
+            classify_vitest_report(&prod_assert_report, 0, &cands, true, ws, &dummy_proc(1))
+                .unwrap();
+        assert_eq!(prod_assert_res.outcome, "PROCESS_CRASH");
+        assert!(!prod_assert_res.attributed);
 
         // 2. Runtime TypeError crash in candidate -> PROCESS_CRASH (unattributed)
         let crash_report = json!({
@@ -695,15 +863,8 @@ mod tests {
                 }
             ]
         });
-        let crash_res = classify_vitest_report(
-            &crash_report,
-            0,
-            &["tests/regression.test.ts".to_string()],
-            true,
-            ws,
-            &dummy_proc(1),
-        )
-        .unwrap();
+        let crash_res =
+            classify_vitest_report(&crash_report, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
         assert_eq!(crash_res.outcome, "PROCESS_CRASH");
         assert!(!crash_res.attributed);
 
@@ -724,43 +885,22 @@ mod tests {
                 }
             ]
         });
-        let compile_res = classify_vitest_report(
-            &compile_report,
-            0,
-            &["tests/regression.test.ts".to_string()],
-            true,
-            ws,
-            &dummy_proc(1),
-        )
-        .unwrap();
+        let compile_res =
+            classify_vitest_report(&compile_report, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
         assert_eq!(compile_res.outcome, "COMPILE_FAILURE");
         assert!(!compile_res.attributed);
 
         // 4. Runner-level unhandled error captured by controlled reporter hook -> COLLECTION_FAILURE
-        let unhandled_res = classify_vitest_report(
-            &assertion_report,
-            1,
-            &["tests/regression.test.ts".to_string()],
-            true,
-            ws,
-            &dummy_proc(1),
-        )
-        .unwrap();
+        let unhandled_res =
+            classify_vitest_report(&assertion_report, 1, &cands, true, ws, &dummy_proc(1)).unwrap();
         assert_eq!(unhandled_res.outcome, "COLLECTION_FAILURE");
         assert!(!unhandled_res.attributed);
 
         // 5. Suite-level `afterAll` hook failure alongside populated assertionResults -> COLLECTION_FAILURE
         let mut hook_fail = assertion_report.clone();
         hook_fail["testResults"][1]["message"] = json!("Error: afterAll teardown failed");
-        let hook_res = classify_vitest_report(
-            &hook_fail,
-            0,
-            &["tests/regression.test.ts".to_string()],
-            true,
-            ws,
-            &dummy_proc(1),
-        )
-        .unwrap();
+        let hook_res =
+            classify_vitest_report(&hook_fail, 0, &cands, true, ws, &dummy_proc(1)).unwrap();
         assert_eq!(hook_res.outcome, "COLLECTION_FAILURE");
         assert!(!hook_res.attributed);
 
@@ -778,22 +918,49 @@ mod tests {
                     "status": "failed",
                     "assertionResults": [{
                         "status": "failed",
-                        "failureMessages": ["Error: expected something to work"]
+                        "failureMessages": ["Error: expected something to work\n    at /repo/ws/tests/regression.test.ts:3:20"]
                     }]
                 }
             ]
         });
-        let generic_res = classify_vitest_report(
-            &generic_error_report,
+        let generic_res =
+            classify_vitest_report(&generic_error_report, 0, &cands, true, ws, &dummy_proc(1))
+                .unwrap();
+        assert_eq!(generic_res.outcome, "PROCESS_CRASH");
+        assert!(!generic_res.attributed);
+
+        // 7. Genuine AssertionError whose compared diff values contain `'TypeError: ...'` MUST be attributed!
+        let diff_with_typeerror_value = json!({
+            "success": false,
+            "testResults": [
+                {
+                    "name": "/repo/ws/tests/base.test.ts",
+                    "status": "passed",
+                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+                },
+                {
+                    "name": "/repo/ws/tests/regression.test.ts",
+                    "status": "failed",
+                    "assertionResults": [{
+                        "status": "failed",
+                        "failureMessages": [
+                            "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n+ actual - expected\n\n+ 'TypeError: backend unavailable'\n- 'success'\n    at /repo/ws/tests/regression.test.ts:4:25"
+                        ]
+                    }]
+                }
+            ]
+        });
+        let diff_res = classify_vitest_report(
+            &diff_with_typeerror_value,
             0,
-            &["tests/regression.test.ts".to_string()],
+            &cands,
             true,
             ws,
             &dummy_proc(1),
         )
         .unwrap();
-        assert_eq!(generic_res.outcome, "PROCESS_CRASH");
-        assert!(!generic_res.attributed);
+        assert_eq!(diff_res.outcome, "ASSERTION_FAILURE");
+        assert!(diff_res.attributed);
     }
 
     #[tokio::test]
@@ -853,7 +1020,7 @@ for (const f of files) {
         name: full,
         status: "failed",
         message: "",
-        assertionResults: [{ status: "failed", failureMessages: ["AssertionError: expected -7 to be 0 // Object.is equality"] }]
+        assertionResults: [{ status: "failed", failureMessages: [`AssertionError: expected -7 to be 0 // Object.is equality\n    at ${full}:2:25`] }]
       });
     }
   } else {

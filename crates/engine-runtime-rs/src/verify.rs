@@ -1362,7 +1362,7 @@ async fn execute_single_observation(
             adapter_exec,
             base_test_files,
             vitest_config,
-            &cand_rel_paths,
+            cand_files,
             has_candidate,
             repo_root,
             workspace,
