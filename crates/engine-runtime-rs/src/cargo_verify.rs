@@ -148,6 +148,7 @@ fn strip_comments_and_strings_for_braces(line: &str, in_block_comment: &mut bool
         if *in_block_comment {
             if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
                 *in_block_comment = false;
+                out.push(' ');
                 i += 2;
             } else {
                 i += 1;
@@ -463,7 +464,7 @@ fn find_matching_candidate_source<'a>(
         } else {
             norm_cand.to_string()
         };
-        if panic_cmp == cand_cmp || cand_cmp.ends_with(&format!("/{panic_cmp}")) {
+        if panic_cmp == cand_cmp {
             Some(content.as_str())
         } else {
             None
@@ -488,9 +489,10 @@ fn source_site_assertion_macro_kind(
     let raw_line = source.lines().nth(line_num.saturating_sub(1))?;
     let rest: String = raw_line.chars().skip(col_num.saturating_sub(1)).collect();
     let trimmed = rest.trim_start();
-    let without_ns = trimmed
+    let without_leading_colons = trimmed.strip_prefix("::").unwrap_or(trimmed);
+    let without_ns = without_leading_colons
         .strip_prefix("std::")
-        .or_else(|| trimmed.strip_prefix("core::"))
+        .or_else(|| without_leading_colons.strip_prefix("core::"))
         .unwrap_or(trimmed);
     const MACROS: &[(&str, RustAssertionMacroKind)] = &[
         ("assert_eq!", RustAssertionMacroKind::EqualityAssert),
@@ -511,9 +513,193 @@ fn source_site_assertion_macro_kind(
     None
 }
 
+/// Lightweight lexical tokenizer for Rust source used by the macro-shadowing scanner.
+/// Properly skips line comments, nested `/* /* */ */` block comments, regular/byte strings,
+/// raw strings (`r#"..."#`, `br#"..."#`), and char literals, and separates Rust punctuation
+/// (`::`, `!`, `{`, `}`, `;`, `,`, etc.) from identifiers independently of whitespace.
+fn tokenize_rust_for_shadow_scan(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some(end_idx) = skip_rust_raw_string(bytes, i)
+        {
+            i = end_idx;
+            continue;
+        }
+        // Regular or byte/c string literal `"..."`, `b"..."`, `c"..."`
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            i += if b == b'"' { 1 } else { 2 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char or byte char literal `'x'`, `'\n'`, `b'x'`
+        if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+            let start = if b == b'b' { i + 1 } else { i };
+            if start + 2 < len && bytes[start + 1] != b'\\' && bytes[start + 2] == b'\'' {
+                i = start + 3;
+                continue;
+            }
+            if start + 3 < len && bytes[start + 1] == b'\\' {
+                // Skip escaped char literal like `'\n'`, `'\x7f'`, `'\u{1234}'`
+                let mut j = start + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' && j - start < 16 {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        // Raw identifier `r#ident`
+        if b == b'r'
+            && i + 2 < len
+            && bytes[i + 1] == b'#'
+            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+        {
+            i += 2;
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(source[start..i].to_string());
+            continue;
+        }
+        // Identifier
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(source[start..i].to_string());
+            continue;
+        }
+        // Path separator `::`
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            tokens.push("::".to_string());
+            i += 2;
+            continue;
+        }
+        // Any other single character / punctuation token (notably `!`, `{`, `}`, `;`, `,`, `(`, `)`)
+        let ch_len = source[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        tokens.push(source[i..i + ch_len].to_string());
+        i += ch_len;
+    }
+
+    tokens
+}
+
+fn skip_rust_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes[i] == b'b' || bytes[i] == b'c' {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'r' {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && i + 1 + matched < bytes.len()
+                && bytes[i + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn use_item_shadows_reserved(
+    prefix_stack: &[Vec<&str>],
+    current_segs: &[&str],
+    alias: Option<&str>,
+    reserved: &[&str],
+) -> bool {
+    let mut full: Vec<&str> = Vec::new();
+    for p in prefix_stack {
+        full.extend_from_slice(p);
+    }
+    full.extend_from_slice(current_segs);
+    let Some(&last) = full.last() else {
+        return false;
+    };
+    let imported_name = alias.unwrap_or(last);
+    if !reserved.contains(&imported_name) {
+        return false;
+    }
+    let root = full.first().copied();
+    let is_std_root = matches!(root, Some("std" | "core"));
+    // Allow `use std::assert;` or `use core::assert_eq as assert_eq;`,
+    // but reject `use custom::assert;` and `use std::panic as assert;`.
+    let allowed = is_std_root && alias.is_none_or(|a| a == last);
+    !allowed
+}
+
 /// Checks whether a Rust source file defines or imports a shadowing macro/symbol named
 /// `assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, or `debug_assert_ne`
-/// (excluding explicit `std::` / `core::` imports).
+/// (excluding explicit non-aliased `std::` / `core::` imports).
 fn source_shadows_rust_assertion_macro(source: &str) -> bool {
     const RESERVED: &[&str] = &[
         "assert",
@@ -523,29 +709,12 @@ fn source_shadows_rust_assertion_macro(source: &str) -> bool {
         "debug_assert_eq",
         "debug_assert_ne",
     ];
-    let mut in_block_comment = false;
-    let mut cleaned = String::with_capacity(source.len());
-    for line in source.lines() {
-        cleaned.push_str(&strip_comments_and_strings_for_braces(
-            line,
-            &mut in_block_comment,
-        ));
-        cleaned.push('\n');
-    }
-    // Tokenize on whitespace and punctuation while keeping `::` and `!` intact for simple matching.
-    let tokens: Vec<&str> = cleaned
-        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ';' | ','))
-        .filter(|t| !t.is_empty())
-        .collect();
-    for i in 0..tokens.len() {
+    let raw_tokens = tokenize_rust_for_shadow_scan(source);
+    let tokens: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
         let tok = tokens[i];
-        // `macro_rules! assert` or `macro assert`
-        if (tok == "macro_rules!" || tok == "macro")
-            && let Some(next) = tokens.get(i + 1)
-            && RESERVED.contains(next)
-        {
-            return true;
-        }
+        // `macro_rules! assert` / `macro_rules!assert` / `macro_rules ! assert`
         if tok == "macro_rules"
             && tokens.get(i + 1) == Some(&"!")
             && let Some(next) = tokens.get(i + 2)
@@ -553,27 +722,85 @@ fn source_shadows_rust_assertion_macro(source: &str) -> bool {
         {
             return true;
         }
-        // `use something as assert`
+        // Rust 2.0 `macro assert(...)` / `macro assert{...}`
+        if tok == "macro"
+            && let Some(next) = tokens.get(i + 1)
+            && RESERVED.contains(next)
+        {
+            return true;
+        }
+        // Full `use ...;` tree scan (handles `use foo::assert;`, `use foo::{bar, assert};`,
+        // `use foo::{bar as assert};`, `use std::panic as assert;`).
+        if tok == "use" {
+            let mut j = i + 1;
+            let mut prefix_stack: Vec<Vec<&str>> = Vec::new();
+            let mut current_segs: Vec<&str> = Vec::new();
+            let mut alias: Option<&str> = None;
+            let mut expect_alias = false;
+            while j < tokens.len() {
+                let t = tokens[j];
+                match t {
+                    "::" => {}
+                    "as" => {
+                        expect_alias = true;
+                    }
+                    "{" => {
+                        prefix_stack.push(std::mem::take(&mut current_segs));
+                        alias = None;
+                        expect_alias = false;
+                    }
+                    "," => {
+                        if use_item_shadows_reserved(&prefix_stack, &current_segs, alias, RESERVED)
+                        {
+                            return true;
+                        }
+                        current_segs.clear();
+                        alias = None;
+                        expect_alias = false;
+                    }
+                    "}" => {
+                        if use_item_shadows_reserved(&prefix_stack, &current_segs, alias, RESERVED)
+                        {
+                            return true;
+                        }
+                        current_segs.clear();
+                        alias = None;
+                        expect_alias = false;
+                        prefix_stack.pop();
+                    }
+                    ";" => {
+                        if use_item_shadows_reserved(&prefix_stack, &current_segs, alias, RESERVED)
+                        {
+                            return true;
+                        }
+                        break;
+                    }
+                    other => {
+                        if expect_alias {
+                            alias = Some(other);
+                            expect_alias = false;
+                        } else if other
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        {
+                            current_segs.push(other);
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        // Any stray `as <RESERVED>` outside a `use` tree (e.g. `extern crate foo as assert;`)
         if tok == "as"
             && let Some(next) = tokens.get(i + 1)
             && RESERVED.contains(next)
         {
-            // Allow `use std::assert as assert` / `use core::assert as assert` only.
-            let prev = tokens.get(i.saturating_sub(1)).copied().unwrap_or("");
-            if !prev.starts_with("std::") && !prev.starts_with("core::") {
-                return true;
-            }
-        }
-        // `use custom::assert;` (importing non-std/non-core macro with a reserved name)
-        if tok == "use"
-            && let Some(path) = tokens.get(i + 1)
-            && !path.starts_with("std::")
-            && !path.starts_with("core::")
-            && let Some(last) = path.rsplit("::").next()
-            && RESERVED.contains(&last)
-        {
             return true;
         }
+        i += 1;
     }
     false
 }
@@ -870,9 +1097,16 @@ pub async fn execute_cargo_test_observation(
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
 
-    // Pre-extract candidate target groups and qualified test names so Pass 1 can
-    // explicitly `--skip` candidate tests (e.g. `baseline_regression` when base filter is `baseline`).
-    let mut target_groups: BTreeMap<CargoTargetKind, Vec<String>> = BTreeMap::new();
+    #[derive(Default)]
+    struct CandidateTargetGroup {
+        exact_names: Vec<String>,
+        sources: Vec<(String, String)>,
+    }
+
+    // Pre-extract candidate target groups (with each target's own candidate source files) and
+    // qualified test names so Pass 1 can explicitly `--skip` candidate tests and Pass 2 matches
+    // panic locations strictly against the executed target's canonical source files.
+    let mut target_groups: BTreeMap<CargoTargetKind, CandidateTargetGroup> = BTreeMap::new();
     let mut cand_sources: Vec<(String, String)> = Vec::new();
     let mut cand_skip_names: Vec<String> = Vec::new();
     if has_candidate {
@@ -895,11 +1129,14 @@ pub async fn execute_cargo_test_observation(
                 target_kind = CargoTargetKind::Bin(bin_name);
             }
             let qualified = extract_rust_qualified_tests(&file_prefix, content);
-            let entry = target_groups.entry(target_kind).or_default();
+            let group = target_groups.entry(target_kind).or_default();
+            group
+                .sources
+                .push((rel_path.to_string(), content.to_string()));
             for qname in qualified {
                 if !base_test_set.contains(qname.as_str()) {
-                    if !entry.contains(&qname) {
-                        entry.push(qname.clone());
+                    if !group.exact_names.contains(&qname) {
+                        group.exact_names.push(qname.clone());
                     }
                     // Skip candidate tests in Pass 1 whenever `--skip <qname>` cannot suppress any base filter.
                     if !cfg.base_tests.iter().any(|b| b.contains(&qname))
@@ -1047,7 +1284,14 @@ pub async fn execute_cargo_test_observation(
     if has_candidate {
         let macro_shadowed =
             workspace_shadows_rust_assertion_macro(&canonical_workspace, &cand_sources);
-        for (target_kind, mut exact_names) in target_groups {
+        for (
+            target_kind,
+            CandidateTargetGroup {
+                mut exact_names,
+                sources: target_sources,
+            },
+        ) in target_groups
+        {
             exact_names.sort();
             exact_names.dedup();
             if exact_names.is_empty() {
@@ -1190,7 +1434,7 @@ pub async fn execute_cargo_test_observation(
                         && is_rust_assertion_failure_block(
                             name,
                             block,
-                            &cand_sources,
+                            &target_sources,
                             macro_shadowed,
                         )
                     {
@@ -1464,6 +1708,41 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 vec!["regression".to_string()]
             ))
         );
+
+        // Verify whitespace-independent Rust macro-shadowing detection (including `macro_rules!/**/assert`)
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules!assert { ($($t:tt)*) => { panic!(\"backend unavailable\") }; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules!/**/assert { ($($t:tt)*) => { panic!(\"backend unavailable\") }; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules/*c*/!/*c*/assert_eq{($a:expr,$b:expr)=>{panic!(\"boom\")};}"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "/* outer /* inner */ still comment */ macro_rules!assert{()=>{};}"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "use custom_macros::{helper, assert};"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "use std::panic as assert;"
+        ));
+        assert!(!source_shadows_rust_assertion_macro(
+            "use std::{assert, assert_eq};\nlet s = r#\"macro_rules!assert {}\"#;\n"
+        ));
+
+        // Decoy `tests/src/lib.rs` with `assert!` at line 3 col 5 MUST NOT match production panic `src/lib.rs:3:5`!
+        let decoy_cands = vec![(
+            "tests/src/lib.rs".to_string(),
+            "\n\n    assert!(false);\n".to_string(),
+        )];
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at src/lib.rs:3:5:\nbackend unavailable\n",
+            &decoy_cands,
+            false,
+        ));
     }
 
     #[tokio::test]

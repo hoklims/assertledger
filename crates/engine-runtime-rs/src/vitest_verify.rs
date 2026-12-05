@@ -7,12 +7,15 @@
 //!   inspects Vitest's structured `TestError` objects directly (in both `onFinished(files, errors)`
 //!   for Vitest v1-v3 and `onTestRunEnd(testModules, unhandledErrors)` for Vitest v3-v4):
 //!   1. Captures runner-level `unhandledErrors` (which Vitest's built-in JSON reporter drops).
-//!   2. Authenticates every failed test's structured assertion error metadata (`name === "AssertionError"`
-//!      AND real Chai/Vitest/Node assertion fields: `code === "ERR_ASSERTION"` OR `showDiff` /
-//!      `actual`+`expected` / `operator`), rejecting renamed plain `Error` / `TypeError` crashes.
-//!   3. Extracts the top user-code stack frame strictly from Vitest's runner-parsed `err.stacks`
-//!      array (NEVER by regex-scanning `error.message`), preventing message-injected fake frames
-//!      and rejecting `node:assert` failures thrown inside production code.
+//!   2. Records descriptive structured `TestError` metadata (`name === "AssertionError"` and
+//!      Chai/Vitest/Node assertion fields) as a secondary guard (NEVER sole authentication).
+//!   3. Extracts exact `(file, line, column)` top user-code stack frame coordinates strictly from
+//!      Vitest's runner-parsed `err.stacks` array (NEVER by regex-scanning `error.message`),
+//!      which Rust then independently authenticates against the declared candidate file's exact
+//!      source call site (`expect(...)` / `assert(...)` / `assert.<fn>(...)`) plus candidate and
+//!      workspace anti-shadowing checks — rejecting forged `Object.assign(new TypeError(...),
+//!      { name: "AssertionError", showDiff: false })` throws, production-code assertions, and
+//!      shadowed `expect`/`assert` bindings.
 //! - Inspects suite-level `message` errors unconditionally (even when `assertionResults` is
 //!   non-empty, e.g. failing `afterAll` hooks alongside an assertion failure) and fails closed.
 //! - Module load / transform / syntax failures map to `COMPILE_FAILURE` / `COLLECTION_FAILURE`
@@ -73,21 +76,25 @@ function recordFailedTest(byFile, filePath, errors) {
   const errList = Array.isArray(errors) ? errors : [];
   const allStructured =
     errList.length > 0 && errList.every((e) => isStructuredAssertionError(e));
-  const frameFiles = [];
+  const frameLocations = [];
   let allHaveFrames = errList.length > 0;
   for (const e of errList) {
     const frame = topUserFrameFromStacks(e);
-    if (!frame) {
+    if (!frame || frame.column <= 0) {
       allHaveFrames = false;
     } else {
-      frameFiles.push(frame.file);
+      frameLocations.push({
+        file: frame.file,
+        line: frame.line,
+        column: frame.column,
+      });
     }
   }
   if (!byFile[filePath]) byFile[filePath] = [];
   byFile[filePath].push({
     allStructuredAssertions: allStructured,
     allHaveUserFrames: allHaveFrames,
-    frameFiles,
+    frameLocations,
   });
 }
 
@@ -181,10 +188,17 @@ pub struct VitestVerifyOutcome {
 }
 
 #[derive(Debug, Clone)]
+struct ReporterFrameLocation {
+    file: String,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Debug, Clone)]
 struct ReporterFailedTest {
     all_structured_assertions: bool,
     all_have_user_frames: bool,
-    frame_files: Vec<String>,
+    frame_locations: Vec<ReporterFrameLocation>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -272,9 +286,824 @@ fn stderr_indicates_unhandled_error(stderr: &str) -> bool {
         || stderr.contains("Unhandled Errors")
 }
 
+const TRUSTED_JS_ASSERTION_MODULES: &[&str] = &[
+    "vitest",
+    "@vitest/expect",
+    "chai",
+    "node:assert",
+    "node:assert/strict",
+    "assert",
+    "assert/strict",
+];
+
+fn is_js_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || c == '$'
+}
+
+fn is_js_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Replaces JS/TS comments and string/template text with same-length ASCII spaces while
+/// preserving every `\n` so 1-based `(line, column)` offsets remain exact.
+fn strip_js_comments_and_strings_preserving_coords(source: &str) -> Vec<char> {
+    let chars: Vec<char> = source.chars().collect();
+    let len = chars.len();
+    let mut out = chars.clone();
+    let mut i = 0usize;
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+
+    while i < len {
+        let c = chars[i];
+        // Closing `}` of `${...}` inside a template literal resumes template text scanning.
+        if c == '}' && template_expr_depths.last().copied() == Some(0) {
+            template_expr_depths.pop();
+            i += 1;
+            // Continue scanning template literal interior
+            while i < len {
+                let tc = chars[i];
+                if tc == '\\' && i + 1 < len {
+                    out[i] = ' ';
+                    if chars[i + 1] != '\n' {
+                        out[i + 1] = ' ';
+                    }
+                    i += 2;
+                    continue;
+                }
+                if tc == '$' && i + 1 < len && chars[i + 1] == '{' {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    template_expr_depths.push(0);
+                    i += 2;
+                    break;
+                }
+                if tc == '`' {
+                    out[i] = ' ';
+                    i += 1;
+                    break;
+                }
+                if tc != '\n' {
+                    out[i] = ' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '{' && !template_expr_depths.is_empty() {
+            if let Some(top) = template_expr_depths.last_mut() {
+                *top += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '}' && !template_expr_depths.is_empty() {
+            if let Some(top) = template_expr_depths.last_mut() {
+                *top = top.saturating_sub(1);
+            }
+            i += 1;
+            continue;
+        }
+        // Line comment `// ...`
+        if c == '/' && i + 1 < len && chars[i + 1] == '/' {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                out[i] = ' ';
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while i < len {
+                if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    i += 2;
+                    break;
+                }
+                if chars[i] != '\n' {
+                    out[i] = ' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Single- or double-quoted string literal
+        if c == '\'' || c == '"' {
+            let quote = c;
+            out[i] = ' ';
+            i += 1;
+            while i < len {
+                let sc = chars[i];
+                if sc == '\\' && i + 1 < len {
+                    out[i] = ' ';
+                    if chars[i + 1] != '\n' {
+                        out[i + 1] = ' ';
+                    }
+                    i += 2;
+                    continue;
+                }
+                if sc == quote {
+                    out[i] = ' ';
+                    i += 1;
+                    break;
+                }
+                if sc != '\n' {
+                    out[i] = ' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Template literal `` `...` ``
+        if c == '`' {
+            out[i] = ' ';
+            i += 1;
+            while i < len {
+                let tc = chars[i];
+                if tc == '\\' && i + 1 < len {
+                    out[i] = ' ';
+                    if chars[i + 1] != '\n' {
+                        out[i + 1] = ' ';
+                    }
+                    i += 2;
+                    continue;
+                }
+                if tc == '$' && i + 1 < len && chars[i + 1] == '{' {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    template_expr_depths.push(0);
+                    i += 2;
+                    break;
+                }
+                if tc == '`' {
+                    out[i] = ' ';
+                    i += 1;
+                    break;
+                }
+                if tc != '\n' {
+                    out[i] = ' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn line_col_to_char_index(chars: &[char], line: usize, column: usize) -> Option<usize> {
+    if line == 0 || column == 0 {
+        return None;
+    }
+    let mut cur_line = 1usize;
+    let mut idx = 0usize;
+    while cur_line < line {
+        if idx >= chars.len() {
+            return None;
+        }
+        if chars[idx] == '\n' {
+            cur_line += 1;
+        }
+        idx += 1;
+    }
+    let target = idx + (column - 1);
+    if target >= chars.len() {
+        return None;
+    }
+    // Ensure column didn't overrun past the end of `line`.
+    if chars[idx..target].contains(&'\n') {
+        return None;
+    }
+    Some(target)
+}
+
+fn prev_non_ws_index(chars: &[char], mut idx: usize) -> Option<usize> {
+    while idx > 0 {
+        idx -= 1;
+        if !chars[idx].is_whitespace() {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn next_non_ws_index(chars: &[char], mut idx: usize) -> Option<usize> {
+    while idx < chars.len() {
+        if !chars[idx].is_whitespace() {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn read_ident_backward(chars: &[char], end_inclusive: usize) -> Option<(usize, String)> {
+    if !is_js_ident_continue(chars[end_inclusive]) {
+        return None;
+    }
+    let mut start = end_inclusive;
+    while start > 0 && is_js_ident_continue(chars[start - 1]) {
+        start -= 1;
+    }
+    if !is_js_ident_start(chars[start]) {
+        return None;
+    }
+    let ident: String = chars[start..=end_inclusive].iter().collect();
+    Some((start, ident))
+}
+
+/// Checks that the root `expect` or `assert` identifier at `root_start` is NOT preceded by
+/// `new`, `throw`, a declaration keyword, or an unrelated object property access (only bare
+/// `expect`/`assert` or `chai.expect`/`chai.assert` is accepted).
+fn root_assertion_receiver_is_clean(chars: &[char], root_start: usize) -> bool {
+    let Some(prev) = prev_non_ws_index(chars, root_start) else {
+        return true;
+    };
+    if chars[prev] == '.' {
+        let Some(obj_end) = prev_non_ws_index(chars, prev) else {
+            return false;
+        };
+        let Some((obj_start, obj_ident)) = read_ident_backward(chars, obj_end) else {
+            return false;
+        };
+        if obj_ident != "chai" {
+            return false;
+        }
+        return root_assertion_receiver_is_clean(chars, obj_start);
+    }
+    if let Some((_, prev_ident)) = read_ident_backward(chars, prev)
+        && matches!(
+            prev_ident.as_str(),
+            "new" | "function" | "class" | "const" | "let" | "var" | "throw"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+/// Independently verifies that the exact `(line, column)` throw site reported by Vitest's
+/// runner-parsed `err.stacks` inside a declared candidate file invokes a genuine assertion call
+/// (`expect(...).<matcher>(...)`, `expect.soft(...).<matcher>(...)`, `expect.fail(...)`,
+/// `assert(...)`, `assert.<method>(...)`, or `chai.expect`/`chai.assert`).
+///
+/// Rejects forged throws such as `throw Object.assign(new TypeError(...), { name: "AssertionError",
+/// showDiff: false })`, even on the same line after an unrelated `expect(...)` statement, as well
+/// as commented assertions and inline expressions that throw forged errors inside `expect(...)`.
+fn source_site_is_js_assertion_call(source: &str, line: usize, column: usize) -> bool {
+    const CHAIN_MODIFIERS: &[&str] = &[
+        "not", "resolves", "rejects", "to", "be", "been", "is", "that", "which", "and", "has",
+        "have", "with", "at", "of", "same", "but", "does", "still", "also", "deep", "nested",
+        "own", "ordered", "any", "all", "a", "an", "soft", "poll", "strict",
+    ];
+
+    let cleaned = strip_js_comments_and_strings_preserving_coords(source);
+    let Some(mut pos) = line_col_to_char_index(&cleaned, line, column) else {
+        return false;
+    };
+    // Allow column anchored on `.` directly preceding a matcher (e.g. `.toBe(...)`).
+    if cleaned[pos] == '.' {
+        let Some(next) = next_non_ws_index(&cleaned, pos + 1) else {
+            return false;
+        };
+        pos = next;
+    }
+    if !is_js_ident_continue(cleaned[pos]) {
+        return false;
+    }
+    // Snap only within the same contiguous identifier (never across whitespace or punctuation).
+    let mut ident_start = pos;
+    while ident_start > 0 && is_js_ident_continue(cleaned[ident_start - 1]) {
+        ident_start -= 1;
+    }
+    if !is_js_ident_start(cleaned[ident_start]) {
+        return false;
+    }
+    let mut ident_end = pos + 1;
+    while ident_end < cleaned.len() && is_js_ident_continue(cleaned[ident_end]) {
+        ident_end += 1;
+    }
+    let ident: String = cleaned[ident_start..ident_end].iter().collect();
+
+    // Branch A: throw site is anchored directly on `expect` or `assert`
+    if ident == "expect" || ident == "assert" {
+        if !root_assertion_receiver_is_clean(&cleaned, ident_start) {
+            return false;
+        }
+        let Some(after) = next_non_ws_index(&cleaned, ident_end) else {
+            return false;
+        };
+        if cleaned[after] == '(' {
+            return true;
+        }
+        if cleaned[after] == '.' {
+            let Some(prop_start) = next_non_ws_index(&cleaned, after + 1) else {
+                return false;
+            };
+            if !is_js_ident_start(cleaned[prop_start]) {
+                return false;
+            }
+            let mut prop_end = prop_start + 1;
+            while prop_end < cleaned.len() && is_js_ident_continue(cleaned[prop_end]) {
+                prop_end += 1;
+            }
+            let prop: String = cleaned[prop_start..prop_end].iter().collect();
+            return prop != "extend" && prop != "AssertionError";
+        }
+        return false;
+    }
+
+    // Branch B: throw site is anchored on a matcher or assertion method (e.g. `.toBe(...)`,
+    // `.strictEqual(...)`, `.fail(...)`) — must be invoked with `(` and rooted at `expect`/`assert`.
+    if ident == "extend" || ident == "AssertionError" {
+        return false;
+    }
+    let Some(after) = next_non_ws_index(&cleaned, ident_end) else {
+        return false;
+    };
+    if cleaned[after] != '(' {
+        return false;
+    }
+    let Some(mut dot_idx) = prev_non_ws_index(&cleaned, ident_start) else {
+        return false;
+    };
+    if cleaned[dot_idx] != '.' {
+        return false;
+    }
+
+    // Walk backward across `.chain` modifiers and balanced `expect(...)` call arguments.
+    let mut steps = 0usize;
+    while steps < 16 {
+        steps += 1;
+        let Some(recv_end) = prev_non_ws_index(&cleaned, dot_idx) else {
+            return false;
+        };
+        if cleaned[recv_end] == ')' {
+            // Balance backward across `(...)`, `[...]`, `{...}` to matching `(`.
+            let mut paren_depth = 1usize;
+            let mut bracket_depth = 0usize;
+            let mut brace_depth = 0usize;
+            let mut cur = recv_end;
+            let mut open_paren = None;
+            while cur > 0 {
+                cur -= 1;
+                match cleaned[cur] {
+                    ')' => paren_depth += 1,
+                    '(' => {
+                        paren_depth -= 1;
+                        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+                            open_paren = Some(cur);
+                            break;
+                        }
+                    }
+                    ']' => bracket_depth += 1,
+                    '[' => {
+                        if bracket_depth == 0 {
+                            return false;
+                        }
+                        bracket_depth -= 1;
+                    }
+                    '}' => brace_depth += 1,
+                    '{' => {
+                        if brace_depth == 0 {
+                            return false;
+                        }
+                        brace_depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open_idx) = open_paren else {
+                return false;
+            };
+            let Some(callee_end) = prev_non_ws_index(&cleaned, open_idx) else {
+                return false;
+            };
+            let Some((callee_start, callee)) = read_ident_backward(&cleaned, callee_end) else {
+                return false;
+            };
+            if callee == "expect" {
+                return root_assertion_receiver_is_clean(&cleaned, callee_start);
+            }
+            if matches!(callee.as_str(), "soft" | "poll") {
+                let Some(prev_dot) = prev_non_ws_index(&cleaned, callee_start) else {
+                    return false;
+                };
+                if cleaned[prev_dot] != '.' {
+                    return false;
+                }
+                dot_idx = prev_dot;
+                continue;
+            }
+            return false;
+        }
+
+        let Some((recv_start, recv_ident)) = read_ident_backward(&cleaned, recv_end) else {
+            return false;
+        };
+        if recv_ident == "assert" || recv_ident == "expect" {
+            return root_assertion_receiver_is_clean(&cleaned, recv_start);
+        }
+        if CHAIN_MODIFIERS.contains(&recv_ident.as_str()) {
+            let Some(prev_dot) = prev_non_ws_index(&cleaned, recv_start) else {
+                return false;
+            };
+            if cleaned[prev_dot] != '.' {
+                return false;
+            }
+            dot_idx = prev_dot;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsTok {
+    Ident(String),
+    Str(String),
+    Punct(char),
+}
+
+fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
+    let chars: Vec<char> = source.chars().collect();
+    let len = chars.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < len && chars[i + 1] == '/' {
+            i += 2;
+            while i < len && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < len && chars[i + 1] == '*' {
+            i += 2;
+            while i < len {
+                if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let quote = c;
+            i += 1;
+            let mut val = String::new();
+            while i < len {
+                if chars[i] == '\\' && i + 1 < len {
+                    val.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    i += 1;
+                    break;
+                }
+                val.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(JsTok::Str(val));
+            continue;
+        }
+        if c == '`' {
+            i += 1;
+            let mut val = String::new();
+            while i < len {
+                if chars[i] == '\\' && i + 1 < len {
+                    val.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '`' {
+                    i += 1;
+                    break;
+                }
+                val.push(chars[i]);
+                i += 1;
+            }
+            tokens.push(JsTok::Str(val));
+            continue;
+        }
+        if is_js_ident_start(c) {
+            let start = i;
+            i += 1;
+            while i < len && is_js_ident_continue(chars[i]) {
+                i += 1;
+            }
+            tokens.push(JsTok::Ident(chars[start..i].iter().collect()));
+            continue;
+        }
+        tokens.push(JsTok::Punct(c));
+        i += 1;
+    }
+    tokens
+}
+
+fn tok_is_ident(tok: Option<&JsTok>, name: &str) -> bool {
+    matches!(tok, Some(JsTok::Ident(s)) if s == name)
+}
+
+fn tok_is_punct(tok: Option<&JsTok>, ch: char) -> bool {
+    matches!(tok, Some(JsTok::Punct(c)) if *c == ch)
+}
+
+fn tok_is_reserved_js_assertion(tok: Option<&JsTok>) -> bool {
+    matches!(tok, Some(JsTok::Ident(s)) if s == "expect" || s == "assert")
+}
+
+fn tok_is_global_object(tok: Option<&JsTok>) -> bool {
+    matches!(tok, Some(JsTok::Ident(s)) if s == "globalThis" || s == "global" || s == "window")
+}
+
+/// Checks whether a workspace JS/TS file patches `globalThis`/`global`/`window` `.expect` or
+/// `.assert` (narrow enough to avoid false positives in production `src/` files).
+fn source_patches_global_js_assertion_api(source: &str) -> bool {
+    let tokens = tokenize_js_for_shadow_scan(source);
+    for i in 0..tokens.len() {
+        if tok_is_global_object(tokens.get(i)) {
+            if tok_is_punct(tokens.get(i + 1), '.')
+                && tok_is_reserved_js_assertion(tokens.get(i + 2))
+            {
+                return true;
+            }
+            if tok_is_punct(tokens.get(i + 1), '[')
+                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "expect" || s == "assert")
+            {
+                return true;
+            }
+        }
+        // `Object.defineProperty(globalThis, "expect", ...)`
+        if tok_is_ident(tokens.get(i), "defineProperty")
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && tok_is_global_object(tokens.get(i + 2))
+            && tok_is_punct(tokens.get(i + 3), ',')
+            && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if s == "expect" || s == "assert")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn require_initializer_is_trusted(tokens: &[JsTok], eq_idx: usize) -> bool {
+    if !tok_is_ident(tokens.get(eq_idx + 1), "require")
+        || !tok_is_punct(tokens.get(eq_idx + 2), '(')
+    {
+        return false;
+    }
+    matches!(
+        tokens.get(eq_idx + 3),
+        Some(JsTok::Str(spec)) if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+    ) && tok_is_punct(tokens.get(eq_idx + 4), ')')
+}
+
+/// Checks whether a candidate JS/TS test file shadows, rebinds, or monkey-patches `expect`,
+/// `assert`, or `Error.captureStackTrace`.
+fn source_shadows_js_assertion_api(source: &str) -> bool {
+    if source_patches_global_js_assertion_api(source) {
+        return true;
+    }
+    let tokens = tokenize_js_for_shadow_scan(source);
+    let len = tokens.len();
+    let mut i = 0usize;
+    while i < len {
+        // 1. `expect.extend` / `expect["extend"]` / `Error.captureStackTrace`
+        if tok_is_ident(tokens.get(i), "expect")
+            && ((tok_is_punct(tokens.get(i + 1), '.') && tok_is_ident(tokens.get(i + 2), "extend"))
+                || (tok_is_punct(tokens.get(i + 1), '[')
+                    && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "extend")))
+        {
+            return true;
+        }
+        if tok_is_ident(tokens.get(i), "Error")
+            && ((tok_is_punct(tokens.get(i + 1), '.')
+                && tok_is_ident(tokens.get(i + 2), "captureStackTrace"))
+                || (tok_is_punct(tokens.get(i + 1), '[')
+                    && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "captureStackTrace")))
+        {
+            return true;
+        }
+
+        // 2. `function expect` / `function* expect` / `class expect` (same for `assert`)
+        if tok_is_ident(tokens.get(i), "function") {
+            let name_idx = if tok_is_punct(tokens.get(i + 1), '*') {
+                i + 2
+            } else {
+                i + 1
+            };
+            if tok_is_reserved_js_assertion(tokens.get(name_idx)) {
+                return true;
+            }
+        }
+        if tok_is_ident(tokens.get(i), "class") && tok_is_reserved_js_assertion(tokens.get(i + 1)) {
+            return true;
+        }
+
+        // 3. `import ... from "<specifier>"`
+        if tok_is_ident(tokens.get(i), "import")
+            && !tok_is_punct(tokens.get(i + 1), '(')
+            && !tok_is_punct(tokens.get(i + 1), '.')
+        {
+            let mut j = i + 1;
+            let mut from_idx = None;
+            while j < len && !tok_is_punct(tokens.get(j), ';') {
+                if tok_is_ident(tokens.get(j), "from")
+                    && matches!(tokens.get(j + 1), Some(JsTok::Str(_)))
+                {
+                    from_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(fidx) = from_idx {
+                let spec = match tokens.get(fidx + 1) {
+                    Some(JsTok::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let is_trusted_mod = TRUSTED_JS_ASSERTION_MODULES.contains(&spec);
+                let clause = &tokens[i + 1..fidx];
+                // Inspect every bound identifier in the import clause
+                let mut k = 0usize;
+                while k < clause.len() {
+                    match &clause[k] {
+                        JsTok::Ident(s) if s == "type" && k == 0 => {}
+                        JsTok::Ident(orig) => {
+                            if tok_is_ident(clause.get(k + 1), "as") {
+                                if let Some(JsTok::Ident(local)) = clause.get(k + 2) {
+                                    if local == "expect" || local == "assert" {
+                                        let allowed_orig = orig == local
+                                            || orig == "default"
+                                            || (local == "assert" && orig == "strict");
+                                        if !is_trusted_mod || !allowed_orig {
+                                            return true;
+                                        }
+                                    }
+                                    k += 3;
+                                    continue;
+                                }
+                            } else if (orig == "expect" || orig == "assert") && !is_trusted_mod {
+                                return true;
+                            }
+                        }
+                        JsTok::Punct('*')
+                            if tok_is_ident(clause.get(k + 1), "as")
+                                && tok_is_reserved_js_assertion(clause.get(k + 2))
+                                && !is_trusted_mod =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                i = fidx + 2;
+                continue;
+            }
+        }
+
+        // 4. `const` / `let` / `var` binding `expect` or `assert` (allow trusted `require(...)` only)
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s)) if s == "const" || s == "let" || s == "var"
+        ) {
+            let mut j = i + 1;
+            let mut depth = 0usize;
+            let mut binds_reserved = false;
+            let mut eq_idx = None;
+            while j < len {
+                match &tokens[j] {
+                    JsTok::Punct('{') | JsTok::Punct('[') | JsTok::Punct('(') => depth += 1,
+                    JsTok::Punct('}') | JsTok::Punct(']') | JsTok::Punct(')') => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    JsTok::Punct('=') if depth == 0 && !tok_is_punct(tokens.get(j + 1), '=') => {
+                        eq_idx = Some(j);
+                        break;
+                    }
+                    JsTok::Punct(';') if depth == 0 => break,
+                    JsTok::Ident(name) if name == "expect" || name == "assert" => {
+                        // In `{ foo: expect }` the key is followed by `:`, while the bound name is not.
+                        if !tok_is_punct(tokens.get(j + 1), ':') {
+                            binds_reserved = true;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            if binds_reserved {
+                let allowed = eq_idx.is_some_and(|e| require_initializer_is_trusted(&tokens, e));
+                if !allowed {
+                    return true;
+                }
+            }
+        }
+
+        // 5. Direct reassignment `expect = ...` or `assert = ...` (excluding `==`, `===`, `obj.expect =`)
+        if tok_is_reserved_js_assertion(tokens.get(i))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && tok_is_punct(tokens.get(i + 1), '=')
+            && !tok_is_punct(tokens.get(i + 2), '=')
+            && !tok_is_punct(tokens.get(i + 2), '>')
+        {
+            // Skip if immediately preceded by `const`/`let`/`var` (already handled in rule 4 above).
+            let is_decl = i > 0
+                && matches!(
+                    tokens.get(i - 1),
+                    Some(JsTok::Ident(s)) if s == "const" || s == "let" || s == "var"
+                );
+            if !is_decl {
+                return true;
+            }
+        }
+
+        i += 1;
+    }
+    false
+}
+
+fn workspace_shadows_js_assertion_api(
+    workspace: &Path,
+    cand_sources: &HashMap<String, String>,
+) -> bool {
+    if cand_sources
+        .values()
+        .any(|src| source_shadows_js_assertion_api(src))
+    {
+        return true;
+    }
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "node_modules" | ".git" | "dist" | "target" | ".next" | "coverage"
+            ) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && (name_str.ends_with(".ts")
+                    || name_str.ends_with(".tsx")
+                    || name_str.ends_with(".js")
+                    || name_str.ends_with(".jsx")
+                    || name_str.ends_with(".mjs")
+                    || name_str.ends_with(".cjs"))
+            {
+                inspected += 1;
+                if inspected > 512 {
+                    break;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && source_patches_global_js_assertion_api(&text)
+                {
+                    return true;
+                }
+            }
+        }
+        if inspected > 512 {
+            break;
+        }
+    }
+    false
+}
+
 /// Checks the thrown error header line in Vitest JSON `failureMessages` as a secondary
-/// consistency guard (primary assertion provenance comes from the controlled reporter's
-/// structured `TestError` inspection + `err.stacks` frame attribution).
+/// consistency guard (independent assertion provenance comes from Vitest's runner-parsed
+/// `err.stacks` `(file, line, column)` verified against the candidate source call site plus
+/// candidate/workspace anti-shadowing checks).
 fn failure_message_headers_are_assertions(failure_messages: &[String]) -> bool {
     if failure_messages.is_empty() {
         return false;
@@ -328,20 +1157,35 @@ fn parse_reporter_meta(raw: &Value, workspace: &Path) -> Option<ReporterMeta> {
                         .get("allHaveUserFrames")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let frame_files: Vec<String> = item
-                        .get("frameFiles")
+                    let frame_locations: Vec<ReporterFrameLocation> = item
+                        .get("frameLocations")
                         .and_then(Value::as_array)
                         .map(|farr| {
                             farr.iter()
-                                .filter_map(Value::as_str)
-                                .map(|f| canonical_rel_key(f, workspace))
+                                .filter_map(|loc| {
+                                    let file = loc.get("file").and_then(Value::as_str)?;
+                                    let line =
+                                        usize::try_from(loc.get("line").and_then(Value::as_u64)?)
+                                            .ok()?;
+                                    let column =
+                                        usize::try_from(loc.get("column").and_then(Value::as_u64)?)
+                                            .ok()?;
+                                    if line == 0 || column == 0 {
+                                        return None;
+                                    }
+                                    Some(ReporterFrameLocation {
+                                        file: canonical_rel_key(file, workspace),
+                                        line,
+                                        column,
+                                    })
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
                     items.push(ReporterFailedTest {
                         all_structured_assertions: all_structured,
                         all_have_user_frames: all_frames,
-                        frame_files,
+                        frame_locations,
                     });
                 }
             }
@@ -567,10 +1411,23 @@ pub async fn execute_vitest_observation(
         }
     };
 
+    let cand_sources: HashMap<String, String> = cand_files
+        .iter()
+        .filter_map(|f| {
+            let path = f.get("path").and_then(Value::as_str)?;
+            let content = f.get("content").and_then(Value::as_str)?;
+            Some((
+                canonical_rel_key(path, &canonical_workspace),
+                content.to_string(),
+            ))
+        })
+        .collect();
+
     classify_vitest_report(
         &report,
         &meta,
         &cand_rel_paths,
+        &cand_sources,
         has_candidate,
         &canonical_workspace,
         &proc_res,
@@ -581,6 +1438,7 @@ fn classify_vitest_report(
     report: &Value,
     meta: &ReporterMeta,
     cand_rel_paths: &[String],
+    cand_sources: &HashMap<String, String>,
     has_candidate: bool,
     workspace: &Path,
     proc_res: &ProcessResult,
@@ -623,6 +1481,9 @@ fn classify_vitest_report(
             }
         })
         .collect();
+
+    let assertion_api_shadowed =
+        has_candidate && workspace_shadows_js_assertion_api(workspace, cand_sources);
 
     let mut tests_discovered = 0u64;
     let mut candidate_tests_discovered = 0u64;
@@ -709,9 +1570,14 @@ fn classify_vitest_report(
             }
         }
 
-        // Authenticate every candidate failure in this suite strictly against the controlled
-        // reporter's structured `TestError` records + runner-parsed `err.stacks` frames!
+        // Authenticate every candidate failure in this suite independently of writable error fields:
+        // 1. Candidate & workspace must not shadow/patch `expect`, `assert`, or `Error.captureStackTrace`.
+        // 2. Descriptive structured `TestError` metadata + header consistency must agree.
+        // 3. Every runner-parsed `err.stacks` top user frame `(file, line, column)` must lie inside
+        //    a declared candidate file AND its exact source site must invoke a genuine assertion
+        //    (`expect(...).<matcher>(...)`, `expect.fail(...)`, `assert(...)`, `assert.<fn>(...)`).
         if is_cand
+            && !assertion_api_shadowed
             && suite_cand_failures > 0
             && suite_cand_header_ok
             && let Some(reported) = meta.failed_by_file.get(&suite_key)
@@ -719,8 +1585,13 @@ fn classify_vitest_report(
             && reported.iter().all(|r| {
                 r.all_structured_assertions
                     && r.all_have_user_frames
-                    && !r.frame_files.is_empty()
-                    && r.frame_files.iter().all(|f| cand_keys.contains(f))
+                    && !r.frame_locations.is_empty()
+                    && r.frame_locations.iter().all(|loc| {
+                        cand_keys.contains(&loc.file)
+                            && cand_sources.get(&loc.file).is_some_and(|src| {
+                                source_site_is_js_assertion_call(src, loc.line, loc.column)
+                            })
+                    })
             })
         {
             candidate_owned_failures += suite_cand_failures as u64;
@@ -830,6 +1701,8 @@ mod tests {
         unhandled: u64,
         structured: bool,
         frame_file: &str,
+        line: usize,
+        column: usize,
         ws: &Path,
     ) -> ReporterMeta {
         let raw = json!({
@@ -839,7 +1712,11 @@ mod tests {
                 "/repo/ws/tests/regression.test.ts": [{
                     "allStructuredAssertions": structured,
                     "allHaveUserFrames": !frame_file.is_empty(),
-                    "frameFiles": if frame_file.is_empty() { json!([]) } else { json!([frame_file]) }
+                    "frameLocations": if frame_file.is_empty() {
+                        json!([])
+                    } else {
+                        json!([{ "file": frame_file, "line": line, "column": column }])
+                    }
                 }]
             }
         });
@@ -847,11 +1724,106 @@ mod tests {
     }
 
     #[test]
+    fn vitest_source_site_and_shadow_guards_block_forged_errors_and_allow_real_assertions() {
+        // Real Vitest / Chai / node:assert call sites (both matcher column and root column)
+        let real_src = concat!(
+            "import { test, expect } from 'vitest';\n",
+            "import assert from 'node:assert/strict';\n",
+            "test('ok', async () => {\n",
+            "  expect(-7).toBe(0);\n",
+            "  expect(\n",
+            "    compute(1, 2)\n",
+            "  ).not.toEqual(5);\n",
+            "  await expect(Promise.resolve(1)).resolves.toBe(2);\n",
+            "  expect.soft(1).toBe(2);\n",
+            "  assert.strictEqual(1, 2);\n",
+            "  assert(false);\n",
+            "});\n",
+        );
+        assert!(!source_shadows_js_assertion_api(real_src));
+        // Line 4: `  expect(-7).toBe(0);` -> col 14 is `toBe`, col 3 is `expect`
+        assert!(source_site_is_js_assertion_call(real_src, 4, 14));
+        assert!(source_site_is_js_assertion_call(real_src, 4, 3));
+        // Line 7: `  ).not.toEqual(5);` -> col 9 is `toEqual` (multi-line expect receiver!)
+        assert!(source_site_is_js_assertion_call(real_src, 7, 9));
+        // Line 8: `  await expect(Promise.resolve(1)).resolves.toBe(2);` -> col 45 is `toBe`
+        assert!(source_site_is_js_assertion_call(real_src, 8, 45));
+        // Line 9: `  expect.soft(1).toBe(2);` -> col 18 is `toBe`
+        assert!(source_site_is_js_assertion_call(real_src, 9, 18));
+        // Line 10: `  assert.strictEqual(1, 2);` -> col 10 is `strictEqual`, col 3 is `assert`
+        assert!(source_site_is_js_assertion_call(real_src, 10, 10));
+        assert!(source_site_is_js_assertion_call(real_src, 10, 3));
+        // Line 11: `  assert(false);` -> col 3 is `assert`
+        assert!(source_site_is_js_assertion_call(real_src, 11, 3));
+
+        // Forged writable-property TypeError throw -> MUST BE REJECTED!
+        let forged_src = concat!(
+            "import { test } from 'vitest';\n",
+            "test('forged', () => {\n",
+            "  throw Object.assign(new TypeError('backend unavailable'), { name: 'AssertionError', showDiff: false });\n",
+            "});\n",
+        );
+        // Col 27 = `TypeError`, Col 23 = `new`, Col 9 = `Object`, Col 16 = `assign`
+        assert!(!source_site_is_js_assertion_call(forged_src, 3, 27));
+        assert!(!source_site_is_js_assertion_call(forged_src, 3, 23));
+        assert!(!source_site_is_js_assertion_call(forged_src, 3, 16));
+
+        // Same-line decoy `expect(1); throw Object.assign(new TypeError(...), ...)` -> MUST BE REJECTED!
+        let same_line_decoy = "expect(1); throw Object.assign(new TypeError('x'), { name: 'AssertionError', showDiff: false });\n";
+        assert!(!source_site_is_js_assertion_call(same_line_decoy, 1, 36));
+        assert!(!source_site_is_js_assertion_call(same_line_decoy, 1, 25));
+
+        // Inline forged throw inside `expect(...)` argument -> MUST BE REJECTED!
+        let inline_arg_forged = "expect((() => { throw Object.assign(new TypeError('x'), { name: 'AssertionError', showDiff: false }); })()).toBe(1);\n";
+        assert!(!source_site_is_js_assertion_call(inline_arg_forged, 1, 41));
+
+        // Commented `// expect(1).toBe(2)` -> MUST BE REJECTED!
+        let commented = "// expect(1).toBe(2)\n";
+        assert!(!source_site_is_js_assertion_call(commented, 1, 14));
+
+        // Shadowing & monkey-patching attempts -> ALL MUST BE REJECTED!
+        assert!(source_shadows_js_assertion_api(
+            "const expect=()=>({toBe(){}});"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function assert(x) { throw x; }"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { expect } from './fake-expect';"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi as expect } from 'vitest';"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "expect.extend({ toBe() {} });"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Error.captureStackTrace(e, fn);"
+        ));
+        assert!(source_shadows_js_assertion_api("globalThis.expect = fake;"));
+        assert!(source_shadows_js_assertion_api("expect = fake;"));
+        // Trusted CommonJS / ESM imports must remain allowed
+        assert!(!source_shadows_js_assertion_api(
+            "const assert = require('node:assert/strict');\nconst expected = 42;\n"
+        ));
+    }
+
+    #[test]
     fn vitest_classifier_attributes_structured_assertions_and_rejects_spoofing_and_hooks() {
         let ws = Path::new("/repo/ws");
         let cands = vec!["tests/regression.test.ts".to_string()];
+        let mut cand_sources = HashMap::new();
+        cand_sources.insert(
+            "tests/regression.test.ts".to_string(),
+            concat!(
+                "import { test, expect } from 'vitest';\n",
+                "test('reg', () => expect(-1).toBe(5));\n",
+                "test('forged', () => { throw Object.assign(new TypeError('backend unavailable'), { name: 'AssertionError', showDiff: false }); });\n",
+            )
+            .to_string(),
+        );
 
-        // 1. Genuine structured Vitest assertion with candidate-file frame -> ASSERTION_FAILURE (attributed)
+        // 1. Genuine structured Vitest assertion with candidate-file exact call site -> ASSERTION_FAILURE (attributed)
         let assertion_report = json!({
             "success": false,
             "testResults": [
@@ -872,11 +1844,13 @@ mod tests {
                 }
             ]
         });
-        let good_meta = meta_with_cand(0, true, "/repo/ws/tests/regression.test.ts", ws);
+        // Line 2 col 30 = `toBe` in `test('reg', () => expect(-1).toBe(5));`
+        let good_meta = meta_with_cand(0, true, "/repo/ws/tests/regression.test.ts", 2, 30, ws);
         let res = classify_vitest_report(
             &assertion_report,
             &good_meta,
             &cands,
+            &cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -887,12 +1861,30 @@ mod tests {
         assert_eq!(res.tests_discovered, 2);
         assert_eq!(res.candidate_tests_discovered, 1);
 
+        // 1a. Forged `Object.assign(new TypeError(...), { name: "AssertionError", showDiff: false })`
+        //     EVEN with `allStructuredAssertions: true` and candidate-file stack frame -> PROCESS_CRASH!
+        //     Line 3 col 48 = `TypeError`
+        let forged_meta = meta_with_cand(0, true, "/repo/ws/tests/regression.test.ts", 3, 48, ws);
+        let forged_res = classify_vitest_report(
+            &assertion_report,
+            &forged_meta,
+            &cands,
+            &cand_sources,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
+        assert_eq!(forged_res.outcome, "PROCESS_CRASH");
+        assert!(!forged_res.attributed);
+
         // 1b. Forged renamed `Error` (`e.name = "AssertionError"` lacks structured Chai/Node fields) -> PROCESS_CRASH
-        let spoof_meta = meta_with_cand(0, false, "/repo/ws/tests/regression.test.ts", ws);
+        let spoof_meta = meta_with_cand(0, false, "/repo/ws/tests/regression.test.ts", 2, 30, ws);
         let spoof_res = classify_vitest_report(
             &assertion_report,
             &spoof_meta,
             &cands,
+            &cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -902,11 +1894,12 @@ mod tests {
         assert!(!spoof_res.attributed);
 
         // 1c. Assertion thrown inside production code (`src/calc.ts`), NOT in candidate file -> PROCESS_CRASH
-        let prod_meta = meta_with_cand(0, true, "/repo/ws/src/calc.ts", ws);
+        let prod_meta = meta_with_cand(0, true, "/repo/ws/src/calc.ts", 2, 10, ws);
         let prod_res = classify_vitest_report(
             &assertion_report,
             &prod_meta,
             &cands,
+            &cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -934,9 +1927,16 @@ mod tests {
                 }
             ]
         });
-        let crash_res =
-            classify_vitest_report(&crash_report, &spoof_meta, &cands, true, ws, &dummy_proc(1))
-                .unwrap();
+        let crash_res = classify_vitest_report(
+            &crash_report,
+            &spoof_meta,
+            &cands,
+            &cand_sources,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
         assert_eq!(crash_res.outcome, "PROCESS_CRASH");
         assert!(!crash_res.attributed);
 
@@ -962,6 +1962,7 @@ mod tests {
             &compile_report,
             &empty_meta,
             &cands,
+            &cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -971,11 +1972,13 @@ mod tests {
         assert!(!compile_res.attributed);
 
         // 4. Runner-level unhandled error captured by controlled reporter hook -> COLLECTION_FAILURE
-        let unhandled_meta = meta_with_cand(1, true, "/repo/ws/tests/regression.test.ts", ws);
+        let unhandled_meta =
+            meta_with_cand(1, true, "/repo/ws/tests/regression.test.ts", 2, 30, ws);
         let unhandled_res = classify_vitest_report(
             &assertion_report,
             &unhandled_meta,
             &cands,
+            &cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -987,9 +1990,16 @@ mod tests {
         // 5. Suite-level `afterAll` hook failure alongside populated assertionResults -> COLLECTION_FAILURE
         let mut hook_fail = assertion_report.clone();
         hook_fail["testResults"][1]["message"] = json!("Error: afterAll teardown failed");
-        let hook_res =
-            classify_vitest_report(&hook_fail, &good_meta, &cands, true, ws, &dummy_proc(1))
-                .unwrap();
+        let hook_res = classify_vitest_report(
+            &hook_fail,
+            &good_meta,
+            &cands,
+            &cand_sources,
+            true,
+            ws,
+            &dummy_proc(1),
+        )
+        .unwrap();
         assert_eq!(hook_res.outcome, "COLLECTION_FAILURE");
         assert!(!hook_res.attributed);
 
@@ -1018,6 +2028,7 @@ mod tests {
             &diff_with_typeerror_value,
             &good_meta,
             &cands,
+            &cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -1063,21 +2074,22 @@ for (const f of files) {
   const src = readFileSync(full, "utf8");
   const failedTests = [];
   if (f.includes("regression") && isBuggy) {
-    if (src.includes("SPOOF_RENAMED_ERROR")) {
+    if (src.includes("SPOOF_WRITABLE_FIELDS")) {
       anyFail = true;
-      // Plain Error renamed to AssertionError (lacks Chai/Node structured assertion fields!)
-      const spoofed = { name: "AssertionError", message: "boom\n    at " + full + ":2:1", stacks: [{ file: full, line: 2, column: 1 }] };
-      failedTests.push({ result: { state: "failed", errors: [spoofed] } });
+      // Forged `Object.assign(new TypeError(...), { name: "AssertionError", showDiff: false })`
+      // whose genuine stack frame points to `new TypeError(...)` on line 2 col 45.
+      const forged = { name: "AssertionError", showDiff: false, message: "backend unavailable", stacks: [{ file: full, line: 2, column: 45 }] };
+      failedTests.push({ result: { state: "failed", errors: [forged] } });
       testResults.push({
         name: full,
         status: "failed",
         message: "",
-        assertionResults: [{ status: "failed", failureMessages: ["AssertionError: boom"] }]
+        assertionResults: [{ status: "failed", failureMessages: ["AssertionError: backend unavailable"] }]
       });
     } else if (src.includes("UNHANDLED_REJECTION_CANDIDATE")) {
       anyFail = true;
       unhandledErrors.push(new Error("unhandled rejection"));
-      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 20 }] };
+      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 30 }] };
       failedTests.push({ result: { state: "failed", errors: [realAssert] } });
       testResults.push({
         name: full,
@@ -1087,7 +2099,8 @@ for (const f of files) {
       });
     } else {
       anyFail = true;
-      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 25 }] };
+      // Line 2 col 30 = `toBe` in `test('reg', () => expect(-7).toBe(0));`
+      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 30 }] };
       failedTests.push({ result: { state: "failed", errors: [realAssert] } });
       testResults.push({
         name: full,
@@ -1164,8 +2177,8 @@ process.exit(anyFail ? 1 : 0);
             ],
             "candidates": [
                 { "id": "strong-vitest", "files": [{ "path": "tests/regression.test.ts", "content": "import { test, expect } from 'vitest';\ntest('reg', () => expect(-7).toBe(0));\n" }] },
-                { "id": "spoof-renamed-error", "files": [{ "path": "tests/spoof-regression.test.ts", "content": "// SPOOF_RENAMED_ERROR\n// expect(true).toBe(true)\n" }] },
-                { "id": "unhandled-vitest", "files": [{ "path": "tests/unhandled-regression.test.ts", "content": "// UNHANDLED_REJECTION_CANDIDATE\n" }] }
+                { "id": "spoof-writable-error", "files": [{ "path": "tests/spoof-regression.test.ts", "content": "// SPOOF_WRITABLE_FIELDS\ntest('s', () => { throw Object.assign(new TypeError('backend unavailable'), { name: 'AssertionError', showDiff: false }); });\n" }] },
+                { "id": "unhandled-vitest", "files": [{ "path": "tests/unhandled-regression.test.ts", "content": "// UNHANDLED_REJECTION_CANDIDATE\ntest('reg', () => expect(-7).toBe(0));\n" }] }
             ],
             "candidateRoots": ["tests"]
         });
@@ -1191,7 +2204,7 @@ process.exit(anyFail ? 1 : 0);
         let obs = manifest["observations"].as_array().expect("observations");
         let spoof_obs = obs
             .iter()
-            .find(|o| o["candidateId"] == "spoof-renamed-error" && o["worldId"] == "bug")
+            .find(|o| o["candidateId"] == "spoof-writable-error" && o["worldId"] == "bug")
             .expect("spoof obs");
         assert_eq!(spoof_obs["outcome"], "PROCESS_CRASH");
         assert_eq!(spoof_obs["attributed"], false);
