@@ -1045,3 +1045,252 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
     let _ = fs::remove_dir_all(&cargo_dir);
     let _ = fs::remove_dir_all(&vitest_dir);
 }
+
+#[test]
+fn check_one_command_auto_discovers_test_syncs_manifest_and_safe_overwrites() {
+    let repo = temp_repo("check-one-command-e2e");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"one-cmd-sample","type":"module"}"#,
+    )
+    .expect("package.json");
+    // Commit 1 (neutral): fixed behavior + base test + neutral readme
+    fs::write(
+        repo.join("src/math.mjs"),
+        "export function double(n) { return n * 2; }\n",
+    )
+    .expect("math v1");
+    fs::write(
+        repo.join("tests/base.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('smoke', () => assert.equal(1 + 1, 2));\n",
+    )
+    .expect("base test");
+    fs::write(repo.join("README.md"), "neutral v1\n").expect("readme v1");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "neutral baseline"]);
+
+    // Commit 2 (before/buggy): introduces bug in double()
+    fs::write(
+        repo.join("src/math.mjs"),
+        "export function double(n) { return n + 1; }\n",
+    )
+    .expect("math buggy");
+    run_git(&["add", "src/math.mjs"]);
+    run_git(&["commit", "-m", "introduce bug"]);
+
+    // Commit 3 (after/fixed): fixes double() and adds 1 regression test
+    fs::write(
+        repo.join("src/math.mjs"),
+        "export function double(n) { return n * 2; }\n",
+    )
+    .expect("math fixed");
+    fs::write(
+        repo.join("tests/double-regression.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { double } from '../src/math.mjs';\ntest('double catches n+1 regression', () => assert.equal(double(5), 10));\n",
+    )
+    .expect("regression test");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "fix double with regression test"]);
+
+    // 1. Dry-run WITHOUT --test and WITHOUT --base-test auto-detects both!
+    let dry = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("check dry-run auto");
+    assert!(
+        dry.status.success(),
+        "auto dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).expect("dry json");
+    assert_eq!(dry_json["test"], "tests/double-regression.test.mjs");
+    assert_eq!(dry_json["testAutoSelected"], true);
+    assert_eq!(
+        dry_json["baseTests"],
+        serde_json::json!(["tests/base.test.mjs"])
+    );
+
+    // 2. Live 1-command check WITHOUT --test and WITHOUT --base-test produces VERIFIED
+    //    AND auto-syncs `.assertledger/last-manifest.json` so `status` is immediately fresh!
+    let live = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--allow-unsafe-execution",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("check live auto");
+    assert!(
+        live.status.success(),
+        "live 1-command check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&live.stdout),
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let live_json: Value = serde_json::from_slice(&live.stdout).expect("live json");
+    assert_eq!(live_json["decision"]["status"], "VERIFIED");
+    assert!(
+        repo.join(".assertledger/last-manifest.json").is_file(),
+        "verified check must auto-sync .assertledger/last-manifest.json"
+    );
+
+    let status_out = Command::new(bin())
+        .args(["status", ".", "--json"])
+        .current_dir(&repo)
+        .output()
+        .expect("status after check");
+    let status_json: Value = serde_json::from_slice(&status_out.stdout).expect("status json");
+    assert_eq!(status_json["checks"]["proofVerified"], true);
+    assert_eq!(status_json["proofFreshness"], "fresh");
+    assert_eq!(status_json["proofStale"], false);
+
+    // 3. Re-running without --overwrite fails with GIT_REGRESSION_OUTPUT_EXISTS;
+    //    re-running WITH --overwrite succeeds cleanly!
+    let rerun_no_ow = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--allow-unsafe-execution",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("rerun without overwrite");
+    assert!(!rerun_no_ow.status.success());
+    let no_ow_json: Value = serde_json::from_slice(&rerun_no_ow.stdout).expect("no-ow json");
+    assert_eq!(no_ow_json["reasonCode"], "GIT_REGRESSION_OUTPUT_EXISTS");
+
+    let rerun_ow = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--overwrite",
+            "--allow-unsafe-execution",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("rerun with overwrite");
+    assert!(
+        rerun_ow.status.success(),
+        "rerun with --overwrite should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rerun_ow.stdout),
+        String::from_utf8_lossy(&rerun_ow.stderr)
+    );
+
+    // 4. --overwrite targeting a non-managed directory (`src`) MUST fail closed and preserve `src`!
+    let bad_ow = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--out",
+            "src",
+            "--overwrite",
+            "--allow-unsafe-execution",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("bad overwrite src");
+    assert!(!bad_ow.status.success());
+    let bad_ow_json: Value = serde_json::from_slice(&bad_ow.stdout).expect("bad-ow json");
+    assert_eq!(
+        bad_ow_json["reasonCode"],
+        "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED"
+    );
+    assert!(
+        repo.join("src/math.mjs").is_file(),
+        "refused --overwrite must never delete user source files"
+    );
+
+    // 5. Commit modifying TWO test files without --test MUST fail closed with GIT_REGRESSION_TEST_AMBIGUOUS
+    fs::write(
+        repo.join("tests/second.test.mjs"),
+        "import test from 'node:test';\ntest('b', () => {});\n",
+    )
+    .expect("second test");
+    fs::write(
+        repo.join("tests/double-regression.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { double } from '../src/math.mjs';\ntest('double catches n+1 regression v2', () => assert.equal(double(6), 12));\n",
+    )
+    .expect("edit first test");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "touch two tests"]);
+
+    let ambig = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~3",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("ambiguous test diff");
+    assert!(!ambig.status.success());
+    let ambig_json: Value = serde_json::from_slice(&ambig.stdout).expect("ambig json");
+    let rc = ambig_json["reasonCode"].as_str().unwrap_or("");
+    assert!(
+        rc.starts_with("GIT_REGRESSION_TEST_AMBIGUOUS"),
+        "expected GIT_REGRESSION_TEST_AMBIGUOUS, got {rc}"
+    );
+    assert!(rc.contains("tests/double-regression.test.mjs"));
+    assert!(rc.contains("tests/second.test.mjs"));
+
+    let _ = fs::remove_dir_all(&repo);
+}

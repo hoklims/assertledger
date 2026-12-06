@@ -1,0 +1,569 @@
+//! `assertledger check` argument parsing, auto-discovery, and error formatting.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+
+pub(super) const MAX_AUTO_BASE_TESTS: usize = 5;
+
+pub(super) struct ParsedCheckArgs {
+    pub(super) repository: String,
+    pub(super) before: String,
+    pub(super) after: Option<String>,
+    pub(super) neutral: String,
+    pub(super) neutral_reason: String,
+    pub(super) test: String,
+    pub(super) test_auto_selected: bool,
+    pub(super) base_tests: Vec<String>,
+    pub(super) auto_base_tests_total: Option<usize>,
+    pub(super) out: String,
+    pub(super) overwrite: bool,
+    pub(super) dry_run: bool,
+    pub(super) container_image: Option<String>,
+    pub(super) container_runtime: Option<String>,
+    pub(super) container_transport: Option<String>,
+}
+
+pub(super) fn common_dir_prefix_depth(a: &str, b: &str) -> usize {
+    let a_parts: Vec<&str> = a.split('/').collect();
+    let b_parts: Vec<&str> = b.split('/').collect();
+    let a_dir = &a_parts[..a_parts.len().saturating_sub(1)];
+    let b_dir = &b_parts[..b_parts.len().saturating_sub(1)];
+    a_dir
+        .iter()
+        .zip(b_dir.iter())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+pub(super) fn is_supported_check_test_extension(test_path: &str) -> bool {
+    let norm = test_path.trim().replace('\\', "/");
+    norm.ends_with(".js")
+        || norm.ends_with(".jsx")
+        || norm.ends_with(".mjs")
+        || norm.ends_with(".cjs")
+        || norm.ends_with(".ts")
+        || norm.ends_with(".tsx")
+        || norm.ends_with(".mts")
+        || norm.ends_with(".cts")
+        || norm.ends_with(".rs")
+}
+
+pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &'static str {
+    if test_path.trim().ends_with(".rs") {
+        return "cargo-test";
+    }
+    let full_test = repository.join(test_path);
+    if let Ok(text) = fs::read_to_string(&full_test)
+        && let Ok(specs) =
+            engine_rs::test_closure::init_javascript_module_specifiers(&text, test_path)
+    {
+        if specs.iter().any(|spec| spec == "vitest") {
+            return "vitest";
+        }
+        if specs.iter().any(|spec| spec == "bun:test") {
+            return "bun-test";
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(repository.join(INIT_CONFIG_FILE))
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(kind) = parsed
+            .get("adapter")
+            .and_then(|a| a.get("kind"))
+            .and_then(Value::as_str)
+    {
+        return match kind {
+            "vitest" => "vitest",
+            "bun-test" => "bun-test",
+            "cargo-test" => "cargo-test",
+            _ => "node-test",
+        };
+    }
+    "node-test"
+}
+
+pub(super) fn emit_check_error(
+    message: &str,
+    json_mode: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    if !json_mode {
+        return emit_engine_error(message, stderr);
+    }
+    let cleaned = message
+        .strip_prefix("TypeError: ")
+        .or_else(|| message.strip_prefix("Error: "))
+        .unwrap_or(message);
+    let (explanation, next_action) = match cleaned {
+        "GIT_REGRESSION_TEST_TYPE_UNSUPPORTED" => (
+            "Unsupported regression test file extension for 'assertledger check'. Supported extensions: .js, .mjs, .cjs, .ts, .mts, .cts, .rs.",
+            "Pass a supported JS/TS/Rust test file or run a full verification campaign with 'assertledger verify --json'.",
+        ),
+        other if other.starts_with("GIT_REGRESSION_TEST_AMBIGUOUS") => (
+            "Multiple regression test files changed between --before and --after; AssertLedger refuses to guess silently.",
+            "Re-run with '--test <path>' naming one of the listed candidate test files.",
+        ),
+        "GIT_REGRESSION_OUTPUT_EXISTS" => (
+            "Output directory already exists.",
+            "Pass '--overwrite' to replace a previous AssertLedger output directory, or choose a fresh '--out <dir>'.",
+        ),
+        "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED" => (
+            "Refused to overwrite '--out' because it is not a managed AssertLedger evidence directory (contains unexpected files, subdirectories, or symlinks).",
+            "Choose a dedicated '--out <dir>' such as '.assertledger/check-evidence'.",
+        ),
+        "GIT_REGRESSION_OUTPUT_SYMLINK_FORBIDDEN" => (
+            "Refused to write proof artifacts through a symlink or reparse point.",
+            "Point '--out' to a regular directory inside the repository.",
+        ),
+        "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED"
+        | "GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED"
+        | "GIT_REGRESSION_VITEST_CONTAINER_UNSUPPORTED" => (
+            "Container isolation is not supported directly for bun-test/cargo-test/vitest inside 'assertledger check'.",
+            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a v6 verification request.",
+        ),
+        "GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED" => (
+            "'assertledger check' requires a self-contained Git snapshot without runtime package.json dependencies.",
+            "Run 'assertledger verify' with a verification-request-v3/v5 JSON (using repository.include for monorepo packages) instead.",
+        ),
+        "MISSING_BASE_TEST" => (
+            "No --base-test file was provided and none could be detected from assertledger.config.json.",
+            "Pass one or more '--base-test PATH' flags (or run 'assertledger init' first).",
+        ),
+        "ISOLATION_MODE_CONFLICT" => (
+            "Conflicting isolation options: cannot combine --container-image with --allow-unsafe-execution.",
+            "Choose either --container-image NAME@sha256:DIGEST or --allow-unsafe-execution.",
+        ),
+        _ => (
+            "Git regression check failed with the reported reason code.",
+            "Inspect the reasonCode and arguments, or use 'assertledger verify' for custom multi-package campaigns.",
+        ),
+    };
+    let payload = json!({
+        "schemaVersion": "1.0.0",
+        "status": "ERROR",
+        "reasonCode": cleaned,
+        "explanation": explanation,
+        "nextAction": next_action,
+    });
+    let _ = write_json_value(stdout, &payload);
+    if is_validation_error_code(cleaned) {
+        ExitCode::from(4)
+    } else {
+        ExitCode::from(5)
+    }
+}
+
+pub(super) fn detect_configured_base_tests(
+    repository: &Path,
+    regression_test: &str,
+) -> (Vec<String>, usize) {
+    let normalized_target = regression_test.replace('\\', "/");
+    let target_ext = normalized_target
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
+    let candidates = [
+        repository.join(INIT_CONFIG_FILE),
+        repository.join(".testforge").join("config.json"),
+        repository.join(".assertledger").join("config.json"),
+    ];
+    for config_path in candidates {
+        let Ok(text) = fs::read_to_string(&config_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(files) = parsed
+            .get("adapter")
+            .and_then(|a| a.get("baseTestFiles"))
+            .and_then(Value::as_array)
+        {
+            let mut detected: Vec<String> = files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|entry| entry.trim().replace('\\', "/"))
+                .filter(|entry| {
+                    !entry.is_empty()
+                        && entry != &normalized_target
+                        && is_supported_check_test_extension(entry)
+                })
+                .collect();
+            let total = detected.len();
+            if total == 0 {
+                continue;
+            }
+            if total > MAX_AUTO_BASE_TESTS {
+                // Rank nearest tests (same directory / same monorepo package first) to avoid
+                // pulling 500+ monorepo tests into a single check run.
+                detected.sort_by(|a, b| {
+                    let da = common_dir_prefix_depth(a, &normalized_target);
+                    let db = common_dir_prefix_depth(b, &normalized_target);
+                    let ea = a
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == target_ext)
+                        .unwrap_or(false);
+                    let eb = b
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == target_ext)
+                        .unwrap_or(false);
+                    db.cmp(&da)
+                        .then_with(|| eb.cmp(&ea))
+                        .then_with(|| a.len().cmp(&b.len()))
+                        .then_with(|| a.cmp(b))
+                });
+                detected.truncate(MAX_AUTO_BASE_TESTS);
+            }
+            return (detected, total);
+        }
+
+        // Cargo init configs store Rust test function names in `adapter.baseTests`;
+        // resolve their originating `.rs` files in the repository so `assertledger check`
+        // auto-detects baseline Rust test files without requiring manual `--base-test`.
+        if normalized_target.ends_with(".rs")
+            && let Some(base_test_names) = parsed
+                .get("adapter")
+                .and_then(|a| a.get("baseTests"))
+                .and_then(Value::as_array)
+        {
+            let wanted: HashSet<&str> = base_test_names.iter().filter_map(Value::as_str).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let mut rs_files: Vec<String> = Vec::new();
+            let mut stack = vec![repository.to_path_buf()];
+            let mut visited = 0usize;
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if matches!(
+                        name_str.as_ref(),
+                        "target" | ".git" | "node_modules" | ".assertledger" | ".testforge"
+                    ) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        stack.push(path);
+                    } else if ft.is_file() && name_str.ends_with(".rs") {
+                        visited += 1;
+                        if visited > 512 {
+                            break;
+                        }
+                        let Ok(rel_path) = path.strip_prefix(repository) else {
+                            continue;
+                        };
+                        let rel = rel_path.to_string_lossy().replace('\\', "/");
+                        if rel == normalized_target {
+                            continue;
+                        }
+                        if let Ok(src) = read_bounded_utf8(&path, 262_144)
+                            && engine_runtime_rs::cargo_verify::extract_rust_test_names(&src)
+                                .iter()
+                                .any(|n| wanted.contains(n.as_str()))
+                        {
+                            rs_files.push(rel);
+                        }
+                    }
+                }
+            }
+            rs_files.sort_by(|a, b| {
+                let da = common_dir_prefix_depth(a, &normalized_target);
+                let db = common_dir_prefix_depth(b, &normalized_target);
+                db.cmp(&da).then_with(|| a.cmp(b))
+            });
+            rs_files.dedup();
+            let total = rs_files.len();
+            if total > 0 {
+                if total > MAX_AUTO_BASE_TESTS {
+                    rs_files.truncate(MAX_AUTO_BASE_TESTS);
+                }
+                return (rs_files, total);
+            }
+        }
+    }
+    // Fallback when no assertledger.config.json is present: scan the repository (bounded &
+    // symlink-safe) for sibling regression test files in the same ecosystem so `check` works
+    // out of the box without requiring a prior `init` step.
+    let target_is_rust = normalized_target.ends_with(".rs");
+    let mut fallback: Vec<String> = Vec::new();
+    let mut stack = vec![repository.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "target"
+                    | ".git"
+                    | "node_modules"
+                    | ".assertledger"
+                    | ".testforge"
+                    | "dist"
+                    | "build"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file() {
+                visited += 1;
+                if visited > 512 {
+                    break;
+                }
+                let Ok(rel_path) = path.strip_prefix(repository) else {
+                    continue;
+                };
+                let rel = rel_path.to_string_lossy().replace('\\', "/");
+                if rel == normalized_target {
+                    continue;
+                }
+                if target_is_rust != rel.ends_with(".rs") {
+                    continue;
+                }
+                if is_auto_discoverable_regression_test_path(&rel) {
+                    fallback.push(rel);
+                }
+            }
+        }
+    }
+    fallback.sort_by(|a, b| {
+        let da = common_dir_prefix_depth(a, &normalized_target);
+        let db = common_dir_prefix_depth(b, &normalized_target);
+        let ea = a
+            .rsplit_once('.')
+            .map(|(_, e)| e == target_ext)
+            .unwrap_or(false);
+        let eb = b
+            .rsplit_once('.')
+            .map(|(_, e)| e == target_ext)
+            .unwrap_or(false);
+        db.cmp(&da)
+            .then_with(|| eb.cmp(&ea))
+            .then_with(|| a.len().cmp(&b.len()))
+            .then_with(|| a.cmp(b))
+    });
+    fallback.dedup();
+    let total = fallback.len();
+    if total > 0 {
+        if total > MAX_AUTO_BASE_TESTS {
+            fallback.truncate(MAX_AUTO_BASE_TESTS);
+        }
+        return (fallback, total);
+    }
+    (Vec::new(), 0)
+}
+
+pub(super) fn extract_brief_and_lang(argv: &[String]) -> Result<(bool, Lang), ()> {
+    let mut brief = false;
+    let mut json = false;
+    let mut explicit_lang: Option<Lang> = None;
+    let mut idx = 1;
+    while idx < argv.len() {
+        let arg = argv[idx].as_str();
+        if arg == "--brief" {
+            if brief {
+                return Err(());
+            }
+            brief = true;
+            idx += 1;
+        } else if arg == "--json" {
+            json = true;
+            idx += 1;
+        } else if arg == "--lang" {
+            let Some(val) = argv.get(idx + 1).map(String::as_str) else {
+                return Err(());
+            };
+            if val.starts_with('-') || explicit_lang.is_some() {
+                return Err(());
+            }
+            explicit_lang = Some(brief::parse_lang(val).map_err(|_| ())?);
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--lang=") {
+            if explicit_lang.is_some() {
+                return Err(());
+            }
+            explicit_lang = Some(brief::parse_lang(val).map_err(|_| ())?);
+            idx += 1;
+        } else {
+            idx += 1;
+        }
+    }
+    if brief && json {
+        return Err(());
+    }
+    Ok((brief, brief::resolve_lang(explicit_lang)))
+}
+
+pub(super) fn parse_check_arguments(
+    argv: &[String],
+    cwd: &Path,
+) -> Result<ParsedCheckArgs, String> {
+    let mut values: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut repository = ".".to_string();
+    let mut repository_seen = false;
+    let value_flags: &[&str] = &[
+        "--before",
+        "--after",
+        "--neutral",
+        "--neutral-reason",
+        "--test",
+        "--base-test",
+        "--out",
+        "--container-image",
+        "--container-runtime",
+        "--container-transport",
+        "--lang",
+    ];
+    let boolean_flags: &[&str] = &[
+        "--allow-unsafe-execution",
+        "--dry-run",
+        "--json",
+        "--brief",
+        "--overwrite",
+    ];
+
+    let mut index = 1;
+    while index < argv.len() {
+        let argument = argv[index].as_str();
+        if argument.starts_with("--lang=") {
+            index += 1;
+            continue;
+        }
+        if let Some(&flag) = value_flags.iter().find(|&&f| f == argument) {
+            let value = argv.get(index + 1);
+            match value {
+                Some(v) if !v.starts_with("--") => {
+                    values.entry(flag).or_default().push(v.clone());
+                    index += 2;
+                }
+                _ => {
+                    let suffix = flag
+                        .trim_start_matches("--")
+                        .to_ascii_uppercase()
+                        .replace('-', "_");
+                    return Err(format!("MISSING_{suffix}"));
+                }
+            }
+        } else if !boolean_flags.contains(&argument)
+            && !argument.starts_with("--")
+            && !repository_seen
+        {
+            repository = argument.to_string();
+            repository_seen = true;
+            index += 1;
+        } else if !boolean_flags.contains(&argument) {
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        } else {
+            index += 1;
+        }
+    }
+
+    let exactly_one = |name: &str| -> Result<String, String> {
+        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if found.len() != 1 {
+            if found.is_empty() {
+                let suffix = name
+                    .trim_start_matches("--")
+                    .to_ascii_uppercase()
+                    .replace('-', "_");
+                return Err(format!("MISSING_{suffix}"));
+            }
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        }
+        Ok(found[0].clone())
+    };
+    let at_most_one = |name: &str| -> Result<Option<String>, String> {
+        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if found.len() > 1 {
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        }
+        Ok(found.first().cloned())
+    };
+
+    let resolved_repo = resolve_path_like_node(cwd, &repository);
+    let before = at_most_one("--before")?.unwrap_or_else(|| "HEAD~1".to_string());
+    let after = at_most_one("--after")?;
+    let neutral = exactly_one("--neutral")?;
+    let neutral_reason = exactly_one("--neutral-reason")?;
+    let (test, test_auto_selected) = match at_most_one("--test")? {
+        Some(explicit) => (explicit, false),
+        None => {
+            let effective_after = after.as_deref().unwrap_or("HEAD");
+            match discover_changed_regression_tests(&resolved_repo, &before, effective_after) {
+                Ok(mut cands) if cands.len() == 1 => (cands.remove(0), true),
+                Ok(cands) if cands.len() > 1 => {
+                    return Err(format!(
+                        "GIT_REGRESSION_TEST_AMBIGUOUS: {}",
+                        cands.join(", ")
+                    ));
+                }
+                _ => return Err("MISSING_TEST".to_string()),
+            }
+        }
+    };
+    if !is_supported_check_test_extension(&test) {
+        return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+    }
+    let (base_tests, auto_base_tests_total) = match values.get("--base-test") {
+        Some(explicit) if !explicit.is_empty() => (explicit.clone(), None),
+        _ => {
+            let (detected, total) = detect_configured_base_tests(&resolved_repo, &test);
+            if detected.is_empty() {
+                return Err("MISSING_BASE_TEST".to_string());
+            }
+            let note = if total > detected.len() {
+                Some(total)
+            } else {
+                None
+            };
+            (detected, note)
+        }
+    };
+    let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
+    let overwrite = argv.iter().any(|a| a == "--overwrite");
+    let dry_run = argv.iter().any(|a| a == "--dry-run");
+    let container_image = at_most_one("--container-image")?;
+    let container_runtime = at_most_one("--container-runtime")?;
+    let container_transport = at_most_one("--container-transport")?;
+
+    Ok(ParsedCheckArgs {
+        repository: resolved_repo.to_string_lossy().into_owned(),
+        before,
+        after,
+        neutral,
+        neutral_reason,
+        test,
+        test_auto_selected,
+        base_tests,
+        auto_base_tests_total,
+        out,
+        overwrite,
+        dry_run,
+        container_image,
+        container_runtime,
+        container_transport,
+    })
+}

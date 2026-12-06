@@ -1,0 +1,46 @@
+name: AssertLedger PR Proof
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  prove-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Replace with your repository's toolchain setup (Node, Bun, Rust, etc.)
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prove regression test on this PR
+        uses: hoklims/assertledger@v3.14.0
+        with:
+          command: check
+          # before / after default automatically to PR base & head SHAs.
+          # test is auto-detected from the PR diff when a single test file changed!
+          neutral: ${{ github.event.pull_request.base.sha }}~1
+          neutral-reason: "Parent of PR base commit unrelated to this fix"
+          # Prefer `container-image: node@sha256:...` for untrusted fork PRs;
+          # use `allow-unsafe-execution: "true"` only on reviewed/internal branches.
+          allow-unsafe-execution: "true"
+          report-html: "assertledger-report.html"
+          comment-on-pr: "true"
+
+      - name: Upload Proof Explorer HTML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: assertledger-proof-report
+          path: assertledger-report.html
+          if-no-files-found: ignore

@@ -9,9 +9,9 @@ Vous obtenez un verdict, les observations qui le justifient et un fichier de pre
 
 [Démarrage rapide](#démarrage-rapide-3-étapes) · [Installation](#installation) · [Explorateur de preuves](#explorateur-de-preuves-interactif-assertledger-view) · [Essayer l’exemple](#essayer-lexemple) · [Utiliser votre dépôt](#utiliser-votre-dépôt) · [Agents IA et MCP](#connexion-en-un-clic-aux-agents-ia-et-mcp) · [Action GitHub](#action-github-officielle) · [Documentation](#documentation)
 
-**v3.13.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · Adaptateurs natifs `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
+**v3.14.0 · 100 % Rust pur (`#![forbid(unsafe_code)]`) · Adaptateurs natifs `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.13.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
+AssertLedger v3.14.0 est distribué sous forme de binaire natif autonome (`assertledger`, avec
 l’alias historique `testforge`), compilé depuis un workspace Cargo de 12 crates (`Cargo.toml` +
 `crates/*`). Installer ou contribuer à AssertLedger ne nécessite **aucun outil Node.js ni
 TypeScript** : Cargo, Vitest, Bun, Node.js ou Docker ne servent que de runtimes cibles pour
@@ -82,7 +82,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, édition 2024) :
   ```sh
-  git clone --branch v3.13.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.14.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -485,15 +485,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Vérifier le test de régression
+      - name: Prouver le test de régression sur cette PR
         id: assertledger
         uses: hoklims/assertledger@v3
         with:
-          command: verify
-          request: examples/node-test/request.json
-          allow-unsafe-execution: "true" # Uniquement sur du code de confiance en runner isolé
+          command: check
+          # before / after utilisent automatiquement les SHA base/head de la PR ;
+          # test & base-test sont détectés automatiquement depuis le diff si omis !
+          neutral: ${{ github.event.pull_request.base.sha }}~1
+          neutral-reason: "Parent du commit de base sans lien avec le correctif"
+          allow-unsafe-execution: "true" # Ou container-image: node@sha256:... pour les forks
           report-html: assertledger-report.html
           summary: "true"
+          comment-on-pr: "true" # Commentaire unique sur la PR (requiert pull-requests: write)
 
       - name: Publier l’Explorateur de preuves
         if: always()
@@ -503,10 +507,10 @@ jobs:
           path: ${{ steps.assertledger.outputs.report-html }}
 ```
 
-`allow-unsafe-execution` vaut `'false'` par défaut. Laissez `command` vide pour utiliser l’action en
+`allow-unsafe-execution` et `comment-on-pr` valent `'false'` par défaut. Laissez `command` vide pour utiliser l’action en
 mode installation seule (le binaire vérifié `assertledger` est ajouté au `PATH`), ou choisissez
-`doctor`, `demo`, `verify` ou `replay`. Consultez [docs/reference.md](docs/reference.md#github-action-actionyml)
-pour la liste complète des entrées et sorties.
+`check`, `doctor`, `demo`, `verify` ou `replay`. Consultez [`examples/github-actions/assertledger-pr-check.yml`](examples/github-actions/assertledger-pr-check.yml)
+et [docs/reference.md](docs/reference.md#github-action-actionyml) pour la liste complète des entrées et sorties.
 
 ## Documentation
 

@@ -698,15 +698,231 @@ fn seal_manifest_artifact_value(mut manifest: Value) -> Result<Value, String> {
     Ok(manifest)
 }
 
+/// Additional execution controls for `assertledger check` (preserving `GitRegressionOptions`
+/// backward compatibility for SDK callers).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GitRegressionExecOptions {
+    /// When true, allows overwriting an existing managed AssertLedger evidence directory
+    /// (refuses symlinks, subdirectories, or unrecognized files fail-closed).
+    pub overwrite: bool,
+    /// When true, atomically mirrors a `VERIFIED` manifest to `.assertledger/last-manifest.json`
+    /// (refusing symlinks/junctions) so `assertledger status` and hooks immediately reflect it.
+    pub sync_last_manifest: bool,
+}
+
+fn is_safe_git_diff_ref(git_ref: &str) -> bool {
+    let trimmed = git_ref.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.starts_with('-')
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Returns true when a canonical relative path looks like a regression test file supported by
+/// `assertledger check` (JS/TS test/spec files or Rust integration tests under `tests/`).
+pub fn is_auto_discoverable_regression_test_path(rel_path: &str) -> bool {
+    let norm = rel_path.trim().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let filename = lower.rsplit('/').next().unwrap_or("");
+    let segments: Vec<&str> = lower.split('/').collect();
+    let dir_segments = &segments[..segments.len().saturating_sub(1)];
+
+    if lower.ends_with(".rs") {
+        return dir_segments.contains(&"tests");
+    }
+    let is_js_ts = lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts");
+    if !is_js_ts {
+        return false;
+    }
+    filename.contains(".test.")
+        || filename.contains(".spec.")
+        || dir_segments
+            .iter()
+            .any(|s| matches!(*s, "test" | "tests" | "__tests__"))
+}
+
+/// Discovers added or modified regression test files between `before` and `after` in `repo_root`
+/// using argv-only `git diff --name-only --diff-filter=AM -z` (zero shells).
+pub fn discover_changed_regression_tests(
+    repo_root: &Path,
+    before: &str,
+    after: &str,
+) -> Result<Vec<String>, String> {
+    if !is_safe_git_diff_ref(before) || !is_safe_git_diff_ref(after) {
+        return Err("GIT_REGRESSION_REF_INVALID".to_string());
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "diff",
+            "--name-only",
+            "--diff-filter=AM",
+            "-z",
+            before.trim(),
+            after.trim(),
+            "--",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GCM_INTERACTIVE", "Never");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|_| "GIT_DIFF_DISCOVERY_FAILED".to_string())?;
+    if !out.status.success() {
+        return Err("GIT_DIFF_DISCOVERY_FAILED".to_string());
+    }
+
+    let mut candidates = Vec::new();
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(path_str) = std::str::from_utf8(raw) else {
+            continue;
+        };
+        let Ok(safe) = assert_safe_relative_path(path_str, &[".".to_string()]) else {
+            continue;
+        };
+        if is_auto_discoverable_regression_test_path(&safe) {
+            candidates.push(safe);
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    Ok(candidates)
+}
+
+fn verify_no_symlink_components(base: &Path, rel: &str) -> Result<(), String> {
+    let mut cur = base.to_path_buf();
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
+                    return Err("GIT_REGRESSION_OUTPUT_SYMLINK_FORBIDDEN".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("GIT_REGRESSION_OUTPUT_INVALID".to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn is_managed_check_output_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "executed-request.json" | "summary.md" | "manifest.json" | "report.html"
+    ) || (name.starts_with(".manifest-") && name.ends_with(".tmp"))
+}
+
+fn validate_managed_output_dir_for_overwrite(out_target: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(out_target)
+        .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+    if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.file_type().is_dir() {
+        return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+    }
+    let entries = std::fs::read_dir(out_target)
+        .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+        let emeta = std::fs::symlink_metadata(entry.path())
+            .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+        if engine_rs::scan::is_symlink_or_reparse_dir(&emeta) || !emeta.file_type().is_file() {
+            return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+        }
+        let Some(name) = entry.file_name().to_str().map(String::from) else {
+            return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+        };
+        if !is_managed_check_output_filename(&name) {
+            return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+        }
+    }
+    Ok(())
+}
+
+fn sync_verified_last_manifest(repository: &Path, manifest_text: &str, seq: u64) {
+    let al_dir = repository.join(".assertledger");
+    if let Ok(meta) = std::fs::symlink_metadata(&al_dir) {
+        if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.file_type().is_dir() {
+            return;
+        }
+    } else if std::fs::create_dir(&al_dir).is_err() {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&al_dir)
+        && (engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.file_type().is_dir())
+    {
+        return;
+    }
+    let last_path = al_dir.join("last-manifest.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&last_path)
+        && (engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.file_type().is_file())
+    {
+        return;
+    }
+    let tmp_path = al_dir.join(format!(".last-manifest-{}-{seq}.tmp", std::process::id()));
+    if std::fs::write(&tmp_path, manifest_text).is_ok()
+        && std::fs::rename(&tmp_path, &last_path).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
 pub async fn qualify_git_regression(options: &GitRegressionOptions) -> Result<Value, String> {
-    qualify(options, "trusted-local").await
+    qualify(
+        options,
+        "trusted-local",
+        GitRegressionExecOptions::default(),
+    )
+    .await
 }
 
 pub async fn qualify_git_regression_v2(options: &GitRegressionOptions) -> Result<Value, String> {
-    qualify(options, "container").await
+    qualify(options, "container", GitRegressionExecOptions::default()).await
 }
 
-async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, String> {
+pub async fn qualify_git_regression_with_exec(
+    options: &GitRegressionOptions,
+    exec: GitRegressionExecOptions,
+) -> Result<Value, String> {
+    qualify(options, "trusted-local", exec).await
+}
+
+pub async fn qualify_git_regression_v2_with_exec(
+    options: &GitRegressionOptions,
+    exec: GitRegressionExecOptions,
+) -> Result<Value, String> {
+    qualify(options, "container", exec).await
+}
+
+async fn qualify(
+    options: &GitRegressionOptions,
+    mode: &str,
+    exec: GitRegressionExecOptions,
+) -> Result<Value, String> {
     if mode == "trusted-local" && options.container.is_some() {
         return Err("ISOLATION_MODE_CONFLICT".to_string());
     }
@@ -938,20 +1154,28 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         assert_package_boundary(&revisions, is_vitest)?;
     }
 
+    verify_no_symlink_components(&repository, &out)?;
     let out_target = repository.join(&out);
-    if std::fs::symlink_metadata(&out_target).is_ok() {
-        return Err("GIT_REGRESSION_OUTPUT_EXISTS".to_string());
-    }
-    if let Some(parent) = out_target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::create_dir(&out_target).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            "GIT_REGRESSION_OUTPUT_EXISTS".to_string()
-        } else {
-            e.to_string()
+    let created_out_dir = if std::fs::symlink_metadata(&out_target).is_ok() {
+        if !exec.overwrite {
+            return Err("GIT_REGRESSION_OUTPUT_EXISTS".to_string());
         }
-    })?;
+        validate_managed_output_dir_for_overwrite(&out_target)?;
+        false
+    } else {
+        if let Some(parent) = out_target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        verify_no_symlink_components(&repository, &out)?;
+        std::fs::create_dir(&out_target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                "GIT_REGRESSION_OUTPUT_EXISTS".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
+        true
+    };
 
     let mut omitted = HashSet::new();
     omitted.insert(portable_path_key(&test)?);
@@ -1278,20 +1502,39 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         let sealed = seal_manifest_artifact_value(source_manifest)?;
         let summary_text = render_git_regression_summary(&sealed, options)?;
 
+        verify_no_symlink_components(&repository, &out)?;
+        let req_path = out_target.join("executed-request.json");
+        let summary_path = out_target.join("summary.md");
+        let manifest_path = out_target.join("manifest.json");
+        for target_file in [&req_path, &summary_path, &manifest_path] {
+            if let Ok(m) = std::fs::symlink_metadata(target_file)
+                && (engine_rs::scan::is_symlink_or_reparse_dir(&m) || !m.file_type().is_file())
+            {
+                return Err("GIT_REGRESSION_OUTPUT_SYMLINK_FORBIDDEN".to_string());
+            }
+        }
         let req_text = format!("{}\n", canonicalize(&request)?);
         let manifest_text = format!("{}\n", canonicalize(&sealed)?);
-        std::fs::write(out_target.join("executed-request.json"), req_text)
-            .map_err(|e| e.to_string())?;
-        std::fs::write(out_target.join("summary.md"), summary_text).map_err(|e| e.to_string())?;
+        std::fs::write(&req_path, req_text).map_err(|e| e.to_string())?;
+        std::fs::write(&summary_path, summary_text).map_err(|e| e.to_string())?;
         let pending = out_target.join(format!(".manifest-{seq}.tmp"));
-        std::fs::write(&pending, manifest_text).map_err(|e| e.to_string())?;
-        std::fs::rename(&pending, out_target.join("manifest.json")).map_err(|e| e.to_string())?;
+        std::fs::write(&pending, &manifest_text).map_err(|e| e.to_string())?;
+        std::fs::rename(&pending, &manifest_path).map_err(|e| e.to_string())?;
+        if exec.sync_last_manifest
+            && sealed
+                .get("decision")
+                .and_then(|d| d.get("status"))
+                .and_then(Value::as_str)
+                == Some("VERIFIED")
+        {
+            sync_verified_last_manifest(&repository, &manifest_text, seq);
+        }
         Ok::<Value, String>(sealed)
     }
     .await;
 
     let _ = std::fs::remove_dir_all(&temp_root);
-    if result.is_err() {
+    if result.is_err() && created_out_dir {
         let _ = std::fs::remove_dir(&out_target);
     }
     result

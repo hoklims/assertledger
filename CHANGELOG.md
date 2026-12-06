@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.14.0] - 2026-12-06
+
+AssertLedger v3.14.0 streamlines the nominal path to a first real regression proof in one command,
+brings PR-native `check` verification and sticky verdict comments to the official GitHub Action,
+and modularizes the largest internal CLI and harness modules without changing any public contract:
+
+- **1-command `assertledger check` auto-discovery, safe `--overwrite`, and automatic proof sync (`git_regression.rs`, `engine_cli/check.rs`)**:
+  - `--test` is now optional: when omitted, `assertledger check` runs argv-only `git diff --name-only --diff-filter=AM -z <before> <after> --` and auto-selects the single changed regression test file (`.test.*` / `.spec.*` / `tests/*.rs`), failing closed with `GIT_REGRESSION_TEST_AMBIGUOUS` listing all candidates if more than one changed.
+  - When `--base-test` is omitted and no `assertledger.config.json` exists yet, `check` safely auto-selects the nearest sibling test files in the same ecosystem so fresh repositories work out of the box.
+  - Added `--overwrite` to safely replace a previous managed AssertLedger output directory (refusing symlinks, subdirectories, or unrecognized files fail-closed with `GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED`).
+  - Verified `check` runs automatically mirror the sealed manifest atomically (symlink-safe) to `.assertledger/last-manifest.json` so `assertledger status` and `hook --strict` immediately see the fresh `HEAD`-bound proof.
+- **PR-first GitHub Action (`action.yml`, `examples/github-actions/assertledger-pr-check.yml`)**:
+  - Added native `command: check` support to `action.yml` with PR base/head SHA defaults, optional `test` / `base-test` auto-discovery, `container-image`, `overwrite`, and opt-in `comment-on-pr: "true"` (creates/updates a single sticky `<!-- assertledger-pr-verdict -->` PR comment authored by `github-actions[bot]`).
+  - Added a ready-to-copy workflow template in `examples/github-actions/assertledger-pr-check.yml` and updated `README.md` / `README.fr.md`.
+- **Internal modularization (`crates/engine-rs/src/plug/`, `crates/app/src/units/engine_cli/`)**:
+  - Split `crates/engine-rs/src/plug.rs` (2,832 lines) into `plug/{mod.rs, git_config.rs, gate.rs}` with 100% preserved public exports and zero-shell boundary.
+  - Split `crates/app/src/units/engine_cli.rs` (8,282 lines) into `engine_cli/{mod.rs, check.rs, client_setup.rs, render.rs, usage.rs, tests.rs}` with zero behavioral regressions.
+
 ## [3.13.0] - 2026-12-06
 
 AssertLedger v3.13.0 hardens real-world reliability, Label honesty, and developer ergonomics based on
