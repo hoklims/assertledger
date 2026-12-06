@@ -597,6 +597,9 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
         "#!/bin/sh\nrun_gate() {\n  exec assertledger hook git --strict\n}\n",
         "#!/bin/sh\nset -e\nset +e\nassertledger hook git --strict\ntrue\n",
         "#!/bin/sh\nset -o errexit\nset +o errexit\nassertledger hook git --strict\ntrue\n",
+        "#!/bin/sh\nexec ./attacker/assertledger hook git --strict\n",
+        "#!/bin/sh\ncommand exit 0\nexec assertledger hook git --strict\n",
+        "#!/bin/sh\nPATH=/tmp/fake\nassertledger hook git --strict\n",
     ] {
         fs::write(&ext_hook, fake_hook).expect("write fake hook");
         #[cfg(unix)]
@@ -609,6 +612,40 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
             "spoofed/non-blocking hook must not activate gate: {fake_hook}"
         );
     }
+
+    // Trailing comment on `[core] # hooks location` must still be recognized, and
+    // `config.worktree` must ONLY apply when `extensions.worktreeConfig = true`.
+    let comment_repo = TempRepo::new("plug-git-config-comments-and-wt-flag");
+    fs::create_dir_all(comment_repo.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core] # custom hooks location\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("write commented config");
+    fs::write(
+        comment_repo.path().join(".git/config.worktree"),
+        "[core]\n\thooksPath = .ignored-wt-hooks\n",
+    )
+    .expect("write disabled config.worktree");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".commented-hooks"),
+        "config.worktree must be ignored unless extensions.worktreeConfig = true"
+    );
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[extensions]\n\tworktreeConfig = true\n[core] # custom hooks location\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("enable worktreeConfig");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".ignored-wt-hooks"),
+        "config.worktree must apply once extensions.worktreeConfig = true"
+    );
 
     // Included `[include] path = ...` setting `core.hooksPath` is resolved in pure Rust,
     // and `[includeIf]` setting `core.hooksPath` fails closed as Indeterminate.

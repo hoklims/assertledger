@@ -300,11 +300,48 @@ fn clean_git_config_value(raw: &str) -> String {
     }
 }
 
+fn strip_git_config_comment(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            out.push(ch);
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_git_config_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn scan_git_config_file_for_hooks_path(
     path: &Path,
     depth: usize,
     conditional: bool,
     current: &mut EffectiveGitHooksPath,
+    worktree_config_enabled: Option<&mut bool>,
 ) {
     if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
         return;
@@ -342,33 +379,58 @@ fn scan_git_config_file_for_hooks_path(
     enum Section {
         Other,
         Core,
+        Extensions,
         Include,
         IncludeIf,
     }
     let mut section = Section::Other;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut wt_flag = worktree_config_enabled;
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let stripped = strip_git_config_comment(raw_line);
+        let line = stripped.trim();
+        if line.is_empty() {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            let header = line[1..line.len() - 1].trim();
-            let header_low = header.to_ascii_lowercase();
-            section = if header_low == "core" {
-                Section::Core
-            } else if header_low == "include" {
-                Section::Include
-            } else if header_low == "includeif"
-                || header_low.starts_with("includeif ")
-                || header_low.starts_with("includeif\t")
-            {
-                Section::IncludeIf
-            } else {
-                Section::Other
-            };
-            continue;
+        if line.starts_with('[') {
+            if let Some(close_idx) = line.find(']') {
+                let header = line[1..close_idx].trim();
+                let header_low = header.to_ascii_lowercase();
+                section = if header_low == "core" {
+                    Section::Core
+                } else if header_low == "extensions" {
+                    Section::Extensions
+                } else if header_low == "include" {
+                    Section::Include
+                } else if header_low == "includeif"
+                    || header_low.starts_with("includeif ")
+                    || header_low.starts_with("includeif\t")
+                {
+                    Section::IncludeIf
+                } else {
+                    Section::Other
+                };
+                let rest = line[close_idx + 1..].trim();
+                if rest.is_empty() {
+                    continue;
+                }
+                // Inline key=value on the same line as a `[section]` header: fail closed if
+                // it belongs to a sensitive section (`core`, `extensions`, `include*`).
+                if section != Section::Other {
+                    *current = EffectiveGitHooksPath::Indeterminate(format!(
+                        "unsupported inline Git config syntax in '{}'; cannot verify effective core.hooksPath",
+                        path.display()
+                    ));
+                    return;
+                }
+                continue;
+            }
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "malformed Git config section header in '{}'; cannot verify effective core.hooksPath",
+                path.display()
+            ));
+            return;
         }
         let Some((key, val)) = line.split_once('=') else {
             continue;
@@ -389,6 +451,26 @@ fn scan_git_config_file_for_hooks_path(
                 }
                 *current = EffectiveGitHooksPath::Custom(cleaned);
             }
+            Section::Extensions if key_trimmed.eq_ignore_ascii_case("worktreeconfig") => {
+                if let Some(flag_ref) = wt_flag.as_deref_mut() {
+                    if conditional {
+                        *current = EffectiveGitHooksPath::Indeterminate(format!(
+                            "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
+                            path.display()
+                        ));
+                        return;
+                    }
+                    if let Some(b) = parse_git_config_bool(&cleaned) {
+                        *flag_ref = b;
+                    } else {
+                        *current = EffectiveGitHooksPath::Indeterminate(format!(
+                            "invalid extensions.worktreeConfig value '{cleaned}' in '{}'",
+                            path.display()
+                        ));
+                        return;
+                    }
+                }
+            }
             Section::Include | Section::IncludeIf if key_trimmed.eq_ignore_ascii_case("path") => {
                 let inc_conditional = conditional || section == Section::IncludeIf;
                 if depth >= MAX_GIT_CONFIG_INCLUDE_DEPTH {
@@ -404,7 +486,13 @@ fn scan_git_config_file_for_hooks_path(
                 } else {
                     normalize_lexical_path(base_dir, &cleaned)
                 };
-                scan_git_config_file_for_hooks_path(&target, depth + 1, inc_conditional, current);
+                scan_git_config_file_for_hooks_path(
+                    &target,
+                    depth + 1,
+                    inc_conditional,
+                    current,
+                    wt_flag.as_deref_mut(),
+                );
                 if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
                     return;
                 }
@@ -415,8 +503,8 @@ fn scan_git_config_file_for_hooks_path(
 }
 
 /// Resolves Git's effective `core.hooksPath` in pure Rust across system, global, `[include]` /
-/// `[includeIf]`, repository common config, worktree config, and `GIT_CONFIG_*` environment vars.
-/// Fails closed (`EffectiveGitHooksPath::Indeterminate`) whenever effective config cannot be proven.
+/// `[includeIf]`, repository common config, worktree config (only when `extensions.worktreeConfig`
+/// is enabled), and `GIT_CONFIG_*` environment vars. Fails closed (`Indeterminate`) on ambiguity.
 pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksPath {
     let mut state = EffectiveGitHooksPath::Default;
 
@@ -428,11 +516,17 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
         if let Ok(sys_path) = std::env::var("GIT_CONFIG_SYSTEM") {
             let trimmed = sys_path.trim();
             if !trimmed.is_empty() {
-                scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state);
+                scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state, None);
             }
         } else {
             #[cfg(unix)]
-            scan_git_config_file_for_hooks_path(Path::new("/etc/gitconfig"), 0, false, &mut state);
+            scan_git_config_file_for_hooks_path(
+                Path::new("/etc/gitconfig"),
+                0,
+                false,
+                &mut state,
+                None,
+            );
         }
     }
 
@@ -440,7 +534,7 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
     if let Ok(global_path) = std::env::var("GIT_CONFIG_GLOBAL") {
         let trimmed = global_path.trim();
         if !trimmed.is_empty() {
-            scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state);
+            scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state, None);
         }
     } else {
         let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
@@ -452,7 +546,7 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
                     .map(|h| PathBuf::from(h).join(".config/git/config"))
             });
         if let Some(p) = xdg_cfg {
-            scan_git_config_file_for_hooks_path(&p, 0, false, &mut state);
+            scan_git_config_file_for_hooks_path(&p, 0, false, &mut state, None);
         }
         if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
             scan_git_config_file_for_hooks_path(
@@ -460,20 +554,31 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
                 0,
                 false,
                 &mut state,
+                None,
             );
         }
     }
 
-    // 3. Repository common config
-    scan_git_config_file_for_hooks_path(&info.common_dir.join("config"), 0, false, &mut state);
-
-    // 4. Worktree-local config (if present)
+    // 3. Repository common config (also resolves `extensions.worktreeConfig`)
+    let mut worktree_config_enabled = false;
     scan_git_config_file_for_hooks_path(
-        &info.git_dir.join("config.worktree"),
+        &info.common_dir.join("config"),
         0,
         false,
         &mut state,
+        Some(&mut worktree_config_enabled),
     );
+
+    // 4. Worktree-local config (Git ONLY reads `config.worktree` when `extensions.worktreeConfig` is enabled)
+    if worktree_config_enabled {
+        scan_git_config_file_for_hooks_path(
+            &info.git_dir.join("config.worktree"),
+            0,
+            false,
+            &mut state,
+            None,
+        );
+    }
 
     // 5. Environment overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_PARAMETERS`)
     if let Ok(count_raw) = std::env::var("GIT_CONFIG_COUNT")
@@ -603,137 +708,54 @@ fn strip_inline_shell_comment(line: &str) -> &str {
     line
 }
 
-fn is_strict_git_hook_command_line(line: &str) -> bool {
-    let no_comment = strip_inline_shell_comment(line).trim();
-    if no_comment.is_empty() {
+fn is_allowlisted_strict_git_hook_command(code: &str) -> bool {
+    // Strictly allow ONLY bare `assertledger` / `testforge` (no directory path like `./attacker/assertledger`,
+    // no quotes/expansions, no shell chaining/redirections) invoking `hook git --strict`.
+    if code.contains([
+        '/', '\\', '"', '\'', '$', '`', '|', '&', ';', '>', '<', '(', ')', '{', '}',
+    ]) {
         return false;
     }
-    // Reject shell chaining/suppression operators that could swallow a non-zero exit code.
-    if no_comment.contains("||")
-        || no_comment.contains("&&")
-        || no_comment.contains(';')
-        || no_comment.contains('|')
-        || no_comment.contains('&')
-        || no_comment.contains('`')
-        || no_comment.contains("$(")
-    {
-        return false;
-    }
-    let tokens: Vec<&str> = no_comment.split_whitespace().collect();
-    let cmd_tokens = if tokens.first() == Some(&"exec") {
+    let tokens: Vec<&str> = code.split_whitespace().collect();
+    let cmd = if tokens.first() == Some(&"exec") {
         &tokens[1..]
     } else {
         &tokens[..]
     };
-    if cmd_tokens.len() < 4 {
+    if cmd.len() < 4 {
         return false;
     }
-    let prog = cmd_tokens[0].trim_matches(|c| c == '"' || c == '\'');
-    let prog_base = prog
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(prog)
-        .to_ascii_lowercase();
-    let valid_prog = matches!(
-        prog_base.as_str(),
-        "assertledger" | "assertledger.exe" | "testforge" | "testforge.exe"
-    );
-    if !valid_prog {
+    let valid_prog = matches!(cmd[0], "assertledger" | "testforge");
+    if !valid_prog || cmd[1] != "hook" || cmd[2] != "git" {
         return false;
     }
-    if cmd_tokens[1] != "hook" || cmd_tokens[2] != "git" {
-        return false;
-    }
-    cmd_tokens[3..].contains(&"--strict")
+    // Every remaining argument must be an allowlisted hook flag (`--strict`, `--lang`, `fr`, `en`).
+    let rest = &cmd[3..];
+    rest.contains(&"--strict")
+        && rest.iter().all(|tok| {
+            matches!(
+                *tok,
+                "--strict" | "--lang" | "--lang=fr" | "--lang=en" | "fr" | "en"
+            )
+        })
 }
 
-fn line_has_unbounded_shell_control_flow(code: &str) -> bool {
-    // Conservatively reject any control-flow keyword, function definition, subshell, heredoc,
-    // line continuation, or compound operator whose unconditional execution cannot be proven.
-    if code.ends_with('\\')
-        || code.contains("<<")
-        || code.contains("||")
-        || code.contains("&&")
-        || code.contains(';')
-        || code.contains('{')
-        || code.contains('}')
-        || code.contains('(')
-        || code.contains(')')
-    {
-        return true;
-    }
-    let first = code.split_whitespace().next().unwrap_or("");
+fn is_allowlisted_errexit_only_set_line(code: &str) -> bool {
     matches!(
-        first,
-        "if" | "elif"
-            | "else"
-            | "then"
-            | "fi"
-            | "case"
-            | "esac"
-            | "for"
-            | "while"
-            | "until"
-            | "select"
-            | "do"
-            | "done"
-            | "function"
-            | "exit"
-            | "return"
-            | "eval"
-            | "trap"
+        code,
+        "set -e" | "set -eu" | "set -euo pipefail" | "set -o errexit"
     )
 }
 
-fn update_errexit_from_set_line(code: &str, exit_on_error: &mut bool) -> bool {
-    let tokens: Vec<&str> = code.split_whitespace().collect();
-    if tokens.first() != Some(&"set") || tokens.len() < 2 {
-        return false;
-    }
-    let mut idx = 1usize;
-    let mut touched = false;
-    while idx < tokens.len() {
-        let tok = tokens[idx];
-        if tok == "--" {
-            break;
-        }
-        if tok == "-o" {
-            if tokens.get(idx + 1) == Some(&"errexit") {
-                *exit_on_error = true;
-                touched = true;
-            }
-            idx += 2;
-            continue;
-        }
-        if tok == "+o" {
-            if tokens.get(idx + 1) == Some(&"errexit") {
-                *exit_on_error = false;
-                touched = true;
-            }
-            idx += 2;
-            continue;
-        }
-        if tok.starts_with('-') && !tok.starts_with("--") && tok.contains('e') {
-            *exit_on_error = true;
-            touched = true;
-        } else if tok.starts_with('+') && !tok.starts_with("++") && tok.contains('e') {
-            *exit_on_error = false;
-            touched = true;
-        }
-        idx += 1;
-    }
-    touched
-}
-
+/// Strictly allowlist-validates that a Git `pre-push` hook unconditionally executes
+/// `assertledger hook git --strict` without any arbitrary shell prelude, path override,
+/// conditional branching, command prefix, or trailing exit-status masking.
 fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
     // Fast path: exact byte-for-byte match with AssertLedger's managed strict pre-push wrapper.
     if content == git_pre_push_hook_content(true) {
         return true;
     }
-    let mut exit_on_error = false;
-    let mut exit_on_error_at_invocation = false;
     let mut found_invocation = false;
-    let mut has_commands_after_invocation = false;
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -743,34 +765,18 @@ fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
         if code.is_empty() {
             continue;
         }
-        if !found_invocation {
-            // Before the strict invocation, reject ANY shell control flow, function, subshell,
-            // compound operator, or early exit so conditional/unreachable invocations never pass.
-            if line_has_unbounded_shell_control_flow(code) {
-                return false;
-            }
-            if update_errexit_from_set_line(code, &mut exit_on_error) {
-                continue;
-            }
-            if is_strict_git_hook_command_line(code) {
-                found_invocation = true;
-                exit_on_error_at_invocation = exit_on_error;
-                // Because zero control-flow constructs preceded this top-level line, `exec`
-                // unconditionally replaces the shell process with the strict hook.
-                if code.starts_with("exec ") {
-                    return true;
-                }
-            }
+        if !found_invocation && is_allowlisted_errexit_only_set_line(code) {
             continue;
         }
-        // After the strict invocation, any subsequent command without `set -e` active at the
-        // invocation site (or any explicit `exit 0` / `exit`) could overwrite `$?`.
-        has_commands_after_invocation = true;
-        if code == "exit 0" || code == "exit" {
-            return false;
+        if !found_invocation && is_allowlisted_strict_git_hook_command(code) {
+            found_invocation = true;
+            continue;
         }
+        // Fail closed on ANY other shell line (arbitrary commands, `command exit 0`, `builtin`,
+        // `source`, `if`, `set +e`, `PATH=...`, trailing commands, etc.).
+        return false;
     }
-    found_invocation && (!has_commands_after_invocation || exit_on_error_at_invocation)
+    found_invocation
 }
 
 fn check_strict_git_hook(path: &Path) -> StrictGitHookState {
