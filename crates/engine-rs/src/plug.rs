@@ -755,16 +755,37 @@ fn is_allowlisted_errexit_only_set_line(code: &str) -> bool {
     )
 }
 
+fn is_allowlisted_hook_shebang(first_line: &str) -> bool {
+    let trimmed = first_line.trim_end_matches('\r').trim();
+    matches!(
+        trimmed,
+        "#!/bin/sh"
+            | "#!/bin/sh -e"
+            | "#!/usr/bin/env sh"
+            | "#!/bin/bash"
+            | "#!/bin/bash -e"
+            | "#!/usr/bin/env bash"
+    )
+}
+
 /// Strictly allowlist-validates that a Git `pre-push` hook unconditionally executes
 /// `assertledger hook git --strict` without any arbitrary shell prelude, path override,
-/// conditional branching, command prefix, or trailing exit-status masking.
+/// conditional branching, command prefix, dangerous shebang flags (`#!/bin/sh -n`), or
+/// trailing exit-status masking.
 fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
     // Fast path: exact byte-for-byte match with AssertLedger's managed strict pre-push wrapper.
     if content == git_pre_push_hook_content(true) {
         return true;
     }
+    let mut lines = content.lines();
+    let Some(first_line) = lines.next() else {
+        return false;
+    };
+    if !is_allowlisted_hook_shebang(first_line) {
+        return false;
+    }
     let mut found_invocation = false;
-    for raw_line in content.lines() {
+    for raw_line in lines {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;

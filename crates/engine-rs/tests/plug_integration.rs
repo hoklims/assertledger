@@ -600,6 +600,8 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
         "#!/bin/sh\nexec ./attacker/assertledger hook git --strict\n",
         "#!/bin/sh\ncommand exit 0\nexec assertledger hook git --strict\n",
         "#!/bin/sh\nPATH=/tmp/fake\nassertledger hook git --strict\n",
+        "#!/bin/sh -n\nexec assertledger hook git --strict\n",
+        "#!/bin/true\nexec assertledger hook git --strict\n",
     ] {
         fs::write(&ext_hook, fake_hook).expect("write fake hook");
         #[cfg(unix)]
