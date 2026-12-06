@@ -268,50 +268,253 @@ pub fn resolve_git_dirs(root: &Path) -> Option<GitDirInfo> {
     None
 }
 
-fn parse_core_hooks_path_from_config(text: &str) -> Option<String> {
-    let mut in_core = false;
-    let mut found: Option<String> = None;
+const MAX_GIT_CONFIG_INCLUDE_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectiveGitHooksPath {
+    Default,
+    Custom(String),
+    Indeterminate(String),
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn clean_git_config_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner.trim().to_string()
+    } else {
+        trimmed
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+}
+
+fn scan_git_config_file_for_hooks_path(
+    path: &Path,
+    depth: usize,
+    conditional: bool,
+    current: &mut EffectiveGitHooksPath,
+) {
+    if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
+        return;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "unreadable Git config '{}'; cannot verify effective core.hooksPath",
+                path.display()
+            ));
+            return;
+        }
+    };
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_GIT_META_BYTES
+    {
+        *current = EffectiveGitHooksPath::Indeterminate(format!(
+            "refusing symlink or oversized Git config '{}'; cannot verify effective core.hooksPath",
+            path.display()
+        ));
+        return;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        *current = EffectiveGitHooksPath::Indeterminate(format!(
+            "failed to read Git config '{}'; cannot verify effective core.hooksPath",
+            path.display()
+        ));
+        return;
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Other,
+        Core,
+        Include,
+        IncludeIf,
+    }
+    let mut section = Section::Other;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
-            in_core = section.eq_ignore_ascii_case("core");
+            let header = line[1..line.len() - 1].trim();
+            let header_low = header.to_ascii_lowercase();
+            section = if header_low == "core" {
+                Section::Core
+            } else if header_low == "include" {
+                Section::Include
+            } else if header_low == "includeif"
+                || header_low.starts_with("includeif ")
+                || header_low.starts_with("includeif\t")
+            {
+                Section::IncludeIf
+            } else {
+                Section::Other
+            };
             continue;
         }
-        if !in_core {
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key_trimmed = key.trim();
+        let cleaned = clean_git_config_value(val);
+        if cleaned.is_empty() {
             continue;
         }
-        if let Some((key, val)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case("hookspath")
-        {
-            let trimmed = val.trim();
-            let cleaned =
-                if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                    inner.trim()
+        match section {
+            Section::Core if key_trimmed.eq_ignore_ascii_case("hookspath") => {
+                if conditional {
+                    *current = EffectiveGitHooksPath::Indeterminate(format!(
+                        "conditional Git [includeIf] in '{}' sets core.hooksPath ('{cleaned}'); cannot statically prove effective hooksPath",
+                        path.display()
+                    ));
+                    return;
+                }
+                *current = EffectiveGitHooksPath::Custom(cleaned);
+            }
+            Section::Include | Section::IncludeIf if key_trimmed.eq_ignore_ascii_case("path") => {
+                let inc_conditional = conditional || section == Section::IncludeIf;
+                if depth >= MAX_GIT_CONFIG_INCLUDE_DEPTH {
+                    *current = EffectiveGitHooksPath::Indeterminate(format!(
+                        "Git config include depth limit exceeded at '{}'",
+                        path.display()
+                    ));
+                    return;
+                }
+                let raw_target = expand_tilde_path(&cleaned);
+                let target = if raw_target.is_absolute() {
+                    raw_target
                 } else {
-                    trimmed.split(['#', ';']).next().unwrap_or("").trim()
+                    normalize_lexical_path(base_dir, &cleaned)
                 };
-            if !cleaned.is_empty() {
-                found = Some(cleaned.to_string());
+                scan_git_config_file_for_hooks_path(&target, depth + 1, inc_conditional, current);
+                if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resolves Git's effective `core.hooksPath` in pure Rust across system, global, `[include]` /
+/// `[includeIf]`, repository common config, worktree config, and `GIT_CONFIG_*` environment vars.
+/// Fails closed (`EffectiveGitHooksPath::Indeterminate`) whenever effective config cannot be proven.
+pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksPath {
+    let mut state = EffectiveGitHooksPath::Default;
+
+    // 1. System config (unless GIT_CONFIG_NOSYSTEM is truthy)
+    let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if !nosystem {
+        if let Ok(sys_path) = std::env::var("GIT_CONFIG_SYSTEM") {
+            let trimmed = sys_path.trim();
+            if !trimmed.is_empty() {
+                scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state);
+            }
+        } else {
+            #[cfg(unix)]
+            scan_git_config_file_for_hooks_path(Path::new("/etc/gitconfig"), 0, false, &mut state);
+        }
+    }
+
+    // 2. Global user config (`GIT_CONFIG_GLOBAL`, or XDG + `~/.gitconfig`)
+    if let Ok(global_path) = std::env::var("GIT_CONFIG_GLOBAL") {
+        let trimmed = global_path.trim();
+        if !trimmed.is_empty() {
+            scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state);
+        }
+    } else {
+        let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|v| PathBuf::from(v).join("git/config"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .map(|h| PathBuf::from(h).join(".config/git/config"))
+            });
+        if let Some(p) = xdg_cfg {
+            scan_git_config_file_for_hooks_path(&p, 0, false, &mut state);
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            scan_git_config_file_for_hooks_path(
+                &PathBuf::from(home).join(".gitconfig"),
+                0,
+                false,
+                &mut state,
+            );
+        }
+    }
+
+    // 3. Repository common config
+    scan_git_config_file_for_hooks_path(&info.common_dir.join("config"), 0, false, &mut state);
+
+    // 4. Worktree-local config (if present)
+    scan_git_config_file_for_hooks_path(
+        &info.git_dir.join("config.worktree"),
+        0,
+        false,
+        &mut state,
+    );
+
+    // 5. Environment overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_PARAMETERS`)
+    if let Ok(count_raw) = std::env::var("GIT_CONFIG_COUNT")
+        && let Ok(count) = count_raw.trim().parse::<usize>()
+    {
+        for idx in 0..count.min(256) {
+            if let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{idx}"))
+                && k.trim().eq_ignore_ascii_case("core.hookspath")
+            {
+                match std::env::var(format!("GIT_CONFIG_VALUE_{idx}")) {
+                    Ok(v) if !v.trim().is_empty() => {
+                        state = EffectiveGitHooksPath::Custom(v.trim().to_string());
+                    }
+                    _ => {
+                        state = EffectiveGitHooksPath::Indeterminate(
+                            "GIT_CONFIG_KEY specifies core.hooksPath with empty/missing value"
+                                .to_string(),
+                        );
+                    }
+                }
             }
         }
     }
-    found
+    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS")
+        && params.to_ascii_lowercase().contains("hookspath")
+    {
+        state = EffectiveGitHooksPath::Indeterminate(
+            "GIT_CONFIG_PARAMETERS overrides core.hooksPath; cannot statically verify effective hooksPath"
+                .to_string(),
+        );
+    }
+
+    state
 }
 
-/// Reads `[core] hooksPath` from Git's worktree or common config in pure Rust (no shell).
+/// Reads `[core] hooksPath` across Git's effective configuration scopes in pure Rust (no shell).
 pub fn read_git_core_hooks_path(info: &GitDirInfo) -> Option<String> {
-    if let Some(wt_cfg) =
-        read_text_no_symlink(&info.git_dir.join("config.worktree"), MAX_GIT_META_BYTES)
-        && let Some(hp) = parse_core_hooks_path_from_config(&wt_cfg)
-    {
-        return Some(hp);
+    match resolve_effective_git_hooks_path(info) {
+        EffectiveGitHooksPath::Custom(hp) => Some(hp),
+        _ => None,
     }
-    let cfg = read_text_no_symlink(&info.common_dir.join("config"), MAX_GIT_META_BYTES)?;
-    parse_core_hooks_path_from_config(&cfg)
 }
 
 fn is_hex_oid(s: &str) -> bool {
@@ -482,12 +685,53 @@ fn line_has_unbounded_shell_control_flow(code: &str) -> bool {
     )
 }
 
+fn update_errexit_from_set_line(code: &str, exit_on_error: &mut bool) -> bool {
+    let tokens: Vec<&str> = code.split_whitespace().collect();
+    if tokens.first() != Some(&"set") || tokens.len() < 2 {
+        return false;
+    }
+    let mut idx = 1usize;
+    let mut touched = false;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if tok == "--" {
+            break;
+        }
+        if tok == "-o" {
+            if tokens.get(idx + 1) == Some(&"errexit") {
+                *exit_on_error = true;
+                touched = true;
+            }
+            idx += 2;
+            continue;
+        }
+        if tok == "+o" {
+            if tokens.get(idx + 1) == Some(&"errexit") {
+                *exit_on_error = false;
+                touched = true;
+            }
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') && !tok.starts_with("--") && tok.contains('e') {
+            *exit_on_error = true;
+            touched = true;
+        } else if tok.starts_with('+') && !tok.starts_with("++") && tok.contains('e') {
+            *exit_on_error = false;
+            touched = true;
+        }
+        idx += 1;
+    }
+    touched
+}
+
 fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
     // Fast path: exact byte-for-byte match with AssertLedger's managed strict pre-push wrapper.
     if content == git_pre_push_hook_content(true) {
         return true;
     }
     let mut exit_on_error = false;
+    let mut exit_on_error_at_invocation = false;
     let mut found_invocation = false;
     let mut has_commands_after_invocation = false;
     for raw_line in content.lines() {
@@ -499,25 +743,18 @@ fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
         if code.is_empty() {
             continue;
         }
-        // Track `set -e` / `set -eu` / `set -euo pipefail` so we know whether subsequent commands
-        // can mask a non-zero hook exit code.
-        if code.starts_with("set ")
-            && code
-                .split_whitespace()
-                .skip(1)
-                .any(|flag| flag.starts_with('-') && !flag.starts_with("--") && flag.contains('e'))
-        {
-            exit_on_error = true;
-            continue;
-        }
         if !found_invocation {
             // Before the strict invocation, reject ANY shell control flow, function, subshell,
             // compound operator, or early exit so conditional/unreachable invocations never pass.
             if line_has_unbounded_shell_control_flow(code) {
                 return false;
             }
+            if update_errexit_from_set_line(code, &mut exit_on_error) {
+                continue;
+            }
             if is_strict_git_hook_command_line(code) {
                 found_invocation = true;
+                exit_on_error_at_invocation = exit_on_error;
                 // Because zero control-flow constructs preceded this top-level line, `exec`
                 // unconditionally replaces the shell process with the strict hook.
                 if code.starts_with("exec ") {
@@ -526,14 +763,14 @@ fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
             }
             continue;
         }
-        // After the strict invocation, any subsequent command without `set -e` (or any explicit
-        // `exit 0` / `exit`) could overwrite `$?`.
+        // After the strict invocation, any subsequent command without `set -e` active at the
+        // invocation site (or any explicit `exit 0` / `exit`) could overwrite `$?`.
         has_commands_after_invocation = true;
         if code == "exit 0" || code == "exit" {
             return false;
         }
     }
-    found_invocation && (!has_commands_after_invocation || exit_on_error)
+    found_invocation && (!has_commands_after_invocation || exit_on_error_at_invocation)
 }
 
 fn check_strict_git_hook(path: &Path) -> StrictGitHookState {
@@ -567,7 +804,14 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
     let git_info = resolve_git_dirs(root);
     let git_repo_detected = git_info.is_some();
     let git_worktree = git_info.as_ref().is_some_and(|g| g.is_worktree);
-    let custom_git_hooks_path = git_info.as_ref().and_then(read_git_core_hooks_path);
+    let effective_hooks_path = git_info
+        .as_ref()
+        .map(resolve_effective_git_hooks_path)
+        .unwrap_or(EffectiveGitHooksPath::Default);
+    let custom_git_hooks_path = match &effective_hooks_path {
+        EffectiveGitHooksPath::Custom(hp) => Some(hp.clone()),
+        _ => None,
+    };
 
     let mut details = PlugGateDetails {
         git_repo_detected,
@@ -603,63 +847,71 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
     // hooks), AssertLedger does not manage `.git/hooks/pre-push` so `lock.gate` may be `false`,
     // yet the user can still activate the Git gate externally by chaining `assertledger hook git --strict`.
     let git_gate_active = if let Some(ref info) = git_info {
-        if let Some(ref hp) = custom_git_hooks_path {
-            let hooks_dir = normalize_lexical_path(root, hp);
-            match check_strict_git_hook(&hooks_dir.join("pre-push")) {
-                StrictGitHookState::Active => true,
-                StrictGitHookState::NotExecutable => {
-                    details.gate_warning = Some(format!(
-                        "Git hook {hp}/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x {hp}/pre-push)"
-                    ));
-                    false
-                }
-                StrictGitHookState::MissingOrUnchained => {
-                    if lock_gate {
+        match &effective_hooks_path {
+            EffectiveGitHooksPath::Indeterminate(reason) => {
+                details.gate_warning = Some(reason.clone());
+                false
+            }
+            EffectiveGitHooksPath::Custom(hp) => {
+                let hooks_dir = normalize_lexical_path(root, hp);
+                match check_strict_git_hook(&hooks_dir.join("pre-push")) {
+                    StrictGitHookState::Active => true,
+                    StrictGitHookState::NotExecutable => {
                         details.gate_warning = Some(format!(
-                            "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                            "Git hook {hp}/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x {hp}/pre-push)"
                         ));
+                        false
                     }
-                    false
+                    StrictGitHookState::MissingOrUnchained => {
+                        if lock_gate {
+                            details.gate_warning = Some(format!(
+                                "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                            ));
+                        }
+                        false
+                    }
                 }
             }
-        } else if info.is_worktree {
-            match check_strict_git_hook(&info.common_dir.join("hooks").join("pre-push")) {
-                StrictGitHookState::Active => true,
-                StrictGitHookState::NotExecutable => {
-                    details.gate_warning = Some(
-                        "Main repository's .git/hooks/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x .git/hooks/pre-push)"
-                            .to_string(),
-                    );
-                    false
-                }
-                StrictGitHookState::MissingOrUnchained => {
-                    if lock_gate {
+            EffectiveGitHooksPath::Default if info.is_worktree => {
+                match check_strict_git_hook(&info.common_dir.join("hooks").join("pre-push")) {
+                    StrictGitHookState::Active => true,
+                    StrictGitHookState::NotExecutable => {
                         details.gate_warning = Some(
-                            "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
+                            "Main repository's .git/hooks/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x .git/hooks/pre-push)"
                                 .to_string(),
                         );
+                        false
                     }
-                    false
+                    StrictGitHookState::MissingOrUnchained => {
+                        if lock_gate {
+                            details.gate_warning = Some(
+                                "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
+                                    .to_string(),
+                            );
+                        }
+                        false
+                    }
                 }
             }
-        } else {
-            match check_strict_git_hook(&root.join(GIT_HOOK_REL_PATH)) {
-                StrictGitHookState::Active => true,
-                StrictGitHookState::NotExecutable => {
-                    details.gate_warning = Some(
-                        "Git hook .git/hooks/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x .git/hooks/pre-push)"
-                            .to_string(),
-                    );
-                    false
-                }
-                StrictGitHookState::MissingOrUnchained => {
-                    if lock_gate {
+            EffectiveGitHooksPath::Default => {
+                match check_strict_git_hook(&root.join(GIT_HOOK_REL_PATH)) {
+                    StrictGitHookState::Active => true,
+                    StrictGitHookState::NotExecutable => {
                         details.gate_warning = Some(
-                            "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
+                            "Git hook .git/hooks/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x .git/hooks/pre-push)"
                                 .to_string(),
                         );
+                        false
                     }
-                    false
+                    StrictGitHookState::MissingOrUnchained => {
+                        if lock_gate {
+                            details.gate_warning = Some(
+                                "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
+                                    .to_string(),
+                            );
+                        }
+                        false
+                    }
                 }
             }
         }
@@ -1708,69 +1960,91 @@ fn plug_repository_internal(
             "assertledger hook git"
         };
         if let Some(git_info) = resolve_git_dirs(root) {
-            if let Some(custom_hp) = read_git_core_hooks_path(&git_info) {
-                let detail = format!(
-                    "custom Git core.hooksPath detected ('{custom_hp}'); .git/hooks/pre-push would be ignored — chain '{chain_cmd}' in {custom_hp}/pre-push"
-                );
-                if preserve_existing_git_hook {
-                    planned.push(PlannedWrite::SkipExisting {
-                        rel_path: GIT_HOOK_REL_PATH.to_string(),
-                        kind: "git-pre-push-hook".to_string(),
-                        detail,
-                    });
-                } else {
-                    planned.push(PlannedWrite::Conflict {
-                        rel_path: GIT_HOOK_REL_PATH.to_string(),
-                        kind: "git-pre-push-hook".to_string(),
-                        detail,
-                    });
+            match resolve_effective_git_hooks_path(&git_info) {
+                EffectiveGitHooksPath::Indeterminate(reason) => {
+                    let detail = format!(
+                        "{reason}; refusing to install .git/hooks/pre-push blindly — chain '{chain_cmd}' in your active Git pre-push hook"
+                    );
+                    if preserve_existing_git_hook {
+                        planned.push(PlannedWrite::SkipExisting {
+                            rel_path: GIT_HOOK_REL_PATH.to_string(),
+                            kind: "git-pre-push-hook".to_string(),
+                            detail,
+                        });
+                    } else {
+                        planned.push(PlannedWrite::Conflict {
+                            rel_path: GIT_HOOK_REL_PATH.to_string(),
+                            kind: "git-pre-push-hook".to_string(),
+                            detail,
+                        });
+                    }
                 }
-            } else if git_info.is_worktree {
-                let detail = format!(
-                    "Git worktree detected (.git is a file); configure '{chain_cmd}' in the main repository's .git/hooks/pre-push"
-                );
-                if preserve_existing_git_hook {
-                    planned.push(PlannedWrite::SkipExisting {
-                        rel_path: GIT_HOOK_REL_PATH.to_string(),
-                        kind: "git-pre-push-hook".to_string(),
-                        detail,
-                    });
-                } else {
-                    planned.push(PlannedWrite::Conflict {
-                        rel_path: GIT_HOOK_REL_PATH.to_string(),
-                        kind: "git-pre-push-hook".to_string(),
-                        detail,
-                    });
+                EffectiveGitHooksPath::Custom(custom_hp) => {
+                    let detail = format!(
+                        "custom Git core.hooksPath detected ('{custom_hp}'); .git/hooks/pre-push would be ignored — chain '{chain_cmd}' in {custom_hp}/pre-push"
+                    );
+                    if preserve_existing_git_hook {
+                        planned.push(PlannedWrite::SkipExisting {
+                            rel_path: GIT_HOOK_REL_PATH.to_string(),
+                            kind: "git-pre-push-hook".to_string(),
+                            detail,
+                        });
+                    } else {
+                        planned.push(PlannedWrite::Conflict {
+                            rel_path: GIT_HOOK_REL_PATH.to_string(),
+                            kind: "git-pre-push-hook".to_string(),
+                            detail,
+                        });
+                    }
                 }
-            } else {
-                let planned_git = plan_managed_text_file(
-                    root,
-                    GIT_HOOK_REL_PATH,
-                    "git-pre-push-hook",
-                    GIT_HOOK_MARKER,
-                    &git_pre_push_hook_content(gate),
-                    true,
-                    &prev_lock_map,
-                )?;
-                let planned_git = match planned_git {
-                    PlannedWrite::Conflict {
-                        rel_path,
-                        kind,
-                        detail,
-                    } if preserve_existing_git_hook
-                        && detail == "existing user-owned file without AssertLedger marker" =>
-                    {
-                        PlannedWrite::SkipExisting {
+                EffectiveGitHooksPath::Default if git_info.is_worktree => {
+                    let detail = format!(
+                        "Git worktree detected (.git is a file); configure '{chain_cmd}' in the main repository's .git/hooks/pre-push"
+                    );
+                    if preserve_existing_git_hook {
+                        planned.push(PlannedWrite::SkipExisting {
+                            rel_path: GIT_HOOK_REL_PATH.to_string(),
+                            kind: "git-pre-push-hook".to_string(),
+                            detail,
+                        });
+                    } else {
+                        planned.push(PlannedWrite::Conflict {
+                            rel_path: GIT_HOOK_REL_PATH.to_string(),
+                            kind: "git-pre-push-hook".to_string(),
+                            detail,
+                        });
+                    }
+                }
+                EffectiveGitHooksPath::Default => {
+                    let planned_git = plan_managed_text_file(
+                        root,
+                        GIT_HOOK_REL_PATH,
+                        "git-pre-push-hook",
+                        GIT_HOOK_MARKER,
+                        &git_pre_push_hook_content(gate),
+                        true,
+                        &prev_lock_map,
+                    )?;
+                    let planned_git = match planned_git {
+                        PlannedWrite::Conflict {
                             rel_path,
                             kind,
-                            detail: format!(
-                                "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
-                            ),
+                            detail,
+                        } if preserve_existing_git_hook
+                            && detail == "existing user-owned file without AssertLedger marker" =>
+                        {
+                            PlannedWrite::SkipExisting {
+                                rel_path,
+                                kind,
+                                detail: format!(
+                                    "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
+                                ),
+                            }
                         }
-                    }
-                    other => other,
-                };
-                planned.push(planned_git);
+                        other => other,
+                    };
+                    planned.push(planned_git);
+                }
             }
         } else if require_git_dir {
             planned.push(PlannedWrite::Conflict {

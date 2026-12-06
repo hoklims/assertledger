@@ -587,7 +587,7 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
     let ext_hook = ext_git.path().join(".githooks/pre-push");
 
     // Commented-out, suppressed (`|| true`), conditional (`if false`), function-wrapped,
-    // or post-`exit 0` invocations must NOT count as active.
+    // `set +e`-disabled, or post-`exit 0` invocations must NOT count as active.
     for fake_hook in [
         "#!/bin/sh\n# assertledger hook git --strict\nexit 0\n",
         "#!/bin/sh\nassertledger hook git --strict || true\n",
@@ -595,6 +595,8 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
         "#!/bin/sh\nassertledger hook git --strict\necho ignored\n",
         "#!/bin/sh\nif false; then\n  exec assertledger hook git --strict\nfi\nexit 0\n",
         "#!/bin/sh\nrun_gate() {\n  exec assertledger hook git --strict\n}\n",
+        "#!/bin/sh\nset -e\nset +e\nassertledger hook git --strict\ntrue\n",
+        "#!/bin/sh\nset -o errexit\nset +o errexit\nassertledger hook git --strict\ntrue\n",
     ] {
         fs::write(&ext_hook, fake_hook).expect("write fake hook");
         #[cfg(unix)]
@@ -607,6 +609,54 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
             "spoofed/non-blocking hook must not activate gate: {fake_hook}"
         );
     }
+
+    // Included `[include] path = ...` setting `core.hooksPath` is resolved in pure Rust,
+    // and `[includeIf]` setting `core.hooksPath` fails closed as Indeterminate.
+    let inc_repo = TempRepo::new("plug-git-config-include");
+    fs::create_dir_all(inc_repo.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(
+        inc_repo.path().join(".git/extra.gitconfig"),
+        "[core]\n\thooksPath = .included-hooks\n",
+    )
+    .expect("write extra.gitconfig");
+    fs::write(
+        inc_repo.path().join(".git/config"),
+        "[include]\n\tpath = extra.gitconfig\n",
+    )
+    .expect("write config");
+    let inc_res = plug_repository_with_gate(inc_repo.path(), HarnessSelection::Auto, true, true)
+        .expect("plug included config");
+    assert!(
+        !inc_repo.path().join(".git/hooks/pre-push").exists(),
+        "must not write dead .git/hooks/pre-push when [include] sets core.hooksPath"
+    );
+    assert_eq!(
+        read_plug_gate_details(inc_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".included-hooks")
+    );
+    assert!(
+        inc_res
+            .actions
+            .iter()
+            .any(|a| a.kind == "git-pre-push-hook" && a.action == "SKIP_EXISTING")
+    );
+
+    fs::write(
+        inc_repo.path().join(".git/config"),
+        "[includeIf \"gitdir:./\"]\n\tpath = extra.gitconfig\n",
+    )
+    .expect("write includeIf config");
+    let indet = read_plug_gate_details(inc_repo.path());
+    assert!(!indet.git_gate_active);
+    assert!(
+        indet
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("includeIf")
+    );
 
     fs::write(&ext_hook, "#!/bin/sh\nassertledger hook git --strict\n").expect("write hook");
     #[cfg(unix)]
