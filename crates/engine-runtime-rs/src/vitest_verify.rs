@@ -1156,6 +1156,12 @@ fn require_binding_and_initializer_is_trusted(
                 if !allowed {
                     return None;
                 }
+            } else {
+                let allowed_vitest_util =
+                    spec == "vitest" && ALLOWED_VITEST_NON_ASSERTION_EXPORTS.contains(&orig);
+                if !allowed_vitest_util {
+                    return None;
+                }
             }
             k += step;
             // Disallow default values `=` inside destructured assertion require bindings
@@ -1375,10 +1381,33 @@ const ALLOWED_ASSERT_METHODS: &[&str] = &[
     "operator",
 ];
 
+const ALLOWED_VITEST_NON_ASSERTION_EXPORTS: &[&str] = &[
+    "describe",
+    "it",
+    "test",
+    "suite",
+    "bench",
+    "beforeEach",
+    "afterEach",
+    "beforeAll",
+    "afterAll",
+    "vi",
+    "onTestFailed",
+    "onTestFinished",
+    "expectTypeOf",
+    "assertType",
+];
+
+fn is_dangerous_js_loader_module(spec: &str) -> bool {
+    matches!(spec, "node:module" | "module" | "node:vm" | "vm")
+}
+
 /// Validates that an assertion or loader reference at `start_idx` is a genuine direct call
 /// using ONLY validated dot-property assertion operations (rejecting computed bracket accesses
 /// such as `assert["valueOf"]()` and Object/Function prototype methods such as `assert.valueOf()`,
 /// `assert.bind()`, `expect.call()`, `chai.valueOf()` that expose mutable aliases).
+/// For `require(...)`, also rejects non-literal specifiers and any `require` of a trusted
+/// assertion or loader module outside a validated Rule-4 declaration.
 fn assertion_call_chain_is_valid(tokens: &[JsTok], start_idx: usize) -> bool {
     let Some(JsTok::Ident(root)) = tokens.get(start_idx) else {
         return false;
@@ -1397,7 +1426,20 @@ fn assertion_call_chain_is_valid(tokens: &[JsTok], start_idx: usize) -> bool {
         return false;
     }
     match root.as_str() {
-        "require" => props.is_empty(),
+        "require" => {
+            if !props.is_empty() {
+                return false;
+            }
+            // Outside validated Rule-4 declarations, `require(...)` MUST take a single plain string
+            // literal that is NOT a trusted assertion or loader module (blocks `const other =
+            // require('node:assert/strict')`, `require('node:' + 'assert')`, `require('node:module')`).
+            let Some(JsTok::Str(spec)) = tokens.get(cur + 1) else {
+                return false;
+            };
+            tok_is_punct(tokens.get(cur + 2), ')')
+                && !TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                && !is_dangerous_js_loader_module(spec)
+        }
         "expect" => {
             props.is_empty()
                 || (props.len() == 1 && ALLOWED_EXPECT_STATIC_MEMBERS.contains(&props[0]))
@@ -1536,19 +1578,40 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(s) | JsTok::Str(s))
-                if s == "captureStackTrace"
-                    || s == "__proto__"
-                    || s == "setPrototypeOf"
-                    || s == "getPrototypeOf"
+                if matches!(
+                    s.as_str(),
+                    "captureStackTrace"
+                        | "__proto__"
+                        | "setPrototypeOf"
+                        | "getPrototypeOf"
+                        | "getBuiltinModule"
+                        | "createRequire"
+                        | "binding"
+                        | "_linkedBinding"
+                        | "constructor"
+                )
         ) {
             return true;
         }
-        if (tok_is_ident(tokens.get(i), "with") || tok_is_ident(tokens.get(i), "eval"))
+        // Reject `eval`, bare or constructed `Function`, `AsyncFunction`, `with(...)`,
+        // dynamic `import(...)`, and `process[...]` in candidate files.
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s))
+                if matches!(s.as_str(), "eval" | "Function" | "AsyncFunction")
+        ) && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            return true;
+        }
+        if (tok_is_ident(tokens.get(i), "with") || tok_is_ident(tokens.get(i), "import"))
             && tok_is_punct(tokens.get(i + 1), '(')
         {
             return true;
         }
-        if tok_is_ident(tokens.get(i), "new") && tok_is_ident(tokens.get(i + 1), "Function") {
+        if tok_is_ident(tokens.get(i), "process")
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && tok_is_punct(tokens.get(i + 1), '[')
+        {
             return true;
         }
 
@@ -1637,9 +1700,16 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                     Some(JsTok::Str(s)) => s.as_str(),
                     _ => "",
                 };
+                if is_dangerous_js_loader_module(spec) {
+                    return true;
+                }
                 let is_trusted_mod = TRUSTED_JS_ASSERTION_MODULES.contains(&spec);
                 let clause = &tokens[i + 1..fidx];
-                // Inspect every bound identifier in the import clause
+                // Inspect every bound identifier in the import clause.
+                // For trusted assertion modules, ALSO reject alternate aliases (e.g.
+                // `import other from 'node:assert/strict'`, `import { assert as other } from 'vitest'`,
+                // `import * as ns from 'node:assert/strict'`) so candidates cannot obtain a second
+                // mutable handle to the assertion module.
                 let mut k = 0usize;
                 while k < clause.len() {
                     match &clause[k] {
@@ -1662,6 +1732,15 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                                         if !allowed_mod || !allowed_orig {
                                             return true;
                                         }
+                                    } else if is_trusted_mod {
+                                        // Non-reserved alias from a trusted assertion module: allow ONLY
+                                        // non-assertion Vitest utilities (e.g. `test as it`).
+                                        let allowed_vitest_util = spec == "vitest"
+                                            && ALLOWED_VITEST_NON_ASSERTION_EXPORTS
+                                                .contains(&orig.as_str());
+                                        if !allowed_vitest_util {
+                                            return true;
+                                        }
                                     }
                                     k += 3;
                                     continue;
@@ -1677,22 +1756,34 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                                 if !allowed_mod {
                                     return true;
                                 }
+                            } else if is_trusted_mod {
+                                // Reject alternate default/named bindings from trusted assertion modules
+                                // (e.g. `import other from 'node:assert/strict'`), allowing only standard
+                                // Vitest test utilities (`describe`, `test`, `it`, `vi`, etc.) from `'vitest'`.
+                                let allowed_vitest_util = spec == "vitest"
+                                    && ALLOWED_VITEST_NON_ASSERTION_EXPORTS
+                                        .contains(&orig.as_str());
+                                if !allowed_vitest_util {
+                                    return true;
+                                }
                             }
                         }
-                        JsTok::Punct('*')
-                            if tok_is_ident(clause.get(k + 1), "as")
-                                && tok_is_protected_js_binding(clause.get(k + 2)) =>
-                        {
-                            let allowed_ns = match clause.get(k + 2) {
-                                Some(JsTok::Ident(s)) if s == "chai" => {
-                                    spec == "chai" || spec == "vitest"
+                        JsTok::Punct('*') if tok_is_ident(clause.get(k + 1), "as") => {
+                            if tok_is_protected_js_binding(clause.get(k + 2)) {
+                                let allowed_ns = match clause.get(k + 2) {
+                                    Some(JsTok::Ident(s)) if s == "chai" => {
+                                        spec == "chai" || spec == "vitest"
+                                    }
+                                    Some(JsTok::Ident(s)) if is_reserved_js_assertion_name(s) => {
+                                        is_trusted_mod && spec != "vitest"
+                                    }
+                                    _ => false,
+                                };
+                                if !allowed_ns {
+                                    return true;
                                 }
-                                Some(JsTok::Ident(s)) if is_reserved_js_assertion_name(s) => {
-                                    is_trusted_mod
-                                }
-                                _ => false,
-                            };
-                            if !allowed_ns {
+                            } else if is_trusted_mod {
+                                // Reject `import * as other from 'node:assert/strict'` or `'vitest'`
                                 return true;
                             }
                         }
@@ -2648,8 +2739,26 @@ mod tests {
         assert!(source_shadows_js_assertion_api(
             "const g = globalThis; g['ex' + 'pect'] = fake;"
         ));
+        assert!(source_shadows_js_assertion_api(
+            "import assert from 'node:assert/strict';\nimport other from 'node:assert/strict';\nother.equal = TypeError;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const other = require('node:assert/strict'); other.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Function('return import(\"node:assert/strict\")')();"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "(() => {}).constructor('return this')();"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const m = await import('node:assert/strict');"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const m = process.getBuiltinModule('node:assert/strict');"
+        ));
         assert!(!source_shadows_js_assertion_api(
-            "import { test, expect } from 'vitest';\ntest('ok', () => expect(() => fail()).toThrow(Error));\n"
+            "import { describe, it, test, expect, vi, beforeEach } from 'vitest';\ntest('ok', () => expect(() => fail()).toThrow(Error));\n"
         ));
         assert!(source_shadows_js_assertion_api(
             "const assert = require('node:assert') && TypeError;"
