@@ -792,6 +792,8 @@ pub fn inline_rust_candidate_path(test_path: &str) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InlineRustModuleSpec {
+    block_start: usize,
+    block_end: usize,
     visibility: String,
     mod_ident: String,
     body: String,
@@ -1097,6 +1099,8 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
         stripped.push_str(&source[last..sp.block_start]);
         last = sp.block_end;
         modules.push(InlineRustModuleSpec {
+            block_start: sp.block_start,
+            block_end: sp.block_end,
             visibility: sp.visibility,
             mod_ident: sp.mod_ident,
             body: source[sp.body_start..sp.body_end].to_string(),
@@ -1111,11 +1115,49 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
     })
 }
 
-/// Rewrites top-level out-of-line child module declarations (`mod fixtures;`) inside an
-/// extracted inline `#[cfg(test)] mod <mod_ident>` body by injecting an explicit `#[path = "..."]`
-/// pointing to the original child module path (`<stem>/<mod_ident>/<child>.rs` or `.../mod.rs`)
-/// relative to the staged candidate file's directory so Rust's module search directory matches the
-/// original inline module semantics without breaking `include_str!` paths.
+fn rebase_relative_rust_path_attr(rel_prefix: &str, raw_path: &str) -> String {
+    let norm = raw_path.replace('\\', "/");
+    if norm.starts_with('/')
+        || (norm.len() >= 2
+            && norm.as_bytes()[0].is_ascii_alphabetic()
+            && norm.as_bytes()[1] == b':')
+    {
+        return raw_path.to_string();
+    }
+    let mut segs: Vec<&str> = rel_prefix
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for seg in norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if segs.last().is_some_and(|&s| s != "..") {
+                    segs.pop();
+                } else {
+                    segs.push("..");
+                }
+            }
+            other => segs.push(other),
+        }
+    }
+    segs.join("/")
+}
+
+fn parse_rust_path_attr_string(attr_text: &str) -> Option<String> {
+    let inner = attr_text.strip_prefix("#[")?.strip_suffix(']')?.trim();
+    let rest = inner.strip_prefix("path")?;
+    let rest = rest.trim_start().strip_prefix('=')?.trim();
+    if let Some(quoted) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(quoted.to_string());
+    }
+    None
+}
+
+/// Rewrites top-level out-of-line child module declarations (`mod fixtures;` and
+/// `#[path = "..."] mod fixtures;`) inside an extracted inline `#[cfg(test)] mod <mod_ident>`
+/// body so child-module lookup resolves relative to the original inline module directory
+/// (`<stem>/<mod_ident>/...`) rather than the staged candidate file's directory.
 fn rewrite_inline_rust_out_of_line_child_mods(
     body: &str,
     test_path: &str,
@@ -1142,7 +1184,7 @@ fn rewrite_inline_rust_out_of_line_child_mods(
 
     let bytes = body.as_bytes();
     let len = bytes.len();
-    let mut insertions: Vec<(usize, String)> = Vec::new();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut brace_depth = 0usize;
     let mut i = 0usize;
 
@@ -1153,7 +1195,7 @@ fn rewrite_inline_rust_out_of_line_child_mods(
         }
         if brace_depth == 0 {
             let mut cursor = i;
-            let mut has_path_attr = false;
+            let mut path_attr_span: Option<(usize, usize, String)> = None;
             if bytes[cursor] == b'#' && cursor + 1 < len && bytes[cursor + 1] == b'[' {
                 while cursor + 1 < len && bytes[cursor] == b'#' && bytes[cursor + 1] == b'[' {
                     let Some(close_bracket) =
@@ -1161,12 +1203,9 @@ fn rewrite_inline_rust_out_of_line_child_mods(
                     else {
                         break;
                     };
-                    let inner: String = body[cursor + 2..close_bracket]
-                        .chars()
-                        .filter(|c| !c.is_ascii_whitespace())
-                        .collect();
-                    if inner.starts_with("path=") {
-                        has_path_attr = true;
+                    let attr_slice = &body[cursor..=close_bracket];
+                    if let Some(raw_val) = parse_rust_path_attr_string(attr_slice) {
+                        path_attr_span = Some((cursor, close_bracket + 1, raw_val));
                     }
                     cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
                 }
@@ -1193,7 +1232,16 @@ fn rewrite_inline_rust_out_of_line_child_mods(
                     let child_clean = child_raw.strip_prefix("r#").unwrap_or(child_raw);
                     k = skip_rust_ws_and_comments(bytes, child_end);
                     if k < len && bytes[k] == b';' {
-                        if !has_path_attr {
+                        if let Some((attr_start, attr_end, raw_val)) = path_attr_span {
+                            let rebased = rebase_relative_rust_path_attr(&rel_prefix, &raw_val);
+                            if rebased != raw_val {
+                                replacements.push((
+                                    attr_start,
+                                    attr_end,
+                                    format!("#[path = \"{rebased}\"]"),
+                                ));
+                            }
+                        } else {
                             let file_rel = format!("{rel_prefix}/{child_clean}.rs");
                             let dir_rel = format!("{rel_prefix}/{child_clean}/mod.rs");
                             let full_file = if cand_dir.is_empty() {
@@ -1207,10 +1255,17 @@ fn rewrite_inline_rust_out_of_line_child_mods(
                                 format!("{cand_dir}/{dir_rel}")
                             };
                             if repo_paths.contains(&full_file) {
-                                insertions
-                                    .push((decl_start, format!("#[path = \"{file_rel}\"]\n")));
+                                replacements.push((
+                                    decl_start,
+                                    decl_start,
+                                    format!("#[path = \"{file_rel}\"]\n"),
+                                ));
                             } else if repo_paths.contains(&full_dir) {
-                                insertions.push((decl_start, format!("#[path = \"{dir_rel}\"]\n")));
+                                replacements.push((
+                                    decl_start,
+                                    decl_start,
+                                    format!("#[path = \"{dir_rel}\"]\n"),
+                                ));
                             }
                         }
                         i = k + 1;
@@ -1231,41 +1286,75 @@ fn rewrite_inline_rust_out_of_line_child_mods(
         i += 1;
     }
 
-    if insertions.is_empty() {
+    if replacements.is_empty() {
         return body.to_string();
     }
-    let mut out = String::with_capacity(body.len() + insertions.len() * 48);
+    let mut out = String::with_capacity(body.len() + replacements.len() * 48);
     let mut last = 0usize;
-    for (pos, attr) in insertions {
-        out.push_str(&body[last..pos]);
-        out.push_str(&attr);
-        last = pos;
+    for (start, end, repl) in replacements {
+        out.push_str(&body[last..start]);
+        out.push_str(&repl);
+        last = end;
     }
     out.push_str(&body[last..]);
     out
 }
 
+fn format_inline_rust_host_decl(decl: &InlineRustHostModuleDecl) -> String {
+    let mut s = String::new();
+    s.push_str("#[cfg(test)]\n");
+    for attr in &decl.preserved_attrs {
+        s.push_str(attr);
+        s.push('\n');
+    }
+    s.push_str(&format!("#[path = \"{}\"]\n", decl.path_attr));
+    if decl.visibility.is_empty() {
+        s.push_str(&format!("mod {};", decl.mod_ident));
+    } else {
+        s.push_str(&format!("{} mod {};", decl.visibility, decl.mod_ident));
+    }
+    s
+}
+
+/// Replaces inline `#[cfg(test)]` modules in `raw` **in-place** at their original declaration
+/// positions (preserving lexical `macro_rules!` scoping when macros are redefined after a test
+/// module), stripping any unrelated inline test modules from older revisions and appending any
+/// newly introduced test module declarations that were not yet present in `raw`.
 fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) -> String {
-    let base = match split_inline_rust_cfg_test_mod(raw) {
-        Some(extracted) => extracted.stripped_source,
-        None => raw.to_string(),
-    };
-    let mut out = base.trim_end().to_string();
-    for decl in decls {
-        if !out.is_empty() {
-            out.push_str("\n\n");
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut out = if let Some(extracted) = split_inline_rust_cfg_test_mod(raw) {
+        let mut buf = String::with_capacity(raw.len() + decls.len() * 64);
+        let mut last = 0usize;
+        for m in &extracted.modules {
+            buf.push_str(&raw[last..m.block_start]);
+            last = m.block_end;
+            if let Some(decl) = decls.iter().find(|d| d.mod_ident == m.mod_ident)
+                && placed.insert(decl.mod_ident.as_str())
+            {
+                buf.push_str(&format_inline_rust_host_decl(decl));
+            }
         }
-        out.push_str("#[cfg(test)]\n");
-        for attr in &decl.preserved_attrs {
-            out.push_str(attr);
+        buf.push_str(&raw[last..]);
+        buf
+    } else {
+        raw.to_string()
+    };
+
+    let remaining: Vec<&InlineRustHostModuleDecl> = decls
+        .iter()
+        .filter(|d| !placed.contains(d.mod_ident.as_str()))
+        .collect();
+    if !remaining.is_empty() {
+        out = out.trim_end().to_string();
+        for decl in remaining {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format_inline_rust_host_decl(decl));
             out.push('\n');
         }
-        out.push_str(&format!("#[path = \"{}\"]\n", decl.path_attr));
-        if decl.visibility.is_empty() {
-            out.push_str(&format!("mod {};\n", decl.mod_ident));
-        } else {
-            out.push_str(&format!("{} mod {};\n", decl.visibility, decl.mod_ident));
-        }
+    } else if !out.ends_with('\n') {
+        out.push('\n');
     }
     out
 }
@@ -2577,13 +2666,41 @@ mod second {
         let mut paths = HashSet::new();
         paths.insert("src/calc/tests/fixtures.rs".to_string());
         paths.insert("src/calc/tests/helpers/mod.rs".to_string());
-        let body = "\n    mod fixtures;\n    pub(super) mod helpers;\n    #[path = \"custom.rs\"]\n    mod explicit;\n";
+        let body = "\n    mod fixtures;\n    pub(super) mod helpers;\n    #[path = \"custom.rs\"]\n    mod explicit;\n    #[path = \"../shared.rs\"]\n    mod parent_rel;\n";
         let rewritten =
             rewrite_inline_rust_out_of_line_child_mods(body, "src/calc.rs", "tests", &paths);
         assert!(rewritten.contains("#[path = \"calc/tests/fixtures.rs\"]\nmod fixtures;"));
         assert!(
             rewritten.contains("#[path = \"calc/tests/helpers/mod.rs\"]\npub(super) mod helpers;")
         );
-        assert!(!rewritten.contains("calc/tests/explicit"));
+        assert!(rewritten.contains("#[path = \"calc/tests/custom.rs\"]\n    mod explicit;"));
+        assert!(rewritten.contains("#[path = \"calc/shared.rs\"]\n    mod parent_rel;"));
+    }
+
+    #[test]
+    fn build_inline_rust_host_source_preserves_in_place_macro_order() {
+        let src = concat!(
+            "macro_rules! expected { () => { 1 }; }\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn checks_first_macro() { assert_eq!(expected!(), 1); }\n",
+            "}\n",
+            "macro_rules! expected { () => { 2 }; }\n",
+        );
+        let decls = vec![InlineRustHostModuleDecl {
+            visibility: String::new(),
+            mod_ident: "tests".to_string(),
+            path_attr: "__assertledger_inline_cand_calc.rs".to_string(),
+            preserved_attrs: Vec::new(),
+        }];
+        let host = build_inline_rust_host_source(src, &decls);
+        let first_macro = host.find("() => { 1 }").expect("first macro");
+        let mod_decl = host.find("mod tests;").expect("mod tests decl");
+        let second_macro = host.find("() => { 2 }").expect("second macro");
+        assert!(
+            first_macro < mod_decl && mod_decl < second_macro,
+            "inline module replacement must stay in place before subsequent macro redefinitions: {host}"
+        );
     }
 }

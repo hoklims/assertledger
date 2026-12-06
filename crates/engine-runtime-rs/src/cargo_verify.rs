@@ -645,13 +645,26 @@ fn is_windows_transient_linker_lock(proc_res: &ProcessResult) -> bool {
                 .contains("linking with `link.exe` failed: exit code: 1104"))
 }
 
-async fn run_cargo_process_with_retry(input: ProcessInput) -> Result<ProcessResult, String> {
+async fn run_cargo_process_with_retry(
+    mut input: ProcessInput,
+    fallback_target_dir: &Path,
+) -> Result<ProcessResult, String> {
     let mut attempt = 0u32;
     loop {
         let res = run_process(input.clone()).await?;
         if is_windows_transient_linker_lock(&res) && attempt < 2 {
             attempt += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt))).await;
+            if attempt == 2 {
+                // If Windows Defender still holds a scan lock on the previous attempt's
+                // linked `.exe`/`.pdb` in the shared target dir, fall back to a fresh
+                // per-run target directory so linking cannot collide with the locked binary.
+                input.environment.insert(
+                    "CARGO_TARGET_DIR".to_string(),
+                    fallback_target_dir.to_string_lossy().into_owned(),
+                );
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+            }
             continue;
         }
         return Ok(res);
@@ -1979,14 +1992,18 @@ pub async fn execute_cargo_test_observation(
     }
     base_args.extend(cfg.base_tests.iter().cloned());
 
-    let base_proc: ProcessResult = run_cargo_process_with_retry(ProcessInput {
-        executable: cfg.executable.to_string(),
-        args: base_args,
-        cwd: cwd.clone(),
-        environment: env.clone(),
-        timeout_ms,
-        maximum_output_bytes: max_output_bytes,
-    })
+    let fallback_base_target = run_dir.join("cargo-target-base-unlocked");
+    let base_proc: ProcessResult = run_cargo_process_with_retry(
+        ProcessInput {
+            executable: cfg.executable.to_string(),
+            args: base_args,
+            cwd: cwd.clone(),
+            environment: env.clone(),
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+        },
+        &fallback_base_target,
+    )
     .await?;
 
     let mut total_duration_ms = base_proc.duration_ms;
@@ -2150,14 +2167,18 @@ pub async fn execute_cargo_test_observation(
             cand_args.push("--exact".to_string());
             cand_args.extend(exact_names.iter().cloned());
 
-            let cand_proc: ProcessResult = run_cargo_process_with_retry(ProcessInput {
-                executable: cfg.executable.to_string(),
-                args: cand_args,
-                cwd: cwd.clone(),
-                environment: env.clone(),
-                timeout_ms,
-                maximum_output_bytes: max_output_bytes,
-            })
+            let fallback_cand_target = run_dir.join("cargo-target-cand-unlocked");
+            let cand_proc: ProcessResult = run_cargo_process_with_retry(
+                ProcessInput {
+                    executable: cfg.executable.to_string(),
+                    args: cand_args,
+                    cwd: cwd.clone(),
+                    environment: env.clone(),
+                    timeout_ms,
+                    maximum_output_bytes: max_output_bytes,
+                },
+                &fallback_cand_target,
+            )
             .await?;
 
             total_duration_ms = total_duration_ms.saturating_add(cand_proc.duration_ms);
