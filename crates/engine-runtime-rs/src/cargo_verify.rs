@@ -379,14 +379,7 @@ fn detect_cargo_harness_abort(stderr: &str, summary_count: u64) -> bool {
     launched > 0 && summary_count < launched
 }
 
-/// Resolves the default binary target name for `src/main.rs` from `Cargo.toml` so
-/// `cargo test` targets that single binary (`--bin <name>`) instead of `--bins`.
-fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> {
-    let norm = rel_path.replace('\\', "/");
-    let norm = norm.trim_start_matches("./");
-    let crate_dir = norm
-        .strip_suffix("src/main.rs")
-        .map(|prefix| workspace.join(prefix.trim_end_matches('/')))?;
+fn read_package_name_from_cargo_toml(crate_dir: &Path) -> Option<String> {
     let toml_text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
     let mut in_package = false;
     for raw_line in toml_text.lines() {
@@ -406,6 +399,81 @@ fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> 
         }
     }
     None
+}
+
+/// Checks whether a Rust crate root file (`src/lib.rs` or `src/main.rs`) declares `mod <name>;`.
+fn crate_root_declares_mod(root_path: &Path, top_mod: &str) -> bool {
+    let Ok(source) = std::fs::read_to_string(root_path) else {
+        return false;
+    };
+    let tokens = tokenize_rust_for_shadow_scan(&source);
+    for i in 0..tokens.len() {
+        if tokens[i] == "mod"
+            && tokens.get(i + 1).map(String::as_str) == Some(top_mod)
+            && tokens.get(i + 2).map(String::as_str) == Some(";")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves whether a `src/<submod>.rs` candidate belongs to `--lib` or `--bin <pkg>` by
+/// inspecting the crate's `src/lib.rs` and `src/main.rs` roots (handling binary-only crates
+/// and mixed crates where a submodule is declared only in `src/main.rs`).
+fn resolve_src_module_target_kind(
+    workspace: &Path,
+    rel_path: &str,
+    prefix: &[String],
+) -> CargoTargetKind {
+    let norm = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = norm.trim_start_matches("./").split('/').collect();
+    let Some(src_idx) = parts.iter().rposition(|&p| p == "src") else {
+        return CargoTargetKind::Lib;
+    };
+    let pkg_dir = if src_idx == 0 {
+        workspace.to_path_buf()
+    } else {
+        workspace.join(parts[..src_idx].join("/"))
+    };
+    let lib_rs = pkg_dir.join("src").join("lib.rs");
+    let main_rs = pkg_dir.join("src").join("main.rs");
+    let has_lib = lib_rs.is_file();
+    let has_main = main_rs.is_file();
+    let top_mod = prefix.first().map(String::as_str);
+
+    let owned_by_main = if let Some(m) = top_mod {
+        if has_lib && crate_root_declares_mod(&lib_rs, m) {
+            false
+        } else if has_main && crate_root_declares_mod(&main_rs, m) {
+            true
+        } else {
+            !has_lib && has_main
+        }
+    } else {
+        !has_lib && has_main
+    };
+
+    if owned_by_main {
+        if let Some(bin_name) = read_package_name_from_cargo_toml(&pkg_dir) {
+            CargoTargetKind::Bin(bin_name)
+        } else {
+            CargoTargetKind::Bins
+        }
+    } else {
+        CargoTargetKind::Lib
+    }
+}
+
+/// Resolves the default binary target name for `src/main.rs` from `Cargo.toml` so
+/// `cargo test` targets that single binary (`--bin <name>`) instead of `--bins`.
+fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let crate_dir = norm
+        .strip_suffix("src/main.rs")
+        .map(|prefix| workspace.join(prefix.trim_end_matches('/')))?;
+    read_package_name_from_cargo_toml(&crate_dir)
 }
 
 fn summarize_text(text: &str) -> String {
@@ -1355,6 +1423,9 @@ pub async fn execute_cargo_test_observation(
                 && let Some(bin_name) = resolve_default_bin_name(&canonical_workspace, rel_path)
             {
                 target_kind = CargoTargetKind::Bin(bin_name);
+            } else if target_kind == CargoTargetKind::Lib && !file_prefix.is_empty() {
+                target_kind =
+                    resolve_src_module_target_kind(&canonical_workspace, rel_path, &file_prefix);
             }
             let qualified = extract_rust_qualified_tests(&file_prefix, content);
             let group = target_groups.entry(target_kind).or_default();
@@ -2070,6 +2141,47 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 vec!["queue".to_string()]
             ))
         );
+        // Verify binary-owned `src/worker.rs` resolution in a binary-only package (`src/main.rs` declares `mod worker;`)
+        let bin_only_dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-bin-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bin_only_dir);
+        std::fs::create_dir_all(bin_only_dir.join("src")).expect("create src");
+        std::fs::write(
+            bin_only_dir.join("Cargo.toml"),
+            "[package]\nname = \"binary-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(
+            bin_only_dir.join("src/main.rs"),
+            "mod worker;\nfn main() {}\n",
+        )
+        .expect("write main.rs");
+        assert_eq!(
+            resolve_src_module_target_kind(&bin_only_dir, "src/worker.rs", &["worker".to_string()]),
+            CargoTargetKind::Bin("binary-only".to_string())
+        );
+        // Mixed crate: `src/lib.rs` declares `mod shared;`, `src/main.rs` declares `mod cli_only;`
+        std::fs::write(bin_only_dir.join("src/lib.rs"), "pub mod shared;\n").expect("write lib.rs");
+        std::fs::write(
+            bin_only_dir.join("src/main.rs"),
+            "mod cli_only;\nfn main() {}\n",
+        )
+        .expect("update main.rs");
+        assert_eq!(
+            resolve_src_module_target_kind(
+                &bin_only_dir,
+                "src/cli_only.rs",
+                &["cli_only".to_string()]
+            ),
+            CargoTargetKind::Bin("binary-only".to_string())
+        );
+        assert_eq!(
+            resolve_src_module_target_kind(&bin_only_dir, "src/shared.rs", &["shared".to_string()]),
+            CargoTargetKind::Lib
+        );
+        let _ = std::fs::remove_dir_all(&bin_only_dir);
 
         // Verify whitespace-independent Rust macro-shadowing detection (including `macro_rules!/**/assert`)
         assert!(source_shadows_rust_assertion_macro(

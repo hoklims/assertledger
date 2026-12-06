@@ -1046,23 +1046,24 @@ fn is_statement_boundary_after_require(tok: Option<&JsTok>) -> bool {
 /// Validates BOTH the binding pattern (`tokens[pattern_start..eq_idx]`) AND the complete
 /// `require("<trusted>")` initializer (rejecting trailing expressions such as
 /// `require('node:assert') && TypeError`, untrusted destructured aliases, or loader shadowing).
+/// Returns `Some(after_idx)` (the token index immediately following the trusted initializer) when valid.
 fn require_binding_and_initializer_is_trusted(
     tokens: &[JsTok],
     pattern_start: usize,
     eq_idx: usize,
-) -> bool {
+) -> Option<usize> {
     if !tok_is_ident(tokens.get(eq_idx + 1), "require")
         || !tok_is_punct(tokens.get(eq_idx + 2), '(')
         || !tok_is_punct(tokens.get(eq_idx + 4), ')')
     {
-        return false;
+        return None;
     }
     let Some(JsTok::Str(spec)) = tokens.get(eq_idx + 3) else {
-        return false;
+        return None;
     };
     let spec = spec.as_str();
     if !TRUSTED_JS_ASSERTION_MODULES.contains(&spec) {
-        return false;
+        return None;
     }
     // Optional `.strict` suffix allowed only for `node:assert` / `assert`
     let mut after_idx = eq_idx + 5;
@@ -1070,7 +1071,7 @@ fn require_binding_and_initializer_is_trusted(
     if tok_is_punct(tokens.get(after_idx), '.') && tok_is_ident(tokens.get(after_idx + 1), "strict")
     {
         if !matches!(spec, "node:assert" | "assert") {
-            return false;
+            return None;
         }
         has_strict_prop = true;
         after_idx += 2;
@@ -1078,7 +1079,7 @@ fn require_binding_and_initializer_is_trusted(
     // Require complete initializer termination (blocks `require('node:assert') && TypeError`,
     // `require('node:assert') || fake`, comma expressions, calls, etc.)
     if !is_statement_boundary_after_require(tokens.get(after_idx)) {
-        return false;
+        return None;
     }
 
     let pattern = &tokens[pattern_start..eq_idx];
@@ -1086,7 +1087,7 @@ fn require_binding_and_initializer_is_trusted(
     if pattern.len() == 1
         && let JsTok::Ident(local) = &pattern[0]
     {
-        return match local.as_str() {
+        let ok = match local.as_str() {
             "assert" => matches!(
                 spec,
                 "node:assert" | "node:assert/strict" | "assert" | "assert/strict"
@@ -1094,6 +1095,7 @@ fn require_binding_and_initializer_is_trusted(
             "chai" => !has_strict_prop && spec == "chai",
             _ => false,
         };
+        return ok.then_some(after_idx);
     }
     // Case B: Flat object destructuring (`const { expect } = require('vitest')`, `const { strict: assert } = require('node:assert')`)
     if pattern.len() >= 3
@@ -1109,18 +1111,18 @@ fn require_binding_and_initializer_is_trusted(
                 continue;
             }
             let JsTok::Ident(key) = &inner[k] else {
-                return false;
+                return None;
             };
             let (orig, local, step) = if tok_is_punct(inner.get(k + 1), ':') {
                 let Some(JsTok::Ident(alias)) = inner.get(k + 2) else {
-                    return false;
+                    return None;
                 };
                 (key.as_str(), alias.as_str(), 3usize)
             } else {
                 (key.as_str(), key.as_str(), 1usize)
             };
             if is_non_shadowable_js_loader_or_builtin(local) {
-                return false;
+                return None;
             }
             if is_reserved_js_assertion_name(local) {
                 let allowed = match local {
@@ -1144,18 +1146,18 @@ fn require_binding_and_initializer_is_trusted(
                     _ => false,
                 };
                 if !allowed {
-                    return false;
+                    return None;
                 }
             }
             k += step;
             // Disallow default values `=` inside destructured assertion require bindings
             if tok_is_punct(inner.get(k), '=') {
-                return false;
+                return None;
             }
         }
-        return true;
+        return Some(after_idx);
     }
-    false
+    None
 }
 
 /// Checks whether a parenthesized JS/TS parameter list `tokens[open_paren..=close_paren]`
@@ -1457,8 +1459,11 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                     }
                     JsTok::Punct(';') if depth == 0 => break,
                     JsTok::Ident(name) if is_protected_js_binding_name(name) => {
-                        // In `{ foo: expect }` the key is followed by `:`, while the bound name is not.
-                        if !tok_is_punct(tokens.get(j + 1), ':') {
+                        // Only treat `name:` as a destructuring property key when INSIDE `{ ... }`
+                        // (`depth > 0`); at `depth == 0`, `const assert: any = ...` is a TS type annotation!
+                        let is_destructuring_key =
+                            depth > 0 && tok_is_punct(tokens.get(j + 1), ':');
+                        if !is_destructuring_key {
                             if is_non_shadowable_js_loader_or_builtin(name) {
                                 binds_protected_builtin = true;
                             } else {
@@ -1474,20 +1479,15 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                 return true;
             }
             if binds_reserved_assertion {
-                let allowed = eq_idx
-                    .is_some_and(|e| require_binding_and_initializer_is_trusted(&tokens, i + 1, e));
-                if !allowed {
-                    return true;
+                if let Some(after_idx) = eq_idx
+                    .and_then(|e| require_binding_and_initializer_is_trusted(&tokens, i + 1, e))
+                {
+                    // Skip past the validated trusted `require(...)` declaration so Rule 6 below
+                    // only enforces direct-call usage on subsequent references.
+                    i = after_idx;
+                    continue;
                 }
-            } else if let Some(e) = eq_idx
-                && tok_is_reserved_js_assertion(tokens.get(e + 1))
-            {
-                // Block aliasing an assertion object/namespace without calling it
-                // (e.g. `const s = assert.strict; s.equal = TypeError;`, `const { strict } = assert;`).
-                let (chain_end, _) = walk_js_member_chain_end(&tokens, e + 1);
-                if !tok_is_punct(tokens.get(chain_end), '(') {
-                    return true;
-                }
+                return true;
             }
         }
 
@@ -1496,14 +1496,35 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
             && is_js_assignment_op_at(&tokens, i + 1)
         {
-            // Skip if immediately preceded by `const`/`let`/`var` (already handled in rule 4 above).
-            let is_decl = i > 0
-                && matches!(
-                    tokens.get(i - 1),
-                    Some(JsTok::Ident(s)) if s == "const" || s == "let" || s == "var"
-                );
-            if !is_decl {
-                return true;
+            return true;
+        }
+
+        // 6. Positive allowlist invariant for assertion & loader identifiers (`expect`, `assert`,
+        //    `chai`, `require`): outside validated `import`/`require` statements (already skipped
+        //    above), object-literal keys (`{ expect: 1 }`), and unrelated property accesses
+        //    (`obj.expect`), EVERY reference MUST be immediately invoked as a call (directly or at
+        //    the end of a member chain, e.g. `expect(...)`, `assert.strict.equal(...)`,
+        //    `chai.assert.strictEqual(...)`, `require(...)`). This eliminates first-class aliasing,
+        //    destructuring reassignments (`({fake: assert} = ...)`), and mutation tricks.
+        if (tok_is_reserved_js_assertion(tokens.get(i)) || tok_is_ident(tokens.get(i), "require"))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            let is_obj_literal_key = i > 0
+                && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+                && tok_is_punct(tokens.get(i + 1), ':');
+            if !is_obj_literal_key {
+                if i > 0
+                    && matches!(
+                        tokens.get(i - 1),
+                        Some(JsTok::Ident(kw)) if kw == "new" || kw == "delete"
+                    )
+                {
+                    return true;
+                }
+                let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
+                if !tok_is_punct(tokens.get(chain_end), '(') {
+                    return true;
+                }
             }
         }
 
@@ -2326,6 +2347,24 @@ mod tests {
         ));
         assert!(source_shadows_js_assertion_api(
             "const s = assert.strict; s.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const s = (assert.strict); s.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "((x) => { x.equal = TypeError; })(assert.strict);"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const assert: any = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "let assert = require('node:assert/strict'); ({fake: assert} = {fake: TypeError});"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "let assert = require('node:assert/strict'); ([assert] = [TypeError]);"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "({fake: require} = {fake: () => ({ expect: TypeError })});"
         ));
         assert!(source_shadows_js_assertion_api(
             "const assert = require('node:assert') && TypeError;"
