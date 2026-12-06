@@ -982,7 +982,17 @@ fn walk_js_member_chain_end(tokens: &[JsTok], start_idx: usize) -> (usize, bool)
 }
 
 fn tok_is_global_object(tok: Option<&JsTok>) -> bool {
-    matches!(tok, Some(JsTok::Ident(s)) if s == "globalThis" || s == "global" || s == "window")
+    matches!(
+        tok,
+        Some(JsTok::Ident(s)) if matches!(s.as_str(), "globalThis" | "global" | "window" | "self")
+    )
+}
+
+fn tok_is_dom_window_alias(tok: Option<&JsTok>) -> bool {
+    matches!(
+        tok,
+        Some(JsTok::Ident(s)) if matches!(s.as_str(), "frames" | "top" | "parent")
+    )
 }
 
 fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
@@ -1350,7 +1360,13 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                             }
                         } else if matches!(
                             prop.as_str(),
-                            "globalThis" | "global" | "window" | "self"
+                            "globalThis"
+                                | "global"
+                                | "window"
+                                | "self"
+                                | "frames"
+                                | "top"
+                                | "parent"
                         ) || (is_protected_js_binding_name(prop)
                             && (is_delete || is_js_assignment_op_at(&tokens, i + 3)))
                         {
@@ -1371,6 +1387,30 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 } else if !is_typeof {
                     return true;
                 }
+            }
+        }
+        // Also guard DOM window aliases (`frames`, `top`, `parent`) when accessing assertion/vi/global properties
+        if tok_is_dom_window_alias(tokens.get(i))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            if tok_is_punct(tokens.get(i + 1), '.')
+                && let Some(JsTok::Ident(prop)) = tokens.get(i + 2)
+                && (is_reserved_js_assertion_name(prop)
+                    || prop == "vi"
+                    || matches!(
+                        prop.as_str(),
+                        "globalThis" | "global" | "window" | "self" | "frames" | "top" | "parent"
+                    ))
+            {
+                return true;
+            }
+            if tok_is_punct(tokens.get(i + 1), '[')
+                && matches!(
+                    tokens.get(i + 2),
+                    Some(JsTok::Str(s)) if is_protected_js_binding_name(s) || s == "vi"
+                )
+            {
+                return true;
             }
         }
         // `Object.defineProperty(globalThis, "expect", ...)` / `Reflect.defineProperty(...)` / `Reflect.set(...)`
@@ -3689,6 +3729,12 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "(globalThis).assert.equal = TypeError;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { assert, test } from 'vitest';\ntest('x', () => { const s = self.assert; s.equal = TypeError; assert.equal(1, 2); });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const s = top.assert;\ns.equal = TypeError;\n"
         ));
         // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
         assert!(source_patches_global_js_assertion_api(
