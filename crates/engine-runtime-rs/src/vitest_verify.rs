@@ -1292,26 +1292,52 @@ fn vi_call_result_is_unescaped_statement(
     vi_root_idx: usize,
     paren_idx: usize,
 ) -> bool {
+    // Strictly positive allowlist of tokens that may immediately precede a standalone
+    // `vi.stubGlobal(...)` / `vi.mock(...)` expression statement (blocks `=`, `=>` (`>`),
+    // `(`, `[`, `,`, `:`, `?`, unary/binary operators, `return`, `throw`, `yield`, `await`,
+    // `export default`, etc.).
     if vi_root_idx > 0 {
-        let prev = tokens.get(vi_root_idx - 1);
-        if matches!(
-            prev,
-            Some(JsTok::Punct('=' | '(' | ',' | ':' | '[' | '?' | '&' | '|'))
-        ) || matches!(
-            prev,
-            Some(JsTok::Ident(kw))
-                if matches!(kw.as_str(), "return" | "throw" | "yield" | "await" | "export" | "default")
-        ) {
+        let allowed_pred = match tokens.get(vi_root_idx - 1) {
+            Some(JsTok::Punct(';' | '{' | '}' | ')' | ']')) | Some(JsTok::Str(_) | JsTok::Num) => {
+                true
+            }
+            Some(JsTok::Ident(kw)) => !matches!(
+                kw.as_str(),
+                "return"
+                    | "throw"
+                    | "yield"
+                    | "await"
+                    | "export"
+                    | "default"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "instanceof"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+            ),
+            _ => false,
+        };
+        if !allowed_pred {
             return false;
         }
     }
     let Some(close_paren) = find_matching_paren(tokens, paren_idx) else {
         return false;
     };
-    !matches!(
-        tokens.get(close_paren + 1),
-        Some(JsTok::Punct('[' | '.' | '?' | '('))
-    )
+    // Strictly positive allowlist of tokens that may immediately follow the call's closing `)`:
+    // EOF, `;`, `}`, or a new ASI statement identifier (blocks `[...]`, `.prop`, `(`, `)`, `]`,
+    // `,`, operators, `as`/`satisfies`, and template tail `Str` from tagged templates like
+    // `` capture`${vi.stubGlobal('fetch', fn)}` ``).
+    match tokens.get(close_paren + 1) {
+        None | Some(JsTok::Punct(';' | '}')) => true,
+        Some(JsTok::Ident(next)) => {
+            !matches!(next.as_str(), "in" | "instanceof" | "as" | "satisfies")
+        }
+        _ => false,
+    }
 }
 
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
@@ -1560,16 +1586,23 @@ fn classify_param_list_continuation(
 
 /// Extracts lexically bound `"window"` / `"self"` identifiers from a binding pattern slice
 /// (parameter list or `const`/`let`/`var` LHS) along with their token indices, verifying that
-/// no default initializer inside the pattern references an unshadowed global object.
+/// no default initializer inside the pattern references an unshadowed global object and failing
+/// closed on computed object destructuring keys (`{ [window]: x }`).
 fn extract_safe_shadowable_bindings(
     tokens: &[JsTok],
     start: usize,
     end: usize,
     scopes: &[HashSet<String>],
 ) -> Vec<(usize, String)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BindingContainer {
+        Object,
+        Array,
+    }
+
     let mut out = Vec::new();
     let mut k = start;
-    let mut destructure_depth = 0usize;
+    let mut containers: Vec<BindingContainer> = Vec::new();
     let mut nested_depth = 0usize;
     let mut in_type_ann = false;
     let mut default_start: Option<usize> = None;
@@ -1597,22 +1630,38 @@ fn extract_safe_shadowable_bindings(
             JsTok::Punct(')') => nested_depth = nested_depth.saturating_sub(1),
             JsTok::Punct('<') if in_type_ann => nested_depth += 1,
             JsTok::Punct('>') if in_type_ann && nested_depth > 0 => nested_depth -= 1,
-            JsTok::Punct('{') | JsTok::Punct('[') => {
+            JsTok::Punct('{') => {
                 if in_type_ann || default_start.is_some() {
                     nested_depth += 1;
                 } else {
-                    destructure_depth += 1;
+                    containers.push(BindingContainer::Object);
+                }
+            }
+            JsTok::Punct('[') => {
+                if in_type_ann || default_start.is_some() {
+                    nested_depth += 1;
+                } else if containers.last() == Some(&BindingContainer::Object)
+                    && !(k > start && tok_is_punct(tokens.get(k - 1), ':'))
+                {
+                    // Computed property key inside object destructuring (`{ [expr]: target }`)
+                    // evaluates `expr` in expression position rather than binding it: fail closed.
+                    return Vec::new();
+                } else {
+                    containers.push(BindingContainer::Array);
                 }
             }
             JsTok::Punct('}') | JsTok::Punct(']') => {
                 if (in_type_ann || default_start.is_some()) && nested_depth > 0 {
                     nested_depth -= 1;
                 } else {
-                    destructure_depth = destructure_depth.saturating_sub(1);
+                    if nested_depth == 0 {
+                        flush_item(&mut out, &mut pending_for_item, &mut default_start, k);
+                    }
+                    containers.pop();
                 }
             }
             JsTok::Punct(':') if nested_depth == 0 && default_start.is_none() => {
-                if destructure_depth == 0 {
+                if containers.is_empty() {
                     in_type_ann = true;
                 }
             }
@@ -1626,9 +1675,11 @@ fn extract_safe_shadowable_bindings(
                     default_start = Some(k + 1);
                 }
             }
-            JsTok::Punct(',') if nested_depth == 0 && destructure_depth == 0 => {
+            JsTok::Punct(',') if nested_depth == 0 => {
                 flush_item(&mut out, &mut pending_for_item, &mut default_start, k);
-                in_type_ann = false;
+                if containers.is_empty() {
+                    in_type_ann = false;
+                }
             }
             JsTok::Ident(name)
                 if !in_type_ann
@@ -1638,8 +1689,8 @@ fn extract_safe_shadowable_bindings(
             {
                 // Ignore object destructuring property key (`{ window: localWin }`);
                 // bind `{ window }`, `{ a: window }`, `(window: DayWindow)`, `(a, window = x)`.
-                let is_destructure_key =
-                    destructure_depth > 0 && tok_is_punct(tokens.get(k + 1), ':');
+                let is_destructure_key = containers.last() == Some(&BindingContainer::Object)
+                    && tok_is_punct(tokens.get(k + 1), ':');
                 let is_call_or_member =
                     tok_is_punct(tokens.get(k + 1), '(') || tok_is_punct(tokens.get(k + 1), '.');
                 if !is_destructure_key && !is_call_or_member {
@@ -5787,6 +5838,33 @@ mod tests {
         // Top-level object shorthand `{ window }` capturing global `window` MUST still be rejected!
         assert!(source_patches_global_js_assertion_api(
             "export const leaked = { window };\n"
+        ));
+        // Semicolon-less Prettier style (`import { vi } from 'vitest'\nvi.mock('./api', ...)`) MUST pass!
+        assert!(!source_patches_global_js_assertion_api(
+            "import { describe, it, expect, vi } from 'vitest'\nvi.mock('./api', () => ({ get: vi.fn() }))\ndescribe('s', () => { it('t', () => { vi.stubGlobal('fetch', vi.fn())\nexpect(1).toBe(1) }) })\n"
+        ));
+        // Computed destructuring property keys (`{ [window]: x }`) and nested default globals MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "function f({ [window]: x }) { const g = window; g['ex' + 'pect'] = fake; } f({});\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function f({ [window]: x }) { const g = window; g['ex' + 'pect'] = fake; } f({});\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const { [window]: x } = {}; const g = window;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f({ window = globalThis }) { return window; }\n"
+        ));
+        // Concise arrow return and tagged-template escapes of `vi.stubGlobal` receiver MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst getVi = () => vi.stubGlobal('fetch', () => {});\nconst v = getVi();\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst getVi = () => vi.stubGlobal('fetch', () => {});\nconst v = getVi();\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\ncapture`${vi.stubGlobal('fetch', () => {})}`;\n"
         ));
         // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
