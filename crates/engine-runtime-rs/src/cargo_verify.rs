@@ -181,6 +181,94 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
     Some((CargoTargetKind::Lib, prefix))
 }
 
+fn resolve_inline_path_attr_module_prefix(
+    workspace: &Path,
+    rel_path: &str,
+) -> Option<(CargoTargetKind, Vec<String>)> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let (parent_rel, filename) = match norm.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", norm),
+    };
+    if !filename.starts_with("__assertledger_inline_cand") || !filename.ends_with(".rs") {
+        return None;
+    }
+
+    let find_declared_mod_in_host = |host_path: &Path, expected_attr: &str| -> Option<String> {
+        let meta = std::fs::symlink_metadata(host_path).ok()?;
+        if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(host_path).ok()?;
+        let marker = format!("#[path = \"{expected_attr}\"]");
+        let idx = text.find(&marker)?;
+        let after = &text[idx + marker.len()..];
+        for raw_line in after.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                continue;
+            }
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(mod_pos) = tokens.iter().position(|&t| t == "mod")
+                && let Some(raw_ident) = tokens.get(mod_pos + 1)
+            {
+                let ident = raw_ident
+                    .trim_end_matches(';')
+                    .trim_start_matches("r#")
+                    .to_string();
+                if !ident.is_empty() {
+                    return Some(ident);
+                }
+            }
+            break;
+        }
+        None
+    };
+
+    // Case 1: `src/bin/<bin_name>/__assertledger_inline_cand_*.rs` declared from `src/bin/<bin_name>.rs`
+    if let Some((grandparent_rel, bin_dir)) = parent_rel.rsplit_once('/')
+        && (grandparent_rel == "src/bin" || grandparent_rel.ends_with("/src/bin"))
+    {
+        let bin_host_rel = format!("{grandparent_rel}/{bin_dir}.rs");
+        let attr_val = format!("{bin_dir}/{filename}");
+        if let Some(mod_ident) =
+            find_declared_mod_in_host(&workspace.join(&bin_host_rel), &attr_val)
+            && let Some((kind, mut prefix)) = target_and_file_module_prefix(&bin_host_rel)
+        {
+            prefix.push(mod_ident);
+            return Some((kind, prefix));
+        }
+    }
+
+    // Case 2: Sibling host file in `parent_rel` declaring `#[path = "<filename>"] [vis] mod <ident>;`
+    let search_dir = if parent_rel.is_empty() {
+        workspace.to_path_buf()
+    } else {
+        workspace.join(parent_rel)
+    };
+    let entries = std::fs::read_dir(&search_dir).ok()?;
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if !fname_str.ends_with(".rs") || fname_str.starts_with("__assertledger_inline_cand") {
+            continue;
+        }
+        if let Some(mod_ident) = find_declared_mod_in_host(&entry.path(), filename) {
+            let host_rel = if parent_rel.is_empty() {
+                fname_str.into_owned()
+            } else {
+                format!("{parent_rel}/{fname_str}")
+            };
+            if let Some((kind, mut prefix)) = target_and_file_module_prefix(&host_rel) {
+                prefix.push(mod_ident);
+                return Some((kind, prefix));
+            }
+        }
+    }
+    None
+}
+
 fn decode_inline_rust_candidate_stem(stem: &str) -> Option<(Option<&str>, String)> {
     const BASE: &str = "__assertledger_inline_cand";
     if stem == BASE {
@@ -1810,6 +1898,7 @@ pub async fn execute_cargo_test_observation(
             let manifest_resolved = resolve_manifest_test_target(&canonical_workspace, rel_path);
             let Some((mut target_kind, file_prefix)) = manifest_resolved
                 .clone()
+                .or_else(|| resolve_inline_path_attr_module_prefix(&canonical_workspace, rel_path))
                 .or_else(|| target_and_file_module_prefix(rel_path))
             else {
                 continue;

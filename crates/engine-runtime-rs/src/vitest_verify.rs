@@ -1312,11 +1312,15 @@ fn helper_assertion_call_chain_is_non_mutating(
 /// Rejects forged assertion-error stack or metadata manipulation in JS/TS files:
 /// - In both workspace helpers and candidates: blocks assigning/deleting `.stack`, `.stacks`,
 ///   `.showDiff`, `['stack']`, `['stacks']`, `['showDiff']`, object literals defining `stacks:` /
-///   `showDiff:`, and `Object.defineProperty`/`Object.assign`/`Reflect.set` setting `stack`/`stacks`/`showDiff`.
-/// - In candidate files (`is_candidate == true`): also forbids `Object.defineProperty`/`defineProperties`,
-///   `AssertionError`/`ChaiAssertionError`/`ERR_ASSERTION`, and any property mutation on local
-///   variables bound to `new *Error(...)`, `*Error(...)`, or `catch (e)` (defeating computed-key
-///   error forgery such as `const e = new TypeError('boom'); e['st'+'ack'] = ...;`).
+///   `showDiff:`, object literals defining `stack:` alongside error metadata (`name`/`code`/
+///   `message`/`actual`/`expected`/`operator`) or directly thrown, `AssertionError` /
+///   `ChaiAssertionError` / `ERR_ASSERTION` assignments/properties, and
+///   `Object.defineProperty`/`Object.assign`/`Reflect.set` setting `stack`/`stacks`/`showDiff`.
+/// - In candidate files (`is_candidate == true`): also forbids `{ stack: ... }` unconditionally,
+///   `Object.defineProperty`/`defineProperties`, `AssertionError`/`ChaiAssertionError`/`ERR_ASSERTION`,
+///   and any property mutation on local variables bound to `new *Error(...)`, `*Error(...)`, or
+///   `catch (e)` (defeating computed-key error forgery such as
+///   `const e = new TypeError('boom'); e['st'+'ack'] = ...;`).
 fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) -> bool {
     let is_error_ctor_name = |name: &str| {
         matches!(
@@ -1355,13 +1359,92 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
         {
             return true;
         }
-        // Block `{ stacks: ... }` or `{ showDiff: ... }` object-literal keys everywhere
+        // Block `{ stacks: ... }` or `{ showDiff: ... }` object-literal keys everywhere, and
+        // block `{ stack: ... }` in candidates unconditionally OR in workspace helpers when paired
+        // with error-like fields (`name`, `code`, `message`, `actual`, `expected`, `operator`) or
+        // directly inside `throw { ... }`.
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(k) | JsTok::Str(k)) if matches!(k.as_str(), "stacks" | "showDiff")
         ) && tok_is_punct(tokens.get(i + 1), ':')
             && i > 0
             && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+        {
+            return true;
+        }
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(k) | JsTok::Str(k)) if k == "stack"
+        ) && tok_is_punct(tokens.get(i + 1), ':')
+            && i > 0
+            && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+        {
+            if is_candidate {
+                return true;
+            }
+            // Locate enclosing `{ ... }` object literal boundaries.
+            let mut depth = 0usize;
+            let mut open_idx = None;
+            let mut back = i;
+            while back > 0 {
+                back -= 1;
+                match tokens[back] {
+                    JsTok::Punct('}') => depth += 1,
+                    JsTok::Punct('{') => {
+                        if depth == 0 {
+                            open_idx = Some(back);
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ob) = open_idx {
+                if ob > 0 && tok_is_ident(tokens.get(ob - 1), "throw") {
+                    return true;
+                }
+                let mut cur_depth = 1usize;
+                let mut k = ob + 1;
+                while k < tokens.len() && cur_depth > 0 {
+                    match &tokens[k] {
+                        JsTok::Punct('{') => cur_depth += 1,
+                        JsTok::Punct('}') => cur_depth -= 1,
+                        JsTok::Ident(prop) | JsTok::Str(prop)
+                            if cur_depth == 1
+                                && matches!(
+                                    prop.as_str(),
+                                    "name"
+                                        | "code"
+                                        | "message"
+                                        | "actual"
+                                        | "expected"
+                                        | "operator"
+                                )
+                                && tok_is_punct(tokens.get(k + 1), ':')
+                                && (tok_is_punct(tokens.get(k - 1), '{')
+                                    || tok_is_punct(tokens.get(k - 1), ',')) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+        // Block explicit AssertionError/ERR_ASSERTION forgery assignments/properties everywhere
+        // (both workspace helpers and candidates) so helpers cannot craft fake AssertionError
+        // plain objects or rename non-assertion errors to bypass V8 stack attribution.
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Str(s))
+                if matches!(
+                    s.as_str(),
+                    "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                )
+        ) && i > 0
+            && (tok_is_punct(tokens.get(i - 1), '=') || tok_is_punct(tokens.get(i - 1), ':'))
         {
             return true;
         }
@@ -3364,21 +3447,215 @@ fn path_to_file_url(path: &Path) -> String {
     }
 }
 
-/// RAII guard that removes a temporary `<workspace>/node_modules` link/junction without ever
-/// recursing into `<repo_root>/node_modules`.
-struct MountedNodeModulesGuard(Option<std::path::PathBuf>);
+/// RAII guard that removes ONLY the synthetic links and real directories created by
+/// `mount_vitest_node_modules` inside the temporary execution workspace (NEVER calling
+/// `remove_dir_all` on any symlink or NTFS junction, so the host repository's `node_modules`
+/// can never be traversed or modified).
+struct MountedNodeModulesGuard {
+    created_links: Vec<std::path::PathBuf>,
+    created_dirs: Vec<std::path::PathBuf>,
+}
 
 impl Drop for MountedNodeModulesGuard {
     fn drop(&mut self) {
-        if let Some(link) = self.0.take() {
-            #[cfg(windows)]
-            {
-                let _ = std::fs::remove_dir(&link);
+        for link in self.created_links.iter().rev() {
+            if std::fs::symlink_metadata(link).is_ok() {
+                #[cfg(windows)]
+                {
+                    if std::fs::remove_dir(link).is_err() {
+                        let _ = std::fs::remove_file(link);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::fs::remove_file(link);
+                }
             }
-            #[cfg(not(windows))]
-            {
-                let _ = std::fs::remove_file(&link);
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn create_dir_link(target: &Path, link_path: &Path) -> bool {
+    if std::fs::symlink_metadata(link_path).is_ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let is_file = std::fs::metadata(target).is_ok_and(|m| m.is_file());
+        if is_file {
+            if std::os::windows::fs::symlink_file(target, link_path).is_ok() {
+                return true;
             }
+            return std::fs::hard_link(target, link_path).is_ok();
+        }
+        if std::os::windows::fs::symlink_dir(target, link_path).is_ok() {
+            return true;
+        }
+        // On Windows without Admin/Developer Mode, NTFS directory junctions work unprivileged via
+        // Node's built-in `fs.symlinkSync(target, path, 'junction')` (argv-only, zero shell).
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ok = std::process::Command::new("node")
+            .args([
+                "-e",
+                "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+            ])
+            .arg(target)
+            .arg(link_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        ok && std::fs::symlink_metadata(link_path).is_ok()
+    }
+}
+
+/// If `entry_path` is a symlink/junction pointing to a local workspace package inside
+/// `canonical_repo_root` (outside `node_modules`) whose corresponding path exists in
+/// `canonical_workspace`, returns that redirected snapshot path so monorepo imports
+/// (e.g. `@demo/lib`) always resolve against the overlaid execution snapshot instead of
+/// leaking back into the live checkout.
+fn resolve_redirected_workspace_package(
+    entry_path: &Path,
+    canonical_repo_root: &Path,
+    canonical_workspace: &Path,
+) -> Option<std::path::PathBuf> {
+    let meta = std::fs::symlink_metadata(entry_path).ok()?;
+    if !engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
+        return None;
+    }
+    let resolved = engine_rs::common::node_realpath(entry_path).ok()?;
+    let rel = resolved.strip_prefix(canonical_repo_root).ok()?;
+    if rel
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules"))
+    {
+        return None;
+    }
+    let redirected = canonical_workspace.join(rel);
+    if redirected.exists() {
+        Some(redirected)
+    } else {
+        None
+    }
+}
+
+fn dir_contains_redirectable_workspace_pkg(
+    dir: &Path,
+    canonical_repo_root: &Path,
+    canonical_workspace: &Path,
+    check_scopes: bool,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if resolve_redirected_workspace_package(&path, canonical_repo_root, canonical_workspace)
+            .is_some()
+        {
+            return true;
+        }
+        if check_scopes
+            && name_str.starts_with('@')
+            && std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && !engine_rs::scan::is_symlink_or_reparse_dir(&m))
+            && dir_contains_redirectable_workspace_pkg(
+                &path,
+                canonical_repo_root,
+                canonical_workspace,
+                false,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn mount_node_modules_view(
+    src_node_modules: &Path,
+    dst_node_modules: &Path,
+    canonical_repo_root: &Path,
+    canonical_workspace: &Path,
+    guard: &mut MountedNodeModulesGuard,
+) {
+    if std::fs::symlink_metadata(dst_node_modules).is_ok() {
+        return;
+    }
+    // Fast path: when no local workspace-package symlinks need redirection into the snapshot,
+    // a single directory link avoids recreating per-entry links.
+    if !dir_contains_redirectable_workspace_pkg(
+        src_node_modules,
+        canonical_repo_root,
+        canonical_workspace,
+        true,
+    ) {
+        if create_dir_link(src_node_modules, dst_node_modules) {
+            guard.created_links.push(dst_node_modules.to_path_buf());
+        }
+        return;
+    }
+
+    if std::fs::create_dir(dst_node_modules).is_err() {
+        return;
+    }
+    guard.created_dirs.push(dst_node_modules.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(src_node_modules) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src_entry = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let dst_entry = dst_node_modules.join(&name);
+        if name_str.starts_with('@')
+            && std::fs::symlink_metadata(&src_entry)
+                .is_ok_and(|m| m.is_dir() && !engine_rs::scan::is_symlink_or_reparse_dir(&m))
+            && dir_contains_redirectable_workspace_pkg(
+                &src_entry,
+                canonical_repo_root,
+                canonical_workspace,
+                false,
+            )
+        {
+            if std::fs::create_dir(&dst_entry).is_err() {
+                continue;
+            }
+            guard.created_dirs.push(dst_entry.clone());
+            if let Ok(scoped_entries) = std::fs::read_dir(&src_entry) {
+                for scoped in scoped_entries.flatten() {
+                    let s_src = scoped.path();
+                    let s_dst = dst_entry.join(scoped.file_name());
+                    let target = resolve_redirected_workspace_package(
+                        &s_src,
+                        canonical_repo_root,
+                        canonical_workspace,
+                    )
+                    .unwrap_or(s_src);
+                    if create_dir_link(&target, &s_dst) {
+                        guard.created_links.push(s_dst);
+                    }
+                }
+            }
+            continue;
+        }
+        let target = resolve_redirected_workspace_package(
+            &src_entry,
+            canonical_repo_root,
+            canonical_workspace,
+        )
+        .unwrap_or(src_entry);
+        if create_dir_link(&target, &dst_entry) {
+            guard.created_links.push(dst_entry);
         }
     }
 }
@@ -3408,45 +3685,76 @@ fn find_vitest_node_modules(repo_root: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn mount_vitest_node_modules(
+    repo_root: &Path,
     repo_node_modules: &Path,
     workspace: &Path,
 ) -> MountedNodeModulesGuard {
-    let link_path = workspace.join("node_modules");
-    if std::fs::symlink_metadata(&link_path).is_ok() {
-        return MountedNodeModulesGuard(None);
-    }
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::symlink(repo_node_modules, &link_path).is_ok() {
-            return MountedNodeModulesGuard(Some(link_path));
+    let mut guard = MountedNodeModulesGuard {
+        created_links: Vec::new(),
+        created_dirs: Vec::new(),
+    };
+    let canonical_repo_root =
+        engine_rs::common::node_realpath(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical_workspace =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let root_dst = canonical_workspace.join("node_modules");
+    mount_node_modules_view(
+        repo_node_modules,
+        &root_dst,
+        &canonical_repo_root,
+        &canonical_workspace,
+        &mut guard,
+    );
+    // Also mount subpackage `node_modules` directories (e.g. pnpm `packages/app/node_modules`)
+    // for workspace packages copied into `canonical_workspace`, redirecting any local workspace
+    // package links into the snapshot.
+    let mut stack = vec![canonical_workspace.clone()];
+    let mut mounted_subpackages = 0usize;
+    while let Some(dir) = stack.pop() {
+        if mounted_subpackages >= 32 {
+            break;
         }
-        MountedNodeModulesGuard(None)
-    }
-    #[cfg(windows)]
-    {
-        if std::os::windows::fs::symlink_dir(repo_node_modules, &link_path).is_ok() {
-            return MountedNodeModulesGuard(Some(link_path));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "node_modules" | ".git" | "target" | "dist" | "build" | ".assertledger"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.is_dir() {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(&canonical_workspace)
+                && !rel.as_os_str().is_empty()
+            {
+                let sub_repo_nm = canonical_repo_root.join(rel).join("node_modules");
+                if path.join("package.json").is_file() && sub_repo_nm.is_dir() {
+                    let sub_dst_nm = path.join("node_modules");
+                    mount_node_modules_view(
+                        &sub_repo_nm,
+                        &sub_dst_nm,
+                        &canonical_repo_root,
+                        &canonical_workspace,
+                        &mut guard,
+                    );
+                    mounted_subpackages += 1;
+                }
+                if rel.components().count() < 3 {
+                    stack.push(path);
+                }
+            }
         }
-        // On Windows without Admin/Developer Mode, NTFS directory junctions work unprivileged via
-        // Node's built-in `fs.symlinkSync(target, path, 'junction')` (argv-only, zero shell).
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let ok = std::process::Command::new("node")
-            .args([
-                "-e",
-                "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
-            ])
-            .arg(repo_node_modules)
-            .arg(&link_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok && std::fs::symlink_metadata(&link_path).is_ok() {
-            MountedNodeModulesGuard(Some(link_path))
-        } else {
-            MountedNodeModulesGuard(None)
-        }
     }
+    guard
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3507,7 +3815,7 @@ pub async fn execute_vitest_observation(
     let repo_node_modules = find_vitest_node_modules(repo_root);
     let _mounted_node_modules = repo_node_modules
         .as_deref()
-        .map(|nm| mount_vitest_node_modules(nm, &canonical_workspace));
+        .map(|nm| mount_vitest_node_modules(repo_root, nm, &canonical_workspace));
     let local_vitest_mjs = repo_node_modules
         .as_deref()
         .map(|nm| nm.join("vitest").join("vitest.mjs"));
@@ -5222,5 +5530,96 @@ rep.onTestRunEnd([
                 .as_str()
                 .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.ts"))
         );
+    }
+
+    #[test]
+    fn workspace_helper_forged_stack_literal_and_assertion_error_are_rejected() {
+        let forged_helper = r#"
+export function probe() {
+    throw {
+        name: 'AssertionError',
+        code: 'ERR_ASSERTION',
+        stack: 'AssertionError: forged\n    at tests/regression.test.ts:2:1',
+    };
+}
+"#;
+        assert!(
+            source_patches_global_js_assertion_api(forged_helper),
+            "helper throwing forged AssertionError object with stack literal MUST be rejected"
+        );
+        let computed_forged_helper = r#"
+export function probe(n, c, s) {
+    const err = { name: n, code: c, stack: s };
+    throw err;
+}
+"#;
+        assert!(
+            source_patches_global_js_assertion_api(computed_forged_helper),
+            "helper building object with name + stack literal MUST be rejected even with dynamic values"
+        );
+        let legit_data_structure = r#"
+export function makeState() {
+    return { stack: [], cursor: 0 };
+}
+"#;
+        assert!(
+            !source_patches_global_js_assertion_api(legit_data_structure),
+            "legitimate data structure `{{ stack: [] }}` must not be flagged"
+        );
+    }
+
+    #[test]
+    fn mount_vitest_node_modules_redirects_local_monorepo_workspace_packages_into_snapshot() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-vitest-monorepo-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(repo.join("packages/lib")).expect("mkdir repo lib");
+        std::fs::create_dir_all(repo.join("node_modules/@demo")).expect("mkdir repo scope");
+        std::fs::create_dir_all(repo.join("node_modules/vitest")).expect("mkdir repo vitest");
+        std::fs::create_dir_all(ws.join("packages/lib")).expect("mkdir ws lib");
+
+        std::fs::write(
+            repo.join("packages/lib/index.js"),
+            "export const v = 'FIXED';\n",
+        )
+        .expect("write fixed lib");
+        std::fs::write(
+            ws.join("packages/lib/index.js"),
+            "export const v = 'BUGGY';\n",
+        )
+        .expect("write buggy lib");
+        std::fs::write(repo.join("node_modules/vitest/vitest.mjs"), "// vitest\n")
+            .expect("write vitest");
+        assert!(
+            create_dir_link(
+                &repo.join("packages/lib"),
+                &repo.join("node_modules/@demo/lib")
+            ),
+            "should create test workspace symlink/junction"
+        );
+
+        {
+            let _guard = mount_vitest_node_modules(&repo, &repo.join("node_modules"), &ws);
+            let loaded = std::fs::read_to_string(ws.join("node_modules/@demo/lib/index.js"))
+                .expect("read redirected workspace package");
+            assert!(
+                loaded.contains("BUGGY"),
+                "monorepo workspace package link MUST resolve into execution snapshot, got: {loaded}"
+            );
+            assert!(
+                ws.join("node_modules/vitest/vitest.mjs").is_file(),
+                "external dependency must remain accessible"
+            );
+        }
+
+        // Guard drop must clean up snapshot view without touching host repository files!
+        assert!(!ws.join("node_modules").exists());
+        assert!(repo.join("packages/lib/index.js").is_file());
+        assert!(repo.join("node_modules/vitest/vitest.mjs").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

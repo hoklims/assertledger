@@ -742,15 +742,11 @@ pub fn is_rust_src_file(rel_path: &str) -> bool {
 ///   `<parent>/__assertledger_inline_cand[__<idx>].rs`.
 /// - Direct `src/bin/<name>.rs` stages under `src/bin/<name>/__assertledger_inline_cand[__<idx>].rs`
 ///   so Cargo never auto-discovers the candidate file as an extra binary target.
-pub fn inline_rust_candidate_path(test_path: &str) -> Option<String> {
-    inline_rust_candidate_spec(test_path, 0, 1).map(|(path, _, _)| path)
-}
-
 fn inline_rust_candidate_spec(
     test_path: &str,
     module_index: usize,
     total_modules: usize,
-) -> Option<(String, String, Option<String>)> {
+) -> Option<(String, String)> {
     let norm = test_path.trim().replace('\\', "/");
     let (parent, file) = match norm.rsplit_once('/') {
         Some((p, f)) => (p, f),
@@ -761,11 +757,6 @@ fn inline_rust_candidate_spec(
         return None;
     }
     let multi = total_modules > 1;
-    let mod_ident = if multi {
-        format!("{INLINE_RUST_CANDIDATE_MOD}_{module_index}")
-    } else {
-        INLINE_RUST_CANDIDATE_MOD.to_string()
-    };
     let is_direct_src_bin = parent == "src/bin" || parent.ends_with("/src/bin");
     if is_direct_src_bin {
         let filename = if multi {
@@ -774,28 +765,15 @@ fn inline_rust_candidate_spec(
             format!("{INLINE_RUST_CANDIDATE_MOD}.rs")
         };
         let rel = format!("{parent}/{stem}/{filename}");
-        let path_attr = if multi {
-            Some(format!("{stem}/{filename}"))
-        } else {
-            None
-        };
-        return Some((rel, mod_ident, path_attr));
+        return Some((rel, format!("{stem}/{filename}")));
     }
-    if matches!(stem, "lib" | "main" | "mod") {
-        let filename = if multi {
+    let filename = if matches!(stem, "lib" | "main" | "mod") {
+        if multi {
             format!("{INLINE_RUST_CANDIDATE_MOD}__{module_index}.rs")
         } else {
             format!("{INLINE_RUST_CANDIDATE_MOD}.rs")
-        };
-        let rel = if parent.is_empty() {
-            filename.clone()
-        } else {
-            format!("{parent}/{filename}")
-        };
-        let path_attr = if multi { Some(filename) } else { None };
-        return Some((rel, mod_ident, path_attr));
-    }
-    let filename = if multi {
+        }
+    } else if multi {
         format!("{INLINE_RUST_CANDIDATE_MOD}_{stem}__{module_index}.rs")
     } else {
         format!("{INLINE_RUST_CANDIDATE_MOD}_{stem}.rs")
@@ -805,11 +783,17 @@ fn inline_rust_candidate_spec(
     } else {
         format!("{parent}/{filename}")
     };
-    Some((rel, mod_ident, Some(filename)))
+    Some((rel, filename))
+}
+
+pub fn inline_rust_candidate_path(test_path: &str) -> Option<String> {
+    inline_rust_candidate_spec(test_path, 0, 1).map(|(path, _)| path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InlineRustModuleSpec {
+    visibility: String,
+    mod_ident: String,
     body: String,
     preserved_attrs: Vec<String>,
 }
@@ -822,8 +806,9 @@ struct ExtractedInlineRustTests {
 
 #[derive(Debug, Clone)]
 struct InlineRustHostModuleDecl {
+    visibility: String,
     mod_ident: String,
-    path_attr: Option<String>,
+    path_attr: String,
     preserved_attrs: Vec<String>,
 }
 
@@ -1006,7 +991,16 @@ fn parse_rust_ident_at(bytes: &[u8], start: usize) -> Option<usize> {
 fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTests> {
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let mut spans: Vec<(usize, usize, usize, usize, Vec<String>)> = Vec::new();
+    struct SpanEntry {
+        block_start: usize,
+        block_end: usize,
+        body_start: usize,
+        body_end: usize,
+        visibility: String,
+        mod_ident: String,
+        preserved_attrs: Vec<String>,
+    }
+    let mut spans: Vec<SpanEntry> = Vec::new();
     let mut brace_depth = 0usize;
     let mut i = 0usize;
 
@@ -1039,35 +1033,43 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
             if has_cfg_test {
                 let mut k = cursor;
                 // Optional visibility: `pub` or `pub(...)`
+                let vis_start = k;
+                let mut vis_end = k;
                 if let Some(id_end) = parse_rust_ident_at(bytes, k)
                     && &source[k..id_end] == "pub"
                 {
+                    vis_end = id_end;
                     k = skip_rust_ws_and_comments(bytes, id_end);
                     if k < len
                         && bytes[k] == b'('
                         && let Some(close_paren) = find_matching_rust_delim(bytes, k, b'(', b')')
                     {
+                        vis_end = close_paren + 1;
                         k = skip_rust_ws_and_comments(bytes, close_paren + 1);
                     }
                 }
+                let visibility = source[vis_start..vis_end].trim().to_string();
                 if let Some(id_end) = parse_rust_ident_at(bytes, k)
                     && &source[k..id_end] == "mod"
                 {
                     k = skip_rust_ws_and_comments(bytes, id_end);
                     if let Some(mod_name_end) = parse_rust_ident_at(bytes, k) {
+                        let mod_ident = source[k..mod_name_end].to_string();
                         k = skip_rust_ws_and_comments(bytes, mod_name_end);
                         if k < len
                             && bytes[k] == b'{'
                             && let Some(close_brace) =
                                 find_matching_rust_delim(bytes, k, b'{', b'}')
                         {
-                            spans.push((
-                                seq_start,
-                                close_brace + 1,
-                                k + 1,
-                                close_brace,
-                                local_preserved,
-                            ));
+                            spans.push(SpanEntry {
+                                block_start: seq_start,
+                                block_end: close_brace + 1,
+                                body_start: k + 1,
+                                body_end: close_brace,
+                                visibility,
+                                mod_ident,
+                                preserved_attrs: local_preserved,
+                            });
                             i = close_brace + 1;
                             continue;
                         }
@@ -1091,12 +1093,14 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
     let mut stripped = String::with_capacity(source.len());
     let mut modules = Vec::with_capacity(spans.len());
     let mut last = 0usize;
-    for (block_start, block_end, body_start, body_end, preserved_attrs) in spans {
-        stripped.push_str(&source[last..block_start]);
-        last = block_end;
+    for sp in spans {
+        stripped.push_str(&source[last..sp.block_start]);
+        last = sp.block_end;
         modules.push(InlineRustModuleSpec {
-            body: source[body_start..body_end].to_string(),
-            preserved_attrs,
+            visibility: sp.visibility,
+            mod_ident: sp.mod_ident,
+            body: source[sp.body_start..sp.body_end].to_string(),
+            preserved_attrs: sp.preserved_attrs,
         });
     }
     stripped.push_str(&source[last..]);
@@ -1122,10 +1126,12 @@ fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) 
             out.push_str(attr);
             out.push('\n');
         }
-        if let Some(ref path_attr) = decl.path_attr {
-            out.push_str(&format!("#[path = \"{path_attr}\"]\n"));
+        out.push_str(&format!("#[path = \"{}\"]\n", decl.path_attr));
+        if decl.visibility.is_empty() {
+            out.push_str(&format!("mod {};\n", decl.mod_ident));
+        } else {
+            out.push_str(&format!("{} mod {};\n", decl.visibility, decl.mod_ident));
         }
-        out.push_str(&format!("mod {};\n", decl.mod_ident));
     }
     out
 }
@@ -1732,9 +1738,8 @@ async fn qualify(
         let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
         let mut total_cand_bytes = 0usize;
         for (idx, module) in extracted.modules.into_iter().enumerate() {
-            let (cand_raw, mod_ident, path_attr) =
-                inline_rust_candidate_spec(&test, idx, total_mods)
-                    .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+            let (cand_raw, path_attr) = inline_rust_candidate_spec(&test, idx, total_mods)
+                .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
             let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
             let cand_key = portable_path_key(&candidate_path)?;
             for rev in &revisions {
@@ -1750,7 +1755,8 @@ async fn qualify(
             }
             candidate_files.push((candidate_path, module.body));
             decls.push(InlineRustHostModuleDecl {
-                mod_ident,
+                visibility: module.visibility,
+                mod_ident: module.mod_ident,
                 path_attr,
                 preserved_attrs: module.preserved_attrs,
             });
@@ -2405,11 +2411,12 @@ mod second {
             .iter()
             .enumerate()
             .map(|(i, m)| {
-                let (_, mod_ident, path_attr) =
+                let (_, path_attr) =
                     inline_rust_candidate_spec("src/calc.rs", i, extracted.modules.len())
                         .expect("spec");
                 InlineRustHostModuleDecl {
-                    mod_ident,
+                    visibility: m.visibility.clone(),
+                    mod_ident: m.mod_ident.clone(),
                     path_attr,
                     preserved_attrs: m.preserved_attrs.clone(),
                 }
@@ -2417,10 +2424,10 @@ mod second {
             .collect();
         let host = build_inline_rust_host_source(src, &decls);
         assert!(host.contains(
-            "#[cfg(test)]\n#[allow(clippy::all)]\n#[path = \"__assertledger_inline_cand_calc__0.rs\"]\nmod __assertledger_inline_cand_0;"
+            "#[cfg(test)]\n#[allow(clippy::all)]\n#[path = \"__assertledger_inline_cand_calc__0.rs\"]\nmod first;"
         ));
         assert!(host.contains(
-            "#[cfg(test)]\n#[allow(dead_code)]\n#[path = \"__assertledger_inline_cand_calc__1.rs\"]\nmod __assertledger_inline_cand_1;"
+            "#[cfg(test)]\n#[allow(dead_code)]\n#[path = \"__assertledger_inline_cand_calc__1.rs\"]\nmod second;"
         ));
     }
 }
