@@ -102,12 +102,22 @@ fn copy_repository_files(
     Ok(())
 }
 
-fn resolve_campaign_concurrency(is_container: bool) -> usize {
-    if let Ok(raw) = std::env::var("ASSERTLEDGER_CONCURRENCY")
+fn resolve_campaign_concurrency_with_override(
+    is_container: bool,
+    adapter_kind: &str,
+    env_override: Option<&str>,
+) -> usize {
+    if let Some(raw) = env_override
         && let Ok(parsed) = raw.trim().parse::<usize>()
         && parsed >= 1
     {
         return parsed.min(HARD_MAX_CONCURRENCY);
+    }
+    // Cargo already parallelizes rustc across all CPU cores internally; running multiple
+    // concurrent `cargo test` workspaces in parallel can saturate RAM/CPU on large crates
+    // unless the operator explicitly opts in via ASSERTLEDGER_CONCURRENCY.
+    if adapter_kind == "cargo-test" {
+        return 1;
     }
     let cpus = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -118,6 +128,11 @@ fn resolve_campaign_concurrency(is_container: bool) -> usize {
         DEFAULT_LOCAL_MAX_CONCURRENCY
     };
     cpus.clamp(1, cap)
+}
+
+fn resolve_campaign_concurrency(is_container: bool, adapter_kind: &str) -> usize {
+    let raw = std::env::var("ASSERTLEDGER_CONCURRENCY").ok();
+    resolve_campaign_concurrency_with_override(is_container, adapter_kind, raw.as_deref())
 }
 
 const VERIFY_DEFAULT_HEAVY_EXCLUDES: &[&str] = &[
@@ -735,7 +750,7 @@ pub async fn verify_campaign_with_diagnostics(
     let cargo_extra_args_owned = Arc::new(cargo_extra_args);
     let vitest_config_owned = Arc::new(vitest_config);
     let container_backend_arc = container_backend.map(Arc::new);
-    let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some());
+    let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some(), adapter_kind);
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
     type ObservationSlot = (ObservationRecord, Option<String>);
@@ -1095,20 +1110,33 @@ pub async fn verify_campaign_with_diagnostics(
             "acknowledgedUnsafeExecution": true,
         }),
     };
-    let limitations: Vec<&str> = match iso_kind {
+    let mut limitations: Vec<String> = match iso_kind {
         "container" => vec![
-            "Container isolation enforces the declared OCI runtime controls for each run.",
-            "AssertLedger evaluates only the declared worlds and candidates under the specified adapter.",
+            "Container isolation enforces the declared OCI runtime controls for each run."
+                .to_string(),
+            "AssertLedger evaluates only the declared worlds and candidates under the specified adapter."
+                .to_string(),
         ],
         "windows-native" => vec![
-            "WINDOWS_NATIVE_UNSANDBOXED execution runs directly on the Windows host without container isolation.",
-            "Process-tree termination is best effort and depends on host operating-system facilities.",
+            "WINDOWS_NATIVE_UNSANDBOXED execution runs directly on the Windows host without container isolation."
+                .to_string(),
+            "Process-tree termination is best effort and depends on host operating-system facilities."
+                .to_string(),
         ],
         _ => vec![
-            "UNSANDBOXED trusted-local execution cannot safely contain hostile candidate code.",
-            "Process-tree termination is best effort and depends on host operating-system facilities.",
+            "UNSANDBOXED trusted-local execution cannot safely contain hostile candidate code."
+                .to_string(),
+            "Process-tree termination is best effort and depends on host operating-system facilities."
+                .to_string(),
         ],
     };
+    for diag in diagnostics.iter().take(6) {
+        let clean: String = diag.replace(['\r', '\n'], " ").chars().take(240).collect();
+        let trimmed = clean.trim();
+        if !trimmed.is_empty() {
+            limitations.push(format!("Diagnostic: {trimmed}"));
+        }
+    }
 
     if let Some(obj) = manifest.as_object_mut() {
         obj.insert("adapter".into(), adapter_summary);
@@ -2114,5 +2142,26 @@ process.exit(code);
             .expect_err("portable path collision must fail closed");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(err, "PORTABLE_PATH_COLLISION");
+    }
+
+    #[test]
+    fn cargo_test_defaults_to_single_concurrency_unless_overridden() {
+        assert_eq!(
+            resolve_campaign_concurrency_with_override(false, "cargo-test", None),
+            1
+        );
+        assert_eq!(
+            resolve_campaign_concurrency_with_override(true, "cargo-test", None),
+            1
+        );
+        assert_eq!(
+            resolve_campaign_concurrency_with_override(false, "cargo-test", Some("3")),
+            3
+        );
+        assert_eq!(
+            resolve_campaign_concurrency_with_override(false, "cargo-test", Some("99")),
+            HARD_MAX_CONCURRENCY
+        );
+        assert!(resolve_campaign_concurrency_with_override(false, "node-test", None) >= 1);
     }
 }

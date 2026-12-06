@@ -19,6 +19,7 @@ pub(super) struct ParsedCheckArgs {
     pub(super) out: String,
     pub(super) overwrite: bool,
     pub(super) dry_run: bool,
+    pub(super) timeout_ms: Option<u64>,
     pub(super) container_image: Option<String>,
     pub(super) container_runtime: Option<String>,
     pub(super) container_transport: Option<String>,
@@ -133,6 +134,26 @@ pub(super) fn emit_check_error(
         "ISOLATION_MODE_CONFLICT" => (
             "Conflicting isolation options: cannot combine --container-image with --allow-unsafe-execution.",
             "Choose either --container-image NAME@sha256:DIGEST or --allow-unsafe-execution.",
+        ),
+        "INVALID_TIMEOUT_MS" => (
+            "Invalid --timeout-ms value: expected an integer between 1000 and 600000 milliseconds.",
+            "Pass e.g. '--timeout-ms 120000' (120 seconds) or '--timeout-ms 300000' (5 minutes).",
+        ),
+        "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND" => (
+            "No top-level inline `#[cfg(test)] mod ... { ... }` containing `#[test]` functions was found in the selected Rust source file.",
+            "Pass a Rust integration test under `tests/` or a `src/*.rs` file containing an inline `#[cfg(test)] mod tests { ... }` block.",
+        ),
+        "GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT" => (
+            "The synthetic inline candidate module path already exists in one of the Git revisions.",
+            "Rename or remove any `__assertledger_inline_cand.rs` file from the repository, or place the regression test in `tests/`.",
+        ),
+        "GIT_UNSUPPORTED_TOPOLOGY_DRIFT" => (
+            "Other files were added, removed, or renamed between --before, --after, and --neutral; 'assertledger check' requires identical file topology outside --test.",
+            "Use commits whose file set differs only by --test, or run 'assertledger verify' with explicit world overlays.",
+        ),
+        other if other.starts_with("GIT_BASE_TESTS_NOT_DISCOVERED") => (
+            "One or more control worlds failed to discover and pass the baseline tests (see the diagnostic detail in reasonCode).",
+            "Check the reported world/outcome (for slow Rust builds increase '--timeout-ms', or verify '--base-test' passes on all three revisions).",
         ),
         _ => (
             "Git regression check failed with the reported reason code.",
@@ -303,10 +324,17 @@ pub(super) fn detect_configured_base_tests(
         git_refs.and_then(|refs| list_common_unchanged_git_files(repository, refs));
     let target_adapter = detect_check_adapter_kind(repository, &normalized_target);
     let mut candidate_rel_paths: Vec<String> = Vec::new();
-    if let Some(allowed) = common_git_files {
+    let mut rust_src_fallback_paths: Vec<String> = Vec::new();
+    if let Some(ref allowed) = common_git_files {
         for rel in allowed {
-            if rel != normalized_target && is_auto_discoverable_regression_test_path(&rel) {
-                candidate_rel_paths.push(rel);
+            if rel != &normalized_target {
+                if is_auto_discoverable_regression_test_path(rel) {
+                    candidate_rel_paths.push(rel.clone());
+                } else if target_adapter == "cargo-test"
+                    && engine_runtime_rs::git_regression::is_rust_src_file(rel)
+                {
+                    rust_src_fallback_paths.push(rel.clone());
+                }
             }
         }
     } else {
@@ -397,6 +425,35 @@ pub(super) fn detect_configured_base_tests(
         }
         return (fallback, total);
     }
+    if target_adapter == "cargo-test" && !rust_src_fallback_paths.is_empty() {
+        rust_src_fallback_paths.sort_by(|a, b| {
+            let da = common_dir_prefix_depth(a, &normalized_target);
+            let db = common_dir_prefix_depth(b, &normalized_target);
+            db.cmp(&da)
+                .then_with(|| a.len().cmp(&b.len()))
+                .then_with(|| a.cmp(b))
+        });
+        rust_src_fallback_paths.dedup();
+        let mut inline_base: Vec<String> = Vec::new();
+        for rel in rust_src_fallback_paths.into_iter().take(256) {
+            let path = repository.join(&rel);
+            let has_rust_tests = read_bounded_utf8(&path, 262_144)
+                .map(|src| {
+                    !engine_runtime_rs::cargo_verify::extract_rust_test_names(&src).is_empty()
+                })
+                .unwrap_or(false);
+            if has_rust_tests {
+                inline_base.push(rel);
+            }
+        }
+        let inline_total = inline_base.len();
+        if inline_total > 0 {
+            if inline_total > MAX_AUTO_BASE_TESTS {
+                inline_base.truncate(MAX_AUTO_BASE_TESTS);
+            }
+            return (inline_base, inline_total);
+        }
+    }
     (Vec::new(), 0)
 }
 
@@ -456,6 +513,7 @@ pub(super) fn parse_check_arguments(
         "--test",
         "--base-test",
         "--out",
+        "--timeout-ms",
         "--container-image",
         "--container-runtime",
         "--container-transport",
@@ -572,6 +630,19 @@ pub(super) fn parse_check_arguments(
     let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
     let overwrite = argv.iter().any(|a| a == "--overwrite");
     let dry_run = argv.iter().any(|a| a == "--dry-run");
+    let timeout_ms = match at_most_one("--timeout-ms")? {
+        None => None,
+        Some(raw) => {
+            let parsed = raw
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "INVALID_TIMEOUT_MS".to_string())?;
+            if !(1_000..=600_000).contains(&parsed) {
+                return Err("INVALID_TIMEOUT_MS".to_string());
+            }
+            Some(parsed)
+        }
+    };
     let container_image = at_most_one("--container-image")?;
     let container_runtime = at_most_one("--container-runtime")?;
     let container_transport = at_most_one("--container-transport")?;
@@ -589,6 +660,7 @@ pub(super) fn parse_check_arguments(
         out,
         overwrite,
         dry_run,
+        timeout_ms,
         container_image,
         container_runtime,
         container_transport,

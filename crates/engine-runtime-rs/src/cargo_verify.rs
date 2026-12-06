@@ -141,7 +141,12 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
             for (idx, seg) in sub[2..].iter().enumerate() {
                 if idx + 1 == sub[2..].len() {
                     let stem = seg.strip_suffix(".rs")?;
-                    if stem != "mod" && !stem.is_empty() {
+                    if let Some((host_opt, mod_name)) = decode_inline_rust_candidate_stem(stem) {
+                        if let Some(host) = host_opt {
+                            prefix.push(host.to_string());
+                        }
+                        prefix.push(mod_name);
+                    } else if stem != "mod" && !stem.is_empty() {
                         prefix.push(stem.to_string());
                     }
                 } else if !seg.is_empty() {
@@ -153,11 +158,20 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
         return None;
     }
     // Library submodule: `src/a/b.rs` -> prefix `["a", "b"]`; `src/a/mod.rs` -> prefix `["a"]`.
+    // Sibling inline candidate files staged by `assertledger check` (e.g.
+    // `src/__assertledger_inline_cand_calc.rs` or `src/__assertledger_inline_cand_calc__0.rs`)
+    // resolve to `["calc", "__assertledger_inline_cand"]` / `["calc", "__assertledger_inline_cand_0"]`
+    // while keeping `include_str!` / `include_bytes!` relative to `src/`.
     let mut prefix: Vec<String> = Vec::new();
     for (idx, seg) in sub.iter().enumerate() {
         if idx + 1 == sub.len() {
             let stem = seg.strip_suffix(".rs")?;
-            if stem != "mod" && !stem.is_empty() {
+            if let Some((host_opt, mod_name)) = decode_inline_rust_candidate_stem(stem) {
+                if let Some(host) = host_opt {
+                    prefix.push(host.to_string());
+                }
+                prefix.push(mod_name);
+            } else if stem != "mod" && !stem.is_empty() {
                 prefix.push(stem.to_string());
             }
         } else if !seg.is_empty() {
@@ -165,6 +179,161 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
         }
     }
     Some((CargoTargetKind::Lib, prefix))
+}
+
+fn resolve_inline_path_attr_module_prefix(
+    workspace: &Path,
+    rel_path: &str,
+) -> Option<(CargoTargetKind, Vec<String>)> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let (_, filename) = match norm.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", norm),
+    };
+    if !filename.starts_with("__assertledger_inline_cand") || !filename.ends_with(".rs") {
+        return None;
+    }
+
+    let find_declared_mod_in_host = |host_path: &Path, expected_attr: &str| -> Option<String> {
+        let meta = std::fs::symlink_metadata(host_path).ok()?;
+        if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.is_file() {
+            return None;
+        }
+        let text = std::fs::read_to_string(host_path).ok()?;
+        let marker = format!("#[path = \"{expected_attr}\"]");
+        let idx = text.find(&marker)?;
+        let after = &text[idx + marker.len()..];
+        for raw_line in after.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
+                continue;
+            }
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(mod_pos) = tokens.iter().position(|&t| t == "mod")
+                && let Some(raw_ident) = tokens.get(mod_pos + 1)
+            {
+                let ident = raw_ident
+                    .trim_end_matches(';')
+                    .trim_start_matches("r#")
+                    .to_string();
+                if !ident.is_empty() {
+                    return Some(ident);
+                }
+            }
+            break;
+        }
+        None
+    };
+
+    let find_declaring_host = |target_rel: &str| -> Option<(String, String)> {
+        let t_norm = target_rel.replace('\\', "/");
+        let t_norm = t_norm.trim_start_matches("./");
+        let (p_rel, fname) = match t_norm.rsplit_once('/') {
+            Some((p, f)) => (p, f),
+            None => ("", t_norm),
+        };
+        // Check parent-directory `#[path = "<subdir>/<fname>"]` (covers both `src/bin/<bin>.rs`
+        // and `src/lib.rs` declaring `#[path = "sub/calc.rs"] mod arithmetic;`).
+        if let Some((gp_rel, sub_dir)) = p_rel.rsplit_once('/') {
+            let gp_dir = if gp_rel.is_empty() {
+                workspace.to_path_buf()
+            } else {
+                workspace.join(gp_rel)
+            };
+            let attr_val = format!("{sub_dir}/{fname}");
+            if let Ok(entries) = std::fs::read_dir(&gp_dir) {
+                for entry in entries.flatten() {
+                    let e_name = entry.file_name();
+                    let e_str = e_name.to_string_lossy();
+                    if !e_str.ends_with(".rs") || e_str.starts_with("__assertledger_inline_cand") {
+                        continue;
+                    }
+                    if let Some(mod_ident) = find_declared_mod_in_host(&entry.path(), &attr_val) {
+                        let host_rel = if gp_rel.is_empty() {
+                            e_str.into_owned()
+                        } else {
+                            format!("{gp_rel}/{e_str}")
+                        };
+                        return Some((host_rel, mod_ident));
+                    }
+                }
+            }
+        }
+        // Check sibling `.rs` files in `p_rel` declaring `#[path = "<fname>"] [vis] mod <ident>;`
+        let search_dir = if p_rel.is_empty() {
+            workspace.to_path_buf()
+        } else {
+            workspace.join(p_rel)
+        };
+        let entries = std::fs::read_dir(&search_dir).ok()?;
+        for entry in entries.flatten() {
+            let e_name = entry.file_name();
+            let e_str = e_name.to_string_lossy();
+            if !e_str.ends_with(".rs")
+                || e_str.as_ref() == fname
+                || e_str.starts_with("__assertledger_inline_cand")
+            {
+                continue;
+            }
+            if let Some(mod_ident) = find_declared_mod_in_host(&entry.path(), fname) {
+                let host_rel = if p_rel.is_empty() {
+                    e_str.into_owned()
+                } else {
+                    format!("{p_rel}/{e_str}")
+                };
+                return Some((host_rel, mod_ident));
+            }
+        }
+        None
+    };
+
+    let (first_host, first_mod) = find_declaring_host(norm)?;
+    let mut suffix_mods = vec![first_mod];
+    let mut cur_rel = first_host;
+    let mut visited = HashSet::new();
+    visited.insert(norm.to_string());
+    for _ in 0..4 {
+        if !visited.insert(cur_rel.clone()) {
+            break;
+        }
+        if let Some((parent_host, parent_mod)) = find_declaring_host(&cur_rel) {
+            suffix_mods.push(parent_mod);
+            cur_rel = parent_host;
+        } else {
+            break;
+        }
+    }
+    let (kind, mut prefix) = target_and_file_module_prefix(&cur_rel)?;
+    suffix_mods.reverse();
+    prefix.extend(suffix_mods);
+    Some((kind, prefix))
+}
+
+fn decode_inline_rust_candidate_stem(stem: &str) -> Option<(Option<&str>, String)> {
+    const BASE: &str = "__assertledger_inline_cand";
+    if stem == BASE {
+        return Some((None, BASE.to_string()));
+    }
+    if let Some(rest) = stem.strip_prefix("__assertledger_inline_cand__")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((None, format!("{BASE}_{rest}")));
+    }
+    if let Some(rest) = stem.strip_prefix("__assertledger_inline_cand_") {
+        if let Some((host, idx)) = rest.rsplit_once("__")
+            && !host.is_empty()
+            && !idx.is_empty()
+            && idx.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some((Some(host), format!("{BASE}_{idx}")));
+        }
+        if !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((Some(rest), BASE.to_string()));
+        }
+    }
+    None
 }
 
 /// Strips single-line and multi-line comments and string literal interiors from one line
@@ -496,6 +665,44 @@ fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> 
     read_package_name_from_cargo_toml(&crate_dir)
 }
 
+fn is_windows_transient_linker_lock(proc_res: &ProcessResult) -> bool {
+    cfg!(windows)
+        && proc_res.outcome != ProcessOutcome::Timeout
+        && proc_res.outcome != ProcessOutcome::InfraError
+        && proc_res.exit_code != Some(0)
+        && (proc_res.stderr.text.contains("LNK1104")
+            || proc_res
+                .stderr
+                .text
+                .contains("linking with `link.exe` failed: exit code: 1104"))
+}
+
+async fn run_cargo_process_with_retry(
+    mut input: ProcessInput,
+    fallback_target_dir: &Path,
+) -> Result<ProcessResult, String> {
+    let mut attempt = 0u32;
+    loop {
+        let res = run_process(input.clone()).await?;
+        if is_windows_transient_linker_lock(&res) && attempt < 2 {
+            attempt += 1;
+            if attempt == 2 {
+                // If Windows Defender still holds a scan lock on the previous attempt's
+                // linked `.exe`/`.pdb` in the shared target dir, fall back to a fresh
+                // per-run target directory so linking cannot collide with the locked binary.
+                input.environment.insert(
+                    "CARGO_TARGET_DIR".to_string(),
+                    fallback_target_dir.to_string_lossy().into_owned(),
+                );
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+            }
+            continue;
+        }
+        return Ok(res);
+    }
+}
+
 fn summarize_text(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -517,6 +724,64 @@ fn summarize_text(text: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+fn extract_cargo_compile_diagnostic(stderr: &str, phase: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let preferred = lines
+        .iter()
+        .find(|l| l.starts_with("error[E"))
+        .or_else(|| {
+            lines.iter().find(|l| {
+                l.starts_with("error:")
+                    && !l.starts_with("error: could not compile ")
+                    && !l.starts_with("error: aborting due to")
+            })
+        })
+        .or_else(|| lines.iter().find(|l| l.starts_with("error:")))
+        .copied();
+    let detail = match preferred {
+        Some(line) => summarize_text(line),
+        None => summarize_text(stderr),
+    };
+    if detail.is_empty() {
+        format!("cargo-test {phase} failed to compile")
+    } else {
+        format!("cargo-test {phase} compile failure: {detail}")
+    }
+}
+
+fn extract_cargo_crash_diagnostic(proc_res: &ProcessResult, phase: &str) -> String {
+    let panic_line = proc_res
+        .stderr
+        .text
+        .lines()
+        .chain(proc_res.stdout.text.lines())
+        .map(str::trim)
+        .find(|l| {
+            l.contains("panicked at ")
+                || l.contains("process didn't exit successfully:")
+                || l.contains("fatal runtime error:")
+        });
+    let detail = panic_line
+        .map(summarize_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| summarize_text(&proc_res.stderr.text));
+    if detail.is_empty() {
+        format!(
+            "cargo-test {phase} crashed (exitCode={:?}, signal={:?})",
+            proc_res.exit_code, proc_res.signal
+        )
+    } else {
+        format!(
+            "cargo-test {phase} crashed (exitCode={:?}, signal={:?}): {detail}",
+            proc_res.exit_code, proc_res.signal
+        )
+    }
 }
 
 /// Parses a Rust libtest panic header line:
@@ -1678,6 +1943,7 @@ pub async fn execute_cargo_test_observation(
             let manifest_resolved = resolve_manifest_test_target(&canonical_workspace, rel_path);
             let Some((mut target_kind, file_prefix)) = manifest_resolved
                 .clone()
+                .or_else(|| resolve_inline_path_attr_module_prefix(&canonical_workspace, rel_path))
                 .or_else(|| target_and_file_module_prefix(rel_path))
             else {
                 continue;
@@ -1758,14 +2024,18 @@ pub async fn execute_cargo_test_observation(
     }
     base_args.extend(cfg.base_tests.iter().cloned());
 
-    let base_proc: ProcessResult = run_process(ProcessInput {
-        executable: cfg.executable.to_string(),
-        args: base_args,
-        cwd: cwd.clone(),
-        environment: env.clone(),
-        timeout_ms,
-        maximum_output_bytes: max_output_bytes,
-    })
+    let fallback_base_target = run_dir.join("cargo-target-base-unlocked");
+    let base_proc: ProcessResult = run_cargo_process_with_retry(
+        ProcessInput {
+            executable: cfg.executable.to_string(),
+            args: base_args,
+            cwd: cwd.clone(),
+            environment: env.clone(),
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+        },
+        &fallback_base_target,
+    )
     .await?;
 
     let mut total_duration_ms = base_proc.duration_ms;
@@ -1782,7 +2052,9 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(format!(
+                "cargo-test base run timed out after {timeout_ms}ms (pass --timeout-ms or increase budgets.timeoutMsPerExecution)"
+            )),
         });
     }
     if base_proc.outcome == ProcessOutcome::InfraError {
@@ -1815,7 +2087,7 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base run")),
         });
     }
     if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
@@ -1828,7 +2100,10 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(extract_cargo_compile_diagnostic(
+                &base_proc.stderr.text,
+                "base run",
+            )),
         });
     }
 
@@ -1843,7 +2118,7 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base harness")),
         });
     }
     if base_parsed.summary_count == 0
@@ -1883,9 +2158,10 @@ pub async fn execute_cargo_test_observation(
     let mut candidate_tests_discovered = 0u64;
     let mut candidate_failure_count = 0u64;
     let mut candidate_owned_failures = 0u64;
+    let mut macro_shadowed = false;
 
     if has_candidate {
-        let macro_shadowed =
+        macro_shadowed =
             workspace_shadows_rust_assertion_macro(&canonical_workspace, &cand_sources);
         for (
             target_kind,
@@ -1923,14 +2199,18 @@ pub async fn execute_cargo_test_observation(
             cand_args.push("--exact".to_string());
             cand_args.extend(exact_names.iter().cloned());
 
-            let cand_proc: ProcessResult = run_process(ProcessInput {
-                executable: cfg.executable.to_string(),
-                args: cand_args,
-                cwd: cwd.clone(),
-                environment: env.clone(),
-                timeout_ms,
-                maximum_output_bytes: max_output_bytes,
-            })
+            let fallback_cand_target = run_dir.join("cargo-target-cand-unlocked");
+            let cand_proc: ProcessResult = run_cargo_process_with_retry(
+                ProcessInput {
+                    executable: cfg.executable.to_string(),
+                    args: cand_args,
+                    cwd: cwd.clone(),
+                    environment: env.clone(),
+                    timeout_ms,
+                    maximum_output_bytes: max_output_bytes,
+                },
+                &fallback_cand_target,
+            )
             .await?;
 
             total_duration_ms = total_duration_ms.saturating_add(cand_proc.duration_ms);
@@ -1950,7 +2230,9 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(format!(
+                        "cargo-test candidate run timed out after {timeout_ms}ms (pass --timeout-ms or increase budgets.timeoutMsPerExecution)"
+                    )),
                 });
             }
             if cand_proc.outcome == ProcessOutcome::InfraError {
@@ -1982,7 +2264,7 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(extract_cargo_crash_diagnostic(&cand_proc, "candidate run")),
                 });
             }
             if cand_proc.exit_code != Some(0)
@@ -1997,7 +2279,10 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(extract_cargo_compile_diagnostic(
+                        &cand_proc.stderr.text,
+                        "candidate run",
+                    )),
                 });
             }
 
@@ -2012,7 +2297,10 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(extract_cargo_crash_diagnostic(
+                        &cand_proc,
+                        "candidate harness",
+                    )),
                 });
             }
             if cand_parsed.summary_count == 0
@@ -2098,6 +2386,13 @@ pub async fn execute_cargo_test_observation(
                 "cargo-test normalized to INFRA_ERROR (exitCode={:?}, tests={total_executed}, candTests={candidate_tests_discovered})",
                 final_exit_code
             ))
+        } else if normalized.outcome.as_str() == "PROCESS_CRASH"
+            && candidate_failure_count > 0
+            && !candidate_failures_all_assertions
+        {
+            Some(format!(
+                "cargo-test candidate failure was not attributed to a candidate assertion macro (macroShadowed={macro_shadowed}, candidateFailures={candidate_failure_count}, ownedAssertions={candidate_owned_failures})"
+            ))
         } else {
             None
         },
@@ -2107,6 +2402,42 @@ pub async fn execute_cargo_test_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_path_renamed_host_module_for_inline_candidate() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-path-rename-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[path = \"calc.rs\"]\npub mod arithmetic;\n",
+        )
+        .expect("write lib.rs");
+        std::fs::write(
+            dir.join("src/calc.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\n#[path = \"__assertledger_inline_cand_calc.rs\"]\nmod tests;\n",
+        )
+        .expect("write calc.rs");
+        std::fs::write(
+            dir.join("src/__assertledger_inline_cand_calc.rs"),
+            "#[test]\nfn smoke() {}\n",
+        )
+        .expect("write cand");
+
+        let resolved =
+            resolve_inline_path_attr_module_prefix(&dir, "src/__assertledger_inline_cand_calc.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            resolved,
+            Some((
+                CargoTargetKind::Lib,
+                vec!["arithmetic".to_string(), "tests".to_string()]
+            ))
+        );
+    }
 
     #[test]
     fn extracts_qualified_rust_test_names_and_rejects_stdout_spoofing() {
@@ -2799,8 +3130,21 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            diags.is_empty(),
+            diags.iter().all(|d| !d.contains("INFRA_ERROR")),
             "expected no infra diagnostics, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.contains("stdout-spoof-panic")),
+            "expected actionable diagnostic for spoofed panic candidate, got: {diags:?}"
+        );
+        assert!(
+            manifest["limitations"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s
+                    .starts_with("Diagnostic:")
+                    && s.contains("stdout-spoof-panic")))),
+            "expected sealed manifest limitations to surface bounded crash diagnostic: {}",
+            manifest["limitations"]
         );
         assert_eq!(
             manifest["decision"]["status"], "VERIFIED",

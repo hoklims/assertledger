@@ -66,6 +66,86 @@ function isStructuredAssertionError(err) {
   return false;
 }
 
+function extractUserFrameFromV8Stack(err) {
+  if (typeof err?.stack !== "string" || err.stack.length === 0) return null;
+  let body = err.stack;
+  if (typeof err.message === "string" && err.message.length > 0) {
+    const idx = body.indexOf(err.message);
+    if (idx >= 0) {
+      body = body.slice(idx + err.message.length);
+    }
+  } else {
+    const nl = body.indexOf("\n");
+    if (nl >= 0) {
+      body = body.slice(nl + 1);
+    }
+  }
+  for (const rawLine of body.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("at ")) continue;
+    if (
+      trimmed.includes("node:") ||
+      trimmed.includes("node_modules/") ||
+      trimmed.includes("node_modules\\")
+    ) {
+      continue;
+    }
+    let loc = trimmed.slice(3).trim();
+    if (loc.startsWith("async ")) {
+      loc = loc.slice("async ".length).trim();
+    }
+    if (loc.endsWith(")")) {
+      // Named V8 frame: `at <fnName> (<file>:<line>:<col>)`.
+      // Balance parentheses from the end so paths containing parentheses like
+      // `/tmp/project (copy)/tests/a.test.ts:5:25` are preserved intact.
+      let depth = 0;
+      let openIdx = -1;
+      for (let i = loc.length - 1; i >= 0; i--) {
+        const ch = loc[i];
+        if (ch === ")") {
+          depth++;
+        } else if (ch === "(") {
+          depth--;
+          if (depth === 0) {
+            openIdx = i;
+            break;
+          }
+        }
+      }
+      if (openIdx > 0 && loc[openIdx - 1] === " ") {
+        loc = loc.slice(openIdx + 1, -1).trim();
+      } else {
+        const fallbackSep = loc.indexOf(" (");
+        if (fallbackSep > 0) {
+          loc = loc.slice(fallbackSep + 2, -1).trim();
+        } else {
+          continue;
+        }
+      }
+    }
+    const m = loc.match(/^(.*):(\d+):(\d+)$/);
+    if (!m) continue;
+    let file = m[1].trim();
+    const line = Number(m[2]);
+    const column = Number(m[3]);
+    if (!file || !Number.isFinite(line) || !Number.isFinite(column) || line <= 0 || column <= 0) {
+      continue;
+    }
+    if (file.startsWith("file:///")) {
+      try {
+        file = decodeURIComponent(file.slice("file:///".length));
+      } catch {
+        file = file.slice("file:///".length);
+      }
+      if (!/^[A-Za-z]:/.test(file)) {
+        file = "/" + file;
+      }
+    }
+    return { file, line, column };
+  }
+  return null;
+}
+
 function topUserFrameFromStacks(err) {
   if (typeof err?.stack !== "string" || err.stack.length === 0) return null;
   const stacks = Array.isArray(err?.stacks) ? err.stacks : [];
@@ -80,24 +160,18 @@ function topUserFrameFromStacks(err) {
     if (line > 0) {
       // Cross-check `err.stacks` against `err.stack` so an injected `err.stacks` array alone
       // without a matching stack trace line cannot authenticate a forged frame.
-      const stackLines = err.stack.split(/\r?\n/);
-      let firstStackLineNum = null;
-      for (const sl of stackLines) {
-        if (!sl.trim().startsWith("at ")) continue;
-        if (sl.includes("node:") || sl.includes("node_modules/") || sl.includes("node_modules\\")) {
-          continue;
-        }
-        const m = sl.match(/:(\d+):(\d+)\)?\s*$/);
-        if (m) {
-          firstStackLineNum = Number(m[1]);
-          break;
-        }
-      }
-      if (firstStackLineNum !== null && firstStackLineNum !== line) {
+      const v8Frame = extractUserFrameFromV8Stack(err);
+      if (v8Frame !== null && v8Frame.line !== line) {
         return null;
       }
       return { file, line, column };
     }
+  }
+  // Vitest v3+ `TestCase.result().errors` omits `err.stacks` and provides source-mapped V8 frames
+  // directly in `err.stack`. Parse only frames strictly after `err.message` so message text cannot
+  // forge a stack line.
+  if (stacks.length === 0) {
+    return extractUserFrameFromV8Stack(err);
   }
   return null;
 }
@@ -261,25 +335,33 @@ fn summarize_text(text: &str) -> String {
     out
 }
 
+fn strip_windows_verbatim_prefix(raw: &str) -> &str {
+    raw.strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(raw)
+}
+
 fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
     let rel_str = match path.strip_prefix(workspace) {
         Ok(r) => r.to_string_lossy().replace('\\', "/"),
-        Err(_) if cfg!(windows) => {
-            let p_str = path.to_string_lossy().replace('\\', "/");
-            let w_str = workspace
-                .to_string_lossy()
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_string();
-            let p_low = p_str.to_ascii_lowercase();
-            let w_low = format!("{}/", w_str.to_ascii_lowercase());
-            if p_low.starts_with(&w_low) && p_str.is_char_boundary(w_low.len()) {
-                p_str[w_low.len()..].to_string()
+        Err(_) => {
+            let p_raw = path.to_string_lossy().replace('\\', "/");
+            let w_raw = workspace.to_string_lossy().replace('\\', "/");
+            let p_str = strip_windows_verbatim_prefix(&p_raw);
+            let w_str = strip_windows_verbatim_prefix(&w_raw).trim_end_matches('/');
+            if cfg!(windows) {
+                let p_low = p_str.to_ascii_lowercase();
+                let w_low = format!("{}/", w_str.to_ascii_lowercase());
+                if p_low.starts_with(&w_low) && p_str.is_char_boundary(w_low.len()) {
+                    p_str[w_low.len()..].to_string()
+                } else {
+                    return None;
+                }
             } else {
-                return None;
+                let w_prefix = format!("{w_str}/");
+                p_str.strip_prefix(&w_prefix)?.to_string()
             }
         }
-        Err(_) => return None,
     };
     let cleaned = rel_str.trim_start_matches("./");
     if cleaned.is_empty() || cleaned.starts_with("..") {
@@ -1233,11 +1315,15 @@ fn helper_assertion_call_chain_is_non_mutating(
 /// Rejects forged assertion-error stack or metadata manipulation in JS/TS files:
 /// - In both workspace helpers and candidates: blocks assigning/deleting `.stack`, `.stacks`,
 ///   `.showDiff`, `['stack']`, `['stacks']`, `['showDiff']`, object literals defining `stacks:` /
-///   `showDiff:`, and `Object.defineProperty`/`Object.assign`/`Reflect.set` setting `stack`/`stacks`/`showDiff`.
-/// - In candidate files (`is_candidate == true`): also forbids `Object.defineProperty`/`defineProperties`,
-///   `AssertionError`/`ChaiAssertionError`/`ERR_ASSERTION`, and any property mutation on local
-///   variables bound to `new *Error(...)`, `*Error(...)`, or `catch (e)` (defeating computed-key
-///   error forgery such as `const e = new TypeError('boom'); e['st'+'ack'] = ...;`).
+///   `showDiff:`, object literals defining `stack:` alongside error metadata (`name`/`code`/
+///   `message`/`actual`/`expected`/`operator`) or directly thrown, `AssertionError` /
+///   `ChaiAssertionError` / `ERR_ASSERTION` assignments/properties, and
+///   `Object.defineProperty`/`Object.assign`/`Reflect.set` setting `stack`/`stacks`/`showDiff`.
+/// - In candidate files (`is_candidate == true`): also forbids `{ stack: ... }` unconditionally,
+///   `Object.defineProperty`/`defineProperties`, `AssertionError`/`ChaiAssertionError`/`ERR_ASSERTION`,
+///   and any property mutation on local variables bound to `new *Error(...)`, `*Error(...)`, or
+///   `catch (e)` (defeating computed-key error forgery such as
+///   `const e = new TypeError('boom'); e['st'+'ack'] = ...;`).
 fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) -> bool {
     let is_error_ctor_name = |name: &str| {
         matches!(
@@ -1276,13 +1362,104 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
         {
             return true;
         }
-        // Block `{ stacks: ... }` or `{ showDiff: ... }` object-literal keys everywhere
+        // Block `{ stacks: ... }` or `{ showDiff: ... }` object-literal keys everywhere, and
+        // block `{ stack: ... }` in candidates unconditionally OR in workspace helpers when paired
+        // with error-like fields (`name`, `code`, `message`, `actual`, `expected`, `operator`) or
+        // directly inside `throw { ... }`.
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(k) | JsTok::Str(k)) if matches!(k.as_str(), "stacks" | "showDiff")
         ) && tok_is_punct(tokens.get(i + 1), ':')
             && i > 0
             && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+        {
+            return true;
+        }
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(k) | JsTok::Str(k)) if k == "stack"
+        ) && tok_is_punct(tokens.get(i + 1), ':')
+            && i > 0
+            && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+        {
+            if is_candidate {
+                return true;
+            }
+            // Locate enclosing `{ ... }` object literal boundaries.
+            let mut depth = 0usize;
+            let mut open_idx = None;
+            let mut back = i;
+            while back > 0 {
+                back -= 1;
+                match tokens[back] {
+                    JsTok::Punct('}') => depth += 1,
+                    JsTok::Punct('{') => {
+                        if depth == 0 {
+                            open_idx = Some(back);
+                            break;
+                        }
+                        depth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ob) = open_idx {
+                if ob > 0 && tok_is_ident(tokens.get(ob - 1), "throw") {
+                    return true;
+                }
+                let mut cur_depth = 1usize;
+                let mut k = ob + 1;
+                while k < tokens.len() && cur_depth > 0 {
+                    match &tokens[k] {
+                        JsTok::Punct('{') => cur_depth += 1,
+                        JsTok::Punct('}') => cur_depth -= 1,
+                        JsTok::Ident(prop) | JsTok::Str(prop)
+                            if cur_depth == 1
+                                && matches!(
+                                    prop.as_str(),
+                                    "name"
+                                        | "code"
+                                        | "message"
+                                        | "actual"
+                                        | "expected"
+                                        | "operator"
+                                )
+                                && tok_is_punct(tokens.get(k + 1), ':')
+                                && (tok_is_punct(tokens.get(k - 1), '{')
+                                    || tok_is_punct(tokens.get(k - 1), ',')) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+        }
+        // Block explicit AssertionError/ERR_ASSERTION forgery property assignments/literals
+        // everywhere (both workspace helpers and candidates) so helpers cannot craft fake
+        // AssertionError plain objects or rename non-assertion errors to bypass V8 stack
+        // attribution, while allowing ordinary read-only comparisons (`err.code === 'ERR_ASSERTION'`)
+        // and constant declarations (`export const ASSERTION_ERROR_CODE = 'ERR_ASSERTION';`).
+        let is_prop_assign_before = i >= 2
+            && tok_is_punct(tokens.get(i - 1), '=')
+            && !matches!(tokens.get(i - 2), Some(JsTok::Punct('=' | '!' | '<' | '>')))
+            && (tok_is_punct(tokens.get(i - 2), ']')
+                || (i >= 3
+                    && tok_is_punct(tokens.get(i - 3), '.')
+                    && matches!(tokens.get(i - 2), Some(JsTok::Ident(_)))));
+        let is_obj_prop_colon_before = i >= 3
+            && tok_is_punct(tokens.get(i - 1), ':')
+            && matches!(tokens.get(i - 2), Some(JsTok::Ident(_) | JsTok::Str(_)))
+            && (tok_is_punct(tokens.get(i - 3), '{') || tok_is_punct(tokens.get(i - 3), ','));
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Str(s))
+                if matches!(
+                    s.as_str(),
+                    "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                )
+        ) && (is_prop_assign_before || is_obj_prop_colon_before)
         {
             return true;
         }
@@ -1346,19 +1523,12 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
         }
 
         if is_candidate {
-            // In candidates, reject explicit AssertionError forgery identifiers/strings (`stacks`, `showDiff`, `ERR_ASSERTION`)
+            // In candidates, reject explicit AssertionError forgery identifiers/strings (`stacks`, `showDiff`, `ChaiAssertionError`)
             if matches!(
                 tokens.get(i),
                 Some(JsTok::Ident(s) | JsTok::Str(s))
                     if matches!(s.as_str(), "stacks" | "showDiff" | "ChaiAssertionError")
             ) {
-                return true;
-            }
-            // Reject `= "AssertionError"` or `name: "AssertionError"` in candidate files
-            if matches!(tokens.get(i), Some(JsTok::Str(s)) if s == "AssertionError" || s == "ERR_ASSERTION")
-                && i > 0
-                && (tok_is_punct(tokens.get(i - 1), '=') || tok_is_punct(tokens.get(i - 1), ':'))
-            {
                 return true;
             }
             // Track candidate variables bound to `new *Error(...)`, `*Error(...)`, or `catch (e)`
@@ -3285,6 +3455,316 @@ fn path_to_file_url(path: &Path) -> String {
     }
 }
 
+/// RAII guard that removes ONLY the synthetic links and real directories created by
+/// `mount_vitest_node_modules` inside the temporary execution workspace (NEVER calling
+/// `remove_dir_all` on any symlink or NTFS junction, so the host repository's `node_modules`
+/// can never be traversed or modified).
+struct MountedNodeModulesGuard {
+    created_links: Vec<std::path::PathBuf>,
+    created_dirs: Vec<std::path::PathBuf>,
+}
+
+impl Drop for MountedNodeModulesGuard {
+    fn drop(&mut self) {
+        for link in self.created_links.iter().rev() {
+            if std::fs::symlink_metadata(link).is_ok() {
+                #[cfg(windows)]
+                {
+                    if std::fs::remove_dir(link).is_err() {
+                        let _ = std::fs::remove_file(link);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = std::fs::remove_file(link);
+                }
+            }
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn create_dir_link(target: &Path, link_path: &Path) -> bool {
+    if std::fs::symlink_metadata(link_path).is_ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let is_file = std::fs::metadata(target).is_ok_and(|m| m.is_file());
+        if is_file {
+            if std::os::windows::fs::symlink_file(target, link_path).is_ok() {
+                return true;
+            }
+            return std::fs::hard_link(target, link_path).is_ok();
+        }
+        if std::os::windows::fs::symlink_dir(target, link_path).is_ok() {
+            return true;
+        }
+        // On Windows without Admin/Developer Mode, NTFS directory junctions work unprivileged via
+        // Node's built-in `fs.symlinkSync(target, path, 'junction')` (argv-only, zero shell).
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ok = std::process::Command::new("node")
+            .args([
+                "-e",
+                "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+            ])
+            .arg(target)
+            .arg(link_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        ok && std::fs::symlink_metadata(link_path).is_ok()
+    }
+}
+
+/// If `entry_path` is a symlink/junction pointing to a local workspace package inside
+/// `canonical_repo_root` (outside `node_modules`) whose corresponding path exists in
+/// `canonical_workspace`, returns that redirected snapshot path so monorepo imports
+/// (e.g. `@demo/lib`) always resolve against the overlaid execution snapshot instead of
+/// leaking back into the live checkout.
+fn resolve_redirected_workspace_package(
+    entry_path: &Path,
+    canonical_repo_root: &Path,
+    canonical_workspace: &Path,
+) -> Option<std::path::PathBuf> {
+    let meta = std::fs::symlink_metadata(entry_path).ok()?;
+    if !engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
+        return None;
+    }
+    let resolved = engine_rs::common::node_realpath(entry_path).ok()?;
+    let rel = resolved.strip_prefix(canonical_repo_root).ok()?;
+    if rel
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules"))
+    {
+        return None;
+    }
+    let redirected = canonical_workspace.join(rel);
+    if redirected.exists() {
+        Some(redirected)
+    } else {
+        None
+    }
+}
+
+fn dir_contains_redirectable_workspace_pkg(
+    dir: &Path,
+    canonical_repo_root: &Path,
+    canonical_workspace: &Path,
+    check_scopes: bool,
+) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if resolve_redirected_workspace_package(&path, canonical_repo_root, canonical_workspace)
+            .is_some()
+        {
+            return true;
+        }
+        if check_scopes
+            && name_str.starts_with('@')
+            && std::fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_dir() && !engine_rs::scan::is_symlink_or_reparse_dir(&m))
+            && dir_contains_redirectable_workspace_pkg(
+                &path,
+                canonical_repo_root,
+                canonical_workspace,
+                false,
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn mount_node_modules_view(
+    src_node_modules: &Path,
+    dst_node_modules: &Path,
+    canonical_repo_root: &Path,
+    canonical_workspace: &Path,
+    guard: &mut MountedNodeModulesGuard,
+) {
+    if std::fs::symlink_metadata(dst_node_modules).is_ok() {
+        return;
+    }
+    // Fast path: when no local workspace-package symlinks need redirection into the snapshot,
+    // a single directory link avoids recreating per-entry links.
+    if !dir_contains_redirectable_workspace_pkg(
+        src_node_modules,
+        canonical_repo_root,
+        canonical_workspace,
+        true,
+    ) {
+        if create_dir_link(src_node_modules, dst_node_modules) {
+            guard.created_links.push(dst_node_modules.to_path_buf());
+        }
+        return;
+    }
+
+    if std::fs::create_dir(dst_node_modules).is_err() {
+        return;
+    }
+    guard.created_dirs.push(dst_node_modules.to_path_buf());
+    let Ok(entries) = std::fs::read_dir(src_node_modules) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let src_entry = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let dst_entry = dst_node_modules.join(&name);
+        if name_str.starts_with('@')
+            && std::fs::symlink_metadata(&src_entry)
+                .is_ok_and(|m| m.is_dir() && !engine_rs::scan::is_symlink_or_reparse_dir(&m))
+            && dir_contains_redirectable_workspace_pkg(
+                &src_entry,
+                canonical_repo_root,
+                canonical_workspace,
+                false,
+            )
+        {
+            if std::fs::create_dir(&dst_entry).is_err() {
+                continue;
+            }
+            guard.created_dirs.push(dst_entry.clone());
+            if let Ok(scoped_entries) = std::fs::read_dir(&src_entry) {
+                for scoped in scoped_entries.flatten() {
+                    let s_src = scoped.path();
+                    let s_dst = dst_entry.join(scoped.file_name());
+                    let target = resolve_redirected_workspace_package(
+                        &s_src,
+                        canonical_repo_root,
+                        canonical_workspace,
+                    )
+                    .unwrap_or(s_src);
+                    if create_dir_link(&target, &s_dst) {
+                        guard.created_links.push(s_dst);
+                    }
+                }
+            }
+            continue;
+        }
+        let target = resolve_redirected_workspace_package(
+            &src_entry,
+            canonical_repo_root,
+            canonical_workspace,
+        )
+        .unwrap_or(src_entry);
+        if create_dir_link(&target, &dst_entry) {
+            guard.created_links.push(dst_entry);
+        }
+    }
+}
+
+fn find_vitest_node_modules(repo_root: &Path) -> Option<std::path::PathBuf> {
+    let direct = repo_root.join("node_modules");
+    if direct.is_dir() {
+        return Some(direct);
+    }
+    // Support pnpm/npm monorepo subpackages: walk up to 4 ancestors only when a workspace root
+    // marker is present alongside `node_modules`.
+    let mut cur = repo_root.parent();
+    for _ in 0..4 {
+        let Some(parent) = cur else {
+            break;
+        };
+        let nm = parent.join("node_modules");
+        if nm.is_dir()
+            && (parent.join("pnpm-workspace.yaml").is_file()
+                || parent.join("package.json").is_file())
+        {
+            return Some(nm);
+        }
+        cur = parent.parent();
+    }
+    None
+}
+
+fn mount_vitest_node_modules(
+    repo_root: &Path,
+    repo_node_modules: &Path,
+    workspace: &Path,
+) -> MountedNodeModulesGuard {
+    let mut guard = MountedNodeModulesGuard {
+        created_links: Vec::new(),
+        created_dirs: Vec::new(),
+    };
+    let canonical_repo_root =
+        engine_rs::common::node_realpath(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canonical_workspace =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let root_dst = canonical_workspace.join("node_modules");
+    mount_node_modules_view(
+        repo_node_modules,
+        &root_dst,
+        &canonical_repo_root,
+        &canonical_workspace,
+        &mut guard,
+    );
+    // Also mount subpackage `node_modules` directories (e.g. pnpm `packages/app/node_modules`)
+    // for workspace packages copied into `canonical_workspace`, redirecting any local workspace
+    // package links into the snapshot.
+    let mut stack = vec![canonical_workspace.clone()];
+    let mut mounted_subpackages = 0usize;
+    while let Some(dir) = stack.pop() {
+        if mounted_subpackages >= 32 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "node_modules" | ".git" | "target" | "dist" | "build" | ".assertledger"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.is_dir() {
+                continue;
+            }
+            if let Ok(rel) = path.strip_prefix(&canonical_workspace)
+                && !rel.as_os_str().is_empty()
+            {
+                let sub_repo_nm = canonical_repo_root.join(rel).join("node_modules");
+                if path.join("package.json").is_file() && sub_repo_nm.is_dir() {
+                    let sub_dst_nm = path.join("node_modules");
+                    mount_node_modules_view(
+                        &sub_repo_nm,
+                        &sub_dst_nm,
+                        &canonical_repo_root,
+                        &canonical_workspace,
+                        &mut guard,
+                    );
+                    mounted_subpackages += 1;
+                }
+                if rel.components().count() < 3 {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    guard
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_vitest_observation(
     adapter_exec: &str,
@@ -3337,24 +3817,30 @@ pub async fn execute_vitest_observation(
     let preload_url = path_to_file_url(&preload_path);
 
     // Shell-free local Vitest resolution on Windows/macOS/Linux:
-    // If `executable` is `"vitest"` and `<repo_root>/node_modules/vitest/vitest.mjs` exists,
-    // invoke `node --import <freeze-preload> <vitest.mjs> run ...` directly instead of Windows `.cmd` batch shims.
-    let local_vitest_mjs = repo_root
-        .join("node_modules")
-        .join("vitest")
-        .join("vitest.mjs");
-    let (resolved_exec, mut args) = if adapter_exec == "vitest" && local_vitest_mjs.is_file() {
-        (
-            "node".to_string(),
-            vec![
-                "--import".to_string(),
-                preload_url.clone(),
-                local_vitest_mjs.to_string_lossy().into_owned(),
-            ],
-        )
-    } else {
-        (adapter_exec.to_string(), Vec::new())
-    };
+    // Locate `node_modules` (direct repo or monorepo workspace root) and link it into the isolated
+    // campaign workspace for the duration of the run so ESM `vitest.config.ts`, Vite/esbuild, and
+    // pnpm's `.pnpm` symlink graph resolve cleanly without needing `includeDependencies: true`.
+    let repo_node_modules = find_vitest_node_modules(repo_root);
+    let _mounted_node_modules = repo_node_modules
+        .as_deref()
+        .map(|nm| mount_vitest_node_modules(repo_root, nm, &canonical_workspace));
+    let local_vitest_mjs = repo_node_modules
+        .as_deref()
+        .map(|nm| nm.join("vitest").join("vitest.mjs"));
+    let (resolved_exec, mut args) =
+        if adapter_exec == "vitest" && local_vitest_mjs.as_deref().is_some_and(Path::is_file) {
+            let vitest_mjs = local_vitest_mjs.as_deref().unwrap_or_else(|| Path::new(""));
+            (
+                "node".to_string(),
+                vec![
+                    "--import".to_string(),
+                    preload_url.clone(),
+                    vitest_mjs.to_string_lossy().into_owned(),
+                ],
+            )
+        } else {
+            (adapter_exec.to_string(), Vec::new())
+        };
 
     args.push("run".to_string());
     args.push("--reporter=json".to_string());
@@ -3377,12 +3863,10 @@ pub async fn execute_vitest_observation(
     }
 
     let mut env = env_map.clone();
-    let repo_node_modules = repo_root.join("node_modules");
-    if repo_node_modules.is_dir() && !env.contains_key("NODE_PATH") {
-        env.insert(
-            "NODE_PATH".to_string(),
-            repo_node_modules.to_string_lossy().into_owned(),
-        );
+    if let Some(ref nm) = repo_node_modules
+        && !env.contains_key("NODE_PATH")
+    {
+        env.insert("NODE_PATH".to_string(), nm.to_string_lossy().into_owned());
     }
     env.insert(
         "ASSERTLEDGER_VITEST_META_FILE".to_string(),
@@ -3625,6 +4109,7 @@ fn classify_vitest_report(
     let mut candidate_collection_failure_count = if has_unhandled { 1.0 } else { 0.0 };
     let mut non_candidate_failure_count = 0u64;
     let mut observed_files: HashSet<String> = HashSet::new();
+    let mut attribution_diag: Option<String> = None;
 
     for suite in test_results {
         let raw_name = suite.get("name").and_then(Value::as_str).unwrap_or("");
@@ -3708,25 +4193,74 @@ fn classify_vitest_report(
         // 3. Every runner-parsed `err.stacks` top user frame `(file, line, column)` must lie inside
         //    a declared candidate file AND its exact source site must invoke a genuine assertion
         //    (`expect(...).<matcher>(...)`, `expect.fail(...)`, `assert(...)`, `assert.<fn>(...)`).
-        if is_cand
-            && !assertion_api_shadowed
-            && suite_cand_failures > 0
-            && suite_cand_header_ok
-            && let Some(reported) = meta.failed_by_file.get(&suite_key)
-            && reported.len() == suite_cand_failures
-            && reported.iter().all(|r| {
-                r.all_structured_assertions
-                    && r.all_have_user_frames
-                    && !r.frame_locations.is_empty()
-                    && r.frame_locations.iter().all(|loc| {
-                        cand_keys.contains(&loc.file)
-                            && cand_sources.get(&loc.file).is_some_and(|src| {
+        if is_cand && suite_cand_failures > 0 {
+            if assertion_api_shadowed {
+                attribution_diag.get_or_insert_with(|| {
+                    format!("candidate '{suite_key}': assertion API shadowed or patched in workspace/candidate")
+                });
+            } else if !suite_cand_header_ok {
+                attribution_diag.get_or_insert_with(|| {
+                    format!(
+                        "candidate '{suite_key}': failure header is not a structured AssertionError"
+                    )
+                });
+            } else if let Some(reported) = meta.failed_by_file.get(&suite_key) {
+                if reported.len() != suite_cand_failures {
+                    attribution_diag.get_or_insert_with(|| {
+                        format!(
+                            "candidate '{suite_key}': reporter recorded {} failed test(s) vs {} in JSON report",
+                            reported.len(),
+                            suite_cand_failures
+                        )
+                    });
+                } else {
+                    let mut bad_reason: Option<String> = None;
+                    for r in reported {
+                        if !r.all_structured_assertions {
+                            bad_reason = Some(format!(
+                                "candidate '{suite_key}': reporter error is not a structured AssertionError"
+                            ));
+                            break;
+                        }
+                        if !r.all_have_user_frames || r.frame_locations.is_empty() {
+                            bad_reason = Some(format!(
+                                "candidate '{suite_key}': no user stack frame extracted from error stack"
+                            ));
+                            break;
+                        }
+                        for loc in &r.frame_locations {
+                            if !cand_keys.contains(&loc.file) {
+                                bad_reason = Some(format!(
+                                    "candidate '{suite_key}': top stack frame '{}' is outside declared candidate files",
+                                    loc.file
+                                ));
+                                break;
+                            }
+                            if !cand_sources.get(&loc.file).is_some_and(|src| {
                                 source_site_is_js_assertion_call(src, loc.line, loc.column)
-                            })
-                    })
-            })
-        {
-            candidate_owned_failures += suite_cand_failures as u64;
+                            }) {
+                                bad_reason = Some(format!(
+                                    "candidate '{suite_key}': call site {}:{}:{} is not an expect/assert assertion",
+                                    loc.file, loc.line, loc.column
+                                ));
+                                break;
+                            }
+                        }
+                        if bad_reason.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(reason) = bad_reason {
+                        attribution_diag.get_or_insert(reason);
+                    } else {
+                        candidate_owned_failures += suite_cand_failures as u64;
+                    }
+                }
+            } else {
+                attribution_diag.get_or_insert_with(|| {
+                    format!("candidate '{suite_key}': missing entry in controlled Vitest reporter metadata")
+                });
+            }
         }
     }
 
@@ -3767,6 +4301,39 @@ fn classify_vitest_report(
     };
     let normalized = normalize_runtime_facts(&facts)?;
 
+    let diagnostic = match normalized.outcome.as_str() {
+        "INFRA_ERROR" => Some(format!(
+            "vitest report normalized to INFRA_ERROR (exitCode={:?}, tests={tests_discovered}, candTests={candidate_tests_discovered})",
+            proc_res.exit_code
+        )),
+        "PROCESS_CRASH" | "COMPILE_FAILURE" | "COLLECTION_FAILURE" => {
+            if let Some(reason) = attribution_diag {
+                Some(format!("vitest {}: {reason}", normalized.outcome.as_str()))
+            } else if has_unhandled {
+                Some(format!(
+                    "vitest {}: unhandled runner error detected",
+                    normalized.outcome.as_str()
+                ))
+            } else if non_candidate_failure_count > 0 {
+                Some(format!(
+                    "vitest {}: {non_candidate_failure_count} non-candidate test failure(s) (candTests={candidate_tests_discovered})",
+                    normalized.outcome.as_str()
+                ))
+            } else {
+                let stderr_hint = summarize_text(&proc_res.stderr.text);
+                if stderr_hint.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "vitest {}: {stderr_hint}",
+                        normalized.outcome.as_str()
+                    ))
+                }
+            }
+        }
+        _ => None,
+    };
+
     Ok(VitestVerifyOutcome {
         outcome: normalized.outcome.as_str().to_string(),
         tests_discovered,
@@ -3776,14 +4343,7 @@ fn classify_vitest_report(
         exit_code: proc_res.exit_code,
         stdout_digest: proc_res.stdout.digest.clone(),
         stderr_digest: proc_res.stderr.digest.clone(),
-        diagnostic: if normalized.outcome.as_str() == "INFRA_ERROR" {
-            Some(format!(
-                "vitest report normalized to INFRA_ERROR (exitCode={:?}, tests={tests_discovered}, candTests={candidate_tests_discovered})",
-                proc_res.exit_code
-            ))
-        } else {
-            None
-        },
+        diagnostic,
     })
 }
 
@@ -4779,8 +5339,14 @@ process.exit(anyFail ? 1 : 0);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            diags.is_empty(),
+            diags.iter().all(|d| !d.contains("INFRA_ERROR")),
             "expected no infra diagnostics, got: {diags:?}"
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.contains("spoof-writable-error") && d.contains("PROCESS_CRASH")),
+            "expected actionable PROCESS_CRASH diagnostic for spoofed candidate, got: {diags:?}"
         );
         assert_eq!(
             manifest["decision"]["status"], "VERIFIED",
@@ -4811,5 +5377,301 @@ process.exit(anyFail ? 1 : 0);
             replayed.valid,
             "v6 vitest manifest must replay cleanly: {replayed:?}"
         );
+    }
+
+    #[test]
+    fn vitest_normalize_path_key_strips_windows_verbatim_prefix() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\Dev\repo\tests\a.test.ts"),
+            r"C:\Users\Dev\repo\tests\a.test.ts"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"//?/D:/proj/tests/b.test.ts"),
+            r"D:/proj/tests/b.test.ts"
+        );
+        let ws = Path::new(r"C:\Users\Dev\repo");
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\C:\Users\Dev\repo\tests\a.test.ts"), ws),
+            normalize_path_key(Path::new(r"C:\Users\Dev\repo\tests\a.test.ts"), ws)
+        );
+    }
+
+    #[test]
+    fn vitest_meta_reporter_falls_back_to_v8_stack_and_blocks_message_spoofing() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-vitest-v8stack-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reporter_path = dir.join("reporter.mjs");
+        let out_path = dir.join("out.json");
+        std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).expect("write reporter");
+
+        let harness = r#"
+import AssertLedgerVitestReporter from './reporter.mjs';
+const rep = new AssertLedgerVitestReporter();
+const ws = process.argv[1];
+const realFile = `${ws}/tests/regression.test.ts`;
+const parenFile = `${ws}/project (copy)/tests/regression.test.ts`;
+rep.onTestRunEnd([
+  {
+    moduleId: realFile,
+    children: {
+      allTests: () => [
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'expected 1 to be 2',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: expected 1 to be 2\n    at ${realFile}:5:25\n    at file:///node_modules/vitest/dist/runner.js:10:1`
+            }]
+          })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: `forged\n    at ${realFile}:5:25`,
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: forged\n    at ${realFile}:5:25\n    at ${ws}/src/app.ts:9:3`
+            }]
+          })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'unnamed paren path',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: unnamed paren path\n    at ${parenFile}:11:19\n    at file:///node_modules/vitest/dist/runner.js:10:1`
+            }]
+          })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'named paren path',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: named paren path\n    at Object.runCheck (${parenFile}:14:7)\n    at file:///node_modules/vitest/dist/runner.js:10:1`
+            }]
+          })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'unnamed async file url frame',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: unnamed async file url frame\n    at async file:///${realFile.replace(/\\/g, '/')}:22:8\n    at file:///node_modules/vitest/dist/runner.js:10:1`
+            }]
+          })
+        }
+      ]
+    }
+  }
+], []);
+"#;
+        let harness_path = dir.join("harness.mjs");
+        std::fs::write(&harness_path, harness).expect("write harness");
+
+        let output = std::process::Command::new("node")
+            .arg(&harness_path)
+            .arg(&dir)
+            .env("ASSERTLEDGER_VITEST_META_FILE", &out_path)
+            .current_dir(&dir)
+            .output()
+            .expect("run node harness");
+        assert!(
+            output.status.success(),
+            "node harness failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = std::fs::read_to_string(&out_path).expect("read out.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse out.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let by_file = parsed["failedByFile"].as_object().expect("failedByFile");
+        let entries = by_file
+            .values()
+            .next()
+            .and_then(Value::as_array)
+            .expect("entries array");
+        assert_eq!(entries.len(), 5);
+        // Test 1: Vitest 3.x error with only `err.stack` (no `err.stacks`) resolves user frame!
+        assert_eq!(entries[0]["allStructuredAssertions"], json!(true));
+        assert_eq!(entries[0]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[0]["frameLocations"][0]["line"], json!(5));
+        assert_eq!(entries[0]["frameLocations"][0]["column"], json!(25));
+        assert!(
+            entries[0]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("tests/regression.test.ts"))
+        );
+        // Test 2: Forged `at tests/regression.test.ts:5:25` inside `err.message` MUST be stripped
+        // so the real top frame (`src/app.ts:9:3`) is recorded instead!
+        assert_eq!(entries[1]["frameLocations"][0]["line"], json!(9));
+        assert!(
+            entries[1]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("src/app.ts"))
+        );
+        // Test 3: Unnamed frame whose directory path contains parentheses (`project (copy)`)
+        assert_eq!(entries[2]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[2]["frameLocations"][0]["line"], json!(11));
+        assert_eq!(entries[2]["frameLocations"][0]["column"], json!(19));
+        assert!(
+            entries[2]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.ts"))
+        );
+        // Test 4: Named frame `at Object.runCheck (<path with (copy)>:14:7)`
+        assert_eq!(entries[3]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[3]["frameLocations"][0]["line"], json!(14));
+        assert_eq!(entries[3]["frameLocations"][0]["column"], json!(7));
+        assert!(
+            entries[3]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.ts"))
+        );
+        // Test 5: Unnamed async file:// frame `at async file:///.../tests/regression.test.ts:22:8`
+        assert_eq!(entries[4]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[4]["frameLocations"][0]["line"], json!(22));
+        assert_eq!(entries[4]["frameLocations"][0]["column"], json!(8));
+        assert!(
+            entries[4]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(
+                    |s| !s.starts_with("async ") && s.ends_with("tests/regression.test.ts")
+                )
+        );
+    }
+
+    #[test]
+    fn workspace_helper_forged_stack_literal_and_assertion_error_are_rejected() {
+        let forged_helper = r#"
+export function probe() {
+    throw {
+        name: 'AssertionError',
+        code: 'ERR_ASSERTION',
+        stack: 'AssertionError: forged\n    at tests/regression.test.ts:2:1',
+    };
+}
+"#;
+        assert!(
+            source_patches_global_js_assertion_api(forged_helper),
+            "helper throwing forged AssertionError object with stack literal MUST be rejected"
+        );
+        let computed_forged_helper = r#"
+export function probe(n, c, s) {
+    const err = { name: n, code: c, stack: s };
+    throw err;
+}
+"#;
+        assert!(
+            source_patches_global_js_assertion_api(computed_forged_helper),
+            "helper building object with name + stack literal MUST be rejected even with dynamic values"
+        );
+        let legit_data_structure = r#"
+export function makeState() {
+    return { stack: [], cursor: 0 };
+}
+"#;
+        assert!(
+            !source_patches_global_js_assertion_api(legit_data_structure),
+            "legitimate data structure `{{ stack: [] }}` must not be flagged"
+        );
+        let legit_error_check = r#"
+export const ASSERTION_ERROR_CODE = 'ERR_ASSERTION';
+export function isAssertion(err) {
+    return err.code === ASSERTION_ERROR_CODE || err.name == 'AssertionError' || err.name !== 'ChaiAssertionError';
+}
+"#;
+        assert!(
+            !source_patches_global_js_assertion_api(legit_error_check),
+            "read-only comparisons and constant declarations for ERR_ASSERTION / AssertionError must not be flagged"
+        );
+        let prop_mutation_helper = r#"
+export function forge(err) {
+    err.code = 'ERR_ASSERTION';
+    throw err;
+}
+"#;
+        assert!(
+            source_patches_global_js_assertion_api(prop_mutation_helper),
+            "property mutation setting err.code = 'ERR_ASSERTION' MUST still be rejected"
+        );
+    }
+
+    #[test]
+    fn mount_vitest_node_modules_redirects_local_monorepo_workspace_packages_into_snapshot() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-vitest-monorepo-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(repo.join("packages/lib")).expect("mkdir repo lib");
+        std::fs::create_dir_all(repo.join("node_modules/@demo")).expect("mkdir repo scope");
+        std::fs::create_dir_all(repo.join("node_modules/vitest")).expect("mkdir repo vitest");
+        std::fs::create_dir_all(ws.join("packages/lib")).expect("mkdir ws lib");
+
+        std::fs::write(
+            repo.join("packages/lib/index.js"),
+            "export const v = 'FIXED';\n",
+        )
+        .expect("write fixed lib");
+        std::fs::write(
+            ws.join("packages/lib/index.js"),
+            "export const v = 'BUGGY';\n",
+        )
+        .expect("write buggy lib");
+        std::fs::write(repo.join("node_modules/vitest/vitest.mjs"), "// vitest\n")
+            .expect("write vitest");
+        assert!(
+            create_dir_link(
+                &repo.join("packages/lib"),
+                &repo.join("node_modules/@demo/lib")
+            ),
+            "should create test workspace symlink/junction"
+        );
+
+        {
+            let _guard = mount_vitest_node_modules(&repo, &repo.join("node_modules"), &ws);
+            let loaded = std::fs::read_to_string(ws.join("node_modules/@demo/lib/index.js"))
+                .expect("read redirected workspace package");
+            assert!(
+                loaded.contains("BUGGY"),
+                "monorepo workspace package link MUST resolve into execution snapshot, got: {loaded}"
+            );
+            assert!(
+                ws.join("node_modules/vitest/vitest.mjs").is_file(),
+                "external dependency must remain accessible"
+            );
+        }
+
+        // Guard drop must clean up snapshot view without touching host repository files!
+        assert!(!ws.join("node_modules").exists());
+        assert!(repo.join("packages/lib/index.js").is_file());
+        assert!(repo.join("node_modules/vitest/vitest.mjs").is_file());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

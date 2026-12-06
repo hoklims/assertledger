@@ -22,7 +22,7 @@ jobs:
 
       - name: Prove regression test inside an isolated container
         id: check
-        uses: hoklims/assertledger@v3.14.0
+        uses: hoklims/assertledger@v3.15.0
         with:
           command: check
           # before defaults to git merge-base(PR base, PR head); after defaults to PR head.
@@ -77,7 +77,7 @@ jobs:
 
       - name: Replay proof offline and post/update sticky PR comment
         if: hashFiles('evidence/manifest.json') != ''
-        uses: hoklims/assertledger@v3.14.0
+        uses: hoklims/assertledger@v3.15.0
         with:
           command: replay
           manifest: evidence/manifest.json
