@@ -1287,13 +1287,18 @@ fn check_one_command_auto_discovers_test_syncs_manifest_and_safe_overwrites() {
         "# My real documentation\n"
     );
 
-    // 4c. Adding a Bun test file alongside Node tests in an unconfigured repo must NOT pull
-    //     the Bun test into a `node:test` regression's auto-selected baseTests!
+    // 4c. Adding a Bun test file OR an untracked Node scratch test file in an unconfigured repo
+    //     must NOT pull either into a `node:test` regression's auto-selected baseTests!
     fs::write(
         repo.join("tests/other.bun.test.ts"),
         "import { test, expect } from 'bun:test';\ntest('bun', () => expect(1).toBe(1));\n",
     )
     .expect("write bun test");
+    fs::write(
+        repo.join("tests/scratch.test.mjs"),
+        "import test from 'node:test';\ntest('scratch untracked', () => {});\n",
+    )
+    .expect("write untracked node scratch test");
     let mixed_dry = Command::new(bin())
         .args([
             "check",
@@ -1314,9 +1319,10 @@ fn check_one_command_auto_discovers_test_syncs_manifest_and_safe_overwrites() {
     assert_eq!(
         mixed_json["baseTests"],
         serde_json::json!(["tests/base.test.mjs"]),
-        "fallback baselines must filter by matching adapter"
+        "fallback baselines must filter by matching adapter AND common committed Git snapshots"
     );
     let _ = fs::remove_file(repo.join("tests/other.bun.test.ts"));
+    let _ = fs::remove_file(repo.join("tests/scratch.test.mjs"));
     let _ = fs::remove_dir_all(repo.join("docs"));
 
     // 5. Commit modifying TWO test files without --test MUST fail closed with GIT_REGRESSION_TEST_AMBIGUOUS

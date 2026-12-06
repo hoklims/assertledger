@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  # Job 1: Execute regression proof with strictly read-only permissions (zero write tokens).
+  # Job 1: Execute regression proof inside an isolated container with read-only permissions (zero write tokens).
   prove-regression:
     runs-on: ubuntu-latest
     permissions:
@@ -20,13 +20,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Replace with your repository's toolchain setup (Node, Bun, Rust, etc.)
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Prove regression test on this PR
+      - name: Prove regression test inside an isolated container
         id: check
         uses: hoklims/assertledger@v3.14.0
         with:
@@ -37,12 +31,12 @@ jobs:
           # (e.g. a follow-up docs/refactor commit on the fixed code, NOT an older buggy ancestor).
           neutral: ${{ github.event.pull_request.head.sha }}
           neutral-reason: "Replace with an independent bug-free commit ref that preserves expected behavior"
+          # Always run PR code inside a pinned-digest container image (never promote unsandboxed
+          # trusted-local artifacts into a write-token PR comment job).
+          container-image: "node@sha256:0000000000000000000000000000000000000000000000000000000000000000"
           # Stage into a non-hidden directory so upload-artifact@v4 places manifest.json at root.
           out: "assertledger-evidence"
           report-html: "assertledger-evidence/assertledger-report.html"
-          # Prefer `container-image: node@sha256:...` for untrusted fork PRs;
-          # use `allow-unsafe-execution: "true"` only on reviewed/internal branches.
-          allow-unsafe-execution: "true"
 
       - name: Upload sealed manifest and Proof Explorer HTML
         if: always()

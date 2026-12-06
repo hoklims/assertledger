@@ -748,6 +748,84 @@ pub fn is_auto_discoverable_regression_test_path(rel_path: &str) -> bool {
             .any(|s| matches!(*s, "test" | "tests" | "__tests__"))
 }
 
+/// Returns the set of canonical relative paths that exist as regular blobs (`100644`) with the
+/// exact same Git blob OID across EVERY revision in `refs` (argv-only, zero shells).
+/// Returns `None` if `repo_root` is not a Git repository or any ref cannot be resolved.
+pub fn list_common_unchanged_git_files(repo_root: &Path, refs: &[&str]) -> Option<HashSet<String>> {
+    if refs.is_empty() || refs.iter().any(|r| !is_safe_git_diff_ref(r)) {
+        return None;
+    }
+    let mut common: Option<HashMap<String, String>> = None;
+    for git_ref in refs {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(repo_root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.pager=cat",
+                "ls-tree",
+                "-r",
+                "-z",
+                git_ref.trim(),
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GCM_INTERACTIVE", "Never");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let mut map = HashMap::new();
+        for record in out.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let Ok(header) = std::str::from_utf8(&record[..tab]) else {
+                continue;
+            };
+            let mut parts = header.split(' ');
+            let (Some(mode), Some(obj_type), Some(oid)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if mode != "100644" || obj_type != "blob" {
+                continue;
+            }
+            let Ok(path_str) = std::str::from_utf8(&record[tab + 1..]) else {
+                continue;
+            };
+            let Ok(safe) = assert_safe_relative_path(path_str, &[".".to_string()]) else {
+                continue;
+            };
+            map.insert(safe, oid.to_string());
+        }
+        common = Some(match common {
+            None => map,
+            Some(prev) => prev
+                .into_iter()
+                .filter(|(k, v)| map.get(k) == Some(v))
+                .collect(),
+        });
+    }
+    common.map(|m| m.into_keys().collect())
+}
+
 /// Discovers added or modified regression test files between `before` and `after` in `repo_root`
 /// using argv-only `git diff --name-only --diff-filter=AM -z` (zero shells).
 pub fn discover_changed_regression_tests(

@@ -157,6 +157,7 @@ pub(super) fn emit_check_error(
 pub(super) fn detect_configured_base_tests(
     repository: &Path,
     regression_test: &str,
+    git_refs: Option<&[&str]>,
 ) -> (Vec<String>, usize) {
     let normalized_target = regression_test.replace('\\', "/");
     let target_ext = normalized_target
@@ -295,7 +296,10 @@ pub(super) fn detect_configured_base_tests(
     }
     // Fallback when no assertledger.config.json is present: scan the repository (bounded &
     // symlink-safe) for sibling regression test files using the SAME test adapter so `check`
-    // works out of the box without pulling incompatible runners (e.g. bun:test into node:test).
+    // works out of the box without pulling incompatible runners (e.g. bun:test into node:test)
+    // or untracked/modified scratch files that do not exist identically across all 3 Git worlds.
+    let common_git_files =
+        git_refs.and_then(|refs| list_common_unchanged_git_files(repository, refs));
     let target_adapter = detect_check_adapter_kind(repository, &normalized_target);
     let mut fallback: Vec<String> = Vec::new();
     let mut stack = vec![repository.to_path_buf()];
@@ -338,6 +342,11 @@ pub(super) fn detect_configured_base_tests(
                 };
                 let rel = rel_path.to_string_lossy().replace('\\', "/");
                 if rel == normalized_target {
+                    continue;
+                }
+                if let Some(ref allowed) = common_git_files
+                    && !allowed.contains(&rel)
+                {
                     continue;
                 }
                 if is_auto_discoverable_regression_test_path(&rel)
@@ -529,7 +538,10 @@ pub(super) fn parse_check_arguments(
     let (base_tests, auto_base_tests_total) = match values.get("--base-test") {
         Some(explicit) if !explicit.is_empty() => (explicit.clone(), None),
         _ => {
-            let (detected, total) = detect_configured_base_tests(&resolved_repo, &test);
+            let effective_after = after.as_deref().unwrap_or("HEAD");
+            let refs = [before.as_str(), effective_after, neutral.as_str()];
+            let (detected, total) =
+                detect_configured_base_tests(&resolved_repo, &test, Some(&refs));
             if detected.is_empty() {
                 return Err("MISSING_BASE_TEST".to_string());
             }

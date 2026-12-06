@@ -46,8 +46,8 @@ use engine_rs::witness_import::{
 };
 use engine_runtime_rs::git_regression::{
     GitRegressionExecOptions, discover_changed_regression_tests,
-    is_auto_discoverable_regression_test_path, qualify_git_regression_v2_with_exec,
-    qualify_git_regression_with_exec,
+    is_auto_discoverable_regression_test_path, list_common_unchanged_git_files,
+    qualify_git_regression_v2_with_exec, qualify_git_regression_with_exec,
 };
 use engine_runtime_rs::qualification::qualify_orchestration;
 use engine_runtime_rs::runtime_doctor::doctor_repository_runtime_with_summary;

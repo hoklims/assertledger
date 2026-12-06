@@ -302,8 +302,9 @@ runs:
         MANIFEST_PATH=""
         REPORT_OUT=""
         SUMMARY_OUT=""
-        OUTPUT_FILE="$(mktemp "${RUNNER_TEMP}/assertledger-output-XXXXXX.json")"
-        SUMMARY_FILE="$(mktemp "${RUNNER_TEMP}/assertledger-summary-XXXXXX.md")"
+        RUN_TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/assertledger-run.XXXXXX")"
+        OUTPUT_FILE="${RUN_TMP_DIR}/output.json"
+        SUMMARY_FILE="${RUN_TMP_DIR}/summary.md"
         CMD=()
 
         case "${INPUT_COMMAND}" in
@@ -450,11 +451,28 @@ runs:
         } >> "${GITHUB_OUTPUT}"
 
         if [[ "${INPUT_SUMMARY}" == "true" || "${INPUT_COMMENT_ON_PR}" == "true" ]]; then
-          case "${VERDICT}" in
-            VERIFIED|VALID|READY) BADGE="PASS — \`${VERDICT}\`" ;;
-            REJECTED|INVALID|REFUSED|ENGINE_ERROR|ERROR) BADGE="FAIL — \`${VERDICT}\`" ;;
-            *) BADGE="STATUS — \`${VERDICT:-EXIT_${CMD_EXIT}}\`" ;;
-          esac
+          CAMPAIGN_VERDICT=""
+          if [[ -n "${MANIFEST_PATH}" && -f "${MANIFEST_PATH}" ]] && command -v jq >/dev/null 2>&1; then
+            CAMPAIGN_VERDICT="$(jq -r '.decision.status // empty' "${MANIFEST_PATH}" 2>/dev/null || true)"
+          fi
+          if [[ "${INPUT_COMMAND}" == "replay" ]]; then
+            if [[ "${VERDICT}" == "VALID" && -n "${CAMPAIGN_VERDICT}" ]]; then
+              case "${CAMPAIGN_VERDICT}" in
+                VERIFIED) BADGE="PASS — \`${CAMPAIGN_VERDICT}\` (replay \`VALID\`)" ;;
+                *) BADGE="FAIL — \`${CAMPAIGN_VERDICT}\` (replay \`VALID\`)" ;;
+              esac
+            elif [[ "${VERDICT}" == "VALID" ]]; then
+              BADGE="PASS — \`VALID\`"
+            else
+              BADGE="FAIL — \`${VERDICT:-EXIT_${CMD_EXIT}}\`"
+            fi
+          else
+            case "${VERDICT}" in
+              VERIFIED|VALID|READY) BADGE="PASS — \`${VERDICT}\`" ;;
+              REJECTED|INVALID|REFUSED|ENGINE_ERROR|ERROR) BADGE="FAIL — \`${VERDICT}\`" ;;
+              *) BADGE="STATUS — \`${VERDICT:-EXIT_${CMD_EXIT}}\`" ;;
+            esac
+          fi
 
           {
             echo "<!-- assertledger-pr-verdict -->"
@@ -468,7 +486,12 @@ runs:
                 SCHEMA_VER="$(jq -r '.schemaVersion // "n/a"' "${MANIFEST_PATH}")"
                 echo "| Field | Value |"
                 echo "| --- | --- |"
-                echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                if [[ "${INPUT_COMMAND}" == "replay" ]]; then
+                  echo "| Campaign Verdict | \`${CAMPAIGN_VERDICT:-unknown}\` |"
+                  echo "| Replay Integrity | \`${VERDICT:-unknown}\` |"
+                else
+                  echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                fi
                 echo "| Schema | \`${SCHEMA_VER}\` |"
                 echo "| \`decisionDigest\` | \`${DECISION_DIGEST}\` |"
                 echo "| \`artifactDigest\` | \`${ARTIFACT_DIGEST}\` |"
