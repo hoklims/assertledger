@@ -1491,6 +1491,10 @@ fn is_shadowable_dom_global_name(name: &str) -> bool {
     matches!(name, "window" | "self")
 }
 
+fn is_tracked_scope_binding_name(name: &str) -> bool {
+    matches!(name, "window" | "self" | "frames" | "top" | "parent")
+}
+
 /// Checks whether a token slice (an initializer RHS, iterable expression, or default parameter
 /// value) references any unshadowed global object or bare `this` that could alias `globalThis`.
 fn expr_tokens_reference_unshadowed_global(
@@ -1855,7 +1859,7 @@ fn extract_safe_shadowable_bindings(
                 if !in_type_ann
                     && default_start.is_none()
                     && nested_depth == 0
-                    && is_shadowable_dom_global_name(name) =>
+                    && is_tracked_scope_binding_name(name) =>
             {
                 // Ignore object destructuring property key (`{ window: localWin }`);
                 // bind `{ window }`, `{ a: window }`, `(window: DayWindow)`, `(a, window = x)`.
@@ -1976,6 +1980,7 @@ fn collect_lexically_shadowed_window_self_indices(
     }
 
     let mut shadowed_indices: HashSet<usize> = HashSet::new();
+    let mut tracked_decl_indices: HashSet<usize> = HashSet::new();
     let mut scopes: Vec<HashSet<String>> = vec![HashSet::new()];
     let mut concise_frames: Vec<Option<ConciseArrowFrame>> = vec![None];
     // Maps the `{` or arrow `>` token index where pending parameter bindings activate.
@@ -2072,25 +2077,51 @@ fn collect_lexically_shadowed_window_self_indices(
             }
         }
 
-        // Record lexically shadowed uses of `window` / `self`.
+        // Record lexically shadowed uses of `window` / `self`, and fail closed for the entire file
+        // if any unshadowed DOM window alias (`frames`, `top`, `parent`), bare `this`, or dynamic
+        // code/reflection primitive (`eval`, `Function`, `Reflect`) appears in value position
+        // (preventing indirect alias chains like `const x = frames; const window = x;`).
         if let JsTok::Ident(name) = &tokens[i]
-            && is_shadowable_dom_global_name(name)
-            && !poisoned_names.contains(name.as_str())
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-            && scopes.iter().any(|s| s.contains(name.as_str()))
+            && !is_obj_or_type_property_key(tokens, i)
         {
-            shadowed_indices.insert(i);
+            if is_shadowable_dom_global_name(name)
+                && !poisoned_names.contains(name.as_str())
+                && scopes.iter().any(|s| s.contains(name.as_str()))
+            {
+                shadowed_indices.insert(i);
+            }
+            if matches!(name.as_str(), "eval" | "Function" | "Reflect")
+                || (name == "this"
+                    && !tok_is_punct(tokens.get(i + 1), '.')
+                    && !(tok_is_punct(tokens.get(i + 1), '?')
+                        && tok_is_punct(tokens.get(i + 2), '.')))
+            {
+                return HashSet::new();
+            }
+            if matches!(name.as_str(), "frames" | "top" | "parent")
+                && !scopes.iter().any(|s| s.contains(name.as_str()))
+                && !tracked_decl_indices.contains(&i)
+            {
+                let is_single_arrow_param =
+                    tok_is_punct(tokens.get(i + 1), '=') && tok_is_punct(tokens.get(i + 2), '>');
+                if !is_single_arrow_param {
+                    return HashSet::new();
+                }
+            }
         }
 
-        // Single-parameter arrow: `window => ...` or `self => ...`
+        // Single-parameter arrow: `window => ...`, `self => ...`, `top => ...`, etc.
         if let JsTok::Ident(name) = &tokens[i]
-            && is_shadowable_dom_global_name(name)
+            && is_tracked_scope_binding_name(name)
             && !poisoned_names.contains(name.as_str())
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
             && tok_is_punct(tokens.get(i + 1), '=')
             && tok_is_punct(tokens.get(i + 2), '>')
         {
-            shadowed_indices.insert(i);
+            if is_shadowable_dom_global_name(name) {
+                shadowed_indices.insert(i);
+            }
             pending_at_arrow_gt
                 .entry(i + 2)
                 .or_default()
@@ -2112,7 +2143,10 @@ fn collect_lexically_shadowed_window_self_indices(
             if !bindings.is_empty() {
                 let mut names = Vec::new();
                 for (pk, name) in bindings {
-                    shadowed_indices.insert(pk);
+                    tracked_decl_indices.insert(pk);
+                    if is_shadowable_dom_global_name(&name) {
+                        shadowed_indices.insert(pk);
+                    }
                     names.push(name);
                 }
                 if is_arrow {
@@ -2207,7 +2241,10 @@ fn collect_lexically_shadowed_window_self_indices(
                             {
                                 let mut names = Vec::new();
                                 for (pk, name) in bindings {
-                                    shadowed_indices.insert(pk);
+                                    tracked_decl_indices.insert(pk);
+                                    if is_shadowable_dom_global_name(&name) {
+                                        shadowed_indices.insert(pk);
+                                    }
                                     names.push(name);
                                 }
                                 pending_at_brace
@@ -2218,7 +2255,10 @@ fn collect_lexically_shadowed_window_self_indices(
                         } else {
                             let mut names = Vec::new();
                             for (pk, name) in bindings {
-                                shadowed_indices.insert(pk);
+                                tracked_decl_indices.insert(pk);
+                                if is_shadowable_dom_global_name(&name) {
+                                    shadowed_indices.insert(pk);
+                                }
                                 names.push(name);
                             }
                             pending_var_bindings.push((rhs_end, names));
@@ -6193,6 +6233,24 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "function f(window: DayWindow) { const a = frames; window = a; const g = window; }\n"
+        ));
+        // Indirect DOM window alias chains (`const x = frames; const window = x;`, bare `this`,
+        // `Function(...)`) MUST fail closed and NEVER grant `window`/`self` shadow exemptions!
+        assert!(source_patches_global_js_assertion_api(
+            "const x = frames; const window = x; const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const x = frames; const window = x; const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function decoy(frames) {} const x = frames; const window = x; const g = window;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const x = this; const window = x; const g = window;\n"
+        ));
+        // Legitimate local `const top` or `this.method(window)` alongside local `window` MUST pass!
+        assert!(!source_patches_global_js_assertion_api(
+            "export const top = 10;\nexport const freeSlots = (window: DayWindow) => window.start + top;\nexport class S { run(window: DayWindow) { return this.check(window); } }\n"
         ));
         // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
