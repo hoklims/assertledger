@@ -335,11 +335,21 @@ fn strip_git_config_comment(line: &str) -> String {
     out
 }
 
+/// Parses Git's full boolean syntax (`true|yes|on`, `false|no|off|""`, and signed integer where
+/// `0` is false and any non-zero integer is true). Returns `None` on unrecognized values so
+/// callers fail closed.
 fn parse_git_config_bool(val: &str) -> Option<bool> {
-    match val.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
+    let trimmed = val.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "false" | "no" | "off" | "" => Some(false),
+        other => {
+            if let Some(hex) = other.strip_prefix("0x") {
+                i64::from_str_radix(hex, 16).ok().map(|n| n != 0)
+            } else {
+                other.parse::<i64>().ok().map(|n| n != 0)
+            }
+        }
     }
 }
 
@@ -534,6 +544,25 @@ fn scan_git_config_file_for_hooks_path(
             return;
         }
         let Some((key, val)) = line.split_once('=') else {
+            // In Git config, a bare key without `=` is an implicit boolean `true`.
+            if section == Section::Extensions && line.eq_ignore_ascii_case("worktreeconfig") {
+                if let Some(flag_ref) = wt_flag.as_deref_mut() {
+                    if conditional {
+                        *current = EffectiveGitHooksPath::Indeterminate(format!(
+                            "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
+                            path.display()
+                        ));
+                        return;
+                    }
+                    *flag_ref = true;
+                }
+            } else if section == Section::Core && line.eq_ignore_ascii_case("hookspath") {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "Git config '{}' defines bare core.hooksPath without a value",
+                    path.display()
+                ));
+                return;
+            }
             continue;
         };
         let key_trimmed = key.trim();
@@ -618,10 +647,18 @@ fn scan_git_config_file_for_hooks_path(
 pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksPath {
     let mut state = EffectiveGitHooksPath::Default;
 
-    // 1. System config (unless GIT_CONFIG_NOSYSTEM is truthy)
-    let nosystem = std::env::var("GIT_CONFIG_NOSYSTEM")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    // 1. System config (unless GIT_CONFIG_NOSYSTEM evaluates to Git boolean true; fail closed on invalid values)
+    let nosystem = match std::env::var("GIT_CONFIG_NOSYSTEM") {
+        Ok(raw) => match parse_git_config_bool(&raw) {
+            Some(flag) => flag,
+            None => {
+                return EffectiveGitHooksPath::Indeterminate(format!(
+                    "invalid GIT_CONFIG_NOSYSTEM boolean value '{raw}'; cannot verify effective core.hooksPath"
+                ));
+            }
+        },
+        Err(_) => false,
+    };
     if !nosystem {
         if let Ok(sys_path) = std::env::var("GIT_CONFIG_SYSTEM") {
             let trimmed = sys_path.trim();

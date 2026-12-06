@@ -648,6 +648,19 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
         Some(".ignored-wt-hooks"),
         "config.worktree must apply once extensions.worktreeConfig = true"
     );
+    // Bare boolean key `[extensions] worktreeConfig` without `=` is also true in Git
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[extensions]\n\tworktreeConfig\n[core]\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("enable bare worktreeConfig");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".ignored-wt-hooks"),
+        "bare extensions.worktreeConfig without '=' must enable config.worktree"
+    );
 
     // Explicitly empty `hooksPath = ""` disables `.git/hooks` in Git and must fail closed.
     fs::write(
