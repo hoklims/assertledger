@@ -75,7 +75,7 @@ inputs:
     required: false
     default: "true"
   comment-on-pr:
-    description: "Create or update a single sticky PR comment with the verdict ('true' or 'false'; requires pull-requests: write)."
+    description: "Create or update a single sticky PR comment with the verdict ('true' or 'false'; requires pull-requests: write; refused alongside allow-unsafe-execution='true' — run 'replay' in a separate job instead)."
     required: false
     default: "false"
 
@@ -273,7 +273,6 @@ runs:
       shell: bash
       env:
         ASSERTLEDGER_BIN: ${{ steps.setup.outputs.binary }}
-        GH_TOKEN: ${{ github.token }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_REPOSITORY: ${{ inputs.repository }}
         INPUT_BEFORE: ${{ inputs.before }}
@@ -294,6 +293,11 @@ runs:
       run: |
         set -euo pipefail
 
+        if [[ "${INPUT_COMMENT_ON_PR}" == "true" && "${INPUT_ALLOW_UNSAFE}" == "true" ]]; then
+          echo "::error::Refusing comment-on-pr='true' alongside allow-unsafe-execution='true' in the same job to prevent untrusted test code from accessing PR write tokens. Run 'check'/'verify' in a read-only job and 'command: replay' with 'comment-on-pr: true' in a separate job."
+          exit 1
+        fi
+
         VERDICT=""
         MANIFEST_PATH=""
         REPORT_OUT=""
@@ -309,14 +313,21 @@ runs:
             fi
             BEFORE_REF="${INPUT_BEFORE}"
             AFTER_REF="${INPUT_AFTER}"
-            if [[ -z "${BEFORE_REF}" && "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]] && command -v jq >/dev/null 2>&1; then
-              BEFORE_REF="$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH}")"
+            PR_BASE_SHA=""
+            PR_HEAD_SHA=""
+            if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]] && command -v jq >/dev/null 2>&1; then
+              PR_BASE_SHA="$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH}")"
+              PR_HEAD_SHA="$(jq -r '.pull_request.head.sha // empty' "${GITHUB_EVENT_PATH}")"
             fi
-            if [[ -z "${AFTER_REF}" && "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]] && command -v jq >/dev/null 2>&1; then
-              AFTER_REF="$(jq -r '.pull_request.head.sha // empty' "${GITHUB_EVENT_PATH}")"
+            if [[ -z "${AFTER_REF}" && -n "${PR_HEAD_SHA}" ]]; then
+              AFTER_REF="${PR_HEAD_SHA}"
+            fi
+            AFTER_REF="${AFTER_REF:-HEAD}"
+            if [[ -z "${BEFORE_REF}" && -n "${PR_BASE_SHA}" ]]; then
+              MERGE_BASE="$(git -C "${INPUT_REPOSITORY}" merge-base "${PR_BASE_SHA}" "${AFTER_REF}" 2>/dev/null || true)"
+              BEFORE_REF="${MERGE_BASE:-${PR_BASE_SHA}}"
             fi
             BEFORE_REF="${BEFORE_REF:-HEAD~1}"
-            AFTER_REF="${AFTER_REF:-HEAD}"
             OUT_DIR="${INPUT_OUT:-.assertledger/check-evidence}"
             NEUTRAL_REASON="${INPUT_NEUTRAL_REASON:-Neutral baseline commit unrelated to the fix}"
 
@@ -394,9 +405,11 @@ runs:
 
         if [[ "${INPUT_COMMAND}" == "verify" ]]; then
           cp "${OUTPUT_FILE}" "${MANIFEST_PATH}"
-        elif [[ "${INPUT_COMMAND}" == "check" && ! -f "${MANIFEST_PATH}" ]]; then
+        elif [[ "${INPUT_COMMAND}" == "check" ]]; then
           if command -v jq >/dev/null 2>&1 && jq -e '.decision != null' "${OUTPUT_FILE}" >/dev/null 2>&1; then
-            MANIFEST_PATH="${OUTPUT_FILE}"
+            if [[ ! -f "${MANIFEST_PATH}" ]]; then
+              MANIFEST_PATH="${OUTPUT_FILE}"
+            fi
           else
             MANIFEST_PATH=""
           fi
@@ -526,37 +539,68 @@ runs:
           if [[ "${INPUT_SUMMARY}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
           fi
-
-          if [[ "${INPUT_COMMENT_ON_PR}" == "true" && "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GH_TOKEN:-}" && -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]] && command -v jq >/dev/null 2>&1; then
-            PR_NUM="$(jq -r '.pull_request.number // empty' "${GITHUB_EVENT_PATH}")"
-            if [[ "${PR_NUM}" =~ ^[0-9]+$ && "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
-              API_BASE="https://api.github.com/repos/${GITHUB_REPOSITORY}"
-              PAYLOAD_JSON="$(jq -Rs '{body: .}' "${SUMMARY_FILE}")"
-              EXISTING_ID="$(curl -fsSL \
-                -H "Authorization: Bearer ${GH_TOKEN}" \
-                -H "Accept: application/vnd.github+json" \
-                "${API_BASE}/issues/${PR_NUM}/comments?per_page=100" 2>/dev/null \
-                | jq -r '[.[] | select((.user.login == "github-actions[bot]") and ((.body // "") | contains("<!-- assertledger-pr-verdict -->"))) | .id][0] // empty' 2>/dev/null || true)"
-              if [[ -n "${EXISTING_ID}" && "${EXISTING_ID}" =~ ^[0-9]+$ ]]; then
-                curl -fsSL -X PATCH \
-                  -H "Authorization: Bearer ${GH_TOKEN}" \
-                  -H "Accept: application/vnd.github+json" \
-                  -H "Content-Type: application/json" \
-                  -d "${PAYLOAD_JSON}" \
-                  "${API_BASE}/issues/comments/${EXISTING_ID}" >/dev/null \
-                  || echo "::warning::Failed to update AssertLedger PR comment #${EXISTING_ID} (check pull-requests: write permission)."
-              else
-                curl -fsSL -X POST \
-                  -H "Authorization: Bearer ${GH_TOKEN}" \
-                  -H "Accept: application/vnd.github+json" \
-                  -H "Content-Type: application/json" \
-                  -d "${PAYLOAD_JSON}" \
-                  "${API_BASE}/issues/${PR_NUM}/comments" >/dev/null \
-                  || echo "::warning::Failed to post AssertLedger PR comment on #${PR_NUM} (check pull-requests: write permission)."
-              fi
-            fi
-          fi
         fi
 
         cat "${OUTPUT_FILE}"
         exit "${CMD_EXIT}"
+
+    - name: Publish sticky PR verdict comment
+      if: always() && inputs.command != '' && inputs.comment-on-pr == 'true' && inputs.allow-unsafe-execution != 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        SUMMARY_FILE="${RUNNER_TEMP}/assertledger-summary.md"
+        if [[ ! -f "${SUMMARY_FILE}" || -z "${GH_TOKEN:-}" || -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]] || ! command -v jq >/dev/null 2>&1; then
+          exit 0
+        fi
+
+        PR_NUM="$(jq -r '.pull_request.number // empty' "${GITHUB_EVENT_PATH}")"
+        if [[ ! "${PR_NUM}" =~ ^[0-9]+$ || ! "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+          exit 0
+        fi
+
+        API_BASE="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+        PAYLOAD_JSON="$(jq -Rs '{body: .}' "${SUMMARY_FILE}")"
+        EXISTING_ID=""
+        PAGE=1
+        while [[ "${PAGE}" -le 20 ]]; do
+          PAGE_JSON="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API_BASE}/issues/${PR_NUM}/comments?per_page=100&page=${PAGE}" 2>/dev/null || true)"
+          if [[ -z "${PAGE_JSON}" ]] || ! printf '%s' "${PAGE_JSON}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            break
+          fi
+          FOUND_ID="$(printf '%s' "${PAGE_JSON}" \
+            | jq -r '[.[] | select((.user.login == "github-actions[bot]") and ((.body // "") | contains("<!-- assertledger-pr-verdict -->"))) | .id][0] // empty' 2>/dev/null || true)"
+          if [[ -n "${FOUND_ID}" && "${FOUND_ID}" =~ ^[0-9]+$ ]]; then
+            EXISTING_ID="${FOUND_ID}"
+            break
+          fi
+          PAGE_LEN="$(printf '%s' "${PAGE_JSON}" | jq -r 'length' 2>/dev/null || echo 0)"
+          if [[ "${PAGE_LEN}" -lt 100 ]]; then
+            break
+          fi
+          PAGE=$((PAGE + 1))
+        done
+
+        if [[ -n "${EXISTING_ID}" && "${EXISTING_ID}" =~ ^[0-9]+$ ]]; then
+          curl -fsSL -X PATCH \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD_JSON}" \
+            "${API_BASE}/issues/comments/${EXISTING_ID}" >/dev/null \
+            || echo "::warning::Failed to update AssertLedger PR comment #${EXISTING_ID} (check pull-requests: write permission)."
+        else
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD_JSON}" \
+            "${API_BASE}/issues/${PR_NUM}/comments" >/dev/null \
+            || echo "::warning::Failed to post AssertLedger PR comment on #${PR_NUM} (check pull-requests: write permission)."
+        fi

@@ -846,6 +846,8 @@ fn validate_managed_output_dir_for_overwrite(out_target: &Path) -> Result<(), St
     }
     let entries = std::fs::read_dir(out_target)
         .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+    let mut entry_count = 0usize;
+    let mut has_manifest = false;
     for entry in entries {
         let entry = entry.map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
         let emeta = std::fs::symlink_metadata(entry.path())
@@ -857,6 +859,33 @@ fn validate_managed_output_dir_for_overwrite(out_target: &Path) -> Result<(), St
             return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
         };
         if !is_managed_check_output_filename(&name) {
+            return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+        }
+        if name == "manifest.json" {
+            has_manifest = true;
+        }
+        entry_count += 1;
+    }
+    if entry_count > 0 {
+        if !has_manifest {
+            return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+        }
+        let manifest_path = out_target.join("manifest.json");
+        let manifest_meta = std::fs::symlink_metadata(&manifest_path)
+            .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+        if engine_rs::scan::is_symlink_or_reparse_dir(&manifest_meta)
+            || !manifest_meta.file_type().is_file()
+            || manifest_meta.len() > 16 * 1024 * 1024
+        {
+            return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
+        }
+        let raw = std::fs::read_to_string(&manifest_path)
+            .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|_| "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string())?;
+        if core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest(&parsed)
+            .is_err()
+        {
             return Err("GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED".to_string());
         }
     }

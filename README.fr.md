@@ -490,14 +490,13 @@ jobs:
         uses: hoklims/assertledger@v3
         with:
           command: check
-          # before / after utilisent automatiquement les SHA base/head de la PR ;
+          # before utilise merge-base(PR base, PR head) ; after utilise PR head ;
           # test & base-test sont détectés automatiquement depuis le diff si omis !
           neutral: ${{ github.event.pull_request.base.sha }}~1
           neutral-reason: "Parent du commit de base sans lien avec le correctif"
           allow-unsafe-execution: "true" # Ou container-image: node@sha256:... pour les forks
           report-html: assertledger-report.html
-          summary: "true"
-          comment-on-pr: "true" # Commentaire unique sur la PR (requiert pull-requests: write)
+          summary: "true" # Pour un commentaire PR sticky, lancez `command: replay` + `comment-on-pr: "true"` dans un second job isolé (voir examples/github-actions/assertledger-pr-check.yml)
 
       - name: Publier l’Explorateur de preuves
         if: always()

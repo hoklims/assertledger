@@ -294,9 +294,9 @@ pub(super) fn detect_configured_base_tests(
         }
     }
     // Fallback when no assertledger.config.json is present: scan the repository (bounded &
-    // symlink-safe) for sibling regression test files in the same ecosystem so `check` works
-    // out of the box without requiring a prior `init` step.
-    let target_is_rust = normalized_target.ends_with(".rs");
+    // symlink-safe) for sibling regression test files using the SAME test adapter so `check`
+    // works out of the box without pulling incompatible runners (e.g. bun:test into node:test).
+    let target_adapter = detect_check_adapter_kind(repository, &normalized_target);
     let mut fallback: Vec<String> = Vec::new();
     let mut stack = vec![repository.to_path_buf()];
     let mut visited = 0usize;
@@ -340,10 +340,9 @@ pub(super) fn detect_configured_base_tests(
                 if rel == normalized_target {
                     continue;
                 }
-                if target_is_rust != rel.ends_with(".rs") {
-                    continue;
-                }
-                if is_auto_discoverable_regression_test_path(&rel) {
+                if is_auto_discoverable_regression_test_path(&rel)
+                    && detect_check_adapter_kind(repository, &rel) == target_adapter
+                {
                     fallback.push(rel);
                 }
             }

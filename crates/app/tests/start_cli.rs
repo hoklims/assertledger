@@ -1254,6 +1254,71 @@ fn check_one_command_auto_discovers_test_syncs_manifest_and_safe_overwrites() {
         "refused --overwrite must never delete user source files"
     );
 
+    // 4b. --overwrite targeting a user docs directory containing ONLY `summary.md` (no valid
+    //     AssertLedger manifest.json) MUST ALSO fail closed and preserve user docs!
+    fs::create_dir_all(repo.join("docs")).expect("mkdir docs");
+    fs::write(repo.join("docs/summary.md"), "# My real documentation\n")
+        .expect("write docs summary");
+    let bad_docs_ow = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--out",
+            "docs",
+            "--overwrite",
+            "--allow-unsafe-execution",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("bad overwrite docs");
+    assert!(!bad_docs_ow.status.success());
+    let bad_docs_json: Value = serde_json::from_slice(&bad_docs_ow.stdout).expect("bad-docs json");
+    assert_eq!(
+        bad_docs_json["reasonCode"],
+        "GIT_REGRESSION_OUTPUT_OVERWRITE_REFUSED"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("docs/summary.md")).expect("read docs summary"),
+        "# My real documentation\n"
+    );
+
+    // 4c. Adding a Bun test file alongside Node tests in an unconfigured repo must NOT pull
+    //     the Bun test into a `node:test` regression's auto-selected baseTests!
+    fs::write(
+        repo.join("tests/other.bun.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('bun', () => expect(1).toBe(1));\n",
+    )
+    .expect("write bun test");
+    let mixed_dry = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("mixed dry-run");
+    assert!(mixed_dry.status.success());
+    let mixed_json: Value = serde_json::from_slice(&mixed_dry.stdout).expect("mixed json");
+    assert_eq!(mixed_json["adapter"], "node-test");
+    assert_eq!(
+        mixed_json["baseTests"],
+        serde_json::json!(["tests/base.test.mjs"]),
+        "fallback baselines must filter by matching adapter"
+    );
+    let _ = fs::remove_file(repo.join("tests/other.bun.test.ts"));
+    let _ = fs::remove_dir_all(repo.join("docs"));
+
     // 5. Commit modifying TWO test files without --test MUST fail closed with GIT_REGRESSION_TEST_AMBIGUOUS
     fs::write(
         repo.join("tests/second.test.mjs"),

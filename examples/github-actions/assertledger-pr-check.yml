@@ -6,16 +6,19 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
+  # Job 1: Execute regression proof with strictly read-only permissions (zero write tokens).
   prove-regression:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - name: Checkout full history
+      - name: Checkout full history (no persisted credentials)
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Replace with your repository's toolchain setup (Node, Bun, Rust, etc.)
       - name: Setup Node.js
@@ -24,23 +27,47 @@ jobs:
           node-version: "22"
 
       - name: Prove regression test on this PR
+        id: check
         uses: hoklims/assertledger@v3.14.0
         with:
           command: check
-          # before / after default automatically to PR base & head SHAs.
-          # test is auto-detected from the PR diff when a single test file changed!
+          # before defaults to git merge-base(PR base, PR head); after defaults to PR head.
+          # test & base-test are auto-detected from the diff when omitted.
           neutral: ${{ github.event.pull_request.base.sha }}~1
           neutral-reason: "Parent of PR base commit unrelated to this fix"
           # Prefer `container-image: node@sha256:...` for untrusted fork PRs;
           # use `allow-unsafe-execution: "true"` only on reviewed/internal branches.
           allow-unsafe-execution: "true"
           report-html: "assertledger-report.html"
-          comment-on-pr: "true"
 
-      - name: Upload Proof Explorer HTML
+      - name: Upload sealed manifest and Proof Explorer HTML
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: assertledger-proof-report
-          path: assertledger-report.html
+          name: assertledger-proof-evidence
+          path: |
+            .assertledger/check-evidence/manifest.json
+            assertledger-report.html
           if-no-files-found: ignore
+
+  # Job 2: Pure-Rust offline cryptographic replay + sticky PR verdict comment (zero PR code executed).
+  publish-verdict:
+    needs: prove-regression
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download sealed manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: assertledger-proof-evidence
+          path: evidence
+
+      - name: Replay proof offline and post/update sticky PR comment
+        if: hashFiles('evidence/manifest.json') != ''
+        uses: hoklims/assertledger@v3.14.0
+        with:
+          command: replay
+          manifest: evidence/manifest.json
+          comment-on-pr: "true"

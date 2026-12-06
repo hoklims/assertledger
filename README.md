@@ -470,14 +470,13 @@ jobs:
         uses: hoklims/assertledger@v3
         with:
           command: check
-          # before / after default automatically to PR base & head SHAs;
+          # before defaults to merge-base(PR base, PR head); after defaults to PR head;
           # test & base-test are auto-detected from the diff when omitted!
           neutral: ${{ github.event.pull_request.base.sha }}~1
           neutral-reason: "Parent of PR base commit unrelated to this fix"
           allow-unsafe-execution: "true" # Or pass container-image: node@sha256:... for untrusted forks
           report-html: assertledger-report.html
-          summary: "true"
-          comment-on-pr: "true" # Opt-in sticky verdict comment (requires pull-requests: write)
+          summary: "true" # For sticky PR comments, run `command: replay` + `comment-on-pr: "true"` in a separate job (see examples/github-actions/assertledger-pr-check.yml)
 
       - name: Upload Proof Explorer report
         if: always()
