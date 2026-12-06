@@ -65,7 +65,12 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
         return None;
     }
     let parts: Vec<&str> = norm.split('/').collect();
-    if let Some(tests_idx) = parts.iter().rposition(|&p| p == "tests") {
+    // Only treat `tests/` as a Cargo integration-test root when the path is NOT under `src/`
+    // (so `src/tests/regression.rs` and `crates/pkg/src/tests/regression.rs` classify as library/binary
+    // submodules with prefix `["tests", "regression"]` instead of `--test regression`).
+    if !parts.contains(&"src")
+        && let Some(tests_idx) = parts.iter().rposition(|&p| p == "tests")
+    {
         let sub = &parts[tests_idx + 1..];
         if sub.len() == 1 {
             // `tests/<stem>.rs` -> integration target `--test <stem>`
@@ -2110,6 +2115,35 @@ mod nested {
                 "r#type".to_string(),
                 "vérifie".to_string(),
             ]
+        );
+        // Unit-test directory under `src/tests/...` MUST map to `Lib` with `tests::...` prefix, NOT `--test`!
+        assert_eq!(
+            target_and_file_module_prefix("src/tests/regression.rs"),
+            Some((
+                CargoTargetKind::Lib,
+                vec!["tests".to_string(), "regression".to_string()]
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("crates/pkg/src/tests/regression.rs"),
+            Some((
+                CargoTargetKind::Lib,
+                vec!["tests".to_string(), "regression".to_string()]
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("tests/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("regression".to_string()),
+                vec![]
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("crates/pkg/tests/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("regression".to_string()),
+                vec![]
+            ))
         );
         assert!(!source_shadows_rust_assertion_macro(
             "#[test] fn ok() { assert_eq!(1, 1); }\n"

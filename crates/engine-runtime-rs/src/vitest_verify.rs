@@ -1003,6 +1003,63 @@ fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
     is_double_op('?') || is_double_op('|') || is_double_op('&')
 }
 
+/// Strict positive allowlist of non-mutating callable chains on an imported assertion binding
+/// (or inline `require("<trusted-assertion-module>")`) in workspace helpers.
+/// Blocks plugin/mutator hooks such as `chai.use(...)`, `expect.extend(...)`,
+/// `expect.addEqualityTesters(...)`, `assert.bind(...)`, `v.vi.mock(...)`, and computed brackets.
+fn helper_assertion_call_chain_is_non_mutating(
+    tokens: &[JsTok],
+    member_start: usize,
+    chain_end: usize,
+) -> bool {
+    if !tok_is_punct(tokens.get(chain_end), '(') {
+        return false;
+    }
+    let mut props: Vec<&str> = Vec::new();
+    let mut cur = member_start;
+    while cur < chain_end {
+        if tok_is_punct(tokens.get(cur), '.')
+            && let Some(JsTok::Ident(prop)) = tokens.get(cur + 1)
+        {
+            props.push(prop.as_str());
+            cur += 2;
+        } else {
+            return false;
+        }
+    }
+    match props.as_slice() {
+        [] => true,
+        [p0] => {
+            *p0 == "expect"
+                || *p0 == "assert"
+                || ALLOWED_EXPECT_STATIC_MEMBERS.contains(p0)
+                || ALLOWED_ASSERT_METHODS.contains(p0)
+                || matches!(
+                    *p0,
+                    "describe"
+                        | "it"
+                        | "test"
+                        | "suite"
+                        | "bench"
+                        | "beforeEach"
+                        | "afterEach"
+                        | "beforeAll"
+                        | "afterAll"
+                        | "onTestFailed"
+                        | "onTestFinished"
+                        | "expectTypeOf"
+                        | "assertType"
+                )
+        }
+        [p0, p1] => {
+            ((*p0 == "strict" || *p0 == "assert") && ALLOWED_ASSERT_METHODS.contains(p1))
+                || (*p0 == "expect" && ALLOWED_EXPECT_STATIC_MEMBERS.contains(p1))
+        }
+        [p0, p1, p2] => *p0 == "assert" && *p1 == "strict" && ALLOWED_ASSERT_METHODS.contains(p2),
+        _ => false,
+    }
+}
+
 /// Checks whether a workspace JS/TS file mutates or patches `globalThis`/`global`/`window`
 /// `.expect`/`.assert`/`.chai`, re-exports a trusted assertion module (`node:assert`, `chai`,
 /// `vitest`, `@vitest/expect`), dynamically imports an assertion module, or lets an imported
@@ -1194,6 +1251,21 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 }
             }
         }
+        // Reject `vi.mock('vitest', ...)` / `vi.doMock('chai', ...)` targeting trusted assertion modules.
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s)) if s == "mock" || s == "doMock"
+        ) && tok_is_punct(tokens.get(i + 1), '(')
+            && (matches!(tokens.get(i + 2), Some(JsTok::EscapedStr))
+                || matches!(
+                    tokens.get(i + 2),
+                    Some(JsTok::Str(spec))
+                        if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                            || is_assertion_module_subpath_or_query(spec)
+                ))
+        {
+            return true;
+        }
         // Catch global object mutations (`globalThis.expect = ...`, `Object.defineProperty(globalThis, ...)`, etc.)
         if tok_is_global_object(tokens.get(i)) {
             let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
@@ -1267,10 +1339,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     || is_assertion_module_subpath_or_query(spec))
             {
                 let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 3);
-                let has_computed = tokens[i + 4..chain_end]
-                    .iter()
-                    .any(|t| matches!(t, JsTok::Punct('[')));
-                if has_computed || !tok_is_punct(tokens.get(chain_end), '(') {
+                if !helper_assertion_call_chain_is_non_mutating(&tokens, i + 4, chain_end) {
                     return true;
                 }
             }
@@ -1298,26 +1367,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 return true;
             }
             let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
-            let has_computed_or_meta = tokens[i + 1..chain_end].iter().any(|t| {
-                matches!(t, JsTok::Punct('['))
-                    || matches!(
-                        t,
-                        JsTok::Ident(prop)
-                            if matches!(
-                                prop.as_str(),
-                                "extend"
-                                    | "bind"
-                                    | "call"
-                                    | "apply"
-                                    | "valueOf"
-                                    | "toString"
-                                    | "constructor"
-                                    | "__proto__"
-                                    | "prototype"
-                            )
-                    )
-            });
-            if has_computed_or_meta || !tok_is_punct(tokens.get(chain_end), '(') {
+            if !helper_assertion_call_chain_is_non_mutating(&tokens, i + 1, chain_end) {
                 return true;
             }
         }
@@ -1554,8 +1604,6 @@ const ALLOWED_EXPECT_STATIC_MEMBERS: &[&str] = &[
     "stringContaining",
     "stringMatching",
     "closeTo",
-    "addSnapshotSerializer",
-    "addEqualityTesters",
 ];
 
 const ALLOWED_ASSERT_METHODS: &[&str] = &[
@@ -3647,7 +3695,16 @@ mod tests {
         assert!(source_patches_global_js_assertion_api(
             "import { assert } from 'vitest';\n// hidden\u{2029}assert.equal = TypeError;\n"
         ));
-        // Passing imported assertion binding to helper call / container / inline require MUST be rejected!
+        // Passing imported assertion binding to helper call / container / inline require / plugin hook MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import * as chai from 'chai';\nchai.use(c => { c.assert.equal = TypeError; });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "require('chai').use(c => { c.assert.equal = TypeError; });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.mock('chai', () => ({ assert: { equal: TypeError } }));\n"
+        ));
         assert!(source_patches_global_js_assertion_api(
             "import { assert } from 'vitest';\nfunction mutate(x) { x.equal = TypeError; }\nmutate(assert);\n"
         ));
