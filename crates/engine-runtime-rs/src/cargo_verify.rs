@@ -686,6 +686,14 @@ fn use_item_shadows_reserved(
         return false;
     };
     let imported_name = alias.unwrap_or(last);
+    // Reject aliasing any crate/module to `std` or `core` (e.g. `use evil as std;`), which
+    // would otherwise let `std::assert!` invoke a forged macro.
+    if matches!(imported_name, "std" | "core") {
+        let is_genuine_self = full.len() == 1 && full[0] == imported_name;
+        if !is_genuine_self {
+            return true;
+        }
+    }
     if !reserved.contains(&imported_name) {
         return false;
     }
@@ -698,9 +706,12 @@ fn use_item_shadows_reserved(
 }
 
 /// Checks whether a Rust source file defines or imports a shadowing macro/symbol named
-/// `assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, or `debug_assert_ne`
-/// (excluding explicit non-aliased `std::` / `core::` imports).
-fn source_shadows_rust_assertion_macro(source: &str) -> bool {
+/// `assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, or `debug_assert_ne`,
+/// or shadows/aliases the `std`/`core` namespace (excluding explicit non-aliased `std::`/`core::`
+/// imports). When `is_candidate` is true, also forbids `macro_rules!`/`macro` definitions and
+/// `#[track_caller]` inside candidate test files to defeat macro-generating macros and
+/// caller-forwarded panics.
+fn source_shadows_rust_assertion_macro_scoped(source: &str, is_candidate: bool) -> bool {
     const RESERVED: &[&str] = &[
         "assert",
         "assert_eq",
@@ -714,23 +725,48 @@ fn source_shadows_rust_assertion_macro(source: &str) -> bool {
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i];
-        // `macro_rules! assert` / `macro_rules!assert` / `macro_rules ! assert`
-        if tok == "macro_rules"
-            && tokens.get(i + 1) == Some(&"!")
-            && let Some(next) = tokens.get(i + 2)
-            && RESERVED.contains(next)
+        // `macro_rules! ...` — reject reserved names and macro-generating `$name` everywhere,
+        // and forbid any `macro_rules!` definition inside untrusted candidate files.
+        if tok == "macro_rules" && tokens.get(i + 1) == Some(&"!") {
+            if is_candidate {
+                return true;
+            }
+            if let Some(next) = tokens.get(i + 2)
+                && (RESERVED.contains(next) || *next == "$")
+            {
+                return true;
+            }
+        }
+        // Rust 2.0 `macro assert(...)` / `macro $...` (or any `macro` in candidate files)
+        if tok == "macro" {
+            if is_candidate {
+                return true;
+            }
+            if let Some(next) = tokens.get(i + 1)
+                && (RESERVED.contains(next) || *next == "$")
+            {
+                return true;
+            }
+        }
+        // Reject `mod std` / `mod core` anywhere (cannot shadow std/core assertion namespace)
+        if tok == "mod"
+            && let Some(next) = tokens.get(i + 1)
+            && matches!(*next, "std" | "core")
         {
             return true;
         }
-        // Rust 2.0 `macro assert(...)` / `macro assert{...}`
-        if tok == "macro"
-            && let Some(next) = tokens.get(i + 1)
-            && RESERVED.contains(next)
-        {
-            return true;
+        // Reject `#[track_caller]` in candidate files
+        if is_candidate && tok == "#" && tokens.get(i + 1) == Some(&"[") {
+            let mut j = i + 2;
+            while j < tokens.len() && tokens[j] != "]" {
+                if tokens[j] == "track_caller" {
+                    return true;
+                }
+                j += 1;
+            }
         }
         // Full `use ...;` tree scan (handles `use foo::assert;`, `use foo::{bar, assert};`,
-        // `use foo::{bar as assert};`, `use std::panic as assert;`).
+        // `use foo::{bar as assert};`, `use std::panic as assert;`, `use evil as std;`).
         if tok == "use" {
             let mut j = i + 1;
             let mut prefix_stack: Vec<Vec<&str>> = Vec::new();
@@ -793,10 +829,10 @@ fn source_shadows_rust_assertion_macro(source: &str) -> bool {
             i = j + 1;
             continue;
         }
-        // Any stray `as <RESERVED>` outside a `use` tree (e.g. `extern crate foo as assert;`)
+        // Any stray `as <RESERVED|std|core>` outside a `use` tree (e.g. `extern crate foo as std;`)
         if tok == "as"
             && let Some(next) = tokens.get(i + 1)
-            && RESERVED.contains(next)
+            && (RESERVED.contains(next) || matches!(*next, "std" | "core"))
         {
             return true;
         }
@@ -805,13 +841,17 @@ fn source_shadows_rust_assertion_macro(source: &str) -> bool {
     false
 }
 
+fn source_shadows_rust_assertion_macro(source: &str) -> bool {
+    source_shadows_rust_assertion_macro_scoped(source, false)
+}
+
 fn workspace_shadows_rust_assertion_macro(
     workspace: &Path,
     cand_sources: &[(String, String)],
 ) -> bool {
     if cand_sources
         .iter()
-        .any(|(_, content)| source_shadows_rust_assertion_macro(content))
+        .any(|(_, content)| source_shadows_rust_assertion_macro_scoped(content, true))
     {
         return true;
     }
@@ -854,11 +894,160 @@ fn workspace_shadows_rust_assertion_macro(
     false
 }
 
+fn parse_backtrace_frame_symbol(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let (idx_part, rest) = trimmed.split_once(": ")?;
+    if idx_part.is_empty() || !idx_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest.trim();
+    // macOS / Linux may prefix symbol with hex address: `0x104a1b2c0 - symbol`
+    if let Some((_, sym)) = rest.split_once(" - ")
+        && rest.starts_with("0x")
+    {
+        return Some(sym.trim());
+    }
+    Some(rest)
+}
+
+fn parse_backtrace_at_location(line: &str) -> Option<(&str, usize)> {
+    let trimmed = line.trim();
+    let loc = trimmed.strip_prefix("at ")?.trim();
+    let (before_last, last) = loc.rsplit_once(':')?;
+    let last_num = last.parse::<usize>().ok()?;
+    // Handle both `<file>:<line>` (Windows MSVC) and `<file>:<line>:<col>` (Linux/macOS)
+    if let Some((before_prev, prev)) = before_last.rsplit_once(':')
+        && let Ok(line_num) = prev.parse::<usize>()
+        && !before_prev.is_empty()
+    {
+        return Some((before_prev, line_num));
+    }
+    if before_last.is_empty() {
+        return None;
+    }
+    Some((before_last, last_num))
+}
+
+fn is_rust_panic_runtime_frame(sym: &str) -> bool {
+    sym.contains("std::panicking::")
+        || sym.contains("core::panicking::")
+        || sym.contains("std::backtrace")
+        || sym.contains("backtrace_rs::")
+        || sym.contains("std::sys::backtrace")
+        || sym.contains("std::sys_common::backtrace")
+        || sym.contains("rust_begin_unwind")
+        || sym.contains("__rust_begin_short_backtrace")
+}
+
+fn backtrace_file_matches_panic_file(
+    at_file: &str,
+    panic_file: &str,
+    workspace: Option<&Path>,
+) -> bool {
+    let norm = |p: &str| {
+        let s = p.replace('\\', "/");
+        let s = s.trim_start_matches("./").to_string();
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let at_norm = norm(at_file);
+    let panic_norm = norm(panic_file);
+    if at_norm == panic_norm {
+        return true;
+    }
+    if let Some(ws) = workspace {
+        let ws_str = ws.to_string_lossy().replace('\\', "/");
+        let ws_trimmed = ws_str.trim_end_matches('/');
+        let ws_cmp = if cfg!(windows) {
+            ws_trimmed.to_ascii_lowercase()
+        } else {
+            ws_trimmed.to_string()
+        };
+        let expected_abs = format!("{ws_cmp}/{panic_norm}");
+        if at_norm == expected_abs {
+            return true;
+        }
+    }
+    false
+}
+
+/// Verifies Rust's `RUST_BACKTRACE=1` section appended after the panic header to defeat
+/// caller-forwarded `#[track_caller]` panics (e.g. inside `PartialEq::eq` or production helpers):
+/// - Requires exactly ONE `stack backtrace:` section after `header_idx` (prevents payload spoofing).
+/// - For `EqualityAssert` (`assert_eq!`/`assert_ne!`), requires `core::panicking::assert_failed`
+///   among the panicking runtime frames before the first user frame.
+/// - Requires the VERY FIRST non-panic-runtime frame to report exact `(file, line)` matching the
+///   panic header's `(panic_file, line_num)`.
+fn verify_rust_panic_backtrace(
+    lines: &[&str],
+    header_idx: usize,
+    panic_file: &str,
+    line_num: usize,
+    macro_kind: RustAssertionMacroKind,
+    workspace: Option<&Path>,
+) -> bool {
+    let after_header = &lines[header_idx + 1..];
+    let bt_indices: Vec<usize> = after_header
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim() == "stack backtrace:").then_some(i))
+        .collect();
+    if bt_indices.len() != 1 {
+        return false;
+    }
+    let bt_lines = &after_header[bt_indices[0] + 1..];
+    let mut frames: Vec<(&str, Option<(&str, usize)>)> = Vec::new();
+    let mut i = 0usize;
+    while i < bt_lines.len() {
+        let trimmed = bt_lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with("note:") {
+            break;
+        }
+        if let Some(sym) = parse_backtrace_frame_symbol(bt_lines[i]) {
+            let mut loc = None;
+            if i + 1 < bt_lines.len()
+                && let Some(parsed_loc) = parse_backtrace_at_location(bt_lines[i + 1])
+            {
+                loc = Some(parsed_loc);
+                i += 1;
+            }
+            frames.push((sym, loc));
+        }
+        i += 1;
+    }
+    if frames.is_empty() {
+        return false;
+    }
+
+    let mut saw_assert_failed = false;
+    for (sym, loc) in frames {
+        if is_rust_panic_runtime_frame(sym) {
+            if sym.contains("core::panicking::assert_failed") {
+                saw_assert_failed = true;
+            }
+            continue;
+        }
+        if macro_kind == RustAssertionMacroKind::EqualityAssert && !saw_assert_failed {
+            return false;
+        }
+        let Some((at_file, at_line)) = loc else {
+            return false;
+        };
+        return at_line == line_num
+            && backtrace_file_matches_panic_file(at_file, panic_file, workspace);
+    }
+    false
+}
+
 fn is_rust_assertion_failure_block(
     test_name: &str,
     block: &str,
     cand_sources: &[(String, String)],
     macro_shadowed: bool,
+    workspace: Option<&Path>,
 ) -> bool {
     if macro_shadowed {
         return false;
@@ -883,6 +1072,11 @@ fn is_rust_assertion_failure_block(
     let Some(macro_kind) = source_site_assertion_macro_kind(cand_source, line_num, col_num) else {
         return false;
     };
+    if !verify_rust_panic_backtrace(
+        &lines, header_idx, panic_file, line_num, macro_kind, workspace,
+    ) {
+        return false;
+    }
 
     let first_payload_line = lines[header_idx + 1..]
         .iter()
@@ -1091,7 +1285,7 @@ pub async fn execute_cargo_test_observation(
         run_target_dir.to_string_lossy().into_owned(),
     );
     env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
-    env.insert("RUST_BACKTRACE".to_string(), "0".to_string());
+    env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
@@ -1436,6 +1630,7 @@ pub async fn execute_cargo_test_observation(
                             block,
                             &target_sources,
                             macro_shadowed,
+                            Some(&canonical_workspace),
                         )
                     {
                         candidate_owned_failures += 1;
@@ -1516,34 +1711,107 @@ mod nested {
             "}\n",
         );
         let cands = vec![("tests/regression.rs".to_string(), cand_src.to_string())];
-        // 1. Genuine assertion macro call site in candidate file -> true
+        // 1. Genuine assertion macro call site in candidate file with Windows & macOS backtraces -> true
         assert!(is_rust_assertion_failure_block(
             "adds_positive_numbers",
-            "thread 'adds_positive_numbers' (1234) panicked at tests/regression.rs:5:9:\nassertion `left == right` failed\n  left: -1\n right: 5\n",
+            concat!(
+                "thread 'adds_positive_numbers' (1234) panicked at tests/regression.rs:5:9:\n",
+                "assertion `left == right` failed\n  left: -1\n right: 5\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::panic_handler\n",
+                "             at /rustc/abc/library/std/src/panicking.rs:676\n",
+                "   1: core::panicking::panic_fmt\n",
+                "             at /rustc/abc/library/core/src/panicking.rs:80\n",
+                "   2: core::panicking::assert_failed_inner\n",
+                "   3: core::panicking::assert_failed<i32,i32>\n",
+                "             at /rustc/abc/library/core/src/panicking.rs:407\n",
+                "   4: regression::adds_positive_numbers\n",
+                "             at ./tests/regression.rs:5:9\n",
+            ),
             &cands,
             false,
+            None,
         ));
         assert!(is_rust_assertion_failure_block(
             "x",
-            "thread 'x' panicked at tests\\regression.rs:3:5:\nassertion failed: result.is_ok()\n",
+            concat!(
+                "thread 'x' panicked at tests\\regression.rs:3:5:\n",
+                "assertion failed: result.is_ok()\n",
+                "stack backtrace:\n",
+                "   0:        0x104a1b2c0 - std::panicking::begin_panic_handler::h0123456789abcdef\n",
+                "   1:        0x104a1b2c4 - core::panicking::panic::h0123456789abcdef\n",
+                "   2:        0x104a1b2c8 - regression::x::h0123456789abcdef\n",
+                "             at .\\tests\\regression.rs:3\n",
+            ),
             &cands,
             false,
+            None,
+        ));
+
+        // 1a. Caller-forwarded `#[track_caller]` PartialEq::eq panic reported at `assert_eq!` line 5 -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "evil_eq",
+            concat!(
+                "thread 'evil_eq' (99) panicked at tests/regression.rs:5:9:\n",
+                "assertion `left == right` failed: backend unavailable\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::begin_panic<ref$<str$> >\n",
+                "             at /rustc/abc/library/std/src/panicking.rs:747\n",
+                "   1: regression::impl$0::eq\n",
+                "             at ./src/lib.rs:12\n",
+                "   2: regression::evil_eq\n",
+                "             at ./tests/regression.rs:5\n",
+            ),
+            &cands,
+            false,
+            None,
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "#[track_caller]\nfn eq() {}\n",
+            true,
+        ));
+        assert!(source_shadows_rust_assertion_macro("use evil as std;"));
+        assert!(source_shadows_rust_assertion_macro(
+            "mod std { pub use evil::assert; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules! gen { ($n:ident) => { macro_rules! $n { () => {} }; }; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "macro_rules! gen { () => { panic!(\"boom\") }; }",
+            true,
         ));
 
         // 1b. Forged `panic!("assertion failed: forged")` at line 4 col 5 -> MUST return false!
         assert!(!is_rust_assertion_failure_block(
             "forged",
-            "thread 'forged' panicked at tests/regression.rs:4:5:\nassertion failed: forged\n",
+            concat!(
+                "thread 'forged' panicked at tests/regression.rs:4:5:\n",
+                "assertion failed: forged\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::begin_panic\n",
+                "   1: regression::forged\n",
+                "             at ./tests/regression.rs:4\n",
+            ),
             &cands,
             false,
+            None,
         ));
 
         // 1c. Genuine `assert!(cond, "custom message")` at line 3 col 5 -> MUST return true!
         assert!(is_rust_assertion_failure_block(
             "custom_msg",
-            "thread 'custom_msg' panicked at tests/regression.rs:3:5:\nclamp returned a negative value\n",
+            concat!(
+                "thread 'custom_msg' panicked at tests/regression.rs:3:5:\n",
+                "clamp returned a negative value\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::begin_panic\n",
+                "   1: regression::custom_msg\n",
+                "             at ./tests/regression.rs:3\n",
+            ),
             &cands,
             false,
+            None,
         ));
 
         // 1d. Embedded fake header INSIDE a panic payload pointing at line 3 col 5 (`assert!`) -> MUST return false!
@@ -1552,6 +1820,7 @@ mod nested {
             "thread 'embedded_spoof' panicked at tests/regression.rs:4:5:\nfake\nthread 'embedded_spoof' panicked at tests/regression.rs:3:5:\nassertion failed: forged\n",
             &cands,
             false,
+            None,
         ));
 
         // 1e. Shadowed `macro_rules! assert` -> MUST detect shadowing and return false!
@@ -1566,6 +1835,7 @@ mod nested {
             "thread 'adds_positive_numbers' panicked at tests/regression.rs:5:9:\nassertion `left == right` failed\n",
             &cands,
             true,
+            None,
         ));
 
         // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
@@ -1574,14 +1844,16 @@ mod nested {
             "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:4:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
             &cands,
             false,
+            None,
         ));
 
-        // 3. Even printing a fake panic header before a real panic -> LAST header wins -> false!
+        // 3. Even printing a fake panic header before a real panic -> unique-header fails closed -> false!
         assert!(!is_rust_assertion_failure_block(
             "spoofed",
             "thread 'spoofed' panicked at tests/regression.rs:3:5:\nassertion failed: fake\nthread 'spoofed' (42) panicked at tests/regression.rs:4:5:\nbackend unavailable\n",
             &cands,
             false,
+            None,
         ));
 
         // 4. Assertion inside production code (src/lib.rs), NOT in candidate file -> false!
@@ -1590,6 +1862,7 @@ mod nested {
             "thread 'x' panicked at src/lib.rs:3:5:\nassertion failed: internal_invariant\n",
             &cands,
             false,
+            None,
         ));
 
         // 5. Classic runtime panics -> false
@@ -1598,12 +1871,14 @@ mod nested {
             "thread 'x' panicked at tests/regression.rs:4:5:\ncalled `Option::unwrap()` on a `None` value\n",
             &cands,
             false,
+            None,
         ));
         assert!(!is_rust_assertion_failure_block(
             "x",
             "thread 'x' panicked at tests/regression.rs:4:5:\nindex out of bounds: the len is 1 but the index is 2\n",
             &cands,
             false,
+            None,
         ));
     }
 
@@ -1621,6 +1896,11 @@ thread 'regression_check' panicked at tests/regression.rs:4:5:
 assertion `left == right` failed
   left: -1
  right: 5
+stack backtrace:
+   0: std::panicking::panic_handler
+   1: core::panicking::assert_failed
+   2: regression::regression_check
+             at ./tests/regression.rs:4
 
 failures:
     regression_check
@@ -1640,6 +1920,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
             )],
             false,
+            None,
         ));
 
         // Printing a forged panic header followed by `failures:` before a real panic MUST NOT truncate
@@ -1671,6 +1952,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
             )],
             false,
+            None,
         ));
     }
 
@@ -1742,6 +2024,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "thread 'x' panicked at src/lib.rs:3:5:\nbackend unavailable\n",
             &decoy_cands,
             false,
+            None,
         ));
     }
 

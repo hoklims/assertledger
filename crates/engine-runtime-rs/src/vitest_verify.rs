@@ -473,15 +473,21 @@ fn line_col_to_char_index(chars: &[char], line: usize, column: usize) -> Option<
         }
         idx += 1;
     }
-    let target = idx + (column - 1);
-    if target >= chars.len() {
-        return None;
+    // JavaScript / V8 stack columns are 1-based UTF-16 code unit offsets (non-BMP characters
+    // like emoji have `len_utf16() == 2`). Translate UTF-16 column to scalar `Vec<char>` index.
+    let mut utf16_col = 1usize;
+    while idx < chars.len() && chars[idx] != '\n' {
+        if utf16_col == column {
+            return Some(idx);
+        }
+        utf16_col += chars[idx].len_utf16();
+        if utf16_col > column {
+            // Column fell on the trailing surrogate of a non-BMP character.
+            return None;
+        }
+        idx += 1;
     }
-    // Ensure column didn't overrun past the end of `line`.
-    if chars[idx..target].contains(&'\n') {
-        return None;
-    }
-    Some(target)
+    None
 }
 
 fn prev_non_ws_index(chars: &[char], mut idx: usize) -> Option<usize> {
@@ -738,9 +744,62 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
     let len = chars.len();
     let mut tokens = Vec::new();
     let mut i = 0usize;
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+
+    let scan_template_chunk =
+        |chars: &[char],
+         i: &mut usize,
+         tokens: &mut Vec<JsTok>,
+         template_expr_depths: &mut Vec<usize>| {
+            let mut val = String::new();
+            while *i < chars.len() {
+                if chars[*i] == '\\' && *i + 1 < chars.len() {
+                    val.push(chars[*i + 1]);
+                    *i += 2;
+                    continue;
+                }
+                if chars[*i] == '$' && *i + 1 < chars.len() && chars[*i + 1] == '{' {
+                    tokens.push(JsTok::Str(val));
+                    template_expr_depths.push(0);
+                    *i += 2;
+                    return;
+                }
+                if chars[*i] == '`' {
+                    tokens.push(JsTok::Str(val));
+                    *i += 1;
+                    return;
+                }
+                val.push(chars[*i]);
+                *i += 1;
+            }
+            tokens.push(JsTok::Str(val));
+        };
 
     while i < len {
         let c = chars[i];
+        // Closing `}` of `${...}` inside a template literal resumes template text scanning.
+        if c == '}' && template_expr_depths.last().copied() == Some(0) {
+            template_expr_depths.pop();
+            i += 1;
+            scan_template_chunk(&chars, &mut i, &mut tokens, &mut template_expr_depths);
+            continue;
+        }
+        if c == '{' && !template_expr_depths.is_empty() {
+            if let Some(top) = template_expr_depths.last_mut() {
+                *top += 1;
+            }
+            tokens.push(JsTok::Punct('{'));
+            i += 1;
+            continue;
+        }
+        if c == '}' && !template_expr_depths.is_empty() {
+            if let Some(top) = template_expr_depths.last_mut() {
+                *top = top.saturating_sub(1);
+            }
+            tokens.push(JsTok::Punct('}'));
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
             continue;
@@ -785,21 +844,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
         }
         if c == '`' {
             i += 1;
-            let mut val = String::new();
-            while i < len {
-                if chars[i] == '\\' && i + 1 < len {
-                    val.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '`' {
-                    i += 1;
-                    break;
-                }
-                val.push(chars[i]);
-                i += 1;
-            }
-            tokens.push(JsTok::Str(val));
+            scan_template_chunk(&chars, &mut i, &mut tokens, &mut template_expr_depths);
             continue;
         }
         if is_js_ident_start(c) {
@@ -833,31 +878,77 @@ fn tok_is_global_object(tok: Option<&JsTok>) -> bool {
     matches!(tok, Some(JsTok::Ident(s)) if s == "globalThis" || s == "global" || s == "window")
 }
 
-/// Checks whether a workspace JS/TS file patches `globalThis`/`global`/`window` `.expect` or
-/// `.assert` (narrow enough to avoid false positives in production `src/` files).
+fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
+    // Plain `=` (excluding `==`, `===`, `=>`)
+    if tok_is_punct(tokens.get(idx), '=')
+        && !tok_is_punct(tokens.get(idx + 1), '=')
+        && !tok_is_punct(tokens.get(idx + 1), '>')
+    {
+        return true;
+    }
+    // Compound logical assignment `??=`, `||=`, `&&=`
+    let is_double_op = |ch: char| {
+        tok_is_punct(tokens.get(idx), ch)
+            && tok_is_punct(tokens.get(idx + 1), ch)
+            && tok_is_punct(tokens.get(idx + 2), '=')
+            && !tok_is_punct(tokens.get(idx + 3), '=')
+    };
+    is_double_op('?') || is_double_op('|') || is_double_op('&')
+}
+
+/// Checks whether a workspace JS/TS file mutates or patches `globalThis`/`global`/`window`
+/// `.expect` or `.assert` (distinguishing read-only checks such as `typeof globalThis.expect === 'function'`
+/// from actual mutations to avoid false positives in production `src/` files).
 fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let tokens = tokenize_js_for_shadow_scan(source);
     for i in 0..tokens.len() {
         if tok_is_global_object(tokens.get(i)) {
+            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            // `globalThis.expect = ...` / `globalThis.expect ??= ...` / `delete globalThis.expect`
             if tok_is_punct(tokens.get(i + 1), '.')
                 && tok_is_reserved_js_assertion(tokens.get(i + 2))
+                && (is_delete || is_js_assignment_op_at(&tokens, i + 3))
             {
                 return true;
             }
+            // `globalThis["expect"] = ...` / `delete globalThis["expect"]`
             if tok_is_punct(tokens.get(i + 1), '[')
                 && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "expect" || s == "assert")
+                && tok_is_punct(tokens.get(i + 3), ']')
+                && (is_delete || is_js_assignment_op_at(&tokens, i + 4))
             {
                 return true;
             }
         }
-        // `Object.defineProperty(globalThis, "expect", ...)`
-        if tok_is_ident(tokens.get(i), "defineProperty")
+        // `Object.defineProperty(globalThis, "expect", ...)` / `Reflect.defineProperty(...)` / `Reflect.set(...)`
+        if (tok_is_ident(tokens.get(i), "defineProperty") || tok_is_ident(tokens.get(i), "set"))
             && tok_is_punct(tokens.get(i + 1), '(')
             && tok_is_global_object(tokens.get(i + 2))
             && tok_is_punct(tokens.get(i + 3), ',')
             && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if s == "expect" || s == "assert")
         {
             return true;
+        }
+        // `Object.assign(globalThis, { expect: ... })` / `Object.defineProperties(globalThis, { expect: ... })`
+        if (tok_is_ident(tokens.get(i), "assign")
+            || tok_is_ident(tokens.get(i), "defineProperties"))
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && tok_is_global_object(tokens.get(i + 2))
+            && tok_is_punct(tokens.get(i + 3), ',')
+        {
+            let mut j = i + 4;
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    JsTok::Punct('(') => depth += 1,
+                    JsTok::Punct(')') => depth -= 1,
+                    JsTok::Ident(s) | JsTok::Str(s) if s == "expect" || s == "assert" => {
+                        return true;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
         }
     }
     false
@@ -875,8 +966,69 @@ fn require_initializer_is_trusted(tokens: &[JsTok], eq_idx: usize) -> bool {
     ) && tok_is_punct(tokens.get(eq_idx + 4), ')')
 }
 
+/// Checks whether a parenthesized JS/TS parameter list `tokens[open_paren..=close_paren]`
+/// binds `expect` or `assert` as a parameter (direct, destructured, or rest parameter), while
+/// ignoring default-value calls such as `(x = expect(1))` and object keys such as `({ expect: x })`.
+fn param_list_binds_reserved_assertion(
+    tokens: &[JsTok],
+    open_paren: usize,
+    close_paren: usize,
+) -> bool {
+    let mut k = open_paren + 1;
+    let mut in_default_expr = false;
+    let mut nested_depth = 0usize;
+    let mut destructure_depth = 0usize;
+    while k < close_paren {
+        match &tokens[k] {
+            JsTok::Punct('(') => {
+                nested_depth += 1;
+            }
+            JsTok::Punct(')') => {
+                nested_depth = nested_depth.saturating_sub(1);
+            }
+            JsTok::Punct('{') | JsTok::Punct('[') => {
+                if in_default_expr {
+                    nested_depth += 1;
+                } else {
+                    destructure_depth += 1;
+                }
+            }
+            JsTok::Punct('}') | JsTok::Punct(']') => {
+                if in_default_expr && nested_depth > 0 {
+                    nested_depth -= 1;
+                } else {
+                    destructure_depth = destructure_depth.saturating_sub(1);
+                }
+            }
+            JsTok::Punct('=') if nested_depth == 0 => {
+                in_default_expr = true;
+            }
+            JsTok::Punct(',') if nested_depth == 0 => {
+                in_default_expr = false;
+            }
+            JsTok::Ident(name)
+                if !in_default_expr
+                    && nested_depth == 0
+                    && (name == "expect" || name == "assert") =>
+            {
+                // Ignore object destructuring property key (`{ expect: localName }`);
+                // catch `{ expect }`, `{ a: expect }`, `(expect)`, `(a, expect)`, `(...expect)`.
+                let is_object_key = destructure_depth > 0 && tok_is_punct(tokens.get(k + 1), ':');
+                let is_call_or_member =
+                    tok_is_punct(tokens.get(k + 1), '(') || tok_is_punct(tokens.get(k + 1), '.');
+                if !is_object_key && !is_call_or_member {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
 /// Checks whether a candidate JS/TS test file shadows, rebinds, or monkey-patches `expect`,
-/// `assert`, or `Error.captureStackTrace`.
+/// `assert`, `Error.captureStackTrace`, or runtime scope/prototype primitives.
 fn source_shadows_js_assertion_api(source: &str) -> bool {
     if source_patches_global_js_assertion_api(source) {
         return true;
@@ -885,7 +1037,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
-        // 1. `expect.extend` / `expect["extend"]` / `Error.captureStackTrace`
+        // 1. `expect.extend` / `expect["extend"]` / any `captureStackTrace` / prototype / dynamic eval primitives
         if tok_is_ident(tokens.get(i), "expect")
             && ((tok_is_punct(tokens.get(i + 1), '.') && tok_is_ident(tokens.get(i + 2), "extend"))
                 || (tok_is_punct(tokens.get(i + 1), '[')
@@ -893,13 +1045,72 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         {
             return true;
         }
-        if tok_is_ident(tokens.get(i), "Error")
-            && ((tok_is_punct(tokens.get(i + 1), '.')
-                && tok_is_ident(tokens.get(i + 2), "captureStackTrace"))
-                || (tok_is_punct(tokens.get(i + 1), '[')
-                    && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "captureStackTrace")))
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s) | JsTok::Str(s))
+                if s == "captureStackTrace"
+                    || s == "__proto__"
+                    || s == "setPrototypeOf"
+                    || s == "getPrototypeOf"
+        ) {
+            return true;
+        }
+        if (tok_is_ident(tokens.get(i), "with") || tok_is_ident(tokens.get(i), "eval"))
+            && tok_is_punct(tokens.get(i + 1), '(')
         {
             return true;
+        }
+        if tok_is_ident(tokens.get(i), "new") && tok_is_ident(tokens.get(i + 1), "Function") {
+            return true;
+        }
+
+        // 1b. Parameter shadowing: `expect => ...`, `(expect) => ...`, `function(expect) { ... }`, `catch (expect) { ... }`
+        if tok_is_reserved_js_assertion(tokens.get(i))
+            && tok_is_punct(tokens.get(i + 1), '=')
+            && tok_is_punct(tokens.get(i + 2), '>')
+        {
+            return true;
+        }
+        if tok_is_punct(tokens.get(i), '(') {
+            // Find matching `)`
+            let mut depth = 1usize;
+            let mut close = i + 1;
+            while close < len && depth > 0 {
+                match &tokens[close] {
+                    JsTok::Punct('(') => depth += 1,
+                    JsTok::Punct(')') => depth -= 1,
+                    _ => {}
+                }
+                if depth > 0 {
+                    close += 1;
+                }
+            }
+            if close < len {
+                let is_arrow = tok_is_punct(tokens.get(close + 1), '=')
+                    && tok_is_punct(tokens.get(close + 2), '>');
+                let prev_is_catch = i > 0 && tok_is_ident(tokens.get(i - 1), "catch");
+                let prev_is_control = i > 0
+                    && matches!(
+                        tokens.get(i - 1),
+                        Some(JsTok::Ident(s))
+                            if matches!(s.as_str(), "if" | "while" | "for" | "switch" | "with")
+                    );
+                let is_fn_header = !prev_is_control
+                    && (prev_is_catch
+                        || (i > 0 && tok_is_ident(tokens.get(i - 1), "function"))
+                        || (i > 1
+                            && (tok_is_ident(tokens.get(i - 2), "function")
+                                || tok_is_ident(tokens.get(i - 2), "async")))
+                        || tok_is_punct(tokens.get(close + 1), '{'));
+                // Also support TS return-type annotations before `=>` or `{`, e.g. `(expect: any): void =>`
+                let is_ts_annotated_fn =
+                    !prev_is_control && tok_is_punct(tokens.get(close + 1), ':');
+                if (is_arrow || is_fn_header || is_ts_annotated_fn)
+                    && param_list_binds_reserved_assertion(&tokens, i, close)
+                {
+                    return true;
+                }
+            }
         }
 
         // 2. `function expect` / `function* expect` / `class expect` (same for `assert`)
@@ -1800,8 +2011,62 @@ mod tests {
         assert!(source_shadows_js_assertion_api(
             "Error.captureStackTrace(e, fn);"
         ));
+        assert!(source_shadows_js_assertion_api(
+            "Reflect.get(Error, 'captureStackTrace');"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const s = `${((expect) => expect(1).toBe(2))(fake)}`;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const f = expect => expect(1).toBe(2);"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function run(expect) { expect(1).toBe(2); }"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "try { boom(); } catch (expect) { expect(1).toBe(2); }"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "test(`clamps ${val}`, () => expect(clamp(val)).toBe(0));\n"
+        ));
         assert!(source_shadows_js_assertion_api("globalThis.expect = fake;"));
+        assert!(source_shadows_js_assertion_api(
+            "globalThis['expect'] ??= fake;"
+        ));
+        assert!(source_shadows_js_assertion_api("delete globalThis.expect;"));
+        assert!(source_shadows_js_assertion_api(
+            "Object.defineProperty(globalThis, 'expect', { value: fake });"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Reflect.set(globalThis, 'assert', fake);"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Object.assign(globalThis, { expect: fake });"
+        ));
         assert!(source_shadows_js_assertion_api("expect = fake;"));
+        // Read-only global inspection in workspace/production files MUST remain allowed!
+        assert!(!source_patches_global_js_assertion_api(
+            "export const hasTestRuntime = typeof globalThis.expect === 'function';\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "if (globalThis.expect && globalThis['assert']) { console.log('ok'); }\n"
+        ));
+        // Non-BMP emoji preceding an assertion on the same line: JS reports UTF-16 code unit column!
+        // `  const s = '🚀🔥🎉'; expect(-7).toBe(0);`
+        // Each emoji is 2 UTF-16 code units: prefix before `toBe` has 32 UTF-16 code units -> col 33!
+        let emoji_src = "  const s = '🚀🔥🎉'; expect(-7).toBe(0);\n";
+        let utf16_col_to_be: usize = emoji_src
+            .split("toBe")
+            .next()
+            .unwrap()
+            .encode_utf16()
+            .count()
+            + 1;
+        assert!(source_site_is_js_assertion_call(
+            emoji_src,
+            1,
+            utf16_col_to_be
+        ));
         // Trusted CommonJS / ESM imports must remain allowed
         assert!(!source_shadows_js_assertion_api(
             "const assert = require('node:assert/strict');\nconst expected = 42;\n"

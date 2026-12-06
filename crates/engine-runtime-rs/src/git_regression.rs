@@ -882,15 +882,42 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
                 .ok()
                 .is_some_and(|specs| specs.iter().any(|spec| spec == target_spec))
         };
-        let configured_adapter = std::fs::read_to_string(repository.join("assertledger.config.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| {
-                v.get("adapter")
-                    .and_then(|a| a.get("kind"))
-                    .and_then(Value::as_str)
-                    .map(String::from)
-            });
+        let configured_adapter_obj = std::fs::read_to_string(
+            repository.join("assertledger.config.json"),
+        )
+        .or_else(|_| std::fs::read_to_string(repository.join("testforge.config.json")))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("adapter").cloned());
+        let configured_adapter = configured_adapter_obj
+            .as_ref()
+            .and_then(|a| a.get("kind"))
+            .and_then(Value::as_str)
+            .map(String::from);
+        let configured_vitest_config = configured_adapter_obj
+            .as_ref()
+            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("vitest"))
+            .and_then(|a| a.get("config"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let configured_cargo_package = configured_adapter_obj
+            .as_ref()
+            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
+            .and_then(|a| a.get("package"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let configured_cargo_test_target = configured_adapter_obj
+            .as_ref()
+            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
+            .and_then(|a| a.get("testTarget"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let is_vitest = !is_cargo_test
             && (imports_specifier(&candidate_content, &test, "vitest")
                 || base_tests.iter().any(|bt| {
@@ -951,17 +978,26 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
                 "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],
             },
             "adapter": if is_cargo_test {
-                json!({
-                    "kind": "cargo-test",
-                    "executable": "cargo",
-                    "baseTests": cargo_base_test_names,
-                })
+                let mut adapter = serde_json::Map::new();
+                adapter.insert("kind".to_string(), json!("cargo-test"));
+                adapter.insert("executable".to_string(), json!("cargo"));
+                adapter.insert("baseTests".to_string(), json!(cargo_base_test_names));
+                if let Some(pkg) = configured_cargo_package {
+                    adapter.insert("package".to_string(), json!(pkg));
+                }
+                if let Some(target) = configured_cargo_test_target {
+                    adapter.insert("testTarget".to_string(), json!(target));
+                }
+                Value::Object(adapter)
             } else if is_vitest {
-                json!({
-                    "kind": "vitest",
-                    "executable": "vitest",
-                    "baseTestFiles": base_tests,
-                })
+                let mut adapter = serde_json::Map::new();
+                adapter.insert("kind".to_string(), json!("vitest"));
+                adapter.insert("executable".to_string(), json!("vitest"));
+                adapter.insert("baseTestFiles".to_string(), json!(base_tests));
+                if let Some(cfg_path) = configured_vitest_config {
+                    adapter.insert("config".to_string(), json!(cfg_path));
+                }
+                Value::Object(adapter)
             } else if is_bun_test {
                 json!({
                     "kind": "bun-test",
