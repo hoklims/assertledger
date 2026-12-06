@@ -1312,44 +1312,65 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 _ => return true,
             }
         }
-        // Catch global object mutations AND non-call escapes of `globalThis.vi` / `globalThis["vi"]`
-        if tok_is_global_object(tokens.get(i)) {
-            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
-            // `globalThis.vi` / `globalThis["vi"]`: allow ONLY direct non-mutating `ALLOWED_VI_SAFE_METHODS`
-            // calls (rejects mutation, delete, bracket access, AND aliasing like `const v = globalThis.vi`).
-            if tok_is_punct(tokens.get(i + 1), '.') && tok_is_ident(tokens.get(i + 2), "vi") {
-                if is_delete {
+        // Enforce strict positive allowlist on `globalThis` / `global` / `window`:
+        // - Allow `typeof globalThis` and `typeof globalThis.<prop>`.
+        // - For `globalThis.<expect|assert|chai|vi>`, allow ONLY read-only `typeof` or direct
+        //   non-mutating assertion/vi calls (blocks `const s = globalThis.assert`, `mutate(globalThis.assert)`,
+        //   `const v = globalThis.vi`, `globalThis.assert.equal = TypeError`, `delete globalThis.expect`).
+        // - For `globalThis[...]`, allow ONLY read-only plain non-protected string literals
+        //   (blocks `globalThis['assert']`, `globalThis['vi']`, `globalThis['as'+'sert']`, `globalThis[k]`).
+        // - Reject bare/aliased/passed `globalThis`/`global`/`window` outside `.` / `[` / `typeof`
+        //   (blocks `const g = globalThis`, `const { assert } = globalThis`, `(globalThis).assert`,
+        //   `Reflect.get(globalThis, ...)`, `Object.assign(globalThis, ...)`).
+        if tok_is_global_object(tokens.get(i))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            let is_obj_literal_key = i > 0
+                && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+                && tok_is_punct(tokens.get(i + 1), ':');
+            if !is_obj_literal_key {
+                let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+                let is_typeof = i > 0 && tok_is_ident(tokens.get(i - 1), "typeof");
+                if tok_is_punct(tokens.get(i + 1), '.') {
+                    if let Some(JsTok::Ident(prop)) = tokens.get(i + 2) {
+                        if is_reserved_js_assertion_name(prop) || prop == "vi" {
+                            if is_delete {
+                                return true;
+                            }
+                            let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
+                            if !(is_typeof && chain_end == i + 3)
+                                && !helper_assertion_call_chain_is_non_mutating(
+                                    &tokens,
+                                    Some(prop.as_str()),
+                                    i + 3,
+                                    chain_end,
+                                )
+                            {
+                                return true;
+                            }
+                        } else if matches!(
+                            prop.as_str(),
+                            "globalThis" | "global" | "window" | "self"
+                        ) || (is_protected_js_binding_name(prop)
+                            && (is_delete || is_js_assignment_op_at(&tokens, i + 3)))
+                        {
+                            return true;
+                        }
+                    } else {
+                        return true;
+                    }
+                } else if tok_is_punct(tokens.get(i + 1), '[') {
+                    match (tokens.get(i + 2), tokens.get(i + 3)) {
+                        (Some(JsTok::Str(s)), Some(JsTok::Punct(']')))
+                            if !is_protected_js_binding_name(s)
+                                && s != "vi"
+                                && !is_delete
+                                && !is_js_assignment_op_at(&tokens, i + 4) => {}
+                        _ => return true,
+                    }
+                } else if !is_typeof {
                     return true;
                 }
-                let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
-                if !helper_assertion_call_chain_is_non_mutating(
-                    &tokens,
-                    Some("vi"),
-                    i + 3,
-                    chain_end,
-                ) {
-                    return true;
-                }
-            }
-            if tok_is_punct(tokens.get(i + 1), '[')
-                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "vi")
-            {
-                return true;
-            }
-            // `globalThis.expect = ...` / `globalThis.require = ...` / `delete globalThis.expect`
-            if tok_is_punct(tokens.get(i + 1), '.')
-                && tok_is_protected_js_binding(tokens.get(i + 2))
-                && (is_delete || is_js_assignment_op_at(&tokens, i + 3))
-            {
-                return true;
-            }
-            // `globalThis["expect"] = ...` / `delete globalThis["expect"]`
-            if tok_is_punct(tokens.get(i + 1), '[')
-                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if is_protected_js_binding_name(s))
-                && tok_is_punct(tokens.get(i + 3), ']')
-                && (is_delete || is_js_assignment_op_at(&tokens, i + 4))
-            {
-                return true;
             }
         }
         // `Object.defineProperty(globalThis, "expect", ...)` / `Reflect.defineProperty(...)` / `Reflect.set(...)`
@@ -3655,7 +3676,19 @@ mod tests {
             "export const hasTestRuntime = typeof globalThis.expect === 'function';\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "if (globalThis.expect && globalThis['assert']) { console.log('ok'); }\n"
+            "if (typeof globalThis !== 'undefined' && typeof globalThis.assert === 'function') { console.log('ok'); }\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { assert, test } from 'vitest';\ntest('x', () => { const s = globalThis.assert; s.equal = TypeError; assert.equal(1, 2); });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = globalThis;\ng.assert.equal = TypeError;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "Reflect.get(globalThis, 'assert').equal = TypeError;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "(globalThis).assert.equal = TypeError;\n"
         ));
         // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
         assert!(source_patches_global_js_assertion_api(
