@@ -702,6 +702,7 @@ struct ProofMetadataSummary {
     isolation_kind: Option<String>,
     reference_revision: Option<String>,
     current_git_head: Option<String>,
+    freshness: &'static str,
     stale: bool,
 }
 
@@ -808,9 +809,13 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
     let isolation_kind = extract_isolation_kind_from_manifest(manifest);
     let reference_revision = extract_reference_commit_from_manifest(manifest);
     let current_git_head = read_git_head_oid(root);
-    let stale = match (reference_revision.as_deref(), current_git_head.as_deref()) {
-        (Some(ref_rev), Some(head)) => !ref_rev.eq_ignore_ascii_case(head),
-        _ => false,
+    let (freshness, stale) = match (reference_revision.as_deref(), current_git_head.as_deref()) {
+        (Some(ref_rev), Some(head)) if ref_rev.eq_ignore_ascii_case(head) => ("fresh", false),
+        (Some(_), Some(_)) => ("stale", true),
+        // Fail-closed in Git repositories with a real HEAD: a proof without recorded Git
+        // reference provenance (e.g. unbound `verify --out`) cannot be assumed fresh across commits.
+        (None, Some(_)) => ("unbound", true),
+        (_, None) => ("no-git", false),
     };
     Some(ProofMetadataSummary {
         selected_candidates,
@@ -819,6 +824,7 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
         isolation_kind,
         reference_revision,
         current_git_head,
+        freshness,
         stale,
     })
 }
@@ -968,6 +974,7 @@ pub fn run_status_with(
     let (has_valid_proof_raw, proof_error, proof_unverified_decision, proof_label) =
         classify_proof_status(&proof);
     let proof_meta = extract_proof_metadata(&proof, &root);
+    let proof_freshness = proof_meta.as_ref().map(|m| m.freshness);
     let proof_stale = proof_meta.as_ref().is_some_and(|m| m.stale);
     let has_valid_proof = has_valid_proof_raw && !proof_stale;
 
@@ -1014,6 +1021,7 @@ pub fn run_status_with(
                 "isolation": m.isolation_kind,
                 "referenceRevision": m.reference_revision,
                 "currentGitHead": m.current_git_head,
+                "freshness": m.freshness,
                 "stale": m.stale,
             })
         });
@@ -1040,6 +1048,7 @@ pub fn run_status_with(
             "proofManifest": proof_label,
             "proofError": proof_error,
             "proofUnverifiedDecision": proof_unverified_decision,
+            "proofFreshness": proof_freshness,
             "proofStale": proof_stale,
             "proofSummary": proof_summary_json,
             "plugStatus": plug.status,
@@ -1133,10 +1142,17 @@ pub fn run_status_with(
                             style.dim(&proof_tag)
                         )
                     } else if proof_stale {
-                        style.yellow(&format!(
-                            "{} (obsolete : HEAD a change depuis la preuve)",
-                            proof_label.as_deref().unwrap_or("preuve")
-                        ))
+                        if proof_freshness == Some("unbound") {
+                            style.yellow(&format!(
+                                "{} (non liee a HEAD : provenance Git absente)",
+                                proof_label.as_deref().unwrap_or("preuve")
+                            ))
+                        } else {
+                            style.yellow(&format!(
+                                "{} (obsolete : HEAD a change depuis la preuve)",
+                                proof_label.as_deref().unwrap_or("preuve")
+                            ))
+                        }
                     } else if proof_unverified_decision {
                         style.yellow(&format!(
                             "{} (intacte mais non VERIFIED)",
@@ -1216,10 +1232,17 @@ pub fn run_status_with(
                             style.dim(&proof_tag)
                         )
                     } else if proof_stale {
-                        style.yellow(&format!(
-                            "{} (stale: HEAD has moved since proof)",
-                            proof_label.as_deref().unwrap_or("manifest")
-                        ))
+                        if proof_freshness == Some("unbound") {
+                            style.yellow(&format!(
+                                "{} (unbound to HEAD: missing Git reference provenance)",
+                                proof_label.as_deref().unwrap_or("manifest")
+                            ))
+                        } else {
+                            style.yellow(&format!(
+                                "{} (stale: HEAD has moved since proof)",
+                                proof_label.as_deref().unwrap_or("manifest")
+                            ))
+                        }
                     } else if proof_unverified_decision {
                         style.yellow(&format!(
                             "{} (intact but decision is not VERIFIED)",
@@ -1982,39 +2005,8 @@ mod tests {
         assert_eq!(s_json["proofSummary"]["adapter"], "node-test");
         assert_eq!(s_json["proofSummary"]["officialAdapter"], true);
         assert_eq!(s_json["proofSummary"]["isolation"], "trusted-local");
+        assert_eq!(s_json["proofSummary"]["freshness"], "no-git");
         assert_eq!(s_json["proofSummary"]["stale"], false);
-
-        // Verify reference-world provenance commit staleness detection against `.git/HEAD`
-        let old_oid = "1111111111111111111111111111111111111111";
-        let new_oid = "2222222222222222222222222222222222222222";
-        fs::write(base.join(".git/HEAD"), format!("{new_oid}\n")).expect("write HEAD");
-        let prov_manifest = json!({
-            "decision": { "selectedCandidateIds": ["cand-1"] },
-            "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
-            "evidenceContext": {
-                "adapter": { "name": "vitest" },
-                "execution": { "isolation": "UNSANDBOXED" },
-                "worlds": [{
-                    "id": "ref",
-                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{old_oid}"}}"#)
-                }]
-            }
-        });
-        let stale_meta = extract_proof_metadata(
-            &ProofStepResult::ReplayedExisting {
-                label: ".assertledger/last-manifest.json".to_string(),
-                valid: true,
-                decision_verified: true,
-                brief_summary: String::new(),
-                manifest: prov_manifest,
-            },
-            &base,
-        )
-        .expect("extract metadata");
-        assert_eq!(stale_meta.reference_revision.as_deref(), Some(old_oid));
-        assert_eq!(stale_meta.current_git_head.as_deref(), Some(new_oid));
-        assert_eq!(stale_meta.isolation_kind.as_deref(), Some("trusted-local"));
-        assert!(stale_meta.stale, "mismatched HEAD must mark proof stale");
 
         // Once the user chains `assertledger hook git --strict` into `.vite-hooks/_/pre-push`
         // (and makes it executable on Unix), status reaches 5/5!
@@ -2063,6 +2055,85 @@ mod tests {
         assert_eq!(s2_json["labeled"], true);
         assert_eq!(s2_json["score"], 5);
         assert_eq!(s2_json["checks"]["gitBlockingGateActive"], true);
+
+        // Once the repo has a real `.git/HEAD`, an unbound manifest (no Git commit provenance)
+        // must fail-closed as `unbound`/`stale` so `status` never keeps 5/5 across commits.
+        let old_oid = "1111111111111111111111111111111111111111";
+        let new_oid = "2222222222222222222222222222222222222222";
+        fs::write(base.join(".git/HEAD"), format!("{new_oid}\n")).expect("write HEAD");
+
+        let mut s3_out = Vec::new();
+        let s3_code = run_status_with(
+            &[".".to_string(), "--json".to_string()],
+            &base,
+            false,
+            &mut s3_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            s3_code, 1,
+            "unbound proof in Git repo with HEAD must exit 1"
+        );
+        let s3_json: Value = serde_json::from_slice(&s3_out).expect("status json");
+        assert_eq!(s3_json["labeled"], false);
+        assert_eq!(s3_json["proofFreshness"], "unbound");
+        assert_eq!(s3_json["proofStale"], true);
+
+        // Mismatched REFERENCE-world provenance -> stale; matching -> fresh
+        let prov_manifest = json!({
+            "decision": { "selectedCandidateIds": ["cand-1"] },
+            "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
+            "evidenceContext": {
+                "adapter": { "name": "vitest" },
+                "execution": { "isolation": "UNSANDBOXED" },
+                "worlds": [{
+                    "id": "ref",
+                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{old_oid}"}}"#)
+                }]
+            }
+        });
+        let stale_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: prov_manifest,
+            },
+            &base,
+        )
+        .expect("extract metadata");
+        assert_eq!(stale_meta.reference_revision.as_deref(), Some(old_oid));
+        assert_eq!(stale_meta.current_git_head.as_deref(), Some(new_oid));
+        assert_eq!(stale_meta.isolation_kind.as_deref(), Some("trusted-local"));
+        assert_eq!(stale_meta.freshness, "stale");
+        assert!(stale_meta.stale, "mismatched HEAD must mark proof stale");
+
+        let fresh_manifest = json!({
+            "decision": { "selectedCandidateIds": ["cand-1"] },
+            "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
+            "evidenceContext": {
+                "adapter": { "name": "vitest" },
+                "execution": { "isolation": "UNSANDBOXED" },
+                "worlds": [{
+                    "id": "ref",
+                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{new_oid}"}}"#)
+                }]
+            }
+        });
+        let fresh_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest,
+            },
+            &base,
+        )
+        .expect("extract fresh metadata");
+        assert_eq!(fresh_meta.freshness, "fresh");
+        assert!(!fresh_meta.stale);
 
         let _ = fs::remove_dir_all(&base);
     }
