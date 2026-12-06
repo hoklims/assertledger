@@ -308,7 +308,7 @@ fn parse_simple_git_config_value(raw: &str) -> Option<String> {
         if inner.contains('"') {
             return None;
         }
-        return Some(inner.trim().to_string());
+        return Some(inner.to_string());
     }
     if trimmed.contains('"') {
         return None;
@@ -348,8 +348,7 @@ fn strip_git_config_comment(line: &str) -> String {
 /// `0` is false and any non-zero integer is true). Returns `None` on unrecognized values so
 /// callers fail closed.
 fn parse_git_config_bool(val: &str) -> Option<bool> {
-    let trimmed = val.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
+    match val.to_ascii_lowercase().as_str() {
         "true" | "yes" | "on" => Some(true),
         "false" | "no" | "off" | "" => Some(false),
         other => {
@@ -609,58 +608,58 @@ fn scan_git_config_file_for_hooks_path(
             *current = EffectiveGitHooksPath::Custom(cleaned);
             continue;
         }
+        if section == Section::Extensions && key_trimmed.eq_ignore_ascii_case("worktreeconfig") {
+            if let Some(flag_ref) = wt_flag.as_deref_mut() {
+                if conditional {
+                    *current = EffectiveGitHooksPath::Indeterminate(format!(
+                        "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
+                        path.display()
+                    ));
+                    return;
+                }
+                if let Some(b) = parse_git_config_bool(&cleaned) {
+                    *flag_ref = b;
+                } else {
+                    *current = EffectiveGitHooksPath::Indeterminate(format!(
+                        "invalid extensions.worktreeConfig value '{cleaned}' in '{}'",
+                        path.display()
+                    ));
+                    return;
+                }
+            }
+            continue;
+        }
         if cleaned.is_empty() {
             continue;
         }
-        match section {
-            Section::Extensions if key_trimmed.eq_ignore_ascii_case("worktreeconfig") => {
-                if let Some(flag_ref) = wt_flag.as_deref_mut() {
-                    if conditional {
-                        *current = EffectiveGitHooksPath::Indeterminate(format!(
-                            "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
-                            path.display()
-                        ));
-                        return;
-                    }
-                    if let Some(b) = parse_git_config_bool(&cleaned) {
-                        *flag_ref = b;
-                    } else {
-                        *current = EffectiveGitHooksPath::Indeterminate(format!(
-                            "invalid extensions.worktreeConfig value '{cleaned}' in '{}'",
-                            path.display()
-                        ));
-                        return;
-                    }
-                }
+        if matches!(section, Section::Include | Section::IncludeIf)
+            && key_trimmed.eq_ignore_ascii_case("path")
+        {
+            let inc_conditional = conditional || section == Section::IncludeIf;
+            if depth >= MAX_GIT_CONFIG_INCLUDE_DEPTH {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "Git config include depth limit exceeded at '{}'",
+                    path.display()
+                ));
+                return;
             }
-            Section::Include | Section::IncludeIf if key_trimmed.eq_ignore_ascii_case("path") => {
-                let inc_conditional = conditional || section == Section::IncludeIf;
-                if depth >= MAX_GIT_CONFIG_INCLUDE_DEPTH {
-                    *current = EffectiveGitHooksPath::Indeterminate(format!(
-                        "Git config include depth limit exceeded at '{}'",
-                        path.display()
-                    ));
-                    return;
-                }
-                let Some(target) = resolve_git_pathname(base_dir, &cleaned) else {
-                    *current = EffectiveGitHooksPath::Indeterminate(format!(
-                        "unsupported tilde pathname '{cleaned}' in Git config '{}'; cannot verify effective core.hooksPath",
-                        path.display()
-                    ));
-                    return;
-                };
-                scan_git_config_file_for_hooks_path(
-                    &target,
-                    depth + 1,
-                    inc_conditional,
-                    current,
-                    wt_flag.as_deref_mut(),
-                );
-                if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
-                    return;
-                }
+            let Some(target) = resolve_git_pathname(base_dir, &cleaned) else {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "unsupported tilde pathname '{cleaned}' in Git config '{}'; cannot verify effective core.hooksPath",
+                    path.display()
+                ));
+                return;
+            };
+            scan_git_config_file_for_hooks_path(
+                &target,
+                depth + 1,
+                inc_conditional,
+                current,
+                wt_flag.as_deref_mut(),
+            );
+            if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
+                return;
             }
-            _ => {}
         }
     }
 }
@@ -755,8 +754,8 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
                 && k.trim().eq_ignore_ascii_case("core.hookspath")
             {
                 match std::env::var(format!("GIT_CONFIG_VALUE_{idx}")) {
-                    Ok(v) if !v.trim().is_empty() => {
-                        state = EffectiveGitHooksPath::Custom(v.trim().to_string());
+                    Ok(v) if !v.is_empty() => {
+                        state = EffectiveGitHooksPath::Custom(v);
                     }
                     _ => {
                         state = EffectiveGitHooksPath::Indeterminate(
@@ -778,6 +777,58 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
     }
 
     state
+}
+
+/// Result of checking whether a Git repository's working tree has uncommitted tracked or staged
+/// changes relative to `HEAD`. Fails closed as `Indeterminate` if `git` cannot verify cleanliness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitWorkingTreeStatus {
+    Clean,
+    Dirty,
+    Indeterminate,
+}
+
+/// Checks whether tracked and staged files in `root` match `HEAD` (argv-only, zero shells).
+/// Clears `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` so invoking from inside a Git hook
+/// (such as `pre-push`) still inspects `root` accurately, and disables repo-controlled `fsmonitor`.
+pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+            "-z",
+        ])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GCM_INTERACTIVE", "Never");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            if out.stdout.is_empty() {
+                GitWorkingTreeStatus::Clean
+            } else {
+                GitWorkingTreeStatus::Dirty
+            }
+        }
+        _ => GitWorkingTreeStatus::Indeterminate,
+    }
 }
 
 /// Reads `[core] hooksPath` across Git's effective configuration scopes in pure Rust (no shell).

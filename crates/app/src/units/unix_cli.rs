@@ -27,7 +27,8 @@ use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
 use core_rs::evidence::replay_evidence_manifest;
 use engine_rs::common::node_realpath;
 use engine_rs::plug::{
-    HarnessSelection, plug_repository_with_gate, read_git_head_oid, read_plug_gate_details,
+    GitWorkingTreeStatus, HarnessSelection, check_git_working_tree_clean,
+    plug_repository_with_gate, read_git_head_oid, read_plug_gate_details,
 };
 use engine_rs::scan::{RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal};
 use serde_json::{Value, json};
@@ -785,6 +786,30 @@ fn extract_isolation_kind_from_manifest(manifest: &Value) -> Option<String> {
     }
 }
 
+pub(crate) fn assess_manifest_git_freshness(
+    manifest: &Value,
+    root: &Path,
+) -> (&'static str, bool, Option<String>, Option<String>) {
+    let reference_revision = extract_reference_commit_from_manifest(manifest);
+    let current_git_head = read_git_head_oid(root);
+    let (freshness, stale) = match (reference_revision.as_deref(), current_git_head.as_deref()) {
+        (Some(ref_rev), Some(head)) if ref_rev.eq_ignore_ascii_case(head) => {
+            match check_git_working_tree_clean(root) {
+                GitWorkingTreeStatus::Clean => ("fresh", false),
+                GitWorkingTreeStatus::Dirty | GitWorkingTreeStatus::Indeterminate => {
+                    ("dirty", true)
+                }
+            }
+        }
+        (Some(_), Some(_)) => ("stale", true),
+        // Fail-closed in Git repositories with a real HEAD: a proof without recorded Git
+        // reference provenance (e.g. unbound `verify --out`) cannot be assumed fresh across commits.
+        (None, Some(_)) => ("unbound", true),
+        (_, None) => ("no-git", false),
+    };
+    (freshness, stale, reference_revision, current_git_head)
+}
+
 fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofMetadataSummary> {
     let manifest = match proof {
         ProofStepResult::ReplayedExisting { manifest, .. } if manifest.is_object() => manifest,
@@ -807,16 +832,8 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
         Some("node-test" | "bun-test" | "cargo-test" | "vitest")
     );
     let isolation_kind = extract_isolation_kind_from_manifest(manifest);
-    let reference_revision = extract_reference_commit_from_manifest(manifest);
-    let current_git_head = read_git_head_oid(root);
-    let (freshness, stale) = match (reference_revision.as_deref(), current_git_head.as_deref()) {
-        (Some(ref_rev), Some(head)) if ref_rev.eq_ignore_ascii_case(head) => ("fresh", false),
-        (Some(_), Some(_)) => ("stale", true),
-        // Fail-closed in Git repositories with a real HEAD: a proof without recorded Git
-        // reference provenance (e.g. unbound `verify --out`) cannot be assumed fresh across commits.
-        (None, Some(_)) => ("unbound", true),
-        (_, None) => ("no-git", false),
-    };
+    let (freshness, stale, reference_revision, current_git_head) =
+        assess_manifest_git_freshness(manifest, root);
     Some(ProofMetadataSummary {
         selected_candidates,
         adapter_name,
@@ -1147,6 +1164,11 @@ pub fn run_status_with(
                                 "{} (non liee a HEAD : provenance Git absente)",
                                 proof_label.as_deref().unwrap_or("preuve")
                             ))
+                        } else if proof_freshness == Some("dirty") {
+                            style.yellow(&format!(
+                                "{} (copie de travail modifiee : fichiers suivis modifies depuis HEAD)",
+                                proof_label.as_deref().unwrap_or("preuve")
+                            ))
                         } else {
                             style.yellow(&format!(
                                 "{} (obsolete : HEAD a change depuis la preuve)",
@@ -1235,6 +1257,11 @@ pub fn run_status_with(
                         if proof_freshness == Some("unbound") {
                             style.yellow(&format!(
                                 "{} (unbound to HEAD: missing Git reference provenance)",
+                                proof_label.as_deref().unwrap_or("manifest")
+                            ))
+                        } else if proof_freshness == Some("dirty") {
+                            style.yellow(&format!(
+                                "{} (dirty working tree: uncommitted tracked changes relative to HEAD)",
                                 proof_label.as_deref().unwrap_or("manifest")
                             ))
                         } else {
@@ -2056,16 +2083,47 @@ mod tests {
         assert_eq!(s2_json["score"], 5);
         assert_eq!(s2_json["checks"]["gitBlockingGateActive"], true);
 
-        // Once the repo has a real `.git/HEAD`, an unbound manifest (no Git commit provenance)
-        // must fail-closed as `unbound`/`stale` so `status` never keeps 5/5 across commits.
+        // Once the repo has a real Git HEAD, an unbound manifest (no Git commit provenance)
+        // must fail-closed as `unbound`/`stale`, and matching HEAD must STILL fail-closed as
+        // `dirty` if any tracked file has uncommitted modifications.
+        let git_repo = std::env::temp_dir().join(format!(
+            "assertledger-status-git-freshness-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&git_repo);
+        fs::create_dir_all(&git_repo).expect("mkdir git_repo");
+        fs::write(git_repo.join("tracked.txt"), "v1\n").expect("write tracked.txt");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&git_repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["add", "tracked.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let head_oid = read_git_head_oid(&git_repo).expect("real HEAD oid");
         let old_oid = "1111111111111111111111111111111111111111";
-        let new_oid = "2222222222222222222222222222222222222222";
-        fs::write(base.join(".git/HEAD"), format!("{new_oid}\n")).expect("write HEAD");
+
+        // Copy the valid unbound fixture manifest into git_repo -> must be unbound + stale
+        fs::create_dir_all(git_repo.join(".assertledger")).expect("mkdir .assertledger");
+        fs::copy(
+            base.join(".assertledger/last-manifest.json"),
+            git_repo.join(".assertledger/last-manifest.json"),
+        )
+        .expect("copy fixture manifest");
 
         let mut s3_out = Vec::new();
         let s3_code = run_status_with(
             &[".".to_string(), "--json".to_string()],
-            &base,
+            &git_repo,
             false,
             &mut s3_out,
             &mut Vec::new(),
@@ -2079,7 +2137,28 @@ mod tests {
         assert_eq!(s3_json["proofFreshness"], "unbound");
         assert_eq!(s3_json["proofStale"], true);
 
-        // Mismatched REFERENCE-world provenance -> stale; matching -> fresh
+        // Strict Git hook must also block fail-closed on an unbound proof in a Git repo
+        let mut hook_out = Vec::new();
+        let hook_unbound_code = crate::units::hook_cli::run_hook_with_io(
+            &[
+                "git".to_string(),
+                "--root".to_string(),
+                git_repo.to_string_lossy().into_owned(),
+                "--strict".to_string(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            &[],
+            &git_repo,
+            &mut hook_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            hook_unbound_code, 1,
+            "strict git hook must block on unbound proof in Git repo"
+        );
+
+        // Mismatched REFERENCE-world provenance -> stale
         let prov_manifest = json!({
             "decision": { "selectedCandidateIds": ["cand-1"] },
             "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
@@ -2100,15 +2179,19 @@ mod tests {
                 brief_summary: String::new(),
                 manifest: prov_manifest,
             },
-            &base,
+            &git_repo,
         )
         .expect("extract metadata");
         assert_eq!(stale_meta.reference_revision.as_deref(), Some(old_oid));
-        assert_eq!(stale_meta.current_git_head.as_deref(), Some(new_oid));
+        assert_eq!(
+            stale_meta.current_git_head.as_deref(),
+            Some(head_oid.as_str())
+        );
         assert_eq!(stale_meta.isolation_kind.as_deref(), Some("trusted-local"));
         assert_eq!(stale_meta.freshness, "stale");
         assert!(stale_meta.stale, "mismatched HEAD must mark proof stale");
 
+        // Matching HEAD on clean working tree -> fresh
         let fresh_manifest = json!({
             "decision": { "selectedCandidateIds": ["cand-1"] },
             "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
@@ -2117,7 +2200,7 @@ mod tests {
                 "execution": { "isolation": "UNSANDBOXED" },
                 "worlds": [{
                     "id": "ref",
-                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{new_oid}"}}"#)
+                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{head_oid}"}}"#)
                 }]
             }
         });
@@ -2127,14 +2210,34 @@ mod tests {
                 valid: true,
                 decision_verified: true,
                 brief_summary: String::new(),
-                manifest: fresh_manifest,
+                manifest: fresh_manifest.clone(),
             },
-            &base,
+            &git_repo,
         )
         .expect("extract fresh metadata");
         assert_eq!(fresh_meta.freshness, "fresh");
         assert!(!fresh_meta.stale);
 
+        // Modifying a tracked file without committing -> dirty & stale!
+        fs::write(git_repo.join("tracked.txt"), "v2-uncommitted\n").expect("modify tracked.txt");
+        let dirty_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest,
+            },
+            &git_repo,
+        )
+        .expect("extract dirty metadata");
+        assert_eq!(dirty_meta.freshness, "dirty");
+        assert!(
+            dirty_meta.stale,
+            "dirty working tree must invalidate proof freshness even when HEAD matches"
+        );
+
+        let _ = fs::remove_dir_all(&git_repo);
         let _ = fs::remove_dir_all(&base);
     }
 }

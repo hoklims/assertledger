@@ -662,6 +662,34 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
         "bare extensions.worktreeConfig without '=' must enable config.worktree"
     );
 
+    // Subsequent `worktreeConfig = ""` overrides earlier `worktreeConfig = true` to false in Git.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = \"\"\n[core]\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("override worktreeConfig to empty false");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".commented-hooks"),
+        "empty extensions.worktreeConfig override must disable config.worktree"
+    );
+
+    // Quoted Git pathname values preserve inner leading/trailing spaces verbatim.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = \" .spaced-hooks \"\n",
+    )
+    .expect("write quoted spaced hooksPath");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(" .spaced-hooks "),
+        "quoted core.hooksPath must preserve whitespace inside quotes"
+    );
+
     // Explicitly empty `hooksPath = ""` disables `.git/hooks` in Git and must fail closed.
     fs::write(
         comment_repo.path().join(".git/config"),

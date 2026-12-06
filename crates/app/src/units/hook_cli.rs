@@ -338,8 +338,9 @@ impl ProofEvalStatus {
 fn evaluate_manifest_file(
     path: &Path,
     display_label: &str,
+    root: &Path,
     lang: Lang,
-) -> (ProofEvalStatus, String) {
+) -> (ProofEvalStatus, String, &'static str) {
     let meta = match fs::metadata(path) {
         Ok(m) if m.is_file() && m.len() <= MAX_MANIFEST_BYTES as u64 => m,
         _ => {
@@ -352,7 +353,11 @@ fn evaluate_manifest_file(
             });
             let brief_text =
                 brief::render_replay_brief(&Value::Null, &replay, lang, Some(display_label));
-            return (ProofEvalStatus::Failed, brief_text.trim().to_string());
+            return (
+                ProofEvalStatus::Failed,
+                brief_text.trim().to_string(),
+                "invalid",
+            );
         }
     };
     let _ = meta;
@@ -367,7 +372,11 @@ fn evaluate_manifest_file(
         });
         let brief_text =
             brief::render_replay_brief(&Value::Null, &replay, lang, Some(display_label));
-        return (ProofEvalStatus::Failed, brief_text.trim().to_string());
+        return (
+            ProofEvalStatus::Failed,
+            brief_text.trim().to_string(),
+            "invalid",
+        );
     };
 
     let Ok(manifest_val) = serde_json::from_slice::<Value>(&raw) else {
@@ -380,7 +389,11 @@ fn evaluate_manifest_file(
         });
         let brief_text =
             brief::render_replay_brief(&Value::Null, &replay, lang, Some(display_label));
-        return (ProofEvalStatus::Failed, brief_text.trim().to_string());
+        return (
+            ProofEvalStatus::Failed,
+            brief_text.trim().to_string(),
+            "invalid",
+        );
     };
 
     if parse_versioned_evidence_manifest(&manifest_val).is_err() {
@@ -393,7 +406,11 @@ fn evaluate_manifest_file(
         });
         let brief_text =
             brief::render_replay_brief(&manifest_val, &replay, lang, Some(display_label));
-        return (ProofEvalStatus::Failed, brief_text.trim().to_string());
+        return (
+            ProofEvalStatus::Failed,
+            brief_text.trim().to_string(),
+            "invalid",
+        );
     }
 
     let replayed = replay_evidence_manifest(&manifest_val);
@@ -413,13 +430,45 @@ fn evaluate_manifest_file(
         .and_then(Value::as_str)
         == Some("VERIFIED");
 
-    let status = if replayed.valid && decision_ok {
-        ProofEvalStatus::Ok
-    } else {
-        ProofEvalStatus::Failed
-    };
+    if !(replayed.valid && decision_ok) {
+        return (
+            ProofEvalStatus::Failed,
+            brief_text.trim().to_string(),
+            "invalid",
+        );
+    }
 
-    (status, brief_text.trim().to_string())
+    let (freshness, stale, _, _) =
+        crate::units::unix_cli::assess_manifest_git_freshness(&manifest_val, root);
+    if stale {
+        let stale_msg = match (freshness, lang) {
+            ("dirty", Lang::Fr) => format!(
+                "[NON] Preuve obsolete ({display_label}) : copie de travail modifiee depuis HEAD. Relancez la preuve sur un etat propre."
+            ),
+            ("dirty", Lang::En) => format!(
+                "[FAIL] Stale proof ({display_label}): working tree has uncommitted tracked changes relative to HEAD. Re-run proof on a clean checkout."
+            ),
+            ("unbound", Lang::Fr) => format!(
+                "[NON] Preuve non liee a HEAD ({display_label}) : provenance Git absente. Relancez la preuve liee au commit courant."
+            ),
+            ("unbound", Lang::En) => format!(
+                "[FAIL] Unbound proof ({display_label}): missing Git reference commit provenance. Re-run proof bound to current HEAD."
+            ),
+            (_, Lang::Fr) => format!(
+                "[NON] Preuve obsolete ({display_label}) : HEAD a change depuis la preuve. Relancez la preuve sur le commit courant."
+            ),
+            (_, Lang::En) => format!(
+                "[FAIL] Stale proof ({display_label}): HEAD moved since proof was produced. Re-run proof on current HEAD."
+            ),
+        };
+        return (ProofEvalStatus::Failed, stale_msg, freshness);
+    }
+
+    (
+        ProofEvalStatus::Ok,
+        brief_text.trim().to_string(),
+        freshness,
+    )
 }
 
 pub fn run_hook_with_io(
@@ -455,7 +504,9 @@ pub fn run_hook_with_io(
         .or(stdin_ctx.cwd)
         .unwrap_or_else(|| cwd.to_path_buf());
 
-    let (status, summary, manifest_sig) = if let Some(explicit_manifest) = opts.manifest {
+    let (status, summary, manifest_sig, freshness_sig) = if let Some(explicit_manifest) =
+        opts.manifest
+    {
         let full_path = if explicit_manifest.is_absolute() {
             explicit_manifest.clone()
         } else {
@@ -463,12 +514,13 @@ pub fn run_hook_with_io(
         };
         let label = explicit_manifest.to_string_lossy().into_owned();
         let sig = manifest_digest_hint(&full_path);
-        let (st, sum) = evaluate_manifest_file(&full_path, &label, lang);
-        (st, sum, sig)
+        let (st, sum, fresh) = evaluate_manifest_file(&full_path, &label, &effective_root, lang);
+        (st, sum, sig, fresh)
     } else if let Some((found_path, rel_label)) = discover_manifest(&effective_root) {
         let sig = manifest_digest_hint(&found_path);
-        let (st, sum) = evaluate_manifest_file(&found_path, &rel_label, lang);
-        (st, sum, sig)
+        let (st, sum, fresh) =
+            evaluate_manifest_file(&found_path, &rel_label, &effective_root, lang);
+        (st, sum, sig, fresh)
     } else {
         (
             ProofEvalStatus::Missing,
@@ -476,12 +528,16 @@ pub fn run_hook_with_io(
                 .trim()
                 .to_string(),
             "missing".to_string(),
+            "missing",
         )
     };
 
     let should_block = opts.strict && status != ProofEvalStatus::Ok;
-    let git_head_sig =
-        engine_rs::plug::read_git_head_oid(&effective_root).unwrap_or_else(|| "no-git".to_string());
+    let git_head_sig = format!(
+        "{}|{}",
+        engine_rs::plug::read_git_head_oid(&effective_root).unwrap_or_else(|| "no-git".to_string()),
+        freshness_sig
+    );
 
     match harness {
         HookHarness::ClaudeCode => {
