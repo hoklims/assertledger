@@ -1414,8 +1414,15 @@ fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
         ),
     )
     .expect("src/base_mod.rs");
-    // Source-relative fixture in `src/` to verify `include_str!("expected.txt")` works from inline tests
+    // Source-relative fixture in `src/` AND out-of-line child module `src/calc/first/fixtures.rs`
+    // to verify BOTH `include_str!("expected.txt")` AND `mod fixtures;` resolve identically!
     fs::write(repo.join("src/expected.txt"), "0").expect("src/expected.txt");
+    fs::create_dir_all(repo.join("src/calc/first")).expect("mkdir src/calc/first");
+    fs::write(
+        repo.join("src/calc/first/fixtures.rs"),
+        "pub fn sample_negative() -> i32 { -5 }\n",
+    )
+    .expect("write child fixture mod");
     // Commit 1 (neutral): unrelated comment / correct clamp
     fs::write(
         repo.join("src/calc.rs"),
@@ -1435,8 +1442,8 @@ fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
     run_git(&["commit", "-m", "introduce clamp bug"]);
 
     // Commit 3 (after/fix): fix clamp_non_negative + sibling `#[cfg(test)] pub(crate) mod support`
-    // referenced via `use super::support;` + TWO inline `#[cfg(test)]` modules sharing `fn smoke()`
-    // AND referencing `include_str!("expected.txt")` in `src/`!
+    // referenced via `use super::support;` + out-of-line `mod fixtures;` + TWO inline `#[cfg(test)]`
+    // modules sharing `fn smoke()` AND referencing `include_str!("expected.txt")` in `src/`!
     fs::write(
         repo.join("src/calc.rs"),
         concat!(
@@ -1452,11 +1459,12 @@ fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
             "#[cfg(test)]\n",
             "#[allow(clippy::all)]\n",
             "mod first {\n",
+            "    mod fixtures;\n",
             "    use super::*;\n",
             "    use super::support;\n",
             "    #[test]\n",
             "    fn smoke() {\n",
-            "        assert_eq!(clamp_non_negative(-5), support::expected_zero());\n",
+            "        assert_eq!(clamp_non_negative(fixtures::sample_negative()), support::expected_zero());\n",
             "    }\n",
             "}\n\n",
             "#[cfg(test)]\n",

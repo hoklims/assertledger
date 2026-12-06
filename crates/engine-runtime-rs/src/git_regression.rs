@@ -1111,6 +1111,140 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
     })
 }
 
+/// Rewrites top-level out-of-line child module declarations (`mod fixtures;`) inside an
+/// extracted inline `#[cfg(test)] mod <mod_ident>` body by injecting an explicit `#[path = "..."]`
+/// pointing to the original child module path (`<stem>/<mod_ident>/<child>.rs` or `.../mod.rs`)
+/// relative to the staged candidate file's directory so Rust's module search directory matches the
+/// original inline module semantics without breaking `include_str!` paths.
+fn rewrite_inline_rust_out_of_line_child_mods(
+    body: &str,
+    test_path: &str,
+    mod_ident: &str,
+    repo_paths: &HashSet<String>,
+) -> String {
+    let norm = test_path.trim().replace('\\', "/");
+    let (parent, file) = match norm.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", norm.as_str()),
+    };
+    let Some(stem) = file.strip_suffix(".rs") else {
+        return body.to_string();
+    };
+    let mod_clean = mod_ident.strip_prefix("r#").unwrap_or(mod_ident);
+    let is_direct_src_bin = parent == "src/bin" || parent.ends_with("/src/bin");
+    let (cand_dir, rel_prefix) = if is_direct_src_bin {
+        (format!("{parent}/{stem}"), mod_clean.to_string())
+    } else if matches!(stem, "lib" | "main" | "mod") {
+        (parent.to_string(), mod_clean.to_string())
+    } else {
+        (parent.to_string(), format!("{stem}/{mod_clean}"))
+    };
+
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut insertions: Vec<(usize, String)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if let Some(next) = skip_rust_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if brace_depth == 0 {
+            let mut cursor = i;
+            let mut has_path_attr = false;
+            if bytes[cursor] == b'#' && cursor + 1 < len && bytes[cursor + 1] == b'[' {
+                while cursor + 1 < len && bytes[cursor] == b'#' && bytes[cursor + 1] == b'[' {
+                    let Some(close_bracket) =
+                        find_matching_rust_delim(bytes, cursor + 1, b'[', b']')
+                    else {
+                        break;
+                    };
+                    let inner: String = body[cursor + 2..close_bracket]
+                        .chars()
+                        .filter(|c| !c.is_ascii_whitespace())
+                        .collect();
+                    if inner.starts_with("path=") {
+                        has_path_attr = true;
+                    }
+                    cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
+                }
+            }
+            let decl_start = cursor;
+            let mut k = cursor;
+            if let Some(id_end) = parse_rust_ident_at(bytes, k)
+                && &body[k..id_end] == "pub"
+            {
+                k = skip_rust_ws_and_comments(bytes, id_end);
+                if k < len
+                    && bytes[k] == b'('
+                    && let Some(close_paren) = find_matching_rust_delim(bytes, k, b'(', b')')
+                {
+                    k = skip_rust_ws_and_comments(bytes, close_paren + 1);
+                }
+            }
+            if let Some(id_end) = parse_rust_ident_at(bytes, k)
+                && &body[k..id_end] == "mod"
+            {
+                k = skip_rust_ws_and_comments(bytes, id_end);
+                if let Some(child_end) = parse_rust_ident_at(bytes, k) {
+                    let child_raw = &body[k..child_end];
+                    let child_clean = child_raw.strip_prefix("r#").unwrap_or(child_raw);
+                    k = skip_rust_ws_and_comments(bytes, child_end);
+                    if k < len && bytes[k] == b';' {
+                        if !has_path_attr {
+                            let file_rel = format!("{rel_prefix}/{child_clean}.rs");
+                            let dir_rel = format!("{rel_prefix}/{child_clean}/mod.rs");
+                            let full_file = if cand_dir.is_empty() {
+                                file_rel.clone()
+                            } else {
+                                format!("{cand_dir}/{file_rel}")
+                            };
+                            let full_dir = if cand_dir.is_empty() {
+                                dir_rel.clone()
+                            } else {
+                                format!("{cand_dir}/{dir_rel}")
+                            };
+                            if repo_paths.contains(&full_file) {
+                                insertions
+                                    .push((decl_start, format!("#[path = \"{file_rel}\"]\n")));
+                            } else if repo_paths.contains(&full_dir) {
+                                insertions.push((decl_start, format!("#[path = \"{dir_rel}\"]\n")));
+                            }
+                        }
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            if cursor > i {
+                i = cursor;
+                continue;
+            }
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+        } else if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+
+    if insertions.is_empty() {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len() + insertions.len() * 48);
+    let mut last = 0usize;
+    for (pos, attr) in insertions {
+        out.push_str(&body[last..pos]);
+        out.push_str(&attr);
+        last = pos;
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
 fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) -> String {
     let base = match split_inline_rust_cfg_test_mod(raw) {
         Some(extracted) => extracted.stripped_source,
@@ -1734,6 +1868,7 @@ async fn qualify(
             return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
         }
         let total_mods = extracted.modules.len();
+        let ref_paths: HashSet<String> = reference.entries.keys().cloned().collect();
         let mut candidate_files: Vec<(String, String)> = Vec::with_capacity(total_mods);
         let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
         let mut total_cand_bytes = 0usize;
@@ -1749,11 +1884,17 @@ async fn qualify(
                     }
                 }
             }
-            total_cand_bytes = total_cand_bytes.saturating_add(module.body.len());
+            let rewritten_body = rewrite_inline_rust_out_of_line_child_mods(
+                &module.body,
+                &test,
+                &module.mod_ident,
+                &ref_paths,
+            );
+            total_cand_bytes = total_cand_bytes.saturating_add(rewritten_body.len());
             if total_cand_bytes > MAXIMUM_CANDIDATE_BYTES {
                 return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
             }
-            candidate_files.push((candidate_path, module.body));
+            candidate_files.push((candidate_path, rewritten_body));
             decls.push(InlineRustHostModuleDecl {
                 visibility: module.visibility,
                 mod_ident: module.mod_ident,
@@ -2429,5 +2570,20 @@ mod second {
         assert!(host.contains(
             "#[cfg(test)]\n#[allow(dead_code)]\n#[path = \"__assertledger_inline_cand_calc__1.rs\"]\nmod second;"
         ));
+    }
+
+    #[test]
+    fn rewrite_inline_rust_out_of_line_child_mods_preserves_fixture_resolution() {
+        let mut paths = HashSet::new();
+        paths.insert("src/calc/tests/fixtures.rs".to_string());
+        paths.insert("src/calc/tests/helpers/mod.rs".to_string());
+        let body = "\n    mod fixtures;\n    pub(super) mod helpers;\n    #[path = \"custom.rs\"]\n    mod explicit;\n";
+        let rewritten =
+            rewrite_inline_rust_out_of_line_child_mods(body, "src/calc.rs", "tests", &paths);
+        assert!(rewritten.contains("#[path = \"calc/tests/fixtures.rs\"]\nmod fixtures;"));
+        assert!(
+            rewritten.contains("#[path = \"calc/tests/helpers/mod.rs\"]\npub(super) mod helpers;")
+        );
+        assert!(!rewritten.contains("calc/tests/explicit"));
     }
 }

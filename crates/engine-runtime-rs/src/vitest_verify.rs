@@ -91,6 +91,9 @@ function extractUserFrameFromV8Stack(err) {
       continue;
     }
     let loc = trimmed.slice(3).trim();
+    if (loc.startsWith("async ")) {
+      loc = loc.slice("async ".length).trim();
+    }
     if (loc.endsWith(")")) {
       // Named V8 frame: `at <fnName> (<file>:<line>:<col>)`.
       // Balance parentheses from the end so paths containing parentheses like
@@ -1435,7 +1438,19 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
         }
         // Block explicit AssertionError/ERR_ASSERTION forgery assignments/properties everywhere
         // (both workspace helpers and candidates) so helpers cannot craft fake AssertionError
-        // plain objects or rename non-assertion errors to bypass V8 stack attribution.
+        // plain objects or rename non-assertion errors to bypass V8 stack attribution, while
+        // allowing ordinary read-only comparisons (`err.code === 'ERR_ASSERTION'`,
+        // `err.name !== 'AssertionError'`).
+        let is_assign_before = i > 0
+            && tok_is_punct(tokens.get(i - 1), '=')
+            && !matches!(
+                i.checked_sub(2).and_then(|idx| tokens.get(idx)),
+                Some(JsTok::Punct('=' | '!' | '<' | '>'))
+            );
+        let is_obj_prop_colon_before = i >= 3
+            && tok_is_punct(tokens.get(i - 1), ':')
+            && matches!(tokens.get(i - 2), Some(JsTok::Ident(_) | JsTok::Str(_)))
+            && (tok_is_punct(tokens.get(i - 3), '{') || tok_is_punct(tokens.get(i - 3), ','));
         if matches!(
             tokens.get(i),
             Some(JsTok::Str(s))
@@ -1443,8 +1458,7 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
                     s.as_str(),
                     "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
                 )
-        ) && i > 0
-            && (tok_is_punct(tokens.get(i - 1), '=') || tok_is_punct(tokens.get(i - 1), ':'))
+        ) && (is_assign_before || is_obj_prop_colon_before)
         {
             return true;
         }
@@ -1508,19 +1522,12 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
         }
 
         if is_candidate {
-            // In candidates, reject explicit AssertionError forgery identifiers/strings (`stacks`, `showDiff`, `ERR_ASSERTION`)
+            // In candidates, reject explicit AssertionError forgery identifiers/strings (`stacks`, `showDiff`, `ChaiAssertionError`)
             if matches!(
                 tokens.get(i),
                 Some(JsTok::Ident(s) | JsTok::Str(s))
                     if matches!(s.as_str(), "stacks" | "showDiff" | "ChaiAssertionError")
             ) {
-                return true;
-            }
-            // Reject `= "AssertionError"` or `name: "AssertionError"` in candidate files
-            if matches!(tokens.get(i), Some(JsTok::Str(s)) if s == "AssertionError" || s == "ERR_ASSERTION")
-                && i > 0
-                && (tok_is_punct(tokens.get(i - 1), '=') || tok_is_punct(tokens.get(i - 1), ':'))
-            {
                 return true;
             }
             // Track candidate variables bound to `new *Error(...)`, `*Error(...)`, or `catch (e)`
@@ -5462,6 +5469,19 @@ rep.onTestRunEnd([
               stack: `AssertionError: named paren path\n    at Object.runCheck (${parenFile}:14:7)\n    at file:///node_modules/vitest/dist/runner.js:10:1`
             }]
           })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'unnamed async file url frame',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: unnamed async file url frame\n    at async file:///${realFile.replace(/\\/g, '/')}:22:8\n    at file:///node_modules/vitest/dist/runner.js:10:1`
+            }]
+          })
         }
       ]
     }
@@ -5493,7 +5513,7 @@ rep.onTestRunEnd([
             .next()
             .and_then(Value::as_array)
             .expect("entries array");
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         // Test 1: Vitest 3.x error with only `err.stack` (no `err.stacks`) resolves user frame!
         assert_eq!(entries[0]["allStructuredAssertions"], json!(true));
         assert_eq!(entries[0]["allHaveUserFrames"], json!(true));
@@ -5530,6 +5550,17 @@ rep.onTestRunEnd([
                 .as_str()
                 .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.ts"))
         );
+        // Test 5: Unnamed async file:// frame `at async file:///.../tests/regression.test.ts:22:8`
+        assert_eq!(entries[4]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[4]["frameLocations"][0]["line"], json!(22));
+        assert_eq!(entries[4]["frameLocations"][0]["column"], json!(8));
+        assert!(
+            entries[4]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(
+                    |s| !s.starts_with("async ") && s.ends_with("tests/regression.test.ts")
+                )
+        );
     }
 
     #[test]
@@ -5565,6 +5596,15 @@ export function makeState() {
         assert!(
             !source_patches_global_js_assertion_api(legit_data_structure),
             "legitimate data structure `{{ stack: [] }}` must not be flagged"
+        );
+        let legit_error_check = r#"
+export function isAssertion(err) {
+    return err.code === 'ERR_ASSERTION' || err.name == 'AssertionError' || err.name !== 'ChaiAssertionError';
+}
+"#;
+        assert!(
+            !source_patches_global_js_assertion_api(legit_error_check),
+            "read-only comparison against ERR_ASSERTION / AssertionError must not be flagged"
         );
     }
 
