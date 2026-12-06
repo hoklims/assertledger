@@ -705,8 +705,10 @@ pub struct GitRegressionExecOptions {
     /// When true, allows overwriting an existing managed AssertLedger evidence directory
     /// (refuses symlinks, subdirectories, or unrecognized files fail-closed).
     pub overwrite: bool,
-    /// When true, atomically mirrors a `VERIFIED` manifest to `.assertledger/last-manifest.json`
-    /// (refusing symlinks/junctions) so `assertledger status` and hooks immediately reflect it.
+    /// When true, atomically mirrors every completed check manifest (whether `VERIFIED`,
+    /// `REJECTED`, or `INCONCLUSIVE`, refusing symlinks/junctions) to
+    /// `.assertledger/last-manifest.json` so `assertledger status` and hooks always reflect
+    /// the latest campaign verdict and never retain a stale passing proof after a rejection.
     pub sync_last_manifest: bool,
 }
 
@@ -1627,13 +1629,7 @@ async fn qualify(
         let pending = out_target.join(format!(".manifest-{seq}.tmp"));
         std::fs::write(&pending, &manifest_text).map_err(|e| e.to_string())?;
         std::fs::rename(&pending, &manifest_path).map_err(|e| e.to_string())?;
-        if exec.sync_last_manifest
-            && sealed
-                .get("decision")
-                .and_then(|d| d.get("status"))
-                .and_then(Value::as_str)
-                == Some("VERIFIED")
-        {
+        if exec.sync_last_manifest {
             sync_verified_last_manifest(&repository, &manifest_text, seq);
         }
         Ok::<Value, String>(sealed)

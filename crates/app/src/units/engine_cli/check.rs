@@ -352,6 +352,17 @@ pub(super) fn detect_configured_base_tests(
                 if is_auto_discoverable_regression_test_path(&rel)
                     && detect_check_adapter_kind(repository, &rel) == target_adapter
                 {
+                    if rel.ends_with(".rs") {
+                        let has_rust_tests = read_bounded_utf8(&path, 262_144)
+                            .map(|src| {
+                                !engine_runtime_rs::cargo_verify::extract_rust_test_names(&src)
+                                    .is_empty()
+                            })
+                            .unwrap_or(false);
+                        if !has_rust_tests {
+                            continue;
+                        }
+                    }
                     fallback.push(rel);
                 }
             }
