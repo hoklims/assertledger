@@ -1318,20 +1318,36 @@ fn format_inline_rust_host_decl(decl: &InlineRustHostModuleDecl) -> String {
 
 /// Replaces inline `#[cfg(test)]` modules in `raw` **in-place** at their original declaration
 /// positions (preserving lexical `macro_rules!` scoping when macros are redefined after a test
-/// module), stripping any unrelated inline test modules from older revisions and appending any
-/// newly introduced test module declarations that were not yet present in `raw`.
+/// module, and preserving multiple same-named conditional modules such as `#[cfg(unix)] mod tests`
+/// and `#[cfg(not(unix))] mod tests`), stripping any unrelated inline test modules from older
+/// revisions and appending any newly introduced test module declarations that were not yet present
+/// in `raw`.
 fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) -> String {
-    let mut placed: HashSet<&str> = HashSet::new();
+    let mut placed = vec![false; decls.len()];
     let mut out = if let Some(extracted) = split_inline_rust_cfg_test_mod(raw) {
         let mut buf = String::with_capacity(raw.len() + decls.len() * 64);
         let mut last = 0usize;
         for m in &extracted.modules {
             buf.push_str(&raw[last..m.block_start]);
             last = m.block_end;
-            if let Some(decl) = decls.iter().find(|d| d.mod_ident == m.mod_ident)
-                && placed.insert(decl.mod_ident.as_str())
-            {
-                buf.push_str(&format_inline_rust_host_decl(decl));
+            let matched_idx = decls
+                .iter()
+                .enumerate()
+                .find(|(idx, d)| {
+                    !placed[*idx]
+                        && d.mod_ident == m.mod_ident
+                        && d.preserved_attrs == m.preserved_attrs
+                })
+                .or_else(|| {
+                    decls
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, d)| !placed[*idx] && d.mod_ident == m.mod_ident)
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = matched_idx {
+                placed[idx] = true;
+                buf.push_str(&format_inline_rust_host_decl(&decls[idx]));
             }
         }
         buf.push_str(&raw[last..]);
@@ -1342,7 +1358,8 @@ fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) 
 
     let remaining: Vec<&InlineRustHostModuleDecl> = decls
         .iter()
-        .filter(|d| !placed.contains(d.mod_ident.as_str()))
+        .enumerate()
+        .filter_map(|(idx, d)| (!placed[idx]).then_some(d))
         .collect();
     if !remaining.is_empty() {
         out = out.trim_end().to_string();
@@ -2702,5 +2719,46 @@ mod second {
             first_macro < mod_decl && mod_decl < second_macro,
             "inline module replacement must stay in place before subsequent macro redefinitions: {host}"
         );
+    }
+
+    #[test]
+    fn build_inline_rust_host_source_preserves_same_named_conditional_cfg_modules() {
+        let src = concat!(
+            "#[cfg(test)]\n",
+            "#[cfg(not(unix))]\n",
+            "mod tests {\n",
+            "    #[test] fn non_unix_only() { assert!(true); }\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "#[cfg(unix)]\n",
+            "mod tests {\n",
+            "    #[test] fn unix_only() { assert!(true); }\n",
+            "}\n",
+        );
+        let extracted = split_inline_rust_cfg_test_mod(src).expect("extract both conditional mods");
+        assert_eq!(extracted.modules.len(), 2);
+        let decls: Vec<InlineRustHostModuleDecl> = extracted
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let (_, path_attr) =
+                    inline_rust_candidate_spec("src/calc.rs", i, extracted.modules.len())
+                        .expect("spec");
+                InlineRustHostModuleDecl {
+                    visibility: m.visibility.clone(),
+                    mod_ident: m.mod_ident.clone(),
+                    path_attr,
+                    preserved_attrs: m.preserved_attrs.clone(),
+                }
+            })
+            .collect();
+        let host = build_inline_rust_host_source(src, &decls);
+        assert!(host.contains(
+            "#[cfg(test)]\n#[cfg(not(unix))]\n#[path = \"__assertledger_inline_cand_calc__0.rs\"]\nmod tests;"
+        ));
+        assert!(host.contains(
+            "#[cfg(test)]\n#[cfg(unix)]\n#[path = \"__assertledger_inline_cand_calc__1.rs\"]\nmod tests;"
+        ));
     }
 }
