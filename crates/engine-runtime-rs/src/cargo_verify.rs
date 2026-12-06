@@ -820,9 +820,64 @@ fn parse_panic_header_line(line: &str) -> Option<(&str, &str, usize, usize)> {
     Some((thread_name, file_part, line_num, col_num))
 }
 
+/// Extracts the workspace-relative parent directory of `--manifest-path <path>` or
+/// `--manifest-path=<path>` from `extra_args` (e.g. `core/Cargo.toml` -> `Some("core")`,
+/// `Cargo.toml` -> `None`). Rejects path traversal (`..`) and paths outside `workspace`.
+fn extract_manifest_dir_from_extra_args(extra_args: &[String], workspace: &Path) -> Option<String> {
+    let mut raw_manifest: Option<&str> = None;
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--manifest-path" {
+            if let Some(val) = extra_args.get(i + 1) {
+                raw_manifest = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            raw_manifest = Some(val);
+        }
+        i += 1;
+    }
+    let raw = raw_manifest?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm_raw = raw.replace('\\', "/");
+    let rel_manifest = if Path::new(raw).is_absolute() {
+        let ws_norm = workspace.to_string_lossy().replace('\\', "/");
+        let ws_trimmed = ws_norm.trim_end_matches('/');
+        if cfg!(windows) {
+            let raw_lower = norm_raw.to_ascii_lowercase();
+            let ws_lower = ws_trimmed.to_ascii_lowercase();
+            let prefix = format!("{ws_lower}/");
+            if !raw_lower.starts_with(&prefix) {
+                return None;
+            }
+            norm_raw[prefix.len()..].to_string()
+        } else {
+            let prefix = format!("{ws_trimmed}/");
+            norm_raw.strip_prefix(&prefix)?.to_string()
+        }
+    } else {
+        norm_raw.trim_start_matches("./").to_string()
+    };
+    let (parent, _file) = rel_manifest.rsplit_once('/')?;
+    let parent = parent.trim_matches('/');
+    if parent.is_empty()
+        || parent
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(parent.to_string())
+}
+
 fn find_matching_candidate_source<'a>(
     panic_file: &str,
     cand_sources: &'a [(String, String)],
+    manifest_dir: Option<&str>,
 ) -> Option<&'a str> {
     let norm_panic = panic_file.replace('\\', "/");
     let norm_panic = norm_panic.trim_start_matches("./");
@@ -831,6 +886,26 @@ fn find_matching_candidate_source<'a>(
     } else {
         norm_panic.to_string()
     };
+    let prefixed_panic_cmp = manifest_dir.and_then(|dir| {
+        if Path::new(panic_file).is_absolute() {
+            return None;
+        }
+        let dir_norm = dir.replace('\\', "/");
+        let dir_norm = dir_norm.trim_matches('/');
+        if dir_norm.is_empty() {
+            return None;
+        }
+        let dir_cmp = if cfg!(windows) {
+            dir_norm.to_ascii_lowercase()
+        } else {
+            dir_norm.to_string()
+        };
+        if panic_cmp.starts_with(&format!("{dir_cmp}/")) {
+            None
+        } else {
+            Some(format!("{dir_cmp}/{panic_cmp}"))
+        }
+    });
     cand_sources.iter().find_map(|(cand_path, content)| {
         let norm_cand = cand_path.replace('\\', "/");
         let norm_cand = norm_cand.trim_start_matches("./");
@@ -839,7 +914,7 @@ fn find_matching_candidate_source<'a>(
         } else {
             norm_cand.to_string()
         };
-        if panic_cmp == cand_cmp {
+        if panic_cmp == cand_cmp || prefixed_panic_cmp.as_deref() == Some(cand_cmp.as_str()) {
             Some(content.as_str())
         } else {
             None
@@ -1471,6 +1546,7 @@ fn backtrace_file_matches_panic_file(
     at_file: &str,
     panic_file: &str,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
 ) -> bool {
     let norm = |p: &str| {
         let s = p.replace('\\', "/");
@@ -1486,6 +1562,17 @@ fn backtrace_file_matches_panic_file(
     if at_norm == panic_norm {
         return true;
     }
+    let dir_clean = manifest_dir
+        .map(|d| d.replace('\\', "/"))
+        .map(|d| d.trim_matches('/').to_string())
+        .filter(|d| !d.is_empty());
+    let dir_cmp = dir_clean.as_deref().map(&norm);
+    if let Some(ref d_cmp) = dir_cmp {
+        let manifest_rel = format!("{d_cmp}/{panic_norm}");
+        if at_norm == manifest_rel {
+            return true;
+        }
+    }
     if let Some(ws) = workspace {
         let ws_str = ws.to_string_lossy().replace('\\', "/");
         let ws_trimmed = ws_str.trim_end_matches('/');
@@ -1498,31 +1585,43 @@ fn backtrace_file_matches_panic_file(
         if at_norm == expected_abs {
             return true;
         }
-        // In Cargo workspaces, panic headers report workspace-relative paths (e.g. `z/src/lib.rs`)
-        // while backtrace frames often report paths relative to the executing package root
-        // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
-        // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
+        if let Some(ref d_cmp) = dir_cmp {
+            let expected_manifest_abs = format!("{ws_cmp}/{d_cmp}/{panic_norm}");
+            if at_norm == expected_manifest_abs {
+                return true;
+            }
+        }
+        // In Cargo workspaces (including workspaces located under `--manifest-path <dir>/Cargo.toml`),
+        // panic headers report workspace-relative paths (e.g. `z/src/lib.rs`) while backtrace frames
+        // often report paths relative to the executing package root (e.g. `./src/lib.rs`). Walk
+        // upward from the candidate file to its nearest member `Cargo.toml` within `workspace`
+        // (without following symlinks) and check package-relative match.
         let panic_rel = panic_file.replace('\\', "/");
         let panic_rel = panic_rel.trim_start_matches("./");
-        let full_panic = ws.join(panic_rel);
-        let mut cur = full_panic.parent();
-        while let Some(dir) = cur {
-            if !dir.starts_with(ws) || dir == ws {
-                break;
-            }
-            let manifest = dir.join("Cargo.toml");
-            if std::fs::symlink_metadata(&manifest)
-                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            {
-                if let Ok(pkg_rel) = full_panic.strip_prefix(dir) {
-                    let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
-                    if at_norm == pkg_rel_norm {
-                        return true;
-                    }
+        let mut candidate_full_paths = vec![ws.join(panic_rel)];
+        if let Some(ref d_raw) = dir_clean {
+            candidate_full_paths.push(ws.join(d_raw).join(panic_rel));
+        }
+        for full_panic in candidate_full_paths {
+            let mut cur = full_panic.parent();
+            while let Some(dir) = cur {
+                if !dir.starts_with(ws) || dir == ws {
+                    break;
                 }
-                break;
+                let manifest = dir.join("Cargo.toml");
+                if std::fs::symlink_metadata(&manifest)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                {
+                    if let Ok(pkg_rel) = full_panic.strip_prefix(dir) {
+                        let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
+                        if at_norm == pkg_rel_norm {
+                            return true;
+                        }
+                    }
+                    break;
+                }
+                cur = dir.parent();
             }
-            cur = dir.parent();
         }
     }
     false
@@ -1542,6 +1641,7 @@ fn verify_rust_panic_backtrace(
     line_num: usize,
     macro_kind: RustAssertionMacroKind,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
 ) -> bool {
     let after_header = &lines[header_idx + 1..];
     let bt_indices: Vec<usize> = after_header
@@ -1591,7 +1691,7 @@ fn verify_rust_panic_backtrace(
             return false;
         };
         return at_line == line_num
-            && backtrace_file_matches_panic_file(at_file, panic_file, workspace);
+            && backtrace_file_matches_panic_file(at_file, panic_file, workspace, manifest_dir);
     }
     false
 }
@@ -1602,6 +1702,7 @@ fn is_rust_assertion_failure_block(
     cand_sources: &[(String, String)],
     macro_shadowed: bool,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
 ) -> bool {
     if macro_shadowed {
         return false;
@@ -1620,14 +1721,21 @@ fn is_rust_assertion_failure_block(
         return false;
     }
     let (header_idx, panic_file, line_num, col_num) = matching_headers[0];
-    let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources) else {
+    let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources, manifest_dir)
+    else {
         return false;
     };
     let Some(macro_kind) = source_site_assertion_macro_kind(cand_source, line_num, col_num) else {
         return false;
     };
     if !verify_rust_panic_backtrace(
-        &lines, header_idx, panic_file, line_num, macro_kind, workspace,
+        &lines,
+        header_idx,
+        panic_file,
+        line_num,
+        macro_kind,
+        workspace,
+        manifest_dir,
     ) {
         return false;
     }
@@ -1921,10 +2029,17 @@ fn discover_baseline_targets_and_tests(
     workspace: &Path,
     base_tests: &[String],
     cand_rel_paths: &HashSet<String>,
+    manifest_dir: Option<&str>,
 ) -> (Vec<CargoTargetKind>, HashSet<(CargoTargetKind, String)>) {
     let mut targets: Vec<CargoTargetKind> = Vec::new();
     let mut base_pairs: HashSet<(CargoTargetKind, String)> = HashSet::new();
-    let mut stack = vec![workspace.to_path_buf()];
+    let scan_root = manifest_dir
+        .map(|d| workspace.join(d))
+        .filter(|p| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        })
+        .unwrap_or_else(|| workspace.to_path_buf());
+    let mut stack = vec![scan_root];
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -2043,6 +2158,7 @@ pub async fn execute_cargo_test_observation(
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
+    let manifest_dir = extract_manifest_dir_from_extra_args(cfg.extra_args, &canonical_workspace);
 
     #[derive(Default)]
     struct CandidateTargetGroup {
@@ -2071,7 +2187,12 @@ pub async fn execute_cargo_test_observation(
         }
     }
     let (discovered_base_targets, baseline_target_tests) = if has_candidate {
-        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
+        discover_baseline_targets_and_tests(
+            &canonical_workspace,
+            cfg.base_tests,
+            &cand_rel_set,
+            manifest_dir.as_deref(),
+        )
     } else {
         (Vec::new(), HashSet::new())
     };
@@ -2485,6 +2606,7 @@ pub async fn execute_cargo_test_observation(
                             &target_sources,
                             macro_shadowed,
                             Some(&canonical_workspace),
+                            manifest_dir.as_deref(),
                         )
                     {
                         candidate_owned_failures += 1;
@@ -2685,6 +2807,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
         assert!(is_rust_assertion_failure_block(
             "x",
@@ -2699,6 +2822,7 @@ mod nested {
             ),
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2718,6 +2842,7 @@ mod nested {
             ),
             &cands,
             false,
+            None,
             None,
         ));
         assert!(source_shadows_rust_assertion_macro_scoped(
@@ -2758,6 +2883,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
 
         // 1c. Genuine `assert!(cond, "custom message")` at line 3 col 5 -> MUST return true!
@@ -2774,6 +2900,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
 
         // 1d. Embedded fake header INSIDE a panic payload pointing at line 3 col 5 (`assert!`) -> MUST return false!
@@ -2782,6 +2909,7 @@ mod nested {
             "thread 'embedded_spoof' panicked at tests/regression.rs:4:5:\nfake\nthread 'embedded_spoof' panicked at tests/regression.rs:3:5:\nassertion failed: forged\n",
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2804,11 +2932,73 @@ mod nested {
             "./src/lib.rs",
             "z/src/lib.rs",
             Some(&cargo_ws),
+            None,
         ));
         assert!(!backtrace_file_matches_panic_file(
             "./src/other.rs",
             "z/src/lib.rs",
             Some(&cargo_ws),
+            None,
+        ));
+        // `--manifest-path core/Cargo.toml` subdirectory attribution: libtest reports `src\...`
+        // relative to `core/` while candidate path is `core/src/...` and Windows backtraces emit
+        // `<ws>\core\src\...`!
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path".to_string(), "core/Cargo.toml".to_string()],
+                &cargo_ws,
+            ),
+            Some("core".to_string())
+        );
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path=crates\\core\\Cargo.toml".to_string()],
+                &cargo_ws,
+            ),
+            Some("crates/core".to_string())
+        );
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path=Cargo.toml".to_string()],
+                &cargo_ws
+            ),
+            None
+        );
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path=../escape/Cargo.toml".to_string()],
+                &cargo_ws,
+            ),
+            None
+        );
+        let subdir_cands = vec![(
+            "core/src/__assertledger_inline_cand_avatar.rs".to_string(),
+            "\n\n    assert_eq!(1, 2);\n".to_string(),
+        )];
+        let abs_subdir_bt = format!(
+            "{}\\core\\src\\__assertledger_inline_cand_avatar.rs",
+            cargo_ws.to_string_lossy()
+        );
+        assert!(is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            &format!(
+                "thread 'avatar::cand::check' panicked at src\\__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: core::avatar::cand::check\n             at {abs_subdir_bt}:3\n"
+            ),
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Without `manifest_dir`, `src/...` MUST STILL NOT spuriously match `core/src/...`!
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            &format!(
+                "thread 'avatar::cand::check' panicked at src\\__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: core::avatar::cand::check\n             at {abs_subdir_bt}:3\n"
+            ),
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            None,
         ));
         let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
@@ -2881,6 +3071,7 @@ mod nested {
             &cands,
             true,
             None,
+            None,
         ));
 
         // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
@@ -2889,6 +3080,7 @@ mod nested {
             "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:4:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2899,6 +3091,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
 
         // 4. Assertion inside production code (src/lib.rs), NOT in candidate file -> false!
@@ -2907,6 +3100,7 @@ mod nested {
             "thread 'x' panicked at src/lib.rs:3:5:\nassertion failed: internal_invariant\n",
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2917,12 +3111,14 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
         assert!(!is_rust_assertion_failure_block(
             "x",
             "thread 'x' panicked at tests/regression.rs:4:5:\nindex out of bounds: the len is 1 but the index is 2\n",
             &cands,
             false,
+            None,
             None,
         ));
     }
@@ -2965,6 +3161,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
             )],
             false,
+            None,
             None,
         ));
 
@@ -3018,6 +3215,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
             )],
             false,
+            None,
             None,
         ));
     }
@@ -3121,8 +3319,12 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         )
         .expect("write regression.rs");
         let cand_set: HashSet<String> = ["tests/regression.rs".to_string()].into_iter().collect();
-        let (base_targets, base_pairs) =
-            discover_baseline_targets_and_tests(&bin_only_dir, &["smoke".to_string()], &cand_set);
+        let (base_targets, base_pairs) = discover_baseline_targets_and_tests(
+            &bin_only_dir,
+            &["smoke".to_string()],
+            &cand_set,
+            None,
+        );
         assert_eq!(
             base_targets,
             vec![CargoTargetKind::Integration("base".to_string())]
@@ -3171,7 +3373,193 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             &decoy_cands,
             false,
             None,
+            None,
         ));
+    }
+
+    #[tokio::test]
+    async fn live_cargo_test_subdir_manifest_path_attributes_inline_candidate_assertions() {
+        use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
+        use core_rs::evidence::replay_evidence_manifest;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-subdir-manifest-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("core/src")).expect("create core/src");
+        std::fs::write(
+            dir.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write core/Cargo.toml");
+        std::fs::write(dir.join("core/src/lib.rs"), "pub mod avatar;\n").expect("write lib.rs");
+        std::fs::write(
+            dir.join("core/src/avatar.rs"),
+            concat!(
+                "pub fn sanitize_size(px: i32) -> i32 { if px < 16 { 16 } else { px } }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    #[test]\n",
+                "    fn keeps_valid_size() { assert_eq!(sanitize_size(64), 64); }\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "#[path = \"__assertledger_inline_cand_avatar.rs\"]\n",
+                "mod __assertledger_inline_cand_avatar;\n",
+            ),
+        )
+        .expect("write avatar.rs");
+        // Placeholder inline candidate file in the base repo (overlaid with real candidate test during campaign).
+        std::fs::write(
+            dir.join("core/src/__assertledger_inline_cand_avatar.rs"),
+            "",
+        )
+        .expect("write placeholder inline cand");
+
+        let allowlist = vec![
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ];
+
+        let request = json!({
+            "schemaVersion": "6.0.0",
+            "repository": { "root": dir.to_string_lossy() },
+            "adapter": {
+                "kind": "cargo-test",
+                "executable": "cargo",
+                "baseTests": ["keeps_valid_size"],
+                "extraArgs": ["--manifest-path", "core/Cargo.toml"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": allowlist
+            },
+            "budgets": {
+                "maximumCandidates": 2,
+                "maximumWorlds": 3,
+                "maximumExecutions": 20,
+                "maximumRepositoryFiles": 100,
+                "maximumRepositoryBytes": 1_048_576,
+                "maximumWorldOverlayBytes": 65_536,
+                "maximumCandidateBytes": 65_536,
+                "maximumTotalCandidateBytes": 262_144,
+                "timeoutMsPerExecution": 60_000,
+                "maximumOutputBytes": 262_144
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 1,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                {
+                    "id": "ref",
+                    "kind": "REFERENCE",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": "fixed",
+                    "files": []
+                },
+                {
+                    "id": "bug",
+                    "kind": "TARGET",
+                    "required": true,
+                    "weight": 100,
+                    "provenance": "buggy",
+                    "files": [{
+                        "path": "core/src/avatar.rs",
+                        "content": concat!(
+                            "pub fn sanitize_size(px: i32) -> i32 { px }\n",
+                            "#[cfg(test)]\n",
+                            "mod tests {\n",
+                            "    use super::*;\n",
+                            "    #[test]\n",
+                            "    fn keeps_valid_size() { assert_eq!(sanitize_size(64), 64); }\n",
+                            "}\n",
+                            "#[cfg(test)]\n",
+                            "#[path = \"__assertledger_inline_cand_avatar.rs\"]\n",
+                            "mod __assertledger_inline_cand_avatar;\n",
+                        )
+                    }]
+                },
+                {
+                    "id": "neu",
+                    "kind": "NEUTRAL",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": "neutral",
+                    "files": [{
+                        "path": "core/src/avatar.rs",
+                        "content": concat!(
+                            "pub fn sanitize_size(px: i32) -> i32 { px.max(16) }\n",
+                            "#[cfg(test)]\n",
+                            "mod tests {\n",
+                            "    use super::*;\n",
+                            "    #[test]\n",
+                            "    fn keeps_valid_size() { assert_eq!(sanitize_size(64), 64); }\n",
+                            "}\n",
+                            "#[cfg(test)]\n",
+                            "#[path = \"__assertledger_inline_cand_avatar.rs\"]\n",
+                            "mod __assertledger_inline_cand_avatar;\n",
+                        )
+                    }]
+                }
+            ],
+            "candidates": [
+                {
+                    "id": "inline-subdir-regression",
+                    "files": [{
+                        "path": "core/src/__assertledger_inline_cand_avatar.rs",
+                        "content": concat!(
+                            "use super::sanitize_size;\n",
+                            "#[test]\n",
+                            "fn clamps_undersized_avatar_to_min() {\n",
+                            "    assert_eq!(sanitize_size(4), 16);\n",
+                            "}\n",
+                        )
+                    }]
+                }
+            ],
+            "candidateRoots": ["core/src/__assertledger_inline_cand_avatar.rs"]
+        });
+
+        let (manifest, diags) =
+            verify_campaign_with_diagnostics(request, &VerifyCampaignOptions::default())
+                .await
+                .expect("subdir cargo-test campaign should run");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            manifest["decision"]["status"], "VERIFIED",
+            "expected VERIFIED for --manifest-path core/Cargo.toml inline candidate; diags={diags:?}; manifest={manifest}"
+        );
+        let obs = manifest["observations"].as_array().expect("observations");
+        let bug_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "inline-subdir-regression" && o["worldId"] == "bug")
+            .expect("bug observation");
+        assert_eq!(bug_obs["outcome"], "ASSERTION_FAILURE");
+        assert_eq!(bug_obs["attributed"], true);
+
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(
+            replayed.valid,
+            "subdir cargo-test manifest must replay cleanly: {replayed:?}"
+        );
     }
 
     #[tokio::test]

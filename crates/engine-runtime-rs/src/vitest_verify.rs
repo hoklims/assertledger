@@ -1227,6 +1227,9 @@ fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
 
 const ALLOWED_VI_SAFE_METHODS: &[&str] = &[
     "fn",
+    "mocked",
+    "isFakeTimers",
+    "isMockFunction",
     "useFakeTimers",
     "useRealTimers",
     "advanceTimersByTime",
@@ -1245,15 +1248,723 @@ const ALLOWED_VI_SAFE_METHODS: &[&str] = &[
     "clearAllMocks",
     "resetAllMocks",
     "restoreAllMocks",
+    "unstubAllGlobals",
+    "unstubAllEnvs",
+    "stubEnv",
     "waitFor",
     "waitUntil",
 ];
 
+fn is_protected_js_global_stub_target(name: &str) -> bool {
+    is_protected_js_binding_name(name)
+        || matches!(
+            name,
+            "vi" | "process"
+                | "globalThis"
+                | "global"
+                | "window"
+                | "self"
+                | "frames"
+                | "top"
+                | "parent"
+                | "AssertionError"
+                | "ChaiAssertionError"
+                | "TypeError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "URIError"
+                | "EvalError"
+                | "AggregateError"
+                | "Proxy"
+                | "Symbol"
+                | "String"
+                | "Array"
+                | "Promise"
+                | "eval"
+                | "module"
+                | "exports"
+        )
+}
+
+fn vi_call_result_is_unescaped_statement(
+    tokens: &[JsTok],
+    vi_root_idx: usize,
+    paren_idx: usize,
+) -> bool {
+    if vi_root_idx > 0 {
+        let prev = tokens.get(vi_root_idx - 1);
+        if matches!(
+            prev,
+            Some(JsTok::Punct('=' | '(' | ',' | ':' | '[' | '?' | '&' | '|'))
+        ) || matches!(
+            prev,
+            Some(JsTok::Ident(kw))
+                if matches!(kw.as_str(), "return" | "throw" | "yield" | "await" | "export" | "default")
+        ) {
+            return false;
+        }
+    }
+    let Some(close_paren) = find_matching_paren(tokens, paren_idx) else {
+        return false;
+    };
+    !matches!(
+        tokens.get(close_paren + 1),
+        Some(JsTok::Punct('[' | '.' | '?' | '('))
+    )
+}
+
+/// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
+/// `unmock`, `doUnmock`, `spyOn`) so ordinary workspace mocks such as `vi.stubGlobal('fetch', ...)`,
+/// `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, and `vi.spyOn(window, 'matchMedia')`
+/// are permitted while any attempt to stub/mock/spy assertion APIs, error constructors, loaders,
+/// computed/escaped names, or escape the returned `vi` receiver remains fail-closed.
+///
+/// Returns `Some(opt_safe_global_target_idx)` when the call is safe, where the inner `Option<usize>`
+/// carries the token index of a validated bare global target in `vi.spyOn(window, '<safe-prop>')`.
+fn is_safe_vi_helper_call(
+    tokens: &[JsTok],
+    vi_root_idx: Option<usize>,
+    method: &str,
+    paren_idx: usize,
+) -> Option<Option<usize>> {
+    if !tok_is_punct(tokens.get(paren_idx), '(') {
+        return None;
+    }
+    match method {
+        "stubGlobal" => {
+            if let Some(root_idx) = vi_root_idx
+                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
+            {
+                return None;
+            }
+            match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
+                (Some(JsTok::Str(name)), Some(JsTok::Punct(',' | ')')))
+                    if !is_protected_js_global_stub_target(name) =>
+                {
+                    Some(None)
+                }
+                _ => None,
+            }
+        }
+        "mock" | "doMock" | "unmock" | "doUnmock" => {
+            if let Some(root_idx) = vi_root_idx
+                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
+            {
+                return None;
+            }
+            match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
+                (Some(JsTok::Str(spec)), Some(JsTok::Punct(',' | ')')))
+                    if !TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                        && !is_assertion_module_subpath_or_query(spec)
+                        && !is_dangerous_js_loader_module(spec) =>
+                {
+                    Some(None)
+                }
+                _ => None,
+            }
+        }
+        "spyOn" => {
+            let target_idx = paren_idx + 1;
+            let Some(JsTok::Ident(root)) = tokens.get(target_idx) else {
+                return None;
+            };
+            if is_protected_js_binding_name(root) || root == "vi" || root == "process" {
+                return None;
+            }
+            let mut cur = target_idx + 1;
+            let mut has_member = false;
+            while tok_is_punct(tokens.get(cur), '.') {
+                let Some(JsTok::Ident(prop)) = tokens.get(cur + 1) else {
+                    return None;
+                };
+                if is_protected_js_global_stub_target(prop) {
+                    return None;
+                }
+                has_member = true;
+                cur += 2;
+            }
+            if !tok_is_punct(tokens.get(cur), ',') {
+                return None;
+            }
+            match (tokens.get(cur + 1), tokens.get(cur + 2)) {
+                (Some(JsTok::Str(prop)), Some(JsTok::Punct(',' | ')')))
+                    if !is_protected_js_global_stub_target(prop) =>
+                {
+                    let bare_global_idx = (!has_member
+                        && tok_is_global_object(tokens.get(target_idx)))
+                    .then_some(target_idx);
+                    Some(bare_global_idx)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_shadowable_dom_global_name(name: &str) -> bool {
+    matches!(name, "window" | "self")
+}
+
+/// Checks whether a token slice (an initializer RHS, iterable expression, or default parameter
+/// value) references any unshadowed global object or bare `this` that could alias `globalThis`.
+fn expr_tokens_reference_unshadowed_global(
+    tokens: &[JsTok],
+    start: usize,
+    end: usize,
+    scopes: &[HashSet<String>],
+) -> bool {
+    let is_shadowed = |name: &str| scopes.iter().any(|s| s.contains(name));
+    let mut k = start;
+    while k < end {
+        if let Some(JsTok::Ident(name)) = tokens.get(k)
+            && !tok_is_punct(tokens.get(k.saturating_sub(1)), '.')
+        {
+            let is_prop_key = k > start
+                && (tok_is_punct(tokens.get(k - 1), '{') || tok_is_punct(tokens.get(k - 1), ','))
+                && tok_is_punct(tokens.get(k + 1), ':');
+            if !is_prop_key {
+                if matches!(
+                    name.as_str(),
+                    "globalThis" | "global" | "frames" | "top" | "parent"
+                ) {
+                    return true;
+                }
+                if is_shadowable_dom_global_name(name) && !is_shadowed(name) {
+                    return true;
+                }
+                if name == "this"
+                    && !tok_is_punct(tokens.get(k + 1), '.')
+                    && !(tok_is_punct(tokens.get(k + 1), '?')
+                        && tok_is_punct(tokens.get(k + 2), '.'))
+                {
+                    return true;
+                }
+            }
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Finds the matching `)` for `(` at `open_paren`, or `None` if unbalanced.
+fn find_matching_paren(tokens: &[JsTok], open_paren: usize) -> Option<usize> {
+    if !tok_is_punct(tokens.get(open_paren), '(') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut j = open_paren + 1;
+    while j < tokens.len() {
+        match tokens[j] {
+            JsTok::Punct('(') => depth += 1,
+            JsTok::Punct(')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Inspects what follows a closing `)` of a candidate parameter list, skipping an optional
+/// TypeScript return type annotation (`: ReturnType`). Returns:
+/// - `Some((true, arrow_gt_idx))` for an arrow function `(...) [: T] =>`
+/// - `Some((false, brace_idx))` for a function/method/catch block `(...) [: T] {`
+/// - `None` if this `(...)` is an ordinary call/grouping expression.
+fn classify_param_list_continuation(
+    tokens: &[JsTok],
+    open_paren: usize,
+    close_paren: usize,
+) -> Option<(bool, usize)> {
+    // Never treat `if (...) {`, `while (...) {`, `for (...) {`, `switch (...) {`, `with (...) {`
+    // as parameter lists.
+    if open_paren > 0
+        && matches!(
+            tokens.get(open_paren - 1),
+            Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "if" | "while" | "for" | "switch" | "with")
+        )
+    {
+        return None;
+    }
+    let next = close_paren + 1;
+    if tok_is_punct(tokens.get(next), '=') && tok_is_punct(tokens.get(next + 1), '>') {
+        return Some((true, next + 1));
+    }
+    if tok_is_punct(tokens.get(next), '{') {
+        return Some((false, next));
+    }
+    // Optional TypeScript return type `: ReturnType` before `=>` or `{`.
+    if tok_is_punct(tokens.get(next), ':') {
+        let mut j = next + 1;
+        let mut angle = 0usize;
+        let mut paren = 0usize;
+        let mut bracket = 0usize;
+        let mut brace = 0usize;
+        while j < tokens.len() {
+            match &tokens[j] {
+                JsTok::Punct('<') => angle += 1,
+                JsTok::Punct('>') if angle > 0 => angle -= 1,
+                JsTok::Punct('(') => paren += 1,
+                JsTok::Punct(')') => paren = paren.saturating_sub(1),
+                JsTok::Punct('[') => bracket += 1,
+                JsTok::Punct(']') => bracket = bracket.saturating_sub(1),
+                JsTok::Punct('{') if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                    // Distinguish `{ ... }` return type literal (followed by `=>` or `{`) from function body `{`
+                    // Look ahead to matching `}`: if followed by `=>` or `{`, this was a return type object!
+                    let mut bd = 1usize;
+                    let mut m = j + 1;
+                    while m < tokens.len() && bd > 0 {
+                        match tokens[m] {
+                            JsTok::Punct('{') => bd += 1,
+                            JsTok::Punct('}') => bd -= 1,
+                            _ => {}
+                        }
+                        m += 1;
+                    }
+                    if bd == 0
+                        && ((tok_is_punct(tokens.get(m), '=')
+                            && tok_is_punct(tokens.get(m + 1), '>'))
+                            || tok_is_punct(tokens.get(m), '{'))
+                    {
+                        j = m;
+                        continue;
+                    }
+                    return Some((false, j));
+                }
+                JsTok::Punct('{') => brace += 1,
+                JsTok::Punct('}') => brace = brace.saturating_sub(1),
+                JsTok::Punct('=')
+                    if angle == 0
+                        && paren == 0
+                        && bracket == 0
+                        && brace == 0
+                        && tok_is_punct(tokens.get(j + 1), '>') =>
+                {
+                    return Some((true, j + 1));
+                }
+                JsTok::Punct(';') if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                    return None;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Extracts lexically bound `"window"` / `"self"` identifiers from a binding pattern slice
+/// (parameter list or `const`/`let`/`var` LHS) along with their token indices, verifying that
+/// no default initializer inside the pattern references an unshadowed global object.
+fn extract_safe_shadowable_bindings(
+    tokens: &[JsTok],
+    start: usize,
+    end: usize,
+    scopes: &[HashSet<String>],
+) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut k = start;
+    let mut destructure_depth = 0usize;
+    let mut nested_depth = 0usize;
+    let mut in_type_ann = false;
+    let mut default_start: Option<usize> = None;
+    let mut pending_for_item: Vec<(usize, String)> = Vec::new();
+
+    let flush_item = |out: &mut Vec<(usize, String)>,
+                      pending: &mut Vec<(usize, String)>,
+                      def_start: &mut Option<usize>,
+                      item_end: usize| {
+        let safe = match *def_start {
+            Some(ds) => !expr_tokens_reference_unshadowed_global(tokens, ds, item_end, scopes),
+            None => true,
+        };
+        if safe {
+            out.append(pending);
+        } else {
+            pending.clear();
+        }
+        *def_start = None;
+    };
+
+    while k < end {
+        match &tokens[k] {
+            JsTok::Punct('(') => nested_depth += 1,
+            JsTok::Punct(')') => nested_depth = nested_depth.saturating_sub(1),
+            JsTok::Punct('<') if in_type_ann => nested_depth += 1,
+            JsTok::Punct('>') if in_type_ann && nested_depth > 0 => nested_depth -= 1,
+            JsTok::Punct('{') | JsTok::Punct('[') => {
+                if in_type_ann || default_start.is_some() {
+                    nested_depth += 1;
+                } else {
+                    destructure_depth += 1;
+                }
+            }
+            JsTok::Punct('}') | JsTok::Punct(']') => {
+                if (in_type_ann || default_start.is_some()) && nested_depth > 0 {
+                    nested_depth -= 1;
+                } else {
+                    destructure_depth = destructure_depth.saturating_sub(1);
+                }
+            }
+            JsTok::Punct(':') if nested_depth == 0 && default_start.is_none() => {
+                if destructure_depth == 0 {
+                    in_type_ann = true;
+                }
+            }
+            JsTok::Punct('=')
+                if nested_depth == 0
+                    && !tok_is_punct(tokens.get(k + 1), '=')
+                    && !tok_is_punct(tokens.get(k + 1), '>') =>
+            {
+                in_type_ann = false;
+                if default_start.is_none() {
+                    default_start = Some(k + 1);
+                }
+            }
+            JsTok::Punct(',') if nested_depth == 0 && destructure_depth == 0 => {
+                flush_item(&mut out, &mut pending_for_item, &mut default_start, k);
+                in_type_ann = false;
+            }
+            JsTok::Ident(name)
+                if !in_type_ann
+                    && default_start.is_none()
+                    && nested_depth == 0
+                    && is_shadowable_dom_global_name(name) =>
+            {
+                // Ignore object destructuring property key (`{ window: localWin }`);
+                // bind `{ window }`, `{ a: window }`, `(window: DayWindow)`, `(a, window = x)`.
+                let is_destructure_key =
+                    destructure_depth > 0 && tok_is_punct(tokens.get(k + 1), ':');
+                let is_call_or_member =
+                    tok_is_punct(tokens.get(k + 1), '(') || tok_is_punct(tokens.get(k + 1), '.');
+                if !is_destructure_key && !is_call_or_member {
+                    pending_for_item.push((k, name.clone()));
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    flush_item(&mut out, &mut pending_for_item, &mut default_start, end);
+    out
+}
+
+/// Collects token indices of `window` / `self` that are strictly lexically shadowed by a local
+/// parameter or variable binding (never initialized from an unshadowed global object or bare `this`).
+/// Scoped to the declaring function/arrow/block so a parameter `function f(window) {}` NEVER
+/// relaxes top-level `const g = window;` outside `f`.
+fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<usize> {
+    struct ConciseArrowFrame {
+        paren_depth: usize,
+        bracket_depth: usize,
+        brace_depth: usize,
+    }
+
+    // Fail closed for `window` or `self` if the file ever reassigns it to a global/DOM-window
+    // alias (e.g. `let window = getRange(); window = frames; const g = window;`).
+    let mut poisoned_names: HashSet<&str> = HashSet::new();
+    for i in 0..tokens.len() {
+        if let Some(JsTok::Ident(name)) = tokens.get(i)
+            && is_shadowable_dom_global_name(name)
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && is_js_assignment_op_at(tokens, i + 1)
+            && !(i > 0
+                && matches!(
+                    tokens.get(i - 1),
+                    Some(JsTok::Ident(kw)) if kw == "const" || kw == "let" || kw == "var"
+                ))
+        {
+            let rhs_start = if tok_is_punct(tokens.get(i + 1), '=') {
+                i + 2
+            } else {
+                i + 4
+            };
+            let mut rhs_end = rhs_start;
+            let mut rd = 0usize;
+            while rhs_end < tokens.len() {
+                match &tokens[rhs_end] {
+                    JsTok::Punct('(') | JsTok::Punct('[') | JsTok::Punct('{') => rd += 1,
+                    JsTok::Punct(')') | JsTok::Punct(']') | JsTok::Punct('}') => {
+                        if rd == 0 {
+                            break;
+                        }
+                        rd -= 1;
+                    }
+                    JsTok::Punct(';') | JsTok::Punct(',') if rd == 0 => break,
+                    _ => {}
+                }
+                rhs_end += 1;
+            }
+            if expr_tokens_reference_unshadowed_global(tokens, rhs_start, rhs_end, &[]) {
+                poisoned_names.insert(if name == "window" { "window" } else { "self" });
+            }
+        }
+    }
+
+    let mut shadowed_indices: HashSet<usize> = HashSet::new();
+    let mut scopes: Vec<HashSet<String>> = vec![HashSet::new()];
+    let mut concise_frames: Vec<Option<ConciseArrowFrame>> = vec![None];
+    // Maps the `{` or arrow `>` token index where pending parameter bindings activate.
+    let mut pending_at_brace: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut pending_at_arrow_gt: HashMap<usize, Vec<String>> = HashMap::new();
+    // Maps a variable declaration's `=`/`of`/`in` boundary to the bindings that become active
+    // AFTER its initializer expression ends (preventing `const window = window` self-shadowing).
+    let mut pending_var_bindings: Vec<(usize, Vec<String>)> = Vec::new();
+
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    for i in 0..tokens.len() {
+        // Activate any variable bindings whose initializer finished at or before `i`.
+        let mut remaining_pending = Vec::new();
+        for (activate_at, names) in pending_var_bindings.drain(..) {
+            if i >= activate_at {
+                if let Some(top) = scopes.last_mut() {
+                    for n in names {
+                        top.insert(n);
+                    }
+                }
+            } else {
+                remaining_pending.push((activate_at, names));
+            }
+        }
+        pending_var_bindings = remaining_pending;
+
+        // Pop any concise-arrow expression scopes that terminate at `i`.
+        while let Some(Some(frame)) = concise_frames.last() {
+            let at_start_depth = paren_depth == frame.paren_depth
+                && bracket_depth == frame.bracket_depth
+                && brace_depth == frame.brace_depth;
+            let is_term =
+                at_start_depth && matches!(tokens[i], JsTok::Punct(',' | ';' | ')' | ']' | '}'));
+            if is_term {
+                scopes.pop();
+                concise_frames.pop();
+            } else {
+                break;
+            }
+        }
+
+        // Record lexically shadowed uses of `window` / `self`.
+        if let JsTok::Ident(name) = &tokens[i]
+            && is_shadowable_dom_global_name(name)
+            && !poisoned_names.contains(name.as_str())
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && scopes.iter().any(|s| s.contains(name.as_str()))
+        {
+            shadowed_indices.insert(i);
+        }
+
+        // Single-parameter arrow: `window => ...` or `self => ...`
+        if let JsTok::Ident(name) = &tokens[i]
+            && is_shadowable_dom_global_name(name)
+            && !poisoned_names.contains(name.as_str())
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && tok_is_punct(tokens.get(i + 1), '=')
+            && tok_is_punct(tokens.get(i + 2), '>')
+        {
+            shadowed_indices.insert(i);
+            pending_at_arrow_gt
+                .entry(i + 2)
+                .or_default()
+                .push(name.clone());
+        }
+
+        // Parenthesized parameter list: `(window: DayWindow) => ...`, `function f(window) { ... }`,
+        // `method(window: DayWindow): Ret { ... }`, `catch (window) { ... }`
+        if tok_is_punct(tokens.get(i), '(')
+            && let Some(close_p) = find_matching_paren(tokens, i)
+            && let Some((is_arrow, target_idx)) =
+                classify_param_list_continuation(tokens, i, close_p)
+        {
+            let bindings: Vec<(usize, String)> =
+                extract_safe_shadowable_bindings(tokens, i + 1, close_p, &scopes)
+                    .into_iter()
+                    .filter(|(_, n)| !poisoned_names.contains(n.as_str()))
+                    .collect();
+            if !bindings.is_empty() {
+                let mut names = Vec::new();
+                for (pk, name) in bindings {
+                    shadowed_indices.insert(pk);
+                    names.push(name);
+                }
+                if is_arrow {
+                    pending_at_arrow_gt
+                        .entry(target_idx)
+                        .or_default()
+                        .extend(names);
+                } else {
+                    pending_at_brace
+                        .entry(target_idx)
+                        .or_default()
+                        .extend(names);
+                }
+            }
+        }
+
+        // Variable declarations: `const`/`let`/`var <pattern> = <rhs>` and `for (const window of/in <iter>)`
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(kw)) if kw == "const" || kw == "let" || kw == "var"
+        ) {
+            let mut j = i + 1;
+            let mut d = 0usize;
+            let mut sep_idx = None;
+            let mut is_for_iter = false;
+            while j < tokens.len() {
+                match &tokens[j] {
+                    JsTok::Punct('{') | JsTok::Punct('[') | JsTok::Punct('(') => d += 1,
+                    JsTok::Punct('}') | JsTok::Punct(']') | JsTok::Punct(')') => {
+                        if d == 0 {
+                            break;
+                        }
+                        d -= 1;
+                    }
+                    JsTok::Punct('=')
+                        if d == 0
+                            && !tok_is_punct(tokens.get(j + 1), '=')
+                            && !tok_is_punct(tokens.get(j + 1), '>') =>
+                    {
+                        sep_idx = Some(j);
+                        break;
+                    }
+                    JsTok::Ident(kw) if d == 0 && (kw == "of" || kw == "in") => {
+                        sep_idx = Some(j);
+                        is_for_iter = true;
+                        break;
+                    }
+                    JsTok::Punct(';') if d == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(sep) = sep_idx {
+                let bindings: Vec<(usize, String)> =
+                    extract_safe_shadowable_bindings(tokens, i + 1, sep, &scopes)
+                        .into_iter()
+                        .filter(|(_, n)| !poisoned_names.contains(n.as_str()))
+                        .collect();
+                if !bindings.is_empty() {
+                    // Find the end of the RHS / iterable expression at depth 0.
+                    let mut rhs_end = sep + 1;
+                    let mut rd = 0usize;
+                    while rhs_end < tokens.len() {
+                        match &tokens[rhs_end] {
+                            JsTok::Punct('(') | JsTok::Punct('[') | JsTok::Punct('{') => rd += 1,
+                            JsTok::Punct(')') | JsTok::Punct(']') | JsTok::Punct('}') => {
+                                if rd == 0 {
+                                    break;
+                                }
+                                rd -= 1;
+                            }
+                            JsTok::Punct(';') | JsTok::Punct(',') if rd == 0 => break,
+                            _ => {}
+                        }
+                        rhs_end += 1;
+                    }
+                    if !expr_tokens_reference_unshadowed_global(tokens, sep + 1, rhs_end, &scopes) {
+                        let mut names = Vec::new();
+                        for (pk, name) in bindings {
+                            shadowed_indices.insert(pk);
+                            names.push(name);
+                        }
+                        if is_for_iter {
+                            // `for (const window of xs) { ... }` -> bind inside loop `{` if present
+                            if tok_is_punct(tokens.get(rhs_end), ')')
+                                && tok_is_punct(tokens.get(rhs_end + 1), '{')
+                            {
+                                pending_at_brace
+                                    .entry(rhs_end + 1)
+                                    .or_default()
+                                    .extend(names);
+                            } else {
+                                pending_var_bindings.push((rhs_end + 1, names));
+                            }
+                        } else {
+                            pending_var_bindings.push((rhs_end, names));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Scope transitions on `{`, `}`, `>`, `(`, `)`, `[`, `]`
+        match tokens[i] {
+            JsTok::Punct('(') => paren_depth += 1,
+            JsTok::Punct(')') => paren_depth = paren_depth.saturating_sub(1),
+            JsTok::Punct('[') => bracket_depth += 1,
+            JsTok::Punct(']') => bracket_depth = bracket_depth.saturating_sub(1),
+            JsTok::Punct('{') => {
+                brace_depth += 1;
+                let mut new_scope = HashSet::new();
+                if let Some(names) = pending_at_brace.remove(&i) {
+                    for n in names {
+                        new_scope.insert(n);
+                    }
+                }
+                scopes.push(new_scope);
+                concise_frames.push(None);
+            }
+            JsTok::Punct('}') => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if scopes.len() > 1 {
+                    scopes.pop();
+                    concise_frames.pop();
+                }
+            }
+            JsTok::Punct('>') if i > 0 && tok_is_punct(tokens.get(i - 1), '=') => {
+                if let Some(names) = pending_at_arrow_gt.remove(&i) {
+                    if tok_is_punct(tokens.get(i + 1), '{') {
+                        pending_at_brace.entry(i + 1).or_default().extend(names);
+                    } else {
+                        let mut new_scope = HashSet::new();
+                        for n in names {
+                            new_scope.insert(n);
+                        }
+                        scopes.push(new_scope);
+                        concise_frames.push(Some(ConciseArrowFrame {
+                            paren_depth,
+                            bracket_depth,
+                            brace_depth,
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    shadowed_indices
+}
+
+fn is_obj_or_type_property_key(tokens: &[JsTok], idx: usize) -> bool {
+    let followed_by_colon = tok_is_punct(tokens.get(idx + 1), ':')
+        || (tok_is_punct(tokens.get(idx + 1), '?') && tok_is_punct(tokens.get(idx + 2), ':'));
+    if !followed_by_colon || idx == 0 {
+        return false;
+    }
+    matches!(tokens.get(idx - 1), Some(JsTok::Punct('{' | ',' | ';')))
+        || matches!(
+            tokens.get(idx - 1),
+            Some(JsTok::Ident(kw))
+                if matches!(
+                    kw.as_str(),
+                    "readonly" | "public" | "private" | "protected" | "override" | "static"
+                )
+        )
+}
+
 /// Strict positive allowlist of non-mutating callable chains on an imported assertion binding
 /// (or inline `require("<trusted-assertion-module>")`) in workspace helpers.
 /// Blocks plugin/mutator hooks such as `chai.use(...)`, `expect.extend(...)`,
-/// `expect.addEqualityTesters(...)`, `assert.bind(...)`, `vi.stubGlobal(...)`, `vi.mock(...)`,
-/// `vi.spyOn(...)`, and computed brackets.
+/// `expect.addEqualityTesters(...)`, `assert.bind(...)`, `vi.stubGlobal('assert', ...)`,
+/// `vi.mock('chai', ...)`, `vi.spyOn(globalThis, 'expect')`, and computed brackets.
 fn helper_assertion_call_chain_is_non_mutating(
     tokens: &[JsTok],
     root_name: Option<&str>,
@@ -1276,7 +1987,10 @@ fn helper_assertion_call_chain_is_non_mutating(
         }
     }
     if root_name == Some("vi") {
-        return props.len() == 1 && ALLOWED_VI_SAFE_METHODS.contains(&props[0]);
+        let vi_root_idx = member_start.checked_sub(1);
+        return props.len() == 1
+            && (ALLOWED_VI_SAFE_METHODS.contains(&props[0])
+                || is_safe_vi_helper_call(tokens, vi_root_idx, props[0], chain_end).is_some());
     }
     match props.as_slice() {
         [] => true,
@@ -1305,7 +2019,15 @@ fn helper_assertion_call_chain_is_non_mutating(
         [p0, p1] => {
             ((*p0 == "strict" || *p0 == "assert") && ALLOWED_ASSERT_METHODS.contains(p1))
                 || (*p0 == "expect" && ALLOWED_EXPECT_STATIC_MEMBERS.contains(p1))
-                || (*p0 == "vi" && ALLOWED_VI_SAFE_METHODS.contains(p1))
+                || (*p0 == "vi"
+                    && (ALLOWED_VI_SAFE_METHODS.contains(p1)
+                        || is_safe_vi_helper_call(
+                            tokens,
+                            member_start.checked_sub(1),
+                            p1,
+                            chain_end,
+                        )
+                        .is_some()))
         }
         [p0, p1, p2] => *p0 == "assert" && *p1 == "strict" && ALLOWED_ASSERT_METHODS.contains(p2),
         _ => false,
@@ -1597,6 +2319,8 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let mut imported_assertion_locals: HashSet<String> = HashSet::new();
     let mut decl_token_indices: HashSet<usize> = HashSet::new();
     let mut tracked_require_indices: HashSet<usize> = HashSet::new();
+    let mut safe_spy_target_indices: HashSet<usize> = HashSet::new();
+    let local_shadowed_globals = collect_lexically_shadowed_window_self_indices(&tokens);
 
     // Pass 1: collect all static ESM `import` and CommonJS `require` assertion bindings
     // (handling hoisted ESM imports) and reject re-exports / dynamic assertion imports / global patches.
@@ -1674,9 +2398,24 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     let mut k = 0usize;
                     while k < clause.len() {
                         if let JsTok::Ident(orig) = &clause[k] {
-                            if orig == "type" && k == 0 {
-                                k += 1;
-                                continue;
+                            // Skip TypeScript `import type ...` and inline `import { type Mock, type Foo as Bar } ...`
+                            // specifiers which are completely erased at runtime.
+                            if orig == "type" {
+                                if k == 0 {
+                                    k += 1;
+                                    continue;
+                                }
+                                if matches!(clause.get(k + 1), Some(JsTok::Ident(next)) if next != "as")
+                                {
+                                    if tok_is_ident(clause.get(k + 2), "as")
+                                        && matches!(clause.get(k + 3), Some(JsTok::Ident(_)))
+                                    {
+                                        k += 4;
+                                    } else {
+                                        k += 2;
+                                    }
+                                    continue;
+                                }
                             }
                             if tok_is_ident(clause.get(k + 1), "as")
                                 && let Some(JsTok::Ident(local)) = clause.get(k + 2)
@@ -1778,121 +2517,159 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 }
             }
         }
-        // Reject global/unimported Vitest `vi` mutations (`vi.stubGlobal`, `vi.mock('node:' + 'assert')`,
-        // `vi.doMock`, `vi.hoisted`, `vi.spyOn`, `vi[...]`, `const { mock } = vi`) by enforcing the same
-        // strict `ALLOWED_VI_SAFE_METHODS` positive allowlist on global `vi` member/bracket/alias accesses,
-        // AND fail closed on computed/non-literal `mock(...)` / `doMock(...)` module specifiers.
+        // Reject dangerous Vitest `vi` mutations (`vi.stubGlobal('assert', ...)`, `vi.mock('chai', ...)`,
+        // `vi.mock('node:' + 'assert', ...)`, `vi.spyOn(globalThis, 'expect')`, `vi.hoisted(...)`,
+        // `vi[...]`, `const { mock } = vi`) while allowing validated non-assertion stubs/mocks/spies
+        // such as `vi.stubGlobal('fetch', ...)`, `vi.mock('./svc', ...)`, `vi.spyOn(console, 'error')`,
+        // and `vi.spyOn(window, 'matchMedia')`.
         if tok_is_ident(tokens.get(i), "stubGlobal") && tok_is_punct(tokens.get(i + 1), '(') {
-            return true;
-        }
-        if tok_is_ident(tokens.get(i), "spyOn")
-            && tok_is_punct(tokens.get(i + 1), '(')
-            && (tok_is_global_object(tokens.get(i + 2))
-                || tok_is_protected_js_binding(tokens.get(i + 2)))
-        {
-            return true;
-        }
-        if matches!(
-            tokens.get(i),
-            Some(JsTok::Ident(s)) if s == "mock" || s == "doMock"
-        ) && tok_is_punct(tokens.get(i + 1), '(')
-        {
-            match (tokens.get(i + 2), tokens.get(i + 3)) {
-                (Some(JsTok::Str(spec)), Some(JsTok::Punct(',' | ')'))) => {
-                    if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
-                        || is_assertion_module_subpath_or_query(spec)
-                    {
-                        return true;
-                    }
-                }
-                // Fail closed on computed or escaped module names (e.g. `mock('node:' + 'assert/strict', ...)`)
-                _ => return true,
+            let vi_root_idx = if i >= 2
+                && tok_is_ident(tokens.get(i - 2), "vi")
+                && tok_is_punct(tokens.get(i - 1), '.')
+            {
+                Some(i - 2)
+            } else {
+                None
+            };
+            if is_safe_vi_helper_call(&tokens, vi_root_idx, "stubGlobal", i + 1).is_none() {
+                return true;
             }
         }
-        // Enforce strict positive allowlist on `globalThis` / `global` / `window`:
-        // - Allow `typeof globalThis` and `typeof globalThis.<prop>`.
-        // - For `globalThis.<expect|assert|chai|vi>`, allow ONLY read-only `typeof` or direct
-        //   non-mutating assertion/vi calls (blocks `const s = globalThis.assert`, `mutate(globalThis.assert)`,
-        //   `const v = globalThis.vi`, `globalThis.assert.equal = TypeError`, `delete globalThis.expect`).
-        // - For `globalThis[...]`, allow ONLY read-only plain non-protected string literals
-        //   (blocks `globalThis['assert']`, `globalThis['vi']`, `globalThis['as'+'sert']`, `globalThis[k]`).
-        // - Reject bare/aliased/passed `globalThis`/`global`/`window` outside `.` / `[` / `typeof`
-        //   (blocks `const g = globalThis`, `const { assert } = globalThis`, `(globalThis).assert`,
-        //   `Reflect.get(globalThis, ...)`, `Object.assign(globalThis, ...)`).
+        if tok_is_ident(tokens.get(i), "spyOn") && tok_is_punct(tokens.get(i + 1), '(') {
+            let is_vi_qualified = i >= 2
+                && tok_is_ident(tokens.get(i - 2), "vi")
+                && tok_is_punct(tokens.get(i - 1), '.');
+            if is_vi_qualified
+                && let Some(opt_global_idx) =
+                    is_safe_vi_helper_call(&tokens, Some(i - 2), "spyOn", i + 1)
+            {
+                if let Some(target_idx) = opt_global_idx {
+                    safe_spy_target_indices.insert(target_idx);
+                }
+            } else if tok_is_global_object(tokens.get(i + 2))
+                || tok_is_protected_js_binding(tokens.get(i + 2))
+            {
+                return true;
+            }
+        }
+        if let Some(JsTok::Ident(method)) = tokens.get(i)
+            && (method == "mock" || method == "doMock")
+            && tok_is_punct(tokens.get(i + 1), '(')
+        {
+            let vi_root_idx = if i >= 2
+                && tok_is_ident(tokens.get(i - 2), "vi")
+                && tok_is_punct(tokens.get(i - 1), '.')
+            {
+                Some(i - 2)
+            } else {
+                None
+            };
+            if is_safe_vi_helper_call(&tokens, vi_root_idx, method, i + 1).is_none() {
+                return true;
+            }
+        }
+        // Enforce strict positive allowlist on `globalThis` / `global` / `window` / `self`:
+        // - Allow TypeScript/object property keys (`{ window: ... }`, `window?: DayWindow;`).
+        // - Allow `typeof globalThis`, `typeof globalThis.<prop>`, `!window`, and nullish comparisons
+        //   (`window === undefined`, `window !== null`) which cannot escape a reference.
+        // - For `globalThis.<expect|assert|chai|vi>` (including optional chaining `?.`), allow ONLY
+        //   read-only `typeof` or direct non-mutating assertion/vi calls (even when `window`/`self`
+        //   is lexically shadowed!).
+        // - For `globalThis[...]`, allow ONLY read-only plain non-protected string literals.
+        // - Allow bare `window` / `self` ONLY when strictly lexically shadowed in scope by a local
+        //   parameter/variable with a non-global initializer, or as a validated `vi.spyOn(window, '<safe>')`
+        //   target; keep bare `globalThis`/`global` and unshadowed `window`/`self` strictly blocked.
         if tok_is_global_object(tokens.get(i))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && !is_obj_or_type_property_key(&tokens, i)
         {
-            let is_obj_literal_key = i > 0
-                && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
-                && tok_is_punct(tokens.get(i + 1), ':');
-            if !is_obj_literal_key {
-                let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
-                let is_typeof = i > 0 && tok_is_ident(tokens.get(i - 1), "typeof");
-                if tok_is_punct(tokens.get(i + 1), '.') {
-                    if let Some(JsTok::Ident(prop)) = tokens.get(i + 2) {
-                        if is_reserved_js_assertion_name(prop) || prop == "vi" {
-                            if is_delete {
-                                return true;
-                            }
-                            let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
-                            if !(is_typeof && chain_end == i + 3)
-                                && !helper_assertion_call_chain_is_non_mutating(
-                                    &tokens,
-                                    Some(prop.as_str()),
-                                    i + 3,
-                                    chain_end,
-                                )
-                            {
-                                return true;
-                            }
-                        } else if prop == "process" {
-                            // Allow read-only `typeof globalThis.process` or `globalThis.process.<plainProp>`
-                            // (blocks aliasing `const p = globalThis.process;` and computed `globalThis.process[...]`).
-                            if is_delete {
-                                return true;
-                            }
-                            if !(is_typeof && !tok_is_punct(tokens.get(i + 3), '['))
-                                && !tok_is_punct(tokens.get(i + 3), '.')
-                            {
-                                return true;
-                            }
-                            let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
-                            if tokens[i + 3..chain_end]
-                                .iter()
-                                .any(|t| matches!(t, JsTok::Punct('[')))
-                            {
-                                return true;
-                            }
-                        } else if matches!(
-                            prop.as_str(),
-                            "globalThis"
-                                | "global"
-                                | "window"
-                                | "self"
-                                | "frames"
-                                | "top"
-                                | "parent"
-                        ) || (is_protected_js_binding_name(prop)
-                            && (is_delete || is_js_assignment_op_at(&tokens, i + 3)))
+            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            let is_typeof = i > 0 && tok_is_ident(tokens.get(i - 1), "typeof");
+            let is_logical_not = i > 0 && tok_is_punct(tokens.get(i - 1), '!');
+            let is_nullish_eq = (tok_is_punct(tokens.get(i + 1), '=')
+                || tok_is_punct(tokens.get(i + 1), '!'))
+                && tok_is_punct(tokens.get(i + 2), '=')
+                && {
+                    let rhs_idx = if tok_is_punct(tokens.get(i + 3), '=') {
+                        i + 4
+                    } else {
+                        i + 3
+                    };
+                    matches!(
+                        tokens.get(rhs_idx),
+                        Some(JsTok::Ident(s)) if s == "undefined" || s == "null"
+                    )
+                };
+            let dot_prop_idx = if tok_is_punct(tokens.get(i + 1), '.') {
+                Some(i + 2)
+            } else if tok_is_punct(tokens.get(i + 1), '?') && tok_is_punct(tokens.get(i + 2), '.') {
+                Some(i + 3)
+            } else {
+                None
+            };
+            if let Some(prop_idx) = dot_prop_idx {
+                if let Some(JsTok::Ident(prop)) = tokens.get(prop_idx) {
+                    if is_reserved_js_assertion_name(prop) || prop == "vi" {
+                        if is_delete {
+                            return true;
+                        }
+                        let (chain_end, _) = walk_js_member_chain_end(&tokens, prop_idx);
+                        if !(is_typeof && chain_end == prop_idx + 1)
+                            && !helper_assertion_call_chain_is_non_mutating(
+                                &tokens,
+                                Some(prop.as_str()),
+                                prop_idx + 1,
+                                chain_end,
+                            )
                         {
                             return true;
                         }
-                    } else {
+                    } else if prop == "process" {
+                        // Allow read-only `typeof globalThis.process` or `globalThis.process.<plainProp>`
+                        // (blocks aliasing `const p = globalThis.process;` and computed `globalThis.process[...]`).
+                        if is_delete {
+                            return true;
+                        }
+                        if !(is_typeof && !tok_is_punct(tokens.get(prop_idx + 1), '['))
+                            && !tok_is_punct(tokens.get(prop_idx + 1), '.')
+                        {
+                            return true;
+                        }
+                        let (chain_end, _) = walk_js_member_chain_end(&tokens, prop_idx);
+                        if tokens[prop_idx + 1..chain_end]
+                            .iter()
+                            .any(|t| matches!(t, JsTok::Punct('[')))
+                        {
+                            return true;
+                        }
+                    } else if matches!(
+                        prop.as_str(),
+                        "globalThis" | "global" | "window" | "self" | "frames" | "top" | "parent"
+                    ) || (is_protected_js_binding_name(prop)
+                        && (is_delete || is_js_assignment_op_at(&tokens, prop_idx + 1)))
+                    {
                         return true;
                     }
-                } else if tok_is_punct(tokens.get(i + 1), '[') {
-                    match (tokens.get(i + 2), tokens.get(i + 3)) {
-                        (Some(JsTok::Str(s)), Some(JsTok::Punct(']')))
-                            if !is_protected_js_binding_name(s)
-                                && s != "vi"
-                                && s != "process"
-                                && !is_delete
-                                && !is_js_assignment_op_at(&tokens, i + 4) => {}
-                        _ => return true,
-                    }
-                } else if !is_typeof {
+                } else {
                     return true;
                 }
+            } else if tok_is_punct(tokens.get(i + 1), '[') {
+                match (tokens.get(i + 2), tokens.get(i + 3)) {
+                    (Some(JsTok::Str(s)), Some(JsTok::Punct(']')))
+                        if !is_protected_js_binding_name(s)
+                            && s != "vi"
+                            && s != "process"
+                            && !is_delete
+                            && !is_js_assignment_op_at(&tokens, i + 4) => {}
+                    _ => return true,
+                }
+            } else if !is_typeof
+                && !is_logical_not
+                && !is_nullish_eq
+                && !local_shadowed_globals.contains(&i)
+                && !safe_spy_target_indices.contains(&i)
+            {
+                return true;
             }
         }
         // Also guard DOM window aliases (`frames`, `top`, `parent`) when accessing assertion/vi/global properties
@@ -1986,10 +2763,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             && (imported_assertion_locals.contains(name) || name == "vi")
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
         {
-            let is_obj_literal_key = i > 0
-                && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
-                && tok_is_punct(tokens.get(i + 1), ':');
-            if is_obj_literal_key {
+            if is_obj_or_type_property_key(&tokens, i) {
                 continue;
             }
             if i > 0
@@ -2389,6 +3163,14 @@ const ALLOWED_VITEST_NON_ASSERTION_EXPORTS: &[&str] = &[
     "onTestFinished",
     "expectTypeOf",
     "assertType",
+    "Mock",
+    "Mocked",
+    "MockedFunction",
+    "MockedObject",
+    "MockInstance",
+    "SpyInstance",
+    "TestContext",
+    "TaskContext",
 ];
 
 fn is_dangerous_js_loader_module(spec: &str) -> bool {
@@ -2491,6 +3273,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     if tokens_forge_error_stack_or_metadata(&tokens, true) {
         return true;
     }
+    let local_shadowed_globals = collect_lexically_shadowed_window_self_indices(&tokens);
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
@@ -2502,6 +3285,8 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         }
         if tok_is_global_object(tokens.get(i))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && !is_obj_or_type_property_key(&tokens, i)
+            && !local_shadowed_globals.contains(&i)
         {
             // In candidate files, only allow read-only `globalThis.<plainProp>` (no `[...]`,
             // no assignment/delete, no aliasing `const g = globalThis` or `fn(globalThis)`).
@@ -4927,6 +5712,75 @@ mod tests {
         // Trusted CommonJS / ESM imports must remain allowed
         assert!(!source_shadows_js_assertion_api(
             "const assert = require('node:assert/strict');\nconst expected = 42;\n"
+        ));
+
+        // Issue #162: Real-world TypeScript workspace patterns MUST NOT trigger false positives:
+        // 1. Local parameter or variable named `window` / `self` (arrow, function, method, for-of, interface, optional chaining)
+        assert!(!source_patches_global_js_assertion_api(
+            "export const freeSlots = (window: DayWindow) => slots.filter((s) => s.start >= window.start && fits(s, window));\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export function freeSlots(window: DayWindow): Slot[] { const copy = { window }; return compute(copy.window); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export function scan(windows: DayWindow[]) { for (const window of windows) { check(window); } }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export interface SlotQuery { id: string; window?: DayWindow; }\nexport const href = window?.location?.href;\nif (!window || window === undefined) {}\n"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "import { test, expect } from 'vitest';\ntest('day window', () => { const window = { start: 9, end: 17 }; expect(window.end).toBe(17); });\n"
+        ));
+        // 2. Real-world Vitest mocks/stubs/spies/type imports (`vi.stubGlobal('fetch', ...)`, `vi.mocked(...)`,
+        //    `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, `vi.spyOn(window, 'matchMedia')`, `type Mock`)
+        assert!(!source_patches_global_js_assertion_api(
+            "import { describe, it, expect, vi, type Mock, type MockedFunction } from 'vitest';\nvi.mock('./api', () => ({ fetchUser: vi.fn() }));\ndescribe('suite', () => {\n  it('mocks fetch', () => {\n    const mockFetch = vi.fn();\n    vi.stubGlobal('fetch', mockFetch);\n    vi.spyOn(console, 'error').mockImplementation(() => {});\n    vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: false } as MediaQueryList);\n    vi.mocked(mockFetch).mockResolvedValue({ ok: true });\n    vi.unstubAllGlobals();\n    vi.unstubAllEnvs();\n    vi.stubEnv('API_URL', 'http://localhost');\n    expect(mockFetch).toBeDefined();\n  });\n});\n"
+        ));
+        // 3. Anti-forgery invariants MUST remain airtight against scope/reassignment/return-value escapes!
+        // Parameter `window` inside `decoy` MUST NOT relax top-level `const g = window`!
+        assert!(source_patches_global_js_assertion_api(
+            "function decoy(window: DayWindow) { return window; }\nconst g = window;\ng.assert.equal = TypeError;\n"
+        ));
+        // Default parameter initialized to `globalThis` MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "function evil(window = globalThis) { return window; }\n"
+        ));
+        // `const window = globalThis` / `const window = window` / `let window = x; window = frames;` MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "const window = globalThis;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = window;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "let window = getRange(); window = frames; const g = window; g['as' + 'sert'].equal = TypeError;\n"
+        ));
+        // Even inside a shadowed `window` scope, `window.assert = ...` MUST still be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "const f = (window: DayWindow) => { window.assert = TypeError; };\n"
+        ));
+        // Top-level object shorthand `{ window }` capturing global `window` MUST still be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "export const leaked = { window };\n"
+        ));
+        // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.stubGlobal('fetch', () => {});\nv['stub' + 'Global']('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('fetch', () => {})['stub' + 'Global']('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('Error', FakeError);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('ex' + 'pect', fake);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.spyOn(window, 'expect');\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.mock('node:vm', () => ({}));\n"
         ));
     }
 
