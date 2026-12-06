@@ -6,7 +6,7 @@
 use crate::canonical::{canonicalize_value, compare_utf16, sha256_bytes, sha256_canonical};
 use crate::error::ContractError;
 use crate::parsers::verification::{
-    parse_adapter_v1, parse_adapter_v3, parse_structured_command,
+    parse_adapter_v1, parse_adapter_v3, parse_adapter_v6, parse_structured_command,
     validate_verification_request_v1_at,
 };
 use crate::port::is_init_portable_path;
@@ -133,11 +133,12 @@ fn init_command_safe(cmd: &StructuredCommand) -> bool {
             .all(|arg| !is_absolute_like(arg) && !has_ctrl(arg))
 }
 
-fn expected_init_evidence_kind(evidence_path: &str) -> Option<&'static str> {
+fn expected_init_evidence_kind_for_version(evidence_path: &str, v4: bool) -> Option<&'static str> {
     if matches!(
         evidence_path,
         "package.json" | "pyproject.toml" | "requirements.txt"
-    ) {
+    ) || (v4 && evidence_path == "Cargo.toml")
+    {
         return Some("PACKAGE_MANIFEST");
     }
     if matches!(
@@ -151,7 +152,8 @@ fn expected_init_evidence_kind(evidence_path: &str) -> Option<&'static str> {
             | "uv.lock"
             | "poetry.lock"
             | "Pipfile.lock"
-    ) {
+    ) || (v4 && evidence_path == "Cargo.lock")
+    {
         return Some("LOCKFILE");
     }
     if evidence_path.starts_with(".github/workflows/")
@@ -170,6 +172,10 @@ fn expected_init_evidence_kind(evidence_path: &str) -> Option<&'static str> {
         return Some("TEST_SOURCE");
     }
     None
+}
+
+fn expected_init_evidence_kind(evidence_path: &str) -> Option<&'static str> {
+    expected_init_evidence_kind_for_version(evidence_path, false)
 }
 
 // ---- RepositoryAnalysis ----
@@ -889,29 +895,52 @@ pub fn parse_repository_audit_v2(value: &Value) -> Result<RepositoryAuditV2, Con
 // ---- RepositoryInit Config, Lock, Result ----
 
 const INIT_PACKAGE_MANAGERS: &[&str] = &["pnpm", "npm", "yarn", "bun", "uv", "poetry", "pip"];
+const INIT_PACKAGE_MANAGERS_V4: &[&str] =
+    &["pnpm", "npm", "yarn", "bun", "cargo", "uv", "poetry", "pip"];
 const INIT_FRAMEWORKS: &[&str] = &["node:test", "vitest", "jest", "bun:test", "pytest"];
+const INIT_FRAMEWORKS_V4: &[&str] = &[
+    "node:test",
+    "vitest",
+    "jest",
+    "bun:test",
+    "cargo:test",
+    "pytest",
+];
 const INIT_CI_PROVIDERS: &[&str] = &["github-actions", "gitlab-ci", "azure-pipelines", "circleci"];
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum InitSchemaTier {
+    V1,
+    V2,
+    V4,
+}
 
 fn parse_init_detections(
     value: &Value,
-    v2: bool,
+    tier: InitSchemaTier,
     path: &str,
 ) -> Result<RepositoryInitDetections, String> {
     let mut obj = StrictObj::new(value, path)?;
+    let pm_enum = if tier == InitSchemaTier::V4 {
+        INIT_PACKAGE_MANAGERS_V4
+    } else {
+        INIT_PACKAGE_MANAGERS
+    };
+    let fw_enum = if tier == InitSchemaTier::V4 {
+        INIT_FRAMEWORKS_V4
+    } else {
+        INIT_FRAMEWORKS
+    };
     let package_manager = match obj.req_nullable("packageManager")? {
         Some(v) => Some(parse_enum_str(
             v,
-            INIT_PACKAGE_MANAGERS,
+            pm_enum,
             &obj.field_path("packageManager"),
         )?),
         None => None,
     };
     let framework = match obj.req_nullable("framework")? {
-        Some(v) => Some(parse_enum_str(
-            v,
-            INIT_FRAMEWORKS,
-            &obj.field_path("framework"),
-        )?),
+        Some(v) => Some(parse_enum_str(v, fw_enum, &obj.field_path("framework"))?),
         None => None,
     };
     let test_command = match obj.req_nullable("testCommand")? {
@@ -925,10 +954,17 @@ fn parse_init_detections(
         &obj.field_path("ciProviders"),
         |v, p| parse_enum_str(v, INIT_CI_PROVIDERS, p),
     )?;
-    let recs: &[&str] = if v2 {
-        &["node-test", "bun-test", "operator-supplied", "unavailable"]
-    } else {
-        &["node-test", "operator-supplied", "unavailable"]
+    let recs: &[&str] = match tier {
+        InitSchemaTier::V4 => &[
+            "node-test",
+            "bun-test",
+            "cargo-test",
+            "vitest",
+            "operator-supplied",
+            "unavailable",
+        ],
+        InitSchemaTier::V2 => &["node-test", "bun-test", "operator-supplied", "unavailable"],
+        InitSchemaTier::V1 => &["node-test", "operator-supplied", "unavailable"],
     };
     let adapter_recommendation = parse_enum_str(
         obj.req("adapterRecommendation")?,
@@ -1005,6 +1041,7 @@ fn assert_init_config_consistent(
         executable: adapter_executable.to_string(),
         arguments: adapter_args.to_vec(),
     };
+    let is_file_based_adapter = matches!(adapter_kind, "node-test" | "bun-test" | "vitest");
     let invalid = !strictly_sorted_utf16(exclude)
         || !strictly_sorted_utf16(candidate_roots)
         || exclude
@@ -1015,17 +1052,21 @@ fn assert_init_config_consistent(
         || !init_command_safe(&adapter_cmd)
         || (adapter_kind == "node-test" && framework != "node:test")
         || (adapter_kind == "bun-test" && framework != "bun:test")
-        || !strictly_sorted_utf16(&base_test_keys)
-        || base_test_files
-            .iter()
-            .any(|e| expected_init_evidence_kind(e) != Some("TEST_SOURCE"))
-        || base_test_keys.iter().any(|bk| {
-            candidate_root_keys
+        || (adapter_kind == "cargo-test" && framework != "cargo:test")
+        || (adapter_kind == "vitest" && framework != "vitest")
+        || (is_file_based_adapter && !strictly_sorted_utf16(&base_test_keys))
+        || (adapter_kind == "cargo-test" && !strictly_sorted_utf16(base_test_files))
+        || (is_file_based_adapter
+            && base_test_files
                 .iter()
-                .any(|ck| bk == ck || bk.starts_with(&format!("{ck}/")))
-        })
-        || ((adapter_kind == "node-test" || adapter_kind == "bun-test")
-            && base_test_files.iter().any(|e| !is_init_portable_path(e)))
+                .any(|e| expected_init_evidence_kind(e) != Some("TEST_SOURCE")))
+        || (is_file_based_adapter
+            && base_test_keys.iter().any(|bk| {
+                candidate_root_keys
+                    .iter()
+                    .any(|ck| bk == ck || bk.starts_with(&format!("{ck}/")))
+            }))
+        || (is_file_based_adapter && base_test_files.iter().any(|e| !is_init_portable_path(e)))
         || (adapter_kind == "testforge-command"
             && adapter_args.iter().any(|a| is_node_absolute_path(a)));
     if invalid {
@@ -1169,23 +1210,110 @@ pub fn parse_repository_init_config_v2(
     Ok(cfg)
 }
 
+pub fn parse_repository_init_config_v4(
+    value: &Value,
+) -> Result<RepositoryInitConfigV4, ContractError> {
+    let parse_schema = || -> Result<RepositoryInitConfigV4, String> {
+        let mut obj = StrictObj::new(value, "repositoryInitConfigV4")?;
+        let schema_version = parse_literal_str(
+            obj.req("schemaVersion")?,
+            REPOSITORY_INIT_SCHEMA_VERSION_V4,
+            "schemaVersion",
+        )?;
+        let repository = {
+            let mut r = StrictObj::new(obj.req("repository")?, "repository")?;
+            let root = parse_literal_str(r.req("root")?, ".", "repository.root")?;
+            let exclude = parse_array(
+                r.req("exclude")?,
+                None,
+                Some(1_000),
+                "repository.exclude",
+                |v, p| parse_string_bounds(v, Some(1), Some(512), p),
+            )?;
+            r.finish()?;
+            RepositoryV1 { root, exclude }
+        };
+        let package_manager = parse_enum_str(
+            obj.req("packageManager")?,
+            INIT_PACKAGE_MANAGERS_V4,
+            "packageManager",
+        )?;
+        let framework = parse_enum_str(obj.req("framework")?, INIT_FRAMEWORKS_V4, "framework")?;
+        let test_command = parse_structured_command(obj.req("testCommand")?, "testCommand")?;
+        let adapter = parse_adapter_v6(obj.req("adapter")?, "adapter")?;
+        let candidate_roots = parse_array(
+            obj.req("candidateRoots")?,
+            Some(1),
+            Some(100),
+            "candidateRoots",
+            |v, p| parse_string_bounds(v, Some(1), Some(512), p),
+        )?;
+        obj.finish()?;
+        Ok(RepositoryInitConfigV4 {
+            schema_version,
+            repository,
+            package_manager,
+            framework,
+            test_command,
+            adapter,
+            candidate_roots,
+        })
+    };
+    let cfg = parse_schema()
+        .map_err(|err| ContractError::known("REPOSITORY_INIT_CONFIG_INVALID", Some(err)))?;
+    let (ak, aexec, aargs, btf): (&str, &str, &[String], &[String]) = match &cfg.adapter {
+        AdapterV6::NodeTest(a) => ("node-test", &a.executable, &[], &a.base_test_files),
+        AdapterV6::BunTest(a) => ("bun-test", &a.executable, &[], &a.base_test_files),
+        AdapterV6::CargoTest(a) => ("cargo-test", &a.executable, &[], &a.base_tests),
+        AdapterV6::Vitest(a) => ("vitest", &a.executable, &[], &a.base_test_files),
+        AdapterV6::StructuredCommand(a) => ("testforge-command", &a.executable, &a.arguments, &[]),
+        AdapterV6::BunDesignated(_) => {
+            return Err(ContractError::known(
+                "REPOSITORY_INIT_CONFIG_INVALID",
+                Some("adapter.kind: bun-test-designated is not supported in init config".into()),
+            ));
+        }
+    };
+    assert_init_config_consistent(&InitConfigConsistencyInput {
+        exclude: &cfg.repository.exclude,
+        candidate_roots: &cfg.candidate_roots,
+        framework: &cfg.framework,
+        test_command: &cfg.test_command,
+        adapter_kind: ak,
+        adapter_executable: aexec,
+        adapter_args: aargs,
+        base_test_files: btf,
+    })?;
+    Ok(cfg)
+}
+
 pub fn parse_versioned_repository_init_config(
     value: &Value,
 ) -> Result<VersionedRepositoryInitConfig, ContractError> {
-    if value
+    match value
         .as_object()
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
-        == Some(REPOSITORY_INIT_SCHEMA_VERSION_V2)
     {
-        Ok(VersionedRepositoryInitConfig::V2(
+        Some(REPOSITORY_INIT_SCHEMA_VERSION_V4) => Ok(VersionedRepositoryInitConfig::V4(
+            parse_repository_init_config_v4(value)?,
+        )),
+        Some(REPOSITORY_INIT_SCHEMA_VERSION_V2) => Ok(VersionedRepositoryInitConfig::V2(
             parse_repository_init_config_v2(value)?,
-        ))
-    } else {
-        Ok(VersionedRepositoryInitConfig::V1(
+        )),
+        _ => Ok(VersionedRepositoryInitConfig::V1(
             parse_repository_init_config(value)?,
-        ))
+        )),
     }
+}
+
+pub fn repository_init_config_v4_digest(
+    config: &RepositoryInitConfigV4,
+) -> Result<String, ContractError> {
+    let val = serde_json::to_value(config)
+        .map_err(|_| ContractError::known("REPOSITORY_INIT_CANONICAL_INVALID", None))?;
+    parse_repository_init_config_v4(&val)?;
+    sha256_canonical(&val)
 }
 
 pub fn repository_init_config_digest(
@@ -1217,11 +1345,14 @@ pub fn repository_init_lock_digest(lock: &RepositoryInitLock) -> Result<String, 
     sha256_canonical(&payload)
 }
 
-fn parse_init_lock_inner(value: &Value, v2: bool) -> Result<RepositoryInitLock, ContractError> {
-    let expected_version = if v2 {
-        REPOSITORY_INIT_SCHEMA_VERSION_V2
-    } else {
-        SCHEMA_VERSION
+fn parse_init_lock_inner(
+    value: &Value,
+    tier: InitSchemaTier,
+) -> Result<RepositoryInitLock, ContractError> {
+    let expected_version = match tier {
+        InitSchemaTier::V4 => REPOSITORY_INIT_SCHEMA_VERSION_V4,
+        InitSchemaTier::V2 => REPOSITORY_INIT_SCHEMA_VERSION_V2,
+        InitSchemaTier::V1 => SCHEMA_VERSION,
     };
     let parse_schema = || -> Result<RepositoryInitLock, String> {
         let mut obj = StrictObj::new(value, "repositoryInitLock")?;
@@ -1259,7 +1390,7 @@ fn parse_init_lock_inner(value: &Value, v2: bool) -> Result<RepositoryInitLock, 
                 kind,
             })
         })?;
-        let detections = parse_init_detections(obj.req("detections")?, v2, "detections")?;
+        let detections = parse_init_detections(obj.req("detections")?, tier, "detections")?;
         let lock_digest = parse_sha256_digest(obj.req("lockDigest")?, "lockDigest")?;
         obj.finish()?;
         Ok(RepositoryInitLock {
@@ -1281,12 +1412,15 @@ fn parse_init_lock_inner(value: &Value, v2: bool) -> Result<RepositoryInitLock, 
         .count();
     let evidence_paths: Vec<String> = lock.evidence.iter().map(|e| e.path.clone()).collect();
     let expected_digest = repository_init_lock_digest(&lock)?;
+    let is_v4 = tier == InitSchemaTier::V4;
     let invalid = lock.detections.package_manager.is_none()
         || lock.detections.framework.is_none()
         || lock.detections.test_command.is_none()
         || lock.detections.adapter_recommendation == "unavailable"
-        || (lock.detections.adapter_recommendation == "node-test" && adapter_evidence_count != 0)
-        || (lock.detections.adapter_recommendation == "bun-test" && adapter_evidence_count != 0)
+        || (matches!(
+            lock.detections.adapter_recommendation.as_str(),
+            "node-test" | "bun-test" | "cargo-test" | "vitest"
+        ) && adapter_evidence_count != 0)
         || (lock.detections.adapter_recommendation == "operator-supplied"
             && adapter_evidence_count != 1)
         || !strictly_sorted_utf16(&evidence_paths)
@@ -1294,7 +1428,7 @@ fn parse_init_lock_inner(value: &Value, v2: bool) -> Result<RepositoryInitLock, 
             if !is_init_portable_path(&entry.path) {
                 return true;
             }
-            let expected_kind = expected_init_evidence_kind(&entry.path);
+            let expected_kind = expected_init_evidence_kind_for_version(&entry.path, is_v4);
             if entry.kind == "ADAPTER_CONFIG" {
                 expected_kind.is_some()
             } else {
@@ -1312,32 +1446,35 @@ fn parse_init_lock_inner(value: &Value, v2: bool) -> Result<RepositoryInitLock, 
 }
 
 pub fn parse_repository_init_lock(value: &Value) -> Result<RepositoryInitLock, ContractError> {
-    parse_init_lock_inner(value, false)
+    parse_init_lock_inner(value, InitSchemaTier::V1)
 }
 
 pub fn parse_repository_init_lock_v2(value: &Value) -> Result<RepositoryInitLock, ContractError> {
-    parse_init_lock_inner(value, true)
+    parse_init_lock_inner(value, InitSchemaTier::V2)
+}
+
+pub fn parse_repository_init_lock_v4(value: &Value) -> Result<RepositoryInitLock, ContractError> {
+    parse_init_lock_inner(value, InitSchemaTier::V4)
 }
 
 pub fn parse_versioned_repository_init_lock(
     value: &Value,
 ) -> Result<RepositoryInitLock, ContractError> {
-    if value
+    match value
         .as_object()
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
-        == Some(REPOSITORY_INIT_SCHEMA_VERSION_V2)
     {
-        parse_repository_init_lock_v2(value)
-    } else {
-        parse_repository_init_lock(value)
+        Some(REPOSITORY_INIT_SCHEMA_VERSION_V4) => parse_repository_init_lock_v4(value),
+        Some(REPOSITORY_INIT_SCHEMA_VERSION_V2) => parse_repository_init_lock_v2(value),
+        _ => parse_repository_init_lock(value),
     }
 }
 
 fn parse_init_result_fields(
     obj: &mut StrictObj<'_>,
     version: &str,
-    v2_detections: bool,
+    tier: InitSchemaTier,
     force_conflict: bool,
 ) -> Result<RepositoryInitResult, String> {
     let schema_version = parse_literal_str(obj.req("schemaVersion")?, version, "schemaVersion")?;
@@ -1363,7 +1500,7 @@ fn parse_init_result_fields(
         "reasonCodes",
         parse_reason_code,
     )?;
-    let detections = parse_init_detections(obj.req("detections")?, v2_detections, "detections")?;
+    let detections = parse_init_detections(obj.req("detections")?, tier, "detections")?;
     let actions = parse_array(obj.req("actions")?, None, None, "actions", |item, p| {
         let mut a = StrictObj::new(item, p)?;
         let kind = parse_enum_str(
@@ -1529,6 +1666,21 @@ fn assert_init_result_consistent(res: &RepositoryInitResult) -> Result<(), Contr
                             AdapterV3::StructuredCommand(_) => &[],
                         },
                     ),
+                    VersionedRepositoryInitConfig::V4(c) => (
+                        &c.schema_version,
+                        &c.package_manager,
+                        &c.framework,
+                        &c.test_command,
+                        repository_init_config_v4_digest(c)?,
+                        match &c.adapter {
+                            AdapterV6::NodeTest(a) => &a.base_test_files,
+                            AdapterV6::BunTest(a) => &a.base_test_files,
+                            AdapterV6::Vitest(a) => &a.base_test_files,
+                            AdapterV6::CargoTest(_)
+                            | AdapterV6::StructuredCommand(_)
+                            | AdapterV6::BunDesignated(_) => &[],
+                        },
+                    ),
                 };
                 l.schema_version != res.schema_version
                     || cfg_ver != res.schema_version
@@ -1577,7 +1729,7 @@ fn assert_init_result_consistent(res: &RepositoryInitResult) -> Result<(), Contr
 pub fn parse_repository_init_result(value: &Value) -> Result<RepositoryInitResult, ContractError> {
     let parse_schema = || -> Result<RepositoryInitResult, String> {
         let mut obj = StrictObj::new(value, "repositoryInitResult")?;
-        let res = parse_init_result_fields(&mut obj, SCHEMA_VERSION, false, false)?;
+        let res = parse_init_result_fields(&mut obj, SCHEMA_VERSION, InitSchemaTier::V1, false)?;
         obj.finish()?;
         Ok(res)
     };
@@ -1592,8 +1744,32 @@ pub fn parse_repository_init_result_v2(
 ) -> Result<RepositoryInitResult, ContractError> {
     let parse_schema = || -> Result<RepositoryInitResult, String> {
         let mut obj = StrictObj::new(value, "repositoryInitResultV2")?;
-        let res =
-            parse_init_result_fields(&mut obj, REPOSITORY_INIT_SCHEMA_VERSION_V2, true, false)?;
+        let res = parse_init_result_fields(
+            &mut obj,
+            REPOSITORY_INIT_SCHEMA_VERSION_V2,
+            InitSchemaTier::V2,
+            false,
+        )?;
+        obj.finish()?;
+        Ok(res)
+    };
+    let res = parse_schema()
+        .map_err(|err| ContractError::known("REPOSITORY_INIT_RESULT_INVALID", Some(err)))?;
+    assert_init_result_consistent(&res)?;
+    Ok(res)
+}
+
+pub fn parse_repository_init_result_v4(
+    value: &Value,
+) -> Result<RepositoryInitResult, ContractError> {
+    let parse_schema = || -> Result<RepositoryInitResult, String> {
+        let mut obj = StrictObj::new(value, "repositoryInitResultV4")?;
+        let res = parse_init_result_fields(
+            &mut obj,
+            REPOSITORY_INIT_SCHEMA_VERSION_V4,
+            InitSchemaTier::V4,
+            false,
+        )?;
         obj.finish()?;
         Ok(res)
     };
@@ -1611,10 +1787,13 @@ pub fn parse_versioned_repository_init_result(
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
     {
+        Some(REPOSITORY_INIT_SCHEMA_VERSION_V4) => Ok(VersionedRepositoryInitResult::V4(
+            parse_repository_init_result_v4(value)?,
+        )),
         Some("3.0.0") => {
             let parse_schema = || -> Result<RepositoryInitResultV3, String> {
                 let mut obj = StrictObj::new(value, "repositoryInitResultV3")?;
-                let base = parse_init_result_fields(&mut obj, "3.0.0", false, true)?;
+                let base = parse_init_result_fields(&mut obj, "3.0.0", InitSchemaTier::V1, true)?;
                 let detected_frameworks = parse_array(
                     obj.req("detectedFrameworks")?,
                     None,

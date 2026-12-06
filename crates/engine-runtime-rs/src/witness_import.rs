@@ -16,6 +16,7 @@ pub async fn import_witness(
             &VerifyCampaignOptions {
                 container_runtime_command: cmd,
                 container_transport: transport,
+                vitest_dependency_root: None,
             },
         )
         .await

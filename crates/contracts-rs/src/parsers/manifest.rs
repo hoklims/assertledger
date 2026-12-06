@@ -820,6 +820,7 @@ fn parse_final_adapter_summary(
     value: &Value,
     allow_bun: bool,
     allow_bun_designated: bool,
+    allow_v6_adapters: bool,
     path: &str,
 ) -> Result<FinalAdapterSummary, String> {
     let kind = value
@@ -848,6 +849,18 @@ fn parse_final_adapter_summary(
             )?;
             obj.finish()?;
             Ok(FinalAdapterSummary::BunTestDesignated)
+        }
+        Some("cargo-test") if allow_v6_adapters => {
+            let mut obj = StrictObj::new(value, path)?;
+            parse_literal_str(obj.req("kind")?, "cargo-test", &obj.field_path("kind"))?;
+            obj.finish()?;
+            Ok(FinalAdapterSummary::CargoTest)
+        }
+        Some("vitest") if allow_v6_adapters => {
+            let mut obj = StrictObj::new(value, path)?;
+            parse_literal_str(obj.req("kind")?, "vitest", &obj.field_path("kind"))?;
+            obj.finish()?;
+            Ok(FinalAdapterSummary::Vitest)
         }
         Some("testforge-command") => {
             let mut obj = StrictObj::new(value, path)?;
@@ -1006,6 +1019,7 @@ pub(crate) fn validate_evidence_manifest_v1_at(
         obj.req("adapter")?,
         false,
         false,
+        false,
         &obj.field_path("adapter"),
     )?;
     let isolation =
@@ -1071,7 +1085,7 @@ pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceMan
     let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
     let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
     let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, false, false, "adapter")?;
+    let adapter = parse_final_adapter_summary(obj.req("adapter")?, false, false, false, "adapter")?;
     let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, false, "isolation")?;
     let limitations = parse_array(
         obj.req("limitations")?,
@@ -1134,7 +1148,7 @@ pub fn validate_evidence_manifest_v3_schema(value: &Value) -> Result<EvidenceMan
     let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
     let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
     let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, false, "adapter")?;
+    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, false, false, "adapter")?;
     let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, false, "isolation")?;
     let limitations = parse_array(
         obj.req("limitations")?,
@@ -1197,7 +1211,7 @@ pub fn validate_evidence_manifest_v4_schema(value: &Value) -> Result<EvidenceMan
     let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
     let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
     let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, "adapter")?;
+    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, false, "adapter")?;
     let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, true, "isolation")?;
     let limitations = parse_array(
         obj.req("limitations")?,
@@ -1260,7 +1274,7 @@ pub fn validate_evidence_manifest_v5_schema(value: &Value) -> Result<EvidenceMan
     let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
     let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
     let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, "adapter")?;
+    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, false, "adapter")?;
     let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, true, "isolation")?;
     let limitations = parse_array(
         obj.req("limitations")?,
@@ -1271,6 +1285,69 @@ pub fn validate_evidence_manifest_v5_schema(value: &Value) -> Result<EvidenceMan
     )?;
     obj.finish()?;
     Ok(EvidenceManifestV5 {
+        schema_version,
+        repository_digest,
+        evidence_context,
+        policy,
+        worlds,
+        candidates,
+        observations,
+        decision,
+        decision_digest,
+        artifact_digest,
+        adapter,
+        isolation,
+        limitations,
+    })
+}
+
+pub fn validate_evidence_manifest_v6_schema(value: &Value) -> Result<EvidenceManifestV6, String> {
+    let mut obj = StrictObj::new(value, "evidenceManifestV6")?;
+    let schema_version = parse_literal_str(
+        obj.req("schemaVersion")?,
+        VERIFICATION_SCHEMA_VERSION_V6,
+        "schemaVersion",
+    )?;
+    let repository_digest =
+        parse_repository_digest_or_invalid(obj.req("repositoryDigest")?, "repositoryDigest")?;
+    let evidence_context =
+        parse_evidence_context_v5(obj.req("evidenceContext")?, "evidenceContext")?;
+    let policy = parse_manifest_policy(obj.req("policy")?, "policy")?;
+    let worlds = parse_array(
+        obj.req("worlds")?,
+        None,
+        None,
+        "worlds",
+        parse_evidence_world,
+    )?;
+    let candidates = parse_array(
+        obj.req("candidates")?,
+        None,
+        None,
+        "candidates",
+        parse_candidate_assessment,
+    )?;
+    let observations = parse_array(
+        obj.req("observations")?,
+        None,
+        None,
+        "observations",
+        parse_evidence_observation,
+    )?;
+    let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
+    let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
+    let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
+    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, true, "adapter")?;
+    let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, true, "isolation")?;
+    let limitations = parse_array(
+        obj.req("limitations")?,
+        None,
+        None,
+        "limitations",
+        |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
+    )?;
+    obj.finish()?;
+    Ok(EvidenceManifestV6 {
         schema_version,
         repository_digest,
         evidence_context,
@@ -1537,6 +1614,41 @@ pub fn parse_evidence_manifest_v5(value: &Value) -> Result<EvidenceManifestV5, C
     Ok(m)
 }
 
+pub fn parse_evidence_manifest_v6(value: &Value) -> Result<EvidenceManifestV6, ContractError> {
+    let m = validate_evidence_manifest_v6_schema(value)
+        .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
+    let repo = &m.evidence_context.repository;
+    let edges: Vec<String> = repo
+        .unbounded_closure_edges
+        .iter()
+        .map(|e| format!("{}\0{}", e.file, e.reason))
+        .collect();
+    if !manifest_summaries_are_consistent(
+        &m.decision.status,
+        &m.repository_digest,
+        &m.policy.policy_version,
+        &m.adapter,
+        &m.evidence_context.adapter,
+        m.isolation.level(),
+        &m.evidence_context.execution.isolation,
+    ) || !manifest_references_are_consistent(
+        &m.worlds,
+        &m.evidence_context.worlds,
+        &m.candidates,
+        &m.observations,
+        &m.decision.selected_candidate_ids,
+    ) || !execution_backend_is_consistent(&m.evidence_context.execution, &m.isolation)
+        || !strictly_sorted_utf16(&repo.omitted_links)
+        || !strictly_sorted_utf16(&repo.include)
+        || !strictly_sorted_utf16(&edges)
+        || (repo.snapshot != "test-closure"
+            && (!repo.include.is_empty() || !repo.unbounded_closure_edges.is_empty()))
+    {
+        return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
+    }
+    Ok(m)
+}
+
 pub fn parse_versioned_evidence_manifest(
     value: &Value,
 ) -> Result<VersionedEvidenceManifest, ContractError> {
@@ -1545,6 +1657,9 @@ pub fn parse_versioned_evidence_manifest(
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
     {
+        Some(VERIFICATION_SCHEMA_VERSION_V6) => Ok(VersionedEvidenceManifest::V6(
+            parse_evidence_manifest_v6(value)?,
+        )),
         Some(VERIFICATION_SCHEMA_VERSION_V5) => Ok(VersionedEvidenceManifest::V5(
             parse_evidence_manifest_v5(value)?,
         )),

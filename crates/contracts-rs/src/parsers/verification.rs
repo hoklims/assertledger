@@ -401,6 +401,118 @@ pub(crate) fn parse_adapter_v5(value: &Value, path: &str) -> Result<AdapterV5, S
     }
 }
 
+pub(crate) fn parse_cargo_test_adapter(
+    value: &Value,
+    path: &str,
+) -> Result<CargoTestAdapter, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let kind = parse_literal_str(obj.req("kind")?, "cargo-test", &obj.field_path("kind"))?;
+    let executable = parse_string_bounds(
+        obj.req("executable")?,
+        Some(1),
+        None,
+        &obj.field_path("executable"),
+    )?;
+    let base_tests = parse_array(
+        obj.req("baseTests")?,
+        Some(1),
+        Some(1_000),
+        &obj.field_path("baseTests"),
+        |v, p| parse_string_bounds(v, Some(1), None, p),
+    )?;
+    let package = match obj.opt("package")? {
+        Some(v) => Some(parse_string_bounds(
+            v,
+            Some(1),
+            Some(128),
+            &obj.field_path("package"),
+        )?),
+        None => None,
+    };
+    let test_target = match obj.opt("testTarget")? {
+        Some(v) => Some(parse_string_bounds(
+            v,
+            Some(1),
+            Some(128),
+            &obj.field_path("testTarget"),
+        )?),
+        None => None,
+    };
+    let extra_args = match obj.opt("extraArgs")? {
+        Some(v) => Some(parse_array(
+            v,
+            None,
+            Some(32),
+            &obj.field_path("extraArgs"),
+            |item, p| parse_string_bounds(item, Some(1), Some(256), p),
+        )?),
+        None => None,
+    };
+    obj.finish()?;
+    Ok(CargoTestAdapter {
+        kind,
+        executable,
+        base_tests,
+        package,
+        test_target,
+        extra_args,
+    })
+}
+
+pub(crate) fn parse_vitest_adapter(value: &Value, path: &str) -> Result<VitestAdapter, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let kind = parse_literal_str(obj.req("kind")?, "vitest", &obj.field_path("kind"))?;
+    let executable = parse_string_bounds(
+        obj.req("executable")?,
+        Some(1),
+        None,
+        &obj.field_path("executable"),
+    )?;
+    let base_test_files = parse_array(
+        obj.req("baseTestFiles")?,
+        Some(1),
+        Some(1_000),
+        &obj.field_path("baseTestFiles"),
+        |v, p| parse_string_bounds(v, Some(1), None, p),
+    )?;
+    let config = match obj.opt("config")? {
+        Some(v) => Some(parse_string_bounds(
+            v,
+            Some(1),
+            Some(512),
+            &obj.field_path("config"),
+        )?),
+        None => None,
+    };
+    obj.finish()?;
+    Ok(VitestAdapter {
+        kind,
+        executable,
+        base_test_files,
+        config,
+    })
+}
+
+pub(crate) fn parse_adapter_v6(value: &Value, path: &str) -> Result<AdapterV6, String> {
+    let kind = value
+        .as_object()
+        .and_then(|m| m.get("kind"))
+        .and_then(Value::as_str);
+    match kind {
+        Some("node-test") => Ok(AdapterV6::NodeTest(parse_node_test_adapter(value, path)?)),
+        Some("testforge-command") => Ok(AdapterV6::StructuredCommand(
+            parse_structured_command_adapter(value, path)?,
+        )),
+        Some("bun-test") => Ok(AdapterV6::BunTest(parse_bun_test_adapter(value, path)?)),
+        Some("bun-test-designated") => Ok(AdapterV6::BunDesignated(
+            parse_bun_designated_adapter_v5(value, path)?,
+        )),
+        Some("cargo-test") => Ok(AdapterV6::CargoTest(parse_cargo_test_adapter(value, path)?)),
+        Some("vitest") => Ok(AdapterV6::Vitest(parse_vitest_adapter(value, path)?)),
+        _ => Err(format!("{path}.kind: Invalid adapter kind")),
+    }
+}
+
 pub(crate) fn parse_structured_command(
     value: &Value,
     path: &str,
@@ -1039,6 +1151,55 @@ pub fn validate_verification_request_v5_schema(
     })
 }
 
+pub fn validate_verification_request_v6_schema(
+    value: &Value,
+) -> Result<VerificationRequestV6, String> {
+    let mut obj = StrictObj::new(value, "verificationRequestV6")?;
+    let schema_version = parse_literal_str(
+        obj.req("schemaVersion")?,
+        VERIFICATION_SCHEMA_VERSION_V6,
+        "schemaVersion",
+    )?;
+    let repository = parse_repository_v5(obj.req("repository")?, "repository")?;
+    let adapter = parse_adapter_v6(obj.req("adapter")?, "adapter")?;
+    let isolation = parse_isolation_v4(obj.req("isolation")?, "isolation")?;
+    let candidate_roots = parse_array(
+        obj.req("candidateRoots")?,
+        Some(1),
+        Some(100),
+        "candidateRoots",
+        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
+    )?;
+    let budgets = parse_budgets(obj.req("budgets")?, "budgets")?;
+    let policy = parse_policy(obj.req("policy")?, "policy")?;
+    let worlds = parse_array(
+        obj.req("worlds")?,
+        Some(1),
+        Some(1_000),
+        "worlds",
+        parse_world,
+    )?;
+    let candidates = parse_array(
+        obj.req("candidates")?,
+        Some(1),
+        Some(1_000),
+        "candidates",
+        parse_candidate_v4,
+    )?;
+    obj.finish()?;
+    Ok(VerificationRequestV6 {
+        schema_version,
+        repository,
+        adapter,
+        isolation,
+        candidate_roots,
+        budgets,
+        policy,
+        worlds,
+        candidates,
+    })
+}
+
 // ---- Preconditions & post-parse invariants ----
 
 fn find_unsafe_node_test_argument(value: &Value) -> Option<String> {
@@ -1470,6 +1631,71 @@ pub fn parse_verification_request_v5(
     Ok(req)
 }
 
+pub fn parse_verification_request_v6(
+    value: &Value,
+) -> Result<VerificationRequestV6, ContractError> {
+    check_schema_version(value, VERIFICATION_SCHEMA_VERSION_V6)?;
+    assert_verification_request_preconditions(value)?;
+    let req = validate_verification_request_v6_schema(value)
+        .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
+    assert_unique_identifiers(
+        req.worlds.iter().map(|w| w.id.as_str()),
+        "DUPLICATE_WORLD_ID",
+    )?;
+    assert_unique_identifiers(
+        req.candidates.iter().map(CandidateV4::id),
+        "DUPLICATE_CANDIDATE_ID",
+    )?;
+    assert_world_kinds(&req.worlds)?;
+    assert_budgets_raw(
+        &req.worlds,
+        req.candidates.iter().map(|c| (c.id(), c.files())),
+        &req.budgets,
+        &req.policy,
+    )?;
+    let designated_count = req.candidates.iter().filter(|c| c.is_designated()).count();
+    if let AdapterV6::BunDesignated(a) = &req.adapter {
+        if designated_count != req.candidates.len() {
+            return Err(ContractError::code_only("DESIGNATED_CANDIDATE_REQUIRED"));
+        }
+        assert_designated_test_timeout(a.test_timeout_ms, req.budgets.timeout_ms_per_execution)?;
+    } else if designated_count > 0 {
+        return Err(ContractError::with_detail(
+            "DESIGNATED_CANDIDATE_ADAPTER_MISMATCH",
+            req.adapter.kind(),
+        ));
+    }
+    if let IsolationV4::Container(c) = &req.isolation {
+        if matches!(req.adapter.kind(), "bun-test" | "cargo-test" | "vitest") {
+            return Err(ContractError::code_only("BUN_TEST_CONTAINER_UNSUPPORTED"));
+        }
+        let mut seen = HashSet::new();
+        if !c.environment.iter().all(|v| seen.insert(v.name.as_str())) {
+            return Err(ContractError::code_only(
+                "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
+            ));
+        }
+    }
+    if req.repository.snapshot == "test-closure" && req.adapter.kind() == "testforge-command" {
+        return Err(ContractError::code_only("TEST_CLOSURE_UNSUPPORTED"));
+    }
+    if !req.repository.include.is_empty() && req.repository.snapshot != "test-closure" {
+        return Err(ContractError::code_only(
+            "REPOSITORY_INCLUDE_REQUIRES_TEST_CLOSURE",
+        ));
+    }
+    let mut seen_inc = HashSet::new();
+    if !req
+        .repository
+        .include
+        .iter()
+        .all(|p| seen_inc.insert(p.as_str()))
+    {
+        return Err(ContractError::code_only("DUPLICATE_REPOSITORY_INCLUDE"));
+    }
+    Ok(req)
+}
+
 pub fn parse_versioned_verification_request(
     value: &Value,
 ) -> Result<VersionedVerificationRequest, ContractError> {
@@ -1478,6 +1704,9 @@ pub fn parse_versioned_verification_request(
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
     {
+        Some(VERIFICATION_SCHEMA_VERSION_V6) => Ok(VersionedVerificationRequest::V6(
+            parse_verification_request_v6(value)?,
+        )),
         Some(VERIFICATION_SCHEMA_VERSION_V5) => Ok(VersionedVerificationRequest::V5(
             parse_verification_request_v5(value)?,
         )),
