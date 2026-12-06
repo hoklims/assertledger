@@ -30,6 +30,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -842,10 +843,22 @@ pub async fn verify_campaign_with_diagnostics(
         });
     }
 
+    let show_progress = std::io::stderr().is_terminal();
+    let mut completed_runs = 0usize;
     let mut exec_err: Option<String> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((slot_idx, Ok(obs))) => {
+                completed_runs += 1;
+                if show_progress {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "[assertledger] {completed_runs}/{total_runs} {} -> {} ({:.1}s)",
+                        obs.0.run_id,
+                        obs.0.outcome,
+                        obs.0.duration_ms as f64 / 1000.0,
+                    );
+                }
                 ordered_slots[slot_idx] = Some(obs);
             }
             Ok((_, Err(err))) => {
