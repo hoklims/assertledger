@@ -659,7 +659,9 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
     if !(test.ends_with(".cjs")
         || test.ends_with(".mjs")
         || test.ends_with(".js")
+        || test.ends_with(".jsx")
         || test.ends_with(".ts")
+        || test.ends_with(".tsx")
         || test.ends_with(".mts")
         || test.ends_with(".cts")
         || test.ends_with(".rs"))
@@ -955,6 +957,9 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
                         .is_some_and(|s| imports_specifier(s, bt, "bun:test"))
                 })
                 || configured_adapter.as_deref() == Some("bun-test"));
+        if !is_vitest && !is_bun_test && (test.ends_with(".jsx") || test.ends_with(".tsx")) {
+            return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+        }
         if is_bun_test && is_container {
             return Err("GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED".to_string());
         }

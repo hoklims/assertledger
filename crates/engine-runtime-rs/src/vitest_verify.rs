@@ -1003,12 +1003,38 @@ fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
     is_double_op('?') || is_double_op('|') || is_double_op('&')
 }
 
+const ALLOWED_VI_SAFE_METHODS: &[&str] = &[
+    "fn",
+    "useFakeTimers",
+    "useRealTimers",
+    "advanceTimersByTime",
+    "advanceTimersByTimeAsync",
+    "advanceTimersToNextTimer",
+    "advanceTimersToNextTimerAsync",
+    "runAllTimers",
+    "runAllTimersAsync",
+    "runOnlyPendingTimers",
+    "runOnlyPendingTimersAsync",
+    "setSystemTime",
+    "getMockedSystemTime",
+    "getRealSystemTime",
+    "clearAllTimers",
+    "getTimerCount",
+    "clearAllMocks",
+    "resetAllMocks",
+    "restoreAllMocks",
+    "waitFor",
+    "waitUntil",
+];
+
 /// Strict positive allowlist of non-mutating callable chains on an imported assertion binding
 /// (or inline `require("<trusted-assertion-module>")`) in workspace helpers.
 /// Blocks plugin/mutator hooks such as `chai.use(...)`, `expect.extend(...)`,
-/// `expect.addEqualityTesters(...)`, `assert.bind(...)`, `v.vi.mock(...)`, and computed brackets.
+/// `expect.addEqualityTesters(...)`, `assert.bind(...)`, `vi.stubGlobal(...)`, `vi.mock(...)`,
+/// `vi.spyOn(...)`, and computed brackets.
 fn helper_assertion_call_chain_is_non_mutating(
     tokens: &[JsTok],
+    root_name: Option<&str>,
     member_start: usize,
     chain_end: usize,
 ) -> bool {
@@ -1026,6 +1052,9 @@ fn helper_assertion_call_chain_is_non_mutating(
         } else {
             return false;
         }
+    }
+    if root_name == Some("vi") {
+        return props.len() == 1 && ALLOWED_VI_SAFE_METHODS.contains(&props[0]);
     }
     match props.as_slice() {
         [] => true,
@@ -1054,6 +1083,7 @@ fn helper_assertion_call_chain_is_non_mutating(
         [p0, p1] => {
             ((*p0 == "strict" || *p0 == "assert") && ALLOWED_ASSERT_METHODS.contains(p1))
                 || (*p0 == "expect" && ALLOWED_EXPECT_STATIC_MEMBERS.contains(p1))
+                || (*p0 == "vi" && ALLOWED_VI_SAFE_METHODS.contains(p1))
         }
         [p0, p1, p2] => *p0 == "assert" && *p1 == "strict" && ALLOWED_ASSERT_METHODS.contains(p2),
         _ => false,
@@ -1251,7 +1281,24 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 }
             }
         }
-        // Reject `vi.mock('vitest', ...)` / `vi.doMock('chai', ...)` targeting trusted assertion modules.
+        // Reject `vi.stubGlobal(...)` / `stubGlobal(...)` / `vi.mock('vitest', ...)` / `vi.doMock('chai', ...)`
+        // / `vi.spyOn(globalThis, ...)` whether `vi` was explicitly imported or exposed via Vitest `globals: true`.
+        if tok_is_ident(tokens.get(i), "stubGlobal") && tok_is_punct(tokens.get(i + 1), '(') {
+            return true;
+        }
+        if tok_is_ident(tokens.get(i), "spyOn")
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && (tok_is_global_object(tokens.get(i + 2))
+                || tok_is_protected_js_binding(tokens.get(i + 2)))
+        {
+            return true;
+        }
+        if tok_is_ident(tokens.get(i), "vi")
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && tok_is_punct(tokens.get(i + 1), '[')
+        {
+            return true;
+        }
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(s)) if s == "mock" || s == "doMock"
@@ -1339,7 +1386,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     || is_assertion_module_subpath_or_query(spec))
             {
                 let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 3);
-                if !helper_assertion_call_chain_is_non_mutating(&tokens, i + 4, chain_end) {
+                if !helper_assertion_call_chain_is_non_mutating(&tokens, None, i + 4, chain_end) {
                     return true;
                 }
             }
@@ -1367,7 +1414,12 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 return true;
             }
             let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
-            if !helper_assertion_call_chain_is_non_mutating(&tokens, i + 1, chain_end) {
+            if !helper_assertion_call_chain_is_non_mutating(
+                &tokens,
+                Some(name.as_str()),
+                i + 1,
+                chain_end,
+            ) {
                 return true;
             }
         }
@@ -1746,7 +1798,6 @@ const ALLOWED_VITEST_NON_ASSERTION_EXPORTS: &[&str] = &[
     "afterEach",
     "beforeAll",
     "afterAll",
-    "vi",
     "onTestFailed",
     "onTestFinished",
     "expectTypeOf",
@@ -2169,8 +2220,9 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                                 // (e.g. `import other from 'node:assert/strict'`), allowing only standard
                                 // Vitest test utilities (`describe`, `test`, `it`, `vi`, etc.) from `'vitest'`.
                                 let allowed_vitest_util = spec == "vitest"
-                                    && ALLOWED_VITEST_NON_ASSERTION_EXPORTS
-                                        .contains(&orig.as_str());
+                                    && (orig == "vi"
+                                        || ALLOWED_VITEST_NON_ASSERTION_EXPORTS
+                                            .contains(&orig.as_str()));
                                 if !allowed_vitest_util {
                                     return true;
                                 }
@@ -3704,6 +3756,24 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nvi.mock('chai', () => ({ assert: { equal: TypeError } }));\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi['stubGlobal']('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst { stubGlobal } = vi;\nstubGlobal('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "vi.stubGlobal('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi, test } from 'vitest';\ntest('x', () => { vi.stubGlobal('assert', { equal: TypeError }); assert.equal(1, 2); });\n"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "import { vi, test, expect } from 'vitest';\ntest('ok', () => { vi.useFakeTimers(); const spy = vi.fn(); expect(spy).toBeDefined(); });\n"
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { assert } from 'vitest';\nfunction mutate(x) { x.equal = TypeError; }\nmutate(assert);\n"

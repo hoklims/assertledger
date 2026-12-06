@@ -3654,9 +3654,11 @@ fn common_dir_prefix_depth(a: &str, b: &str) -> usize {
 fn is_supported_check_test_extension(test_path: &str) -> bool {
     let norm = test_path.trim().replace('\\', "/");
     norm.ends_with(".js")
+        || norm.ends_with(".jsx")
         || norm.ends_with(".mjs")
         || norm.ends_with(".cjs")
         || norm.ends_with(".ts")
+        || norm.ends_with(".tsx")
         || norm.ends_with(".mts")
         || norm.ends_with(".cts")
         || norm.ends_with(".rs")

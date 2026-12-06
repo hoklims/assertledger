@@ -830,11 +830,11 @@ fn source_shadows_rust_assertion_macro_scoped(source: &str, is_candidate: bool) 
     let raw_tokens = tokenize_rust_for_shadow_scan(source);
     let tokens: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
     // Reject custom panic hooks (`set_hook`, `take_hook`, `update_hook`) anywhere in candidate
-    // files (including `use` statements), which could suppress Rust's genuine panic diagnostic.
-    if is_candidate
-        && tokens
-            .iter()
-            .any(|t| matches!(*t, "set_hook" | "take_hook" | "update_hook"))
+    // or workspace Rust files (including `use` statements), which could suppress Rust's genuine
+    // panic diagnostic and print a fabricated assertion header/backtrace.
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "set_hook" | "take_hook" | "update_hook"))
     {
         return true;
     }
@@ -1085,6 +1085,32 @@ fn backtrace_file_matches_panic_file(
         let expected_abs = format!("{ws_cmp}/{panic_norm}");
         if at_norm == expected_abs {
             return true;
+        }
+        // In Cargo workspaces, panic headers report workspace-relative paths (e.g. `z/src/lib.rs`)
+        // while backtrace frames often report paths relative to the executing package root
+        // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
+        // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
+        let panic_rel = panic_file.replace('\\', "/");
+        let panic_rel = panic_rel.trim_start_matches("./");
+        let full_panic = ws.join(panic_rel);
+        let mut cur = full_panic.parent();
+        while let Some(dir) = cur {
+            if !dir.starts_with(ws) || dir == ws {
+                break;
+            }
+            let manifest = dir.join("Cargo.toml");
+            if std::fs::symlink_metadata(&manifest)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            {
+                if let Ok(pkg_rel) = full_panic.strip_prefix(dir) {
+                    let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
+                    if at_norm == pkg_rel_norm {
+                        return true;
+                    }
+                }
+                break;
+            }
+            cur = dir.parent();
         }
     }
     false
@@ -2104,6 +2130,28 @@ mod nested {
         assert!(source_shadows_rust_assertion_macro(
             "macro_rules! assert { ($x:expr) => { panic!(\"boom\") }; }\n"
         ));
+        // Custom panic hook in a workspace helper MUST be rejected (not just in candidate files)!
+        assert!(source_shadows_rust_assertion_macro(
+            "pub fn install() { std::panic::set_hook(Box::new(|_| {})); }\n"
+        ));
+        // Cargo workspace member backtrace (`./src/lib.rs`) MUST match workspace-relative panic (`z/src/lib.rs`)!
+        let cargo_ws =
+            std::env::temp_dir().join(format!("assertledger-cargo-ws-bt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cargo_ws);
+        std::fs::create_dir_all(cargo_ws.join("z/src")).expect("create z/src");
+        std::fs::write(cargo_ws.join("z/Cargo.toml"), "[package]\nname = \"z\"\n")
+            .expect("write z/Cargo.toml");
+        assert!(backtrace_file_matches_panic_file(
+            "./src/lib.rs",
+            "z/src/lib.rs",
+            Some(&cargo_ws),
+        ));
+        assert!(!backtrace_file_matches_panic_file(
+            "./src/other.rs",
+            "z/src/lib.rs",
+            Some(&cargo_ws),
+        ));
+        let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
         let unicode_raw_names = extract_rust_test_names(
             "#[test]\nfn r#type() {}\n#[test]\nfn vérifie() {}\nmod r#match {\n  #[test]\n  fn r#async() {}\n}\n",
