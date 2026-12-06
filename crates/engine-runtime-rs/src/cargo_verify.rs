@@ -1080,6 +1080,117 @@ fn use_item_shadows_reserved(
     !allowed
 }
 
+fn tokens_contain_pub_glob_reexport_or_macro_escape(tokens: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // Reject `#[macro_use]` inside a `core` module (could import macros from an external crate).
+        if tok == "#" && tokens.get(i + 1) == Some(&"[") {
+            let mut j = i + 2;
+            while j < tokens.len() && tokens[j] != "]" {
+                if tokens[j] == "macro_use" {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        // Reject `include!(...)` inside a `core` module so it cannot pull in unchecked code.
+        if tok == "include" && tokens.get(i + 1) == Some(&"!") {
+            return true;
+        }
+        // Reject `pub use ...::*;` / `pub(...) use ...::*;` glob re-exports inside a `core` module.
+        if tok == "pub" {
+            let mut j = i + 1;
+            if tokens.get(j) == Some(&"(") {
+                let mut depth = 1usize;
+                j += 1;
+                while j < tokens.len() && depth > 0 {
+                    if tokens[j] == "(" {
+                        depth += 1;
+                    } else if tokens[j] == ")" {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+            }
+            if tokens.get(j) == Some(&"use") {
+                j += 1;
+                while j < tokens.len() && tokens[j] != ";" {
+                    if tokens[j] == "*" {
+                        return true;
+                    }
+                    j += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns true if the attributes immediately preceding `mod_idx` (stepping back past optional
+/// `pub` / `pub(...)` visibility and contiguous `#[...]` attributes) include `#[path ...]`.
+fn mod_decl_has_path_attr(tokens: &[&str], mod_idx: usize) -> bool {
+    let mut k = mod_idx;
+    if k == 0 {
+        return false;
+    }
+    // Step back past optional `pub(...)` or `pub`
+    if tokens[k - 1] == ")" {
+        let mut depth = 1usize;
+        let mut scan = k - 1;
+        while scan > 0 && depth > 0 {
+            scan -= 1;
+            if tokens[scan] == ")" {
+                depth += 1;
+            } else if tokens[scan] == "(" {
+                depth -= 1;
+            }
+        }
+        if scan > 0 && tokens[scan - 1] == "pub" {
+            k = scan - 1;
+        }
+    } else if tokens[k - 1] == "pub" {
+        k -= 1;
+    }
+    // Step back through contiguous outer attributes `#[...]`
+    while k >= 3 && tokens[k - 1] == "]" {
+        let mut depth = 1usize;
+        let mut scan = k - 1;
+        while scan > 0 && depth > 0 {
+            scan -= 1;
+            if tokens[scan] == "]" {
+                depth += 1;
+            } else if tokens[scan] == "[" {
+                depth -= 1;
+            }
+        }
+        if scan == 0 || tokens[scan - 1] != "#" {
+            break;
+        }
+        let attr_inner = &tokens[scan + 1..k - 1];
+        if attr_inner.first() == Some(&"path") {
+            return true;
+        }
+        k = scan - 1;
+    }
+    false
+}
+
+fn is_core_module_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case("core.rs") {
+        return true;
+    }
+    name.eq_ignore_ascii_case("mod.rs")
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("core"))
+}
+
 /// Checks whether a Rust source file defines or imports a shadowing macro/symbol named
 /// `assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, or `debug_assert_ne`,
 /// or shadows/aliases the `std`/`core` namespace (excluding explicit non-aliased `std::`/`core::`
@@ -1132,12 +1243,38 @@ fn source_shadows_rust_assertion_macro_scoped(source: &str, is_candidate: bool) 
                 return true;
             }
         }
-        // Reject `mod std` / `mod core` anywhere (cannot shadow std/core assertion namespace)
+        // Reject `mod std` everywhere and `mod core` in candidate files unconditionally.
+        // In non-candidate workspace files, allow normal `mod core;` submodules (common in Rust
+        // workspaces) while rejecting `#[path = "..."] mod core;` and inline `mod core { ... }`
+        // blocks that glob-reexport or use `#[macro_use]`/`include!`; external `core.rs` /
+        // `core/mod.rs` files are checked separately by `workspace_shadows_rust_assertion_macro`.
         if tok == "mod"
             && let Some(next) = tokens.get(i + 1)
-            && matches!(*next, "std" | "core")
         {
-            return true;
+            if *next == "std" || (is_candidate && *next == "core") {
+                return true;
+            }
+            if *next == "core" {
+                if mod_decl_has_path_attr(&tokens, i) {
+                    return true;
+                }
+                if tokens.get(i + 2) == Some(&"{") {
+                    let mut j = i + 3;
+                    let mut depth = 1usize;
+                    while j < tokens.len() && depth > 0 {
+                        if tokens[j] == "{" {
+                            depth += 1;
+                        } else if tokens[j] == "}" {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    let body_end = j.saturating_sub(1);
+                    if tokens_contain_pub_glob_reexport_or_macro_escape(&tokens[i + 3..body_end]) {
+                        return true;
+                    }
+                }
+            }
         }
         // Reject `#[track_caller]` in candidate files
         if is_candidate && tok == "#" && tokens.get(i + 1) == Some(&"[") {
@@ -1267,10 +1404,17 @@ fn workspace_shadows_rust_assertion_macro(
                 if inspected > 4096 {
                     return true;
                 }
-                if let Ok(text) = std::fs::read_to_string(&path)
-                    && source_shadows_rust_assertion_macro(&text)
-                {
-                    return true;
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if source_shadows_rust_assertion_macro(&text) {
+                        return true;
+                    }
+                    if is_core_module_file(&path) {
+                        let raw_tokens = tokenize_rust_for_shadow_scan(&text);
+                        let tok_refs: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
+                        if tokens_contain_pub_glob_reexport_or_macro_escape(&tok_refs) {
+                            return true;
+                        }
+                    }
                 }
             }
         }
@@ -2402,6 +2546,59 @@ pub async fn execute_cargo_test_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_legitimate_workspace_mod_core_while_blocking_core_shadowing() {
+        assert!(
+            !source_shadows_rust_assertion_macro("pub mod core;\nmod helpers;\n"),
+            "normal workspace `pub mod core;` must not trigger false-positive macroShadowed"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro_scoped("mod core;\n", true),
+            "candidate file declaring `mod core;` must still be rejected"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro("mod std;\n"),
+            "workspace `mod std;` must still be rejected"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro("#[path = \"evil.rs\"]\npub mod core;\n"),
+            "path-redirected `mod core;` must be rejected"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro("mod core { pub use evil::*; }\n"),
+            "inline `mod core` with glob re-export must be rejected"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro("mod core { pub use evil::assert; }\n"),
+            "inline `mod core` re-exporting `assert` must be rejected"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-mod-core-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/units")).expect("mkdir units");
+        std::fs::write(dir.join("src/units/mod.rs"), "mod core;\n").expect("write mod.rs");
+        std::fs::write(
+            dir.join("src/units/core.rs"),
+            "use super::*;\npub fn run() -> i32 { 42 }\n",
+        )
+        .expect("write clean core.rs");
+        assert!(
+            !workspace_shadows_rust_assertion_macro(&dir, &[]),
+            "workspace with clean `mod core;` + `core.rs` must not be flagged"
+        );
+
+        std::fs::write(dir.join("src/units/core.rs"), "pub use evil_macros::*;\n")
+            .expect("write glob-reexport core.rs");
+        assert!(
+            workspace_shadows_rust_assertion_macro(&dir, &[]),
+            "workspace `core.rs` with `pub use ...::*` must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn resolves_path_renamed_host_module_for_inline_candidate() {

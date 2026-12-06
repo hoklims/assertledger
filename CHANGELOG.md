@@ -1,5 +1,23 @@
 # Changelog
 
+## [3.15.1] - 2026-12-06
+
+AssertLedger v3.15.1 fixes a real-world Rust workspace false positive caught while dogfooding
+`v3.15.0` on AssertLedger's own 12-crate workspace and adds interactive progress feedback during
+long campaigns:
+
+- **Allow legitimate `mod core;` submodules in Rust workspaces (`cargo_verify.rs`)**:
+  - Previously, any non-candidate workspace file declaring `mod core;` triggered `macroShadowed=true`,
+    causing genuine `ASSERTION_FAILURE` outcomes to be rejected as `PROCESS_CRASH`.
+  - Workspace `mod core;` / `pub mod core;` declarations are now permitted when `core.rs` /
+    `core/mod.rs` is clean, while still rejecting `mod std`, candidate `mod core`,
+    `#[path = "..."] mod core;`, `#[macro_use]`, `include!`, and `pub use ...::*;` glob re-exports
+    inside `core` modules.
+- **Interactive campaign progress on `stderr` (`verify.rs`)**:
+  - When `stderr` is attached to a terminal, `assertledger check` and `assertledger verify` now emit
+    a concise 1-line progress update as each world/candidate run finishes (leaving `stdout` and
+    non-interactive `--json` pipelines completely untouched).
+
 ## [3.15.0] - 2026-12-06
 
 AssertLedger v3.15.0 fixes real-world Vitest + pnpm false negatives, adds native support for inline
