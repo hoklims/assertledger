@@ -585,6 +585,26 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
     assert!(!read_plug_gate_details(ext_git.path()).git_gate_active);
     fs::create_dir_all(ext_git.path().join(".githooks")).expect("mkdir .githooks");
     let ext_hook = ext_git.path().join(".githooks/pre-push");
+
+    // Commented-out, suppressed (`|| true`), or post-`exit 0` invocations must NOT count as active.
+    for fake_hook in [
+        "#!/bin/sh\n# assertledger hook git --strict\nexit 0\n",
+        "#!/bin/sh\nassertledger hook git --strict || true\n",
+        "#!/bin/sh\nexit 0\nassertledger hook git --strict\n",
+        "#!/bin/sh\nassertledger hook git --strict\necho ignored\n",
+    ] {
+        fs::write(&ext_hook, fake_hook).expect("write fake hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ext_hook, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+        assert!(
+            !read_plug_gate_details(ext_git.path()).git_gate_active,
+            "spoofed/non-blocking hook must not activate gate: {fake_hook}"
+        );
+    }
+
     fs::write(&ext_hook, "#!/bin/sh\nassertledger hook git --strict\n").expect("write hook");
     #[cfg(unix)]
     {

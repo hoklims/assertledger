@@ -514,6 +514,36 @@ pub async fn verify_campaign_with_diagnostics(
         }
     }
 
+    // Reject any portable-path-key collision between repository files/links and world/candidate
+    // overlays before link assessment or snapshotting (prevents case-folding shadowing on
+    // case-sensitive hosts where `RepositoryIndex` keys by portable path).
+    let mut portable_spellings: HashMap<String, String> = HashMap::new();
+    for existing in inventory.files.iter().chain(inventory.links.iter()) {
+        let key = engine_rs::common::portable_path_key(existing)?;
+        if let Some(prev) = portable_spellings.get(&key)
+            && prev != existing
+        {
+            return Err("PORTABLE_PATH_COLLISION".to_string());
+        }
+        portable_spellings.insert(key, existing.clone());
+    }
+    for overlay_owner in worlds.iter().chain(candidates.iter()) {
+        if let Some(files) = overlay_owner.get("files").and_then(Value::as_array) {
+            for f in files {
+                if let Some(raw_path) = f.get("path").and_then(Value::as_str) {
+                    let safe = normalize_relative_path(raw_path)?;
+                    let key = engine_rs::common::portable_path_key(&safe)?;
+                    if let Some(prev) = portable_spellings.get(&key)
+                        && prev != &safe
+                    {
+                        return Err("PORTABLE_PATH_COLLISION".to_string());
+                    }
+                    portable_spellings.insert(key, safe);
+                }
+            }
+        }
+    }
+
     // Fail-closed repository link assessment before snapshotting: never silently drop a symlink
     // that escapes root, enters the base or world/candidate overlay test closure, or cannot be
     // statically bounded (e.g. non-JS/TS adapters or dynamic imports).
@@ -2112,5 +2142,53 @@ process.exit(code);
         );
         let replayed = replay_evidence_manifest(&manifest);
         assert!(replayed.valid, "manifest must replay cleanly");
+    }
+
+    #[tokio::test]
+    async fn verify_campaign_rejects_portable_path_collision_between_world_and_candidate() {
+        let seq = CAMPAIGN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-portable-collision-test-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        std::fs::write(dir.join("tests/ok.test.js"), "// base\n").expect("write base");
+
+        let request = json!({
+            "schemaVersion": "5.0.0",
+            "repository": { "root": dir.to_string_lossy(), "snapshot": "repository", "include": [] },
+            "adapter": {
+                "kind": "node-test",
+                "executable": "node",
+                "baseTestFiles": ["tests/ok.test.js"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": ["PATH"]
+            },
+            "budgets": { "timeoutMsPerExecution": 5000, "maximumOutputBytes": 65536 },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 1,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                { "id": "ref", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "test", "files": [{ "path": "tests/Base.test.js", "content": "// world" }] }
+            ],
+            "candidates": [
+                { "id": "shadow", "files": [{ "path": "tests/base.test.js", "content": "// candidate" }] }
+            ],
+            "candidateRoots": ["tests"]
+        });
+
+        let err = verify_campaign(request, &VerifyCampaignOptions::default())
+            .await
+            .expect_err("portable path collision must fail closed");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err, "PORTABLE_PATH_COLLISION");
     }
 }

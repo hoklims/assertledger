@@ -485,9 +485,10 @@ pub fn run_hook_with_io(
 
     match harness {
         HookHarness::ClaudeCode => {
-            // Hard anti-loop guard: when Claude Code signals `stop_hook_active: true`, exit
-            // silently so a Stop hook can never re-trigger an infinite turn loop.
-            if stdin_ctx.stop_hook_active {
+            // Anti-loop guard for non-blocking/advisory or already-verified Stop hooks.
+            // In `--strict` mode with missing/invalid proof (`should_block == true`), ALWAYS fail
+            // closed even on `stop_hook_active: true` so retries cannot bypass the blocking gate.
+            if stdin_ctx.stop_hook_active && !should_block {
                 return 0;
             }
             let event_name = stdin_ctx
@@ -554,7 +555,7 @@ pub fn run_hook_with_io(
             if should_block { 2 } else { 0 }
         }
         HookHarness::Cursor => {
-            if stdin_ctx.stop_hook_active {
+            if stdin_ctx.stop_hook_active && !should_block {
                 return 0;
             }
             if !should_block && stdin_ctx.has_payload {
@@ -737,7 +738,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
 
-        // 1. stop_hook_active=true -> completely silent exit 0 (even with --strict)
+        // 1a. stop_hook_active=true in advisory mode -> completely silent exit 0
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = run_hook_with_io(
@@ -745,7 +746,6 @@ mod tests {
                 "claude-code".to_string(),
                 "--root".to_string(),
                 dir.to_string_lossy().into_owned(),
-                "--strict".to_string(),
                 "--lang".to_string(),
                 "en".to_string(),
             ],
@@ -757,9 +757,33 @@ mod tests {
         assert_eq!(code, 0);
         assert!(
             out.is_empty(),
-            "stop_hook_active=true must emit empty stdout"
+            "advisory stop_hook_active=true must emit empty stdout"
         );
         assert!(err.is_empty());
+
+        // 1b. stop_hook_active=true in `--strict` mode with missing proof -> MUST still block
+        let mut strict_retry_out = Vec::new();
+        let strict_retry_code = run_hook_with_io(
+            &[
+                "claude-code".to_string(),
+                "--root".to_string(),
+                dir.to_string_lossy().into_owned(),
+                "--strict".to_string(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            br#"{"hook_event_name":"Stop","stop_hook_active":true,"session_id":"s1"}"#,
+            &dir,
+            &mut strict_retry_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            strict_retry_code, 2,
+            "--strict with missing proof must fail-closed even when stop_hook_active=true"
+        );
+        let strict_retry_val: Value =
+            serde_json::from_slice(&strict_retry_out).expect("strict retry json");
+        assert_eq!(strict_retry_val["continue"], false);
 
         // 2. First advisory Stop turn (missing proof) emits systemMessage WITHOUT hookSpecificOutput
         let mut out1 = Vec::new();

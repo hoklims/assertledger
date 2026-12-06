@@ -390,6 +390,110 @@ enum StrictGitHookState {
     MissingOrUnchained,
 }
 
+fn strip_inline_shell_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn is_strict_git_hook_command_line(line: &str) -> bool {
+    let no_comment = strip_inline_shell_comment(line).trim();
+    if no_comment.is_empty() {
+        return false;
+    }
+    // Reject shell chaining/suppression operators that could swallow a non-zero exit code.
+    if no_comment.contains("||")
+        || no_comment.contains("&&")
+        || no_comment.contains(';')
+        || no_comment.contains('|')
+        || no_comment.contains('&')
+        || no_comment.contains('`')
+        || no_comment.contains("$(")
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = no_comment.split_whitespace().collect();
+    let cmd_tokens = if tokens.first() == Some(&"exec") {
+        &tokens[1..]
+    } else {
+        &tokens[..]
+    };
+    if cmd_tokens.len() < 4 {
+        return false;
+    }
+    let prog = cmd_tokens[0].trim_matches(|c| c == '"' || c == '\'');
+    let prog_base = prog
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(prog)
+        .to_ascii_lowercase();
+    let valid_prog = matches!(
+        prog_base.as_str(),
+        "assertledger" | "assertledger.exe" | "testforge" | "testforge.exe"
+    );
+    if !valid_prog {
+        return false;
+    }
+    if cmd_tokens[1] != "hook" || cmd_tokens[2] != "git" {
+        return false;
+    }
+    cmd_tokens[3..].contains(&"--strict")
+}
+
+fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
+    // Fast path: exact byte-for-byte match with AssertLedger's managed strict pre-push wrapper.
+    if content == git_pre_push_hook_content(true) {
+        return true;
+    }
+    let mut exit_on_error = false;
+    let mut found_invocation = false;
+    let mut has_commands_after_invocation = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let code = strip_inline_shell_comment(trimmed).trim();
+        if code.is_empty() {
+            continue;
+        }
+        // Track `set -e` / `set -eu` / `set -euo pipefail` so we know whether subsequent commands
+        // can mask a non-zero hook exit code.
+        if code.starts_with("set ")
+            && code
+                .split_whitespace()
+                .skip(1)
+                .any(|flag| flag.starts_with('-') && !flag.starts_with("--") && flag.contains('e'))
+        {
+            exit_on_error = true;
+        }
+        // An unconditional `exit 0` before the hook short-circuits execution.
+        if !found_invocation && (code == "exit 0" || code == "exit") {
+            return false;
+        }
+        if is_strict_git_hook_command_line(code) {
+            found_invocation = true;
+            // `exec assertledger hook git --strict` replaces the shell process directly.
+            if code.starts_with("exec ") {
+                return true;
+            }
+            continue;
+        }
+        if found_invocation {
+            // Without `set -e`, a subsequent command or `exit 0` overwrites `$?`.
+            has_commands_after_invocation = true;
+            if code == "exit 0" || code == "exit" {
+                return false;
+            }
+        }
+    }
+    found_invocation && (!has_commands_after_invocation || exit_on_error)
+}
+
 fn check_strict_git_hook(path: &Path) -> StrictGitHookState {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return StrictGitHookState::MissingOrUnchained;
@@ -403,7 +507,7 @@ fn check_strict_git_hook(path: &Path) -> StrictGitHookState {
     let Ok(content) = fs::read_to_string(path) else {
         return StrictGitHookState::MissingOrUnchained;
     };
-    if !content.contains("assertledger hook git --strict") {
+    if !script_invokes_strict_git_hook_unconditionally(&content) {
         return StrictGitHookState::MissingOrUnchained;
     }
     #[cfg(unix)]
