@@ -746,89 +746,60 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
     }
 
     // 5. Environment overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_PARAMETERS`)
-    if let Ok(count_raw) = std::env::var("GIT_CONFIG_COUNT")
-        && let Ok(count) = count_raw.trim().parse::<usize>()
-    {
-        for idx in 0..count.min(256) {
-            if let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{idx}"))
-                && k.trim().eq_ignore_ascii_case("core.hookspath")
-            {
-                match std::env::var(format!("GIT_CONFIG_VALUE_{idx}")) {
-                    Ok(v) if !v.is_empty() => {
-                        state = EffectiveGitHooksPath::Custom(v);
-                    }
-                    _ => {
-                        state = EffectiveGitHooksPath::Indeterminate(
-                            "GIT_CONFIG_KEY specifies core.hooksPath with empty/missing value"
-                                .to_string(),
-                        );
+    if let Ok(count_raw) = std::env::var("GIT_CONFIG_COUNT") {
+        match count_raw.trim().parse::<usize>() {
+            Ok(count) if count <= 256 => {
+                for idx in 0..count {
+                    let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{idx}")) else {
+                        return EffectiveGitHooksPath::Indeterminate(format!(
+                            "GIT_CONFIG_COUNT={count} but GIT_CONFIG_KEY_{idx} is missing; cannot verify effective core.hooksPath"
+                        ));
+                    };
+                    let key_lc = k.trim().to_ascii_lowercase();
+                    if key_lc == "core.hookspath" {
+                        match std::env::var(format!("GIT_CONFIG_VALUE_{idx}")) {
+                            Ok(v) if !v.is_empty() => {
+                                state = EffectiveGitHooksPath::Custom(v);
+                            }
+                            _ => {
+                                state = EffectiveGitHooksPath::Indeterminate(
+                                    "GIT_CONFIG_KEY specifies core.hooksPath with empty/missing value"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    } else if key_lc == "include.path"
+                        || key_lc.starts_with("includeif.")
+                        || key_lc == "extensions.worktreeconfig"
+                    {
+                        return EffectiveGitHooksPath::Indeterminate(format!(
+                            "GIT_CONFIG_KEY_{idx} sets '{k}'; cannot statically verify effective core.hooksPath"
+                        ));
                     }
                 }
             }
+            _ => {
+                return EffectiveGitHooksPath::Indeterminate(format!(
+                    "invalid or excessive GIT_CONFIG_COUNT '{count_raw}'; cannot verify effective core.hooksPath"
+                ));
+            }
         }
     }
-    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS")
-        && params.to_ascii_lowercase().contains("hookspath")
-    {
-        state = EffectiveGitHooksPath::Indeterminate(
-            "GIT_CONFIG_PARAMETERS overrides core.hooksPath; cannot statically verify effective hooksPath"
-                .to_string(),
-        );
+    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
+        let params_lc = params.to_ascii_lowercase();
+        if params_lc.contains("hookspath")
+            || params_lc.contains("include.")
+            || params_lc.contains("includeif.")
+            || params_lc.contains("worktreeconfig")
+        {
+            state = EffectiveGitHooksPath::Indeterminate(
+                "GIT_CONFIG_PARAMETERS overrides hooksPath, include, or worktreeConfig; cannot statically verify effective hooksPath"
+                    .to_string(),
+            );
+        }
     }
 
     state
-}
-
-/// Result of checking whether a Git repository's working tree has uncommitted tracked or staged
-/// changes relative to `HEAD`. Fails closed as `Indeterminate` if `git` cannot verify cleanliness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitWorkingTreeStatus {
-    Clean,
-    Dirty,
-    Indeterminate,
-}
-
-/// Checks whether tracked and staged files in `root` match `HEAD` (argv-only, zero shells).
-/// Clears `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` so invoking from inside a Git hook
-/// (such as `pre-push`) still inspects `root` accurately, and disables repo-controlled `fsmonitor`.
-pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=no",
-            "--ignore-submodules=none",
-            "-z",
-        ])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GCM_INTERACTIVE", "Never");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    match cmd.output() {
-        Ok(out) if out.status.success() => {
-            if out.stdout.is_empty() {
-                GitWorkingTreeStatus::Clean
-            } else {
-                GitWorkingTreeStatus::Dirty
-            }
-        }
-        _ => GitWorkingTreeStatus::Indeterminate,
-    }
 }
 
 /// Reads `[core] hooksPath` across Git's effective configuration scopes in pure Rust (no shell).
@@ -843,29 +814,50 @@ fn is_hex_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+const MAX_GIT_SYMREF_DEPTH: usize = 8;
+
+/// Returns true when `root` resolves to a Git directory containing a `HEAD` entry.
+/// Used to distinguish a genuinely non-Git directory from a Git repository whose `HEAD`
+/// cannot be resolved (unborn branch, cyclic/dangling symref, or unreadable `HEAD`).
+pub fn has_git_head_file(root: &Path) -> bool {
+    resolve_git_dirs(root)
+        .is_some_and(|info| fs::symlink_metadata(info.git_dir.join("HEAD")).is_ok())
+}
+
+fn is_safe_git_ref_name(ref_name: &str) -> bool {
+    !ref_name.is_empty()
+        && !ref_name.starts_with('/')
+        && !ref_name.contains('\\')
+        && !ref_name
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
 /// Resolves the current Git `HEAD` commit OID in pure Rust (supports standard repos, worktrees,
-/// detached HEAD, loose refs, and `packed-refs`).
+/// detached HEAD, bounded symbolic-ref chains, loose refs, and `packed-refs`).
 pub fn read_git_head_oid(root: &Path) -> Option<String> {
     let info = resolve_git_dirs(root)?;
     let head_raw = read_text_no_symlink(&info.git_dir.join("HEAD"), 4096)?;
-    let line = head_raw.lines().next()?.trim();
-    if let Some(ref_name) = line.strip_prefix("ref:").map(str::trim) {
-        if ref_name.is_empty()
-            || ref_name.starts_with('/')
-            || ref_name.contains('\\')
-            || ref_name
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        {
+    let mut current_line = head_raw.lines().next()?.trim().to_string();
+
+    for _ in 0..=MAX_GIT_SYMREF_DEPTH {
+        if is_hex_oid(&current_line) {
+            return Some(current_line.to_ascii_lowercase());
+        }
+        let ref_name = current_line.strip_prefix("ref:").map(str::trim)?;
+        if !is_safe_git_ref_name(ref_name) {
             return None;
         }
+        let mut next_line: Option<String> = None;
         for base in [&info.git_dir, &info.common_dir] {
             if let Some(ref_text) = read_text_no_symlink(&base.join(ref_name), 4096) {
-                let oid = ref_text.lines().next().unwrap_or("").trim();
-                if is_hex_oid(oid) {
-                    return Some(oid.to_ascii_lowercase());
-                }
+                next_line = Some(ref_text.lines().next().unwrap_or("").trim().to_string());
+                break;
             }
+        }
+        if let Some(next) = next_line {
+            current_line = next;
+            continue;
         }
         if let Some(packed) =
             read_text_no_symlink(&info.common_dir.join("packed-refs"), MAX_PACKED_REFS_BYTES)
@@ -884,12 +876,9 @@ pub fn read_git_head_oid(root: &Path) -> Option<String> {
                 }
             }
         }
-        None
-    } else if is_hex_oid(line) {
-        Some(line.to_ascii_lowercase())
-    } else {
-        None
+        return None;
     }
+    None
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]

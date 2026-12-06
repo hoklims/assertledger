@@ -27,10 +27,11 @@ use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
 use core_rs::evidence::replay_evidence_manifest;
 use engine_rs::common::node_realpath;
 use engine_rs::plug::{
-    GitWorkingTreeStatus, HarnessSelection, check_git_working_tree_clean,
-    plug_repository_with_gate, read_git_head_oid, read_plug_gate_details,
+    HarnessSelection, has_git_head_file, plug_repository_with_gate, read_git_head_oid,
+    read_plug_gate_details,
 };
 use engine_rs::scan::{RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal};
+use engine_runtime_rs::git_regression::{GitWorkingTreeStatus, check_git_working_tree_clean};
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -791,6 +792,9 @@ pub(crate) fn assess_manifest_git_freshness(
     root: &Path,
 ) -> (&'static str, bool, Option<String>, Option<String>) {
     let reference_revision = extract_reference_commit_from_manifest(manifest);
+    if !has_git_head_file(root) {
+        return ("no-git", false, reference_revision, None);
+    }
     let current_git_head = read_git_head_oid(root);
     let (freshness, stale) = match (reference_revision.as_deref(), current_git_head.as_deref()) {
         (Some(ref_rev), Some(head)) if ref_rev.eq_ignore_ascii_case(head) => {
@@ -805,7 +809,9 @@ pub(crate) fn assess_manifest_git_freshness(
         // Fail-closed in Git repositories with a real HEAD: a proof without recorded Git
         // reference provenance (e.g. unbound `verify --out`) cannot be assumed fresh across commits.
         (None, Some(_)) => ("unbound", true),
-        (_, None) => ("no-git", false),
+        // Git HEAD file exists but could not be resolved (unborn branch, cyclic/dangling symref,
+        // or unreadable HEAD): fail closed instead of misclassifying as `no-git`.
+        (_, None) => ("stale", true),
     };
     (freshness, stale, reference_revision, current_git_head)
 }
@@ -2226,7 +2232,7 @@ mod tests {
                 valid: true,
                 decision_verified: true,
                 brief_summary: String::new(),
-                manifest: fresh_manifest,
+                manifest: fresh_manifest.clone(),
             },
             &git_repo,
         )
@@ -2235,6 +2241,41 @@ mod tests {
         assert!(
             dirty_meta.stale,
             "dirty working tree must invalidate proof freshness even when HEAD matches"
+        );
+
+        // Chained symbolic ref (`HEAD -> refs/heads/alias -> refs/heads/<default>`) must still resolve!
+        fs::write(git_repo.join("tracked.txt"), "v1\n").expect("restore tracked.txt");
+        let orig_head = fs::read_to_string(git_repo.join(".git/HEAD")).expect("read HEAD");
+        fs::write(git_repo.join(".git/refs/heads/alias"), &orig_head).expect("write symref alias");
+        fs::write(git_repo.join(".git/HEAD"), "ref: refs/heads/alias\n")
+            .expect("point HEAD to alias");
+        assert_eq!(
+            read_git_head_oid(&git_repo).as_deref(),
+            Some(head_oid.as_str()),
+            "chained symbolic ref must resolve to commit OID"
+        );
+
+        // Unresolvable/dangling HEAD in a Git repo must fail closed as stale (never `no-git`).
+        fs::write(
+            git_repo.join(".git/HEAD"),
+            "ref: refs/heads/does-not-exist\n",
+        )
+        .expect("write dangling HEAD");
+        let dangling_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest,
+            },
+            &git_repo,
+        )
+        .expect("extract dangling metadata");
+        assert_eq!(dangling_meta.freshness, "stale");
+        assert!(
+            dangling_meta.stale,
+            "unresolved Git HEAD must fail closed instead of returning no-git"
         );
 
         let _ = fs::remove_dir_all(&git_repo);
