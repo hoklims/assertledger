@@ -1248,9 +1248,6 @@ const ALLOWED_VI_SAFE_METHODS: &[&str] = &[
     "clearAllMocks",
     "resetAllMocks",
     "restoreAllMocks",
-    "unstubAllGlobals",
-    "unstubAllEnvs",
-    "stubEnv",
     "waitFor",
     "waitUntil",
 ];
@@ -1390,6 +1387,25 @@ fn is_safe_vi_helper_call(
                 _ => None,
             }
         }
+        "stubEnv" => {
+            if let Some(root_idx) = vi_root_idx
+                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
+            {
+                return None;
+            }
+            match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
+                (Some(JsTok::Str(_)), Some(JsTok::Punct(','))) => Some(None),
+                _ => None,
+            }
+        }
+        "unstubAllGlobals" | "unstubAllEnvs" => {
+            if let Some(root_idx) = vi_root_idx
+                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
+            {
+                return None;
+            }
+            tok_is_punct(tokens.get(paren_idx + 1), ')').then_some(None)
+        }
         "spyOn" => {
             let target_idx = paren_idx + 1;
             let Some(JsTok::Ident(root)) = tokens.get(target_idx) else {
@@ -1497,6 +1513,103 @@ fn find_matching_paren(tokens: &[JsTok], open_paren: usize) -> Option<usize> {
     None
 }
 
+/// Checks whether `tokens[open_paren..=close_paren]` is positively in a function, method, or
+/// `catch` parameter declaration context (not an ordinary call expression like `noop(window)`
+/// followed by an unrelated block `{ ... }`).
+fn has_explicit_block_param_header(
+    tokens: &[JsTok],
+    open_paren: usize,
+    close_paren: usize,
+) -> bool {
+    if open_paren == 0 {
+        return false;
+    }
+    if tok_is_ident(tokens.get(open_paren - 1), "catch")
+        || tok_is_ident(tokens.get(open_paren - 1), "constructor")
+    {
+        return true;
+    }
+    // Walk backward from `open_paren`: skip optional TS generic `<...>`, optional function/method
+    // identifier, optional generator `*`, and verify `function` or an explicit method modifier.
+    let mut back = open_paren;
+    if back > 0 && tok_is_punct(tokens.get(back - 1), '>') {
+        let mut angle = 1usize;
+        back -= 1;
+        while back > 0 && angle > 0 {
+            back -= 1;
+            match tokens[back] {
+                JsTok::Punct('>') => angle += 1,
+                JsTok::Punct('<') => angle -= 1,
+                _ => {}
+            }
+        }
+        if angle != 0 {
+            return false;
+        }
+    }
+    if back > 0 && matches!(tokens.get(back - 1), Some(JsTok::Ident(id)) if id != "function") {
+        back -= 1;
+    }
+    if back > 0 && tok_is_punct(tokens.get(back - 1), '*') {
+        back -= 1;
+    }
+    if back > 0
+        && matches!(
+            tokens.get(back - 1),
+            Some(JsTok::Ident(kw))
+                if matches!(
+                    kw.as_str(),
+                    "function"
+                        | "async"
+                        | "public"
+                        | "private"
+                        | "protected"
+                        | "static"
+                        | "override"
+                        | "get"
+                        | "set"
+                )
+        )
+    {
+        return true;
+    }
+    // Otherwise require an unambiguous TypeScript parameter type annotation at top level inside
+    // `(...)` (e.g. `freeSlots(window: DayWindow) {` or `freeSlots(a, window?: DayWindow) {`),
+    // which is syntactically impossible in a JS/TS call expression `noop(window)` or ternary
+    // `noop(cond ? a : window)`.
+    let mut depth = 0usize;
+    let mut k = open_paren + 1;
+    while k < close_paren {
+        match &tokens[k] {
+            JsTok::Punct('(' | '[' | '{') => depth += 1,
+            JsTok::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+            JsTok::Punct(':') if depth == 0 => {
+                let param_ident_idx = if k >= open_paren + 2 && tok_is_punct(tokens.get(k - 1), '?')
+                {
+                    k - 2
+                } else {
+                    k - 1
+                };
+                if matches!(tokens.get(param_ident_idx), Some(JsTok::Ident(_))) {
+                    let before_ident = param_ident_idx.saturating_sub(1);
+                    let preceded_by_param_sep = before_ident == open_paren
+                        || tok_is_punct(tokens.get(before_ident), ',')
+                        || (before_ident >= open_paren + 3
+                            && tok_is_punct(tokens.get(before_ident), '.')
+                            && tok_is_punct(tokens.get(before_ident - 1), '.')
+                            && tok_is_punct(tokens.get(before_ident - 2), '.'));
+                    if preceded_by_param_sep {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    false
+}
+
 /// Inspects what follows a closing `)` of a candidate parameter list, skipping an optional
 /// TypeScript return type annotation (`: ReturnType`). Returns:
 /// - `Some((true, arrow_gt_idx))` for an arrow function `(...) [: T] =>`
@@ -1522,7 +1635,10 @@ fn classify_param_list_continuation(
         return Some((true, next + 1));
     }
     if tok_is_punct(tokens.get(next), '{') {
-        return Some((false, next));
+        if has_explicit_block_param_header(tokens, open_paren, close_paren) {
+            return Some((false, next));
+        }
+        return None;
     }
     // Optional TypeScript return type `: ReturnType` before `=>` or `{`.
     if tok_is_punct(tokens.get(next), ':') {
@@ -1560,7 +1676,19 @@ fn classify_param_list_continuation(
                         j = m;
                         continue;
                     }
-                    return Some((false, j));
+                    if j > next + 1
+                        && (has_explicit_block_param_header(tokens, open_paren, close_paren)
+                            || (open_paren >= 1
+                                && matches!(tokens.get(open_paren - 1), Some(JsTok::Ident(_)))
+                                && (open_paren == 1
+                                    || matches!(
+                                        tokens.get(open_paren - 2),
+                                        Some(JsTok::Punct('{' | '}' | ';'))
+                                    ))))
+                    {
+                        return Some((false, j));
+                    }
+                    return None;
                 }
                 JsTok::Punct('{') => brace += 1,
                 JsTok::Punct('}') => brace = brace.saturating_sub(1),
@@ -5865,6 +5993,37 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\ncapture`${vi.stubGlobal('fetch', () => {})}`;\n"
+        ));
+        // Ordinary call `noop(window)` followed by a standalone block `{ ... }` MUST NOT be treated
+        // as a method parameter declaration!
+        assert!(source_patches_global_js_assertion_api(
+            "function noop(x) {}\nnoop(window)\n{ const g = window; g['ex' + 'pect'] = fake; }\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function noop(x) {}\nnoop(window)\n{ const g = window; g['ex' + 'pect'] = fake; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function noop(x) {}\nnoop(cond ? a : window)\n{ const g = window; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function noop(x) {}\nconst x = cond ? noop(window) : { a: window };\n"
+        ));
+        // Legitimate class/object methods with TS parameter types or modifiers MUST remain allowed!
+        assert!(!source_patches_global_js_assertion_api(
+            "export class Scheduler { freeSlots(window: DayWindow) { return compute(window); } async scan(window) { return compute(window); } }\n"
+        ));
+        // Chainable `vi.stubEnv` / `vi.unstubAllGlobals` / `vi.unstubAllEnvs` receiver escapes MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.stubEnv('API_URL', 'x');\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.stubEnv('API_URL', 'x');\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.unstubAllGlobals();\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.unstubAllEnvs();\nv['stub' + 'Global']('expect', fake);\n"
         ));
         // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
