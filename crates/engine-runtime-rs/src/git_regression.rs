@@ -987,9 +987,11 @@ fn parse_rust_ident_at(bytes: &[u8], start: usize) -> Option<usize> {
     Some(i)
 }
 
-/// Lexer-safe extractor for top-level `#[cfg(test)] mod <name> { ... }` blocks in a Rust file.
-/// Properly skips comments, raw strings, normal strings, and char literals, and leaves
-/// non-module `#[cfg(test)]` items (such as helper functions or `mod foo;` declarations) intact.
+/// Lexer-safe extractor for top-level `#[cfg(test)] mod <name> { ... }` blocks that contain at
+/// least one `#[test]` function in a Rust file. Properly skips comments, raw strings, normal
+/// strings, and char literals, and leaves non-module `#[cfg(test)]` items and helper-only
+/// `#[cfg(test)] mod support { ... }` modules (without `#[test]`) intact so baseline/control
+/// worlds retain shared test helpers.
 fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTests> {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -1063,15 +1065,19 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
                             && let Some(close_brace) =
                                 find_matching_rust_delim(bytes, k, b'{', b'}')
                         {
-                            spans.push(SpanEntry {
-                                block_start: seq_start,
-                                block_end: close_brace + 1,
-                                body_start: k + 1,
-                                body_end: close_brace,
-                                visibility,
-                                mod_ident,
-                                preserved_attrs: local_preserved,
-                            });
+                            let body_slice = &source[k + 1..close_brace];
+                            if !crate::cargo_verify::extract_rust_test_names(body_slice).is_empty()
+                            {
+                                spans.push(SpanEntry {
+                                    block_start: seq_start,
+                                    block_end: close_brace + 1,
+                                    body_start: k + 1,
+                                    body_end: close_brace,
+                                    visibility,
+                                    mod_ident,
+                                    preserved_attrs: local_preserved,
+                                });
+                            }
                             i = close_brace + 1;
                             continue;
                         }
@@ -2245,7 +2251,9 @@ async fn qualify(
                     .and_then(|e| e.bytes.as_deref())
                     .and_then(|b| std::str::from_utf8(b).ok())
                 {
-                    for name in crate::cargo_verify::extract_rust_test_names_for_path(bt, text) {
+                    for name in
+                        crate::cargo_verify::extract_rust_test_names_for_path(&snapshot, bt, text)
+                    {
                         if !cargo_base_test_names.contains(&name) {
                             cargo_base_test_names.push(name);
                         }
@@ -2760,5 +2768,27 @@ mod second {
         assert!(host.contains(
             "#[cfg(test)]\n#[cfg(unix)]\n#[path = \"__assertledger_inline_cand_calc__1.rs\"]\nmod tests;"
         ));
+    }
+
+    #[test]
+    fn split_inline_rust_cfg_test_mod_leaves_helper_only_support_module_intact_for_controls() {
+        let src = concat!(
+            "#[cfg(test)]\n",
+            "pub(crate) mod support {\n",
+            "    pub fn value() -> u32 { 1 }\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    #[test]\n",
+            "    fn uses_support() { assert_eq!(super::support::value(), 1); }\n",
+            "}\n",
+        );
+        let extracted = split_inline_rust_cfg_test_mod(src).expect("extract only test module");
+        assert_eq!(extracted.modules.len(), 1);
+        assert_eq!(extracted.modules[0].mod_ident, "tests");
+        assert!(
+            extracted.stripped_source.contains("pub(crate) mod support"),
+            "helper-only #[cfg(test)] mod support must remain intact for control worlds"
+        );
     }
 }

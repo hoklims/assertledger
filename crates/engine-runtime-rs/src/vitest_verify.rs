@@ -1436,17 +1436,18 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
                 }
             }
         }
-        // Block explicit AssertionError/ERR_ASSERTION forgery assignments/properties everywhere
-        // (both workspace helpers and candidates) so helpers cannot craft fake AssertionError
-        // plain objects or rename non-assertion errors to bypass V8 stack attribution, while
-        // allowing ordinary read-only comparisons (`err.code === 'ERR_ASSERTION'`,
-        // `err.name !== 'AssertionError'`).
-        let is_assign_before = i > 0
+        // Block explicit AssertionError/ERR_ASSERTION forgery property assignments/literals
+        // everywhere (both workspace helpers and candidates) so helpers cannot craft fake
+        // AssertionError plain objects or rename non-assertion errors to bypass V8 stack
+        // attribution, while allowing ordinary read-only comparisons (`err.code === 'ERR_ASSERTION'`)
+        // and constant declarations (`export const ASSERTION_ERROR_CODE = 'ERR_ASSERTION';`).
+        let is_prop_assign_before = i >= 2
             && tok_is_punct(tokens.get(i - 1), '=')
-            && !matches!(
-                i.checked_sub(2).and_then(|idx| tokens.get(idx)),
-                Some(JsTok::Punct('=' | '!' | '<' | '>'))
-            );
+            && !matches!(tokens.get(i - 2), Some(JsTok::Punct('=' | '!' | '<' | '>')))
+            && (tok_is_punct(tokens.get(i - 2), ']')
+                || (i >= 3
+                    && tok_is_punct(tokens.get(i - 3), '.')
+                    && matches!(tokens.get(i - 2), Some(JsTok::Ident(_)))));
         let is_obj_prop_colon_before = i >= 3
             && tok_is_punct(tokens.get(i - 1), ':')
             && matches!(tokens.get(i - 2), Some(JsTok::Ident(_) | JsTok::Str(_)))
@@ -1458,7 +1459,7 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
                     s.as_str(),
                     "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
                 )
-        ) && (is_assign_before || is_obj_prop_colon_before)
+        ) && (is_prop_assign_before || is_obj_prop_colon_before)
         {
             return true;
         }
@@ -5598,13 +5599,24 @@ export function makeState() {
             "legitimate data structure `{{ stack: [] }}` must not be flagged"
         );
         let legit_error_check = r#"
+export const ASSERTION_ERROR_CODE = 'ERR_ASSERTION';
 export function isAssertion(err) {
-    return err.code === 'ERR_ASSERTION' || err.name == 'AssertionError' || err.name !== 'ChaiAssertionError';
+    return err.code === ASSERTION_ERROR_CODE || err.name == 'AssertionError' || err.name !== 'ChaiAssertionError';
 }
 "#;
         assert!(
             !source_patches_global_js_assertion_api(legit_error_check),
-            "read-only comparison against ERR_ASSERTION / AssertionError must not be flagged"
+            "read-only comparisons and constant declarations for ERR_ASSERTION / AssertionError must not be flagged"
+        );
+        let prop_mutation_helper = r#"
+export function forge(err) {
+    err.code = 'ERR_ASSERTION';
+    throw err;
+}
+"#;
+        assert!(
+            source_patches_global_js_assertion_api(prop_mutation_helper),
+            "property mutation setting err.code = 'ERR_ASSERTION' MUST still be rejected"
         );
     }
 

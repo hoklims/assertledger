@@ -493,11 +493,15 @@ pub fn extract_rust_test_names(source: &str) -> Vec<String> {
     extract_rust_qualified_tests(&[], source)
 }
 
-/// Extracts module-qualified Rust test names for a file at `rel_path` (including `src/`
-/// module prefixes so `src/foo.rs` yields `foo::tests::...` while `tests/bar.rs` yields
-/// top-level names).
-pub(crate) fn extract_rust_test_names_for_path(rel_path: &str, source: &str) -> Vec<String> {
-    let prefix = target_and_file_module_prefix(rel_path)
+/// Extracts module-qualified Rust test names for a file at `rel_path`, checking explicit
+/// `[[test]]` Cargo manifest targets in `workspace` before inferring `src/` module prefixes.
+pub(crate) fn extract_rust_test_names_for_path(
+    workspace: &Path,
+    rel_path: &str,
+    source: &str,
+) -> Vec<String> {
+    let prefix = resolve_manifest_test_target(workspace, rel_path)
+        .or_else(|| target_and_file_module_prefix(rel_path))
         .map(|(_, p)| p)
         .unwrap_or_default();
     extract_rust_qualified_tests(&prefix, source)
