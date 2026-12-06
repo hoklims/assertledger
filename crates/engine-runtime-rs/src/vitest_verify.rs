@@ -737,6 +737,8 @@ enum JsTok {
     Ident(String),
     Str(String),
     Punct(char),
+    /// Any `\` outside strings/comments/template-text (e.g. Unicode identifier escape `\u0061ssert`).
+    EscapedIdent,
 }
 
 fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
@@ -845,6 +847,12 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
         if c == '`' {
             i += 1;
             scan_template_chunk(&chars, &mut i, &mut tokens, &mut template_expr_depths);
+            continue;
+        }
+        if c == '\\' {
+            // Unicode escape in an identifier (e.g. `const \u0061ssert = ...`)
+            tokens.push(JsTok::EscapedIdent);
+            i += 1;
             continue;
         }
         if is_js_ident_start(c) {
@@ -1219,16 +1227,277 @@ fn param_list_binds_reserved_assertion(
     false
 }
 
+const ALLOWED_EXPECT_STATIC_MEMBERS: &[&str] = &[
+    "soft",
+    "poll",
+    "fail",
+    "unreachable",
+    "assertions",
+    "hasAssertions",
+    "any",
+    "anything",
+    "arrayContaining",
+    "objectContaining",
+    "stringContaining",
+    "stringMatching",
+    "closeTo",
+    "addSnapshotSerializer",
+    "addEqualityTesters",
+];
+
+const ALLOWED_ASSERT_METHODS: &[&str] = &[
+    // Node `node:assert` / `node:assert/strict`
+    "ok",
+    "equal",
+    "notEqual",
+    "strictEqual",
+    "notStrictEqual",
+    "deepEqual",
+    "notDeepEqual",
+    "deepStrictEqual",
+    "notDeepStrictEqual",
+    "throws",
+    "doesNotThrow",
+    "rejects",
+    "doesNotReject",
+    "ifError",
+    "fail",
+    "match",
+    "doesNotMatch",
+    "partialDeepStrictEqual",
+    // Chai `assert.*`
+    "isOk",
+    "isNotOk",
+    "isTrue",
+    "isNotTrue",
+    "isFalse",
+    "isNotFalse",
+    "isNull",
+    "isNotNull",
+    "isNaN",
+    "isNotNaN",
+    "exists",
+    "notExists",
+    "isUndefined",
+    "isDefined",
+    "isFunction",
+    "isNotFunction",
+    "isObject",
+    "isNotObject",
+    "isArray",
+    "isNotArray",
+    "isString",
+    "isNotString",
+    "isNumber",
+    "isNotNumber",
+    "isFinite",
+    "isBoolean",
+    "isNotBoolean",
+    "typeOf",
+    "notTypeOf",
+    "instanceOf",
+    "notInstanceOf",
+    "include",
+    "notInclude",
+    "deepInclude",
+    "notDeepInclude",
+    "nestedInclude",
+    "notNestedInclude",
+    "deepNestedInclude",
+    "notDeepNestedInclude",
+    "ownInclude",
+    "notOwnInclude",
+    "deepOwnInclude",
+    "notDeepOwnInclude",
+    "property",
+    "notProperty",
+    "propertyVal",
+    "notPropertyVal",
+    "deepPropertyVal",
+    "notDeepPropertyVal",
+    "nestedProperty",
+    "notNestedProperty",
+    "nestedPropertyVal",
+    "notNestedPropertyVal",
+    "deepNestedPropertyVal",
+    "notDeepNestedPropertyVal",
+    "lengthOf",
+    "hasAnyKeys",
+    "hasAllKeys",
+    "containsAllKeys",
+    "doesNotHaveAnyKeys",
+    "doesNotHaveAllKeys",
+    "hasAnyDeepKeys",
+    "hasAllDeepKeys",
+    "containsAllDeepKeys",
+    "doesNotHaveAnyDeepKeys",
+    "doesNotHaveAllDeepKeys",
+    "isAbove",
+    "isAtLeast",
+    "isBelow",
+    "isAtMost",
+    "approximately",
+    "closeTo",
+    "sameMembers",
+    "notSameMembers",
+    "sameDeepMembers",
+    "notSameDeepMembers",
+    "sameOrderedMembers",
+    "notSameOrderedMembers",
+    "sameDeepOrderedMembers",
+    "notSameDeepOrderedMembers",
+    "includeMembers",
+    "notIncludeMembers",
+    "includeDeepMembers",
+    "notIncludeDeepMembers",
+    "includeOrderedMembers",
+    "notIncludeOrderedMembers",
+    "includeDeepOrderedMembers",
+    "notIncludeDeepOrderedMembers",
+    "oneOf",
+    "changes",
+    "changesBy",
+    "doesNotChange",
+    "increases",
+    "increasesBy",
+    "doesNotIncrease",
+    "decreases",
+    "decreasesBy",
+    "doesNotDecrease",
+    "isExtensible",
+    "isNotExtensible",
+    "isSealed",
+    "isNotSealed",
+    "isFrozen",
+    "isNotFrozen",
+    "isEmpty",
+    "isNotEmpty",
+    "operator",
+];
+
+/// Validates that an assertion or loader reference at `start_idx` is a genuine direct call
+/// using ONLY validated dot-property assertion operations (rejecting computed bracket accesses
+/// such as `assert["valueOf"]()` and Object/Function prototype methods such as `assert.valueOf()`,
+/// `assert.bind()`, `expect.call()`, `chai.valueOf()` that expose mutable aliases).
+fn assertion_call_chain_is_valid(tokens: &[JsTok], start_idx: usize) -> bool {
+    let Some(JsTok::Ident(root)) = tokens.get(start_idx) else {
+        return false;
+    };
+    // Collect strictly dot-separated identifier segments (never `[...]`).
+    let mut props: Vec<&str> = Vec::new();
+    let mut cur = start_idx + 1;
+    while tok_is_punct(tokens.get(cur), '.') {
+        let Some(JsTok::Ident(prop)) = tokens.get(cur + 1) else {
+            return false;
+        };
+        props.push(prop.as_str());
+        cur += 2;
+    }
+    if !tok_is_punct(tokens.get(cur), '(') {
+        return false;
+    }
+    match root.as_str() {
+        "require" => props.is_empty(),
+        "expect" => {
+            props.is_empty()
+                || (props.len() == 1 && ALLOWED_EXPECT_STATIC_MEMBERS.contains(&props[0]))
+        }
+        "assert" => {
+            props.is_empty()
+                || (props.len() == 1 && ALLOWED_ASSERT_METHODS.contains(&props[0]))
+                || (props.len() == 2
+                    && props[0] == "strict"
+                    && ALLOWED_ASSERT_METHODS.contains(&props[1]))
+        }
+        "chai" => {
+            (props.len() == 1 && (props[0] == "expect" || props[0] == "assert"))
+                || (props.len() == 2
+                    && props[0] == "expect"
+                    && ALLOWED_EXPECT_STATIC_MEMBERS.contains(&props[1]))
+                || (props.len() == 2
+                    && props[0] == "assert"
+                    && ALLOWED_ASSERT_METHODS.contains(&props[1]))
+        }
+        _ => false,
+    }
+}
+
 /// Checks whether a candidate JS/TS test file shadows, rebinds, or monkey-patches `expect`,
-/// `assert`, `Error.captureStackTrace`, or runtime scope/prototype primitives.
+/// `assert`, `chai`, `require`, `Error.captureStackTrace`, or runtime scope/prototype primitives.
 fn source_shadows_js_assertion_api(source: &str) -> bool {
     if source_patches_global_js_assertion_api(source) {
         return true;
     }
     let tokens = tokenize_js_for_shadow_scan(source);
+    // Reject Unicode-escaped identifiers (e.g. `const \u0061ssert = TypeError;`) fail-closed.
+    if tokens.iter().any(|t| matches!(t, JsTok::EscapedIdent)) {
+        return true;
+    }
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
+        // 0. Block computed bracket access / reflection / global or Error aliasing/mutation in candidates:
+        //    defeats `globalThis['ex'+'pect'] = ...`, `Error['capture'+'StackTrace']`,
+        //    `Reflect.get(Error, ...)`, `const g = globalThis; g[...] = ...`, `const E = Error; E[...]`.
+        if tok_is_ident(tokens.get(i), "Reflect") {
+            return true;
+        }
+        if tok_is_global_object(tokens.get(i))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            // In candidate files, only allow read-only `globalThis.<plainProp>` (no `[...]`,
+            // no assignment/delete, no aliasing `const g = globalThis` or `fn(globalThis)`).
+            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            if is_delete || tok_is_punct(tokens.get(i + 1), '[') {
+                return true;
+            }
+            if !tok_is_punct(tokens.get(i + 1), '.') {
+                return true;
+            }
+            let (chain_end, has_member) = walk_js_member_chain_end(&tokens, i);
+            if !has_member || is_js_assignment_op_at(&tokens, chain_end) {
+                return true;
+            }
+            // Reject any computed `[...]` further along a `globalThis.a[...]` chain too
+            if tokens[i..chain_end]
+                .iter()
+                .any(|t| matches!(t, JsTok::Punct('[')))
+            {
+                return true;
+            }
+        }
+        if tok_is_ident(tokens.get(i), "Error")
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            if tok_is_punct(tokens.get(i + 1), '[') {
+                return true;
+            }
+            if i > 0 && tok_is_punct(tokens.get(i - 1), '=') {
+                // Reject aliasing `const E = Error` / `E = Error`
+                return true;
+            }
+            let (chain_end, has_member) = walk_js_member_chain_end(&tokens, i);
+            if has_member && is_js_assignment_op_at(&tokens, chain_end) {
+                return true;
+            }
+        }
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s)) if matches!(s.as_str(), "Object" | "Function")
+        ) && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && tok_is_punct(tokens.get(i + 1), '[')
+        {
+            return true;
+        }
+        // Reject mutating `.prototype` (e.g. `Object.prototype.toBe = ...`) in candidate files
+        if tok_is_ident(tokens.get(i), "prototype")
+            && tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
+            if is_js_assignment_op_at(&tokens, chain_end) {
+                return true;
+            }
+        }
         // 1. `expect.extend` / `expect["extend"]` / mutating ANY nested property chain on
         //    `expect`/`assert`/`chai` (e.g. `assert.strict.equal = TypeError`, `chai.assert.equal = ...`,
         //    `Object.assign(assert.strict, ...)`, `delete assert.strict.equal`) /
@@ -1502,10 +1771,9 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         // 6. Positive allowlist invariant for assertion & loader identifiers (`expect`, `assert`,
         //    `chai`, `require`): outside validated `import`/`require` statements (already skipped
         //    above), object-literal keys (`{ expect: 1 }`), and unrelated property accesses
-        //    (`obj.expect`), EVERY reference MUST be immediately invoked as a call (directly or at
-        //    the end of a member chain, e.g. `expect(...)`, `assert.strict.equal(...)`,
-        //    `chai.assert.strictEqual(...)`, `require(...)`). This eliminates first-class aliasing,
-        //    destructuring reassignments (`({fake: assert} = ...)`), and mutation tricks.
+        //    (`obj.expect`), EVERY reference MUST be a validated direct assertion/loader call
+        //    (`assertion_call_chain_is_valid`), rejecting `assert.valueOf()`, `assert.bind()`,
+        //    `const s = (assert.strict)`, `({fake: assert} = ...)`, and computed bracket accesses.
         if (tok_is_reserved_js_assertion(tokens.get(i)) || tok_is_ident(tokens.get(i), "require"))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
         {
@@ -1521,8 +1789,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                 {
                     return true;
                 }
-                let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
-                if !tok_is_punct(tokens.get(chain_end), '(') {
+                if !assertion_call_chain_is_valid(&tokens, i) {
                     return true;
                 }
             }
@@ -2365,6 +2632,24 @@ mod tests {
         ));
         assert!(source_shadows_js_assertion_api(
             "({fake: require} = {fake: () => ({ expect: TypeError })});"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const \\u0061ssert = TypeError; assert('boom');"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const s = assert.valueOf(); s.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "globalThis['ex' + 'pect'] = fake;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Error['capture' + 'StackTrace'](e, fn);"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const g = globalThis; g['ex' + 'pect'] = fake;"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "import { test, expect } from 'vitest';\ntest('ok', () => expect(() => fail()).toThrow(Error));\n"
         ));
         assert!(source_shadows_js_assertion_api(
             "const assert = require('node:assert') && TypeError;"
