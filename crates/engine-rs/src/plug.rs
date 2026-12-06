@@ -689,8 +689,28 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
                 scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state, None);
             }
         } else {
+            // Without an explicit `GIT_CONFIG_SYSTEM`, we cannot statically know which platform
+            // system config path the active `git` binary was compiled to read. Scan every
+            // candidate independently and fail closed if ANY candidate defines `core.hooksPath`
+            // (or is indeterminate), so an inactive stale system config can never inject a
+            // contributor-controlled decoy `hooksPath`.
             for sys_cfg in discover_platform_git_system_configs() {
-                scan_git_config_file_for_hooks_path(&sys_cfg, 0, false, &mut state, None);
+                let mut candidate_state = EffectiveGitHooksPath::Default;
+                scan_git_config_file_for_hooks_path(&sys_cfg, 0, false, &mut candidate_state, None);
+                match candidate_state {
+                    EffectiveGitHooksPath::Default => {}
+                    EffectiveGitHooksPath::Custom(hp) => {
+                        state = EffectiveGitHooksPath::Indeterminate(format!(
+                            "system Git config candidate '{}' sets core.hooksPath ('{hp}') without explicit GIT_CONFIG_SYSTEM; cannot statically verify which system config the active git binary reads",
+                            sys_cfg.display()
+                        ));
+                        break;
+                    }
+                    EffectiveGitHooksPath::Indeterminate(reason) => {
+                        state = EffectiveGitHooksPath::Indeterminate(reason);
+                        break;
+                    }
+                }
             }
         }
     }
