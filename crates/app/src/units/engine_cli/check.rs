@@ -294,81 +294,68 @@ pub(super) fn detect_configured_base_tests(
             }
         }
     }
-    // Fallback when no assertledger.config.json is present: scan the repository (bounded &
-    // symlink-safe) for sibling regression test files using the SAME test adapter so `check`
-    // works out of the box without pulling incompatible runners (e.g. bun:test into node:test)
-    // or untracked/modified scratch files that do not exist identically across all 3 Git worlds.
+    // Fallback when no assertledger.config.json is present: discover sibling regression test files
+    // using the SAME test adapter so `check` works out of the box without pulling incompatible
+    // runners or untracked/modified scratch files. When Git snapshots are available, iterate the
+    // already-collected unchanged Git paths directly so unrelated docs/assets can never exhaust
+    // the candidate inspection budget.
     let common_git_files =
         git_refs.and_then(|refs| list_common_unchanged_git_files(repository, refs));
     let target_adapter = detect_check_adapter_kind(repository, &normalized_target);
-    let mut fallback: Vec<String> = Vec::new();
-    let mut stack = vec![repository.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if matches!(
-                name_str.as_ref(),
-                "target"
-                    | ".git"
-                    | "node_modules"
-                    | ".assertledger"
-                    | ".testforge"
-                    | "dist"
-                    | "build"
-            ) {
-                continue;
+    let mut candidate_rel_paths: Vec<String> = Vec::new();
+    if let Some(allowed) = common_git_files {
+        for rel in allowed {
+            if rel != normalized_target && is_auto_discoverable_regression_test_path(&rel) {
+                candidate_rel_paths.push(rel);
             }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+        }
+    } else {
+        let mut stack = vec![repository.to_path_buf()];
+        let mut entries_walked = 0usize;
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-            if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
-                continue;
-            }
-            if meta.file_type().is_dir() {
-                stack.push(path);
-            } else if meta.file_type().is_file() {
-                visited += 1;
-                if visited > 512 {
+            for entry in entries.flatten() {
+                entries_walked += 1;
+                if entries_walked > 20_000 {
                     break;
                 }
-                let Ok(rel_path) = path.strip_prefix(repository) else {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if matches!(
+                    name_str.as_ref(),
+                    "target"
+                        | ".git"
+                        | "node_modules"
+                        | ".assertledger"
+                        | ".testforge"
+                        | "dist"
+                        | "build"
+                ) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                let rel = rel_path.to_string_lossy().replace('\\', "/");
-                if rel == normalized_target {
+                if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
                     continue;
                 }
-                if let Some(ref allowed) = common_git_files
-                    && !allowed.contains(&rel)
+                if meta.file_type().is_dir() {
+                    stack.push(path);
+                } else if meta.file_type().is_file()
+                    && let Ok(rel_path) = path.strip_prefix(repository)
                 {
-                    continue;
-                }
-                if is_auto_discoverable_regression_test_path(&rel)
-                    && detect_check_adapter_kind(repository, &rel) == target_adapter
-                {
-                    if rel.ends_with(".rs") {
-                        let has_rust_tests = read_bounded_utf8(&path, 262_144)
-                            .map(|src| {
-                                !engine_runtime_rs::cargo_verify::extract_rust_test_names(&src)
-                                    .is_empty()
-                            })
-                            .unwrap_or(false);
-                        if !has_rust_tests {
-                            continue;
-                        }
+                    let rel = rel_path.to_string_lossy().replace('\\', "/");
+                    if rel != normalized_target && is_auto_discoverable_regression_test_path(&rel) {
+                        candidate_rel_paths.push(rel);
                     }
-                    fallback.push(rel);
                 }
             }
         }
     }
-    fallback.sort_by(|a, b| {
+    candidate_rel_paths.sort_by(|a, b| {
         let da = common_dir_prefix_depth(a, &normalized_target);
         let db = common_dir_prefix_depth(b, &normalized_target);
         let ea = a
@@ -384,7 +371,25 @@ pub(super) fn detect_configured_base_tests(
             .then_with(|| a.len().cmp(&b.len()))
             .then_with(|| a.cmp(b))
     });
-    fallback.dedup();
+    candidate_rel_paths.dedup();
+    let mut fallback: Vec<String> = Vec::new();
+    for rel in candidate_rel_paths.into_iter().take(512) {
+        if detect_check_adapter_kind(repository, &rel) != target_adapter {
+            continue;
+        }
+        if rel.ends_with(".rs") {
+            let path = repository.join(&rel);
+            let has_rust_tests = read_bounded_utf8(&path, 262_144)
+                .map(|src| {
+                    !engine_runtime_rs::cargo_verify::extract_rust_test_names(&src).is_empty()
+                })
+                .unwrap_or(false);
+            if !has_rust_tests {
+                continue;
+            }
+        }
+        fallback.push(rel);
+    }
     let total = fallback.len();
     if total > 0 {
         if total > MAX_AUTO_BASE_TESTS {
