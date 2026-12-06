@@ -1,5 +1,5 @@
 name: "Setup & Run AssertLedger"
-description: "Install SHA-256-verified AssertLedger CLI binaries and optionally run doctor, demo, verify, or replay with Proof Explorer HTML and GitHub Job Summary."
+description: "Install SHA-256-verified AssertLedger CLI binaries and optionally run check, doctor, demo, verify, or replay with Proof Explorer HTML, Job Summary, and PR verdict comments."
 author: "AssertLedger"
 branding:
   icon: "shield"
@@ -11,19 +11,55 @@ inputs:
     required: false
     default: "latest"
   command:
-    description: "Optional AssertLedger subcommand to run ('', 'doctor', 'demo', 'verify', 'replay'). Leave empty for install-only mode."
+    description: "Optional AssertLedger subcommand to run ('', 'check', 'doctor', 'demo', 'verify', 'replay'). Leave empty for install-only mode."
     required: false
     default: ""
   repository:
-    description: "Repository directory path (used by 'doctor')."
+    description: "Repository directory path (used by 'check' and 'doctor')."
     required: false
     default: "."
+  before:
+    description: "Buggy Git ref for 'check' (defaults to PR base SHA on pull_request events, else HEAD~1)."
+    required: false
+    default: ""
+  after:
+    description: "Fixed Git ref for 'check' (defaults to PR head SHA on pull_request events, else HEAD)."
+    required: false
+    default: ""
+  neutral:
+    description: "Neutral Git commit/ref unrelated to the bug (required when command is 'check')."
+    required: false
+    default: ""
+  neutral-reason:
+    description: "Short explanation of why the neutral ref is unrelated to the bug (used by 'check')."
+    required: false
+    default: "Neutral baseline commit unrelated to the fix"
+  test:
+    description: "Optional regression test file path for 'check' (auto-detected from before..after diff if omitted)."
+    required: false
+    default: ""
+  base-test:
+    description: "Optional comma-separated baseline test file path(s) for 'check' (auto-detected if omitted)."
+    required: false
+    default: ""
+  out:
+    description: "Relative output directory inside the repository for 'check' proof artifacts."
+    required: false
+    default: ".assertledger/check-evidence"
+  overwrite:
+    description: "Allow safely replacing a previous managed AssertLedger output directory in 'check' ('true' or 'false')."
+    required: false
+    default: "true"
   request:
     description: "Path to a verification request JSON file (required when command is 'verify')."
     required: false
     default: ""
   manifest:
     description: "Path to an evidence manifest JSON file (required when command is 'replay')."
+    required: false
+    default: ""
+  container-image:
+    description: "Optional pinned container image reference (NAME@sha256:DIGEST) for isolated 'check' execution."
     required: false
     default: ""
   allow-unsafe-execution:
@@ -38,6 +74,10 @@ inputs:
     description: "Append a Markdown verdict & digest summary table to $GITHUB_STEP_SUMMARY ('true' or 'false')."
     required: false
     default: "true"
+  comment-on-pr:
+    description: "Create or update a single sticky PR comment with the verdict ('true' or 'false'; requires pull-requests: write; refused alongside allow-unsafe-execution='true' — run 'replay' in a separate job instead)."
+    required: false
+    default: "false"
 
 outputs:
   binary:
@@ -235,21 +275,96 @@ runs:
         ASSERTLEDGER_BIN: ${{ steps.setup.outputs.binary }}
         INPUT_COMMAND: ${{ inputs.command }}
         INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_BEFORE: ${{ inputs.before }}
+        INPUT_AFTER: ${{ inputs.after }}
+        INPUT_NEUTRAL: ${{ inputs.neutral }}
+        INPUT_NEUTRAL_REASON: ${{ inputs.neutral-reason }}
+        INPUT_TEST: ${{ inputs.test }}
+        INPUT_BASE_TEST: ${{ inputs.base-test }}
+        INPUT_OUT: ${{ inputs.out }}
+        INPUT_OVERWRITE: ${{ inputs.overwrite }}
         INPUT_REQUEST: ${{ inputs.request }}
         INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_CONTAINER_IMAGE: ${{ inputs.container-image }}
         INPUT_ALLOW_UNSAFE: ${{ inputs.allow-unsafe-execution }}
         INPUT_REPORT_HTML: ${{ inputs.report-html }}
         INPUT_SUMMARY: ${{ inputs.summary }}
+        INPUT_COMMENT_ON_PR: ${{ inputs.comment-on-pr }}
       run: |
         set -euo pipefail
+
+        if [[ "${INPUT_COMMENT_ON_PR}" == "true" && "${INPUT_ALLOW_UNSAFE}" == "true" ]]; then
+          echo "::error::Refusing comment-on-pr='true' alongside allow-unsafe-execution='true' in the same job to prevent untrusted test code from accessing PR write tokens. Run 'check'/'verify' in a read-only job and 'command: replay' with 'comment-on-pr: true' in a separate job."
+          exit 1
+        fi
 
         VERDICT=""
         MANIFEST_PATH=""
         REPORT_OUT=""
-        OUTPUT_FILE="${RUNNER_TEMP}/assertledger-output.json"
+        SUMMARY_OUT=""
+        RUN_TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/assertledger-run.XXXXXX")"
+        OUTPUT_FILE="${RUN_TMP_DIR}/output.json"
+        SUMMARY_FILE="${RUN_TMP_DIR}/summary.md"
         CMD=()
 
         case "${INPUT_COMMAND}" in
+          check)
+            if [[ -z "${INPUT_NEUTRAL}" ]]; then
+              echo "::error::Input 'neutral' is required when command is 'check'."
+              exit 1
+            fi
+            BEFORE_REF="${INPUT_BEFORE}"
+            AFTER_REF="${INPUT_AFTER}"
+            PR_BASE_SHA=""
+            PR_HEAD_SHA=""
+            if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${GITHUB_EVENT_PATH:-}" && -f "${GITHUB_EVENT_PATH}" ]] && command -v jq >/dev/null 2>&1; then
+              PR_BASE_SHA="$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH}")"
+              PR_HEAD_SHA="$(jq -r '.pull_request.head.sha // empty' "${GITHUB_EVENT_PATH}")"
+            fi
+            if [[ -z "${AFTER_REF}" && -n "${PR_HEAD_SHA}" ]]; then
+              AFTER_REF="${PR_HEAD_SHA}"
+            fi
+            AFTER_REF="${AFTER_REF:-HEAD}"
+            if [[ -z "${BEFORE_REF}" && -n "${PR_BASE_SHA}" ]]; then
+              MERGE_BASE="$(git -C "${INPUT_REPOSITORY}" merge-base "${PR_BASE_SHA}" "${AFTER_REF}" 2>/dev/null || true)"
+              BEFORE_REF="${MERGE_BASE:-${PR_BASE_SHA}}"
+            fi
+            BEFORE_REF="${BEFORE_REF:-HEAD~1}"
+            OUT_DIR="${INPUT_OUT:-.assertledger/check-evidence}"
+            NEUTRAL_REASON="${INPUT_NEUTRAL_REASON:-Neutral baseline commit unrelated to the fix}"
+
+            CMD=(
+              "${ASSERTLEDGER_BIN}" "check" "${INPUT_REPOSITORY}"
+              "--before" "${BEFORE_REF}"
+              "--after" "${AFTER_REF}"
+              "--neutral" "${INPUT_NEUTRAL}"
+              "--neutral-reason" "${NEUTRAL_REASON}"
+              "--out" "${OUT_DIR}"
+              "--json"
+            )
+            if [[ -n "${INPUT_TEST}" ]]; then
+              CMD+=("--test" "${INPUT_TEST}")
+            fi
+            if [[ -n "${INPUT_BASE_TEST}" ]]; then
+              IFS=',' read -r -a BASE_TESTS <<< "${INPUT_BASE_TEST}"
+              for bt in "${BASE_TESTS[@]}"; do
+                bt_trimmed="$(printf '%s' "${bt}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+                if [[ -n "${bt_trimmed}" ]]; then
+                  CMD+=("--base-test" "${bt_trimmed}")
+                fi
+              done
+            fi
+            if [[ "${INPUT_OVERWRITE}" == "true" ]]; then
+              CMD+=("--overwrite")
+            fi
+            if [[ -n "${INPUT_CONTAINER_IMAGE}" ]]; then
+              CMD+=("--container-image" "${INPUT_CONTAINER_IMAGE}")
+            fi
+            if [[ "${INPUT_ALLOW_UNSAFE}" == "true" ]]; then
+              CMD+=("--allow-unsafe-execution")
+            fi
+            MANIFEST_PATH="${INPUT_REPOSITORY%/}/${OUT_DIR%/}/manifest.json"
+            ;;
           doctor)
             CMD=("${ASSERTLEDGER_BIN}" "doctor" "${INPUT_REPOSITORY}" "--json")
             ;;
@@ -282,7 +397,7 @@ runs:
             MANIFEST_PATH="${INPUT_MANIFEST}"
             ;;
           *)
-            echo "::error::Unsupported command '${INPUT_COMMAND}'. Expected one of: doctor, demo, verify, replay."
+            echo "::error::Unsupported command '${INPUT_COMMAND}'. Expected one of: check, doctor, demo, verify, replay."
             exit 1
             ;;
         esac
@@ -292,6 +407,14 @@ runs:
 
         if [[ "${INPUT_COMMAND}" == "verify" ]]; then
           cp "${OUTPUT_FILE}" "${MANIFEST_PATH}"
+        elif [[ "${INPUT_COMMAND}" == "check" ]]; then
+          if command -v jq >/dev/null 2>&1 && jq -e '.decision != null' "${OUTPUT_FILE}" >/dev/null 2>&1; then
+            if [[ ! -f "${MANIFEST_PATH}" ]]; then
+              MANIFEST_PATH="${OUTPUT_FILE}"
+            fi
+          else
+            MANIFEST_PATH=""
+          fi
         fi
 
         if command -v jq >/dev/null 2>&1 && jq -e . "${OUTPUT_FILE}" >/dev/null 2>&1; then
@@ -299,7 +422,7 @@ runs:
             doctor|demo)
               VERDICT="$(jq -r '.status // empty' "${OUTPUT_FILE}")"
               ;;
-            verify)
+            check|verify)
               VERDICT="$(jq -r '.decision.status // .status // empty' "${OUTPUT_FILE}")"
               ;;
             replay)
@@ -327,14 +450,32 @@ runs:
           echo "report-html=${REPORT_OUT}"
         } >> "${GITHUB_OUTPUT}"
 
-        if [[ "${INPUT_SUMMARY}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-          case "${VERDICT}" in
-            VERIFIED|VALID|READY) BADGE="PASS — \`${VERDICT}\`" ;;
-            REJECTED|INVALID|REFUSED|ENGINE_ERROR) BADGE="FAIL — \`${VERDICT}\`" ;;
-            *) BADGE="STATUS — \`${VERDICT:-EXIT_${CMD_EXIT}}\`" ;;
-          esac
+        if [[ "${INPUT_SUMMARY}" == "true" || "${INPUT_COMMENT_ON_PR}" == "true" ]]; then
+          CAMPAIGN_VERDICT=""
+          if [[ -n "${MANIFEST_PATH}" && -f "${MANIFEST_PATH}" ]] && command -v jq >/dev/null 2>&1; then
+            CAMPAIGN_VERDICT="$(jq -r '.decision.status // empty' "${MANIFEST_PATH}" 2>/dev/null || true)"
+          fi
+          if [[ "${INPUT_COMMAND}" == "replay" ]]; then
+            if [[ "${VERDICT}" == "VALID" && -n "${CAMPAIGN_VERDICT}" ]]; then
+              case "${CAMPAIGN_VERDICT}" in
+                VERIFIED) BADGE="PASS — \`${CAMPAIGN_VERDICT}\` (replay \`VALID\`)" ;;
+                *) BADGE="FAIL — \`${CAMPAIGN_VERDICT}\` (replay \`VALID\`)" ;;
+              esac
+            elif [[ "${VERDICT}" == "VALID" ]]; then
+              BADGE="PASS — \`VALID\`"
+            else
+              BADGE="FAIL — \`${VERDICT:-EXIT_${CMD_EXIT}}\`"
+            fi
+          else
+            case "${VERDICT}" in
+              VERIFIED|VALID|READY) BADGE="PASS — \`${VERDICT}\`" ;;
+              REJECTED|INVALID|REFUSED|ENGINE_ERROR|ERROR) BADGE="FAIL — \`${VERDICT}\`" ;;
+              *) BADGE="STATUS — \`${VERDICT:-EXIT_${CMD_EXIT}}\`" ;;
+            esac
+          fi
 
           {
+            echo "<!-- assertledger-pr-verdict -->"
             echo "## AssertLedger (\`${INPUT_COMMAND}\`) — ${BADGE}"
             echo ""
 
@@ -345,7 +486,12 @@ runs:
                 SCHEMA_VER="$(jq -r '.schemaVersion // "n/a"' "${MANIFEST_PATH}")"
                 echo "| Field | Value |"
                 echo "| --- | --- |"
-                echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                if [[ "${INPUT_COMMAND}" == "replay" ]]; then
+                  echo "| Campaign Verdict | \`${CAMPAIGN_VERDICT:-unknown}\` |"
+                  echo "| Replay Integrity | \`${VERDICT:-unknown}\` |"
+                else
+                  echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                fi
                 echo "| Schema | \`${SCHEMA_VER}\` |"
                 echo "| \`decisionDigest\` | \`${DECISION_DIGEST}\` |"
                 echo "| \`artifactDigest\` | \`${ARTIFACT_DIGEST}\` |"
@@ -376,7 +522,8 @@ runs:
                 DECISION_DIGEST="$(jq -r '.decisionDigest // "n/a"' "${OUTPUT_FILE}")"
                 ARTIFACT_DIGEST="$(jq -r '.artifactDigest // "n/a"' "${OUTPUT_FILE}")"
                 SELECTED="$(jq -r '(.selectedCandidateIds // []) | join(", ")' "${OUTPUT_FILE}")"
-                REASONS="$(jq -r '(.reasonCodes // []) | join(", ")' "${OUTPUT_FILE}")"
+                REASONS="$(jq -r '(.reasonCodes // (if .reasonCode then [.reasonCode] else [] end)) | join(", ")' "${OUTPUT_FILE}")"
+                EXPLANATION="$(jq -r '.explanation // empty' "${OUTPUT_FILE}")"
                 echo "| Field | Value |"
                 echo "| --- | --- |"
                 echo "| Verdict | \`${VERDICT:-unknown}\` |"
@@ -385,6 +532,9 @@ runs:
                 fi
                 if [[ -n "${REASONS}" ]]; then
                   echo "| Reason Codes | \`${REASONS}\` |"
+                fi
+                if [[ -n "${EXPLANATION}" ]]; then
+                  echo "| Detail | ${EXPLANATION} |"
                 fi
                 echo "| \`decisionDigest\` | \`${DECISION_DIGEST}\` |"
                 echo "| \`artifactDigest\` | \`${ARTIFACT_DIGEST}\` |"
@@ -408,8 +558,76 @@ runs:
                 echo ""
               fi
             fi
-          } >> "${GITHUB_STEP_SUMMARY}"
+          } > "${SUMMARY_FILE}"
+
+          if [[ "${INPUT_SUMMARY}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          SUMMARY_OUT="${SUMMARY_FILE}"
         fi
+
+        echo "summary-file=${SUMMARY_OUT}" >> "${GITHUB_OUTPUT}"
 
         cat "${OUTPUT_FILE}"
         exit "${CMD_EXIT}"
+
+    - name: Publish sticky PR verdict comment
+      if: always() && steps.run.outputs.summary-file != '' && inputs.command != '' && inputs.comment-on-pr == 'true' && inputs.allow-unsafe-execution != 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        SUMMARY_FILE: ${{ steps.run.outputs.summary-file }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${SUMMARY_FILE:-}" || ! -f "${SUMMARY_FILE}" || -z "${GH_TOKEN:-}" || -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]] || ! command -v jq >/dev/null 2>&1; then
+          exit 0
+        fi
+
+        PR_NUM="$(jq -r '.pull_request.number // empty' "${GITHUB_EVENT_PATH}")"
+        if [[ ! "${PR_NUM}" =~ ^[0-9]+$ || ! "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+          exit 0
+        fi
+
+        API_BASE="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+        PAYLOAD_JSON="$(jq -Rs '{body: .}' "${SUMMARY_FILE}")"
+        EXISTING_ID=""
+        PAGE=1
+        while [[ "${PAGE}" -le 20 ]]; do
+          PAGE_JSON="$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${API_BASE}/issues/${PR_NUM}/comments?per_page=100&page=${PAGE}" 2>/dev/null || true)"
+          if [[ -z "${PAGE_JSON}" ]] || ! printf '%s' "${PAGE_JSON}" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            break
+          fi
+          FOUND_ID="$(printf '%s' "${PAGE_JSON}" \
+            | jq -r '[.[] | select((.user.login == "github-actions[bot]") and ((.body // "") | contains("<!-- assertledger-pr-verdict -->"))) | .id][0] // empty' 2>/dev/null || true)"
+          if [[ -n "${FOUND_ID}" && "${FOUND_ID}" =~ ^[0-9]+$ ]]; then
+            EXISTING_ID="${FOUND_ID}"
+            break
+          fi
+          PAGE_LEN="$(printf '%s' "${PAGE_JSON}" | jq -r 'length' 2>/dev/null || echo 0)"
+          if [[ "${PAGE_LEN}" -lt 100 ]]; then
+            break
+          fi
+          PAGE=$((PAGE + 1))
+        done
+
+        if [[ -n "${EXISTING_ID}" && "${EXISTING_ID}" =~ ^[0-9]+$ ]]; then
+          curl -fsSL -X PATCH \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD_JSON}" \
+            "${API_BASE}/issues/comments/${EXISTING_ID}" >/dev/null \
+            || echo "::warning::Failed to update AssertLedger PR comment #${EXISTING_ID} (check pull-requests: write permission)."
+        else
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD_JSON}" \
+            "${API_BASE}/issues/${PR_NUM}/comments" >/dev/null \
+            || echo "::warning::Failed to post AssertLedger PR comment on #${PR_NUM} (check pull-requests: write permission)."
+        fi

@@ -1,0 +1,84 @@
+name: AssertLedger PR Proof
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Job 1: Execute regression proof inside an isolated container with read-only permissions (zero write tokens).
+  prove-regression:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout full history (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prove regression test inside an isolated container
+        id: check
+        uses: hoklims/assertledger@v3.14.0
+        with:
+          command: check
+          # before defaults to git merge-base(PR base, PR head); after defaults to PR head.
+          # test & base-test are auto-detected from the diff when omitted.
+          # IMPORTANT: neutral MUST be a commit known to preserve the expected bug-free behavior
+          # (e.g. a follow-up docs/refactor commit on the fixed code, NOT an older buggy ancestor).
+          neutral: ${{ github.event.pull_request.head.sha }}
+          neutral-reason: "Replace with an independent bug-free commit ref that preserves expected behavior"
+          # Always run PR code inside a pinned-digest container image (never promote unsandboxed
+          # trusted-local artifacts into a write-token PR comment job).
+          container-image: "node@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          out: "assertledger-evidence"
+          report-html: "assertledger-evidence/report.html"
+
+      - name: Stage only the manifest emitted by the current check run
+        id: stage
+        if: always() && steps.check.outputs.manifest-path != ''
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ steps.check.outputs.manifest-path }}
+          REPORT_HTML: ${{ steps.check.outputs.report-html }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d "${RUNNER_TEMP}/assertledger-stage.XXXXXX")"
+          cp "${MANIFEST_PATH}" "${STAGE_DIR}/manifest.json"
+          if [[ -n "${REPORT_HTML}" && -f "${REPORT_HTML}" ]]; then
+            cp "${REPORT_HTML}" "${STAGE_DIR}/report.html"
+          fi
+          echo "dir=${STAGE_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload sealed manifest and Proof Explorer HTML
+        if: always() && steps.stage.outputs.dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: assertledger-proof-evidence
+          path: ${{ steps.stage.outputs.dir }}
+          if-no-files-found: error
+
+  # Job 2: Pure-Rust offline cryptographic replay + sticky PR verdict comment (zero PR code executed).
+  publish-verdict:
+    needs: prove-regression
+    if: always() && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Download sealed manifest
+        uses: actions/download-artifact@v4
+        with:
+          name: assertledger-proof-evidence
+          path: evidence
+
+      - name: Replay proof offline and post/update sticky PR comment
+        if: hashFiles('evidence/manifest.json') != ''
+        uses: hoklims/assertledger@v3.14.0
+        with:
+          command: replay
+          manifest: evidence/manifest.json
+          comment-on-pr: "true"

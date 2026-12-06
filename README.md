@@ -9,9 +9,9 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 [Quickstart](#quickstart-3-steps) · [Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.13.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Native `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
+**v3.14.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Native `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.13.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.14.0 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
 contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Cargo,
 Vitest, Bun, Node.js, or Docker are only needed as target runtimes when verifying repositories.
@@ -80,7 +80,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, edition 2024):
   ```sh
-  git clone --branch v3.13.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.14.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -464,16 +464,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Verify regression test
+      - name: Prove regression test on this PR
         id: assertledger
         uses: hoklims/assertledger@v3
         with:
-          command: verify
-          request: examples/node-test/request.json
-          allow-unsafe-execution: "true" # Opt-in only on trusted checkouts in isolated runners
+          command: check
+          # before defaults to merge-base(PR base, PR head); after defaults to PR head;
+          # test & base-test are auto-detected from the diff when omitted!
+          # neutral MUST be a bug-free commit that preserves the expected behavior.
+          neutral: ${{ github.event.pull_request.head.sha }}
+          neutral-reason: "Replace with an independent bug-free commit ref that preserves expected behavior"
+          allow-unsafe-execution: "true" # Or pass container-image: node@sha256:... for untrusted forks
           report-html: assertledger-report.html
-          summary: "true"
+          summary: "true" # For sticky PR comments, run `command: replay` + `comment-on-pr: "true"` in a separate job (see examples/github-actions/assertledger-pr-check.yml)
 
       - name: Upload Proof Explorer report
         if: always()
@@ -483,10 +490,10 @@ jobs:
           path: ${{ steps.assertledger.outputs.report-html }}
 ```
 
-`allow-unsafe-execution` defaults to `'false'`. Leave `command` empty to use the action in
+`allow-unsafe-execution` defaults to `'false'` and `comment-on-pr` defaults to `'false'`. Leave `command` empty to use the action in
 install-only mode (putting the verified `assertledger` binary on `PATH`), or set `command` to
-`doctor`, `demo`, `verify`, or `replay`. See [docs/reference.md](docs/reference.md#github-action-actionyml)
-for all inputs and outputs.
+`check`, `doctor`, `demo`, `verify`, or `replay`. See [`examples/github-actions/assertledger-pr-check.yml`](examples/github-actions/assertledger-pr-check.yml)
+and [docs/reference.md](docs/reference.md#github-action-actionyml) for all inputs and outputs.
 
 ## Documentation
 
