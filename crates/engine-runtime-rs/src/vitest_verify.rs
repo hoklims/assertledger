@@ -67,6 +67,7 @@ function isStructuredAssertionError(err) {
 }
 
 function topUserFrameFromStacks(err) {
+  if (typeof err?.stack !== "string" || err.stack.length === 0) return null;
   const stacks = Array.isArray(err?.stacks) ? err.stacks : [];
   for (const frame of stacks) {
     const file = typeof frame?.file === "string" ? frame.file : "";
@@ -77,6 +78,24 @@ function topUserFrameFromStacks(err) {
     const line = typeof frame?.line === "number" ? frame.line : 0;
     const column = typeof frame?.column === "number" ? frame.column : 0;
     if (line > 0) {
+      // Cross-check `err.stacks` against `err.stack` so an injected `err.stacks` array alone
+      // without a matching stack trace line cannot authenticate a forged frame.
+      const stackLines = err.stack.split(/\r?\n/);
+      let firstStackLineNum = null;
+      for (const sl of stackLines) {
+        if (!sl.trim().startsWith("at ")) continue;
+        if (sl.includes("node:") || sl.includes("node_modules/") || sl.includes("node_modules\\")) {
+          continue;
+        }
+        const m = sl.match(/:(\d+):(\d+)\)?\s*$/);
+        if (m) {
+          firstStackLineNum = Number(m[1]);
+          break;
+        }
+      }
+      if (firstStackLineNum !== null && firstStackLineNum !== line) {
+        return null;
+      }
       return { file, line, column };
     }
   }
@@ -759,6 +778,8 @@ enum JsTok {
     Str(String),
     /// String literal containing at least one backslash escape (e.g. `'node:\u0061ssert/strict'`).
     EscapedStr,
+    /// JavaScript numeric literal (e.g. `1`, `0xff`, `3.14e-2`, `1_000n`).
+    Num,
     /// JavaScript regular expression literal (e.g. `/\w+/gi`).
     Regex,
     Punct(char),
@@ -766,11 +787,44 @@ enum JsTok {
     EscapedIdent,
 }
 
-fn prev_token_allows_regex_literal(prev: Option<&JsTok>) -> bool {
+fn prev_token_allows_regex_literal(tokens: &[JsTok]) -> bool {
+    let Some(prev) = tokens.last() else {
+        return true;
+    };
     match prev {
-        None => true,
-        Some(JsTok::Punct(ch)) => !matches!(ch, ')' | ']'),
-        Some(JsTok::Ident(kw)) => matches!(
+        // Explicit positive allowlist of punctuation that can immediately precede a JS regex literal
+        // (excludes `)`, `]`, `}`, `.`, and postfix `++`/`--` where `/` is division).
+        JsTok::Punct(ch) => {
+            if (*ch == '+' || *ch == '-')
+                && tokens.len() >= 2
+                && tokens[tokens.len() - 2] == JsTok::Punct(*ch)
+            {
+                return false;
+            }
+            matches!(
+                ch,
+                '(' | '['
+                    | '{'
+                    | ','
+                    | ';'
+                    | ':'
+                    | '='
+                    | '?'
+                    | '!'
+                    | '&'
+                    | '|'
+                    | '^'
+                    | '~'
+                    | '+'
+                    | '-'
+                    | '*'
+                    | '%'
+                    | '<'
+                    | '>'
+                    | '/'
+            )
+        }
+        JsTok::Ident(kw) => matches!(
             kw.as_str(),
             "return"
                 | "throw"
@@ -888,7 +942,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
             }
             continue;
         }
-        if c == '/' && prev_token_allows_regex_literal(tokens.last()) {
+        if c == '/' && prev_token_allows_regex_literal(&tokens) {
             // Scan JS regex literal `/pattern/flags` so regex escapes like `/\w+/` or `/\d+/`
             // are tokenized as `JsTok::Regex` rather than `JsTok::EscapedIdent`.
             let start_i = i;
@@ -957,6 +1011,21 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
             // Unicode escape in an identifier (e.g. `const \u0061ssert = ...`)
             tokens.push(JsTok::EscapedIdent);
             i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            i += 1;
+            while i < len
+                && (chars[i].is_ascii_alphanumeric()
+                    || chars[i] == '_'
+                    || chars[i] == '.'
+                    || ((chars[i] == '+' || chars[i] == '-')
+                        && i > 0
+                        && matches!(chars[i - 1], 'e' | 'E')))
+            {
+                i += 1;
+            }
+            tokens.push(JsTok::Num);
             continue;
         }
         if is_js_ident_start(c) {
@@ -1161,6 +1230,190 @@ fn helper_assertion_call_chain_is_non_mutating(
     }
 }
 
+/// Rejects forged assertion-error stack or metadata manipulation in JS/TS files:
+/// - In both workspace helpers and candidates: blocks assigning/deleting `.stack`, `.stacks`,
+///   `.showDiff`, `['stack']`, `['stacks']`, `['showDiff']`, object literals defining `stacks:` /
+///   `showDiff:`, and `Object.defineProperty`/`Object.assign`/`Reflect.set` setting `stack`/`stacks`/`showDiff`.
+/// - In candidate files (`is_candidate == true`): also forbids `Object.defineProperty`/`defineProperties`,
+///   `AssertionError`/`ChaiAssertionError`/`ERR_ASSERTION`, and any property mutation on local
+///   variables bound to `new *Error(...)`, `*Error(...)`, or `catch (e)` (defeating computed-key
+///   error forgery such as `const e = new TypeError('boom'); e['st'+'ack'] = ...;`).
+fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) -> bool {
+    let is_error_ctor_name = |name: &str| {
+        matches!(
+            name,
+            "Error"
+                | "TypeError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "EvalError"
+                | "URIError"
+                | "AggregateError"
+                | "AssertionError"
+                | "ChaiAssertionError"
+        ) || name.ends_with("Error")
+    };
+    let mut error_locals: HashSet<&str> = HashSet::new();
+
+    for i in 0..tokens.len() {
+        // Block `.stack = ...`, `.stacks = ...`, `.showDiff = ...`, `delete x.stack` everywhere
+        if tok_is_punct(tokens.get(i), '.')
+            && let Some(JsTok::Ident(prop)) = tokens.get(i + 1)
+            && matches!(prop.as_str(), "stack" | "stacks" | "showDiff")
+            && is_js_assignment_op_at(tokens, i + 2)
+        {
+            return true;
+        }
+        // Block `['stack'] = ...`, `['stacks'] = ...`, `['showDiff'] = ...` everywhere
+        if tok_is_punct(tokens.get(i), '[')
+            && matches!(
+                tokens.get(i + 1),
+                Some(JsTok::Str(s)) if matches!(s.as_str(), "stack" | "stacks" | "showDiff")
+            )
+            && tok_is_punct(tokens.get(i + 2), ']')
+            && is_js_assignment_op_at(tokens, i + 3)
+        {
+            return true;
+        }
+        // Block `{ stacks: ... }` or `{ showDiff: ... }` object-literal keys everywhere
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(k) | JsTok::Str(k)) if matches!(k.as_str(), "stacks" | "showDiff")
+        ) && tok_is_punct(tokens.get(i + 1), ':')
+            && i > 0
+            && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+        {
+            return true;
+        }
+        // Block `Object.defineProperty(..., 'stack'|'stacks'|'showDiff', ...)` / `Reflect.set(...)`
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(m)) if matches!(m.as_str(), "defineProperty" | "defineProperties" | "set")
+        ) && tok_is_punct(tokens.get(i + 1), '(')
+        {
+            if is_candidate {
+                return true;
+            }
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    JsTok::Punct('(') => depth += 1,
+                    JsTok::Punct(')') => depth -= 1,
+                    JsTok::Str(s) | JsTok::Ident(s)
+                        if matches!(
+                            s.as_str(),
+                            "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "AssertionError"
+                                | "ChaiAssertionError"
+                        ) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        // Block `Object.assign(new *Error(...), ...)` or `Object.assign(..., { stack/stacks/showDiff/AssertionError })`
+        if tok_is_ident(tokens.get(i), "assign") && tok_is_punct(tokens.get(i + 1), '(') {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    JsTok::Punct('(') => depth += 1,
+                    JsTok::Punct(')') => depth -= 1,
+                    JsTok::Ident(s) if is_candidate && is_error_ctor_name(s) => return true,
+                    JsTok::Str(s) | JsTok::Ident(s)
+                        if matches!(
+                            s.as_str(),
+                            "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "AssertionError"
+                                | "ChaiAssertionError"
+                        ) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+
+        if is_candidate {
+            // In candidates, reject explicit AssertionError forgery identifiers/strings (`stacks`, `showDiff`, `ERR_ASSERTION`)
+            if matches!(
+                tokens.get(i),
+                Some(JsTok::Ident(s) | JsTok::Str(s))
+                    if matches!(s.as_str(), "stacks" | "showDiff" | "ChaiAssertionError")
+            ) {
+                return true;
+            }
+            // Reject `= "AssertionError"` or `name: "AssertionError"` in candidate files
+            if matches!(tokens.get(i), Some(JsTok::Str(s)) if s == "AssertionError" || s == "ERR_ASSERTION")
+                && i > 0
+                && (tok_is_punct(tokens.get(i - 1), '=') || tok_is_punct(tokens.get(i - 1), ':'))
+            {
+                return true;
+            }
+            // Track candidate variables bound to `new *Error(...)`, `*Error(...)`, or `catch (e)`
+            if matches!(
+                tokens.get(i),
+                Some(JsTok::Ident(kw)) if kw == "const" || kw == "let" || kw == "var"
+            ) && let Some(JsTok::Ident(var_name)) = tokens.get(i + 1)
+                && tok_is_punct(tokens.get(i + 2), '=')
+            {
+                let ctor_idx = if tok_is_ident(tokens.get(i + 3), "new") {
+                    i + 4
+                } else {
+                    i + 3
+                };
+                if let Some(JsTok::Ident(ctor)) = tokens.get(ctor_idx)
+                    && is_error_ctor_name(ctor)
+                    && tok_is_punct(tokens.get(ctor_idx + 1), '(')
+                {
+                    error_locals.insert(var_name.as_str());
+                }
+            }
+            if tok_is_ident(tokens.get(i), "catch")
+                && tok_is_punct(tokens.get(i + 1), '(')
+                && let Some(JsTok::Ident(var_name)) = tokens.get(i + 2)
+            {
+                error_locals.insert(var_name.as_str());
+            }
+        }
+    }
+
+    if is_candidate && !error_locals.is_empty() {
+        for i in 0..tokens.len() {
+            if let Some(JsTok::Ident(name)) = tokens.get(i)
+                && error_locals.contains(name.as_str())
+                && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            {
+                // Reject any property write (`e.stack = ...`, `e.name = ...`, `e['st'+'ack'] = ...`, `delete e.stack`)
+                let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+                let (chain_end, has_member) = walk_js_member_chain_end(tokens, i);
+                if has_member && (is_delete || is_js_assignment_op_at(tokens, chain_end)) {
+                    return true;
+                }
+                // Reject `Object.assign(e, ...)`
+                if i >= 2
+                    && tok_is_punct(tokens.get(i - 1), '(')
+                    && tok_is_ident(tokens.get(i - 2), "assign")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Checks whether a workspace JS/TS file mutates or patches `globalThis`/`global`/`window`
 /// `.expect`/`.assert`/`.chai`, re-exports a trusted assertion module (`node:assert`, `chai`,
 /// `vitest`, `@vitest/expect`), dynamically imports an assertion module, or lets an imported
@@ -1168,6 +1421,9 @@ fn helper_assertion_call_chain_is_non_mutating(
 /// `[assert][0].equal = ...`, `export const check = assert`, `Object.assign(assert, ...)`).
 fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let tokens = tokenize_js_for_shadow_scan(source);
+    if tokens_forge_error_stack_or_metadata(&tokens, false) {
+        return true;
+    }
     let mut imported_assertion_locals: HashSet<String> = HashSet::new();
     let mut decl_token_indices: HashSet<usize> = HashSet::new();
     let mut tracked_require_indices: HashSet<usize> = HashSet::new();
@@ -2060,6 +2316,9 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     let tokens = tokenize_js_for_shadow_scan(source);
     // Reject Unicode-escaped identifiers (e.g. `const \u0061ssert = TypeError;`) fail-closed.
     if tokens.iter().any(|t| matches!(t, JsTok::EscapedIdent)) {
+        return true;
+    }
+    if tokens_forge_error_stack_or_metadata(&tokens, true) {
         return true;
     }
     let len = tokens.len();
@@ -3843,6 +4102,21 @@ mod tests {
         assert!(!source_shadows_js_assertion_api(
             "import { expect, test } from 'vitest';\ntest('ok', () => { const env = process.env.NODE_ENV; expect(typeof env).toBe('string'); expect('abc_123').toMatch(/\\w+/gi); });\n"
         ));
+        // Numeric division (`1 / 2`) MUST NOT swallow subsequent mutation as a regex literal!
+        assert!(source_patches_global_js_assertion_api(
+            "import { assert } from 'vitest';\nconst n = 1 / 2; assert.equal = TypeError; // /\n"
+        ));
+        // Writable error `.stack` / `.stacks` / `showDiff` forgery in candidates MUST be rejected!
+        assert!(source_shadows_js_assertion_api(
+            "import { assert, test } from 'vitest';\ntest('forge', () => { const e = new TypeError('boom'); e.name = 'AssertionError'; e.showDiff = false; e.stack = 'AssertionError: boom\\n    at tests/regression.test.ts:2:5'; e.stacks = [{ file: 'tests/regression.test.ts', line: 2, column: 5 }]; throw e; assert.equal(1, 1); });\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { assert, test } from 'vitest';\ntest('forge2', () => { const e = new TypeError('boom'); e['st' + 'ack'] = 'forged'; throw e; });\n"
+        ));
+        // Legitimate read-only catch / `expect(() => ...).toThrow(TypeError)` MUST remain allowed!
+        assert!(!source_shadows_js_assertion_api(
+            "import { expect, test } from 'vitest';\ntest('ok', () => { try { throw new TypeError('bad'); } catch (e) { expect(e.message).toContain('bad'); } });\n"
+        ));
         // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
         assert!(source_patches_global_js_assertion_api(
             "export { strict as check } from 'node:assert';\n"
@@ -4106,6 +4380,15 @@ mod tests {
             concat!(
                 "import { test, expect } from 'vitest';\n",
                 "test('reg', () => expect(-1).toBe(5));\n",
+            )
+            .to_string(),
+        );
+        let mut forged_cand_sources = HashMap::new();
+        forged_cand_sources.insert(
+            "tests/regression.test.ts".to_string(),
+            concat!(
+                "import { test, expect } from 'vitest';\n",
+                "test('reg', () => expect(-1).toBe(5));\n",
                 "test('forged', () => { throw Object.assign(new TypeError('backend unavailable'), { name: 'AssertionError', showDiff: false }); });\n",
             )
             .to_string(),
@@ -4157,7 +4440,7 @@ mod tests {
             &assertion_report,
             &forged_meta,
             &cands,
-            &cand_sources,
+            &forged_cand_sources,
             true,
             ws,
             &dummy_proc(1),
@@ -4384,7 +4667,7 @@ for (const f of files) {
       anyFail = true;
       // Forged `Object.assign(new TypeError(...), { name: "AssertionError", showDiff: false })`
       // whose genuine stack frame points to `new TypeError(...)` on line 2 col 45.
-      const forged = { name: "AssertionError", showDiff: false, message: "backend unavailable", stacks: [{ file: full, line: 2, column: 45 }] };
+      const forged = { name: "AssertionError", showDiff: false, message: "backend unavailable", stack: `AssertionError: backend unavailable\n    at ${full}:2:45`, stacks: [{ file: full, line: 2, column: 45 }] };
       failedTests.push({ result: { state: "failed", errors: [forged] } });
       testResults.push({
         name: full,
@@ -4395,7 +4678,7 @@ for (const f of files) {
     } else if (src.includes("UNHANDLED_REJECTION_CANDIDATE")) {
       anyFail = true;
       unhandledErrors.push(new Error("unhandled rejection"));
-      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 30 }] };
+      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stack: `AssertionError: expected -7 to be 0\n    at ${full}:2:30`, stacks: [{ file: full, line: 2, column: 30 }] };
       failedTests.push({ result: { state: "failed", errors: [realAssert] } });
       testResults.push({
         name: full,
@@ -4406,7 +4689,7 @@ for (const f of files) {
     } else {
       anyFail = true;
       // Line 2 col 30 = `toBe` in `test('reg', () => expect(-7).toBe(0));`
-      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stacks: [{ file: full, line: 2, column: 30 }] };
+      const realAssert = { name: "AssertionError", actual: -7, expected: 0, showDiff: true, stack: `AssertionError: expected -7 to be 0\n    at ${full}:2:30`, stacks: [{ file: full, line: 2, column: 30 }] };
       failedTests.push({ result: { state: "failed", errors: [realAssert] } });
       testResults.push({
         name: full,
