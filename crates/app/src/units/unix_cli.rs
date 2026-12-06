@@ -2293,7 +2293,7 @@ mod tests {
                 valid: true,
                 decision_verified: true,
                 brief_summary: String::new(),
-                manifest: fresh_manifest,
+                manifest: fresh_manifest.clone(),
             },
             &git_repo,
         )
@@ -2303,6 +2303,37 @@ mod tests {
             dangling_meta.stale,
             "unresolved Git HEAD must fail closed instead of returning no-git"
         );
+
+        // Uninspectable `.git` metadata (e.g. refused worktree pointer or symlinked `.git`)
+        // must ALSO fail closed instead of falling back to `no-git`.
+        let uninspectable_repo = std::env::temp_dir().join(format!(
+            "assertledger-status-uninspectable-git-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&uninspectable_repo);
+        fs::create_dir_all(&uninspectable_repo).expect("mkdir uninspectable_repo");
+        fs::write(
+            uninspectable_repo.join(".git"),
+            "gitdir: /nonexistent/refused\n",
+        )
+        .expect("write malformed .git pointer");
+        let uninspectable_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest,
+            },
+            &uninspectable_repo,
+        )
+        .expect("extract uninspectable metadata");
+        assert_eq!(uninspectable_meta.freshness, "stale");
+        assert!(
+            uninspectable_meta.stale,
+            "refused/uninspectable .git metadata must fail closed as stale"
+        );
+        let _ = fs::remove_dir_all(&uninspectable_repo);
 
         let _ = fs::remove_dir_all(&git_repo);
         let _ = fs::remove_dir_all(&base);

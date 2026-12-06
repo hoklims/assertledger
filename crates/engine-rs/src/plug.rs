@@ -816,12 +816,17 @@ fn is_hex_oid(s: &str) -> bool {
 
 const MAX_GIT_SYMREF_DEPTH: usize = 8;
 
-/// Returns true when `root` resolves to a Git directory containing a `HEAD` entry.
-/// Used to distinguish a genuinely non-Git directory from a Git repository whose `HEAD`
-/// cannot be resolved (unborn branch, cyclic/dangling symref, or unreadable `HEAD`).
+/// Returns true when `root` has a Git `HEAD` entry OR a present/uninspectable `.git` entry
+/// (such as a symlinked `.git` directory or malformed worktree pointer refused by
+/// `resolve_git_dirs`), so callers fail closed instead of misclassifying the checkout as `no-git`.
 pub fn has_git_head_file(root: &Path) -> bool {
-    resolve_git_dirs(root)
-        .is_some_and(|info| fs::symlink_metadata(info.git_dir.join("HEAD")).is_ok())
+    if let Some(info) = resolve_git_dirs(root) {
+        return fs::symlink_metadata(info.git_dir.join("HEAD")).is_ok();
+    }
+    !matches!(
+        fs::symlink_metadata(root.join(".git")),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 fn is_safe_git_ref_name(ref_name: &str) -> bool {
