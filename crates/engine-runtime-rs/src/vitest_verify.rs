@@ -2156,34 +2156,115 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     false
 }
 
-fn extract_relative_module_specifiers(source: &str) -> Vec<String> {
+fn is_executable_js_ts_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".mjs")
+        || lower.ends_with(".cjs")
+}
+
+/// Lexically normalizes `.` and `..` path components without following symlinks on disk.
+fn normalize_lexical_path(path: &Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Checks whether any path component from `workspace` down to `target` is a symlink or escapes `workspace`.
+fn path_escapes_or_traverses_symlink(workspace: &Path, target: &Path) -> bool {
+    let norm_ws = normalize_lexical_path(workspace);
+    let norm_target = normalize_lexical_path(target);
+    let Ok(rel) = norm_target.strip_prefix(&norm_ws) else {
+        return true;
+    };
+    let mut cur = norm_ws;
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts relative module specifiers from static `import`/`export`, `require(...)`, AND
+/// dynamic `import(...)` inside a JS/TS file. Returns `Err(())` (fail closed) if a helper uses
+/// a non-literal/computed dynamic `import(expr)` or `require(expr)` or an escaped specifier.
+fn extract_relative_module_specifiers(source: &str) -> Result<Vec<String>, ()> {
     let tokens = tokenize_js_for_shadow_scan(source);
     let mut specs = Vec::new();
     for i in 0..tokens.len() {
-        // `import ... from "./..."` / `export ... from "./..."` / `import "./..."`
-        if (tok_is_ident(tokens.get(i), "from") || tok_is_ident(tokens.get(i), "import"))
-            && let Some(JsTok::Str(spec)) = tokens.get(i + 1)
-            && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/'))
+        // Static `import ... from "./..."` / `export ... from "./..."` / bare `import "./..."`
+        if tok_is_ident(tokens.get(i), "from")
+            || (tok_is_ident(tokens.get(i), "import") && !tok_is_punct(tokens.get(i + 1), '('))
         {
-            specs.push(spec.clone());
+            match tokens.get(i + 1) {
+                Some(JsTok::EscapedStr) => return Err(()),
+                Some(JsTok::Str(spec))
+                    if spec.starts_with("./")
+                        || spec.starts_with("../")
+                        || spec.starts_with('/') =>
+                {
+                    specs.push(spec.clone());
+                }
+                _ => {}
+            }
         }
-        // `require("./...")`
-        if tok_is_ident(tokens.get(i), "require")
+        // Dynamic `import("./...")` or `require("./...")`
+        if (tok_is_ident(tokens.get(i), "import") || tok_is_ident(tokens.get(i), "require"))
             && tok_is_punct(tokens.get(i + 1), '(')
-            && let Some(JsTok::Str(spec)) = tokens.get(i + 2)
-            && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/'))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
         {
-            specs.push(spec.clone());
+            match (tokens.get(i + 2), tokens.get(i + 3)) {
+                (Some(JsTok::Str(spec)), Some(JsTok::Punct(')'))) => {
+                    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
+                        specs.push(spec.clone());
+                    }
+                }
+                // Fail closed on computed or escaped dynamic `import(expr)` / `require(expr)` in helpers
+                _ => return Err(()),
+            }
         }
     }
-    specs
+    Ok(specs)
 }
 
 fn resolve_local_js_module(base_dir: &Path, spec: &str) -> Option<std::path::PathBuf> {
     let clean_spec = spec.split(['?', '#']).next().unwrap_or(spec);
     let raw = base_dir.join(clean_spec);
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    candidates.push(raw.clone());
+    // TypeScript ESM convention: `import './foo.js'` resolving to `./foo.ts` / `./foo.tsx` / `./foo.mts`
+    if let Some(stem) = clean_spec.strip_suffix(".js") {
+        for ts_ext in &[".ts", ".tsx", ".mts"] {
+            candidates.push(base_dir.join(format!("{stem}{ts_ext}")));
+        }
+    } else if let Some(stem) = clean_spec.strip_suffix(".mjs") {
+        candidates.push(base_dir.join(format!("{stem}.mts")));
+    } else if let Some(stem) = clean_spec.strip_suffix(".cjs") {
+        candidates.push(base_dir.join(format!("{stem}.cts")));
+    }
     const EXTS: &[&str] = &[
-        "",
         ".ts",
         ".tsx",
         ".mts",
@@ -2202,26 +2283,30 @@ fn resolve_local_js_module(base_dir: &Path, spec: &str) -> Option<std::path::Pat
         "/index.cjs",
     ];
     for ext in EXTS {
-        let candidate = if ext.is_empty() {
-            raw.clone()
-        } else if let Some(rest) = ext.strip_prefix('/') {
+        let candidate = if let Some(rest) = ext.strip_prefix('/') {
             raw.join(rest)
         } else {
             let mut s = raw.as_os_str().to_os_string();
             s.push(ext);
             std::path::PathBuf::from(s)
         };
+        candidates.push(candidate);
+    }
+    for candidate in candidates {
         if let Ok(meta) = std::fs::symlink_metadata(&candidate)
             && (meta.is_file() || meta.file_type().is_symlink())
         {
-            return Some(candidate);
+            return Some(normalize_lexical_path(&candidate));
         }
     }
     None
 }
 
-/// Transitively audits every relative module imported by candidate files regardless of directory
-/// name (`dist/`, `coverage/`, etc.), failing closed on symlinks or workspace escapes.
+/// Transitively audits every relative module imported by candidate files (static `import`/`export`,
+/// `require`, AND dynamic `import("./...")`) regardless of directory name (`dist/`, `coverage/`,
+/// etc.), skipping non-executable binary/static assets (e.g. `.png`, `.css`, `.svg`, `.json`),
+/// normalizing paths lexically so harmless circular imports terminate cleanly, and failing closed
+/// on symlinks, workspace escapes, or computed dynamic imports.
 fn candidate_imported_helpers_patch_assertions(
     workspace: &Path,
     cand_sources: &HashMap<String, String>,
@@ -2230,28 +2315,46 @@ fn candidate_imported_helpers_patch_assertions(
     let mut queue: std::collections::VecDeque<(std::path::PathBuf, String)> =
         std::collections::VecDeque::new();
     for (rel, content) in cand_sources {
-        let base_dir = workspace
-            .join(rel)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace.to_path_buf());
-        for spec in extract_relative_module_specifiers(content) {
+        let base_dir = normalize_lexical_path(
+            &workspace
+                .join(rel)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| workspace.to_path_buf()),
+        );
+        let Ok(specs) = extract_relative_module_specifiers(content) else {
+            return true;
+        };
+        for spec in specs {
             queue.push_back((base_dir.clone(), spec));
         }
     }
-    let mut depth_budget = 256usize;
+    let mut depth_budget = 512usize;
     while let Some((base_dir, spec)) = queue.pop_front() {
         if depth_budget == 0 {
             return true;
         }
         depth_budget -= 1;
         let Some(target) = resolve_local_js_module(&base_dir, &spec) else {
+            // If an explicit relative executable spec cannot be resolved on disk inside an
+            // existing workspace, fail closed only when workspace itself exists and spec looks executable.
+            let clean_spec = spec.split(['?', '#']).next().unwrap_or(&spec);
+            let has_asset_ext = Path::new(clean_spec)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| !is_executable_js_ts_file_name(&format!("x.{e}")));
+            if workspace.is_dir() && !has_asset_ext {
+                return true;
+            }
             continue;
         };
-        if let Ok(meta) = std::fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
-        {
+        if path_escapes_or_traverses_symlink(workspace, &target) {
             return true;
+        }
+        // Skip non-executable static/binary assets (e.g. `.png`, `.svg`, `.css`, `.json`, `.wasm`)
+        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !is_executable_js_ts_file_name(file_name) {
+            continue;
         }
         if !visited.insert(target.clone()) {
             continue;
@@ -2262,14 +2365,19 @@ fn candidate_imported_helpers_patch_assertions(
         if source_patches_global_js_assertion_api(&text) {
             return true;
         }
+        let Ok(next_specs) = extract_relative_module_specifiers(&text) else {
+            return true;
+        };
         if let Some(next_dir) = target.parent() {
-            for next_spec in extract_relative_module_specifiers(&text) {
+            for next_spec in next_specs {
                 queue.push_back((next_dir.to_path_buf(), next_spec));
             }
         }
     }
     false
 }
+
+const WORKSPACE_JS_SCAN_FILE_LIMIT: usize = 4096;
 
 fn workspace_shadows_js_assertion_api(
     workspace: &Path,
@@ -2306,19 +2414,12 @@ fn workspace_shadows_js_assertion_api(
             }
             if ft.is_dir() {
                 stack.push(path);
-            } else if ft.is_file()
-                && (name_str.ends_with(".ts")
-                    || name_str.ends_with(".tsx")
-                    || name_str.ends_with(".mts")
-                    || name_str.ends_with(".cts")
-                    || name_str.ends_with(".js")
-                    || name_str.ends_with(".jsx")
-                    || name_str.ends_with(".mjs")
-                    || name_str.ends_with(".cjs"))
-            {
+            } else if ft.is_file() && is_executable_js_ts_file_name(&name_str) {
                 inspected += 1;
-                if inspected > 512 {
-                    break;
+                if inspected > WORKSPACE_JS_SCAN_FILE_LIMIT {
+                    // Fail closed if the workspace exceeds our scan budget so uninspected
+                    // modules cannot silently mutate Vitest/Chai assertions.
+                    return true;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path)
                     && source_patches_global_js_assertion_api(&text)
@@ -2326,9 +2427,6 @@ fn workspace_shadows_js_assertion_api(
                     return true;
                 }
             }
-        }
-        if inspected > 512 {
-            break;
         }
     }
     false
@@ -3280,6 +3378,65 @@ mod tests {
         );
         assert!(workspace_shadows_js_assertion_api(&dist_ws, &dist_cands));
         let _ = std::fs::remove_dir_all(&dist_ws);
+
+        // Helper with dynamic `await import('./patch.mjs')` -> caught transitively!
+        let dyn_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-dyn-helper-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dyn_ws);
+        std::fs::create_dir_all(dyn_ws.join("src/sub")).expect("create src/sub");
+        std::fs::write(
+            dyn_ws.join("src/loader.mjs"),
+            "export async function load() { await import('./patch.mjs'); }\n",
+        )
+        .expect("write loader");
+        std::fs::write(
+            dyn_ws.join("src/patch.mjs"),
+            "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+        )
+        .expect("write patch");
+        let mut dyn_cands = HashMap::new();
+        dyn_cands.insert(
+            "tests/regression.test.ts".to_string(),
+            "import { load } from '../src/loader.mjs';\nimport { assert, test } from 'vitest';\ntest('x', async () => { await load(); assert.equal(1, 2); });\n"
+                .to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(&dyn_ws, &dyn_cands));
+        let _ = std::fs::remove_dir_all(&dyn_ws);
+
+        // Harmless circular relative imports (`src/a.js` <-> `src/sub/b.js`) AND binary `.png` asset import MUST pass!
+        let cycle_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-cycle-asset-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cycle_ws);
+        std::fs::create_dir_all(cycle_ws.join("src/sub")).expect("create src/sub");
+        std::fs::create_dir_all(cycle_ws.join("assets")).expect("create assets");
+        std::fs::write(
+            cycle_ws.join("src/a.js"),
+            "import { b } from './sub/b.js';\nexport const a = () => b();\n",
+        )
+        .expect("write a.js");
+        std::fs::write(
+            cycle_ws.join("src/sub/b.js"),
+            "import { a } from '../a.js';\nexport const b = () => (a ? 1 : 0);\n",
+        )
+        .expect("write b.js");
+        // Non-UTF-8 PNG binary bytes
+        std::fs::write(
+            cycle_ws.join("assets/logo.png"),
+            [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE],
+        )
+        .expect("write logo.png");
+        let mut cycle_cands = HashMap::new();
+        cycle_cands.insert(
+            "tests/regression.test.ts".to_string(),
+            "import { a } from '../src/a.js';\nimport logo from '../assets/logo.png';\nimport { test, expect } from 'vitest';\ntest('ok', () => expect(a() + logo.length).toBe(1));\n"
+                .to_string(),
+        );
+        assert!(!workspace_shadows_js_assertion_api(&cycle_ws, &cycle_cands));
+        let _ = std::fs::remove_dir_all(&cycle_ws);
         assert!(!source_patches_global_js_assertion_api(
             "import { describe, test } from 'vitest';\nexport const helper = () => test('ok', () => {});\n"
         ));

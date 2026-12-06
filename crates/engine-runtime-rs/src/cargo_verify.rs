@@ -979,8 +979,8 @@ fn workspace_shadows_rust_assertion_macro(
                 stack.push(path);
             } else if ft.is_file() && name_str.ends_with(".rs") {
                 inspected += 1;
-                if inspected > 512 {
-                    break;
+                if inspected > 4096 {
+                    return true;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path)
                     && source_shadows_rust_assertion_macro(&text)
@@ -1385,7 +1385,7 @@ fn discover_baseline_targets_and_tests(
                 stack.push(path);
             } else if ft.is_file() && name_str.ends_with(".rs") {
                 inspected += 1;
-                if inspected > 512 {
+                if inspected > 4096 {
                     break;
                 }
                 let Ok(rel) = path.strip_prefix(workspace) else {
