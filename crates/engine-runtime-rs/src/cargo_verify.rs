@@ -878,7 +878,7 @@ fn find_matching_candidate_source<'a>(
     panic_file: &str,
     cand_sources: &'a [(String, String)],
     manifest_dir: Option<&str>,
-) -> Option<&'a str> {
+) -> Option<(&'a str, &'a str)> {
     let norm_panic = panic_file.replace('\\', "/");
     let norm_panic = norm_panic.trim_start_matches("./");
     let panic_cmp = if cfg!(windows) {
@@ -915,7 +915,7 @@ fn find_matching_candidate_source<'a>(
             norm_cand.to_string()
         };
         if panic_cmp == cand_cmp || prefixed_panic_cmp.as_deref() == Some(cand_cmp.as_str()) {
-            Some(content.as_str())
+            Some((cand_path.as_str(), content.as_str()))
         } else {
             None
         }
@@ -1542,9 +1542,13 @@ fn is_rust_panic_runtime_frame(sym: &str) -> bool {
         || sym.contains("__rust_begin_short_backtrace")
 }
 
+/// Verifies that backtrace frame location `at_file` resolves to the exact canonical candidate
+/// file `cand_path` (repository-root-relative, e.g. `core/src/__assertledger_inline_cand_avatar.rs`).
+/// Locking backtrace provenance to `cand_path` ensures a panic from a workspace-root dependency
+/// (`<ws>/src/lib.rs`) can NEVER be falsely credited to a child candidate (`core/src/lib.rs`).
 fn backtrace_file_matches_panic_file(
     at_file: &str,
-    panic_file: &str,
+    cand_path: &str,
     workspace: Option<&Path>,
     manifest_dir: Option<&str>,
 ) -> bool {
@@ -1558,19 +1562,20 @@ fn backtrace_file_matches_panic_file(
         }
     };
     let at_norm = norm(at_file);
-    let panic_norm = norm(panic_file);
-    if at_norm == panic_norm {
+    let cand_norm = norm(cand_path);
+    if at_norm == cand_norm {
         return true;
     }
-    let dir_clean = manifest_dir
-        .map(|d| d.replace('\\', "/"))
-        .map(|d| d.trim_matches('/').to_string())
-        .filter(|d| !d.is_empty());
-    let dir_cmp = dir_clean.as_deref().map(&norm);
-    if let Some(ref d_cmp) = dir_cmp {
-        let manifest_rel = format!("{d_cmp}/{panic_norm}");
-        if at_norm == manifest_rel {
-            return true;
+    if let Some(d_raw) = manifest_dir {
+        let d_clean = d_raw.replace('\\', "/");
+        let d_clean = d_clean.trim_matches('/');
+        if !d_clean.is_empty() {
+            let d_prefix = format!("{}/", norm(d_clean));
+            if let Some(manifest_rel_cand) = cand_norm.strip_prefix(&d_prefix)
+                && at_norm == manifest_rel_cand
+            {
+                return true;
+            }
         }
     }
     if let Some(ws) = workspace {
@@ -1581,47 +1586,35 @@ fn backtrace_file_matches_panic_file(
         } else {
             ws_trimmed.to_string()
         };
-        let expected_abs = format!("{ws_cmp}/{panic_norm}");
+        let expected_abs = format!("{ws_cmp}/{cand_norm}");
         if at_norm == expected_abs {
             return true;
         }
-        if let Some(ref d_cmp) = dir_cmp {
-            let expected_manifest_abs = format!("{ws_cmp}/{d_cmp}/{panic_norm}");
-            if at_norm == expected_manifest_abs {
-                return true;
+        // In Cargo workspaces, canonical candidate paths are workspace-relative (e.g. `z/src/lib.rs`)
+        // while backtrace frames often report paths relative to the executing package root
+        // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
+        // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
+        let cand_rel = cand_path.replace('\\', "/");
+        let cand_rel = cand_rel.trim_start_matches("./");
+        let full_cand = ws.join(cand_rel);
+        let mut cur = full_cand.parent();
+        while let Some(dir) = cur {
+            if !dir.starts_with(ws) || dir == ws {
+                break;
             }
-        }
-        // In Cargo workspaces (including workspaces located under `--manifest-path <dir>/Cargo.toml`),
-        // panic headers report workspace-relative paths (e.g. `z/src/lib.rs`) while backtrace frames
-        // often report paths relative to the executing package root (e.g. `./src/lib.rs`). Walk
-        // upward from the candidate file to its nearest member `Cargo.toml` within `workspace`
-        // (without following symlinks) and check package-relative match.
-        let panic_rel = panic_file.replace('\\', "/");
-        let panic_rel = panic_rel.trim_start_matches("./");
-        let mut candidate_full_paths = vec![ws.join(panic_rel)];
-        if let Some(ref d_raw) = dir_clean {
-            candidate_full_paths.push(ws.join(d_raw).join(panic_rel));
-        }
-        for full_panic in candidate_full_paths {
-            let mut cur = full_panic.parent();
-            while let Some(dir) = cur {
-                if !dir.starts_with(ws) || dir == ws {
-                    break;
-                }
-                let manifest = dir.join("Cargo.toml");
-                if std::fs::symlink_metadata(&manifest)
-                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-                {
-                    if let Ok(pkg_rel) = full_panic.strip_prefix(dir) {
-                        let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
-                        if at_norm == pkg_rel_norm {
-                            return true;
-                        }
+            let manifest = dir.join("Cargo.toml");
+            if std::fs::symlink_metadata(&manifest)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            {
+                if let Ok(pkg_rel) = full_cand.strip_prefix(dir) {
+                    let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
+                    if at_norm == pkg_rel_norm {
+                        return true;
                     }
-                    break;
                 }
-                cur = dir.parent();
+                break;
             }
+            cur = dir.parent();
         }
     }
     false
@@ -1721,7 +1714,8 @@ fn is_rust_assertion_failure_block(
         return false;
     }
     let (header_idx, panic_file, line_num, col_num) = matching_headers[0];
-    let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources, manifest_dir)
+    let Some((cand_path, cand_source)) =
+        find_matching_candidate_source(panic_file, cand_sources, manifest_dir)
     else {
         return false;
     };
@@ -1731,7 +1725,7 @@ fn is_rust_assertion_failure_block(
     if !verify_rust_panic_backtrace(
         &lines,
         header_idx,
-        panic_file,
+        cand_path,
         line_num,
         macro_kind,
         workspace,
@@ -3067,6 +3061,24 @@ mod nested {
             false,
             Some(&cargo_ws),
             None,
+        ));
+        // A workspace-root dependency panicking at `<ws>/src/lib.rs` (reported in panic header as
+        // `src/lib.rs`) MUST NEVER be credited to child candidate `core/src/lib.rs` even with
+        // `--manifest-path core/Cargo.toml`!
+        let child_lib_cands = vec![(
+            "core/src/lib.rs".to_string(),
+            "#[test]\nfn x() { assert!(root::fail()); }\n".to_string(),
+        )];
+        let root_lib_abs = format!("{}/src/lib.rs", cargo_ws.to_string_lossy());
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            &format!(
+                "thread 'x' panicked at src/lib.rs:2:10:\nassertion failed: false\nstack backtrace:\n   0: core::panicking::panic\n   1: root::fail\n             at {root_lib_abs}:2\n"
+            ),
+            &child_lib_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
         ));
         let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!

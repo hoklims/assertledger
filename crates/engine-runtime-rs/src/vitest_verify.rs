@@ -928,9 +928,17 @@ fn prev_token_allows_regex_literal(tokens: &[JsTok]) -> bool {
 }
 
 fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
+    tokenize_js_with_newlines(source).0
+}
+
+/// Tokenizes JS/TS source and records in `has_newline_before[i]` whether a JS line terminator
+/// (`\n`, `\r`, U+2028, U+2029) appeared in whitespace or comments immediately before `tokens[i]`.
+fn tokenize_js_with_newlines(source: &str) -> (Vec<JsTok>, Vec<bool>) {
     let chars: Vec<char> = source.chars().collect();
     let len = chars.len();
     let mut tokens = Vec::new();
+    let mut has_newline_before = Vec::new();
+    let mut saw_newline = false;
     let mut i = 0usize;
     let mut template_expr_depths: Vec<usize> = Vec::new();
 
@@ -938,6 +946,8 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
         |chars: &[char],
          i: &mut usize,
          tokens: &mut Vec<JsTok>,
+         has_newline_before: &mut Vec<bool>,
+         saw_newline: &mut bool,
          template_expr_depths: &mut Vec<usize>| {
             let mut val = String::new();
             let mut has_escape = false;
@@ -954,6 +964,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                     } else {
                         tokens.push(JsTok::Str(val));
                     }
+                    has_newline_before.push(std::mem::take(saw_newline));
                     template_expr_depths.push(0);
                     *i += 2;
                     return;
@@ -964,6 +975,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                     } else {
                         tokens.push(JsTok::Str(val));
                     }
+                    has_newline_before.push(std::mem::take(saw_newline));
                     *i += 1;
                     return;
                 }
@@ -975,6 +987,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
             } else {
                 tokens.push(JsTok::Str(val));
             }
+            has_newline_before.push(std::mem::take(saw_newline));
         };
 
     while i < len {
@@ -983,7 +996,14 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
         if c == '}' && template_expr_depths.last().copied() == Some(0) {
             template_expr_depths.pop();
             i += 1;
-            scan_template_chunk(&chars, &mut i, &mut tokens, &mut template_expr_depths);
+            scan_template_chunk(
+                &chars,
+                &mut i,
+                &mut tokens,
+                &mut has_newline_before,
+                &mut saw_newline,
+                &mut template_expr_depths,
+            );
             continue;
         }
         if c == '{' && !template_expr_depths.is_empty() {
@@ -991,6 +1011,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 *top += 1;
             }
             tokens.push(JsTok::Punct('{'));
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             i += 1;
             continue;
         }
@@ -999,10 +1020,14 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 *top = top.saturating_sub(1);
             }
             tokens.push(JsTok::Punct('}'));
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             i += 1;
             continue;
         }
         if c.is_whitespace() {
+            if is_js_line_terminator(c) {
+                saw_newline = true;
+            }
             i += 1;
             continue;
         }
@@ -1019,6 +1044,9 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 if chars[i] == '*' && i + 1 < len && chars[i + 1] == '/' {
                     i += 2;
                     break;
+                }
+                if is_js_line_terminator(chars[i]) {
+                    saw_newline = true;
                 }
                 i += 1;
             }
@@ -1052,10 +1080,12 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
             }
             if closed {
                 tokens.push(JsTok::Regex);
+                has_newline_before.push(std::mem::take(&mut saw_newline));
                 continue;
             }
             i = start_i + 1;
             tokens.push(JsTok::Punct('/'));
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             continue;
         }
         if c == '\'' || c == '"' {
@@ -1082,16 +1112,25 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
             } else {
                 tokens.push(JsTok::Str(val));
             }
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             continue;
         }
         if c == '`' {
             i += 1;
-            scan_template_chunk(&chars, &mut i, &mut tokens, &mut template_expr_depths);
+            scan_template_chunk(
+                &chars,
+                &mut i,
+                &mut tokens,
+                &mut has_newline_before,
+                &mut saw_newline,
+                &mut template_expr_depths,
+            );
             continue;
         }
         if c == '\\' {
             // Unicode escape in an identifier (e.g. `const \u0061ssert = ...`)
             tokens.push(JsTok::EscapedIdent);
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             i += 1;
             continue;
         }
@@ -1108,6 +1147,7 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 i += 1;
             }
             tokens.push(JsTok::Num);
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             continue;
         }
         if is_js_ident_start(c) {
@@ -1117,12 +1157,14 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 i += 1;
             }
             tokens.push(JsTok::Ident(chars[start..i].iter().collect()));
+            has_newline_before.push(std::mem::take(&mut saw_newline));
             continue;
         }
         tokens.push(JsTok::Punct(c));
+        has_newline_before.push(std::mem::take(&mut saw_newline));
         i += 1;
     }
-    tokens
+    (tokens, has_newline_before)
 }
 
 fn tok_is_ident(tok: Option<&JsTok>, name: &str) -> bool {
@@ -1834,20 +1876,28 @@ fn extract_safe_shadowable_bindings(
 }
 
 /// Collects token indices of `window` / `self` that are strictly lexically shadowed by a local
-/// parameter or variable binding (never initialized from an unshadowed global object or bare `this`).
-/// Scoped to the declaring function/arrow/block so a parameter `function f(window) {}` NEVER
-/// relaxes top-level `const g = window;` outside `f`.
-fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<usize> {
+/// parameter or immutable `const` binding (never initialized from an unshadowed global object or
+/// bare `this`, and never reassigned directly or via destructuring).
+/// Scoped to the declaring function/arrow/block (terminating concise arrows at both punctuation
+/// and ASI newline boundaries) so a local binding NEVER relaxes top-level global `window` accesses.
+fn collect_lexically_shadowed_window_self_indices(
+    tokens: &[JsTok],
+    has_newline_before: &[bool],
+) -> HashSet<usize> {
     struct ConciseArrowFrame {
         paren_depth: usize,
         bracket_depth: usize,
         brace_depth: usize,
     }
 
-    // Fail closed for `window` or `self` if the file ever reassigns it to a global/DOM-window
-    // alias (e.g. `let window = getRange(); window = frames; const g = window;`).
+    // Fail closed for `window` or `self` if the file ever reassigns it anywhere (either directly
+    // via `window = ...` / `window ??= ...` OR via destructuring assignment `({ window } = ...)` /
+    // `([window] = ...)`), regardless of the RHS expression. Combined with only allowing immutable
+    // `const` variable declarations, this structurally prevents post-declaration rebinding to
+    // `frames`/`top`/`parent` or any indirect alias.
     let mut poisoned_names: HashSet<&str> = HashSet::new();
     for i in 0..tokens.len() {
+        // 1. Direct non-declaration assignment (`window = ...`, `window ??= ...`)
         if let Some(JsTok::Ident(name)) = tokens.get(i)
             && is_shadowable_dom_global_name(name)
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
@@ -1858,29 +1908,69 @@ fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<u
                     Some(JsTok::Ident(kw)) if kw == "const" || kw == "let" || kw == "var"
                 ))
         {
-            let rhs_start = if tok_is_punct(tokens.get(i + 1), '=') {
-                i + 2
-            } else {
-                i + 4
-            };
-            let mut rhs_end = rhs_start;
-            let mut rd = 0usize;
-            while rhs_end < tokens.len() {
-                match &tokens[rhs_end] {
-                    JsTok::Punct('(') | JsTok::Punct('[') | JsTok::Punct('{') => rd += 1,
-                    JsTok::Punct(')') | JsTok::Punct(']') | JsTok::Punct('}') => {
-                        if rd == 0 {
-                            break;
+            let is_param_default = i > 0
+                && (tok_is_punct(tokens.get(i - 1), '(') || tok_is_punct(tokens.get(i - 1), ','))
+                && {
+                    let mut depth = 0usize;
+                    let mut back = i;
+                    let mut open_p = None;
+                    while back > 0 {
+                        back -= 1;
+                        match tokens[back] {
+                            JsTok::Punct(')') => depth += 1,
+                            JsTok::Punct('(') => {
+                                if depth == 0 {
+                                    open_p = Some(back);
+                                    break;
+                                }
+                                depth -= 1;
+                            }
+                            _ => {}
                         }
-                        rd -= 1;
                     }
-                    JsTok::Punct(';') | JsTok::Punct(',') if rd == 0 => break,
+                    open_p
+                        .and_then(|op| {
+                            find_matching_paren(tokens, op)
+                                .and_then(|cp| classify_param_list_continuation(tokens, op, cp))
+                        })
+                        .is_some()
+                };
+            if !is_param_default {
+                poisoned_names.insert(if name == "window" { "window" } else { "self" });
+            }
+        }
+        // 2. Destructuring assignment (`{ ... window ... } = ...` or `[ ... window ... ] = ...`
+        //    not preceded by `const`/`let`/`var`)
+        if matches!(tokens.get(i), Some(JsTok::Punct('{' | '[')))
+            && !(i > 0
+                && matches!(
+                    tokens.get(i - 1),
+                    Some(JsTok::Ident(kw)) if kw == "const" || kw == "let" || kw == "var"
+                ))
+        {
+            let open_ch = match tokens[i] {
+                JsTok::Punct(ch) => ch,
+                _ => unreachable!(),
+            };
+            let close_ch = if open_ch == '{' { '}' } else { ']' };
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j] {
+                    JsTok::Punct(c) if c == open_ch => depth += 1,
+                    JsTok::Punct(c) if c == close_ch => depth -= 1,
                     _ => {}
                 }
-                rhs_end += 1;
+                j += 1;
             }
-            if expr_tokens_reference_unshadowed_global(tokens, rhs_start, rhs_end, &[]) {
-                poisoned_names.insert(if name == "window" { "window" } else { "self" });
+            if depth == 0 && is_js_assignment_op_at(tokens, j) {
+                for tok in &tokens[i + 1..j.saturating_sub(1)] {
+                    if let JsTok::Ident(name) = tok
+                        && is_shadowable_dom_global_name(name)
+                    {
+                        poisoned_names.insert(if name == "window" { "window" } else { "self" });
+                    }
+                }
             }
         }
     }
@@ -1891,7 +1981,7 @@ fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<u
     // Maps the `{` or arrow `>` token index where pending parameter bindings activate.
     let mut pending_at_brace: HashMap<usize, Vec<String>> = HashMap::new();
     let mut pending_at_arrow_gt: HashMap<usize, Vec<String>> = HashMap::new();
-    // Maps a variable declaration's `=`/`of`/`in` boundary to the bindings that become active
+    // Maps a `const` declaration's `=` boundary to the bindings that become active
     // AFTER its initializer expression ends (preventing `const window = window` self-shadowing).
     let mut pending_var_bindings: Vec<(usize, Vec<String>)> = Vec::new();
 
@@ -1900,7 +1990,7 @@ fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<u
     let mut brace_depth = 0usize;
 
     for i in 0..tokens.len() {
-        // Activate any variable bindings whose initializer finished at or before `i`.
+        // Activate any `const` bindings whose initializer finished at or before `i`.
         let mut remaining_pending = Vec::new();
         for (activate_at, names) in pending_var_bindings.drain(..) {
             if i >= activate_at {
@@ -1915,13 +2005,65 @@ fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<u
         }
         pending_var_bindings = remaining_pending;
 
-        // Pop any concise-arrow expression scopes that terminate at `i`.
+        // Pop any concise-arrow expression scopes that terminate at `i` (explicit delimiter,
+        // statement keyword, or ASI newline boundary after a completed expression).
         while let Some(Some(frame)) = concise_frames.last() {
             let at_start_depth = paren_depth == frame.paren_depth
                 && bracket_depth == frame.bracket_depth
                 && brace_depth == frame.brace_depth;
-            let is_term =
-                at_start_depth && matches!(tokens[i], JsTok::Punct(',' | ';' | ')' | ']' | '}'));
+            let is_stmt_keyword = matches!(
+                tokens.get(i),
+                Some(JsTok::Ident(kw))
+                    if matches!(
+                        kw.as_str(),
+                        "const"
+                            | "let"
+                            | "var"
+                            | "function"
+                            | "class"
+                            | "import"
+                            | "export"
+                            | "return"
+                            | "throw"
+                            | "if"
+                            | "for"
+                            | "while"
+                            | "do"
+                            | "switch"
+                            | "try"
+                            | "catch"
+                            | "finally"
+                            | "break"
+                            | "continue"
+                            | "debugger"
+                            | "interface"
+                            | "type"
+                            | "enum"
+                    )
+            );
+            let is_asi_boundary = has_newline_before.get(i).copied().unwrap_or(false)
+                && i > 0
+                && matches!(
+                    tokens.get(i - 1),
+                    Some(
+                        JsTok::Ident(_)
+                            | JsTok::Num
+                            | JsTok::Str(_)
+                            | JsTok::EscapedStr
+                            | JsTok::Regex
+                            | JsTok::Punct(')' | ']' | '}')
+                    )
+                )
+                && !matches!(
+                    tokens.get(i),
+                    Some(JsTok::Punct(
+                        '.' | '?' | ':' | '&' | '|' | '+' | '-' | '*' | '/' | '%' | '=' | '<' | '>'
+                    ))
+                );
+            let is_term = at_start_depth
+                && (matches!(tokens[i], JsTok::Punct(',' | ';' | ')' | ']' | '}'))
+                    || is_stmt_keyword
+                    || is_asi_boundary);
             if is_term {
                 scopes.pop();
                 concise_frames.pop();
@@ -1987,11 +2129,9 @@ fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<u
             }
         }
 
-        // Variable declarations: `const`/`let`/`var <pattern> = <rhs>` and `for (const window of/in <iter>)`
-        if matches!(
-            tokens.get(i),
-            Some(JsTok::Ident(kw)) if kw == "const" || kw == "let" || kw == "var"
-        ) {
+        // Immutable `const` variable declarations (`const <pattern> = <rhs>` and `for (const window of/in <iter>)`).
+        // Mutable `let`/`var` bindings are intentionally NOT exempted so they can never be rebound to a global alias.
+        if tok_is_ident(tokens.get(i), "const") {
             let mut j = i + 1;
             let mut d = 0usize;
             let mut sep_idx = None;
@@ -2506,7 +2646,7 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
 /// assertion binding escape direct invocation (e.g. `assert.equal = TypeError`, `mutate(assert)`,
 /// `[assert][0].equal = ...`, `export const check = assert`, `Object.assign(assert, ...)`).
 fn source_patches_global_js_assertion_api(source: &str) -> bool {
-    let tokens = tokenize_js_for_shadow_scan(source);
+    let (tokens, has_newline_before) = tokenize_js_with_newlines(source);
     if tokens_forge_error_stack_or_metadata(&tokens, false) {
         return true;
     }
@@ -2514,7 +2654,8 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let mut decl_token_indices: HashSet<usize> = HashSet::new();
     let mut tracked_require_indices: HashSet<usize> = HashSet::new();
     let mut safe_spy_target_indices: HashSet<usize> = HashSet::new();
-    let local_shadowed_globals = collect_lexically_shadowed_window_self_indices(&tokens);
+    let local_shadowed_globals =
+        collect_lexically_shadowed_window_self_indices(&tokens, &has_newline_before);
 
     // Pass 1: collect all static ESM `import` and CommonJS `require` assertion bindings
     // (handling hoisted ESM imports) and reject re-exports / dynamic assertion imports / global patches.
@@ -3459,7 +3600,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     if source_patches_global_js_assertion_api(source) {
         return true;
     }
-    let tokens = tokenize_js_for_shadow_scan(source);
+    let (tokens, has_newline_before) = tokenize_js_with_newlines(source);
     // Reject Unicode-escaped identifiers (e.g. `const \u0061ssert = TypeError;`) fail-closed.
     if tokens.iter().any(|t| matches!(t, JsTok::EscapedIdent)) {
         return true;
@@ -3467,7 +3608,8 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     if tokens_forge_error_stack_or_metadata(&tokens, true) {
         return true;
     }
-    let local_shadowed_globals = collect_lexically_shadowed_window_self_indices(&tokens);
+    let local_shadowed_globals =
+        collect_lexically_shadowed_window_self_indices(&tokens, &has_newline_before);
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
@@ -6024,6 +6166,33 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst v = vi.unstubAllEnvs();\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        // Concise arrow scope MUST terminate at ASI newline boundaries (never leak to next statement)!
+        assert!(source_patches_global_js_assertion_api(
+            "const f = window => window\nconst g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const f = window => window\nconst g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const f = window => window\nfoo(window)\n"
+        ));
+        // Multi-line chained concise arrow MUST remain allowed!
+        assert!(!source_patches_global_js_assertion_api(
+            "export const freeSlots = (window: DayWindow) =>\n  slots\n    .filter((s) => s.start >= window.start)\n    .map((s) => fit(s, window))\n"
+        ));
+        // Mutable `let` and destructuring reassignment MUST NOT preserve shadow exemptions!
+        assert!(source_patches_global_js_assertion_api(
+            "let window = {}; ({ window } = { window: frames }); const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "let window = {}; ({ window } = { window: frames }); const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: DayWindow) { ({ window } = { window: frames }); const g = window; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: DayWindow) { const a = frames; window = a; const g = window; }\n"
         ));
         // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
