@@ -36,6 +36,18 @@ use std::path::Path;
 const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
 const CONTROLLED_META_MAXIMUM_BYTES: usize = 512 * 1024;
 
+/// Controlled Node ESM preload loaded via `node --import <file-url>` before `vitest.mjs`
+/// (and inherited automatically by Node worker threads and forked child processes).
+/// Freezes Node's built-in `node:assert` / `node:assert/strict` namespaces before any
+/// workspace or candidate code runs so mutating `assert.equal` or `check.equal` via any
+/// alias or re-export fails immediately with `TypeError`.
+const VITEST_FREEZE_PRELOAD_SOURCE: &str = r#"import nodeAssert from "node:assert";
+import nodeAssertStrict from "node:assert/strict";
+try { Object.freeze(nodeAssertStrict); } catch {}
+try { Object.freeze(nodeAssert); } catch {}
+try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } catch {}
+"#;
+
 const VITEST_META_REPORTER_SOURCE: &str = r#"import { writeFileSync } from "node:fs";
 const outPath = process.env.ASSERTLEDGER_VITEST_META_FILE;
 
@@ -969,11 +981,124 @@ fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
 }
 
 /// Checks whether a workspace JS/TS file mutates or patches `globalThis`/`global`/`window`
-/// `.expect` or `.assert` (distinguishing read-only checks such as `typeof globalThis.expect === 'function'`
-/// from actual mutations to avoid false positives in production `src/` files).
+/// `.expect`/`.assert`/`.chai`, OR re-exports a trusted assertion module (`node:assert`, `chai`,
+/// `vitest`, `@vitest/expect`) under an alias that a candidate could mutate (`export { strict as
+/// check } from 'node:assert'`, `import assert from 'node:assert/strict'; export const check = assert;`).
 fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let tokens = tokenize_js_for_shadow_scan(source);
+    let mut imported_assertion_locals: HashSet<String> = HashSet::new();
     for i in 0..tokens.len() {
+        // Detect `export ... from "<trusted-assertion-module>"` re-exports in workspace helpers
+        if tok_is_ident(tokens.get(i), "export") {
+            let mut j = i + 1;
+            while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                if tok_is_ident(tokens.get(j), "from") {
+                    if let Some(JsTok::Str(spec)) = tokens.get(j + 1)
+                        && (TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                            || is_assertion_module_subpath_or_query(spec))
+                    {
+                        return true;
+                    }
+                    if matches!(tokens.get(j + 1), Some(JsTok::EscapedStr)) {
+                        return true;
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+        // Track any workspace helper importing a trusted assertion module so we catch indirect
+        // two-step re-exports (`import a from 'node:assert/strict'; export const check = a;`).
+        if tok_is_ident(tokens.get(i), "import")
+            && !tok_is_punct(tokens.get(i + 1), '(')
+            && !tok_is_punct(tokens.get(i + 1), '.')
+        {
+            let mut j = i + 1;
+            let mut from_idx = None;
+            while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                if tok_is_ident(tokens.get(j), "from")
+                    && matches!(tokens.get(j + 1), Some(JsTok::Str(_) | JsTok::EscapedStr))
+                {
+                    from_idx = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(fidx) = from_idx
+                && let Some(JsTok::Str(spec)) = tokens.get(fidx + 1)
+                && (TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                    || is_assertion_module_subpath_or_query(spec))
+            {
+                let clause = &tokens[i + 1..fidx];
+                let mut k = 0usize;
+                while k < clause.len() {
+                    if let JsTok::Ident(orig) = &clause[k] {
+                        if orig == "type" && k == 0 {
+                            k += 1;
+                            continue;
+                        }
+                        if tok_is_ident(clause.get(k + 1), "as")
+                            && let Some(JsTok::Ident(local)) = clause.get(k + 2)
+                        {
+                            imported_assertion_locals.insert(local.clone());
+                            k += 3;
+                            continue;
+                        }
+                        if !(spec == "vitest"
+                            && ALLOWED_VITEST_NON_ASSERTION_EXPORTS.contains(&orig.as_str()))
+                        {
+                            imported_assertion_locals.insert(orig.clone());
+                        }
+                    } else if tok_is_punct(clause.get(k), '*')
+                        && tok_is_ident(clause.get(k + 1), "as")
+                        && let Some(JsTok::Ident(local)) = clause.get(k + 2)
+                    {
+                        imported_assertion_locals.insert(local.clone());
+                        k += 3;
+                        continue;
+                    }
+                    k += 1;
+                }
+            }
+        }
+        // Catch `export const check = importedAssert` / `export { importedAssert as check }` / `export default importedAssert`
+        if tok_is_ident(tokens.get(i), "export") && !imported_assertion_locals.is_empty() {
+            let mut j = i + 1;
+            while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                if let JsTok::Ident(name) = &tokens[j]
+                    && imported_assertion_locals.contains(name)
+                    && !tok_is_punct(tokens.get(j + 1), '(')
+                {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        // Catch CommonJS re-exports of trusted assertion modules (`module.exports = require('node:assert/strict')`,
+        // `exports.check = require('node:assert').strict`) in workspace helpers.
+        if (tok_is_ident(tokens.get(i), "exports") || tok_is_ident(tokens.get(i), "module"))
+            && tok_is_punct(tokens.get(i + 1), '.')
+        {
+            let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
+            if is_js_assignment_op_at(&tokens, chain_end) {
+                let mut j = chain_end + 1;
+                while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                    if tok_is_ident(tokens.get(j), "require")
+                        && tok_is_punct(tokens.get(j + 1), '(')
+                        && (matches!(tokens.get(j + 2), Some(JsTok::EscapedStr))
+                            || matches!(
+                                tokens.get(j + 2),
+                                Some(JsTok::Str(spec))
+                                    if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                                        || is_assertion_module_subpath_or_query(spec)
+                            ))
+                    {
+                        return true;
+                    }
+                    j += 1;
+                }
+            }
+        }
         if tok_is_global_object(tokens.get(i)) {
             let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
             // `globalThis.expect = ...` / `globalThis.require = ...` / `delete globalThis.expect`
@@ -2110,6 +2235,25 @@ fn parse_reporter_meta(raw: &Value, workspace: &Path) -> Option<ReporterMeta> {
     })
 }
 
+fn path_to_file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let encoded: String = raw
+        .chars()
+        .map(|c| match c {
+            '%' => "%25".to_string(),
+            ' ' => "%20".to_string(),
+            '#' => "%23".to_string(),
+            '?' => "%3F".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_vitest_observation(
     adapter_exec: &str,
@@ -2151,16 +2295,19 @@ pub async fn execute_vitest_observation(
     let report_path = run_dir.join("vitest-report.json");
     let meta_path = run_dir.join("vitest-meta.json");
     let reporter_path = run_dir.join("assertledger-vitest-reporter.mjs");
+    let preload_path = run_dir.join("assertledger-vitest-preload.mjs");
     let _ = std::fs::remove_file(&report_path);
     let _ = std::fs::remove_file(&meta_path);
     std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
+    std::fs::write(&preload_path, VITEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let preload_url = path_to_file_url(&preload_path);
 
     // Shell-free local Vitest resolution on Windows/macOS/Linux:
     // If `executable` is `"vitest"` and `<repo_root>/node_modules/vitest/vitest.mjs` exists,
-    // invoke `node <vitest.mjs> run ...` directly instead of Windows `.cmd` batch shims.
+    // invoke `node --import <freeze-preload> <vitest.mjs> run ...` directly instead of Windows `.cmd` batch shims.
     let local_vitest_mjs = repo_root
         .join("node_modules")
         .join("vitest")
@@ -2168,7 +2315,11 @@ pub async fn execute_vitest_observation(
     let (resolved_exec, mut args) = if adapter_exec == "vitest" && local_vitest_mjs.is_file() {
         (
             "node".to_string(),
-            vec![local_vitest_mjs.to_string_lossy().into_owned()],
+            vec![
+                "--import".to_string(),
+                preload_url.clone(),
+                local_vitest_mjs.to_string_lossy().into_owned(),
+            ],
         )
     } else {
         (adapter_exec.to_string(), Vec::new())
@@ -2206,6 +2357,14 @@ pub async fn execute_vitest_observation(
         "ASSERTLEDGER_VITEST_META_FILE".to_string(),
         meta_path.to_string_lossy().into_owned(),
     );
+    if resolved_exec != "node" {
+        let import_flag = format!("--import={preload_url}");
+        let next_opts = match env.get("NODE_OPTIONS") {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing} {import_flag}"),
+            _ => import_flag,
+        };
+        env.insert("NODE_OPTIONS".to_string(), next_opts);
+    }
     env.insert("CI".to_string(), "true".to_string());
     env.insert("NO_COLOR".to_string(), "1".to_string());
 
@@ -2884,6 +3043,16 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "if (globalThis.expect && globalThis['assert']) { console.log('ok'); }\n"
+        ));
+        // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
+        assert!(source_patches_global_js_assertion_api(
+            "export { strict as check } from 'node:assert';\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import a from 'node:assert/strict';\nexport const check = a;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { describe, test } from 'vitest';\nexport const helper = () => test('ok', () => {});\n"
         ));
         // Non-BMP emoji preceding an assertion on the same line: JS reports UTF-16 code unit column!
         // `  const s = '🚀🔥🎉'; expect(-7).toBe(0);`
