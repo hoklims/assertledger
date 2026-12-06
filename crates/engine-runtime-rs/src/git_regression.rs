@@ -987,11 +987,9 @@ fn parse_rust_ident_at(bytes: &[u8], start: usize) -> Option<usize> {
     Some(i)
 }
 
-/// Lexer-safe extractor for top-level `#[cfg(test)] mod <name> { ... }` blocks that contain at
-/// least one `#[test]` function in a Rust file. Properly skips comments, raw strings, normal
-/// strings, and char literals, and leaves non-module `#[cfg(test)]` items and helper-only
-/// `#[cfg(test)] mod support { ... }` modules (without `#[test]`) intact so baseline/control
-/// worlds retain shared test helpers.
+/// Lexer-safe extractor for top-level `#[cfg(test)] mod <name> { ... }` blocks in a Rust file.
+/// Properly skips comments, raw strings, normal strings, and char literals, and leaves
+/// non-module `#[cfg(test)]` items intact.
 fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTests> {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -1065,19 +1063,15 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
                             && let Some(close_brace) =
                                 find_matching_rust_delim(bytes, k, b'{', b'}')
                         {
-                            let body_slice = &source[k + 1..close_brace];
-                            if !crate::cargo_verify::extract_rust_test_names(body_slice).is_empty()
-                            {
-                                spans.push(SpanEntry {
-                                    block_start: seq_start,
-                                    block_end: close_brace + 1,
-                                    body_start: k + 1,
-                                    body_end: close_brace,
-                                    visibility,
-                                    mod_ident,
-                                    preserved_attrs: local_preserved,
-                                });
-                            }
+                            spans.push(SpanEntry {
+                                block_start: seq_start,
+                                block_end: close_brace + 1,
+                                body_start: k + 1,
+                                body_end: close_brace,
+                                visibility,
+                                mod_ident,
+                                preserved_attrs: local_preserved,
+                            });
                             i = close_brace + 1;
                             continue;
                         }
@@ -1325,9 +1319,9 @@ fn format_inline_rust_host_decl(decl: &InlineRustHostModuleDecl) -> String {
 /// Replaces inline `#[cfg(test)]` modules in `raw` **in-place** at their original declaration
 /// positions (preserving lexical `macro_rules!` scoping when macros are redefined after a test
 /// module, and preserving multiple same-named conditional modules such as `#[cfg(unix)] mod tests`
-/// and `#[cfg(not(unix))] mod tests`), stripping any unrelated inline test modules from older
-/// revisions and appending any newly introduced test module declarations that were not yet present
-/// in `raw`.
+/// and `#[cfg(not(unix))] mod tests`). Any helper-only `#[cfg(test)] mod` that is NOT in `decls`
+/// (e.g. pre-existing `pub(crate) mod support` used by baseline tests) is preserved verbatim for
+/// controls, while obsolete test-bearing modules from older revisions are stripped cleanly.
 fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) -> String {
     let mut placed = vec![false; decls.len()];
     let mut out = if let Some(extracted) = split_inline_rust_cfg_test_mod(raw) {
@@ -1354,6 +1348,9 @@ fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) 
             if let Some(idx) = matched_idx {
                 placed[idx] = true;
                 buf.push_str(&format_inline_rust_host_decl(&decls[idx]));
+            } else if crate::cargo_verify::extract_rust_test_names(&m.body).is_empty() {
+                // Keep helper-only `#[cfg(test)] mod support` intact in controls!
+                buf.push_str(&raw[m.block_start..m.block_end]);
             }
         }
         buf.push_str(&raw[last..]);
@@ -1979,12 +1976,48 @@ async fn qualify(
         if !has_any_test {
             return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
         }
-        let total_mods = extracted.modules.len();
+        let target_entry = target
+            .entries
+            .get(&test)
+            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+        let neutral_entry = neutral
+            .entries
+            .get(&test)
+            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+        let target_raw = require_utf8_entry(
+            target_entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        let neutral_raw = require_utf8_entry(
+            neutral_entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        let target_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&target_raw)
+            .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
+            .unwrap_or_default();
+        let neutral_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&neutral_raw)
+            .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
+            .unwrap_or_default();
+        // Extract every `#[cfg(test)] mod` that either contains `#[test]` functions OR is newly
+        // introduced in `after` (missing from `before`/`neutral`); keep pre-existing helper-only
+        // `#[cfg(test)] mod support` modules intact in all worlds so baseline controls never break.
+        let modules_to_stage: Vec<InlineRustModuleSpec> = extracted
+            .modules
+            .into_iter()
+            .filter(|m| {
+                !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty()
+                    || !target_mod_idents.contains(&m.mod_ident)
+                    || !neutral_mod_idents.contains(&m.mod_ident)
+            })
+            .collect();
+        let total_mods = modules_to_stage.len();
         let ref_paths: HashSet<String> = reference.entries.keys().cloned().collect();
         let mut candidate_files: Vec<(String, String)> = Vec::with_capacity(total_mods);
         let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
         let mut total_cand_bytes = 0usize;
-        for (idx, module) in extracted.modules.into_iter().enumerate() {
+        for (idx, module) in modules_to_stage.into_iter().enumerate() {
             let (cand_raw, path_attr) = inline_rust_candidate_spec(&test, idx, total_mods)
                 .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
             let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
@@ -2014,24 +2047,6 @@ async fn qualify(
                 preserved_attrs: module.preserved_attrs,
             });
         }
-        let target_entry = target
-            .entries
-            .get(&test)
-            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
-        let neutral_entry = neutral
-            .entries
-            .get(&test)
-            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
-        let target_raw = require_utf8_entry(
-            target_entry,
-            MAXIMUM_OVERLAY_BYTES,
-            "GIT_WORLD_OVERLAY_UNSUPPORTED",
-        )?;
-        let neutral_raw = require_utf8_entry(
-            neutral_entry,
-            MAXIMUM_OVERLAY_BYTES,
-            "GIT_WORLD_OVERLAY_UNSUPPORTED",
-        )?;
         let reference_host = build_inline_rust_host_source(&candidate_content, &decls);
         let target_host = build_inline_rust_host_source(&target_raw, &decls);
         let neutral_host = build_inline_rust_host_source(&neutral_raw, &decls);
@@ -2251,9 +2266,7 @@ async fn qualify(
                     .and_then(|e| e.bytes.as_deref())
                     .and_then(|b| std::str::from_utf8(b).ok())
                 {
-                    for name in
-                        crate::cargo_verify::extract_rust_test_names_for_path(&snapshot, bt, text)
-                    {
+                    for name in crate::cargo_verify::extract_rust_test_names(text) {
                         if !cargo_base_test_names.contains(&name) {
                             cargo_base_test_names.push(name);
                         }
@@ -2771,7 +2784,7 @@ mod second {
     }
 
     #[test]
-    fn split_inline_rust_cfg_test_mod_leaves_helper_only_support_module_intact_for_controls() {
+    fn build_inline_rust_host_source_keeps_preexisting_helper_only_support_module_for_controls() {
         let src = concat!(
             "#[cfg(test)]\n",
             "pub(crate) mod support {\n",
@@ -2783,12 +2796,18 @@ mod second {
             "    fn uses_support() { assert_eq!(super::support::value(), 1); }\n",
             "}\n",
         );
-        let extracted = split_inline_rust_cfg_test_mod(src).expect("extract only test module");
-        assert_eq!(extracted.modules.len(), 1);
-        assert_eq!(extracted.modules[0].mod_ident, "tests");
+        // Only `tests` is staged (pre-existing `support` is omitted from `decls`).
+        let decls = vec![InlineRustHostModuleDecl {
+            visibility: String::new(),
+            mod_ident: "tests".to_string(),
+            path_attr: "__assertledger_inline_cand.rs".to_string(),
+            preserved_attrs: Vec::new(),
+        }];
+        let host = build_inline_rust_host_source(src, &decls);
         assert!(
-            extracted.stripped_source.contains("pub(crate) mod support"),
-            "helper-only #[cfg(test)] mod support must remain intact for control worlds"
+            host.contains("pub(crate) mod support {\n    pub fn value() -> u32 { 1 }\n}"),
+            "pre-existing helper-only #[cfg(test)] mod support must remain verbatim for controls: {host}"
         );
+        assert!(host.contains("#[path = \"__assertledger_inline_cand.rs\"]\nmod tests;"));
     }
 }
