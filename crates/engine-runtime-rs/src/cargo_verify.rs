@@ -141,7 +141,12 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
             for (idx, seg) in sub[2..].iter().enumerate() {
                 if idx + 1 == sub[2..].len() {
                     let stem = seg.strip_suffix(".rs")?;
-                    if stem != "mod" && !stem.is_empty() {
+                    if let Some((host_opt, mod_name)) = decode_inline_rust_candidate_stem(stem) {
+                        if let Some(host) = host_opt {
+                            prefix.push(host.to_string());
+                        }
+                        prefix.push(mod_name);
+                    } else if stem != "mod" && !stem.is_empty() {
                         prefix.push(stem.to_string());
                     }
                 } else if !seg.is_empty() {
@@ -153,11 +158,20 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
         return None;
     }
     // Library submodule: `src/a/b.rs` -> prefix `["a", "b"]`; `src/a/mod.rs` -> prefix `["a"]`.
+    // Sibling inline candidate files staged by `assertledger check` (e.g.
+    // `src/__assertledger_inline_cand_calc.rs` or `src/__assertledger_inline_cand_calc__0.rs`)
+    // resolve to `["calc", "__assertledger_inline_cand"]` / `["calc", "__assertledger_inline_cand_0"]`
+    // while keeping `include_str!` / `include_bytes!` relative to `src/`.
     let mut prefix: Vec<String> = Vec::new();
     for (idx, seg) in sub.iter().enumerate() {
         if idx + 1 == sub.len() {
             let stem = seg.strip_suffix(".rs")?;
-            if stem != "mod" && !stem.is_empty() {
+            if let Some((host_opt, mod_name)) = decode_inline_rust_candidate_stem(stem) {
+                if let Some(host) = host_opt {
+                    prefix.push(host.to_string());
+                }
+                prefix.push(mod_name);
+            } else if stem != "mod" && !stem.is_empty() {
                 prefix.push(stem.to_string());
             }
         } else if !seg.is_empty() {
@@ -165,6 +179,32 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
         }
     }
     Some((CargoTargetKind::Lib, prefix))
+}
+
+fn decode_inline_rust_candidate_stem(stem: &str) -> Option<(Option<&str>, String)> {
+    const BASE: &str = "__assertledger_inline_cand";
+    if stem == BASE {
+        return Some((None, BASE.to_string()));
+    }
+    if let Some(rest) = stem.strip_prefix("__assertledger_inline_cand__")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some((None, format!("{BASE}_{rest}")));
+    }
+    if let Some(rest) = stem.strip_prefix("__assertledger_inline_cand_") {
+        if let Some((host, idx)) = rest.rsplit_once("__")
+            && !host.is_empty()
+            && !idx.is_empty()
+            && idx.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some((Some(host), format!("{BASE}_{idx}")));
+        }
+        if !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((Some(rest), BASE.to_string()));
+        }
+    }
+    None
 }
 
 /// Strips single-line and multi-line comments and string literal interiors from one line

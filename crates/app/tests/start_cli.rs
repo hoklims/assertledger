@@ -1414,6 +1414,8 @@ fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
         ),
     )
     .expect("src/base_mod.rs");
+    // Source-relative fixture in `src/` to verify `include_str!("expected.txt")` works from inline tests
+    fs::write(repo.join("src/expected.txt"), "0").expect("src/expected.txt");
     // Commit 1 (neutral): unrelated comment / correct clamp
     fs::write(
         repo.join("src/calc.rs"),
@@ -1432,7 +1434,8 @@ fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "introduce clamp bug"]);
 
-    // Commit 3 (after/fix): fix clamp_non_negative + inline #[cfg(test)] mod tests in src/calc.rs
+    // Commit 3 (after/fix): fix clamp_non_negative + TWO inline #[cfg(test)] modules sharing
+    // the same test name `smoke` AND referencing `include_str!("expected.txt")` in `src/`!
     fs::write(
         repo.join("src/calc.rs"),
         concat!(
@@ -1440,11 +1443,22 @@ fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
             "    if v < 0 { 0 } else { v }\n",
             "}\n\n",
             "#[cfg(test)]\n",
-            "mod tests {\n",
+            "#[allow(clippy::all)]\n",
+            "mod first {\n",
             "    use super::*;\n",
             "    #[test]\n",
-            "    fn clamps_negative_values_to_zero() {\n",
-            "        assert_eq!(clamp_non_negative(-5), 0);\n",
+            "    fn smoke() {\n",
+            "        let expected: i32 = include_str!(\"expected.txt\").trim().parse().unwrap();\n",
+            "        assert_eq!(clamp_non_negative(-5), expected);\n",
+            "    }\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "#[allow(dead_code)]\n",
+            "mod second {\n",
+            "    use super::*;\n",
+            "    #[test]\n",
+            "    fn smoke() {\n",
+            "        assert_eq!(clamp_non_negative(9), 9);\n",
             "    }\n",
             "}\n",
         ),

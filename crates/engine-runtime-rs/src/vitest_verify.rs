@@ -91,10 +91,34 @@ function extractUserFrameFromV8Stack(err) {
       continue;
     }
     let loc = trimmed.slice(3).trim();
-    const parenOpen = loc.lastIndexOf("(");
-    const parenClose = loc.lastIndexOf(")");
-    if (parenOpen >= 0 && parenClose > parenOpen) {
-      loc = loc.slice(parenOpen + 1, parenClose).trim();
+    if (loc.endsWith(")")) {
+      // Named V8 frame: `at <fnName> (<file>:<line>:<col>)`.
+      // Balance parentheses from the end so paths containing parentheses like
+      // `/tmp/project (copy)/tests/a.test.ts:5:25` are preserved intact.
+      let depth = 0;
+      let openIdx = -1;
+      for (let i = loc.length - 1; i >= 0; i--) {
+        const ch = loc[i];
+        if (ch === ")") {
+          depth++;
+        } else if (ch === "(") {
+          depth--;
+          if (depth === 0) {
+            openIdx = i;
+            break;
+          }
+        }
+      }
+      if (openIdx > 0 && loc[openIdx - 1] === " ") {
+        loc = loc.slice(openIdx + 1, -1).trim();
+      } else {
+        const fallbackSep = loc.indexOf(" (");
+        if (fallbackSep > 0) {
+          loc = loc.slice(fallbackSep + 2, -1).trim();
+        } else {
+          continue;
+        }
+      }
     }
     const m = loc.match(/^(.*):(\d+):(\d+)$/);
     if (!m) continue;
@@ -5073,6 +5097,7 @@ import AssertLedgerVitestReporter from './reporter.mjs';
 const rep = new AssertLedgerVitestReporter();
 const ws = process.argv[1];
 const realFile = `${ws}/tests/regression.test.ts`;
+const parenFile = `${ws}/project (copy)/tests/regression.test.ts`;
 rep.onTestRunEnd([
   {
     moduleId: realFile,
@@ -5101,6 +5126,32 @@ rep.onTestRunEnd([
               actual: 1,
               expected: 2,
               stack: `AssertionError: forged\n    at ${realFile}:5:25\n    at ${ws}/src/app.ts:9:3`
+            }]
+          })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'unnamed paren path',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: unnamed paren path\n    at ${parenFile}:11:19\n    at file:///node_modules/vitest/dist/runner.js:10:1`
+            }]
+          })
+        },
+        {
+          result: () => ({
+            state: 'failed',
+            errors: [{
+              name: 'AssertionError',
+              message: 'named paren path',
+              showDiff: true,
+              actual: 1,
+              expected: 2,
+              stack: `AssertionError: named paren path\n    at Object.runCheck (${parenFile}:14:7)\n    at file:///node_modules/vitest/dist/runner.js:10:1`
             }]
           })
         }
@@ -5134,7 +5185,7 @@ rep.onTestRunEnd([
             .next()
             .and_then(Value::as_array)
             .expect("entries array");
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 4);
         // Test 1: Vitest 3.x error with only `err.stack` (no `err.stacks`) resolves user frame!
         assert_eq!(entries[0]["allStructuredAssertions"], json!(true));
         assert_eq!(entries[0]["allHaveUserFrames"], json!(true));
@@ -5152,6 +5203,24 @@ rep.onTestRunEnd([
             entries[1]["frameLocations"][0]["file"]
                 .as_str()
                 .is_some_and(|s| s.ends_with("src/app.ts"))
+        );
+        // Test 3: Unnamed frame whose directory path contains parentheses (`project (copy)`)
+        assert_eq!(entries[2]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[2]["frameLocations"][0]["line"], json!(11));
+        assert_eq!(entries[2]["frameLocations"][0]["column"], json!(19));
+        assert!(
+            entries[2]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.ts"))
+        );
+        // Test 4: Named frame `at Object.runCheck (<path with (copy)>:14:7)`
+        assert_eq!(entries[3]["allHaveUserFrames"], json!(true));
+        assert_eq!(entries[3]["frameLocations"][0]["line"], json!(14));
+        assert_eq!(entries[3]["frameLocations"][0]["column"], json!(7));
+        assert!(
+            entries[3]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.ts"))
         );
     }
 }
