@@ -2016,13 +2016,40 @@ mod tests {
         assert_eq!(stale_meta.isolation_kind.as_deref(), Some("trusted-local"));
         assert!(stale_meta.stale, "mismatched HEAD must mark proof stale");
 
-        // Once the user chains `assertledger hook git --strict` into `.vite-hooks/_/pre-push`, status reaches 5/5!
+        // Once the user chains `assertledger hook git --strict` into `.vite-hooks/_/pre-push`
+        // (and makes it executable on Unix), status reaches 5/5!
         fs::create_dir_all(base.join(".vite-hooks/_")).expect("mkdir custom hooks");
+        let custom_pre_push = base.join(".vite-hooks/_/pre-push");
         fs::write(
-            base.join(".vite-hooks/_/pre-push"),
+            &custom_pre_push,
             "#!/bin/sh\nassertledger hook git --strict\n",
         )
         .expect("write custom pre-push");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Without executable bit, Unix Git ignores the hook so status must NOT claim 5/5.
+            let mut non_exec_out = Vec::new();
+            let non_exec_code = run_status_with(
+                &[".".to_string(), "--json".to_string()],
+                &base,
+                false,
+                &mut non_exec_out,
+                &mut Vec::new(),
+            );
+            assert_eq!(non_exec_code, 1, "non-executable hook must stay < 5/5");
+            let non_exec_json: Value = serde_json::from_slice(&non_exec_out).expect("status json");
+            assert_eq!(non_exec_json["labeled"], false);
+            assert_eq!(non_exec_json["checks"]["gitBlockingGateActive"], false);
+            assert!(
+                non_exec_json["gateWarning"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not executable")
+            );
+            fs::set_permissions(&custom_pre_push, fs::Permissions::from_mode(0o755))
+                .expect("chmod +x custom pre-push");
+        }
         let mut s2_out = Vec::new();
         let s2_code = run_status_with(
             &[".".to_string(), "--json".to_string()],

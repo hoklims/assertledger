@@ -382,9 +382,38 @@ pub struct PlugGateDetails {
     pub gate_warning: Option<String>,
 }
 
-fn file_contains_strict_git_hook(path: &Path) -> bool {
-    read_text_no_symlink(path, MAX_GIT_META_BYTES)
-        .is_some_and(|content| content.contains("assertledger hook git --strict"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+enum StrictGitHookState {
+    Active,
+    NotExecutable,
+    MissingOrUnchained,
+}
+
+fn check_strict_git_hook(path: &Path) -> StrictGitHookState {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return StrictGitHookState::MissingOrUnchained;
+    };
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_GIT_META_BYTES
+    {
+        return StrictGitHookState::MissingOrUnchained;
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return StrictGitHookState::MissingOrUnchained;
+    };
+    if !content.contains("assertledger hook git --strict") {
+        return StrictGitHookState::MissingOrUnchained;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return StrictGitHookState::NotExecutable;
+        }
+    }
+    StrictGitHookState::Active
 }
 
 /// Inspects the real blocking gate state on disk, including Git worktrees and custom `core.hooksPath`.
@@ -422,32 +451,57 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
     let git_gate_active = if let Some(ref info) = git_info {
         if let Some(ref hp) = custom_git_hooks_path {
             let hooks_dir = normalize_lexical_path(root, hp);
-            let active = file_contains_strict_git_hook(&hooks_dir.join("pre-push"));
-            if !active {
-                details.gate_warning = Some(format!(
-                    "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
-                ));
+            match check_strict_git_hook(&hooks_dir.join("pre-push")) {
+                StrictGitHookState::Active => true,
+                StrictGitHookState::NotExecutable => {
+                    details.gate_warning = Some(format!(
+                        "Git hook {hp}/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x {hp}/pre-push)"
+                    ));
+                    false
+                }
+                StrictGitHookState::MissingOrUnchained => {
+                    details.gate_warning = Some(format!(
+                        "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                    ));
+                    false
+                }
             }
-            active
         } else if info.is_worktree {
-            let active =
-                file_contains_strict_git_hook(&info.common_dir.join("hooks").join("pre-push"));
-            if !active {
-                details.gate_warning = Some(
-                    "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
-                        .to_string(),
-                );
+            match check_strict_git_hook(&info.common_dir.join("hooks").join("pre-push")) {
+                StrictGitHookState::Active => true,
+                StrictGitHookState::NotExecutable => {
+                    details.gate_warning = Some(
+                        "Main repository's .git/hooks/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x .git/hooks/pre-push)"
+                            .to_string(),
+                    );
+                    false
+                }
+                StrictGitHookState::MissingOrUnchained => {
+                    details.gate_warning = Some(
+                        "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
+                            .to_string(),
+                    );
+                    false
+                }
             }
-            active
         } else {
-            let active = file_contains_strict_git_hook(&root.join(GIT_HOOK_REL_PATH));
-            if !active {
-                details.gate_warning = Some(
-                    "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
-                        .to_string(),
-                );
+            match check_strict_git_hook(&root.join(GIT_HOOK_REL_PATH)) {
+                StrictGitHookState::Active => true,
+                StrictGitHookState::NotExecutable => {
+                    details.gate_warning = Some(
+                        "Git hook .git/hooks/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x .git/hooks/pre-push)"
+                            .to_string(),
+                    );
+                    false
+                }
+                StrictGitHookState::MissingOrUnchained => {
+                    details.gate_warning = Some(
+                        "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
+                            .to_string(),
+                    );
+                    false
+                }
             }
-            active
         }
     } else {
         false
