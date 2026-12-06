@@ -293,18 +293,27 @@ fn resolve_git_pathname(base: &Path, raw: &str) -> Option<PathBuf> {
     Some(normalize_lexical_path(base, raw))
 }
 
-fn clean_git_config_value(raw: &str) -> String {
+/// Parses a simple single-line Git config value, failing closed (`None`) on any backslash
+/// escape sequence or mixed/internal quotes so AssertLedger never diverges from Git's escape decoder.
+fn parse_simple_git_config_value(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        inner.trim().to_string()
-    } else {
-        trimmed
-            .split(['#', ';'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
+    if trimmed.contains('\\') {
+        return None;
     }
+    if trimmed.starts_with('"') {
+        if !trimmed.ends_with('"') || trimmed.len() < 2 {
+            return None;
+        }
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.contains('"') {
+            return None;
+        }
+        return Some(inner.trim().to_string());
+    }
+    if trimmed.contains('"') {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 fn strip_git_config_comment(line: &str) -> String {
@@ -566,7 +575,22 @@ fn scan_git_config_file_for_hooks_path(
             continue;
         };
         let key_trimmed = key.trim();
-        let cleaned = clean_git_config_value(val);
+        let Some(cleaned) = parse_simple_git_config_value(val) else {
+            if matches!(
+                section,
+                Section::Core | Section::Extensions | Section::Include | Section::IncludeIf
+            ) && (key_trimmed.eq_ignore_ascii_case("hookspath")
+                || key_trimmed.eq_ignore_ascii_case("worktreeconfig")
+                || key_trimmed.eq_ignore_ascii_case("path"))
+            {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "Git config '{}' uses backslash escapes or complex quoting for '{key_trimmed}'; cannot statically verify effective core.hooksPath",
+                    path.display()
+                ));
+                return;
+            }
+            continue;
+        };
         if section == Section::Core && key_trimmed.eq_ignore_ascii_case("hookspath") {
             if cleaned.is_empty() {
                 *current = EffectiveGitHooksPath::Indeterminate(format!(

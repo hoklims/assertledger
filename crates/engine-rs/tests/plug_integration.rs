@@ -694,6 +694,22 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
             .contains("multi-line")
     );
 
+    // Backslash escape sequences inside core.hooksPath must fail closed as Indeterminate.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = \".hooks\\\\sub\"\n",
+    )
+    .expect("write escaped hooksPath");
+    let esc_hp = read_plug_gate_details(comment_repo.path());
+    assert!(!esc_hp.git_gate_active);
+    assert!(
+        esc_hp
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("backslash escapes")
+    );
+
     // Included `[include] path = ...` setting `core.hooksPath` is resolved in pure Rust,
     // and `[includeIf]` setting `core.hooksPath` fails closed as Indeterminate.
     let inc_repo = TempRepo::new("plug-git-config-include");
