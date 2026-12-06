@@ -1406,6 +1406,105 @@ fn push_common_cargo_args(
 /// Discovers baseline `(CargoTargetKind, qualified_test_name)` pairs from non-candidate `.rs`
 /// files in `workspace` that match `base_tests` filters, so Pass 1 can scope to baseline targets
 /// and Pass 2 only treats a candidate test as a baseline duplicate when BOTH target AND name match.
+/// Resolves an explicit `[[test]]` target entry in the nearest package `Cargo.toml`
+/// (e.g. `[[test]] name = "regression-suite" path = "tests/regression.rs"`).
+fn resolve_manifest_test_target(
+    workspace: &Path,
+    rel_path: &str,
+) -> Option<(CargoTargetKind, Vec<String>)> {
+    let norm_rel = rel_path.replace('\\', "/");
+    let norm_rel = norm_rel.trim_start_matches("./");
+    let full = workspace.join(norm_rel);
+    let mut cur = full.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(workspace) {
+            break;
+        }
+        let manifest = dir.join("Cargo.toml");
+        if std::fs::symlink_metadata(&manifest)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            let pkg_rel = full
+                .strip_prefix(dir)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let pkg_rel = pkg_rel.trim_start_matches("./");
+            let text = std::fs::read_to_string(&manifest).ok()?;
+            let mut in_test_table = false;
+            let mut cur_name: Option<String> = None;
+            let mut cur_path: Option<String> = None;
+            let check_entry = |name_opt: &Option<String>,
+                               path_opt: &Option<String>|
+             -> Option<(CargoTargetKind, Vec<String>)> {
+                let name = name_opt.as_deref()?;
+                if !is_safe_cargo_value(name) {
+                    return None;
+                }
+                let target_path = path_opt
+                    .as_deref()
+                    .map(|p| p.replace('\\', "/"))
+                    .map(|p| p.trim_start_matches("./").to_string())
+                    .unwrap_or_else(|| format!("tests/{name}.rs"));
+                if target_path == pkg_rel {
+                    return Some((CargoTargetKind::Integration(name.to_string()), Vec::new()));
+                }
+                if let Some(target_dir) = target_path.strip_suffix("/main.rs")
+                    && let Some(rest) = pkg_rel.strip_prefix(&format!("{target_dir}/"))
+                {
+                    let segs: Vec<&str> = rest.split('/').collect();
+                    let mut prefix = Vec::new();
+                    for (idx, seg) in segs.iter().enumerate() {
+                        if idx + 1 == segs.len() {
+                            let stem = seg.strip_suffix(".rs")?;
+                            if stem != "mod" && !stem.is_empty() {
+                                prefix.push(stem.to_string());
+                            }
+                        } else if !seg.is_empty() {
+                            prefix.push((*seg).to_string());
+                        }
+                    }
+                    return Some((CargoTargetKind::Integration(name.to_string()), prefix));
+                }
+                None
+            };
+            for raw_line in text.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    if in_test_table && let Some(found) = check_entry(&cur_name, &cur_path) {
+                        return Some(found);
+                    }
+                    in_test_table = line == "[[test]]";
+                    cur_name = None;
+                    cur_path = None;
+                    continue;
+                }
+                if in_test_table && let Some((k, v)) = line.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if key == "name" && !val.is_empty() {
+                        cur_name = Some(val.to_string());
+                    } else if key == "path" && !val.is_empty() {
+                        cur_path = Some(val.to_string());
+                    }
+                }
+            }
+            if in_test_table && let Some(found) = check_entry(&cur_name, &cur_path) {
+                return Some(found);
+            }
+            return None;
+        }
+        if dir == workspace {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 fn discover_baseline_targets_and_tests(
     workspace: &Path,
     base_tests: &[String],
@@ -1454,7 +1553,9 @@ fn discover_baseline_targets_and_tests(
                 let Ok(content) = std::fs::read_to_string(&path) else {
                     continue;
                 };
-                let Some((mut target_kind, file_prefix)) = target_and_file_module_prefix(&rel_norm)
+                let Some((mut target_kind, file_prefix)) =
+                    resolve_manifest_test_target(workspace, &rel_norm)
+                        .or_else(|| target_and_file_module_prefix(&rel_norm))
                 else {
                     continue;
                 };
@@ -1565,11 +1666,20 @@ pub async fn execute_cargo_test_observation(
                 continue;
             };
             cand_sources.push((rel_path.to_string(), content.to_string()));
-            let Some((mut target_kind, file_prefix)) = target_and_file_module_prefix(rel_path)
+            let manifest_resolved = resolve_manifest_test_target(&canonical_workspace, rel_path);
+            let Some((mut target_kind, file_prefix)) = manifest_resolved
+                .clone()
+                .or_else(|| target_and_file_module_prefix(rel_path))
             else {
                 continue;
             };
-            if target_kind == CargoTargetKind::Bins
+            if manifest_resolved.is_none()
+                && matches!(target_kind, CargoTargetKind::Integration(_))
+                && let Some(configured_target) = cfg.test_target
+                && is_safe_cargo_value(configured_target)
+            {
+                target_kind = CargoTargetKind::Integration(configured_target.to_string());
+            } else if target_kind == CargoTargetKind::Bins
                 && let Some(bin_name) = resolve_default_bin_name(&canonical_workspace, rel_path)
             {
                 target_kind = CargoTargetKind::Bin(bin_name);
@@ -2184,6 +2294,26 @@ mod nested {
                 vec!["tests".to_string(), "regression".to_string()]
             ))
         );
+        // Explicit `[[test]]` name + path in `Cargo.toml` MUST override filename-derived integration target!
+        let manifest_ws = std::env::temp_dir().join(format!(
+            "assertledger-cargo-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&manifest_ws);
+        std::fs::create_dir_all(manifest_ws.join("tests")).expect("create tests");
+        std::fs::write(
+            manifest_ws.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[test]]\nname = \"regression-suite\"\npath = \"tests/regression.rs\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(
+            resolve_manifest_test_target(&manifest_ws, "tests/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("regression-suite".to_string()),
+                vec![]
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&manifest_ws);
         assert_eq!(
             target_and_file_module_prefix("crates/pkg/src/tests/regression.rs"),
             Some((

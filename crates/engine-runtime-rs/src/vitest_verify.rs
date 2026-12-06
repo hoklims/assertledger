@@ -759,9 +759,36 @@ enum JsTok {
     Str(String),
     /// String literal containing at least one backslash escape (e.g. `'node:\u0061ssert/strict'`).
     EscapedStr,
+    /// JavaScript regular expression literal (e.g. `/\w+/gi`).
+    Regex,
     Punct(char),
     /// Any `\` outside strings/comments/template-text (e.g. Unicode identifier escape `\u0061ssert`).
     EscapedIdent,
+}
+
+fn prev_token_allows_regex_literal(prev: Option<&JsTok>) -> bool {
+    match prev {
+        None => true,
+        Some(JsTok::Punct(ch)) => !matches!(ch, ')' | ']'),
+        Some(JsTok::Ident(kw)) => matches!(
+            kw.as_str(),
+            "return"
+                | "throw"
+                | "case"
+                | "in"
+                | "instanceof"
+                | "typeof"
+                | "void"
+                | "delete"
+                | "new"
+                | "else"
+                | "do"
+                | "of"
+                | "await"
+                | "yield"
+        ),
+        _ => false,
+    }
 }
 
 fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
@@ -859,6 +886,40 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 }
                 i += 1;
             }
+            continue;
+        }
+        if c == '/' && prev_token_allows_regex_literal(tokens.last()) {
+            // Scan JS regex literal `/pattern/flags` so regex escapes like `/\w+/` or `/\d+/`
+            // are tokenized as `JsTok::Regex` rather than `JsTok::EscapedIdent`.
+            let start_i = i;
+            i += 1;
+            let mut in_char_class = false;
+            let mut closed = false;
+            while i < len && !is_js_line_terminator(chars[i]) {
+                if chars[i] == '\\' && i + 1 < len && !is_js_line_terminator(chars[i + 1]) {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '[' {
+                    in_char_class = true;
+                } else if chars[i] == ']' {
+                    in_char_class = false;
+                } else if chars[i] == '/' && !in_char_class {
+                    i += 1;
+                    while i < len && chars[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if closed {
+                tokens.push(JsTok::Regex);
+                continue;
+            }
+            i = start_i + 1;
+            tokens.push(JsTok::Punct('/'));
             continue;
         }
         if c == '\'' || c == '"' {
@@ -3780,7 +3841,7 @@ mod tests {
             "import { assert, test } from 'vitest';\ntest('x', () => { const p = process; const vm = p['get' + 'BuiltinModule']('node:vm'); assert.equal(1, 2); });\n"
         ));
         assert!(!source_shadows_js_assertion_api(
-            "import { expect, test } from 'vitest';\ntest('ok', () => { const env = process.env.NODE_ENV; expect(typeof env).toBe('string'); });\n"
+            "import { expect, test } from 'vitest';\ntest('ok', () => { const env = process.env.NODE_ENV; expect(typeof env).toBe('string'); expect('abc_123').toMatch(/\\w+/gi); });\n"
         ));
         // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
         assert!(source_patches_global_js_assertion_api(
