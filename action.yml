@@ -301,8 +301,9 @@ runs:
         VERDICT=""
         MANIFEST_PATH=""
         REPORT_OUT=""
-        OUTPUT_FILE="${RUNNER_TEMP}/assertledger-output.json"
-        SUMMARY_FILE="${RUNNER_TEMP}/assertledger-summary.md"
+        SUMMARY_OUT=""
+        OUTPUT_FILE="$(mktemp "${RUNNER_TEMP}/assertledger-output-XXXXXX.json")"
+        SUMMARY_FILE="$(mktemp "${RUNNER_TEMP}/assertledger-summary-XXXXXX.md")"
         CMD=()
 
         case "${INPUT_COMMAND}" in
@@ -539,21 +540,24 @@ runs:
           if [[ "${INPUT_SUMMARY}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
             cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
           fi
+          SUMMARY_OUT="${SUMMARY_FILE}"
         fi
+
+        echo "summary-file=${SUMMARY_OUT}" >> "${GITHUB_OUTPUT}"
 
         cat "${OUTPUT_FILE}"
         exit "${CMD_EXIT}"
 
     - name: Publish sticky PR verdict comment
-      if: always() && inputs.command != '' && inputs.comment-on-pr == 'true' && inputs.allow-unsafe-execution != 'true' && github.event_name == 'pull_request'
+      if: always() && steps.run.outputs.summary-file != '' && inputs.command != '' && inputs.comment-on-pr == 'true' && inputs.allow-unsafe-execution != 'true' && github.event_name == 'pull_request'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        SUMMARY_FILE: ${{ steps.run.outputs.summary-file }}
       run: |
         set -euo pipefail
 
-        SUMMARY_FILE="${RUNNER_TEMP}/assertledger-summary.md"
-        if [[ ! -f "${SUMMARY_FILE}" || -z "${GH_TOKEN:-}" || -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]] || ! command -v jq >/dev/null 2>&1; then
+        if [[ -z "${SUMMARY_FILE:-}" || ! -f "${SUMMARY_FILE}" || -z "${GH_TOKEN:-}" || -z "${GITHUB_EVENT_PATH:-}" || ! -f "${GITHUB_EVENT_PATH}" ]] || ! command -v jq >/dev/null 2>&1; then
           exit 0
         fi
 

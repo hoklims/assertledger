@@ -464,6 +464,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Prove regression test on this PR
         id: assertledger
@@ -472,8 +475,9 @@ jobs:
           command: check
           # before defaults to merge-base(PR base, PR head); after defaults to PR head;
           # test & base-test are auto-detected from the diff when omitted!
-          neutral: ${{ github.event.pull_request.base.sha }}~1
-          neutral-reason: "Parent of PR base commit unrelated to this fix"
+          # neutral MUST be a bug-free commit that preserves the expected behavior.
+          neutral: ${{ github.event.pull_request.head.sha }}
+          neutral-reason: "Replace with an independent bug-free commit ref that preserves expected behavior"
           allow-unsafe-execution: "true" # Or pass container-image: node@sha256:... for untrusted forks
           report-html: assertledger-report.html
           summary: "true" # For sticky PR comments, run `command: replay` + `comment-on-pr: "true"` in a separate job (see examples/github-actions/assertledger-pr-check.yml)

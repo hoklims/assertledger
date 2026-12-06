@@ -33,21 +33,23 @@ jobs:
           command: check
           # before defaults to git merge-base(PR base, PR head); after defaults to PR head.
           # test & base-test are auto-detected from the diff when omitted.
-          neutral: ${{ github.event.pull_request.base.sha }}~1
-          neutral-reason: "Parent of PR base commit unrelated to this fix"
+          # IMPORTANT: neutral MUST be a commit known to preserve the expected bug-free behavior
+          # (e.g. a follow-up docs/refactor commit on the fixed code, NOT an older buggy ancestor).
+          neutral: ${{ github.event.pull_request.head.sha }}
+          neutral-reason: "Replace with an independent bug-free commit ref that preserves expected behavior"
+          # Stage into a non-hidden directory so upload-artifact@v4 places manifest.json at root.
+          out: "assertledger-evidence"
+          report-html: "assertledger-evidence/assertledger-report.html"
           # Prefer `container-image: node@sha256:...` for untrusted fork PRs;
           # use `allow-unsafe-execution: "true"` only on reviewed/internal branches.
           allow-unsafe-execution: "true"
-          report-html: "assertledger-report.html"
 
       - name: Upload sealed manifest and Proof Explorer HTML
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: assertledger-proof-evidence
-          path: |
-            .assertledger/check-evidence/manifest.json
-            assertledger-report.html
+          path: assertledger-evidence
           if-no-files-found: ignore
 
   # Job 2: Pure-Rust offline cryptographic replay + sticky PR verdict comment (zero PR code executed).
