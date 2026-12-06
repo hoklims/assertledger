@@ -817,3 +817,231 @@ fn start_human_tone_test_hygiene_and_saved_prefs_override() {
     let _ = fs::remove_dir_all(&prefs_dir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
+    // 1. Rust Cargo workspace -> doctor recommends cargo-test & check --dry-run detects cargo-test
+    let cargo_dir = temp_repo("cargo-native-support");
+    fs::create_dir_all(cargo_dir.join("src")).expect("src");
+    fs::create_dir_all(cargo_dir.join("tests")).expect("tests");
+    fs::write(
+        cargo_dir.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        cargo_dir.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    )
+    .expect("lib.rs");
+    fs::write(
+        cargo_dir.join("tests/base.rs"),
+        "#[test]\nfn base_adds() { assert_eq!(sample::add(1, 2), 3); }\n",
+    )
+    .expect("base.rs");
+    fs::write(
+        cargo_dir.join("tests/regression.rs"),
+        "#[test]\nfn regression_adds() { assert_eq!(sample::add(-1, 1), 0); }\n",
+    )
+    .expect("regression.rs");
+
+    let doc_cargo = Command::new(bin())
+        .args(["doctor", ".", "--json"])
+        .current_dir(&cargo_dir)
+        .output()
+        .expect("doctor cargo");
+    assert!(
+        doc_cargo.status.success(),
+        "doctor on Cargo repo should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_cargo.stdout),
+        String::from_utf8_lossy(&doc_cargo.stderr)
+    );
+    let cargo_json: Value =
+        serde_json::from_slice(&doc_cargo.stdout).expect("parse doctor cargo json");
+    assert_eq!(cargo_json["schemaVersion"], "4.0.0");
+    assert_eq!(cargo_json["status"], "WOULD_CREATE");
+    assert_eq!(cargo_json["detections"]["packageManager"], "cargo");
+    assert_eq!(cargo_json["detections"]["framework"], "cargo:test");
+    assert_eq!(
+        cargo_json["detections"]["adapterRecommendation"],
+        "cargo-test"
+    );
+    contracts_rs::parsers::repository::parse_versioned_repository_init_result(&cargo_json)
+        .expect("Cargo doctor output must round-trip through repository init result contract");
+    for file in cargo_json["files"].as_array().expect("planned files") {
+        let content: Value =
+            serde_json::from_str(file["content"].as_str().expect("content")).expect("json");
+        match file["path"].as_str().expect("path") {
+            "assertledger.config.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_config(&content)
+                    .expect("Cargo init config must validate cleanly");
+            }
+            "assertledger.lock.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_lock(&content)
+                    .expect("Cargo init lock must validate cleanly");
+            }
+            other => panic!("unexpected init file: {other}"),
+        }
+    }
+
+    let check_cargo = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD",
+            "--neutral-reason",
+            "neutral control",
+            "--test",
+            "tests/regression.rs",
+            "--base-test",
+            "tests/base.rs",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&cargo_dir)
+        .output()
+        .expect("check dry-run cargo");
+    assert!(
+        check_cargo.status.success(),
+        "check --dry-run on .rs should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_cargo.stdout),
+        String::from_utf8_lossy(&check_cargo.stderr)
+    );
+    let check_cargo_json: Value =
+        serde_json::from_slice(&check_cargo.stdout).expect("parse check cargo json");
+    assert_eq!(check_cargo_json["adapter"], "cargo-test");
+
+    // 1b. After `init .`, `assertledger check` WITHOUT `--base-test` auto-detects `tests/base.rs`!
+    let init_cargo = Command::new(bin())
+        .args(["init", ".", "--json"])
+        .current_dir(&cargo_dir)
+        .output()
+        .expect("init cargo");
+    assert!(
+        init_cargo.status.success(),
+        "init on Cargo repo should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&init_cargo.stdout),
+        String::from_utf8_lossy(&init_cargo.stderr)
+    );
+    let check_cargo_auto = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD",
+            "--neutral-reason",
+            "neutral control",
+            "--test",
+            "tests/regression.rs",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&cargo_dir)
+        .output()
+        .expect("check auto-base cargo");
+    assert!(
+        check_cargo_auto.status.success(),
+        "check --dry-run without --base-test on initialized Cargo repo must succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_cargo_auto.stdout),
+        String::from_utf8_lossy(&check_cargo_auto.stderr)
+    );
+    let check_cargo_auto_json: Value =
+        serde_json::from_slice(&check_cargo_auto.stdout).expect("parse auto check cargo json");
+    assert_eq!(check_cargo_auto_json["adapter"], "cargo-test");
+    assert_eq!(
+        check_cargo_auto_json["baseTests"],
+        serde_json::json!(["tests/base.rs"])
+    );
+
+    // 2. Vitest repo -> doctor recommends vitest & check --dry-run detects vitest
+    let vitest_dir = temp_repo("vitest-native-support");
+    fs::create_dir_all(vitest_dir.join("tests")).expect("tests");
+    fs::write(
+        vitest_dir.join("package.json"),
+        r#"{"name":"vsample","devDependencies":{"vitest":"^3.0.0"},"scripts":{"test":"vitest run"}}"#,
+    )
+    .expect("pkg");
+    fs::write(
+        vitest_dir.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .expect("pnpm-lock");
+    fs::write(
+        vitest_dir.join("tests/base.test.ts"),
+        "import { test, expect } from 'vitest';\ntest('ok', () => expect(1).toBe(1));\n",
+    )
+    .expect("base.test.ts");
+    fs::write(
+        vitest_dir.join("tests/reg.test.ts"),
+        "import { test, expect } from 'vitest';\ntest('reg', () => expect(2).toBe(2));\n",
+    )
+    .expect("reg.test.ts");
+
+    let doc_vitest = Command::new(bin())
+        .args(["doctor", ".", "--json"])
+        .current_dir(&vitest_dir)
+        .output()
+        .expect("doctor vitest");
+    assert!(
+        doc_vitest.status.success(),
+        "doctor on Vitest repo should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_vitest.stdout),
+        String::from_utf8_lossy(&doc_vitest.stderr)
+    );
+    let vitest_json: Value =
+        serde_json::from_slice(&doc_vitest.stdout).expect("parse doctor vitest json");
+    assert_eq!(vitest_json["schemaVersion"], "4.0.0");
+    assert_eq!(vitest_json["status"], "WOULD_CREATE");
+    assert_eq!(vitest_json["detections"]["packageManager"], "pnpm");
+    assert_eq!(vitest_json["detections"]["framework"], "vitest");
+    assert_eq!(vitest_json["detections"]["adapterRecommendation"], "vitest");
+    contracts_rs::parsers::repository::parse_versioned_repository_init_result(&vitest_json)
+        .expect("Vitest doctor output must round-trip through repository init result contract");
+    for file in vitest_json["files"].as_array().expect("planned files") {
+        let content: Value =
+            serde_json::from_str(file["content"].as_str().expect("content")).expect("json");
+        match file["path"].as_str().expect("path") {
+            "assertledger.config.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_config(&content)
+                    .expect("Vitest init config must validate cleanly");
+            }
+            "assertledger.lock.json" => {
+                contracts_rs::parsers::repository::parse_versioned_repository_init_lock(&content)
+                    .expect("Vitest init lock must validate cleanly");
+            }
+            other => panic!("unexpected init file: {other}"),
+        }
+    }
+
+    let check_vitest = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD",
+            "--neutral-reason",
+            "neutral control",
+            "--test",
+            "tests/reg.test.ts",
+            "--base-test",
+            "tests/base.test.ts",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&vitest_dir)
+        .output()
+        .expect("check dry-run vitest");
+    assert!(
+        check_vitest.status.success(),
+        "check --dry-run on vitest should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&check_vitest.stdout),
+        String::from_utf8_lossy(&check_vitest.stderr)
+    );
+    let check_vitest_json: Value =
+        serde_json::from_slice(&check_vitest.stdout).expect("parse check vitest json");
+    assert_eq!(check_vitest_json["adapter"], "vitest");
+
+    let _ = fs::remove_dir_all(&cargo_dir);
+    let _ = fs::remove_dir_all(&vitest_dir);
+}

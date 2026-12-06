@@ -9,12 +9,12 @@ You get a verdict, the observations behind it and an evidence file you can repla
 
 [Quickstart](#quickstart-3-steps) · [Install](#install) · [Proof Explorer](#interactive-proof-explorer-assertledger-view) · [Try the example](#try-the-example) · [Use your repository](#use-your-repository) · [AI Agents & MCP](#1-click-ai-agent--mcp-onboarding) · [GitHub Action](#official-github-action) · [Documentation](#documentation)
 
-**v3.11.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Modernization `start` · Hook `--gate` · MCP Apps (`SEP-1865`) · MIT**
+**v3.12.0 · 100% pure Rust (`#![forbid(unsafe_code)]`) · Native `cargo-test`, `vitest`, `bun-test` & `node-test` · MCP Apps (`SEP-1865`) · MIT**
 
-AssertLedger v3.11.0 ships as a standalone native binary (`assertledger`, with legacy alias
+AssertLedger v3.12.0 ships as a standalone native binary (`assertledger`, with legacy alias
 `testforge`) built from a 12-crate Rust workspace (`Cargo.toml` + `crates/*`). Installing or
-contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Node.js,
-Bun, or Docker are only needed as target runtimes when verifying JS/TS repositories.
+contributing to AssertLedger requires **zero Node.js or TypeScript build tooling** — Cargo,
+Vitest, Bun, Node.js, or Docker are only needed as target runtimes when verifying repositories.
 
 ## Quickstart (2 steps)
 
@@ -80,7 +80,7 @@ assertledger doctor .
   ```
 - **Cargo** (Rust stable, edition 2024):
   ```sh
-  git clone --branch v3.11.0 https://github.com/hoklims/assertledger.git
+  git clone --branch v3.12.0 https://github.com/hoklims/assertledger.git
   cd assertledger
   cargo install --path crates/app
   ```
@@ -269,6 +269,55 @@ lock. Detection of a framework is not proof that AssertLedger can execute it.
 After initialization, [runtime doctor](docs/runtime-doctor.md) can check the target runtime,
 reporter, discovery and assertion attribution with `assertledger doctor --runtime --allow-unsafe-execution`.
 For a refusal, use `assertledger explain CODE` to get a safe next action.
+
+### Native Rust (`cargo-test`) & Vitest (`vitest`) — Schema v6.0.0
+
+AssertLedger v3.12.0 adds first-class fail-closed adapters for **Cargo (`cargo-test`)** and
+**Vitest (`vitest`)** alongside `node-test` and `bun-test`, via additive schema `6.0.0`
+(`assertledger schema verification-request-v6` / `evidence-manifest-v6`):
+
+- **`cargo-test`** (Rust): runs `cargo test --no-fail-fast` with an isolated run-scoped `CARGO_TARGET_DIR`
+  (zero mutation of your repo's `target/`, full per-run isolation, and `RUSTC_WRAPPER` compatible), classifying compile errors as
+  `COMPILE_FAILURE`, runtime panics (`unwrap()`, out-of-bounds, `todo!()`, overflow) as
+  `PROCESS_CRASH`, and attributing only genuine Rust assertions (`assert!`, `assert_eq!`,
+  `assert_ne!`) in candidate tests.
+- **`vitest`** (TypeScript/JavaScript): runs `vitest run --reporter=json --outputFile=...`
+  (directly via `node <repo>/node_modules/vitest/vitest.mjs` on Windows/macOS/Linux without shell
+  or `.cmd` shims), classifying syntax/transform errors as `COMPILE_FAILURE`, `unhandledErrors` as
+  `COLLECTION_FAILURE`, `TypeError`/`ReferenceError`/generic `Error` crashes as `PROCESS_CRASH`,
+  and attributing only genuine Vitest/Chai/Node `AssertionError` failures in candidate files.
+- Both work with `assertledger verify` (`schemaVersion: "6.0.0"`), `assertledger check` (auto-detecting
+  `.rs` files and `vitest` imports), and `assertledger doctor` / `init`.
+
+### Standalone Proof Engine (zero hooks, zero gate duplication)
+
+Already have your own quality gate or AI harness? You do **not** need `assertledger install`,
+Git hooks, or MCP integration. Use AssertLedger purely as a stateless, fail-closed proof CLI:
+
+```sh
+assertledger verify request.json --allow-unsafe-execution --json > manifest.json
+assertledger replay manifest.json --brief
+```
+
+### Custom Test Runners (`testforge-command` — e.g. Luau, Go, Zig)
+
+Any language or custom test harness (such as **Luau** / Lune / Roblox CLI) plugs into AssertLedger
+with `adapter.kind = "testforge-command"` (`protocolVersion: "1.0.0"`). AssertLedger invokes your
+executable (argv-only, no shell) with `TESTFORGE_RESULT_FILE` and `TESTFORGE_CANDIDATE_FILES` set;
+your runner simply writes a tiny JSON verdict to `$TESTFORGE_RESULT_FILE`:
+
+```json
+{
+  "protocolVersion": "1.0.0",
+  "outcome": "ASSERTION_FAILURE",
+  "testsDiscovered": 2,
+  "candidateTestsDiscovered": 1,
+  "attributed": true
+}
+```
+
+Exit `0` for `PASS`, non-zero for `ASSERTION_FAILURE` (or `PROCESS_CRASH` / `COMPILE_FAILURE` /
+`TIMEOUT`, which AssertLedger always rejects fail-closed as non-detections).
 
 ### Bun 1.4.4
 

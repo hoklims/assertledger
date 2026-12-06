@@ -716,11 +716,11 @@ pub fn render_doctor_static_brief_with_diff(
             "Next: run '{update_cmd}' (or 'assertledger doctor .' interactively)."
         ),
         (false, false, true, _, Lang::Fr) => {
-            "Action : precisez le gestionnaire avec '--package-manager <bun|npm|pnpm|yarn|uv|poetry|pip>'."
+            "Action : precisez le gestionnaire avec '--package-manager <bun|npm|pnpm|yarn|cargo|uv|poetry|pip>'."
                 .to_string()
         }
         (false, false, true, _, Lang::En) => {
-            "Next: specify the package manager with '--package-manager <bun|npm|pnpm|yarn|uv|poetry|pip>'."
+            "Next: specify the package manager with '--package-manager <bun|npm|pnpm|yarn|cargo|uv|poetry|pip>'."
                 .to_string()
         }
         (false, false, false, true, Lang::Fr) => {

@@ -14,7 +14,7 @@ use clap::ArgMatches;
 use contracts_rs::parsers::agentic::parse_agentic_benchmark_acquisition_request;
 use contracts_rs::parsers::verification::{
     parse_verification_request, parse_verification_request_v2, parse_verification_request_v3,
-    parse_verification_request_v4, parse_verification_request_v5,
+    parse_verification_request_v4, parse_verification_request_v5, parse_verification_request_v6,
     parse_versioned_witness_import_request,
 };
 use contracts_rs::port::is_repository_exclude_name;
@@ -570,8 +570,16 @@ fn render_link_assessment(assessment: Option<&RepositoryLinkAssessment>) -> Opti
 
 // ---- STATIC REPOSITORY INIT / DOCTOR (full parity with `src/engine/index.ts:initializeRepository`) ----
 
-const INIT_PACKAGE_MANAGERS: &[&str] = &["pnpm", "npm", "yarn", "bun", "uv", "poetry", "pip"];
-const INIT_FRAMEWORKS: &[&str] = &["node:test", "vitest", "jest", "bun:test", "pytest"];
+const INIT_PACKAGE_MANAGERS: &[&str] =
+    &["pnpm", "npm", "yarn", "bun", "cargo", "uv", "poetry", "pip"];
+const INIT_FRAMEWORKS: &[&str] = &[
+    "node:test",
+    "vitest",
+    "jest",
+    "bun:test",
+    "cargo:test",
+    "pytest",
+];
 
 #[derive(Debug, Clone, Default)]
 struct CliInitOptions {
@@ -1237,10 +1245,21 @@ fn init_empty_detections(reason_codes: &[&str]) -> Value {
 }
 
 fn init_terminal_result(status: &str, detections: Value, reason_codes: &[String]) -> Value {
-    let bun_built_in = detections
+    let rec = detections
         .get("adapterRecommendation")
-        .and_then(Value::as_str)
-        == Some("bun-test");
+        .and_then(Value::as_str);
+    let pm = detections.get("packageManager").and_then(Value::as_str);
+    let fw = detections.get("framework").and_then(Value::as_str);
+    let schema_ver = if matches!(rec, Some("cargo-test" | "vitest"))
+        || pm == Some("cargo")
+        || fw == Some("cargo:test")
+    {
+        "4.0.0"
+    } else if rec == Some("bun-test") {
+        "2.0.0"
+    } else {
+        "1.0.0"
+    };
     let mut dedup_reasons: Vec<String> = reason_codes.to_vec();
     dedup_reasons.sort_by(|a, b| compare_ordinal(a, b));
     dedup_reasons.dedup();
@@ -1258,7 +1277,7 @@ fn init_terminal_result(status: &str, detections: Value, reason_codes: &[String]
     }
 
     json!({
-        "schemaVersion": if bun_built_in { "2.0.0" } else { "1.0.0" },
+        "schemaVersion": schema_ver,
         "status": status,
         "reasonCodes": dedup_reasons,
         "detections": det,
@@ -1321,7 +1340,10 @@ fn init_bun_test_source(file: &str) -> bool {
 }
 
 fn init_evidence_kind(file: &str) -> Option<&'static str> {
-    if matches!(file, "package.json" | "pyproject.toml" | "requirements.txt") {
+    if matches!(
+        file,
+        "package.json" | "pyproject.toml" | "requirements.txt" | "Cargo.toml"
+    ) {
         return Some("PACKAGE_MANIFEST");
     }
     if matches!(
@@ -1332,6 +1354,7 @@ fn init_evidence_kind(file: &str) -> Option<&'static str> {
             | "yarn.lock"
             | "bun.lock"
             | "bun.lockb"
+            | "Cargo.lock"
             | "uv.lock"
             | "poetry.lock"
             | "Pipfile.lock"
@@ -1708,6 +1731,7 @@ fn initialize_repository_cli(
         ("npm", &["package-lock.json", "npm-shrinkwrap.json"]),
         ("yarn", &["yarn.lock"]),
         ("bun", &["bun.lock", "bun.lockb"]),
+        ("cargo", &["Cargo.lock", "Cargo.toml"]),
         ("uv", &["uv.lock"]),
         ("poetry", &["poetry.lock"]),
         ("pip", &["Pipfile.lock", "requirements.txt"]),
@@ -1859,6 +1883,9 @@ fn initialize_repository_cli(
         && (pyproject.contains("[tool.pytest.") || pyproject.contains("[tool.pytest]"))
     {
         record_fw("pytest", "pyproject.toml");
+    }
+    if manifest_contents.contains_key("Cargo.toml") {
+        record_fw("cargo:test", "Cargo.toml");
     }
 
     let framework_override = options
@@ -2046,6 +2073,7 @@ fn initialize_repository_cli(
             ),
         },
         "bun:test" => ("bun".to_string(), vec!["test".to_string()]),
+        "cargo:test" => ("cargo".to_string(), vec!["test".to_string()]),
         "vitest" => ("vitest".to_string(), vec!["run".to_string()]),
         "jest" => ("jest".to_string(), Vec::new()),
         _ => ("node".to_string(), vec!["--test".to_string()]),
@@ -2162,11 +2190,66 @@ fn initialize_repository_cli(
             }));
             adapter_recommendation = "bun-test";
         }
+    } else if framework == "vitest" {
+        let base_test_files: Vec<String> = in_scope_files
+            .iter()
+            .filter(|f| init_bun_test_source(f))
+            .cloned()
+            .collect();
+        if !base_test_files.is_empty() {
+            adapter = Some(json!({
+                "kind": "vitest",
+                "executable": "vitest",
+                "baseTestFiles": base_test_files,
+            }));
+            adapter_recommendation = "vitest";
+        }
+    } else if framework == "cargo:test" {
+        let mut rs_candidates: Vec<&String> = in_scope_files
+            .iter()
+            .filter(|f| f.ends_with(".rs"))
+            .collect();
+        // Prefer integration test files under `tests/` before scanning `src/` files.
+        rs_candidates.sort_by(|a, b| {
+            let a_is_test = a.starts_with("tests/") || a.contains("/tests/");
+            let b_is_test = b.starts_with("tests/") || b.contains("/tests/");
+            b_is_test
+                .cmp(&a_is_test)
+                .then_with(|| compare_ordinal(a, b))
+        });
+        let mut base_tests: Vec<String> = Vec::new();
+        for rel in rs_candidates.into_iter().take(64) {
+            if let Ok(text) = read_bounded_utf8(&root.join(rel), 262_144) {
+                for name in engine_runtime_rs::cargo_verify::extract_rust_test_names(&text) {
+                    if !base_tests.contains(&name) {
+                        base_tests.push(name);
+                    }
+                    if base_tests.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            if base_tests.len() >= 16 {
+                break;
+            }
+        }
+        base_tests.sort_by(|a, b| compare_ordinal(a, b));
+        if !base_tests.is_empty() {
+            adapter = Some(json!({
+                "kind": "cargo-test",
+                "executable": "cargo",
+                "baseTests": base_tests,
+            }));
+            adapter_recommendation = "cargo-test";
+        }
     }
 
     let mut reason_codes: Vec<String> = Vec::new();
     if adapter.is_none() {
-        let code = if framework == "node:test" || framework == "bun:test" {
+        let code = if matches!(
+            framework.as_str(),
+            "node:test" | "bun:test" | "vitest" | "cargo:test"
+        ) {
             "BASE_TEST_FILES_UNAVAILABLE"
         } else {
             "OFFICIAL_ADAPTER_UNAVAILABLE"
@@ -2192,8 +2275,18 @@ fn initialize_repository_cli(
         ));
     };
 
-    let bun_built_in = adapter_val.get("kind").and_then(Value::as_str) == Some("bun-test");
-    let schema_ver = if bun_built_in { "2.0.0" } else { "1.0.0" };
+    let schema_ver = if matches!(
+        adapter_val.get("kind").and_then(Value::as_str),
+        Some("cargo-test" | "vitest")
+    ) || package_manager == "cargo"
+        || framework == "cargo:test"
+    {
+        "4.0.0"
+    } else if adapter_val.get("kind").and_then(Value::as_str) == Some("bun-test") {
+        "2.0.0"
+    } else {
+        "1.0.0"
+    };
     let config_val = json!({
         "schemaVersion": schema_ver,
         "repository": { "root": ".", "exclude": repository_exclude },
@@ -3561,31 +3654,45 @@ fn common_dir_prefix_depth(a: &str, b: &str) -> usize {
 fn is_supported_check_test_extension(test_path: &str) -> bool {
     let norm = test_path.trim().replace('\\', "/");
     norm.ends_with(".js")
+        || norm.ends_with(".jsx")
         || norm.ends_with(".mjs")
         || norm.ends_with(".cjs")
         || norm.ends_with(".ts")
+        || norm.ends_with(".tsx")
         || norm.ends_with(".mts")
         || norm.ends_with(".cts")
+        || norm.ends_with(".rs")
 }
 
 fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &'static str {
+    if test_path.trim().ends_with(".rs") {
+        return "cargo-test";
+    }
     let full_test = repository.join(test_path);
     if let Ok(text) = fs::read_to_string(&full_test)
-        && engine_rs::test_closure::init_javascript_module_specifiers(&text, test_path)
-            .ok()
-            .is_some_and(|specs| specs.iter().any(|spec| spec == "bun:test"))
+        && let Ok(specs) =
+            engine_rs::test_closure::init_javascript_module_specifiers(&text, test_path)
     {
-        return "bun-test";
+        if specs.iter().any(|spec| spec == "vitest") {
+            return "vitest";
+        }
+        if specs.iter().any(|spec| spec == "bun:test") {
+            return "bun-test";
+        }
     }
     if let Ok(raw) = fs::read_to_string(repository.join(INIT_CONFIG_FILE))
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-        && parsed
+        && let Some(kind) = parsed
             .get("adapter")
             .and_then(|a| a.get("kind"))
             .and_then(Value::as_str)
-            == Some("bun-test")
     {
-        return "bun-test";
+        return match kind {
+            "vitest" => "vitest",
+            "bun-test" => "bun-test",
+            "cargo-test" => "cargo-test",
+            _ => "node-test",
+        };
     }
     "node-test"
 }
@@ -3605,12 +3712,14 @@ fn emit_check_error(
         .unwrap_or(message);
     let (explanation, next_action) = match cleaned {
         "GIT_REGRESSION_TEST_TYPE_UNSUPPORTED" => (
-            "Unsupported regression test file extension for 'assertledger check'. Supported extensions: .js, .mjs, .cjs, .ts, .mts, .cts.",
-            "Pass a supported JS/TS test file or run a full verification campaign with 'assertledger verify --json'.",
+            "Unsupported regression test file extension for 'assertledger check'. Supported extensions: .js, .mjs, .cjs, .ts, .mts, .cts, .rs.",
+            "Pass a supported JS/TS/Rust test file or run a full verification campaign with 'assertledger verify --json'.",
         ),
-        "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED" => (
-            "Container isolation is not supported directly for bun:test inside 'assertledger check'.",
-            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a v4/v5 verification request.",
+        "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED"
+        | "GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED"
+        | "GIT_REGRESSION_VITEST_CONTAINER_UNSUPPORTED" => (
+            "Container isolation is not supported directly for bun-test/cargo-test/vitest inside 'assertledger check'.",
+            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a v6 verification request.",
         ),
         "GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED" => (
             "'assertledger check' requires a self-contained Git snapshot without runtime package.json dependencies.",
@@ -3662,49 +3771,123 @@ fn detect_configured_base_tests(repository: &Path, regression_test: &str) -> (Ve
         let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        let Some(files) = parsed
+        if let Some(files) = parsed
             .get("adapter")
             .and_then(|a| a.get("baseTestFiles"))
             .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        let mut detected: Vec<String> = files
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|entry| entry.trim().replace('\\', "/"))
-            .filter(|entry| {
-                !entry.is_empty()
-                    && entry != &normalized_target
-                    && is_supported_check_test_extension(entry)
-            })
-            .collect();
-        let total = detected.len();
-        if total == 0 {
-            continue;
+        {
+            let mut detected: Vec<String> = files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|entry| entry.trim().replace('\\', "/"))
+                .filter(|entry| {
+                    !entry.is_empty()
+                        && entry != &normalized_target
+                        && is_supported_check_test_extension(entry)
+                })
+                .collect();
+            let total = detected.len();
+            if total == 0 {
+                continue;
+            }
+            if total > MAX_AUTO_BASE_TESTS {
+                // Rank nearest tests (same directory / same monorepo package first) to avoid
+                // pulling 500+ monorepo tests into a single check run.
+                detected.sort_by(|a, b| {
+                    let da = common_dir_prefix_depth(a, &normalized_target);
+                    let db = common_dir_prefix_depth(b, &normalized_target);
+                    let ea = a
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == target_ext)
+                        .unwrap_or(false);
+                    let eb = b
+                        .rsplit_once('.')
+                        .map(|(_, e)| e == target_ext)
+                        .unwrap_or(false);
+                    db.cmp(&da)
+                        .then_with(|| eb.cmp(&ea))
+                        .then_with(|| a.len().cmp(&b.len()))
+                        .then_with(|| a.cmp(b))
+                });
+                detected.truncate(MAX_AUTO_BASE_TESTS);
+            }
+            return (detected, total);
         }
-        if total > MAX_AUTO_BASE_TESTS {
-            // Rank nearest tests (same directory / same monorepo package first) to avoid
-            // pulling 500+ monorepo tests into a single check run.
-            detected.sort_by(|a, b| {
+
+        // Cargo init configs store Rust test function names in `adapter.baseTests`;
+        // resolve their originating `.rs` files in the repository so `assertledger check`
+        // auto-detects baseline Rust test files without requiring manual `--base-test`.
+        if normalized_target.ends_with(".rs")
+            && let Some(base_test_names) = parsed
+                .get("adapter")
+                .and_then(|a| a.get("baseTests"))
+                .and_then(Value::as_array)
+        {
+            let wanted: HashSet<&str> = base_test_names.iter().filter_map(Value::as_str).collect();
+            if wanted.is_empty() {
+                continue;
+            }
+            let mut rs_files: Vec<String> = Vec::new();
+            let mut stack = vec![repository.to_path_buf()];
+            let mut visited = 0usize;
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if matches!(
+                        name_str.as_ref(),
+                        "target" | ".git" | "node_modules" | ".assertledger" | ".testforge"
+                    ) {
+                        continue;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        stack.push(path);
+                    } else if ft.is_file() && name_str.ends_with(".rs") {
+                        visited += 1;
+                        if visited > 512 {
+                            break;
+                        }
+                        let Ok(rel_path) = path.strip_prefix(repository) else {
+                            continue;
+                        };
+                        let rel = rel_path.to_string_lossy().replace('\\', "/");
+                        if rel == normalized_target {
+                            continue;
+                        }
+                        if let Ok(src) = read_bounded_utf8(&path, 262_144)
+                            && engine_runtime_rs::cargo_verify::extract_rust_test_names(&src)
+                                .iter()
+                                .any(|n| wanted.contains(n.as_str()))
+                        {
+                            rs_files.push(rel);
+                        }
+                    }
+                }
+            }
+            rs_files.sort_by(|a, b| {
                 let da = common_dir_prefix_depth(a, &normalized_target);
                 let db = common_dir_prefix_depth(b, &normalized_target);
-                let ea = a
-                    .rsplit_once('.')
-                    .map(|(_, e)| e == target_ext)
-                    .unwrap_or(false);
-                let eb = b
-                    .rsplit_once('.')
-                    .map(|(_, e)| e == target_ext)
-                    .unwrap_or(false);
-                db.cmp(&da)
-                    .then_with(|| eb.cmp(&ea))
-                    .then_with(|| a.len().cmp(&b.len()))
-                    .then_with(|| a.cmp(b))
+                db.cmp(&da).then_with(|| a.cmp(b))
             });
-            detected.truncate(MAX_AUTO_BASE_TESTS);
+            rs_files.dedup();
+            let total = rs_files.len();
+            if total > 0 {
+                if total > MAX_AUTO_BASE_TESTS {
+                    rs_files.truncate(MAX_AUTO_BASE_TESTS);
+                }
+                return (rs_files, total);
+            }
         }
-        return (detected, total);
     }
     (Vec::new(), 0)
 }
@@ -4783,7 +4966,7 @@ Options:
 const VERIFY_USAGE: &str = "\
 Usage: assertledger verify [request.json|-] [options]
 
-Execute a v2-v5 verification campaign and emit a cryptographically sealed
+Execute a v2-v6 verification campaign and emit a cryptographically sealed
 evidence manifest.
 
 Options:
@@ -6352,6 +6535,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             };
 
             let validation_err = match schema_version {
+                Some("6.0.0") => parse_verification_request_v6(&authorized).err(),
                 Some("5.0.0") => parse_verification_request_v5(&authorized).err(),
                 Some("4.0.0") => parse_verification_request_v4(&authorized).err(),
                 Some("3.0.0") => parse_verification_request_v3(&authorized).err(),
@@ -6374,6 +6558,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             let runtime_options = VerifyCampaignOptions {
                 container_runtime_command,
                 container_transport,
+                vitest_dependency_root: None,
             };
             let (result, infra_diagnostics) = match block_on_future(
                 verify_campaign_with_diagnostics(authorized, &runtime_options),

@@ -1,5 +1,36 @@
 # Changelog
 
+## [3.12.0] - 2026-12-05
+
+AssertLedger v3.12.0 adds first-class fail-closed **`cargo-test`** (Rust) and **`vitest`** (TS/JS)
+verification adapters on additive schema `6.0.0`, Cargo/Vitest support in `check`, `doctor`, and
+`init`, and standalone proof-engine + custom-runner (`testforge-command`, e.g. Luau) guidance:
+
+- **Additive `v6.0.0` verification & manifest contracts + `v4.0.0` init contracts (`contracts-rs`, `core-rs`, `sdk-rs`, `proof-explorer.html`)**:
+  - Added `verification-request.v6.json`, `evidence-manifest.v6.json`, `repository-init-config.v4.json`,
+    `repository-init-lock.v4.json`, and `repository-init-result.v4.json` (all 57 v1–v5 schemas remain
+    byte-for-byte immutable and SHA-256 locked; 62 embedded schemas / 58 CLI schema names total).
+  - Exposed `verification-request-v6`, `evidence-manifest-v6`, and `repository-init-*-v4` via `assertledger schema` and SDK `SchemaName`.
+- **Native fail-closed `cargo-test` adapter (`cargo_verify.rs`, `verify.rs`, `git_regression.rs`)**:
+  - Argv-only `cargo test --no-fail-fast` execution with isolated per-run `CARGO_TARGET_DIR`
+    (zero repo `target/` mutation, no Windows `LNK1104` linker lock races, parallel-safe).
+  - Classifies compilation failures as `COMPILE_FAILURE`, runtime panics (`unwrap()`, out-of-bounds,
+    `todo!()`, arithmetic overflow) as `PROCESS_CRASH` (unattributed), and attributes only genuine
+    Rust assertion failures (`assert!`, `assert_eq!`, `assert_ne!`) in candidate test functions.
+- **Native fail-closed `vitest` adapter (`vitest_verify.rs`, `verify.rs`, `git_regression.rs`)**:
+  - Shell-free `vitest run --reporter=json --outputFile=...` execution (direct `node <repo>/node_modules/vitest/vitest.mjs`
+    resolution across Windows/macOS/Linux with zero `.cmd` shims).
+  - Classifies syntax/transform errors as `COMPILE_FAILURE`, `unhandledErrors` as `COLLECTION_FAILURE`,
+    runtime/generic `Error` throws as `PROCESS_CRASH`, and attributes only genuine `AssertionError` /
+    `ERR_ASSERTION` failures in candidate files.
+- **CLI & dogfooding polish (`engine_cli.rs`, `plug_cli.rs`, `brief.rs`, `.gitignore`, docs)**:
+  - `assertledger check` auto-detects `.rs` (`cargo-test`) and `vitest` imports alongside `node:test` and `bun:test`.
+  - `assertledger doctor` and `init` natively recognize Cargo workspaces (`Cargo.toml` / `Cargo.lock` -> `cargo-test`)
+    and Vitest repositories (`vitest`), and include `cargo` in `--package-manager` hints.
+  - Localized `assertledger install --dry-run` / `uninstall --dry-run` previews to reference `install`/`uninstall`.
+  - Added `.assertledger/` to `.gitignore` and documented Standalone Proof Engine usage (zero hooks /
+    zero quality-gate duplication) plus a `testforge-command` custom-runner recipe (e.g. Luau).
+
 ## [3.11.0] - 2026-12-05
 
 AssertLedger v3.11.0 delivers first-class cross-platform **`bun-test`** execution on Windows,

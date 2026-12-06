@@ -8,6 +8,7 @@
 .env.*
 
 # AssertLedger & local tooling state
+.assertledger/
 .testforge/
 .omx/
 graphify-out/cache/

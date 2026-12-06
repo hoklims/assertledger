@@ -1,0 +1,2835 @@
+//! Native fail-closed `cargo-test` verification adapter runner (Windows, macOS, Linux).
+//!
+//! Safety & integrity invariants:
+//! - Strictly argv-only (`cargo test ...`), never spawns a shell.
+//! - Uses a run-scoped `CARGO_TARGET_DIR` inside each isolated `run_dir` so runs never mutate
+//!   the repository's `target/`, never share stale artifacts across worlds, and avoid Windows
+//!   linker lock (`LNK1104`) races across consecutive builds.
+//! - Base/control tests and candidate tests execute in separate scoped invocations: candidate
+//!   tests run strictly against their originating Cargo target (`--test <stem>`, `--lib`,
+//!   `--bin <stem>`, `--bins`) with `--exact <qualified_test_name>` so existing tests sharing a
+//!   function suffix can NEVER be misattributed to a candidate.
+//! - Compilation errors (`error[E...]`, `could not compile`) map to `COMPILE_FAILURE` (unattributed).
+//! - Captured user `println!` output before libtest's final `thread '<name>' ... panicked at <file>`
+//!   header is completely ignored; non-assertion panics (`unwrap()`, `index out of bounds`,
+//!   `todo!()`, generic `panic!(...)`, etc.) map to `PROCESS_CRASH` (unattributed).
+//! - Only genuine Rust assertion failures (`assert!`, `assert_eq!`, `assert_ne!`) originating from
+//!   a declared candidate file inside the candidate's own target are attributed as `ASSERTION_FAILURE`.
+
+#![forbid(unsafe_code)]
+
+use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
+use engine_rs::adapters::runtime_facts::{
+    RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
+};
+use engine_rs::common::sha256_bytes;
+use indexmap::IndexMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct CargoVerifyConfig<'a> {
+    pub executable: &'a str,
+    pub base_tests: &'a [String],
+    pub package: Option<&'a str>,
+    pub test_target: Option<&'a str>,
+    pub extra_args: &'a [String],
+}
+
+#[derive(Debug, Clone)]
+pub struct CargoVerifyOutcome {
+    pub outcome: String,
+    pub tests_discovered: u64,
+    pub candidate_tests_discovered: u64,
+    pub attributed: bool,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    pub stdout_digest: String,
+    pub stderr_digest: String,
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum CargoTargetKind {
+    Integration(String),
+    Lib,
+    Bin(String),
+    Bins,
+}
+
+fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec<String>)> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if !norm.ends_with(".rs") {
+        return None;
+    }
+    let parts: Vec<&str> = norm.split('/').collect();
+    // Only treat `tests/` as a Cargo integration-test root when the path is NOT under `src/`
+    // (so `src/tests/regression.rs` and `crates/pkg/src/tests/regression.rs` classify as library/binary
+    // submodules with prefix `["tests", "regression"]` instead of `--test regression`).
+    if !parts.contains(&"src")
+        && let Some(tests_idx) = parts.iter().rposition(|&p| p == "tests")
+    {
+        let sub = &parts[tests_idx + 1..];
+        if sub.len() == 1 {
+            // `tests/<stem>.rs` -> integration target `--test <stem>`
+            let stem = sub[0].strip_suffix(".rs")?;
+            if !stem.is_empty() && stem != "mod" && stem != "common" && is_safe_cargo_value(stem) {
+                return Some((CargoTargetKind::Integration(stem.to_string()), Vec::new()));
+            }
+            return None;
+        }
+        if sub.len() >= 2 {
+            // `tests/<dir>/main.rs` (Cargo nested integration target `--test <dir>`)
+            // or submodule `tests/<dir>/<submod>.rs` belonging to `--test <dir>`.
+            let dir_target = sub[0];
+            if dir_target.is_empty() || !is_safe_cargo_value(dir_target) {
+                return None;
+            }
+            let rest = &sub[1..];
+            if rest == ["main.rs"] {
+                return Some((
+                    CargoTargetKind::Integration(dir_target.to_string()),
+                    Vec::new(),
+                ));
+            }
+            let mut prefix: Vec<String> = Vec::new();
+            for (idx, seg) in rest.iter().enumerate() {
+                if idx + 1 == rest.len() {
+                    let stem = seg.strip_suffix(".rs")?;
+                    if stem != "mod" && !stem.is_empty() {
+                        prefix.push(stem.to_string());
+                    }
+                } else if !seg.is_empty() {
+                    prefix.push((*seg).to_string());
+                }
+            }
+            return Some((CargoTargetKind::Integration(dir_target.to_string()), prefix));
+        }
+    }
+    // Locate `src/` segment (root `src/...` or workspace member `crates/<pkg>/src/...`).
+    let src_idx = parts.iter().rposition(|&p| p == "src")?;
+    let sub = &parts[src_idx + 1..];
+    if sub.is_empty() {
+        return None;
+    }
+    if sub == ["lib.rs"] {
+        return Some((CargoTargetKind::Lib, Vec::new()));
+    }
+    if sub == ["main.rs"] {
+        return Some((CargoTargetKind::Bins, Vec::new()));
+    }
+    if sub.len() >= 2 && sub[0] == "bin" {
+        if sub.len() == 2 {
+            let stem = sub[1].strip_suffix(".rs")?;
+            if !stem.is_empty() && is_safe_cargo_value(stem) {
+                return Some((CargoTargetKind::Bin(stem.to_string()), Vec::new()));
+            }
+            return None;
+        }
+        // Directory-based Cargo binary target: `src/bin/<name>/main.rs` and `src/bin/<name>/<submod>.rs`
+        let bin_name = sub[1];
+        if !bin_name.is_empty() && is_safe_cargo_value(bin_name) {
+            if sub.len() == 3 && sub[2] == "main.rs" {
+                return Some((CargoTargetKind::Bin(bin_name.to_string()), Vec::new()));
+            }
+            let mut prefix: Vec<String> = Vec::new();
+            for (idx, seg) in sub[2..].iter().enumerate() {
+                if idx + 1 == sub[2..].len() {
+                    let stem = seg.strip_suffix(".rs")?;
+                    if stem != "mod" && !stem.is_empty() {
+                        prefix.push(stem.to_string());
+                    }
+                } else if !seg.is_empty() {
+                    prefix.push((*seg).to_string());
+                }
+            }
+            return Some((CargoTargetKind::Bin(bin_name.to_string()), prefix));
+        }
+        return None;
+    }
+    // Library submodule: `src/a/b.rs` -> prefix `["a", "b"]`; `src/a/mod.rs` -> prefix `["a"]`.
+    let mut prefix: Vec<String> = Vec::new();
+    for (idx, seg) in sub.iter().enumerate() {
+        if idx + 1 == sub.len() {
+            let stem = seg.strip_suffix(".rs")?;
+            if stem != "mod" && !stem.is_empty() {
+                prefix.push(stem.to_string());
+            }
+        } else if !seg.is_empty() {
+            prefix.push((*seg).to_string());
+        }
+    }
+    Some((CargoTargetKind::Lib, prefix))
+}
+
+/// Strips single-line and multi-line comments and string literal interiors from one line
+/// for lightweight brace-depth and `mod` block tracking.
+fn strip_comments_and_strings_for_braces(line: &str, in_block_comment: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    while i < chars.len() {
+        if *in_block_comment {
+            if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
+                *in_block_comment = false;
+                out.push(' ');
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_string {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
+            break;
+        }
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
+            *in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        // Handle char literals like `'{'` or `'}'` so they do not perturb brace depth.
+        if chars[i] == '\'' {
+            if i + 2 < chars.len() && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
+                i += 3;
+                continue;
+            }
+            if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
+                i += 4;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Extracts a valid Rust identifier prefix, preserving Unicode characters and `r#` raw identifiers.
+fn extract_rust_ident_prefix(raw: &str) -> String {
+    let (prefix, rest) = if let Some(after) = raw.strip_prefix("r#") {
+        ("r#", after)
+    } else {
+        ("", raw)
+    };
+    let body: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{body}")
+    }
+}
+
+fn parse_inline_mod_decl(cleaned: &str) -> Option<(String, bool)> {
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    let mod_pos = tokens.iter().position(|&t| t == "mod")?;
+    // Ensure only optional visibility tokens precede `mod` (avoids matching `fn mod_x` or expressions).
+    let before = &tokens[..mod_pos];
+    if !before
+        .iter()
+        .all(|&t| t == "pub" || t.starts_with("pub(") || t == "unsafe" || t.starts_with("#["))
+    {
+        return None;
+    }
+    let raw_name = tokens.get(mod_pos + 1)?;
+    if cleaned.contains(';') && !cleaned.contains('{') {
+        return None;
+    }
+    let ident = extract_rust_ident_prefix(raw_name);
+    if ident.is_empty() {
+        return None;
+    }
+    Some((ident, cleaned.contains('{')))
+}
+
+/// Extracts module-qualified Rust `#[test]` / `#[tokio::test]` / `#[async_std::test]` / `#[rstest]`
+/// function names from a Rust source file with an optional file-level module prefix.
+pub fn extract_rust_qualified_tests(file_prefix: &[String], source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut pending_test_attr = false;
+    let mut pending_mod_name: Option<String> = None;
+    let mut mod_stack: Vec<(String, usize)> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut in_block_comment = false;
+
+    for raw_line in source.lines() {
+        let cleaned = strip_comments_and_strings_for_braces(raw_line, &mut in_block_comment);
+        let mut line = cleaned.trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("#[") {
+            let mut rest = line;
+            while let Some(after_open) = rest.strip_prefix("#[") {
+                if let Some(close_idx) = after_open.find(']') {
+                    let attr = after_open[..close_idx].trim();
+                    if attr == "test"
+                        || attr.ends_with("::test")
+                        || attr.starts_with("tokio::test")
+                        || attr.starts_with("async_std::test")
+                        || attr == "rstest"
+                        || attr.starts_with("rstest(")
+                    {
+                        pending_test_attr = true;
+                    }
+                    rest = after_open[close_idx + 1..].trim();
+                } else {
+                    rest = "";
+                    break;
+                }
+            }
+            line = rest;
+        }
+
+        if !line.is_empty() {
+            if let Some((mod_name, has_open_brace)) = parse_inline_mod_decl(line) {
+                if has_open_brace {
+                    mod_stack.push((mod_name, brace_depth + 1));
+                } else {
+                    pending_mod_name = Some(mod_name);
+                }
+            } else if pending_mod_name.is_some() && line.contains('{') {
+                if let Some(mod_name) = pending_mod_name.take() {
+                    mod_stack.push((mod_name, brace_depth + 1));
+                }
+            } else if pending_mod_name.is_some() && line.contains(';') {
+                pending_mod_name = None;
+            }
+
+            if pending_test_attr {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                if let Some(fn_pos) = tokens.iter().position(|&t| t == "fn")
+                    && let Some(raw_ident) = tokens.get(fn_pos + 1)
+                {
+                    let ident = extract_rust_ident_prefix(raw_ident);
+                    if !ident.is_empty() {
+                        let mut full_parts: Vec<&str> =
+                            file_prefix.iter().map(String::as_str).collect();
+                        for (m, _) in &mod_stack {
+                            full_parts.push(m.as_str());
+                        }
+                        full_parts.push(&ident);
+                        names.push(full_parts.join("::"));
+                    }
+                    pending_test_attr = false;
+                } else if line.contains('{') || line.contains(';') {
+                    pending_test_attr = false;
+                }
+            }
+        }
+
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                while mod_stack.last().is_some_and(|(_, d)| *d > brace_depth) {
+                    mod_stack.pop();
+                }
+            }
+        }
+    }
+
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Extracts unqualified/module-qualified Rust test names from a standalone source string.
+pub fn extract_rust_test_names(source: &str) -> Vec<String> {
+    extract_rust_qualified_tests(&[], source)
+}
+
+fn is_safe_cargo_arg(arg: &str) -> bool {
+    !arg.is_empty() && !arg.contains('\0') && arg.len() <= 256 && arg != "--"
+}
+
+fn is_safe_cargo_value(arg: &str) -> bool {
+    is_safe_cargo_arg(arg) && !arg.starts_with('-')
+}
+
+fn detect_cargo_compile_failure(stderr: &str) -> bool {
+    stderr.contains("error: could not compile ")
+        || stderr.contains("error[E")
+        || stderr.contains("error: failed to parse manifest")
+        || stderr.contains("error: failed to select a version")
+        || stderr.contains("error: no test target named")
+        || stderr.contains("error: no lib target")
+        || stderr.contains("error: no bin target")
+}
+
+fn count_launched_cargo_harnesses(stderr: &str) -> u64 {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("Running ") || l.starts_with("Doc-tests "))
+        .count() as u64
+}
+
+fn detect_cargo_harness_abort(stderr: &str, summary_count: u64) -> bool {
+    if stderr.contains("process didn't exit successfully:") {
+        return true;
+    }
+    let launched = count_launched_cargo_harnesses(stderr);
+    launched > 0 && summary_count < launched
+}
+
+fn read_package_name_from_cargo_toml(crate_dir: &Path) -> Option<String> {
+    let toml_text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let mut in_package = false;
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some(rest) = line.strip_prefix("name")
+            && let Some(val_part) = rest.trim_start().strip_prefix('=')
+        {
+            let trimmed = val_part.trim().trim_matches('"').trim_matches('\'');
+            if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether a Rust crate root file (`src/lib.rs` or `src/main.rs`) declares `mod <name>;`.
+fn crate_root_declares_mod(root_path: &Path, top_mod: &str) -> bool {
+    let Ok(source) = std::fs::read_to_string(root_path) else {
+        return false;
+    };
+    let tokens = tokenize_rust_for_shadow_scan(&source);
+    for i in 0..tokens.len() {
+        if tokens[i] == "mod"
+            && tokens.get(i + 1).map(String::as_str) == Some(top_mod)
+            && tokens.get(i + 2).map(String::as_str) == Some(";")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves whether a `src/<submod>.rs` candidate belongs to `--lib` or `--bin <pkg>` by
+/// inspecting the crate's `src/lib.rs` and `src/main.rs` roots (handling binary-only crates
+/// and mixed crates where a submodule is declared only in `src/main.rs`).
+fn resolve_src_module_target_kind(
+    workspace: &Path,
+    rel_path: &str,
+    prefix: &[String],
+) -> CargoTargetKind {
+    let norm = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = norm.trim_start_matches("./").split('/').collect();
+    let Some(src_idx) = parts.iter().rposition(|&p| p == "src") else {
+        return CargoTargetKind::Lib;
+    };
+    let pkg_dir = if src_idx == 0 {
+        workspace.to_path_buf()
+    } else {
+        workspace.join(parts[..src_idx].join("/"))
+    };
+    let lib_rs = pkg_dir.join("src").join("lib.rs");
+    let main_rs = pkg_dir.join("src").join("main.rs");
+    let has_lib = lib_rs.is_file();
+    let has_main = main_rs.is_file();
+    let top_mod = prefix.first().map(String::as_str);
+
+    let owned_by_main = if let Some(m) = top_mod {
+        if has_lib && crate_root_declares_mod(&lib_rs, m) {
+            false
+        } else if has_main && crate_root_declares_mod(&main_rs, m) {
+            true
+        } else {
+            !has_lib && has_main
+        }
+    } else {
+        !has_lib && has_main
+    };
+
+    if owned_by_main {
+        if let Some(bin_name) = read_package_name_from_cargo_toml(&pkg_dir) {
+            CargoTargetKind::Bin(bin_name)
+        } else {
+            CargoTargetKind::Bins
+        }
+    } else {
+        CargoTargetKind::Lib
+    }
+}
+
+/// Resolves the default binary target name for `src/main.rs` from `Cargo.toml` so
+/// `cargo test` targets that single binary (`--bin <name>`) instead of `--bins`.
+fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    let crate_dir = norm
+        .strip_suffix("src/main.rs")
+        .map(|prefix| workspace.join(prefix.trim_end_matches('/')))?;
+    read_package_name_from_cargo_toml(&crate_dir)
+}
+
+fn summarize_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let joined = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut out = String::new();
+    let mut chars = joined.chars();
+    for ch in chars.by_ref().take(240) {
+        out.push(ch);
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Parses a Rust libtest panic header line:
+/// `thread '<name>' panicked at <file>:<line>:<col>:`
+/// or `thread '<name>' (<tid>) panicked at <file>:<line>:<col>:`
+/// returning `(thread_name, panic_file_path, line_1based, col_1based)`.
+fn parse_panic_header_line(line: &str) -> Option<(&str, &str, usize, usize)> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("thread '")?;
+    let name_end = rest.find('\'')?;
+    let thread_name = &rest[..name_end];
+    let after_name = &rest[name_end + 1..];
+    let after_panicked = if let Some(loc) = after_name.strip_prefix(" panicked at ") {
+        loc
+    } else {
+        let tid_rest = after_name.strip_prefix(" (")?;
+        let close_paren = tid_rest.find(") panicked at ")?;
+        let tid = &tid_rest[..close_paren];
+        if tid.is_empty() || !tid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        &tid_rest[close_paren + ") panicked at ".len()..]
+    };
+    let loc = after_panicked.strip_suffix(':')?;
+    // Strip trailing `:<line>:<col>`
+    let (before_col, col_str) = loc.rsplit_once(':')?;
+    let (file_part, line_str) = before_col.rsplit_once(':')?;
+    if file_part.is_empty() {
+        return None;
+    }
+    let line_num: usize = line_str.parse().ok()?;
+    let col_num: usize = col_str.parse().ok()?;
+    if line_num == 0 || col_num == 0 {
+        return None;
+    }
+    Some((thread_name, file_part, line_num, col_num))
+}
+
+fn find_matching_candidate_source<'a>(
+    panic_file: &str,
+    cand_sources: &'a [(String, String)],
+) -> Option<&'a str> {
+    let norm_panic = panic_file.replace('\\', "/");
+    let norm_panic = norm_panic.trim_start_matches("./");
+    let panic_cmp = if cfg!(windows) {
+        norm_panic.to_ascii_lowercase()
+    } else {
+        norm_panic.to_string()
+    };
+    cand_sources.iter().find_map(|(cand_path, content)| {
+        let norm_cand = cand_path.replace('\\', "/");
+        let norm_cand = norm_cand.trim_start_matches("./");
+        let cand_cmp = if cfg!(windows) {
+            norm_cand.to_ascii_lowercase()
+        } else {
+            norm_cand.to_string()
+        };
+        if panic_cmp == cand_cmp {
+            Some(content.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustAssertionMacroKind {
+    BoolAssert,
+    EqualityAssert,
+}
+
+/// Verifies that the exact `(line_num, col_num)` site in the candidate Rust source invokes
+/// a genuine Rust assertion macro (`assert!`, `assert_eq!`, `assert_ne!`, `debug_assert*!`),
+/// rejecting forged `panic!("assertion failed: ...")` or `.expect("assertion failed: ...")`.
+fn source_site_assertion_macro_kind(
+    source: &str,
+    line_num: usize,
+    col_num: usize,
+) -> Option<RustAssertionMacroKind> {
+    let raw_line = source.lines().nth(line_num.saturating_sub(1))?;
+    let rest: String = raw_line.chars().skip(col_num.saturating_sub(1)).collect();
+    let trimmed = rest.trim_start();
+    let without_leading_colons = trimmed.strip_prefix("::").unwrap_or(trimmed);
+    let without_ns = without_leading_colons
+        .strip_prefix("std::")
+        .or_else(|| without_leading_colons.strip_prefix("core::"))
+        .unwrap_or(trimmed);
+    const MACROS: &[(&str, RustAssertionMacroKind)] = &[
+        ("assert_eq!", RustAssertionMacroKind::EqualityAssert),
+        ("assert_ne!", RustAssertionMacroKind::EqualityAssert),
+        ("debug_assert_eq!", RustAssertionMacroKind::EqualityAssert),
+        ("debug_assert_ne!", RustAssertionMacroKind::EqualityAssert),
+        ("assert!", RustAssertionMacroKind::BoolAssert),
+        ("debug_assert!", RustAssertionMacroKind::BoolAssert),
+    ];
+    for &(mac, kind) in MACROS {
+        if let Some(after) = without_ns.strip_prefix(mac) {
+            let after_ws = after.trim_start();
+            if after_ws.starts_with('(') || after_ws.starts_with('[') || after_ws.starts_with('{') {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// Lightweight lexical tokenizer for Rust source used by the macro-shadowing scanner.
+/// Properly skips line comments, nested `/* /* */ */` block comments, regular/byte strings,
+/// raw strings (`r#"..."#`, `br#"..."#`), and char literals, and separates Rust punctuation
+/// (`::`, `!`, `{`, `}`, `;`, `,`, etc.) from identifiers independently of whitespace.
+fn tokenize_rust_for_shadow_scan(source: &str) -> Vec<String> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        // Whitespace
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Raw string literal `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr"..."`
+        if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some(end_idx) = skip_rust_raw_string(bytes, i)
+        {
+            i = end_idx;
+            continue;
+        }
+        // Regular or byte/c string literal `"..."`, `b"..."`, `c"..."`
+        if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+            i += if b == b'"' { 1 } else { 2 };
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Char or byte char literal `'x'`, `'\n'`, `b'x'`
+        if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+            let start = if b == b'b' { i + 1 } else { i };
+            if start + 2 < len && bytes[start + 1] != b'\\' && bytes[start + 2] == b'\'' {
+                i = start + 3;
+                continue;
+            }
+            if start + 3 < len && bytes[start + 1] == b'\\' {
+                // Skip escaped char literal like `'\n'`, `'\x7f'`, `'\u{1234}'`
+                let mut j = start + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' && j - start < 16 {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        // Raw identifier `r#ident`
+        if b == b'r'
+            && i + 2 < len
+            && bytes[i + 1] == b'#'
+            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+        {
+            i += 2;
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(source[start..i].to_string());
+            continue;
+        }
+        // Identifier
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(source[start..i].to_string());
+            continue;
+        }
+        // Path separator `::`
+        if b == b':' && i + 1 < len && bytes[i + 1] == b':' {
+            tokens.push("::".to_string());
+            i += 2;
+            continue;
+        }
+        // Any other single character / punctuation token (notably `!`, `{`, `}`, `;`, `,`, `(`, `)`)
+        let ch_len = source[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        tokens.push(source[i..i + ch_len].to_string());
+        i += ch_len;
+    }
+
+    tokens
+}
+
+fn skip_rust_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes[i] == b'b' || bytes[i] == b'c' {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'r' {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && i + 1 + matched < bytes.len()
+                && bytes[i + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn use_item_shadows_reserved(
+    prefix_stack: &[Vec<&str>],
+    current_segs: &[&str],
+    alias: Option<&str>,
+    reserved: &[&str],
+) -> bool {
+    let mut full: Vec<&str> = Vec::new();
+    for p in prefix_stack {
+        full.extend_from_slice(p);
+    }
+    full.extend_from_slice(current_segs);
+    let Some(&last) = full.last() else {
+        return false;
+    };
+    let imported_name = alias.unwrap_or(last);
+    // Reject aliasing any crate/module to `std` or `core` (e.g. `use evil as std;`), which
+    // would otherwise let `std::assert!` invoke a forged macro.
+    if matches!(imported_name, "std" | "core") {
+        let is_genuine_self = full.len() == 1 && full[0] == imported_name;
+        if !is_genuine_self {
+            return true;
+        }
+    }
+    if !reserved.contains(&imported_name) {
+        return false;
+    }
+    let root = full.first().copied();
+    let is_std_root = matches!(root, Some("std" | "core"));
+    // Allow `use std::assert;` or `use core::assert_eq as assert_eq;`,
+    // but reject `use custom::assert;` and `use std::panic as assert;`.
+    let allowed = is_std_root && alias.is_none_or(|a| a == last);
+    !allowed
+}
+
+/// Checks whether a Rust source file defines or imports a shadowing macro/symbol named
+/// `assert`, `assert_eq`, `assert_ne`, `debug_assert`, `debug_assert_eq`, or `debug_assert_ne`,
+/// or shadows/aliases the `std`/`core` namespace (excluding explicit non-aliased `std::`/`core::`
+/// imports). When `is_candidate` is true, also forbids `macro_rules!`/`macro` definitions and
+/// `#[track_caller]` inside candidate test files to defeat macro-generating macros and
+/// caller-forwarded panics.
+fn source_shadows_rust_assertion_macro_scoped(source: &str, is_candidate: bool) -> bool {
+    const RESERVED: &[&str] = &[
+        "assert",
+        "assert_eq",
+        "assert_ne",
+        "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
+    ];
+    let raw_tokens = tokenize_rust_for_shadow_scan(source);
+    let tokens: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
+    // Reject custom panic hooks (`set_hook`, `take_hook`, `update_hook`) anywhere in candidate
+    // or workspace Rust files (including `use` statements), which could suppress Rust's genuine
+    // panic diagnostic and print a fabricated assertion header/backtrace.
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "set_hook" | "take_hook" | "update_hook"))
+    {
+        return true;
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // `macro_rules! ...` — reject reserved names and macro-generating `$name` everywhere,
+        // and forbid any `macro_rules!` definition inside untrusted candidate files.
+        if tok == "macro_rules" && tokens.get(i + 1) == Some(&"!") {
+            if is_candidate {
+                return true;
+            }
+            if let Some(next) = tokens.get(i + 2)
+                && (RESERVED.contains(next) || *next == "$")
+            {
+                return true;
+            }
+        }
+        // Rust 2.0 `macro assert(...)` / `macro $...` (or any `macro` in candidate files)
+        if tok == "macro" {
+            if is_candidate {
+                return true;
+            }
+            if let Some(next) = tokens.get(i + 1)
+                && (RESERVED.contains(next) || *next == "$")
+            {
+                return true;
+            }
+        }
+        // Reject `mod std` / `mod core` anywhere (cannot shadow std/core assertion namespace)
+        if tok == "mod"
+            && let Some(next) = tokens.get(i + 1)
+            && matches!(*next, "std" | "core")
+        {
+            return true;
+        }
+        // Reject `#[track_caller]` in candidate files
+        if is_candidate && tok == "#" && tokens.get(i + 1) == Some(&"[") {
+            let mut j = i + 2;
+            while j < tokens.len() && tokens[j] != "]" {
+                if tokens[j] == "track_caller" {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        // Full `use ...;` tree scan (handles `use foo::assert;`, `use foo::{bar, assert};`,
+        // `use foo::{bar as assert};`, `use std::panic as assert;`, `use evil as std;`).
+        if tok == "use" {
+            let mut j = i + 1;
+            let mut prefix_stack: Vec<Vec<&str>> = Vec::new();
+            let mut current_segs: Vec<&str> = Vec::new();
+            let mut alias: Option<&str> = None;
+            let mut expect_alias = false;
+            while j < tokens.len() {
+                let t = tokens[j];
+                match t {
+                    "::" => {}
+                    "as" => {
+                        expect_alias = true;
+                    }
+                    "{" => {
+                        prefix_stack.push(std::mem::take(&mut current_segs));
+                        alias = None;
+                        expect_alias = false;
+                    }
+                    "," => {
+                        if use_item_shadows_reserved(&prefix_stack, &current_segs, alias, RESERVED)
+                        {
+                            return true;
+                        }
+                        current_segs.clear();
+                        alias = None;
+                        expect_alias = false;
+                    }
+                    "}" => {
+                        if use_item_shadows_reserved(&prefix_stack, &current_segs, alias, RESERVED)
+                        {
+                            return true;
+                        }
+                        current_segs.clear();
+                        alias = None;
+                        expect_alias = false;
+                        prefix_stack.pop();
+                    }
+                    ";" => {
+                        if use_item_shadows_reserved(&prefix_stack, &current_segs, alias, RESERVED)
+                        {
+                            return true;
+                        }
+                        break;
+                    }
+                    other => {
+                        if expect_alias {
+                            alias = Some(other);
+                            expect_alias = false;
+                        } else if other
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                        {
+                            current_segs.push(other);
+                        }
+                    }
+                }
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        // Any stray `as <RESERVED|std|core>` outside a `use` tree (e.g. `extern crate foo as std;`)
+        if tok == "as"
+            && let Some(next) = tokens.get(i + 1)
+            && (RESERVED.contains(next) || matches!(*next, "std" | "core"))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn source_shadows_rust_assertion_macro(source: &str) -> bool {
+    source_shadows_rust_assertion_macro_scoped(source, false)
+}
+
+fn workspace_shadows_rust_assertion_macro(
+    workspace: &Path,
+    cand_sources: &[(String, String)],
+) -> bool {
+    if cand_sources
+        .iter()
+        .any(|(_, content)| source_shadows_rust_assertion_macro_scoped(content, true))
+    {
+        return true;
+    }
+    // Also inspect workspace `.rs` files (skipping `target/` and `.git/`) to catch
+    // crate-level `#[macro_export] macro_rules! assert` shadowing.
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "target" || name_str == ".git" || name_str == "node_modules" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && name_str.ends_with(".rs") {
+                inspected += 1;
+                if inspected > 4096 {
+                    return true;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && source_shadows_rust_assertion_macro(&text)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn parse_backtrace_frame_symbol(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let (idx_part, rest) = trimmed.split_once(": ")?;
+    if idx_part.is_empty() || !idx_part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let rest = rest.trim();
+    // macOS / Linux may prefix symbol with hex address: `0x104a1b2c0 - symbol`
+    if let Some((_, sym)) = rest.split_once(" - ")
+        && rest.starts_with("0x")
+    {
+        return Some(sym.trim());
+    }
+    Some(rest)
+}
+
+fn parse_backtrace_at_location(line: &str) -> Option<(&str, usize)> {
+    let trimmed = line.trim();
+    let loc = trimmed.strip_prefix("at ")?.trim();
+    let (before_last, last) = loc.rsplit_once(':')?;
+    let last_num = last.parse::<usize>().ok()?;
+    // Handle both `<file>:<line>` (Windows MSVC) and `<file>:<line>:<col>` (Linux/macOS)
+    if let Some((before_prev, prev)) = before_last.rsplit_once(':')
+        && let Ok(line_num) = prev.parse::<usize>()
+        && !before_prev.is_empty()
+    {
+        return Some((before_prev, line_num));
+    }
+    if before_last.is_empty() {
+        return None;
+    }
+    Some((before_last, last_num))
+}
+
+fn is_rust_panic_runtime_frame(sym: &str) -> bool {
+    sym.contains("std::panicking::")
+        || sym.contains("core::panicking::")
+        || sym.contains("std::backtrace")
+        || sym.contains("backtrace_rs::")
+        || sym.contains("std::sys::backtrace")
+        || sym.contains("std::sys_common::backtrace")
+        || sym.contains("rust_begin_unwind")
+        || sym.contains("__rust_begin_short_backtrace")
+}
+
+fn backtrace_file_matches_panic_file(
+    at_file: &str,
+    panic_file: &str,
+    workspace: Option<&Path>,
+) -> bool {
+    let norm = |p: &str| {
+        let s = p.replace('\\', "/");
+        let s = s.trim_start_matches("./").to_string();
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s
+        }
+    };
+    let at_norm = norm(at_file);
+    let panic_norm = norm(panic_file);
+    if at_norm == panic_norm {
+        return true;
+    }
+    if let Some(ws) = workspace {
+        let ws_str = ws.to_string_lossy().replace('\\', "/");
+        let ws_trimmed = ws_str.trim_end_matches('/');
+        let ws_cmp = if cfg!(windows) {
+            ws_trimmed.to_ascii_lowercase()
+        } else {
+            ws_trimmed.to_string()
+        };
+        let expected_abs = format!("{ws_cmp}/{panic_norm}");
+        if at_norm == expected_abs {
+            return true;
+        }
+        // In Cargo workspaces, panic headers report workspace-relative paths (e.g. `z/src/lib.rs`)
+        // while backtrace frames often report paths relative to the executing package root
+        // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
+        // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
+        let panic_rel = panic_file.replace('\\', "/");
+        let panic_rel = panic_rel.trim_start_matches("./");
+        let full_panic = ws.join(panic_rel);
+        let mut cur = full_panic.parent();
+        while let Some(dir) = cur {
+            if !dir.starts_with(ws) || dir == ws {
+                break;
+            }
+            let manifest = dir.join("Cargo.toml");
+            if std::fs::symlink_metadata(&manifest)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            {
+                if let Ok(pkg_rel) = full_panic.strip_prefix(dir) {
+                    let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
+                    if at_norm == pkg_rel_norm {
+                        return true;
+                    }
+                }
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    false
+}
+
+/// Verifies Rust's `RUST_BACKTRACE=1` section appended after the panic header to defeat
+/// caller-forwarded `#[track_caller]` panics (e.g. inside `PartialEq::eq` or production helpers):
+/// - Requires exactly ONE `stack backtrace:` section after `header_idx` (prevents payload spoofing).
+/// - For `EqualityAssert` (`assert_eq!`/`assert_ne!`), requires `core::panicking::assert_failed`
+///   among the panicking runtime frames before the first user frame.
+/// - Requires the VERY FIRST non-panic-runtime frame to report exact `(file, line)` matching the
+///   panic header's `(panic_file, line_num)`.
+fn verify_rust_panic_backtrace(
+    lines: &[&str],
+    header_idx: usize,
+    panic_file: &str,
+    line_num: usize,
+    macro_kind: RustAssertionMacroKind,
+    workspace: Option<&Path>,
+) -> bool {
+    let after_header = &lines[header_idx + 1..];
+    let bt_indices: Vec<usize> = after_header
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim() == "stack backtrace:").then_some(i))
+        .collect();
+    if bt_indices.len() != 1 {
+        return false;
+    }
+    let bt_lines = &after_header[bt_indices[0] + 1..];
+    let mut frames: Vec<(&str, Option<(&str, usize)>)> = Vec::new();
+    let mut i = 0usize;
+    while i < bt_lines.len() {
+        let trimmed = bt_lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with("note:") {
+            break;
+        }
+        if let Some(sym) = parse_backtrace_frame_symbol(bt_lines[i]) {
+            let mut loc = None;
+            if i + 1 < bt_lines.len()
+                && let Some(parsed_loc) = parse_backtrace_at_location(bt_lines[i + 1])
+            {
+                loc = Some(parsed_loc);
+                i += 1;
+            }
+            frames.push((sym, loc));
+        }
+        i += 1;
+    }
+    if frames.is_empty() {
+        return false;
+    }
+
+    let mut saw_assert_failed = false;
+    for (sym, loc) in frames {
+        if is_rust_panic_runtime_frame(sym) {
+            if sym.contains("core::panicking::assert_failed") {
+                saw_assert_failed = true;
+            }
+            continue;
+        }
+        if macro_kind == RustAssertionMacroKind::EqualityAssert && !saw_assert_failed {
+            return false;
+        }
+        let Some((at_file, at_line)) = loc else {
+            return false;
+        };
+        return at_line == line_num
+            && backtrace_file_matches_panic_file(at_file, panic_file, workspace);
+    }
+    false
+}
+
+fn is_rust_assertion_failure_block(
+    test_name: &str,
+    block: &str,
+    cand_sources: &[(String, String)],
+    macro_shadowed: bool,
+    workspace: Option<&Path>,
+) -> bool {
+    if macro_shadowed {
+        return false;
+    }
+    let lines: Vec<&str> = block.lines().collect();
+    let mut matching_headers: Vec<(usize, &str, usize, usize)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((thread_name, panic_file, line_num, col_num)) = parse_panic_header_line(line)
+            && thread_name == test_name
+        {
+            matching_headers.push((idx, panic_file, line_num, col_num));
+        }
+    }
+    // Fail closed if zero or multiple matching headers appear (ambiguous / spoofed stdout or payload).
+    if matching_headers.len() != 1 {
+        return false;
+    }
+    let (header_idx, panic_file, line_num, col_num) = matching_headers[0];
+    let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources) else {
+        return false;
+    };
+    let Some(macro_kind) = source_site_assertion_macro_kind(cand_source, line_num, col_num) else {
+        return false;
+    };
+    if !verify_rust_panic_backtrace(
+        &lines, header_idx, panic_file, line_num, macro_kind, workspace,
+    ) {
+        return false;
+    }
+
+    let first_payload_line = lines[header_idx + 1..]
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with("note: run with `RUST_BACKTRACE="));
+    let Some(payload) = first_payload_line else {
+        return false;
+    };
+
+    let crash_markers = [
+        "index out of bounds",
+        "called `Option::unwrap()` on a `None` value",
+        "called `Result::unwrap()` on an `Err` value",
+        "attempt to divide by zero",
+        "attempt to calculate the remainder with a divisor of zero",
+        "attempt to add with overflow",
+        "attempt to subtract with overflow",
+        "attempt to multiply with overflow",
+        "not yet implemented",
+        "not implemented",
+        "entered unreachable code",
+    ];
+    if crash_markers.iter().any(|m| payload.contains(m)) {
+        return false;
+    }
+
+    match macro_kind {
+        RustAssertionMacroKind::EqualityAssert => {
+            payload.starts_with("assertion `left == right` failed")
+                || payload.starts_with("assertion `left != right` failed")
+                || payload.starts_with("assertion left == right failed")
+                || payload.starts_with("assertion left != right failed")
+        }
+        // `assert!(cond, "custom message")` emits only the custom message without `assertion failed:`;
+        // exact `(file, line, col)` macro provenance + unique panic header + crash-marker exclusion
+        // already guarantee this panic came directly from the candidate's `assert!` site.
+        RustAssertionMacroKind::BoolAssert => !payload.is_empty(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedCargoTestOutput {
+    passed: Vec<String>,
+    failed: Vec<String>,
+    ignored: Vec<String>,
+    failure_blocks: HashMap<String, String>,
+    summary_passed: u64,
+    summary_failed: u64,
+    summary_count: u64,
+}
+
+/// Checks whether `lines[idx]` is the genuine trailing libtest `failures:` summary list
+/// (i.e. `failures:` followed exclusively by indented `    <test_name>` lines, optional blank
+/// lines, and a `test result: ` line), rather than a user-printed `println!("failures:")` inside
+/// captured test stdout.
+fn is_trailing_failures_summary_section(lines: &[&str], idx: usize) -> bool {
+    if lines.get(idx).copied() != Some("failures:") {
+        return false;
+    }
+    let mut saw_indented_name = false;
+    for &line in &lines[idx + 1..] {
+        if line.starts_with("test result: ") {
+            return saw_indented_name;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("    ")
+            && !rest.trim().is_empty()
+            && !rest.trim().contains(' ')
+        {
+            saw_indented_name = true;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+fn parse_libtest_stdout(stdout: &str) -> ParsedCargoTestOutput {
+    let mut out = ParsedCargoTestOutput::default();
+    let lines: Vec<&str> = stdout.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let mut current_failure_test: Option<String> = None;
+    let mut current_failure_buf = String::new();
+
+    for (idx, &trimmed) in lines.iter().enumerate() {
+        // Failure detail sections: `---- test_name stdout ----`
+        if let Some(rest) = trimmed.strip_prefix("---- ")
+            && let Some(name) = rest.strip_suffix(" stdout ----")
+        {
+            if let Some(prev) = current_failure_test.take() {
+                out.failure_blocks
+                    .insert(prev, std::mem::take(&mut current_failure_buf));
+            }
+            current_failure_test = Some(name.trim().to_string());
+            continue;
+        }
+        if current_failure_test.is_some() {
+            if trimmed.starts_with("test result: ")
+                || is_trailing_failures_summary_section(&lines, idx)
+            {
+                if let Some(prev) = current_failure_test.take() {
+                    out.failure_blocks
+                        .insert(prev, std::mem::take(&mut current_failure_buf));
+                }
+            } else {
+                current_failure_buf.push_str(trimmed);
+                current_failure_buf.push('\n');
+                continue;
+            }
+        }
+
+        // Individual test result lines: `test foo::bar ... ok` / `FAILED` / `ignored`
+        // Strip libtest's ` - should panic` display annotation so `#[should_panic]` tests match
+        // both `--exact` filter names and `---- <name> stdout ----` failure blocks.
+        if let Some(rest) = trimmed.strip_prefix("test ") {
+            if let Some(name) = rest.strip_suffix(" ... ok") {
+                let clean = name.trim();
+                let clean = clean.strip_suffix(" - should panic").unwrap_or(clean);
+                out.passed.push(clean.to_string());
+                continue;
+            }
+            if let Some(name) = rest.strip_suffix(" ... FAILED") {
+                let clean = name.trim();
+                let clean = clean.strip_suffix(" - should panic").unwrap_or(clean);
+                out.failed.push(clean.to_string());
+                continue;
+            }
+            if let Some((name, status)) = rest.rsplit_once(" ... ")
+                && status.starts_with("ignored")
+            {
+                let clean = name.trim();
+                let clean = clean.strip_suffix(" - should panic").unwrap_or(clean);
+                out.ignored.push(clean.to_string());
+                continue;
+            }
+        }
+
+        // Summary line: `test result: ok. 2 passed; 0 failed; ...`
+        if let Some(rest) = trimmed.strip_prefix("test result: ")
+            && let Some((_, stats)) = rest.split_once(". ")
+        {
+            out.summary_count += 1;
+            for part in stats.split(';') {
+                let p = part.trim();
+                if let Some(num) = p.strip_suffix(" passed")
+                    && let Ok(v) = num.trim().parse::<u64>()
+                {
+                    out.summary_passed = out.summary_passed.saturating_add(v);
+                } else if let Some(num) = p.strip_suffix(" failed")
+                    && let Ok(v) = num.trim().parse::<u64>()
+                {
+                    out.summary_failed = out.summary_failed.saturating_add(v);
+                }
+            }
+        }
+    }
+
+    if let Some(prev) = current_failure_test.take() {
+        out.failure_blocks.insert(prev, current_failure_buf);
+    }
+    out
+}
+
+fn push_common_cargo_args(
+    args: &mut Vec<String>,
+    cfg: &CargoVerifyConfig<'_>,
+) -> Result<(), String> {
+    if let Some(pkg) = cfg.package {
+        if !is_safe_cargo_value(pkg) {
+            return Err("CARGO_PACKAGE_INVALID".to_string());
+        }
+        args.push("-p".to_string());
+        args.push(pkg.to_string());
+    }
+    for extra in cfg.extra_args {
+        if !is_safe_cargo_arg(extra) {
+            return Err("CARGO_EXTRA_ARG_INVALID".to_string());
+        }
+        args.push(extra.clone());
+    }
+    Ok(())
+}
+
+/// Discovers baseline `(CargoTargetKind, qualified_test_name)` pairs from non-candidate `.rs`
+/// files in `workspace` that match `base_tests` filters, so Pass 1 can scope to baseline targets
+/// and Pass 2 only treats a candidate test as a baseline duplicate when BOTH target AND name match.
+/// Resolves an explicit `[[test]]` target entry in the nearest package `Cargo.toml`
+/// (e.g. `[[test]] name = "regression-suite" path = "tests/regression.rs"`).
+fn resolve_manifest_test_target(
+    workspace: &Path,
+    rel_path: &str,
+) -> Option<(CargoTargetKind, Vec<String>)> {
+    let norm_rel = rel_path.replace('\\', "/");
+    let norm_rel = norm_rel.trim_start_matches("./");
+    let full = workspace.join(norm_rel);
+    let mut cur = full.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(workspace) {
+            break;
+        }
+        let manifest = dir.join("Cargo.toml");
+        if std::fs::symlink_metadata(&manifest)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            let pkg_rel = full
+                .strip_prefix(dir)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let pkg_rel = pkg_rel.trim_start_matches("./");
+            let text = std::fs::read_to_string(&manifest).ok()?;
+            let mut in_test_table = false;
+            let mut cur_name: Option<String> = None;
+            let mut cur_path: Option<String> = None;
+            let check_entry = |name_opt: &Option<String>,
+                               path_opt: &Option<String>|
+             -> Option<(CargoTargetKind, Vec<String>)> {
+                let name = name_opt.as_deref()?;
+                if !is_safe_cargo_value(name) {
+                    return None;
+                }
+                let target_path = path_opt
+                    .as_deref()
+                    .map(|p| p.replace('\\', "/"))
+                    .map(|p| p.trim_start_matches("./").to_string())
+                    .unwrap_or_else(|| format!("tests/{name}.rs"));
+                if target_path == pkg_rel {
+                    return Some((CargoTargetKind::Integration(name.to_string()), Vec::new()));
+                }
+                if let Some(target_dir) = target_path.strip_suffix("/main.rs")
+                    && let Some(rest) = pkg_rel.strip_prefix(&format!("{target_dir}/"))
+                {
+                    let segs: Vec<&str> = rest.split('/').collect();
+                    let mut prefix = Vec::new();
+                    for (idx, seg) in segs.iter().enumerate() {
+                        if idx + 1 == segs.len() {
+                            let stem = seg.strip_suffix(".rs")?;
+                            if stem != "mod" && !stem.is_empty() {
+                                prefix.push(stem.to_string());
+                            }
+                        } else if !seg.is_empty() {
+                            prefix.push((*seg).to_string());
+                        }
+                    }
+                    return Some((CargoTargetKind::Integration(name.to_string()), prefix));
+                }
+                None
+            };
+            for raw_line in text.lines() {
+                let line = raw_line.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    if in_test_table && let Some(found) = check_entry(&cur_name, &cur_path) {
+                        return Some(found);
+                    }
+                    in_test_table = line == "[[test]]";
+                    cur_name = None;
+                    cur_path = None;
+                    continue;
+                }
+                if in_test_table && let Some((k, v)) = line.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim().trim_matches('"').trim_matches('\'');
+                    if key == "name" && !val.is_empty() {
+                        cur_name = Some(val.to_string());
+                    } else if key == "path" && !val.is_empty() {
+                        cur_path = Some(val.to_string());
+                    }
+                }
+            }
+            if in_test_table && let Some(found) = check_entry(&cur_name, &cur_path) {
+                return Some(found);
+            }
+            return None;
+        }
+        if dir == workspace {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn discover_baseline_targets_and_tests(
+    workspace: &Path,
+    base_tests: &[String],
+    cand_rel_paths: &HashSet<String>,
+) -> (Vec<CargoTargetKind>, HashSet<(CargoTargetKind, String)>) {
+    let mut targets: Vec<CargoTargetKind> = Vec::new();
+    let mut base_pairs: HashSet<(CargoTargetKind, String)> = HashSet::new();
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && name_str.ends_with(".rs") {
+                inspected += 1;
+                if inspected > 4096 {
+                    break;
+                }
+                let Ok(rel) = path.strip_prefix(workspace) else {
+                    continue;
+                };
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                let rel_cmp = if cfg!(windows) {
+                    rel_norm.to_ascii_lowercase()
+                } else {
+                    rel_norm.clone()
+                };
+                if cand_rel_paths.contains(&rel_cmp) {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Some((mut target_kind, file_prefix)) =
+                    resolve_manifest_test_target(workspace, &rel_norm)
+                        .or_else(|| target_and_file_module_prefix(&rel_norm))
+                else {
+                    continue;
+                };
+                if target_kind == CargoTargetKind::Bins
+                    && let Some(bin_name) = resolve_default_bin_name(workspace, &rel_norm)
+                {
+                    target_kind = CargoTargetKind::Bin(bin_name);
+                } else if target_kind == CargoTargetKind::Lib && !file_prefix.is_empty() {
+                    target_kind =
+                        resolve_src_module_target_kind(workspace, &rel_norm, &file_prefix);
+                }
+                for qname in extract_rust_qualified_tests(&file_prefix, &content) {
+                    if base_tests.iter().any(|f| qname.contains(f.as_str())) {
+                        if !targets.contains(&target_kind) {
+                            targets.push(target_kind.clone());
+                        }
+                        base_pairs.insert((target_kind.clone(), qname));
+                    }
+                }
+            }
+        }
+        if inspected > 512 {
+            break;
+        }
+    }
+    targets.sort();
+    (targets, base_pairs)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cargo_test_observation(
+    cfg: &CargoVerifyConfig<'_>,
+    cand_files: &[Value],
+    has_candidate: bool,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+) -> Result<CargoVerifyOutcome, String> {
+    if cfg.base_tests.is_empty() {
+        return Ok(CargoVerifyOutcome {
+            outcome: "NO_TEST_DISCOVERED".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: 0,
+            exit_code: Some(0),
+            stdout_digest: CapturedOutput::empty().digest,
+            stderr_digest: CapturedOutput::empty().digest,
+            diagnostic: None,
+        });
+    }
+
+    let run_target_dir = run_dir.join("cargo-target");
+    let mut env = env_map.clone();
+    env.insert(
+        "CARGO_TARGET_DIR".to_string(),
+        run_target_dir.to_string_lossy().into_owned(),
+    );
+    env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
+    env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
+    // Ensure Cargo emits full debuginfo/line tables even if the repo configures `[profile.test] debug = 0` or `strip = true`.
+    env.insert("CARGO_PROFILE_TEST_DEBUG".to_string(), "2".to_string());
+    env.insert("CARGO_PROFILE_TEST_STRIP".to_string(), "none".to_string());
+
+    let canonical_workspace =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let cwd = canonical_workspace.to_string_lossy().into_owned();
+
+    #[derive(Default)]
+    struct CandidateTargetGroup {
+        exact_names: Vec<String>,
+        sources: Vec<(String, String)>,
+    }
+
+    // Pre-extract candidate target groups (with each target's own candidate source files) and
+    // qualified test names so Pass 1 can explicitly `--skip` candidate tests and Pass 2 matches
+    // panic locations strictly against the executed target's canonical source files.
+    let mut target_groups: BTreeMap<CargoTargetKind, CandidateTargetGroup> = BTreeMap::new();
+    let mut cand_sources: Vec<(String, String)> = Vec::new();
+    let mut cand_skip_names: Vec<String> = Vec::new();
+    let mut cand_rel_set: HashSet<String> = HashSet::new();
+    if has_candidate {
+        for f in cand_files {
+            if let Some(rel_path) = f.get("path").and_then(Value::as_str) {
+                let norm = rel_path.replace('\\', "/");
+                let norm = norm.trim_start_matches("./").to_string();
+                cand_rel_set.insert(if cfg!(windows) {
+                    norm.to_ascii_lowercase()
+                } else {
+                    norm
+                });
+            }
+        }
+    }
+    let (discovered_base_targets, baseline_target_tests) = if has_candidate {
+        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
+    if has_candidate {
+        for f in cand_files {
+            let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(content) = f.get("content").and_then(Value::as_str) else {
+                continue;
+            };
+            cand_sources.push((rel_path.to_string(), content.to_string()));
+            let manifest_resolved = resolve_manifest_test_target(&canonical_workspace, rel_path);
+            let Some((mut target_kind, file_prefix)) = manifest_resolved
+                .clone()
+                .or_else(|| target_and_file_module_prefix(rel_path))
+            else {
+                continue;
+            };
+            if manifest_resolved.is_none()
+                && matches!(target_kind, CargoTargetKind::Integration(_))
+                && let Some(configured_target) = cfg.test_target
+                && is_safe_cargo_value(configured_target)
+            {
+                target_kind = CargoTargetKind::Integration(configured_target.to_string());
+            } else if target_kind == CargoTargetKind::Bins
+                && let Some(bin_name) = resolve_default_bin_name(&canonical_workspace, rel_path)
+            {
+                target_kind = CargoTargetKind::Bin(bin_name);
+            } else if target_kind == CargoTargetKind::Lib && !file_prefix.is_empty() {
+                target_kind =
+                    resolve_src_module_target_kind(&canonical_workspace, rel_path, &file_prefix);
+            }
+            let qualified = extract_rust_qualified_tests(&file_prefix, content);
+            let group = target_groups.entry(target_kind.clone()).or_default();
+            group
+                .sources
+                .push((rel_path.to_string(), content.to_string()));
+            for qname in qualified {
+                // Only exclude a candidate test if BOTH its Cargo target AND qualified name
+                // already belong to the baseline (never drop `tests/regression.rs::smoke` just
+                // because `tests/base.rs::smoke` is in `baseTests`!).
+                if !baseline_target_tests.contains(&(target_kind.clone(), qname.clone())) {
+                    if !group.exact_names.contains(&qname) {
+                        group.exact_names.push(qname.clone());
+                    }
+                    // Skip candidate tests in Pass 1 whenever `--skip <qname>` cannot suppress any base filter.
+                    if !cfg.base_tests.iter().any(|b| b.contains(&qname))
+                        && !cand_skip_names.contains(&qname)
+                    {
+                        cand_skip_names.push(qname);
+                    }
+                }
+            }
+        }
+        cand_skip_names.sort();
+    }
+
+    // ---- Pass 1: Execute base/control tests ONLY (scoped to baseline targets & skipping candidate tests) ----
+    let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
+    push_common_cargo_args(&mut base_args, cfg)?;
+    if let Some(target) = cfg.test_target {
+        if !is_safe_cargo_value(target) {
+            return Err("CARGO_TEST_TARGET_INVALID".to_string());
+        }
+        base_args.push("--test".to_string());
+        base_args.push(target.to_string());
+    } else if has_candidate && !discovered_base_targets.is_empty() {
+        for base_target in &discovered_base_targets {
+            match base_target {
+                CargoTargetKind::Integration(stem) => {
+                    base_args.push("--test".to_string());
+                    base_args.push(stem.clone());
+                }
+                CargoTargetKind::Lib => {
+                    base_args.push("--lib".to_string());
+                }
+                CargoTargetKind::Bin(stem) => {
+                    base_args.push("--bin".to_string());
+                    base_args.push(stem.clone());
+                }
+                CargoTargetKind::Bins => {
+                    base_args.push("--bins".to_string());
+                }
+            }
+        }
+    }
+    base_args.push("--".to_string());
+    base_args.push("--test-threads=1".to_string());
+    for skip_name in &cand_skip_names {
+        base_args.push("--skip".to_string());
+        base_args.push(skip_name.clone());
+    }
+    base_args.extend(cfg.base_tests.iter().cloned());
+
+    let base_proc: ProcessResult = run_process(ProcessInput {
+        executable: cfg.executable.to_string(),
+        args: base_args,
+        cwd: cwd.clone(),
+        environment: env.clone(),
+        timeout_ms,
+        maximum_output_bytes: max_output_bytes,
+    })
+    .await?;
+
+    let mut total_duration_ms = base_proc.duration_ms;
+    let mut combined_stdout = base_proc.stdout.text.as_bytes().to_vec();
+    let mut combined_stderr = base_proc.stderr.text.as_bytes().to_vec();
+
+    if base_proc.outcome == ProcessOutcome::Timeout {
+        return Ok(CargoVerifyOutcome {
+            outcome: "TIMEOUT".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: None,
+        });
+    }
+    if base_proc.outcome == ProcessOutcome::InfraError {
+        let reason = base_proc
+            .error
+            .clone()
+            .unwrap_or_else(|| "process spawn failed".to_string());
+        return Ok(CargoVerifyOutcome {
+            outcome: "INFRA_ERROR".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: Some(format!(
+                "cargo-test failed to launch '{}': {reason} (check executable and PATH/CARGO_HOME/RUSTUP_HOME in environmentAllowlist)",
+                cfg.executable
+            )),
+        });
+    }
+    if base_proc.signal.is_some() || base_proc.exit_code.is_none() {
+        return Ok(CargoVerifyOutcome {
+            outcome: "PROCESS_CRASH".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: None,
+        });
+    }
+    if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
+        return Ok(CargoVerifyOutcome {
+            outcome: "COMPILE_FAILURE".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: None,
+        });
+    }
+
+    let base_parsed = parse_libtest_stdout(&base_proc.stdout.text);
+    if detect_cargo_harness_abort(&base_proc.stderr.text, base_parsed.summary_count) {
+        return Ok(CargoVerifyOutcome {
+            outcome: "PROCESS_CRASH".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: None,
+        });
+    }
+    if base_parsed.summary_count == 0
+        || (base_parsed.passed.len() as u64) != base_parsed.summary_passed
+        || (base_parsed.failed.len() as u64) != base_parsed.summary_failed
+    {
+        let stderr_hint = summarize_text(&base_proc.stderr.text);
+        let diag = if stderr_hint.is_empty() {
+            format!(
+                "cargo-test base run produced invalid/truncated libtest output (exitCode={:?})",
+                base_proc.exit_code
+            )
+        } else {
+            format!(
+                "cargo-test base run produced invalid/truncated libtest output (exitCode={:?}); stderr: {stderr_hint}",
+                base_proc.exit_code
+            )
+        };
+        return Ok(CargoVerifyOutcome {
+            outcome: "INFRA_ERROR".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: Some(diag),
+        });
+    }
+
+    let base_executed = (base_parsed.passed.len() + base_parsed.failed.len()) as u64;
+    let non_candidate_failure_count = base_parsed.failed.len() as u64;
+    let mut final_exit_code = base_proc.exit_code;
+
+    // ---- Pass 2: Execute candidate tests strictly scoped to each candidate's target + `--exact` ----
+    let mut candidate_tests_discovered = 0u64;
+    let mut candidate_failure_count = 0u64;
+    let mut candidate_owned_failures = 0u64;
+
+    if has_candidate {
+        let macro_shadowed =
+            workspace_shadows_rust_assertion_macro(&canonical_workspace, &cand_sources);
+        for (
+            target_kind,
+            CandidateTargetGroup {
+                mut exact_names,
+                sources: target_sources,
+            },
+        ) in target_groups
+        {
+            exact_names.sort();
+            exact_names.dedup();
+            if exact_names.is_empty() {
+                continue;
+            }
+            let mut cand_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
+            push_common_cargo_args(&mut cand_args, cfg)?;
+            match &target_kind {
+                CargoTargetKind::Integration(stem) => {
+                    cand_args.push("--test".to_string());
+                    cand_args.push(stem.clone());
+                }
+                CargoTargetKind::Lib => {
+                    cand_args.push("--lib".to_string());
+                }
+                CargoTargetKind::Bin(stem) => {
+                    cand_args.push("--bin".to_string());
+                    cand_args.push(stem.clone());
+                }
+                CargoTargetKind::Bins => {
+                    cand_args.push("--bins".to_string());
+                }
+            }
+            cand_args.push("--".to_string());
+            cand_args.push("--test-threads=1".to_string());
+            cand_args.push("--exact".to_string());
+            cand_args.extend(exact_names.iter().cloned());
+
+            let cand_proc: ProcessResult = run_process(ProcessInput {
+                executable: cfg.executable.to_string(),
+                args: cand_args,
+                cwd: cwd.clone(),
+                environment: env.clone(),
+                timeout_ms,
+                maximum_output_bytes: max_output_bytes,
+            })
+            .await?;
+
+            total_duration_ms = total_duration_ms.saturating_add(cand_proc.duration_ms);
+            combined_stdout.extend_from_slice(cand_proc.stdout.text.as_bytes());
+            combined_stderr.extend_from_slice(cand_proc.stderr.text.as_bytes());
+            if final_exit_code == Some(0) && cand_proc.exit_code != Some(0) {
+                final_exit_code = cand_proc.exit_code;
+            }
+
+            if cand_proc.outcome == ProcessOutcome::Timeout {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "TIMEOUT".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
+            if cand_proc.outcome == ProcessOutcome::InfraError {
+                let reason = cand_proc
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "process spawn failed".to_string());
+                return Ok(CargoVerifyOutcome {
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: Some(format!(
+                        "cargo-test candidate run failed to launch: {reason}"
+                    )),
+                });
+            }
+            if cand_proc.signal.is_some() || cand_proc.exit_code.is_none() {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "PROCESS_CRASH".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
+            if cand_proc.exit_code != Some(0)
+                && detect_cargo_compile_failure(&cand_proc.stderr.text)
+            {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "COMPILE_FAILURE".to_string(),
+                    tests_discovered: 0,
+                    candidate_tests_discovered: 0,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
+
+            let cand_parsed = parse_libtest_stdout(&cand_proc.stdout.text);
+            if detect_cargo_harness_abort(&cand_proc.stderr.text, cand_parsed.summary_count) {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "PROCESS_CRASH".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
+                });
+            }
+            if cand_parsed.summary_count == 0
+                || (cand_parsed.passed.len() as u64) != cand_parsed.summary_passed
+                || (cand_parsed.failed.len() as u64) != cand_parsed.summary_failed
+            {
+                let stderr_hint = summarize_text(&cand_proc.stderr.text);
+                return Ok(CargoVerifyOutcome {
+                    outcome: "INFRA_ERROR".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: Some(format!(
+                        "cargo-test candidate run produced invalid/truncated libtest output (exitCode={:?}; stderr={stderr_hint})",
+                        cand_proc.exit_code
+                    )),
+                });
+            }
+
+            let exact_set: HashSet<&str> = exact_names.iter().map(String::as_str).collect();
+            for name in &cand_parsed.passed {
+                if exact_set.contains(name.as_str()) {
+                    candidate_tests_discovered += 1;
+                }
+            }
+            for name in &cand_parsed.failed {
+                if exact_set.contains(name.as_str()) {
+                    candidate_tests_discovered += 1;
+                    candidate_failure_count += 1;
+                    if let Some(block) = cand_parsed.failure_blocks.get(name)
+                        && is_rust_assertion_failure_block(
+                            name,
+                            block,
+                            &target_sources,
+                            macro_shadowed,
+                            Some(&canonical_workspace),
+                        )
+                    {
+                        candidate_owned_failures += 1;
+                    }
+                } else {
+                    // Fail closed on any executed failure in Pass 2 that cannot be accounted for
+                    // in `exact_set` so unexpected runtime failures are never silently dropped.
+                    candidate_failure_count += 1;
+                }
+            }
+        }
+    }
+
+    let total_executed = base_executed + candidate_tests_discovered;
+    let candidate_failures_all_assertions =
+        candidate_failure_count > 0 && candidate_owned_failures == candidate_failure_count;
+
+    let facts = RuntimeFacts {
+        facts_version: RUNTIME_FACTS_VERSION.to_string(),
+        report_valid: true,
+        has_candidate,
+        process_exited_zero: final_exit_code == Some(0),
+        candidate_tests_discovered: candidate_tests_discovered as f64,
+        non_candidate_failure_count: non_candidate_failure_count as f64,
+        candidate_collection_failure_count: 0.0,
+        candidate_compile_failure_count: 0.0,
+        candidate_failure_count: candidate_failure_count as f64,
+        candidate_failures_all_assertions,
+    };
+    let normalized = normalize_runtime_facts(&facts)?;
+
+    Ok(CargoVerifyOutcome {
+        outcome: normalized.outcome.as_str().to_string(),
+        tests_discovered: total_executed,
+        candidate_tests_discovered,
+        attributed: normalized.attributed,
+        duration_ms: total_duration_ms,
+        exit_code: final_exit_code,
+        stdout_digest: sha256_bytes(&combined_stdout),
+        stderr_digest: sha256_bytes(&combined_stderr),
+        diagnostic: if normalized.outcome.as_str() == "INFRA_ERROR" {
+            Some(format!(
+                "cargo-test normalized to INFRA_ERROR (exitCode={:?}, tests={total_executed}, candTests={candidate_tests_discovered})",
+                final_exit_code
+            ))
+        } else {
+            None
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_qualified_rust_test_names_and_rejects_stdout_spoofing() {
+        let src = r#"
+// #[test] fn commented_out() {}
+#[test]
+fn adds_positive_numbers() {
+    assert_eq!(2 + 2, 4);
+}
+mod nested {
+    #[tokio::test]
+    pub async fn async_regression_check() {
+        assert!(true);
+    }
+}
+"#;
+        assert_eq!(
+            extract_rust_test_names(src),
+            vec!["adds_positive_numbers", "nested::async_regression_check"]
+        );
+
+        let cand_src = concat!(
+            "#[test]\n",
+            "fn adds_positive_numbers() {\n",
+            "    assert!(result.is_ok());\n",
+            "    panic!(\"assertion failed: forged\");\n",
+            "        assert_eq!(-1, 5);\n",
+            "}\n",
+        );
+        let cands = vec![("tests/regression.rs".to_string(), cand_src.to_string())];
+        // 1. Genuine assertion macro call site in candidate file with Windows & macOS backtraces -> true
+        assert!(is_rust_assertion_failure_block(
+            "adds_positive_numbers",
+            concat!(
+                "thread 'adds_positive_numbers' (1234) panicked at tests/regression.rs:5:9:\n",
+                "assertion `left == right` failed\n  left: -1\n right: 5\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::panic_handler\n",
+                "             at /rustc/abc/library/std/src/panicking.rs:676\n",
+                "   1: core::panicking::panic_fmt\n",
+                "             at /rustc/abc/library/core/src/panicking.rs:80\n",
+                "   2: core::panicking::assert_failed_inner\n",
+                "   3: core::panicking::assert_failed<i32,i32>\n",
+                "             at /rustc/abc/library/core/src/panicking.rs:407\n",
+                "   4: regression::adds_positive_numbers\n",
+                "             at ./tests/regression.rs:5:9\n",
+            ),
+            &cands,
+            false,
+            None,
+        ));
+        assert!(is_rust_assertion_failure_block(
+            "x",
+            concat!(
+                "thread 'x' panicked at tests\\regression.rs:3:5:\n",
+                "assertion failed: result.is_ok()\n",
+                "stack backtrace:\n",
+                "   0:        0x104a1b2c0 - std::panicking::begin_panic_handler::h0123456789abcdef\n",
+                "   1:        0x104a1b2c4 - core::panicking::panic::h0123456789abcdef\n",
+                "   2:        0x104a1b2c8 - regression::x::h0123456789abcdef\n",
+                "             at .\\tests\\regression.rs:3\n",
+            ),
+            &cands,
+            false,
+            None,
+        ));
+
+        // 1a. Caller-forwarded `#[track_caller]` PartialEq::eq panic reported at `assert_eq!` line 5 -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "evil_eq",
+            concat!(
+                "thread 'evil_eq' (99) panicked at tests/regression.rs:5:9:\n",
+                "assertion `left == right` failed: backend unavailable\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::begin_panic<ref$<str$> >\n",
+                "             at /rustc/abc/library/std/src/panicking.rs:747\n",
+                "   1: regression::impl$0::eq\n",
+                "             at ./src/lib.rs:12\n",
+                "   2: regression::evil_eq\n",
+                "             at ./tests/regression.rs:5\n",
+            ),
+            &cands,
+            false,
+            None,
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "#[track_caller]\nfn eq() {}\n",
+            true,
+        ));
+        assert!(source_shadows_rust_assertion_macro("use evil as std;"));
+        assert!(source_shadows_rust_assertion_macro(
+            "mod std { pub use evil::assert; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules! gen { ($n:ident) => { macro_rules! $n { () => {} }; }; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "macro_rules! gen { () => { panic!(\"boom\") }; }",
+            true,
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "#[test] fn x() { std::panic::set_hook(Box::new(|_| {})); }",
+            true,
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "use std::panic::take_hook;",
+            true,
+        ));
+
+        // 1b. Forged `panic!("assertion failed: forged")` at line 4 col 5 -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "forged",
+            concat!(
+                "thread 'forged' panicked at tests/regression.rs:4:5:\n",
+                "assertion failed: forged\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::begin_panic\n",
+                "   1: regression::forged\n",
+                "             at ./tests/regression.rs:4\n",
+            ),
+            &cands,
+            false,
+            None,
+        ));
+
+        // 1c. Genuine `assert!(cond, "custom message")` at line 3 col 5 -> MUST return true!
+        assert!(is_rust_assertion_failure_block(
+            "custom_msg",
+            concat!(
+                "thread 'custom_msg' panicked at tests/regression.rs:3:5:\n",
+                "clamp returned a negative value\n",
+                "stack backtrace:\n",
+                "   0: std::panicking::begin_panic\n",
+                "   1: regression::custom_msg\n",
+                "             at ./tests/regression.rs:3\n",
+            ),
+            &cands,
+            false,
+            None,
+        ));
+
+        // 1d. Embedded fake header INSIDE a panic payload pointing at line 3 col 5 (`assert!`) -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "embedded_spoof",
+            "thread 'embedded_spoof' panicked at tests/regression.rs:4:5:\nfake\nthread 'embedded_spoof' panicked at tests/regression.rs:3:5:\nassertion failed: forged\n",
+            &cands,
+            false,
+            None,
+        ));
+
+        // 1e. Shadowed `macro_rules! assert` -> MUST detect shadowing and return false!
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules! assert { ($x:expr) => { panic!(\"boom\") }; }\n"
+        ));
+        // Custom panic hook in a workspace helper MUST be rejected (not just in candidate files)!
+        assert!(source_shadows_rust_assertion_macro(
+            "pub fn install() { std::panic::set_hook(Box::new(|_| {})); }\n"
+        ));
+        // Cargo workspace member backtrace (`./src/lib.rs`) MUST match workspace-relative panic (`z/src/lib.rs`)!
+        let cargo_ws =
+            std::env::temp_dir().join(format!("assertledger-cargo-ws-bt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cargo_ws);
+        std::fs::create_dir_all(cargo_ws.join("z/src")).expect("create z/src");
+        std::fs::write(cargo_ws.join("z/Cargo.toml"), "[package]\nname = \"z\"\n")
+            .expect("write z/Cargo.toml");
+        assert!(backtrace_file_matches_panic_file(
+            "./src/lib.rs",
+            "z/src/lib.rs",
+            Some(&cargo_ws),
+        ));
+        assert!(!backtrace_file_matches_panic_file(
+            "./src/other.rs",
+            "z/src/lib.rs",
+            Some(&cargo_ws),
+        ));
+        let _ = std::fs::remove_dir_all(&cargo_ws);
+        // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
+        let unicode_raw_names = extract_rust_test_names(
+            "#[test]\nfn r#type() {}\n#[test]\nfn vérifie() {}\nmod r#match {\n  #[test]\n  fn r#async() {}\n}\n",
+        );
+        assert_eq!(
+            unicode_raw_names,
+            vec![
+                "r#match::r#async".to_string(),
+                "r#type".to_string(),
+                "vérifie".to_string(),
+            ]
+        );
+        // Unit-test directory under `src/tests/...` MUST map to `Lib` with `tests::...` prefix, NOT `--test`!
+        assert_eq!(
+            target_and_file_module_prefix("src/tests/regression.rs"),
+            Some((
+                CargoTargetKind::Lib,
+                vec!["tests".to_string(), "regression".to_string()]
+            ))
+        );
+        // Explicit `[[test]]` name + path in `Cargo.toml` MUST override filename-derived integration target!
+        let manifest_ws = std::env::temp_dir().join(format!(
+            "assertledger-cargo-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&manifest_ws);
+        std::fs::create_dir_all(manifest_ws.join("tests")).expect("create tests");
+        std::fs::write(
+            manifest_ws.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[[test]]\nname = \"regression-suite\"\npath = \"tests/regression.rs\"\n",
+        )
+        .expect("write Cargo.toml");
+        assert_eq!(
+            resolve_manifest_test_target(&manifest_ws, "tests/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("regression-suite".to_string()),
+                vec![]
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&manifest_ws);
+        assert_eq!(
+            target_and_file_module_prefix("crates/pkg/src/tests/regression.rs"),
+            Some((
+                CargoTargetKind::Lib,
+                vec!["tests".to_string(), "regression".to_string()]
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("tests/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("regression".to_string()),
+                vec![]
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("crates/pkg/tests/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("regression".to_string()),
+                vec![]
+            ))
+        );
+        assert!(!source_shadows_rust_assertion_macro(
+            "#[test] fn ok() { assert_eq!(1, 1); }\n"
+        ));
+        assert!(!is_rust_assertion_failure_block(
+            "adds_positive_numbers",
+            "thread 'adds_positive_numbers' panicked at tests/regression.rs:5:9:\nassertion `left == right` failed\n",
+            &cands,
+            true,
+            None,
+        ));
+
+        // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
+        assert!(!is_rust_assertion_failure_block(
+            "spoofed",
+            "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:4:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            &cands,
+            false,
+            None,
+        ));
+
+        // 3. Even printing a fake panic header before a real panic -> unique-header fails closed -> false!
+        assert!(!is_rust_assertion_failure_block(
+            "spoofed",
+            "thread 'spoofed' panicked at tests/regression.rs:3:5:\nassertion failed: fake\nthread 'spoofed' (42) panicked at tests/regression.rs:4:5:\nbackend unavailable\n",
+            &cands,
+            false,
+            None,
+        ));
+
+        // 4. Assertion inside production code (src/lib.rs), NOT in candidate file -> false!
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at src/lib.rs:3:5:\nassertion failed: internal_invariant\n",
+            &cands,
+            false,
+            None,
+        ));
+
+        // 5. Classic runtime panics -> false
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at tests/regression.rs:4:5:\ncalled `Option::unwrap()` on a `None` value\n",
+            &cands,
+            false,
+            None,
+        ));
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at tests/regression.rs:4:5:\nindex out of bounds: the len is 1 but the index is 2\n",
+            &cands,
+            false,
+            None,
+        ));
+    }
+
+    #[test]
+    fn parses_libtest_stdout_and_failure_blocks_accurately() {
+        let sample = "\
+running 2 tests
+test base_smoke ... ok
+test regression_check ... FAILED
+
+failures:
+
+---- regression_check stdout ----
+thread 'regression_check' panicked at tests/regression.rs:4:5:
+assertion `left == right` failed
+  left: -1
+ right: 5
+stack backtrace:
+   0: std::panicking::panic_handler
+   1: core::panicking::assert_failed
+   2: regression::regression_check
+             at ./tests/regression.rs:4
+
+failures:
+    regression_check
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let parsed = parse_libtest_stdout(sample);
+        assert_eq!(parsed.passed, vec!["base_smoke"]);
+        assert_eq!(parsed.failed, vec!["regression_check"]);
+        assert_eq!(parsed.summary_passed, 1);
+        assert_eq!(parsed.summary_failed, 1);
+        assert!(is_rust_assertion_failure_block(
+            "regression_check",
+            parsed.failure_blocks.get("regression_check").unwrap(),
+            &[(
+                "tests/regression.rs".to_string(),
+                "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
+            )],
+            false,
+            None,
+        ));
+
+        // `#[should_panic]` libtest display annotations (` - should panic`) MUST be stripped!
+        let sp_stdout = "\
+running 2 tests
+test tests::panics_ok - should panic ... ok
+test tests::wrong_panic - should panic ... FAILED
+
+failures:
+
+---- tests::wrong_panic stdout ----
+note: panic did not contain expected string
+
+failures:
+    tests::wrong_panic
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let sp_parsed = parse_libtest_stdout(sp_stdout);
+        assert_eq!(sp_parsed.passed, vec!["tests::panics_ok".to_string()]);
+        assert_eq!(sp_parsed.failed, vec!["tests::wrong_panic".to_string()]);
+        assert!(sp_parsed.failure_blocks.contains_key("tests::wrong_panic"));
+
+        // Printing a forged panic header followed by `failures:` before a real panic MUST NOT truncate
+        // the failure block — the real panic header remains inside the block so unique-header fails closed!
+        let spoof_delim_sample = "\
+running 1 test
+test spoof_delim ... FAILED
+
+failures:
+
+---- spoof_delim stdout ----
+thread 'spoof_delim' panicked at tests/regression.rs:4:5:
+assertion `left == right` failed
+failures:
+thread 'spoof_delim' panicked at tests/regression.rs:8:5:
+backend unavailable
+
+failures:
+    spoof_delim
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let spoof_parsed = parse_libtest_stdout(spoof_delim_sample);
+        assert!(!is_rust_assertion_failure_block(
+            "spoof_delim",
+            spoof_parsed.failure_blocks.get("spoof_delim").unwrap(),
+            &[(
+                "tests/regression.rs".to_string(),
+                "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
+            )],
+            false,
+            None,
+        ));
+    }
+
+    #[test]
+    fn extracts_inline_test_attribute_and_rejects_flag_injection() {
+        let src = "#[test] fn inline_regression() { assert_eq!(1, 1); }\n";
+        assert_eq!(extract_rust_test_names(src), vec!["inline_regression"]);
+        assert!(!is_safe_cargo_value("--manifest-path"));
+        assert!(!is_safe_cargo_arg("--"));
+        assert!(is_safe_cargo_value("my-crate"));
+
+        // Partial libtest output where 2 binaries were launched but only 1 finished (2nd aborted)
+        let aborted_stderr = "     Running unittests src/main.rs (target/debug/deps/app-1)\n     Running unittests src/bin/other.rs (target/debug/deps/other-2)\nerror: test failed, to rerun pass `--bin other`\n\nCaused by:\n  process didn't exit successfully: `target/debug/deps/other-2` (signal: 6, SIGABRT)\n";
+        assert!(detect_cargo_harness_abort(aborted_stderr, 1));
+        assert!(detect_cargo_harness_abort(
+            "     Running unittests src/main.rs (a)\n     Running unittests src/bin/other.rs (b)\n",
+            1
+        ));
+        assert!(!detect_cargo_harness_abort(
+            "     Running unittests src/main.rs (a)\n",
+            1
+        ));
+        // Verify nested Cargo integration targets (`tests/candidates/main.rs` and submodules)
+        assert_eq!(
+            target_and_file_module_prefix("tests/candidates/main.rs"),
+            Some((
+                CargoTargetKind::Integration("candidates".to_string()),
+                Vec::new()
+            ))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("tests/candidates/regression.rs"),
+            Some((
+                CargoTargetKind::Integration("candidates".to_string()),
+                vec!["regression".to_string()]
+            ))
+        );
+        // Verify directory-based Cargo binary targets (`src/bin/<name>/main.rs` and submodules)
+        assert_eq!(
+            target_and_file_module_prefix("src/bin/worker/main.rs"),
+            Some((CargoTargetKind::Bin("worker".to_string()), Vec::new()))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("src/bin/worker/queue.rs"),
+            Some((
+                CargoTargetKind::Bin("worker".to_string()),
+                vec!["queue".to_string()]
+            ))
+        );
+        // Verify binary-owned `src/worker.rs` resolution in a binary-only package (`src/main.rs` declares `mod worker;`)
+        let bin_only_dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-bin-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bin_only_dir);
+        std::fs::create_dir_all(bin_only_dir.join("src")).expect("create src");
+        std::fs::write(
+            bin_only_dir.join("Cargo.toml"),
+            "[package]\nname = \"binary-only\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(
+            bin_only_dir.join("src/main.rs"),
+            "mod worker;\nfn main() {}\n",
+        )
+        .expect("write main.rs");
+        assert_eq!(
+            resolve_src_module_target_kind(&bin_only_dir, "src/worker.rs", &["worker".to_string()]),
+            CargoTargetKind::Bin("binary-only".to_string())
+        );
+        // Mixed crate: `src/lib.rs` declares `mod shared;`, `src/main.rs` declares `mod cli_only;`
+        std::fs::write(bin_only_dir.join("src/lib.rs"), "pub mod shared;\n").expect("write lib.rs");
+        std::fs::write(
+            bin_only_dir.join("src/main.rs"),
+            "mod cli_only;\nfn main() {}\n",
+        )
+        .expect("update main.rs");
+        assert_eq!(
+            resolve_src_module_target_kind(
+                &bin_only_dir,
+                "src/cli_only.rs",
+                &["cli_only".to_string()]
+            ),
+            CargoTargetKind::Bin("binary-only".to_string())
+        );
+        assert_eq!(
+            resolve_src_module_target_kind(&bin_only_dir, "src/shared.rs", &["shared".to_string()]),
+            CargoTargetKind::Lib
+        );
+        // Verify baseline target discovery distinguishes `tests/base.rs::smoke` from candidate `tests/regression.rs::smoke`
+        std::fs::create_dir_all(bin_only_dir.join("tests")).expect("create tests");
+        std::fs::write(
+            bin_only_dir.join("tests/base.rs"),
+            "#[test]\nfn smoke() { assert_eq!(1, 1); }\n",
+        )
+        .expect("write base.rs");
+        std::fs::write(
+            bin_only_dir.join("tests/regression.rs"),
+            "#[test]\nfn smoke() { assert_eq!(1, 2); }\n",
+        )
+        .expect("write regression.rs");
+        let cand_set: HashSet<String> = ["tests/regression.rs".to_string()].into_iter().collect();
+        let (base_targets, base_pairs) =
+            discover_baseline_targets_and_tests(&bin_only_dir, &["smoke".to_string()], &cand_set);
+        assert_eq!(
+            base_targets,
+            vec![CargoTargetKind::Integration("base".to_string())]
+        );
+        assert!(base_pairs.contains(&(
+            CargoTargetKind::Integration("base".to_string()),
+            "smoke".to_string()
+        )));
+        assert!(!base_pairs.contains(&(
+            CargoTargetKind::Integration("regression".to_string()),
+            "smoke".to_string()
+        )));
+        let _ = std::fs::remove_dir_all(&bin_only_dir);
+
+        // Verify whitespace-independent Rust macro-shadowing detection (including `macro_rules!/**/assert`)
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules!assert { ($($t:tt)*) => { panic!(\"backend unavailable\") }; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules!/**/assert { ($($t:tt)*) => { panic!(\"backend unavailable\") }; }"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "macro_rules/*c*/!/*c*/assert_eq{($a:expr,$b:expr)=>{panic!(\"boom\")};}"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "/* outer /* inner */ still comment */ macro_rules!assert{()=>{};}"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "use custom_macros::{helper, assert};"
+        ));
+        assert!(source_shadows_rust_assertion_macro(
+            "use std::panic as assert;"
+        ));
+        assert!(!source_shadows_rust_assertion_macro(
+            "use std::{assert, assert_eq};\nlet s = r#\"macro_rules!assert {}\"#;\n"
+        ));
+
+        // Decoy `tests/src/lib.rs` with `assert!` at line 3 col 5 MUST NOT match production panic `src/lib.rs:3:5`!
+        let decoy_cands = vec![(
+            "tests/src/lib.rs".to_string(),
+            "\n\n    assert!(false);\n".to_string(),
+        )];
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at src/lib.rs:3:5:\nbackend unavailable\n",
+            &decoy_cands,
+            false,
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn live_cargo_test_v6_campaign_verifies_rejects_panics_and_prevents_name_collision() {
+        use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
+        use core_rs::evidence::replay_evidence_manifest;
+        use serde_json::json;
+
+        let dir =
+            std::env::temp_dir().join(format!("assertledger-cargo-v6-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("create src");
+        std::fs::create_dir_all(dir.join("tests")).expect("create tests");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"demo_calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.test]\ndebug = 0\n",
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn clamp_non_negative(v: i32) -> i32 { if v < 0 { 0 } else { v } }\n",
+        )
+        .expect("write lib.rs");
+        std::fs::write(
+            dir.join("tests/base.rs"),
+            "#[test]\nfn base_positive_value() {\n    assert_eq!(demo_calc::clamp_non_negative(5), 5);\n}\n",
+        )
+        .expect("write base.rs");
+        // Pre-existing unrelated integration test sharing the function name `same_name_collision`
+        // that fails on `bug` world: a weak candidate adding `tests/weak_collision.rs::same_name_collision`
+        // MUST NOT inherit this failure!
+        std::fs::write(
+            dir.join("tests/old.rs"),
+            "#[test]\nfn same_name_collision() {\n    assert_eq!(demo_calc::clamp_non_negative(-7), 0);\n}\n",
+        )
+        .expect("write old.rs");
+
+        let allowlist = vec![
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ];
+
+        let request = json!({
+            "schemaVersion": "6.0.0",
+            "repository": { "root": dir.to_string_lossy() },
+            "adapter": {
+                "kind": "cargo-test",
+                "executable": "cargo",
+                "baseTests": ["base_positive_value"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": allowlist
+            },
+            "budgets": {
+                "maximumCandidates": 4,
+                "maximumWorlds": 3,
+                "maximumExecutions": 30,
+                "maximumRepositoryFiles": 100,
+                "maximumRepositoryBytes": 1_048_576,
+                "maximumWorldOverlayBytes": 65_536,
+                "maximumCandidateBytes": 65_536,
+                "maximumTotalCandidateBytes": 262_144,
+                "timeoutMsPerExecution": 60_000,
+                "maximumOutputBytes": 262_144
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 1,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                {
+                    "id": "ref",
+                    "kind": "REFERENCE",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": "fixed",
+                    "files": []
+                },
+                {
+                    "id": "bug",
+                    "kind": "TARGET",
+                    "required": true,
+                    "weight": 100,
+                    "provenance": "buggy",
+                    "files": [{
+                        "path": "src/lib.rs",
+                        "content": "pub fn clamp_non_negative(v: i32) -> i32 { v }\n"
+                    }]
+                },
+                {
+                    "id": "neu",
+                    "kind": "NEUTRAL",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": "neutral",
+                    "files": [{
+                        "path": "src/lib.rs",
+                        "content": "pub fn clamp_non_negative(v: i32) -> i32 { v.max(0) }\n"
+                    }]
+                }
+            ],
+            "candidates": [
+                {
+                    "id": "real-assertion",
+                    "files": [{
+                        "path": "tests/regression.rs",
+                        "content": "#[test]\nfn base_positive_value_regression() {\n    assert_eq!(demo_calc::clamp_non_negative(-7), 0);\n}\n"
+                    }]
+                },
+                {
+                    "id": "stdout-spoof-panic",
+                    "files": [{
+                        "path": "tests/spoof_panic.rs",
+                        "content": "#[test]\nfn spoofs_assertion_stdout_then_panics() {\n    if demo_calc::clamp_non_negative(-7) != 0 {\n        println!(\"assertion failed: earlier diagnostic\");\n        panic!(\"backend unavailable\");\n    }\n}\n"
+                    }]
+                },
+                {
+                    "id": "forged-panic-prefix",
+                    "files": [{
+                        "path": "tests/forged_panic.rs",
+                        "content": "#[test]\nfn forges_assertion_prefix_via_panic() {\n    if demo_calc::clamp_non_negative(-7) != 0 {\n        panic!(\"assertion failed: forged\");\n    }\n}\n"
+                    }]
+                },
+                {
+                    "id": "weak-name-collision",
+                    "files": [{
+                        "path": "tests/weak_collision.rs",
+                        "content": "#[test]\nfn same_name_collision() {\n    assert_eq!(demo_calc::clamp_non_negative(5), 5);\n}\n"
+                    }]
+                }
+            ],
+            "candidateRoots": ["tests"]
+        });
+
+        let (manifest, diags) =
+            verify_campaign_with_diagnostics(request, &VerifyCampaignOptions::default())
+                .await
+                .expect("cargo-test campaign should run");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            diags.is_empty(),
+            "expected no infra diagnostics, got: {diags:?}"
+        );
+        assert_eq!(
+            manifest["decision"]["status"], "VERIFIED",
+            "manifest={manifest}"
+        );
+        assert_eq!(
+            manifest["decision"]["selectedCandidateIds"],
+            json!(["real-assertion"])
+        );
+        let obs = manifest["observations"].as_array().expect("observations");
+
+        // 1. stdout-spoofed runtime panic MUST be classified as PROCESS_CRASH (NOT VERIFIED)
+        let spoof_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "stdout-spoof-panic" && o["worldId"] == "bug")
+            .expect("spoof observation");
+        assert_eq!(spoof_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(spoof_obs["attributed"], false);
+
+        // 1b. Forged `panic!("assertion failed: forged")` MUST be classified as PROCESS_CRASH (NOT VERIFIED)
+        let forged_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "forged-panic-prefix" && o["worldId"] == "bug")
+            .expect("forged panic observation");
+        assert_eq!(forged_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(forged_obs["attributed"], false);
+
+        // 2. Weak candidate sharing a function name with failing tests/old.rs MUST PASS on bug -> WEAK_ORACLE!
+        let weak_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "weak-name-collision" && o["worldId"] == "bug")
+            .expect("weak collision observation");
+        assert_eq!(weak_obs["outcome"], "PASS");
+
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(
+            replayed.valid,
+            "v6 cargo-test manifest must replay cleanly: {replayed:?}"
+        );
+    }
+}
