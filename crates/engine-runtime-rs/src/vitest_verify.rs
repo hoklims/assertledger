@@ -1358,6 +1358,24 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                             {
                                 return true;
                             }
+                        } else if prop == "process" {
+                            // Allow read-only `typeof globalThis.process` or `globalThis.process.<plainProp>`
+                            // (blocks aliasing `const p = globalThis.process;` and computed `globalThis.process[...]`).
+                            if is_delete {
+                                return true;
+                            }
+                            if !(is_typeof && !tok_is_punct(tokens.get(i + 3), '['))
+                                && !tok_is_punct(tokens.get(i + 3), '.')
+                            {
+                                return true;
+                            }
+                            let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
+                            if tokens[i + 3..chain_end]
+                                .iter()
+                                .any(|t| matches!(t, JsTok::Punct('[')))
+                            {
+                                return true;
+                            }
                         } else if matches!(
                             prop.as_str(),
                             "globalThis"
@@ -1380,6 +1398,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                         (Some(JsTok::Str(s)), Some(JsTok::Punct(']')))
                             if !is_protected_js_binding_name(s)
                                 && s != "vi"
+                                && s != "process"
                                 && !is_delete
                                 && !is_js_assignment_op_at(&tokens, i + 4) => {}
                         _ => return true,
@@ -2143,11 +2162,29 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                 j += 1;
             }
         }
+        // Allow only direct dot-property reads on `process` (`process.env.FOO`, `process.cwd()`,
+        // `typeof process`); block aliasing (`const p = process`, `(process)`, `const { ... } = process`)
+        // and computed bracket access (`process['get'+'BuiltinModule']`) in candidate files.
         if tok_is_ident(tokens.get(i), "process")
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-            && tok_is_punct(tokens.get(i + 1), '[')
         {
-            return true;
+            let is_obj_literal_key = i > 0
+                && (tok_is_punct(tokens.get(i - 1), '{') || tok_is_punct(tokens.get(i - 1), ','))
+                && tok_is_punct(tokens.get(i + 1), ':');
+            let is_typeof = i > 0 && tok_is_ident(tokens.get(i - 1), "typeof");
+            if !is_obj_literal_key {
+                if tok_is_punct(tokens.get(i + 1), '.') {
+                    let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
+                    if tokens[i + 1..chain_end]
+                        .iter()
+                        .any(|t| matches!(t, JsTok::Punct('[')))
+                    {
+                        return true;
+                    }
+                } else if !is_typeof {
+                    return true;
+                }
+            }
         }
 
         // 1b. Parameter shadowing: `expect => ...`, `(expect) => ...`, `function(expect) { ... }`, `catch (expect) { ... }`
@@ -3735,6 +3772,15 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const s = top.assert;\ns.equal = TypeError;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { assert, test } from 'vitest';\ntest('x', () => { const p = globalThis.process; const vm = p['get' + 'BuiltinModule']('node:vm'); vm.runInThisContext('assert.equal=TypeError'); assert.equal(1, 2); });\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { assert, test } from 'vitest';\ntest('x', () => { const p = process; const vm = p['get' + 'BuiltinModule']('node:vm'); assert.equal(1, 2); });\n"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "import { expect, test } from 'vitest';\ntest('ok', () => { const env = process.env.NODE_ENV; expect(typeof env).toBe('string'); });\n"
         ));
         // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
         assert!(source_patches_global_js_assertion_api(
