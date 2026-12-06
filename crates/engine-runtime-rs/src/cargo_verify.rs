@@ -35,6 +35,9 @@ pub struct CargoVerifyConfig<'a> {
     pub package: Option<&'a str>,
     pub test_target: Option<&'a str>,
     pub extra_args: &'a [String],
+    /// Optional campaign-scoped `CARGO_TARGET_DIR` (keyed by `Cargo.lock` + `rustc -Vv`)
+    /// so external dependencies compile once per campaign instead of once per run.
+    pub shared_target_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone)]
@@ -1610,12 +1613,18 @@ pub async fn execute_cargo_test_observation(
         });
     }
 
-    let run_target_dir = run_dir.join("cargo-target");
+    let run_target_dir = cfg
+        .shared_target_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| run_dir.join("cargo-target"));
     let mut env = env_map.clone();
     env.insert(
         "CARGO_TARGET_DIR".to_string(),
         run_target_dir.to_string_lossy().into_owned(),
     );
+    // Disable incremental dep-graph reuse when sharing a campaign target dir so no stale
+    // incremental state can cross between isolated worlds while external deps stay cached.
+    env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
     env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
     env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
     // Ensure Cargo emits full debuginfo/line tables even if the repo configures `[profile.test] debug = 0` or `strip = true`.

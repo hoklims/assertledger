@@ -53,6 +53,87 @@ const PACKAGE_IDENTITY_FILES: &[&str] = &[
     "bun.lockb",
 ];
 
+/// Result of checking whether a Git repository's working tree has uncommitted tracked or staged
+/// changes relative to `HEAD`. Fails closed as `Indeterminate` if `git` cannot verify cleanliness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitWorkingTreeStatus {
+    Clean,
+    Dirty,
+    Indeterminate,
+}
+
+/// Checks whether tracked and staged files in `root` match `HEAD` (argv-only, zero shells).
+/// Clears `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` so invoking from inside a Git hook
+/// (such as `pre-push`) still inspects `root` accurately, disables repo-controlled `fsmonitor`
+/// and `core.ignoreStat`, and fails closed if any tracked index entry carries `assume-unchanged`
+/// or `skip-worktree` flags that could mask uncommitted edits.
+pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
+    let run_git_ro = |args: &[&str]| -> Option<std::process::Output> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.ignoreStat=false",
+                "-c",
+                "core.pager=cat",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GCM_INTERACTIVE", "Never");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.output().ok()
+    };
+
+    // 1. Fail closed if any tracked index entry uses `--assume-unchanged` (lowercase tag)
+    //    or `--skip-worktree` (`S`/`s`) or any non-normal status tag other than `H `.
+    let Some(ls_out) = run_git_ro(&["ls-files", "-v", "-z"]) else {
+        return GitWorkingTreeStatus::Indeterminate;
+    };
+    if !ls_out.status.success() {
+        return GitWorkingTreeStatus::Indeterminate;
+    }
+    for entry in ls_out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        if !entry.starts_with(b"H ") {
+            return GitWorkingTreeStatus::Dirty;
+        }
+    }
+
+    // 2. Check tracked, staged, and submodule changes against HEAD.
+    let Some(status_out) = run_git_ro(&[
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=no",
+        "--ignore-submodules=none",
+        "-z",
+    ]) else {
+        return GitWorkingTreeStatus::Indeterminate;
+    };
+    if !status_out.status.success() {
+        return GitWorkingTreeStatus::Indeterminate;
+    }
+    if status_out.stdout.is_empty() {
+        GitWorkingTreeStatus::Clean
+    } else {
+        GitWorkingTreeStatus::Dirty
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ResolvedRevision {
     role: &'static str,

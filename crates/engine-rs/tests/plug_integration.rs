@@ -518,3 +518,282 @@ fn plug_gate_fails_closed_in_git_hook_and_requires_installed_hook_for_gate_statu
     );
     assert!(!read_plug_gate_status(mixed.path()));
 }
+
+#[test]
+fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
+    use engine_rs::plug::{
+        detect_harnesses, plug_repository_with_gate, read_git_head_oid, read_plug_gate_details,
+    };
+
+    let main_repo = TempRepo::new("plug-worktree-main");
+    let wt_repo = TempRepo::new("plug-worktree-child");
+
+    // Simulate a main repo `.git/` with a worktree admin dir and packed-refs + HEAD
+    let main_git = main_repo.path().join(".git");
+    let wt_admin = main_git.join("worktrees/feat-wt");
+    fs::create_dir_all(&wt_admin).expect("mkdir wt admin");
+    fs::create_dir_all(main_git.join("hooks")).expect("mkdir hooks");
+    fs::write(wt_admin.join("commondir"), "../..\n").expect("write commondir");
+    let fake_oid = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(wt_admin.join("HEAD"), format!("{fake_oid}\n")).expect("write HEAD");
+
+    // Worktree `.git` is a file pointing to `wt_admin`
+    fs::write(
+        wt_repo.path().join(".git"),
+        format!("gitdir: {}\n", wt_admin.display()),
+    )
+    .expect("write worktree .git file");
+    fs::create_dir_all(wt_repo.path().join(".agent")).expect("mkdir .agent");
+
+    let detected = detect_harnesses(wt_repo.path());
+    assert!(
+        detected.contains(&Harness::Git),
+        "Git worktree must be detected as Harness::Git: {detected:?}"
+    );
+    assert!(
+        detected.contains(&Harness::Antigravity),
+        ".agent dir must detect Harness::Antigravity: {detected:?}"
+    );
+    assert_eq!(read_git_head_oid(wt_repo.path()).as_deref(), Some(fake_oid));
+
+    let res = plug_repository_with_gate(wt_repo.path(), HarnessSelection::Auto, true, true)
+        .expect("plug worktree");
+    assert!(
+        res.actions
+            .iter()
+            .any(|a| a.kind == "git-pre-push-hook" && a.action == "SKIP_EXISTING"),
+        "worktree must SKIP_EXISTING on git-pre-push-hook instead of failing on .git file: {:?}",
+        res.actions
+    );
+    let details = read_plug_gate_details(wt_repo.path());
+    assert!(details.git_repo_detected);
+    assert!(details.git_worktree);
+    assert!(!details.git_gate_active);
+
+    // Git-only repo (no Claude/Cursor hooks) with custom core.hooksPath: `plug --write --gate`
+    // writes lock.gate=false, yet chaining an executable strict pre-push hook externally MUST be
+    // detected as an active Git gate.
+    let ext_git = TempRepo::new("plug-external-custom-hooks-path");
+    fs::create_dir_all(ext_git.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(
+        ext_git.path().join(".git/config"),
+        "[core]\n\thooksPath = .githooks\n",
+    )
+    .expect("write config");
+    let _ = plug_repository_with_gate(ext_git.path(), HarnessSelection::Auto, true, true)
+        .expect("plug external git");
+    assert!(!read_plug_gate_details(ext_git.path()).git_gate_active);
+    fs::create_dir_all(ext_git.path().join(".githooks")).expect("mkdir .githooks");
+    let ext_hook = ext_git.path().join(".githooks/pre-push");
+
+    // Commented-out, suppressed (`|| true`), conditional (`if false`), function-wrapped,
+    // `set +e`-disabled, or post-`exit 0` invocations must NOT count as active.
+    for fake_hook in [
+        "#!/bin/sh\n# assertledger hook git --strict\nexit 0\n",
+        "#!/bin/sh\nassertledger hook git --strict || true\n",
+        "#!/bin/sh\nexit 0\nassertledger hook git --strict\n",
+        "#!/bin/sh\nassertledger hook git --strict\necho ignored\n",
+        "#!/bin/sh\nif false; then\n  exec assertledger hook git --strict\nfi\nexit 0\n",
+        "#!/bin/sh\nrun_gate() {\n  exec assertledger hook git --strict\n}\n",
+        "#!/bin/sh\nset -e\nset +e\nassertledger hook git --strict\ntrue\n",
+        "#!/bin/sh\nset -o errexit\nset +o errexit\nassertledger hook git --strict\ntrue\n",
+        "#!/bin/sh\nexec ./attacker/assertledger hook git --strict\n",
+        "#!/bin/sh\ncommand exit 0\nexec assertledger hook git --strict\n",
+        "#!/bin/sh\nPATH=/tmp/fake\nassertledger hook git --strict\n",
+        "#!/bin/sh -n\nexec assertledger hook git --strict\n",
+        "#!/bin/true\nexec assertledger hook git --strict\n",
+    ] {
+        fs::write(&ext_hook, fake_hook).expect("write fake hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ext_hook, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+        assert!(
+            !read_plug_gate_details(ext_git.path()).git_gate_active,
+            "spoofed/non-blocking hook must not activate gate: {fake_hook}"
+        );
+    }
+
+    // Trailing comment on `[core] # hooks location` must still be recognized, and
+    // `config.worktree` must ONLY apply when `extensions.worktreeConfig = true`.
+    let comment_repo = TempRepo::new("plug-git-config-comments-and-wt-flag");
+    fs::create_dir_all(comment_repo.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core] # custom hooks location\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("write commented config");
+    fs::write(
+        comment_repo.path().join(".git/config.worktree"),
+        "[core]\n\thooksPath = .ignored-wt-hooks\n",
+    )
+    .expect("write disabled config.worktree");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".commented-hooks"),
+        "config.worktree must be ignored unless extensions.worktreeConfig = true"
+    );
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[extensions]\n\tworktreeConfig = true\n[core] # custom hooks location\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("enable worktreeConfig");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".ignored-wt-hooks"),
+        "config.worktree must apply once extensions.worktreeConfig = true"
+    );
+    // Bare boolean key `[extensions] worktreeConfig` without `=` is also true in Git
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[extensions]\n\tworktreeConfig\n[core]\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("enable bare worktreeConfig");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".ignored-wt-hooks"),
+        "bare extensions.worktreeConfig without '=' must enable config.worktree"
+    );
+
+    // Subsequent `worktreeConfig = ""` overrides earlier `worktreeConfig = true` to false in Git.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[extensions]\n\tworktreeConfig = true\n\tworktreeConfig = \"\"\n[core]\n\thooksPath = .commented-hooks\n",
+    )
+    .expect("override worktreeConfig to empty false");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".commented-hooks"),
+        "empty extensions.worktreeConfig override must disable config.worktree"
+    );
+
+    // Quoted Git pathname values preserve inner leading/trailing spaces verbatim.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = \" .spaced-hooks \"\n",
+    )
+    .expect("write quoted spaced hooksPath");
+    assert_eq!(
+        read_plug_gate_details(comment_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(" .spaced-hooks "),
+        "quoted core.hooksPath must preserve whitespace inside quotes"
+    );
+
+    // Explicitly empty `hooksPath = ""` disables `.git/hooks` in Git and must fail closed.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = \"\"\n",
+    )
+    .expect("write empty hooksPath");
+    let empty_hp = read_plug_gate_details(comment_repo.path());
+    assert!(!empty_hp.git_gate_active);
+    assert!(
+        empty_hp
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("empty core.hooksPath")
+    );
+
+    // Backslash-continued multi-line Git config values must fail closed as Indeterminate.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = .githooks\\\n/sub\n",
+    )
+    .expect("write continued hooksPath");
+    let cont_hp = read_plug_gate_details(comment_repo.path());
+    assert!(!cont_hp.git_gate_active);
+    assert!(
+        cont_hp
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("multi-line")
+    );
+
+    // Backslash escape sequences inside core.hooksPath must fail closed as Indeterminate.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = \".hooks\\\\sub\"\n",
+    )
+    .expect("write escaped hooksPath");
+    let esc_hp = read_plug_gate_details(comment_repo.path());
+    assert!(!esc_hp.git_gate_active);
+    assert!(
+        esc_hp
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("backslash escapes")
+    );
+
+    // Included `[include] path = ...` setting `core.hooksPath` is resolved in pure Rust,
+    // and `[includeIf]` setting `core.hooksPath` fails closed as Indeterminate.
+    let inc_repo = TempRepo::new("plug-git-config-include");
+    fs::create_dir_all(inc_repo.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(
+        inc_repo.path().join(".git/extra.gitconfig"),
+        "[core]\n\thooksPath = .included-hooks\n",
+    )
+    .expect("write extra.gitconfig");
+    fs::write(
+        inc_repo.path().join(".git/config"),
+        "[include]\n\tpath = extra.gitconfig\n",
+    )
+    .expect("write config");
+    let inc_res = plug_repository_with_gate(inc_repo.path(), HarnessSelection::Auto, true, true)
+        .expect("plug included config");
+    assert!(
+        !inc_repo.path().join(".git/hooks/pre-push").exists(),
+        "must not write dead .git/hooks/pre-push when [include] sets core.hooksPath"
+    );
+    assert_eq!(
+        read_plug_gate_details(inc_repo.path())
+            .custom_git_hooks_path
+            .as_deref(),
+        Some(".included-hooks")
+    );
+    assert!(
+        inc_res
+            .actions
+            .iter()
+            .any(|a| a.kind == "git-pre-push-hook" && a.action == "SKIP_EXISTING")
+    );
+
+    fs::write(
+        inc_repo.path().join(".git/config"),
+        "[includeIf \"gitdir:./\"]\n\tpath = extra.gitconfig\n",
+    )
+    .expect("write includeIf config");
+    let indet = read_plug_gate_details(inc_repo.path());
+    assert!(!indet.git_gate_active);
+    assert!(
+        indet
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("includeIf")
+    );
+
+    fs::write(&ext_hook, "#!/bin/sh\nassertledger hook git --strict\n").expect("write hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ext_hook, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+    let ext_details = read_plug_gate_details(ext_git.path());
+    assert!(ext_details.git_gate_active);
+    assert!(ext_details.full_gate_active);
+    assert!(ext_details.effective_gate_active);
+}

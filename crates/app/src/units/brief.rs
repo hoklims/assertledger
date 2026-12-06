@@ -833,13 +833,19 @@ pub fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
 pub fn render_missing_manifest_brief(lang: Lang) -> String {
     let lines = match lang {
         Lang::Fr => vec![
-            format!("{} Aucune preuve AssertLedger trouvee dans ce depot.", lang.info_tag()),
-            "Action : lancez 'assertledger demo --allow-unsafe-execution --brief' ou 'assertledger check'."
+            format!(
+                "{} Aucune preuve AssertLedger trouvee dans ce depot.",
+                lang.info_tag()
+            ),
+            "Action : lancez 'assertledger status' ou '/assertledger start' (ou 'assertledger check')."
                 .to_string(),
         ],
         Lang::En => vec![
-            format!("{} No AssertLedger proof found in this repository.", lang.info_tag()),
-            "Next: run 'assertledger demo --allow-unsafe-execution --brief' or 'assertledger check'."
+            format!(
+                "{} No AssertLedger proof found in this repository.",
+                lang.info_tag()
+            ),
+            "Next: run 'assertledger status' or '/assertledger start' (or 'assertledger check')."
                 .to_string(),
         ],
     };
@@ -979,11 +985,11 @@ pub fn render_plug_brief(result: &PlugResult, lang: Lang) -> String {
     } else {
         match lang {
             Lang::Fr => {
-                "Action : testez avec 'assertledger demo --allow-unsafe-execution --brief'."
+                "Action : verifiez l'etat avec 'assertledger status' puis lancez '/assertledger start'."
                     .to_string()
             }
             Lang::En => {
-                "Next: try 'assertledger demo --allow-unsafe-execution --brief'.".to_string()
+                "Next: check 'assertledger status' and run '/assertledger start'.".to_string()
             }
         }
     };

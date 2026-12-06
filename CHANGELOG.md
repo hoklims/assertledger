@@ -1,5 +1,31 @@
 # Changelog
 
+## [3.13.0] - 2026-12-06
+
+AssertLedger v3.13.0 hardens real-world reliability, Label honesty, and developer ergonomics based on
+production field feedback across Rust/Windows workspaces and large pnpm/Vite+/Vitest monorepos:
+
+- **Claude Code / Cursor `Stop` hook anti-loop hardening (`hook_cli.rs`, `brief.rs`)**:
+  - Honors `stop_hook_active: true` by exiting `0` silently so a Stop hook can never trigger an infinite turn loop.
+  - Stops emitting `hookSpecificOutput.additionalContext` on advisory `Stop` hooks, stays silent when a `Stop` hook sees a verified proof (`status == Ok`), and deduplicates unchanged hook state via `.assertledger/.hook-last-state.json` (symlink-safe).
+  - Removed `--allow-unsafe-execution` / `demo` nudges from missing-manifest and plug brief summaries.
+- **Custom Git `core.hooksPath` & Git worktree support (`plug.rs`, `plug_cli.rs`, `unix_cli.rs`)**:
+  - Pure-Rust Git resolution supports both standard `.git/` directories and Git worktrees (`.git` `gitdir:` files) and parses `[core] hooksPath` (e.g. Husky, `.vite-hooks/_`) without spawning shells or following symlinks.
+  - Never installs a dead `.git/hooks/pre-push` when `core.hooksPath` is customized or in a Git worktree; prints the exact chaining command instead.
+  - `status` refuses to claim `5/5` (`labeled: true`) in a Git repository when Git `pre-push` gating is inactive, exposing `gitBlockingGateActive`, `aiBlockingGateActive`, `customGitHooksPath`, `gitWorktree`, and `gateWarning`.
+- **Honest Label metadata & proof freshness (`unix_cli.rs`, `plug.rs`)**:
+  - Surfaces proof scope (`selectedCandidates / totalTestFiles`), adapter provenance (`official` vs `[custom]` `testforge-command`), isolation level (`container` vs `trusted-local`), and freshness against current Git `HEAD` (`proofStale` / `proofSummary`) in both human and `--json` output.
+- **`verify --out <path>`, explicit `testforge-command` diagnostics, `omittedLinks`, and subcommand `--help` (`engine_cli.rs`, `core_cli.rs`, `verify.rs`, `usage.rs`)**:
+  - Added `--out <path>` / `--out=<path>` to `assertledger verify` writing UTF-8 JSON without BOM (refusing symlinks), eliminating Windows PowerShell redirection BOM/encoding corruption.
+  - `testforge-command` `INFRA_ERROR` diagnostics now report the exact violated protocol rule plus a bounded single-line `stderr` excerpt, and `assertledger verify --help` documents the full `testforge-command` v1.0.0 contract.
+  - Fails closed with the exact offending symlink path (`UNSUPPORTED_REPOSITORY_SYMLINK: <path>`) instead of silently omitting symlinks from frozen snapshots.
+  - Added dedicated `--help` output for `import-witness`, `qualify`, `qualification-plan`, `qualification-replay`, and `qualification-ci`.
+- **Campaign speed, Bun semver, and monorepo scanner accuracy (`cargo_verify.rs`, `verify.rs`, `bun_native.rs`, `scan.rs`, `plug.rs`)**:
+  - Per-`(world, candidate)` isolated `CARGO_TARGET_DIR` keyed by `sha256(Cargo.lock + rustc -Vv)` with `CARGO_INCREMENTAL=0` reuses compiled artifacts across repeated attempts while keeping every world and candidate 100% isolated.
+  - Relaxed `bun_native` version check to accept compatible Bun `>= 1.0.0` releases instead of rejecting everything except one exact revision.
+  - Per-extension framework sampling (`MAX_CONTENT_SAMPLE_PER_EXT`) ensures nested `pytest` suites (e.g. `tools/*`) are detected in 1,000+ test TS monorepos, and tightened Gradle/Maven JUnit detection to avoid comment false positives.
+  - Expanded Antigravity auto-detection in `detect_harnesses` to recognize `.agent` alongside `.gemini` and `.antigravity`.
+
 ## [3.12.0] - 2026-12-05
 
 AssertLedger v3.12.0 adds first-class fail-closed **`cargo-test`** (Rust) and **`vitest`** (TS/JS)

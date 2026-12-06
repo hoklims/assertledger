@@ -26,8 +26,12 @@ use std::time::{Duration, Instant, SystemTime};
 use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
 use core_rs::evidence::replay_evidence_manifest;
 use engine_rs::common::node_realpath;
-use engine_rs::plug::{HarnessSelection, plug_repository_with_gate, read_plug_gate_status};
+use engine_rs::plug::{
+    HarnessSelection, has_git_head_file, plug_repository_with_gate, read_git_head_oid,
+    read_plug_gate_details,
+};
 use engine_rs::scan::{RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal};
+use engine_runtime_rs::git_regression::{GitWorkingTreeStatus, check_git_working_tree_clean};
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -693,6 +697,220 @@ fn classify_proof_status(proof: &ProofStepResult) -> (bool, bool, bool, Option<S
     }
 }
 
+struct ProofMetadataSummary {
+    selected_candidates: usize,
+    adapter_name: Option<String>,
+    official_adapter: bool,
+    isolation_kind: Option<String>,
+    reference_revision: Option<String>,
+    current_git_head: Option<String>,
+    freshness: &'static str,
+    stale: bool,
+}
+
+fn extract_reference_commit_from_manifest(manifest: &Value) -> Option<String> {
+    // 1. Primary source for `assertledger check` manifests: JSON-encoded provenance on the
+    //    REFERENCE world (`git_regression.rs::build_provenance` writes `{"commit":"<oid>",...}`).
+    let ref_world_ids: Vec<&str> = manifest
+        .get("worlds")
+        .and_then(Value::as_array)
+        .map(|worlds| {
+            worlds
+                .iter()
+                .filter(|w| w.get("kind").and_then(Value::as_str) == Some("REFERENCE"))
+                .filter_map(|w| w.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(ctx_worlds) = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("worlds"))
+        .and_then(Value::as_array)
+    {
+        for cw in ctx_worlds {
+            let wid = cw.get("id").and_then(Value::as_str);
+            if !wid.is_some_and(|id| ref_world_ids.contains(&id)) {
+                continue;
+            }
+            if let Some(prov_str) = cw.get("provenance").and_then(Value::as_str)
+                && let Ok(prov_json) = serde_json::from_str::<Value>(prov_str)
+                && let Some(commit) = prov_json.get("commit").and_then(Value::as_str)
+                && (commit.len() == 40 || commit.len() == 64)
+                && commit.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some(commit.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // 2. Fallback for custom manifests carrying an explicit referenceRevision field.
+    manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("repository"))
+        .and_then(|r| r.get("git"))
+        .and_then(|g| g.get("referenceRevision"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+}
+
+fn extract_isolation_kind_from_manifest(manifest: &Value) -> Option<String> {
+    // 1. Structured backend kind (`evidenceContext.execution.backend.kind` in v2-v6 manifests)
+    if let Some(kind) = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("execution"))
+        .and_then(|e| e.get("backend"))
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+    {
+        return Some(kind.to_string());
+    }
+    // 2. Top-level structured isolation object (`manifest.isolation.kind`)
+    if let Some(kind) = manifest
+        .get("isolation")
+        .and_then(|i| i.get("kind"))
+        .and_then(Value::as_str)
+    {
+        return Some(kind.to_string());
+    }
+    // 3. String execution isolation level (`evidenceContext.execution.isolation` in v1-v6 manifests)
+    let raw = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("execution"))
+        .and_then(|e| e.get("isolation"))
+        .and_then(Value::as_str)?;
+    match raw {
+        "CONTAINER" => Some("container".to_string()),
+        "WINDOWS_NATIVE_UNSANDBOXED" => Some("windows-native".to_string()),
+        "UNSANDBOXED" => Some("trusted-local".to_string()),
+        other => Some(other.to_ascii_lowercase()),
+    }
+}
+
+pub(crate) fn assess_manifest_git_freshness(
+    manifest: &Value,
+    root: &Path,
+) -> (&'static str, bool, Option<String>, Option<String>) {
+    let reference_revision = extract_reference_commit_from_manifest(manifest);
+    if !has_git_head_file(root) {
+        return ("no-git", false, reference_revision, None);
+    }
+    let current_git_head = read_git_head_oid(root);
+    let (freshness, stale) = match (reference_revision.as_deref(), current_git_head.as_deref()) {
+        (Some(ref_rev), Some(head)) if ref_rev.eq_ignore_ascii_case(head) => {
+            match check_git_working_tree_clean(root) {
+                GitWorkingTreeStatus::Clean => ("fresh", false),
+                GitWorkingTreeStatus::Dirty | GitWorkingTreeStatus::Indeterminate => {
+                    ("dirty", true)
+                }
+            }
+        }
+        (Some(_), Some(_)) => ("stale", true),
+        // Fail-closed in Git repositories with a real HEAD: a proof without recorded Git
+        // reference provenance (e.g. unbound `verify --out`) cannot be assumed fresh across commits.
+        (None, Some(_)) => ("unbound", true),
+        // Git HEAD file exists but could not be resolved (unborn branch, cyclic/dangling symref,
+        // or unreadable HEAD): fail closed instead of misclassifying as `no-git`.
+        (_, None) => ("stale", true),
+    };
+    (freshness, stale, reference_revision, current_git_head)
+}
+
+fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofMetadataSummary> {
+    let manifest = match proof {
+        ProofStepResult::ReplayedExisting { manifest, .. } if manifest.is_object() => manifest,
+        _ => return None,
+    };
+    let selected_candidates = manifest
+        .get("decision")
+        .and_then(|d| d.get("selectedCandidateIds"))
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    let adapter_name = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("adapter"))
+        .and_then(|a| a.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let official_adapter = matches!(
+        adapter_name.as_deref(),
+        Some("node-test" | "bun-test" | "cargo-test" | "vitest")
+    );
+    let isolation_kind = extract_isolation_kind_from_manifest(manifest);
+    let (freshness, stale, reference_revision, current_git_head) =
+        assess_manifest_git_freshness(manifest, root);
+    Some(ProofMetadataSummary {
+        selected_candidates,
+        adapter_name,
+        official_adapter,
+        isolation_kind,
+        reference_revision,
+        current_git_head,
+        freshness,
+        stale,
+    })
+}
+
+fn format_proof_detail_tag(
+    meta: Option<&ProofMetadataSummary>,
+    total_test_files: usize,
+    lang: Lang,
+) -> String {
+    let Some(m) = meta else {
+        return String::new();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    let cand_word = match lang {
+        Lang::Fr => {
+            if m.selected_candidates == 1 {
+                "1 candidat"
+            } else {
+                "candidats"
+            }
+        }
+        Lang::En => {
+            if m.selected_candidates == 1 {
+                "1 candidate"
+            } else {
+                "candidates"
+            }
+        }
+    };
+    let scope = if m.selected_candidates == 1 {
+        format!("{cand_word} / {total_test_files} tests")
+    } else {
+        format!(
+            "{} {cand_word} / {total_test_files} tests",
+            m.selected_candidates
+        )
+    };
+    parts.push(scope);
+    if let Some(ref adapter) = m.adapter_name {
+        if m.official_adapter {
+            parts.push(adapter.clone());
+        } else {
+            let tag = match lang {
+                Lang::Fr => format!("{adapter} [maison]"),
+                Lang::En => format!("{adapter} [custom]"),
+            };
+            parts.push(tag);
+        }
+    }
+    if let Some(ref iso) = m.isolation_kind {
+        let iso_label = if iso == "container" {
+            "container".to_string()
+        } else {
+            match lang {
+                Lang::Fr => format!("{iso}, non sandboxe"),
+                Lang::En => format!("{iso}, unsandboxed"),
+            }
+        };
+        parts.push(iso_label);
+    }
+    format!(" ({})", parts.join(" · "))
+}
+
 pub fn run_status_command(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let is_tty = io::stdout().is_terminal();
@@ -758,8 +976,14 @@ pub fn run_status_with(
             return 2;
         }
     };
-    let gate_enabled = read_plug_gate_status(&root);
-    let plug = match plug_repository_with_gate(&root, HarnessSelection::Auto, false, gate_enabled) {
+    let gate_details = read_plug_gate_details(&root);
+    let gate_enabled = gate_details.full_gate_active;
+    let plug = match plug_repository_with_gate(
+        &root,
+        HarnessSelection::Auto,
+        false,
+        gate_details.effective_gate_active,
+    ) {
         Ok(r) => r,
         Err(msg) => {
             let _ = writeln!(stderr, "Failed to inspect assistant integrations: {msg}");
@@ -770,8 +994,12 @@ pub fn run_status_with(
     let is_plugged = plug.status != "CONFLICT" && pending_plug == 0;
     let proof = replay_discovered_manifest_offline(&root, lang);
 
-    let (has_valid_proof, proof_error, proof_unverified_decision, proof_label) =
+    let (has_valid_proof_raw, proof_error, proof_unverified_decision, proof_label) =
         classify_proof_status(&proof);
+    let proof_meta = extract_proof_metadata(&proof, &root);
+    let proof_freshness = proof_meta.as_ref().map(|m| m.freshness);
+    let proof_stale = proof_meta.as_ref().is_some_and(|m| m.stale);
+    let has_valid_proof = has_valid_proof_raw && !proof_stale;
 
     let maturity = MaturityAssessment::compute(
         !scan.detected_test_frameworks.is_empty(),
@@ -782,18 +1010,44 @@ pub fn run_status_with(
     );
     let labeled = maturity.score == maturity.max_score && !proof_error && plug.status != "CONFLICT";
 
-    let mut next_commands: Vec<&str> = Vec::new();
+    let mut next_commands: Vec<String> = Vec::new();
     if !is_plugged {
-        next_commands.push("assertledger install");
+        next_commands.push("assertledger install".to_string());
     }
-    if !has_valid_proof {
-        next_commands.push("/assertledger start   (in your AI assistant)");
-        next_commands.push("assertledger watch .");
+    if proof_stale {
+        next_commands.push("/assertledger start   (refresh proof for current HEAD)".to_string());
+    } else if !has_valid_proof {
+        next_commands.push("/assertledger start   (in your AI assistant)".to_string());
+        next_commands.push("assertledger watch .".to_string());
     } else if !gate_enabled {
-        next_commands.push("assertledger install --gate");
+        if let Some(ref hp) = gate_details.custom_git_hooks_path {
+            next_commands.push(format!(
+                "Add 'assertledger hook git --strict' to {hp}/pre-push"
+            ));
+        } else if gate_details.git_worktree && gate_details.effective_gate_active {
+            next_commands.push(
+                "Add 'assertledger hook git --strict' to the main repo .git/hooks/pre-push"
+                    .to_string(),
+            );
+        } else {
+            next_commands.push("assertledger install --gate".to_string());
+        }
     }
 
     if opts.json {
+        let proof_summary_json = proof_meta.as_ref().map(|m| {
+            json!({
+                "selectedCandidates": m.selected_candidates,
+                "totalTestFiles": scan.test_file_count,
+                "adapter": m.adapter_name,
+                "officialAdapter": m.official_adapter,
+                "isolation": m.isolation_kind,
+                "referenceRevision": m.reference_revision,
+                "currentGitHead": m.current_git_head,
+                "freshness": m.freshness,
+                "stale": m.stale,
+            })
+        });
         let payload = json!({
             "schemaVersion": "1.0.0",
             "command": "status",
@@ -808,6 +1062,8 @@ pub fn run_status_with(
                 "assistantsPlugged": maturity.is_plugged,
                 "proofVerified": maturity.has_valid_proof,
                 "blockingGateActive": maturity.gate_enabled,
+                "gitBlockingGateActive": gate_details.git_gate_active,
+                "aiBlockingGateActive": gate_details.ai_gate_active,
             },
             "frameworks": scan.detected_test_frameworks,
             "testFileCount": scan.test_file_count,
@@ -815,7 +1071,13 @@ pub fn run_status_with(
             "proofManifest": proof_label,
             "proofError": proof_error,
             "proofUnverifiedDecision": proof_unverified_decision,
+            "proofFreshness": proof_freshness,
+            "proofStale": proof_stale,
+            "proofSummary": proof_summary_json,
             "plugStatus": plug.status,
+            "customGitHooksPath": gate_details.custom_git_hooks_path,
+            "gitWorktree": gate_details.git_worktree,
+            "gateWarning": gate_details.gate_warning,
             "nextCommands": next_commands,
         });
         let _ = writeln!(
@@ -889,13 +1151,36 @@ pub fn run_status_with(
                         style.yellow(&format!("{pending_plug} fichier(s) a brancher"))
                     }
                 );
+                let proof_tag =
+                    format_proof_detail_tag(proof_meta.as_ref(), scan.test_file_count, Lang::Fr);
                 let _ = writeln!(
                     stdout,
                     "  {} {:<22} {}",
                     check(maturity.has_valid_proof),
                     "Preuve cryptographique",
                     if maturity.has_valid_proof {
-                        style.bold_green(proof_label.as_deref().unwrap_or("verifiee"))
+                        format!(
+                            "{}{}",
+                            style.bold_green(proof_label.as_deref().unwrap_or("verifiee")),
+                            style.dim(&proof_tag)
+                        )
+                    } else if proof_stale {
+                        if proof_freshness == Some("unbound") {
+                            style.yellow(&format!(
+                                "{} (non liee a HEAD : provenance Git absente)",
+                                proof_label.as_deref().unwrap_or("preuve")
+                            ))
+                        } else if proof_freshness == Some("dirty") {
+                            style.yellow(&format!(
+                                "{} (copie de travail modifiee : fichiers suivis modifies depuis HEAD)",
+                                proof_label.as_deref().unwrap_or("preuve")
+                            ))
+                        } else {
+                            style.yellow(&format!(
+                                "{} (obsolete : HEAD a change depuis la preuve)",
+                                proof_label.as_deref().unwrap_or("preuve")
+                            ))
+                        }
                     } else if proof_unverified_decision {
                         style.yellow(&format!(
                             "{} (intacte mais non VERIFIED)",
@@ -907,17 +1192,28 @@ pub fn run_status_with(
                         style.yellow("aucune preuve verifiee")
                     }
                 );
+                let gate_text_fr = if maturity.gate_enabled {
+                    style.bold_green("actif")
+                } else if gate_details.effective_gate_active && gate_details.git_repo_detected {
+                    style.yellow("partiel (assistants uniquement — Git pre-push non chaine)")
+                } else {
+                    style.dim("inactif")
+                };
                 let _ = writeln!(
                     stdout,
                     "  {} {:<22} {}",
                     check(maturity.gate_enabled),
                     "Maintien (gate)",
-                    if maturity.gate_enabled {
-                        style.bold_green("actif")
-                    } else {
-                        style.dim("inactif")
-                    }
+                    gate_text_fr
                 );
+                if let Some(ref warn) = gate_details.gate_warning {
+                    let _ = writeln!(
+                        stdout,
+                        "    {} {}",
+                        style.bold_yellow("!"),
+                        style.yellow(warn)
+                    );
+                }
                 if !next_commands.is_empty() {
                     let _ = writeln!(stdout);
                     for cmd in &next_commands {
@@ -950,13 +1246,36 @@ pub fn run_status_with(
                         style.yellow(&format!("{pending_plug} file(s) ready"))
                     }
                 );
+                let proof_tag =
+                    format_proof_detail_tag(proof_meta.as_ref(), scan.test_file_count, Lang::En);
                 let _ = writeln!(
                     stdout,
                     "  {} {:<22} {}",
                     check(maturity.has_valid_proof),
                     "Cryptographic proof",
                     if maturity.has_valid_proof {
-                        style.bold_green(proof_label.as_deref().unwrap_or("verified"))
+                        format!(
+                            "{}{}",
+                            style.bold_green(proof_label.as_deref().unwrap_or("verified")),
+                            style.dim(&proof_tag)
+                        )
+                    } else if proof_stale {
+                        if proof_freshness == Some("unbound") {
+                            style.yellow(&format!(
+                                "{} (unbound to HEAD: missing Git reference provenance)",
+                                proof_label.as_deref().unwrap_or("manifest")
+                            ))
+                        } else if proof_freshness == Some("dirty") {
+                            style.yellow(&format!(
+                                "{} (dirty working tree: uncommitted tracked changes relative to HEAD)",
+                                proof_label.as_deref().unwrap_or("manifest")
+                            ))
+                        } else {
+                            style.yellow(&format!(
+                                "{} (stale: HEAD has moved since proof)",
+                                proof_label.as_deref().unwrap_or("manifest")
+                            ))
+                        }
                     } else if proof_unverified_decision {
                         style.yellow(&format!(
                             "{} (intact but decision is not VERIFIED)",
@@ -968,17 +1287,28 @@ pub fn run_status_with(
                         style.yellow("no verified proof yet")
                     }
                 );
+                let gate_text_en = if maturity.gate_enabled {
+                    style.bold_green("active")
+                } else if gate_details.effective_gate_active && gate_details.git_repo_detected {
+                    style.yellow("partial (AI assistants only — Git pre-push not chained)")
+                } else {
+                    style.dim("inactive")
+                };
                 let _ = writeln!(
                     stdout,
                     "  {} {:<22} {}",
                     check(maturity.gate_enabled),
                     "Continuous gate",
-                    if maturity.gate_enabled {
-                        style.bold_green("active")
-                    } else {
-                        style.dim("inactive")
-                    }
+                    gate_text_en
                 );
+                if let Some(ref warn) = gate_details.gate_warning {
+                    let _ = writeln!(
+                        stdout,
+                        "    {} {}",
+                        style.bold_yellow("!"),
+                        style.yellow(warn)
+                    );
+                }
                 if !next_commands.is_empty() {
                     let _ = writeln!(stdout);
                     for cmd in &next_commands {
@@ -1638,6 +1968,374 @@ mod tests {
             )
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn status_honestly_reports_custom_hooks_path_and_proof_summary_metadata() {
+        let base = std::env::temp_dir().join(format!(
+            "assertledger-status-honest-label-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".git/hooks")).expect("mkdir .git/hooks");
+        fs::create_dir_all(base.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(base.join("tests")).expect("mkdir tests");
+        fs::write(
+            base.join(".git/config"),
+            "[core]\n\thooksPath = .vite-hooks/_\n",
+        )
+        .expect("write .git/config");
+        fs::write(
+            base.join("tests/sample.test.js"),
+            "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
+        )
+        .expect("write test");
+
+        // Plug with --gate: .claude/settings.json gets --strict, while .git/hooks/pre-push is NOT written
+        let plugged =
+            plug_repository_with_gate(&base, HarnessSelection::Auto, true, true).expect("plug");
+        assert!(
+            !base.join(".git/hooks/pre-push").exists(),
+            "must not write dead .git/hooks/pre-push when core.hooksPath is customized"
+        );
+        assert!(
+            plugged
+                .actions
+                .iter()
+                .any(|a| a.kind == "git-pre-push-hook" && a.action == "SKIP_EXISTING"),
+            "expected SKIP_EXISTING for custom core.hooksPath: {:?}",
+            plugged.actions
+        );
+
+        let real_manifest = start_cli::cached_verified_fixture_manifest();
+        fs::write(
+            base.join(".assertledger/last-manifest.json"),
+            serde_json::to_string_pretty(real_manifest).unwrap(),
+        )
+        .expect("write manifest");
+
+        // Status MUST NOT claim 5/5 labeled when Git pre-push is not chained in custom hooksPath
+        let mut s_out = Vec::new();
+        let s_code = run_status_with(
+            &[".".to_string(), "--json".to_string()],
+            &base,
+            false,
+            &mut s_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(s_code, 1, "partial gate without Git pre-push must exit 1");
+        let s_json: Value = serde_json::from_slice(&s_out).expect("status json");
+        assert_eq!(s_json["labeled"], false);
+        assert_eq!(s_json["score"], 4);
+        assert_eq!(s_json["checks"]["blockingGateActive"], false);
+        assert_eq!(s_json["checks"]["gitBlockingGateActive"], false);
+        assert_eq!(s_json["checks"]["aiBlockingGateActive"], true);
+        assert_eq!(s_json["customGitHooksPath"], ".vite-hooks/_");
+        assert!(s_json["gateWarning"].as_str().is_some());
+        assert_eq!(s_json["proofSummary"]["selectedCandidates"], 1);
+        assert_eq!(s_json["proofSummary"]["totalTestFiles"], 1);
+        assert_eq!(s_json["proofSummary"]["adapter"], "node-test");
+        assert_eq!(s_json["proofSummary"]["officialAdapter"], true);
+        assert_eq!(s_json["proofSummary"]["isolation"], "trusted-local");
+        assert_eq!(s_json["proofSummary"]["freshness"], "no-git");
+        assert_eq!(s_json["proofSummary"]["stale"], false);
+
+        // Once the user chains `assertledger hook git --strict` into `.vite-hooks/_/pre-push`
+        // (and makes it executable on Unix), status reaches 5/5!
+        fs::create_dir_all(base.join(".vite-hooks/_")).expect("mkdir custom hooks");
+        let custom_pre_push = base.join(".vite-hooks/_/pre-push");
+        fs::write(
+            &custom_pre_push,
+            "#!/bin/sh\nassertledger hook git --strict\n",
+        )
+        .expect("write custom pre-push");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Without executable bit, Unix Git ignores the hook so status must NOT claim 5/5.
+            let mut non_exec_out = Vec::new();
+            let non_exec_code = run_status_with(
+                &[".".to_string(), "--json".to_string()],
+                &base,
+                false,
+                &mut non_exec_out,
+                &mut Vec::new(),
+            );
+            assert_eq!(non_exec_code, 1, "non-executable hook must stay < 5/5");
+            let non_exec_json: Value = serde_json::from_slice(&non_exec_out).expect("status json");
+            assert_eq!(non_exec_json["labeled"], false);
+            assert_eq!(non_exec_json["checks"]["gitBlockingGateActive"], false);
+            assert!(
+                non_exec_json["gateWarning"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not executable")
+            );
+            fs::set_permissions(&custom_pre_push, fs::Permissions::from_mode(0o755))
+                .expect("chmod +x custom pre-push");
+        }
+        let mut s2_out = Vec::new();
+        let s2_code = run_status_with(
+            &[".".to_string(), "--json".to_string()],
+            &base,
+            false,
+            &mut s2_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(s2_code, 0, "chained custom hooksPath must reach 5/5");
+        let s2_json: Value = serde_json::from_slice(&s2_out).expect("status json");
+        assert_eq!(s2_json["labeled"], true);
+        assert_eq!(s2_json["score"], 5);
+        assert_eq!(s2_json["checks"]["gitBlockingGateActive"], true);
+
+        // Once the repo has a real Git HEAD, an unbound manifest (no Git commit provenance)
+        // must fail-closed as `unbound`/`stale`, and matching HEAD must STILL fail-closed as
+        // `dirty` if any tracked file has uncommitted modifications.
+        let git_repo = std::env::temp_dir().join(format!(
+            "assertledger-status-git-freshness-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&git_repo);
+        fs::create_dir_all(&git_repo).expect("mkdir git_repo");
+        fs::write(git_repo.join("tracked.txt"), "v1\n").expect("write tracked.txt");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&git_repo)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init"]);
+        run_git(&["add", "tracked.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let head_oid = read_git_head_oid(&git_repo).expect("real HEAD oid");
+        let old_oid = "1111111111111111111111111111111111111111";
+
+        // Copy the valid unbound fixture manifest into git_repo -> must be unbound + stale
+        fs::create_dir_all(git_repo.join(".assertledger")).expect("mkdir .assertledger");
+        fs::copy(
+            base.join(".assertledger/last-manifest.json"),
+            git_repo.join(".assertledger/last-manifest.json"),
+        )
+        .expect("copy fixture manifest");
+
+        let mut s3_out = Vec::new();
+        let s3_code = run_status_with(
+            &[".".to_string(), "--json".to_string()],
+            &git_repo,
+            false,
+            &mut s3_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            s3_code, 1,
+            "unbound proof in Git repo with HEAD must exit 1"
+        );
+        let s3_json: Value = serde_json::from_slice(&s3_out).expect("status json");
+        assert_eq!(s3_json["labeled"], false);
+        assert_eq!(s3_json["proofFreshness"], "unbound");
+        assert_eq!(s3_json["proofStale"], true);
+
+        // Strict Git hook must also block fail-closed on an unbound proof in a Git repo
+        let mut hook_out = Vec::new();
+        let hook_unbound_code = crate::units::hook_cli::run_hook_with_io(
+            &[
+                "git".to_string(),
+                "--root".to_string(),
+                git_repo.to_string_lossy().into_owned(),
+                "--strict".to_string(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            &[],
+            &git_repo,
+            &mut hook_out,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            hook_unbound_code, 1,
+            "strict git hook must block on unbound proof in Git repo"
+        );
+
+        // Mismatched REFERENCE-world provenance -> stale
+        let prov_manifest = json!({
+            "decision": { "selectedCandidateIds": ["cand-1"] },
+            "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
+            "evidenceContext": {
+                "adapter": { "name": "vitest" },
+                "execution": { "isolation": "UNSANDBOXED" },
+                "worlds": [{
+                    "id": "ref",
+                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{old_oid}"}}"#)
+                }]
+            }
+        });
+        let stale_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: prov_manifest,
+            },
+            &git_repo,
+        )
+        .expect("extract metadata");
+        assert_eq!(stale_meta.reference_revision.as_deref(), Some(old_oid));
+        assert_eq!(
+            stale_meta.current_git_head.as_deref(),
+            Some(head_oid.as_str())
+        );
+        assert_eq!(stale_meta.isolation_kind.as_deref(), Some("trusted-local"));
+        assert_eq!(stale_meta.freshness, "stale");
+        assert!(stale_meta.stale, "mismatched HEAD must mark proof stale");
+
+        // Matching HEAD on clean working tree -> fresh
+        let fresh_manifest = json!({
+            "decision": { "selectedCandidateIds": ["cand-1"] },
+            "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
+            "evidenceContext": {
+                "adapter": { "name": "vitest" },
+                "execution": { "isolation": "UNSANDBOXED" },
+                "worlds": [{
+                    "id": "ref",
+                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{head_oid}"}}"#)
+                }]
+            }
+        });
+        let fresh_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest.clone(),
+            },
+            &git_repo,
+        )
+        .expect("extract fresh metadata");
+        assert_eq!(fresh_meta.freshness, "fresh");
+        assert!(!fresh_meta.stale);
+
+        // Modifying a tracked file without committing -> dirty & stale!
+        fs::write(git_repo.join("tracked.txt"), "v2-uncommitted\n").expect("modify tracked.txt");
+        let dirty_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest.clone(),
+            },
+            &git_repo,
+        )
+        .expect("extract dirty metadata");
+        assert_eq!(dirty_meta.freshness, "dirty");
+        assert!(
+            dirty_meta.stale,
+            "dirty working tree must invalidate proof freshness even when HEAD matches"
+        );
+
+        // Marking a tracked file `--assume-unchanged` and editing it must ALSO fail closed as dirty!
+        fs::write(git_repo.join("tracked.txt"), "v1\n").expect("restore tracked.txt");
+        run_git(&["update-index", "--assume-unchanged", "tracked.txt"]);
+        fs::write(
+            git_repo.join("tracked.txt"),
+            "v3-hidden-by-assume-unchanged\n",
+        )
+        .expect("edit assume-unchanged file");
+        let hidden_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest.clone(),
+            },
+            &git_repo,
+        )
+        .expect("extract assume-unchanged metadata");
+        assert_eq!(hidden_meta.freshness, "dirty");
+        assert!(
+            hidden_meta.stale,
+            "assume-unchanged tracked entry must fail closed as dirty"
+        );
+        run_git(&["update-index", "--no-assume-unchanged", "tracked.txt"]);
+
+        // Chained symbolic ref (`HEAD -> refs/heads/alias -> refs/heads/<default>`) must still resolve!
+        fs::write(git_repo.join("tracked.txt"), "v1\n").expect("restore tracked.txt");
+        let orig_head = fs::read_to_string(git_repo.join(".git/HEAD")).expect("read HEAD");
+        fs::write(git_repo.join(".git/refs/heads/alias"), &orig_head).expect("write symref alias");
+        fs::write(git_repo.join(".git/HEAD"), "ref: refs/heads/alias\n")
+            .expect("point HEAD to alias");
+        assert_eq!(
+            read_git_head_oid(&git_repo).as_deref(),
+            Some(head_oid.as_str()),
+            "chained symbolic ref must resolve to commit OID"
+        );
+
+        // Unresolvable/dangling HEAD in a Git repo must fail closed as stale (never `no-git`).
+        fs::write(
+            git_repo.join(".git/HEAD"),
+            "ref: refs/heads/does-not-exist\n",
+        )
+        .expect("write dangling HEAD");
+        let dangling_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest.clone(),
+            },
+            &git_repo,
+        )
+        .expect("extract dangling metadata");
+        assert_eq!(dangling_meta.freshness, "stale");
+        assert!(
+            dangling_meta.stale,
+            "unresolved Git HEAD must fail closed instead of returning no-git"
+        );
+
+        // Uninspectable `.git` metadata (e.g. refused worktree pointer or symlinked `.git`)
+        // must ALSO fail closed instead of falling back to `no-git`.
+        let uninspectable_repo = std::env::temp_dir().join(format!(
+            "assertledger-status-uninspectable-git-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&uninspectable_repo);
+        fs::create_dir_all(&uninspectable_repo).expect("mkdir uninspectable_repo");
+        fs::write(
+            uninspectable_repo.join(".git"),
+            "gitdir: /nonexistent/refused\n",
+        )
+        .expect("write malformed .git pointer");
+        let uninspectable_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest,
+            },
+            &uninspectable_repo,
+        )
+        .expect("extract uninspectable metadata");
+        assert_eq!(uninspectable_meta.freshness, "stale");
+        assert!(
+            uninspectable_meta.stale,
+            "refused/uninspectable .git metadata must fail closed as stale"
+        );
+        let _ = fs::remove_dir_all(&uninspectable_repo);
+
+        let _ = fs::remove_dir_all(&git_repo);
         let _ = fs::remove_dir_all(&base);
     }
 }

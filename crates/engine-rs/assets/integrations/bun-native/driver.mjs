@@ -5,8 +5,16 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const RESULT_VERSION = "1.0.0";
-const BUN_REVISION = "1.4.4+38afee6c8";
+const BUN_MIN_MAJOR = 1;
 const MAX_REPORT_BYTES = 8 * 1024 * 1024;
+
+function isSupportedBunRevision(value) {
+  if (typeof value !== "string") return false;
+  const match = value.trim().match(/^([0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:[-+][0-9A-Za-z._-]+)?$/u);
+  if (match === null) return false;
+  const major = Number(match[1]);
+  return Number.isSafeInteger(major) && major >= BUN_MIN_MAJOR;
+}
 const MAX_OUTPUT_BYTES = 64 * 1024;
 const ANSI_SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "gu");
 const PRELOAD_SOURCE_PATH = fileURLToPath(new URL("./preload.mjs", import.meta.url));
@@ -337,7 +345,11 @@ async function main() {
     timeout: 5_000,
     maxBuffer: MAX_OUTPUT_BYTES,
   });
-  if (revision.status !== 0 || revision.stderr !== "" || revision.stdout.trim() !== BUN_REVISION) {
+  if (
+    revision.status !== 0 ||
+    revision.stderr !== "" ||
+    !isSupportedBunRevision(revision.stdout.trim())
+  ) {
     throw new Error("UNSUPPORTED_BUN_REVISION");
   }
   const candidates = [];
