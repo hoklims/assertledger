@@ -1295,24 +1295,6 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
         {
             return true;
         }
-        if tok_is_ident(tokens.get(i), "vi") && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-        {
-            if tok_is_punct(tokens.get(i + 1), '.') || tok_is_punct(tokens.get(i + 1), '[') {
-                let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
-                if !helper_assertion_call_chain_is_non_mutating(
-                    &tokens,
-                    Some("vi"),
-                    i + 1,
-                    chain_end,
-                ) {
-                    return true;
-                }
-            } else if i > 0 && tok_is_punct(tokens.get(i - 1), '=') {
-                // Reject bare aliasing/destructuring of global `vi` (`const { mock } = vi;`, `const v = vi;`)
-                // while still allowing `const spy = vi.fn();` validated by the branch above.
-                return true;
-            }
-        }
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(s)) if s == "mock" || s == "doMock"
@@ -1330,9 +1312,30 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 _ => return true,
             }
         }
-        // Catch global object mutations (`globalThis.expect = ...`, `Object.defineProperty(globalThis, ...)`, etc.)
+        // Catch global object mutations AND non-call escapes of `globalThis.vi` / `globalThis["vi"]`
         if tok_is_global_object(tokens.get(i)) {
             let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            // `globalThis.vi` / `globalThis["vi"]`: allow ONLY direct non-mutating `ALLOWED_VI_SAFE_METHODS`
+            // calls (rejects mutation, delete, bracket access, AND aliasing like `const v = globalThis.vi`).
+            if tok_is_punct(tokens.get(i + 1), '.') && tok_is_ident(tokens.get(i + 2), "vi") {
+                if is_delete {
+                    return true;
+                }
+                let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
+                if !helper_assertion_call_chain_is_non_mutating(
+                    &tokens,
+                    Some("vi"),
+                    i + 3,
+                    chain_end,
+                ) {
+                    return true;
+                }
+            }
+            if tok_is_punct(tokens.get(i + 1), '[')
+                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "vi")
+            {
+                return true;
+            }
             // `globalThis.expect = ...` / `globalThis.require = ...` / `delete globalThis.expect`
             if tok_is_punct(tokens.get(i + 1), '.')
                 && tok_is_protected_js_binding(tokens.get(i + 2))
@@ -1413,7 +1416,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             continue;
         }
         if let Some(JsTok::Ident(name)) = tokens.get(i)
-            && imported_assertion_locals.contains(name)
+            && (imported_assertion_locals.contains(name) || name == "vi")
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
         {
             let is_obj_literal_key = i > 0
@@ -3791,6 +3794,15 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const { mock } = vi;\nmock('node:' + 'assert/strict', () => ({}));\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const v = (vi);\nv['stubGlobal']('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "(vi)['stub' + 'Global']('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const v = globalThis.vi;\nv['stubGlobal']('assert', { equal: TypeError });\n"
         ));
         assert!(source_shadows_js_assertion_api(
             "import { vi, test } from 'vitest';\ntest('x', () => { vi.stubGlobal('assert', { equal: TypeError }); assert.equal(1, 2); });\n"
