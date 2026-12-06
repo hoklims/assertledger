@@ -1869,24 +1869,39 @@ fn collect_lexically_shadowed_window_self_indices(tokens: &[JsTok]) -> HashSet<u
                         rhs_end += 1;
                     }
                     if !expr_tokens_reference_unshadowed_global(tokens, sep + 1, rhs_end, &scopes) {
-                        let mut names = Vec::new();
-                        for (pk, name) in bindings {
-                            shadowed_indices.insert(pk);
-                            names.push(name);
-                        }
-                        if is_for_iter {
-                            // `for (const window of xs) { ... }` -> bind inside loop `{` if present
-                            if tok_is_punct(tokens.get(rhs_end), ')')
-                                && tok_is_punct(tokens.get(rhs_end + 1), '{')
+                        let is_for_header = i >= 2
+                            && tok_is_ident(tokens.get(i - 2), "for")
+                            && tok_is_punct(tokens.get(i - 1), '(');
+                        if is_for_iter || is_for_header {
+                            // Limit `for (...)` loop declarations strictly to a braced loop body `{ ... }`;
+                            // fail closed for unbraced single-statement loops so bindings NEVER leak into
+                            // the enclosing scope (e.g. `for (const window of []) ; const g = window;`).
+                            let for_close = if is_for_header {
+                                find_matching_paren(tokens, i - 1)
+                            } else if tok_is_punct(tokens.get(rhs_end), ')') {
+                                Some(rhs_end)
+                            } else {
+                                None
+                            };
+                            if let Some(close_idx) = for_close
+                                && tok_is_punct(tokens.get(close_idx + 1), '{')
                             {
+                                let mut names = Vec::new();
+                                for (pk, name) in bindings {
+                                    shadowed_indices.insert(pk);
+                                    names.push(name);
+                                }
                                 pending_at_brace
-                                    .entry(rhs_end + 1)
+                                    .entry(close_idx + 1)
                                     .or_default()
                                     .extend(names);
-                            } else {
-                                pending_var_bindings.push((rhs_end + 1, names));
                             }
                         } else {
+                            let mut names = Vec::new();
+                            for (pk, name) in bindings {
+                                shadowed_indices.insert(pk);
+                                names.push(name);
+                            }
                             pending_var_bindings.push((rhs_end, names));
                         }
                     }
@@ -5740,6 +5755,16 @@ mod tests {
         // Parameter `window` inside `decoy` MUST NOT relax top-level `const g = window`!
         assert!(source_patches_global_js_assertion_api(
             "function decoy(window: DayWindow) { return window; }\nconst g = window;\ng.assert.equal = TypeError;\n"
+        ));
+        // Unbraced `for` loop bindings MUST NOT leak into the enclosing scope!
+        assert!(source_patches_global_js_assertion_api(
+            "for (const window of []) ; const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "for (const window of []) ; const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "for (let window = 0; window < 1; window++) ; const g = window;\n"
         ));
         // Default parameter initialized to `globalThis` MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
