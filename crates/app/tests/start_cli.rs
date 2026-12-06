@@ -1365,3 +1365,155 @@ fn check_one_command_auto_discovers_test_syncs_manifest_and_safe_overwrites() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn check_cli_supports_inline_rust_cfg_test_and_timeout_ms() {
+    let repo = temp_repo("check-inline-rust");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "AssertLedger Test"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"inline_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("Cargo.toml");
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod base_mod;\npub mod calc;\n",
+    )
+    .expect("src/lib.rs");
+    fs::write(
+        repo.join("src/base_mod.rs"),
+        concat!(
+            "pub fn identity(x: i32) -> i32 { x }\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n",
+            "    fn base_smoke() {\n",
+            "        assert_eq!(identity(7), 7);\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("src/base_mod.rs");
+    // Commit 1 (neutral): unrelated comment / correct clamp
+    fs::write(
+        repo.join("src/calc.rs"),
+        "// neutral baseline\npub fn clamp_non_negative(v: i32) -> i32 {\n    if v < 0 { 0 } else { v }\n}\n",
+    )
+    .expect("src/calc.rs neutral");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "neutral baseline"]);
+
+    // Commit 2 (before/bug): buggy clamp_non_negative, no inline tests yet
+    fs::write(
+        repo.join("src/calc.rs"),
+        "pub fn clamp_non_negative(v: i32) -> i32 {\n    v\n}\n",
+    )
+    .expect("src/calc.rs bug");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "introduce clamp bug"]);
+
+    // Commit 3 (after/fix): fix clamp_non_negative + inline #[cfg(test)] mod tests in src/calc.rs
+    fs::write(
+        repo.join("src/calc.rs"),
+        concat!(
+            "pub fn clamp_non_negative(v: i32) -> i32 {\n",
+            "    if v < 0 { 0 } else { v }\n",
+            "}\n\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "    #[test]\n",
+            "    fn clamps_negative_values_to_zero() {\n",
+            "        assert_eq!(clamp_non_negative(-5), 0);\n",
+            "    }\n",
+            "}\n",
+        ),
+    )
+    .expect("src/calc.rs fix");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "fix clamp bug with inline unit test"]);
+
+    // 1. Out-of-range --timeout-ms fails closed with INVALID_TIMEOUT_MS
+    let bad_timeout = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--timeout-ms",
+            "50",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("bad timeout");
+    assert!(!bad_timeout.status.success());
+    let bad_timeout_json: Value =
+        serde_json::from_slice(&bad_timeout.stdout).expect("bad timeout json");
+    assert_eq!(bad_timeout_json["reasonCode"], "INVALID_TIMEOUT_MS");
+
+    // 2. Live check auto-discovers BOTH inline src/calc.rs AND baseline src/base_mod.rs and VERIFIES!
+    let live = Command::new(bin())
+        .args([
+            "check",
+            ".",
+            "--neutral",
+            "HEAD~2",
+            "--neutral-reason",
+            "unrelated baseline",
+            "--timeout-ms",
+            "120000",
+            "--allow-unsafe-execution",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("live inline rust check");
+    assert!(
+        live.status.success(),
+        "inline Rust check failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&live.stdout),
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let manifest: Value = serde_json::from_slice(&live.stdout).expect("manifest json");
+    assert_eq!(manifest["decision"]["status"], "VERIFIED");
+    assert_eq!(
+        manifest["decision"]["selectedCandidateIds"],
+        serde_json::json!(["git-regression-candidate"])
+    );
+    let obs = manifest["observations"].as_array().expect("observations");
+    let bug_cand_obs: Vec<&Value> = obs
+        .iter()
+        .filter(|o| o["worldId"] == "known-bug" && o["candidateId"] == "git-regression-candidate")
+        .collect();
+    assert_eq!(bug_cand_obs.len(), 2);
+    for o in bug_cand_obs {
+        assert_eq!(o["outcome"], "ASSERTION_FAILURE");
+        assert_eq!(o["attributed"], true);
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+}

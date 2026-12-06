@@ -22,10 +22,12 @@ Execution mode (choose one):
   --allow-unsafe-execution       Run locally (UNSANDBOXED) on reviewed code only
 
 Additional options:
-  --test <path>                  Regression test file (auto-detected from before..after diff if omitted)
+  --test <path>                  Regression test file (auto-detected from before..after diff if omitted;
+                                 supports JS/TS test files, Rust tests/*.rs, and inline Rust #[cfg(test)] in src/*.rs)
   --before <git-ref>             Buggy commit ref (defaults to HEAD~1)
   --after <git-ref>              Fixed commit ref (defaults to HEAD)
   --base-test <path>             Optional baseline test file (auto-detected if omitted, repeatable)
+  --timeout-ms <ms>              Per-execution timeout in ms (1000..600000; default 120000 for Cargo, 30000 for Vitest)
   --out <relative-dir>           Directory inside the repo to save proof artifacts
   --overwrite                    Replace a previous AssertLedger output directory safely
   --brief | --json               Compact summary or machine-readable JSON output
@@ -33,6 +35,7 @@ Additional options:
   -h, --help                     Show this help message
 
 Verified runs automatically refresh '.assertledger/last-manifest.json'.
+Cargo campaigns default to single-worker execution (override with ASSERTLEDGER_CONCURRENCY=<N>).
 
 Example (safe dry-run with auto-detected regression test):
   assertledger check . --neutral HEAD~2 --neutral-reason \"unrelated commit\" --dry-run
@@ -111,6 +114,12 @@ Adapters:
   Official: node-test, bun-test, cargo-test, vitest
   Custom:   testforge-command (protocolVersion \"1.0.0\")
 
+cargo-test notes:
+  - Runs with concurrency=1 by default so rustc does not oversubscribe RAM/CPU (override via ASSERTLEDGER_CONCURRENCY).
+  - For crates in a subdirectory, pass \"extraArgs\": [\"--manifest-path\", \"subcrate/Cargo.toml\"] in adapter config.
+  - Note: AssertLedger spawns child `cargo test` processes sequentially in isolated temp workspaces;
+    avoid running AssertLedger inside an outer watchdog that kills sibling `cargo` processes.
+
 testforge-command 1.0.0 contract:
   Environment variables passed to your command:
     TESTFORGE_RESULT_FILE      Absolute path where your command MUST write JSON
@@ -187,6 +196,7 @@ pub(super) fn is_subcommand_help_request(argv: &[String]) -> bool {
                 | "--test"
                 | "--base-test"
                 | "--out"
+                | "--timeout-ms"
                 | "--container-image"
                 | "--container-runtime"
                 | "--container-transport"

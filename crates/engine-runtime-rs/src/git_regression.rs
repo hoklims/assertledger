@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::verify::{VerifyCampaignOptions, verify_campaign};
+use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
 use engine_rs::common::{
     assert_safe_relative_path, canonicalize, node_realpath, portable_path_key, sha256_canonical,
 };
@@ -710,6 +710,360 @@ pub struct GitRegressionExecOptions {
     /// `.assertledger/last-manifest.json` so `assertledger status` and hooks always reflect
     /// the latest campaign verdict and never retain a stale passing proof after a rejection.
     pub sync_last_manifest: bool,
+    /// Optional per-execution timeout override in milliseconds (`1_000..=600_000`).
+    /// When `None`, defaults to `120_000` ms for `cargo-test`, `30_000` ms for `vitest` /
+    /// containers, and `5_000` ms for `node-test` / `bun-test`.
+    pub timeout_ms: Option<u64>,
+}
+
+const INLINE_RUST_CANDIDATE_MOD: &str = "__assertledger_inline_cand";
+
+/// Returns true when a canonical relative path is a Rust source file inside a `src/` directory
+/// (e.g. `src/lib.rs`, `src/calc.rs`, `crates/core/src/math/mod.rs`).
+pub fn is_rust_src_file(rel_path: &str) -> bool {
+    let norm = rel_path.trim().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if !lower.ends_with(".rs") {
+        return false;
+    }
+    let segments: Vec<&str> = lower.split('/').collect();
+    let dir_segments = &segments[..segments.len().saturating_sub(1)];
+    dir_segments.contains(&"src")
+}
+
+/// Computes the child module file path where extracted inline `#[cfg(test)]` tests for
+/// `test_path` are staged in Rust 2018+ module resolution:
+/// - `src/lib.rs`, `src/main.rs`, `src/foo/mod.rs` -> `<parent>/__assertledger_inline_cand.rs`
+/// - `src/calc.rs` -> `src/calc/__assertledger_inline_cand.rs`
+pub fn inline_rust_candidate_path(test_path: &str) -> Option<String> {
+    let norm = test_path.trim().replace('\\', "/");
+    let (parent, file) = match norm.rsplit_once('/') {
+        Some((p, f)) => (p, f),
+        None => ("", norm.as_str()),
+    };
+    let stem = file.strip_suffix(".rs")?;
+    if stem.is_empty() {
+        return None;
+    }
+    let rel = if matches!(stem, "lib" | "main" | "mod") {
+        if parent.is_empty() {
+            format!("{INLINE_RUST_CANDIDATE_MOD}.rs")
+        } else {
+            format!("{parent}/{INLINE_RUST_CANDIDATE_MOD}.rs")
+        }
+    } else if parent.is_empty() {
+        format!("{stem}/{INLINE_RUST_CANDIDATE_MOD}.rs")
+    } else {
+        format!("{parent}/{stem}/{INLINE_RUST_CANDIDATE_MOD}.rs")
+    };
+    Some(rel)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtractedInlineRustTests {
+    stripped_source: String,
+    extracted_body: String,
+    preserved_attrs: Vec<String>,
+}
+
+fn skip_rust_raw_string_bytes(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    if bytes[i] == b'b' || bytes[i] == b'c' {
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'r' {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hashes
+                && i + 1 + matched < bytes.len()
+                && bytes[i + 1 + matched] == b'#'
+            {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    let b = bytes[i];
+    // Line comment
+    if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+        let mut j = i + 2;
+        while j < len && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    // Nested block comment
+    if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+        let mut depth = 1usize;
+        let mut j = i + 2;
+        while j < len && depth > 0 {
+            if bytes[j] == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    // Raw string
+    if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+        && let Some(end) = skip_rust_raw_string_bytes(bytes, i)
+    {
+        return Some(end);
+    }
+    // Normal / byte / C string
+    if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+        let mut j = i + if b == b'"' { 1 } else { 2 };
+        while j < len {
+            if bytes[j] == b'\\' && j + 1 < len {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(len);
+    }
+    // Char / byte char literal
+    if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+        let start = if b == b'b' { i + 1 } else { i };
+        if start + 2 < len && bytes[start + 1] != b'\\' && bytes[start + 2] == b'\'' {
+            return Some(start + 3);
+        }
+        if start + 3 < len && bytes[start + 1] == b'\\' {
+            let mut j = start + 2;
+            while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' && j - start < 16 {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+        }
+    }
+    None
+}
+
+fn skip_rust_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/'
+            && i + 1 < len
+            && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*')
+            && let Some(next) = skip_rust_non_code(bytes, i)
+        {
+            i = next;
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn find_matching_rust_delim(
+    bytes: &[u8],
+    open_idx: usize,
+    open_b: u8,
+    close_b: u8,
+) -> Option<usize> {
+    let len = bytes.len();
+    if open_idx >= len || bytes[open_idx] != open_b {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut i = open_idx + 1;
+    while i < len {
+        if let Some(next) = skip_rust_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == open_b {
+            depth += 1;
+        } else if bytes[i] == close_b {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_rust_ident_at(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start;
+    if i + 2 < len && bytes[i] == b'r' && bytes[i + 1] == b'#' {
+        i += 2;
+    }
+    if i >= len || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+        return None;
+    }
+    i += 1;
+    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// Lexer-safe extractor for top-level `#[cfg(test)] mod <name> { ... }` blocks in a Rust file.
+/// Properly skips comments, raw strings, normal strings, and char literals, and leaves
+/// non-module `#[cfg(test)]` items (such as helper functions or `mod foo;` declarations) intact.
+fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTests> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut preserved_attrs: Vec<String> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if let Some(next) = skip_rust_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if brace_depth == 0 && bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let seq_start = i;
+            let mut cursor = i;
+            let mut has_cfg_test = false;
+            let mut local_preserved: Vec<String> = Vec::new();
+
+            while cursor + 1 < len && bytes[cursor] == b'#' && bytes[cursor + 1] == b'[' {
+                let Some(close_bracket) = find_matching_rust_delim(bytes, cursor + 1, b'[', b']')
+                else {
+                    break;
+                };
+                let inner = &source[cursor + 2..close_bracket];
+                let compact: String = inner.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if compact == "cfg(test)" {
+                    has_cfg_test = true;
+                } else {
+                    local_preserved.push(source[cursor..=close_bracket].to_string());
+                }
+                cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
+            }
+
+            if has_cfg_test {
+                let mut k = cursor;
+                // Optional visibility: `pub` or `pub(...)`
+                if let Some(id_end) = parse_rust_ident_at(bytes, k)
+                    && &source[k..id_end] == "pub"
+                {
+                    k = skip_rust_ws_and_comments(bytes, id_end);
+                    if k < len
+                        && bytes[k] == b'('
+                        && let Some(close_paren) = find_matching_rust_delim(bytes, k, b'(', b')')
+                    {
+                        k = skip_rust_ws_and_comments(bytes, close_paren + 1);
+                    }
+                }
+                // Optional `unsafe` (unlikely, harmless)
+                if let Some(id_end) = parse_rust_ident_at(bytes, k)
+                    && &source[k..id_end] == "mod"
+                {
+                    k = skip_rust_ws_and_comments(bytes, id_end);
+                    if let Some(mod_name_end) = parse_rust_ident_at(bytes, k) {
+                        k = skip_rust_ws_and_comments(bytes, mod_name_end);
+                        if k < len
+                            && bytes[k] == b'{'
+                            && let Some(close_brace) =
+                                find_matching_rust_delim(bytes, k, b'{', b'}')
+                        {
+                            spans.push((seq_start, close_brace + 1, k + 1, close_brace));
+                            for attr in local_preserved {
+                                if !preserved_attrs.contains(&attr) {
+                                    preserved_attrs.push(attr);
+                                }
+                            }
+                            i = close_brace + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i = cursor.max(seq_start + 1);
+            continue;
+        }
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+        } else if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+
+    if spans.is_empty() {
+        return None;
+    }
+    let mut stripped = String::with_capacity(source.len());
+    let mut body = String::new();
+    let mut last = 0usize;
+    for (block_start, block_end, body_start, body_end) in spans {
+        stripped.push_str(&source[last..block_start]);
+        last = block_end;
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&source[body_start..body_end]);
+    }
+    stripped.push_str(&source[last..]);
+
+    Some(ExtractedInlineRustTests {
+        stripped_source: stripped,
+        extracted_body: body,
+        preserved_attrs,
+    })
+}
+
+fn build_inline_rust_host_source(raw: &str, preserved_attrs: &[String]) -> String {
+    let base = match split_inline_rust_cfg_test_mod(raw) {
+        Some(extracted) => extracted.stripped_source,
+        None => raw.to_string(),
+    };
+    let mut out = base.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str("#[cfg(test)]\n");
+    for attr in preserved_attrs {
+        out.push_str(attr);
+        out.push('\n');
+    }
+    out.push_str(&format!("mod {INLINE_RUST_CANDIDATE_MOD};\n"));
+    out
 }
 
 fn is_safe_git_diff_ref(git_ref: &str) -> bool {
@@ -875,6 +1229,7 @@ pub fn discover_changed_regression_tests(
     }
 
     let mut candidates = Vec::new();
+    let mut changed_rust_src = Vec::new();
     for raw in out.stdout.split(|&b| b == 0) {
         if raw.is_empty() {
             continue;
@@ -887,11 +1242,63 @@ pub fn discover_changed_regression_tests(
         };
         if is_auto_discoverable_regression_test_path(&safe) {
             candidates.push(safe);
+        } else if is_rust_src_file(&safe) {
+            changed_rust_src.push(safe);
         }
     }
     candidates.sort();
     candidates.dedup();
-    Ok(candidates)
+    if !candidates.is_empty() {
+        return Ok(candidates);
+    }
+    changed_rust_src.sort();
+    changed_rust_src.dedup();
+    // Fallback for idiomatic Rust inline `#[cfg(test)] mod tests { ... }` modules inside `src/`:
+    // inspect changed `src/*.rs` blobs at `after` when no dedicated test file changed.
+    let mut inline_candidates = Vec::new();
+    for rel in changed_rust_src.into_iter().take(32) {
+        let spec = format!("{}:{rel}", after.trim());
+        let mut show_cmd = std::process::Command::new("git");
+        show_cmd
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.pager=cat",
+                "show",
+                &spec,
+            ])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GCM_INTERACTIVE", "Never");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            show_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(show_out) = show_cmd.output() else {
+            continue;
+        };
+        if !show_out.status.success() || show_out.stdout.len() > MAXIMUM_CANDIDATE_BYTES {
+            continue;
+        }
+        let Ok(source) = std::str::from_utf8(&show_out.stdout) else {
+            continue;
+        };
+        if let Some(extracted) = split_inline_rust_cfg_test_mod(source)
+            && !crate::cargo_verify::extract_rust_test_names(&extracted.extracted_body).is_empty()
+        {
+            inline_candidates.push(rel);
+        }
+    }
+    Ok(inline_candidates)
 }
 
 fn verify_no_symlink_components(base: &Path, rel: &str) -> Result<(), String> {
@@ -1040,6 +1447,11 @@ async fn qualify(
     }
     if mode == "trusted-local" && !options.allow_unsafe_execution {
         return Err("GIT_REGRESSION_UNSAFE_EXECUTION_NOT_ALLOWED".to_string());
+    }
+    if let Some(ms) = exec.timeout_ms
+        && !(1_000..=600_000).contains(&ms)
+    {
+        return Err("INVALID_TIMEOUT_MS".to_string());
     }
 
     let container_cfg = if mode == "container" {
@@ -1229,6 +1641,71 @@ async fn qualify(
         MAXIMUM_CANDIDATE_BYTES,
         "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
     )?;
+    struct InlineRustPlan {
+        candidate_path: String,
+        candidate_body: String,
+        reference_host: String,
+        target_host: String,
+        neutral_host: String,
+    }
+    let inline_rust_plan: Option<InlineRustPlan> = if is_cargo_test
+        && is_rust_src_file(&test)
+        && target.entries.contains_key(&test)
+    {
+        let extracted = split_inline_rust_cfg_test_mod(&candidate_content)
+            .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+        if crate::cargo_verify::extract_rust_test_names(&extracted.extracted_body).is_empty() {
+            return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
+        }
+        let cand_raw = inline_rust_candidate_path(&test)
+            .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+        let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
+        let cand_key = portable_path_key(&candidate_path)?;
+        for rev in &revisions {
+            for existing in rev.entries.keys() {
+                if portable_path_key(existing)? == cand_key {
+                    return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
+                }
+            }
+        }
+        let target_entry = target
+            .entries
+            .get(&test)
+            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+        let neutral_entry = neutral
+            .entries
+            .get(&test)
+            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+        let target_raw = require_utf8_entry(
+            target_entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        let neutral_raw = require_utf8_entry(
+            neutral_entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        let reference_host =
+            build_inline_rust_host_source(&candidate_content, &extracted.preserved_attrs);
+        let target_host = build_inline_rust_host_source(&target_raw, &extracted.preserved_attrs);
+        let neutral_host = build_inline_rust_host_source(&neutral_raw, &extracted.preserved_attrs);
+        if target_host.len() > MAXIMUM_OVERLAY_BYTES || neutral_host.len() > MAXIMUM_OVERLAY_BYTES {
+            return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+        }
+        if extracted.extracted_body.len() > MAXIMUM_CANDIDATE_BYTES {
+            return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
+        }
+        Some(InlineRustPlan {
+            candidate_path,
+            candidate_body: extracted.extracted_body,
+            reference_host,
+            target_host,
+            neutral_host,
+        })
+    } else {
+        None
+    };
     let configured_adapter_obj =
         std::fs::read_to_string(repository.join("assertledger.config.json"))
             .or_else(|_| std::fs::read_to_string(repository.join("testforge.config.json")))
@@ -1288,6 +1765,9 @@ async fn qualify(
 
     let mut omitted = HashSet::new();
     omitted.insert(portable_path_key(&test)?);
+    if let Some(ref plan) = inline_rust_plan {
+        omitted.insert(portable_path_key(&plan.candidate_path)?);
+    }
     for bt in &base_tests {
         omitted.insert(portable_path_key(bt)?);
     }
@@ -1325,6 +1805,33 @@ async fn qualify(
                 .open(&file_path)
                 .map_err(|e| e.to_string())?;
             f.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+        if let Some(ref plan) = inline_rust_plan {
+            total_written = total_written.saturating_add(plan.reference_host.len());
+            if total_written > MAXIMUM_REPOSITORY_BYTES {
+                return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+            }
+            let host_path = snapshot.join(&test);
+            if let Some(parent) = host_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut hf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&host_path)
+                .map_err(|e| e.to_string())?;
+            hf.write_all(plan.reference_host.as_bytes())
+                .map_err(|e| e.to_string())?;
+
+            let empty_cand_path = snapshot.join(&plan.candidate_path);
+            if let Some(parent) = empty_cand_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let _cf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&empty_cand_path)
+                .map_err(|e| e.to_string())?;
         }
 
         let is_container = container_cfg.is_some();
@@ -1399,7 +1906,7 @@ async fn qualify(
                     .and_then(|e| e.bytes.as_deref())
                     .and_then(|b| std::str::from_utf8(b).ok())
                 {
-                    for name in crate::cargo_verify::extract_rust_test_names(text) {
+                    for name in crate::cargo_verify::extract_rust_test_names_for_path(bt, text) {
                         if !cargo_base_test_names.contains(&name) {
                             cargo_base_test_names.push(name);
                         }
@@ -1410,6 +1917,46 @@ async fn qualify(
                 return Err("GIT_BASE_TESTS_NOT_DISCOVERED".to_string());
             }
         }
+        let default_timeout_ms: u64 = if is_cargo_test {
+            120_000
+        } else if is_container || is_vitest {
+            30_000
+        } else {
+            5_000
+        };
+        let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
+        let mut known_bug_files = changed_files(reference, target, &omitted)?;
+        let mut neutral_files = changed_files(reference, neutral, &omitted)?;
+        let (effective_candidate_path, effective_candidate_content) =
+            if let Some(ref plan) = inline_rust_plan {
+                if plan.target_host != plan.reference_host {
+                    let current_bytes: usize = known_bug_files
+                        .iter()
+                        .filter_map(|v| v.get("content").and_then(Value::as_str).map(str::len))
+                        .sum();
+                    if current_bytes.saturating_add(plan.target_host.len()) > MAXIMUM_OVERLAY_BYTES
+                    {
+                        return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+                    }
+                    known_bug_files
+                        .push(json!({ "path": test, "content": plan.target_host }));
+                }
+                if plan.neutral_host != plan.reference_host {
+                    let current_bytes: usize = neutral_files
+                        .iter()
+                        .filter_map(|v| v.get("content").and_then(Value::as_str).map(str::len))
+                        .sum();
+                    if current_bytes.saturating_add(plan.neutral_host.len()) > MAXIMUM_OVERLAY_BYTES
+                    {
+                        return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+                    }
+                    neutral_files
+                        .push(json!({ "path": test, "content": plan.neutral_host }));
+                }
+                (plan.candidate_path.as_str(), plan.candidate_body.as_str())
+            } else {
+                (test.as_str(), candidate_content.as_str())
+            };
         let limits = ContainerLimits::default();
         let request = json!({
             "schemaVersion": if is_cargo_test || is_vitest { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
@@ -1484,7 +2031,7 @@ async fn qualify(
                     "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"],
                 })
             },
-            "candidateRoots": [test],
+            "candidateRoots": [effective_candidate_path],
             "budgets": {
                 "maximumCandidates": 1,
                 "maximumWorlds": 3,
@@ -1494,7 +2041,7 @@ async fn qualify(
                 "maximumWorldOverlayBytes": MAXIMUM_OVERLAY_BYTES,
                 "maximumCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
                 "maximumTotalCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
-                "timeoutMsPerExecution": if is_cargo_test { 60_000 } else if is_container || is_vitest { 30_000 } else { 5_000 },
+                "timeoutMsPerExecution": effective_timeout_ms,
                 "maximumOutputBytes": if is_cargo_test { 262_144 } else { 65_536 },
             },
             "policy": {
@@ -1519,7 +2066,7 @@ async fn qualify(
                     "required": true,
                     "weight": 1,
                     "provenance": build_provenance(target, &object_format, "known bug revision projected onto the fixed snapshot")?,
-                    "files": changed_files(reference, target, &omitted)?,
+                    "files": known_bug_files,
                 },
                 {
                     "id": "neutral",
@@ -1527,13 +2074,13 @@ async fn qualify(
                     "required": true,
                     "weight": 0,
                     "provenance": build_provenance(neutral, &object_format, &options.neutral_reason)?,
-                    "files": changed_files(reference, neutral, &omitted)?,
+                    "files": neutral_files,
                 },
             ],
             "candidates": [
                 {
                     "id": "git-regression-candidate",
-                    "files": [{ "path": test, "content": candidate_content }],
+                    "files": [{ "path": effective_candidate_path, "content": effective_candidate_content }],
                 },
             ],
         });
@@ -1555,9 +2102,10 @@ async fn qualify(
                 None
             },
         };
-        let mut source_manifest =
-            with_runtime_trace(&forbidden, || verify_campaign(request.clone(), &verify_opts))
-                .await?;
+        let (mut source_manifest, campaign_diagnostics) = with_runtime_trace(&forbidden, || {
+            verify_campaign_with_diagnostics(request.clone(), &verify_opts)
+        })
+        .await?;
 
         let observations = source_manifest
             .get("observations")
@@ -1578,7 +2126,33 @@ async fn qualify(
                         || !matches!(o.get("attempt").and_then(Value::as_u64), Some(1 | 2))
                 })
             {
-                return Err("GIT_BASE_TESTS_NOT_DISCOVERED".to_string());
+                let summary = matching
+                    .iter()
+                    .map(|o| {
+                        format!(
+                            "{}(tests={})",
+                            o.get("outcome").and_then(Value::as_str).unwrap_or("UNKNOWN"),
+                            o.get("testsDiscovered").and_then(Value::as_u64).unwrap_or(0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let control_prefix = format!("control:{wid}:");
+                let diag_hint = campaign_diagnostics
+                    .iter()
+                    .find(|d| d.starts_with(&control_prefix))
+                    .or_else(|| campaign_diagnostics.first())
+                    .map(|d| d.replace(['\r', '\n'], " "))
+                    .map(|d| d.chars().take(200).collect::<String>());
+                let detail = match diag_hint {
+                    Some(hint) if !hint.is_empty() => format!(
+                        "GIT_BASE_TESTS_NOT_DISCOVERED: control world '{wid}' failed [{summary}] ({hint})"
+                    ),
+                    _ => format!(
+                        "GIT_BASE_TESTS_NOT_DISCOVERED: control world '{wid}' failed [{summary}]"
+                    ),
+                };
+                return Err(detail);
             }
         }
 
@@ -1641,4 +2215,78 @@ async fn qualify(
         let _ = std::fs::remove_dir(&out_target);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_rust_candidate_path_handles_roots_and_submodules() {
+        assert_eq!(
+            inline_rust_candidate_path("src/lib.rs").as_deref(),
+            Some("src/__assertledger_inline_cand.rs")
+        );
+        assert_eq!(
+            inline_rust_candidate_path("src/main.rs").as_deref(),
+            Some("src/__assertledger_inline_cand.rs")
+        );
+        assert_eq!(
+            inline_rust_candidate_path("src/foo/mod.rs").as_deref(),
+            Some("src/foo/__assertledger_inline_cand.rs")
+        );
+        assert_eq!(
+            inline_rust_candidate_path("src/calc.rs").as_deref(),
+            Some("src/calc/__assertledger_inline_cand.rs")
+        );
+        assert_eq!(
+            inline_rust_candidate_path("crates/core/src/math/calc.rs").as_deref(),
+            Some("crates/core/src/math/calc/__assertledger_inline_cand.rs")
+        );
+    }
+
+    #[test]
+    fn split_inline_rust_cfg_test_mod_handles_comments_strings_and_attrs() {
+        let src = r##"
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+// #[cfg(test)] mod commented_out { #[test] fn nope() {} }
+#[cfg(test)]
+fn shared_helper() -> i32 { 42 }
+
+#[cfg(test)]
+#[allow(clippy::all)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_addition_with_braces_in_literals() {
+        let s = "not a } brace";
+        let r = r#"also } not a brace"#;
+        /* nested /* } */ comment */
+        assert_eq!(add(2, 2), 4);
+        assert!(!s.is_empty() && !r.is_empty());
+        assert_eq!(shared_helper(), 42);
+    }
+}
+"##;
+        let extracted = split_inline_rust_cfg_test_mod(src).expect("should extract cfg(test) mod");
+        assert!(extracted.stripped_source.contains("pub fn add"));
+        assert!(extracted.stripped_source.contains("fn shared_helper()"));
+        assert!(!extracted.stripped_source.contains("mod tests"));
+        assert!(
+            extracted
+                .extracted_body
+                .contains("checks_addition_with_braces_in_literals")
+        );
+        assert_eq!(extracted.preserved_attrs, vec!["#[allow(clippy::all)]"]);
+
+        let host = build_inline_rust_host_source(src, &extracted.preserved_attrs);
+        assert!(
+            host.contains("#[cfg(test)]\n#[allow(clippy::all)]\nmod __assertledger_inline_cand;")
+        );
+        assert!(!host.contains("mod tests"));
+    }
 }

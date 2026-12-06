@@ -454,6 +454,7 @@ fn is_validation_error_code(message: &str) -> bool {
             | "INVALID_REPOSITORY_ROOT"
             | "INVALID_REQUIRED_ATTEMPTS"
             | "INVALID_SCHEMA_VERSION"
+            | "INVALID_TIMEOUT_MS"
             | "INVALID_TIMEOUT_MS_PER_EXECUTION"
             | "INVALID_WORLD"
             | "INVALID_WORLD_FILES"
@@ -3762,6 +3763,11 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 {
                     obj.insert("containerImage".to_string(), Value::String(image.clone()));
                 }
+                if let Some(ms) = parsed.timeout_ms
+                    && let Some(obj) = plan.as_object_mut()
+                {
+                    obj.insert("timeoutMs".to_string(), json!(ms));
+                }
                 if json_mode {
                     let _ = write_json_value(stdout, &plan);
                 } else if brief_mode {
@@ -3808,6 +3814,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 let exec_opts = GitRegressionExecOptions {
                     overwrite: parsed.overwrite,
                     sync_last_manifest: true,
+                    timeout_ms: parsed.timeout_ms,
                 };
                 let result = match block_on_future(qualify_git_regression_v2_with_exec(
                     &options, exec_opts,
@@ -3882,6 +3889,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             let exec_opts = GitRegressionExecOptions {
                 overwrite: parsed.overwrite,
                 sync_last_manifest: true,
+                timeout_ms: parsed.timeout_ms,
             };
             let result =
                 match block_on_future(qualify_git_regression_with_exec(&options, exec_opts))? {

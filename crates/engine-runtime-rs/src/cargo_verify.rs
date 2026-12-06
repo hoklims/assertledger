@@ -365,6 +365,16 @@ pub fn extract_rust_test_names(source: &str) -> Vec<String> {
     extract_rust_qualified_tests(&[], source)
 }
 
+/// Extracts module-qualified Rust test names for a file at `rel_path` (including `src/`
+/// module prefixes so `src/foo.rs` yields `foo::tests::...` while `tests/bar.rs` yields
+/// top-level names).
+pub(crate) fn extract_rust_test_names_for_path(rel_path: &str, source: &str) -> Vec<String> {
+    let prefix = target_and_file_module_prefix(rel_path)
+        .map(|(_, p)| p)
+        .unwrap_or_default();
+    extract_rust_qualified_tests(&prefix, source)
+}
+
 fn is_safe_cargo_arg(arg: &str) -> bool {
     !arg.is_empty() && !arg.contains('\0') && arg.len() <= 256 && arg != "--"
 }
@@ -496,6 +506,30 @@ fn resolve_default_bin_name(workspace: &Path, rel_path: &str) -> Option<String> 
     read_package_name_from_cargo_toml(&crate_dir)
 }
 
+fn is_windows_transient_linker_lock(proc_res: &ProcessResult) -> bool {
+    cfg!(windows)
+        && proc_res.outcome == ProcessOutcome::Pass
+        && proc_res.exit_code != Some(0)
+        && (proc_res.stderr.text.contains("LNK1104")
+            || proc_res
+                .stderr
+                .text
+                .contains("linking with `link.exe` failed: exit code: 1104"))
+}
+
+async fn run_cargo_process_with_retry(input: ProcessInput) -> Result<ProcessResult, String> {
+    let mut attempt = 0u32;
+    loop {
+        let res = run_process(input.clone()).await?;
+        if is_windows_transient_linker_lock(&res) && attempt < 2 {
+            attempt += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt))).await;
+            continue;
+        }
+        return Ok(res);
+    }
+}
+
 fn summarize_text(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -517,6 +551,64 @@ fn summarize_text(text: &str) -> String {
         out.push_str("...");
     }
     out
+}
+
+fn extract_cargo_compile_diagnostic(stderr: &str, phase: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let preferred = lines
+        .iter()
+        .find(|l| l.starts_with("error[E"))
+        .or_else(|| {
+            lines.iter().find(|l| {
+                l.starts_with("error:")
+                    && !l.starts_with("error: could not compile ")
+                    && !l.starts_with("error: aborting due to")
+            })
+        })
+        .or_else(|| lines.iter().find(|l| l.starts_with("error:")))
+        .copied();
+    let detail = match preferred {
+        Some(line) => summarize_text(line),
+        None => summarize_text(stderr),
+    };
+    if detail.is_empty() {
+        format!("cargo-test {phase} failed to compile")
+    } else {
+        format!("cargo-test {phase} compile failure: {detail}")
+    }
+}
+
+fn extract_cargo_crash_diagnostic(proc_res: &ProcessResult, phase: &str) -> String {
+    let panic_line = proc_res
+        .stderr
+        .text
+        .lines()
+        .chain(proc_res.stdout.text.lines())
+        .map(str::trim)
+        .find(|l| {
+            l.contains("panicked at ")
+                || l.contains("process didn't exit successfully:")
+                || l.contains("fatal runtime error:")
+        });
+    let detail = panic_line
+        .map(summarize_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| summarize_text(&proc_res.stderr.text));
+    if detail.is_empty() {
+        format!(
+            "cargo-test {phase} crashed (exitCode={:?}, signal={:?})",
+            proc_res.exit_code, proc_res.signal
+        )
+    } else {
+        format!(
+            "cargo-test {phase} crashed (exitCode={:?}, signal={:?}): {detail}",
+            proc_res.exit_code, proc_res.signal
+        )
+    }
 }
 
 /// Parses a Rust libtest panic header line:
@@ -1758,7 +1850,7 @@ pub async fn execute_cargo_test_observation(
     }
     base_args.extend(cfg.base_tests.iter().cloned());
 
-    let base_proc: ProcessResult = run_process(ProcessInput {
+    let base_proc: ProcessResult = run_cargo_process_with_retry(ProcessInput {
         executable: cfg.executable.to_string(),
         args: base_args,
         cwd: cwd.clone(),
@@ -1782,7 +1874,9 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(format!(
+                "cargo-test base run timed out after {timeout_ms}ms (pass --timeout-ms or increase budgets.timeoutMsPerExecution)"
+            )),
         });
     }
     if base_proc.outcome == ProcessOutcome::InfraError {
@@ -1815,7 +1909,7 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base run")),
         });
     }
     if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
@@ -1828,7 +1922,10 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(extract_cargo_compile_diagnostic(
+                &base_proc.stderr.text,
+                "base run",
+            )),
         });
     }
 
@@ -1843,7 +1940,7 @@ pub async fn execute_cargo_test_observation(
             exit_code: base_proc.exit_code,
             stdout_digest: sha256_bytes(&combined_stdout),
             stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: None,
+            diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base harness")),
         });
     }
     if base_parsed.summary_count == 0
@@ -1883,9 +1980,10 @@ pub async fn execute_cargo_test_observation(
     let mut candidate_tests_discovered = 0u64;
     let mut candidate_failure_count = 0u64;
     let mut candidate_owned_failures = 0u64;
+    let mut macro_shadowed = false;
 
     if has_candidate {
-        let macro_shadowed =
+        macro_shadowed =
             workspace_shadows_rust_assertion_macro(&canonical_workspace, &cand_sources);
         for (
             target_kind,
@@ -1923,7 +2021,7 @@ pub async fn execute_cargo_test_observation(
             cand_args.push("--exact".to_string());
             cand_args.extend(exact_names.iter().cloned());
 
-            let cand_proc: ProcessResult = run_process(ProcessInput {
+            let cand_proc: ProcessResult = run_cargo_process_with_retry(ProcessInput {
                 executable: cfg.executable.to_string(),
                 args: cand_args,
                 cwd: cwd.clone(),
@@ -1950,7 +2048,9 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(format!(
+                        "cargo-test candidate run timed out after {timeout_ms}ms (pass --timeout-ms or increase budgets.timeoutMsPerExecution)"
+                    )),
                 });
             }
             if cand_proc.outcome == ProcessOutcome::InfraError {
@@ -1982,7 +2082,7 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(extract_cargo_crash_diagnostic(&cand_proc, "candidate run")),
                 });
             }
             if cand_proc.exit_code != Some(0)
@@ -1997,7 +2097,10 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(extract_cargo_compile_diagnostic(
+                        &cand_proc.stderr.text,
+                        "candidate run",
+                    )),
                 });
             }
 
@@ -2012,7 +2115,10 @@ pub async fn execute_cargo_test_observation(
                     exit_code: cand_proc.exit_code,
                     stdout_digest: sha256_bytes(&combined_stdout),
                     stderr_digest: sha256_bytes(&combined_stderr),
-                    diagnostic: None,
+                    diagnostic: Some(extract_cargo_crash_diagnostic(
+                        &cand_proc,
+                        "candidate harness",
+                    )),
                 });
             }
             if cand_parsed.summary_count == 0
@@ -2097,6 +2203,13 @@ pub async fn execute_cargo_test_observation(
             Some(format!(
                 "cargo-test normalized to INFRA_ERROR (exitCode={:?}, tests={total_executed}, candTests={candidate_tests_discovered})",
                 final_exit_code
+            ))
+        } else if normalized.outcome.as_str() == "PROCESS_CRASH"
+            && candidate_failure_count > 0
+            && !candidate_failures_all_assertions
+        {
+            Some(format!(
+                "cargo-test candidate failure was not attributed to a candidate assertion macro (macroShadowed={macro_shadowed}, candidateFailures={candidate_failure_count}, ownedAssertions={candidate_owned_failures})"
             ))
         } else {
             None
@@ -2799,8 +2912,21 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
-            diags.is_empty(),
+            diags.iter().all(|d| !d.contains("INFRA_ERROR")),
             "expected no infra diagnostics, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.contains("stdout-spoof-panic")),
+            "expected actionable diagnostic for spoofed panic candidate, got: {diags:?}"
+        );
+        assert!(
+            manifest["limitations"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(|s| s
+                    .starts_with("Diagnostic:")
+                    && s.contains("stdout-spoof-panic")))),
+            "expected sealed manifest limitations to surface bounded crash diagnostic: {}",
+            manifest["limitations"]
         );
         assert_eq!(
             manifest["decision"]["status"], "VERIFIED",

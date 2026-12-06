@@ -1,5 +1,44 @@
 # Changelog
 
+## [3.15.0] - 2026-12-06
+
+AssertLedger v3.15.0 fixes real-world Vitest + pnpm false negatives, adds native support for inline
+Rust `#[cfg(test)]` tests in `assertledger check`, lowers default Cargo concurrency to prevent CPU/RAM
+oversubscription, and surfaces actionable crash/compile diagnostics across manifests and `check`
+errors (closing [#162](https://github.com/hoklims/assertledger/issues/162)):
+
+- **Vitest 3.x + pnpm monorepo & Windows reliability (`vitest_verify.rs`)**:
+  - Mounts the repository's `node_modules` directory into each temporary Vitest execution workspace via
+    an RAII symlink (or unprivileged NTFS junction on Windows) — resolving direct and parent pnpm
+    monorepo roots without copying `node_modules` or needing `includeDependencies: true`.
+  - Added V8 `err.stack` user-frame fallback (strictly stripping `err.message` first to prevent message
+    spoofing) when Vitest 3.x+ `TestCase.result().errors` omits `err.stacks`.
+  - Strips Windows verbatim path prefixes (`\\?\` / `//?/`) in `normalize_path_key` so candidate paths
+    always match canonical workspace paths on Windows.
+- **Inline Rust `#[cfg(test)]` tests in `assertledger check` (`git_regression.rs`, `engine_cli/check.rs`)**:
+  - `assertledger check` now supports idiomatic Rust unit tests living inside existing `src/*.rs` files
+    (`src/lib.rs`, `src/main.rs`, `src/foo.rs`, `src/foo/mod.rs`) with top-level
+    `#[cfg(test)] mod <name> { ... }` blocks, extracting the inline test module cleanly into a
+    dedicated child candidate module (`__assertledger_inline_cand.rs`) while keeping each Git world's
+    production code intact.
+  - Auto-discovery now falls back to changed `src/*.rs` files containing inline `#[cfg(test)]` tests
+    and unchanged `src/*.rs` baseline test files when no `tests/*.rs` directory is present.
+- **Safer Cargo defaults & `--timeout-ms` (`verify.rs`, `git_regression.rs`, `cargo_verify.rs`, `engine_cli/check.rs`)**:
+  - `cargo-test` campaigns now default to concurrency `1` so parallel `rustc` builds do not
+    oversubscribe RAM/CPU (override via `ASSERTLEDGER_CONCURRENCY=<N>`).
+  - Bumped default `cargo-test` `check` timeout from 60s to 120s and added `--timeout-ms <ms>`
+    (`1000..=600000`) to `assertledger check`.
+  - Added automatic retry on transient Windows MSVC `link.exe` `LNK1104` file locks during sequential
+    `cargo test` attempts.
+  - Documented `--manifest-path` via `adapter.extraArgs` and outer-harness Cargo process caveat in
+    `verify --help` / `check --help`.
+- **Actionable crash, compile, and control diagnostics (`verify.rs`, `cargo_verify.rs`, `vitest_verify.rs`, `git_regression.rs`)**:
+  - `cargo-test` and `vitest` now attach concise 1-line diagnostics on `COMPILE_FAILURE`,
+    `PROCESS_CRASH`, `COLLECTION_FAILURE`, `TIMEOUT`, and unattributed candidate failures.
+  - Sealed manifests mirror up to 6 bounded diagnostics into `limitations` (schema-safe for v1–v6),
+    and `GIT_BASE_TESTS_NOT_DISCOVERED` now includes the failing control world, outcome, and
+    diagnostic hint.
+
 ## [3.14.0] - 2026-12-06
 
 AssertLedger v3.14.0 streamlines the nominal path to a first real regression proof in one command,
