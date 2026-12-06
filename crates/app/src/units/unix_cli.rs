@@ -2243,6 +2243,32 @@ mod tests {
             "dirty working tree must invalidate proof freshness even when HEAD matches"
         );
 
+        // Marking a tracked file `--assume-unchanged` and editing it must ALSO fail closed as dirty!
+        fs::write(git_repo.join("tracked.txt"), "v1\n").expect("restore tracked.txt");
+        run_git(&["update-index", "--assume-unchanged", "tracked.txt"]);
+        fs::write(
+            git_repo.join("tracked.txt"),
+            "v3-hidden-by-assume-unchanged\n",
+        )
+        .expect("edit assume-unchanged file");
+        let hidden_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: fresh_manifest.clone(),
+            },
+            &git_repo,
+        )
+        .expect("extract assume-unchanged metadata");
+        assert_eq!(hidden_meta.freshness, "dirty");
+        assert!(
+            hidden_meta.stale,
+            "assume-unchanged tracked entry must fail closed as dirty"
+        );
+        run_git(&["update-index", "--no-assume-unchanged", "tracked.txt"]);
+
         // Chained symbolic ref (`HEAD -> refs/heads/alias -> refs/heads/<default>`) must still resolve!
         fs::write(git_repo.join("tracked.txt"), "v1\n").expect("restore tracked.txt");
         let orig_head = fs::read_to_string(git_repo.join(".git/HEAD")).expect("read HEAD");
