@@ -870,8 +870,12 @@ fn tok_is_punct(tok: Option<&JsTok>, ch: char) -> bool {
     matches!(tok, Some(JsTok::Punct(c)) if *c == ch)
 }
 
+fn is_reserved_js_assertion_name(name: &str) -> bool {
+    matches!(name, "expect" | "assert" | "chai")
+}
+
 fn tok_is_reserved_js_assertion(tok: Option<&JsTok>) -> bool {
-    matches!(tok, Some(JsTok::Ident(s)) if s == "expect" || s == "assert")
+    matches!(tok, Some(JsTok::Ident(s)) if is_reserved_js_assertion_name(s))
 }
 
 fn tok_is_global_object(tok: Option<&JsTok>) -> bool {
@@ -913,7 +917,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             }
             // `globalThis["expect"] = ...` / `delete globalThis["expect"]`
             if tok_is_punct(tokens.get(i + 1), '[')
-                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "expect" || s == "assert")
+                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if is_reserved_js_assertion_name(s))
                 && tok_is_punct(tokens.get(i + 3), ']')
                 && (is_delete || is_js_assignment_op_at(&tokens, i + 4))
             {
@@ -925,7 +929,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             && tok_is_punct(tokens.get(i + 1), '(')
             && tok_is_global_object(tokens.get(i + 2))
             && tok_is_punct(tokens.get(i + 3), ',')
-            && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if s == "expect" || s == "assert")
+            && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if is_reserved_js_assertion_name(s))
         {
             return true;
         }
@@ -942,7 +946,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 match &tokens[j] {
                     JsTok::Punct('(') => depth += 1,
                     JsTok::Punct(')') => depth -= 1,
-                    JsTok::Ident(s) | JsTok::Str(s) if s == "expect" || s == "assert" => {
+                    JsTok::Ident(s) | JsTok::Str(s) if is_reserved_js_assertion_name(s) => {
                         return true;
                     }
                     _ => {}
@@ -1007,9 +1011,7 @@ fn param_list_binds_reserved_assertion(
                 in_default_expr = false;
             }
             JsTok::Ident(name)
-                if !in_default_expr
-                    && nested_depth == 0
-                    && (name == "expect" || name == "assert") =>
+                if !in_default_expr && nested_depth == 0 && is_reserved_js_assertion_name(name) =>
             {
                 // Ignore object destructuring property key (`{ expect: localName }`);
                 // catch `{ expect }`, `{ a: expect }`, `(expect)`, `(a, expect)`, `(...expect)`.
@@ -1037,11 +1039,42 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
-        // 1. `expect.extend` / `expect["extend"]` / any `captureStackTrace` / prototype / dynamic eval primitives
+        // 1. `expect.extend` / `expect["extend"]` / mutating properties on `expect`/`assert`/`chai` /
+        //    any `captureStackTrace` / prototype / dynamic eval primitives
         if tok_is_ident(tokens.get(i), "expect")
             && ((tok_is_punct(tokens.get(i + 1), '.') && tok_is_ident(tokens.get(i + 2), "extend"))
                 || (tok_is_punct(tokens.get(i + 1), '[')
                     && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if s == "extend")))
+        {
+            return true;
+        }
+        if tok_is_reserved_js_assertion(tokens.get(i))
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            if tok_is_punct(tokens.get(i + 1), '.')
+                && matches!(tokens.get(i + 2), Some(JsTok::Ident(_)))
+                && (is_delete || is_js_assignment_op_at(&tokens, i + 3))
+            {
+                return true;
+            }
+            if tok_is_punct(tokens.get(i + 1), '[') {
+                let mut close_br = i + 2;
+                while close_br < len && !tok_is_punct(tokens.get(close_br), ']') {
+                    close_br += 1;
+                }
+                if close_br < len && (is_delete || is_js_assignment_op_at(&tokens, close_br + 1)) {
+                    return true;
+                }
+            }
+        }
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s))
+                if matches!(s.as_str(), "assign" | "defineProperty" | "defineProperties" | "set")
+        ) && tok_is_punct(tokens.get(i + 1), '(')
+            && tok_is_reserved_js_assertion(tokens.get(i + 2))
+            && tok_is_punct(tokens.get(i + 3), ',')
         {
             return true;
         }
@@ -1159,19 +1192,31 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                         JsTok::Ident(orig) => {
                             if tok_is_ident(clause.get(k + 1), "as") {
                                 if let Some(JsTok::Ident(local)) = clause.get(k + 2) {
-                                    if local == "expect" || local == "assert" {
+                                    if is_reserved_js_assertion_name(local) {
                                         let allowed_orig = orig == local
                                             || orig == "default"
                                             || (local == "assert" && orig == "strict");
-                                        if !is_trusted_mod || !allowed_orig {
+                                        let allowed_mod = if local == "chai" {
+                                            spec == "chai" || spec == "vitest"
+                                        } else {
+                                            is_trusted_mod
+                                        };
+                                        if !allowed_mod || !allowed_orig {
                                             return true;
                                         }
                                     }
                                     k += 3;
                                     continue;
                                 }
-                            } else if (orig == "expect" || orig == "assert") && !is_trusted_mod {
-                                return true;
+                            } else if is_reserved_js_assertion_name(orig) {
+                                let allowed_mod = if orig == "chai" {
+                                    spec == "chai" || spec == "vitest"
+                                } else {
+                                    is_trusted_mod
+                                };
+                                if !allowed_mod {
+                                    return true;
+                                }
                             }
                         }
                         JsTok::Punct('*')
@@ -1210,7 +1255,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                         break;
                     }
                     JsTok::Punct(';') if depth == 0 => break,
-                    JsTok::Ident(name) if name == "expect" || name == "assert" => {
+                    JsTok::Ident(name) if is_reserved_js_assertion_name(name) => {
                         // In `{ foo: expect }` the key is followed by `:`, while the bound name is not.
                         if !tok_is_punct(tokens.get(j + 1), ':') {
                             binds_reserved = true;
@@ -1552,6 +1597,20 @@ pub async fn execute_vitest_observation(
         });
     }
 
+    if proc_res.signal.is_some() || proc_res.exit_code.is_none() {
+        return Ok(VitestVerifyOutcome {
+            outcome: "PROCESS_CRASH".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: proc_res.duration_ms,
+            exit_code: proc_res.exit_code,
+            stdout_digest: proc_res.stdout.digest,
+            stderr_digest: proc_res.stderr.digest,
+            diagnostic: None,
+        });
+    }
+
     let report_bytes = match std::fs::read(&report_path) {
         Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
         Ok(b) => {
@@ -1654,6 +1713,22 @@ fn classify_vitest_report(
     workspace: &Path,
     proc_res: &ProcessResult,
 ) -> Result<VitestVerifyOutcome, String> {
+    // Fail-closed: signal termination or missing exit code is ALWAYS a process crash,
+    // NEVER an attributed assertion failure — even if Vitest already wrote report/meta files.
+    if proc_res.signal.is_some() || proc_res.exit_code.is_none() {
+        return Ok(VitestVerifyOutcome {
+            outcome: "PROCESS_CRASH".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: proc_res.duration_ms,
+            exit_code: proc_res.exit_code,
+            stdout_digest: proc_res.stdout.digest.clone(),
+            stderr_digest: proc_res.stderr.digest.clone(),
+            diagnostic: None,
+        });
+    }
+
     let Some(obj) = report.as_object() else {
         return Ok(infra_with_diag(
             proc_res,
@@ -2015,6 +2090,22 @@ mod tests {
             "Reflect.get(Error, 'captureStackTrace');"
         ));
         assert!(source_shadows_js_assertion_api(
+            "const chai = { assert: TypeError };"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import chai from './fake-chai';"
+        ));
+        assert!(source_shadows_js_assertion_api("chai.assert = TypeError;"));
+        assert!(source_shadows_js_assertion_api(
+            "assert.strictEqual = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Object.assign(chai, { assert: TypeError });"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "import chai from 'chai';\ntest('ok', () => chai.assert.strictEqual(1, 1));\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
             "const s = `${((expect) => expect(1).toBe(2))(fake)}`;"
         ));
         assert!(source_shadows_js_assertion_api(
@@ -2301,6 +2392,24 @@ mod tests {
         .unwrap();
         assert_eq!(diff_res.outcome, "ASSERTION_FAILURE");
         assert!(diff_res.attributed);
+
+        // 7. Signal termination (exit_code: None, signal: Some("SIGKILL")) MUST fail closed
+        //    as PROCESS_CRASH (unattributed) even when complete report & meta files exist!
+        let mut signaled_proc = dummy_proc(1);
+        signaled_proc.exit_code = None;
+        signaled_proc.signal = Some("SIGKILL".to_string());
+        let signaled_res = classify_vitest_report(
+            &assertion_report,
+            &good_meta,
+            &cands,
+            &cand_sources,
+            true,
+            ws,
+            &signaled_proc,
+        )
+        .unwrap();
+        assert_eq!(signaled_res.outcome, "PROCESS_CRASH");
+        assert!(!signaled_res.attributed);
     }
 
     #[tokio::test]

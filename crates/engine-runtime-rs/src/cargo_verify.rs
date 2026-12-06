@@ -722,6 +722,15 @@ fn source_shadows_rust_assertion_macro_scoped(source: &str, is_candidate: bool) 
     ];
     let raw_tokens = tokenize_rust_for_shadow_scan(source);
     let tokens: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
+    // Reject custom panic hooks (`set_hook`, `take_hook`, `update_hook`) anywhere in candidate
+    // files (including `use` statements), which could suppress Rust's genuine panic diagnostic.
+    if is_candidate
+        && tokens
+            .iter()
+            .any(|t| matches!(*t, "set_hook" | "take_hook" | "update_hook"))
+    {
+        return true;
+    }
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i];
@@ -1286,6 +1295,9 @@ pub async fn execute_cargo_test_observation(
     );
     env.insert("CARGO_TERM_COLOR".to_string(), "never".to_string());
     env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
+    // Ensure Cargo emits full debuginfo/line tables even if the repo configures `[profile.test] debug = 0` or `strip = true`.
+    env.insert("CARGO_PROFILE_TEST_DEBUG".to_string(), "2".to_string());
+    env.insert("CARGO_PROFILE_TEST_STRIP".to_string(), "none".to_string());
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
@@ -1407,6 +1419,19 @@ pub async fn execute_cargo_test_observation(
                 "cargo-test failed to launch '{}': {reason} (check executable and PATH/CARGO_HOME/RUSTUP_HOME in environmentAllowlist)",
                 cfg.executable
             )),
+        });
+    }
+    if base_proc.signal.is_some() || base_proc.exit_code.is_none() {
+        return Ok(CargoVerifyOutcome {
+            outcome: "PROCESS_CRASH".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: base_proc.exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: None,
         });
     }
     if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
@@ -1561,6 +1586,19 @@ pub async fn execute_cargo_test_observation(
                     diagnostic: Some(format!(
                         "cargo-test candidate run failed to launch: {reason}"
                     )),
+                });
+            }
+            if cand_proc.signal.is_some() || cand_proc.exit_code.is_none() {
+                return Ok(CargoVerifyOutcome {
+                    outcome: "PROCESS_CRASH".to_string(),
+                    tests_discovered: base_executed + candidate_tests_discovered,
+                    candidate_tests_discovered,
+                    attributed: false,
+                    duration_ms: total_duration_ms,
+                    exit_code: cand_proc.exit_code,
+                    stdout_digest: sha256_bytes(&combined_stdout),
+                    stderr_digest: sha256_bytes(&combined_stderr),
+                    diagnostic: None,
                 });
             }
             if cand_proc.exit_code != Some(0)
@@ -1779,6 +1817,14 @@ mod nested {
         ));
         assert!(source_shadows_rust_assertion_macro_scoped(
             "macro_rules! gen { () => { panic!(\"boom\") }; }",
+            true,
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "#[test] fn x() { std::panic::set_hook(Box::new(|_| {})); }",
+            true,
+        ));
+        assert!(source_shadows_rust_assertion_macro_scoped(
+            "use std::panic::take_hook;",
             true,
         ));
 
@@ -2041,7 +2087,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         std::fs::create_dir_all(dir.join("tests")).expect("create tests");
         std::fs::write(
             dir.join("Cargo.toml"),
-            "[package]\nname = \"demo_calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            "[package]\nname = \"demo_calc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[profile.test]\ndebug = 0\n",
         )
         .expect("write Cargo.toml");
         std::fs::write(
