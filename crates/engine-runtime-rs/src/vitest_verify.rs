@@ -874,8 +874,60 @@ fn is_reserved_js_assertion_name(name: &str) -> bool {
     matches!(name, "expect" | "assert" | "chai")
 }
 
+fn is_non_shadowable_js_loader_or_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "require" | "Object" | "Reflect" | "Error" | "Function"
+    )
+}
+
+fn is_protected_js_binding_name(name: &str) -> bool {
+    is_reserved_js_assertion_name(name) || is_non_shadowable_js_loader_or_builtin(name)
+}
+
 fn tok_is_reserved_js_assertion(tok: Option<&JsTok>) -> bool {
     matches!(tok, Some(JsTok::Ident(s)) if is_reserved_js_assertion_name(s))
+}
+
+fn tok_is_protected_js_binding(tok: Option<&JsTok>) -> bool {
+    matches!(tok, Some(JsTok::Ident(s)) if is_protected_js_binding_name(s))
+}
+
+/// Walks forward across a JS member-access chain starting at `start_idx` (e.g. `assert.strict.equal`
+/// or `assert["strict"]["equal"]`), returning the index of the first token AFTER the chain and
+/// whether at least one `.prop` or `[expr]` step was consumed.
+fn walk_js_member_chain_end(tokens: &[JsTok], start_idx: usize) -> (usize, bool) {
+    let mut cur = start_idx + 1;
+    let mut has_member = false;
+    while cur < tokens.len() {
+        if tok_is_punct(tokens.get(cur), '.')
+            && matches!(tokens.get(cur + 1), Some(JsTok::Ident(_)))
+        {
+            has_member = true;
+            cur += 2;
+            continue;
+        }
+        if tok_is_punct(tokens.get(cur), '[') {
+            let mut depth = 1usize;
+            let mut j = cur + 1;
+            while j < tokens.len() && depth > 0 {
+                match &tokens[j] {
+                    JsTok::Punct('[') => depth += 1,
+                    JsTok::Punct(']') => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                has_member = true;
+                cur = j;
+                continue;
+            }
+            break;
+        }
+        break;
+    }
+    (cur, has_member)
 }
 
 fn tok_is_global_object(tok: Option<&JsTok>) -> bool {
@@ -908,16 +960,16 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
     for i in 0..tokens.len() {
         if tok_is_global_object(tokens.get(i)) {
             let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
-            // `globalThis.expect = ...` / `globalThis.expect ??= ...` / `delete globalThis.expect`
+            // `globalThis.expect = ...` / `globalThis.require = ...` / `delete globalThis.expect`
             if tok_is_punct(tokens.get(i + 1), '.')
-                && tok_is_reserved_js_assertion(tokens.get(i + 2))
+                && tok_is_protected_js_binding(tokens.get(i + 2))
                 && (is_delete || is_js_assignment_op_at(&tokens, i + 3))
             {
                 return true;
             }
             // `globalThis["expect"] = ...` / `delete globalThis["expect"]`
             if tok_is_punct(tokens.get(i + 1), '[')
-                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if is_reserved_js_assertion_name(s))
+                && matches!(tokens.get(i + 2), Some(JsTok::Str(s)) if is_protected_js_binding_name(s))
                 && tok_is_punct(tokens.get(i + 3), ']')
                 && (is_delete || is_js_assignment_op_at(&tokens, i + 4))
             {
@@ -929,7 +981,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             && tok_is_punct(tokens.get(i + 1), '(')
             && tok_is_global_object(tokens.get(i + 2))
             && tok_is_punct(tokens.get(i + 3), ',')
-            && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if is_reserved_js_assertion_name(s))
+            && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if is_protected_js_binding_name(s))
         {
             return true;
         }
@@ -946,7 +998,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 match &tokens[j] {
                     JsTok::Punct('(') => depth += 1,
                     JsTok::Punct(')') => depth -= 1,
-                    JsTok::Ident(s) | JsTok::Str(s) if is_reserved_js_assertion_name(s) => {
+                    JsTok::Ident(s) | JsTok::Str(s) if is_protected_js_binding_name(s) => {
                         return true;
                     }
                     _ => {}
@@ -958,16 +1010,152 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
     false
 }
 
-fn require_initializer_is_trusted(tokens: &[JsTok], eq_idx: usize) -> bool {
+fn is_statement_boundary_after_require(tok: Option<&JsTok>) -> bool {
+    match tok {
+        None | Some(JsTok::Punct(';')) | Some(JsTok::Punct('}')) => true,
+        Some(JsTok::Ident(kw)) => matches!(
+            kw.as_str(),
+            "const"
+                | "let"
+                | "var"
+                | "import"
+                | "export"
+                | "function"
+                | "class"
+                | "async"
+                | "test"
+                | "it"
+                | "describe"
+                | "beforeEach"
+                | "afterEach"
+                | "beforeAll"
+                | "afterAll"
+                | "expect"
+                | "assert"
+                | "chai"
+                | "return"
+                | "if"
+                | "for"
+                | "while"
+                | "try"
+        ),
+        _ => false,
+    }
+}
+
+/// Validates BOTH the binding pattern (`tokens[pattern_start..eq_idx]`) AND the complete
+/// `require("<trusted>")` initializer (rejecting trailing expressions such as
+/// `require('node:assert') && TypeError`, untrusted destructured aliases, or loader shadowing).
+fn require_binding_and_initializer_is_trusted(
+    tokens: &[JsTok],
+    pattern_start: usize,
+    eq_idx: usize,
+) -> bool {
     if !tok_is_ident(tokens.get(eq_idx + 1), "require")
         || !tok_is_punct(tokens.get(eq_idx + 2), '(')
+        || !tok_is_punct(tokens.get(eq_idx + 4), ')')
     {
         return false;
     }
-    matches!(
-        tokens.get(eq_idx + 3),
-        Some(JsTok::Str(spec)) if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
-    ) && tok_is_punct(tokens.get(eq_idx + 4), ')')
+    let Some(JsTok::Str(spec)) = tokens.get(eq_idx + 3) else {
+        return false;
+    };
+    let spec = spec.as_str();
+    if !TRUSTED_JS_ASSERTION_MODULES.contains(&spec) {
+        return false;
+    }
+    // Optional `.strict` suffix allowed only for `node:assert` / `assert`
+    let mut after_idx = eq_idx + 5;
+    let mut has_strict_prop = false;
+    if tok_is_punct(tokens.get(after_idx), '.') && tok_is_ident(tokens.get(after_idx + 1), "strict")
+    {
+        if !matches!(spec, "node:assert" | "assert") {
+            return false;
+        }
+        has_strict_prop = true;
+        after_idx += 2;
+    }
+    // Require complete initializer termination (blocks `require('node:assert') && TypeError`,
+    // `require('node:assert') || fake`, comma expressions, calls, etc.)
+    if !is_statement_boundary_after_require(tokens.get(after_idx)) {
+        return false;
+    }
+
+    let pattern = &tokens[pattern_start..eq_idx];
+    // Case A: Direct identifier binding (`const assert = require('node:assert/strict')` or `const chai = require('chai')`)
+    if pattern.len() == 1
+        && let JsTok::Ident(local) = &pattern[0]
+    {
+        return match local.as_str() {
+            "assert" => matches!(
+                spec,
+                "node:assert" | "node:assert/strict" | "assert" | "assert/strict"
+            ),
+            "chai" => !has_strict_prop && spec == "chai",
+            _ => false,
+        };
+    }
+    // Case B: Flat object destructuring (`const { expect } = require('vitest')`, `const { strict: assert } = require('node:assert')`)
+    if pattern.len() >= 3
+        && tok_is_punct(pattern.first(), '{')
+        && tok_is_punct(pattern.last(), '}')
+        && !has_strict_prop
+    {
+        let inner = &pattern[1..pattern.len() - 1];
+        let mut k = 0usize;
+        while k < inner.len() {
+            if tok_is_punct(inner.get(k), ',') {
+                k += 1;
+                continue;
+            }
+            let JsTok::Ident(key) = &inner[k] else {
+                return false;
+            };
+            let (orig, local, step) = if tok_is_punct(inner.get(k + 1), ':') {
+                let Some(JsTok::Ident(alias)) = inner.get(k + 2) else {
+                    return false;
+                };
+                (key.as_str(), alias.as_str(), 3usize)
+            } else {
+                (key.as_str(), key.as_str(), 1usize)
+            };
+            if is_non_shadowable_js_loader_or_builtin(local) {
+                return false;
+            }
+            if is_reserved_js_assertion_name(local) {
+                let allowed = match local {
+                    "expect" => {
+                        orig == "expect" && matches!(spec, "vitest" | "@vitest/expect" | "chai")
+                    }
+                    "assert" => {
+                        (orig == "assert"
+                            && matches!(
+                                spec,
+                                "vitest"
+                                    | "chai"
+                                    | "node:assert"
+                                    | "node:assert/strict"
+                                    | "assert"
+                                    | "assert/strict"
+                            ))
+                            || (orig == "strict" && matches!(spec, "node:assert" | "assert"))
+                    }
+                    "chai" => orig == "chai" && matches!(spec, "vitest" | "chai"),
+                    _ => false,
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+            k += step;
+            // Disallow default values `=` inside destructured assertion require bindings
+            if tok_is_punct(inner.get(k), '=') {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 /// Checks whether a parenthesized JS/TS parameter list `tokens[open_paren..=close_paren]`
@@ -1011,7 +1199,7 @@ fn param_list_binds_reserved_assertion(
                 in_default_expr = false;
             }
             JsTok::Ident(name)
-                if !in_default_expr && nested_depth == 0 && is_reserved_js_assertion_name(name) =>
+                if !in_default_expr && nested_depth == 0 && is_protected_js_binding_name(name) =>
             {
                 // Ignore object destructuring property key (`{ expect: localName }`);
                 // catch `{ expect }`, `{ a: expect }`, `(expect)`, `(a, expect)`, `(...expect)`.
@@ -1039,7 +1227,9 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
-        // 1. `expect.extend` / `expect["extend"]` / mutating properties on `expect`/`assert`/`chai` /
+        // 1. `expect.extend` / `expect["extend"]` / mutating ANY nested property chain on
+        //    `expect`/`assert`/`chai` (e.g. `assert.strict.equal = TypeError`, `chai.assert.equal = ...`,
+        //    `Object.assign(assert.strict, ...)`, `delete assert.strict.equal`) /
         //    any `captureStackTrace` / prototype / dynamic eval primitives
         if tok_is_ident(tokens.get(i), "expect")
             && ((tok_is_punct(tokens.get(i + 1), '.') && tok_is_ident(tokens.get(i + 2), "extend"))
@@ -1048,35 +1238,29 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         {
             return true;
         }
-        if tok_is_reserved_js_assertion(tokens.get(i))
+        if tok_is_protected_js_binding(tokens.get(i))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
         {
             let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
-            if tok_is_punct(tokens.get(i + 1), '.')
-                && matches!(tokens.get(i + 2), Some(JsTok::Ident(_)))
-                && (is_delete || is_js_assignment_op_at(&tokens, i + 3))
-            {
+            let (chain_end, has_member) = walk_js_member_chain_end(&tokens, i);
+            if has_member && (is_delete || is_js_assignment_op_at(&tokens, chain_end)) {
                 return true;
-            }
-            if tok_is_punct(tokens.get(i + 1), '[') {
-                let mut close_br = i + 2;
-                while close_br < len && !tok_is_punct(tokens.get(close_br), ']') {
-                    close_br += 1;
-                }
-                if close_br < len && (is_delete || is_js_assignment_op_at(&tokens, close_br + 1)) {
-                    return true;
-                }
             }
         }
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(s))
-                if matches!(s.as_str(), "assign" | "defineProperty" | "defineProperties" | "set")
+                if matches!(
+                    s.as_str(),
+                    "assign" | "defineProperty" | "defineProperties" | "set"
+                )
         ) && tok_is_punct(tokens.get(i + 1), '(')
-            && tok_is_reserved_js_assertion(tokens.get(i + 2))
-            && tok_is_punct(tokens.get(i + 3), ',')
+            && tok_is_protected_js_binding(tokens.get(i + 2))
         {
-            return true;
+            let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
+            if tok_is_punct(tokens.get(chain_end), ',') {
+                return true;
+            }
         }
         if matches!(
             tokens.get(i),
@@ -1098,7 +1282,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         }
 
         // 1b. Parameter shadowing: `expect => ...`, `(expect) => ...`, `function(expect) { ... }`, `catch (expect) { ... }`
-        if tok_is_reserved_js_assertion(tokens.get(i))
+        if tok_is_protected_js_binding(tokens.get(i))
             && tok_is_punct(tokens.get(i + 1), '=')
             && tok_is_punct(tokens.get(i + 2), '>')
         {
@@ -1146,18 +1330,18 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
             }
         }
 
-        // 2. `function expect` / `function* expect` / `class expect` (same for `assert`)
+        // 2. `function expect` / `function* expect` / `class expect` (same for `assert`, `chai`, `require`, builtins)
         if tok_is_ident(tokens.get(i), "function") {
             let name_idx = if tok_is_punct(tokens.get(i + 1), '*') {
                 i + 2
             } else {
                 i + 1
             };
-            if tok_is_reserved_js_assertion(tokens.get(name_idx)) {
+            if tok_is_protected_js_binding(tokens.get(name_idx)) {
                 return true;
             }
         }
-        if tok_is_ident(tokens.get(i), "class") && tok_is_reserved_js_assertion(tokens.get(i + 1)) {
+        if tok_is_ident(tokens.get(i), "class") && tok_is_protected_js_binding(tokens.get(i + 1)) {
             return true;
         }
 
@@ -1192,6 +1376,9 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                         JsTok::Ident(orig) => {
                             if tok_is_ident(clause.get(k + 1), "as") {
                                 if let Some(JsTok::Ident(local)) = clause.get(k + 2) {
+                                    if is_non_shadowable_js_loader_or_builtin(local) {
+                                        return true;
+                                    }
                                     if is_reserved_js_assertion_name(local) {
                                         let allowed_orig = orig == local
                                             || orig == "default"
@@ -1208,6 +1395,8 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                                     k += 3;
                                     continue;
                                 }
+                            } else if is_non_shadowable_js_loader_or_builtin(orig) {
+                                return true;
                             } else if is_reserved_js_assertion_name(orig) {
                                 let allowed_mod = if orig == "chai" {
                                     spec == "chai" || spec == "vitest"
@@ -1221,10 +1410,20 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                         }
                         JsTok::Punct('*')
                             if tok_is_ident(clause.get(k + 1), "as")
-                                && tok_is_reserved_js_assertion(clause.get(k + 2))
-                                && !is_trusted_mod =>
+                                && tok_is_protected_js_binding(clause.get(k + 2)) =>
                         {
-                            return true;
+                            let allowed_ns = match clause.get(k + 2) {
+                                Some(JsTok::Ident(s)) if s == "chai" => {
+                                    spec == "chai" || spec == "vitest"
+                                }
+                                Some(JsTok::Ident(s)) if is_reserved_js_assertion_name(s) => {
+                                    is_trusted_mod
+                                }
+                                _ => false,
+                            };
+                            if !allowed_ns {
+                                return true;
+                            }
                         }
                         _ => {}
                     }
@@ -1235,14 +1434,16 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
             }
         }
 
-        // 4. `const` / `let` / `var` binding `expect` or `assert` (allow trusted `require(...)` only)
+        // 4. `const` / `let` / `var` binding protected names (allow complete trusted `require(...)` only)
+        //    OR aliasing `expect`/`assert`/`chai` (e.g. `const s = assert.strict; s.equal = ...`)
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(s)) if s == "const" || s == "let" || s == "var"
         ) {
             let mut j = i + 1;
             let mut depth = 0usize;
-            let mut binds_reserved = false;
+            let mut binds_reserved_assertion = false;
+            let mut binds_protected_builtin = false;
             let mut eq_idx = None;
             while j < len {
                 match &tokens[j] {
@@ -1255,30 +1456,45 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                         break;
                     }
                     JsTok::Punct(';') if depth == 0 => break,
-                    JsTok::Ident(name) if is_reserved_js_assertion_name(name) => {
+                    JsTok::Ident(name) if is_protected_js_binding_name(name) => {
                         // In `{ foo: expect }` the key is followed by `:`, while the bound name is not.
                         if !tok_is_punct(tokens.get(j + 1), ':') {
-                            binds_reserved = true;
+                            if is_non_shadowable_js_loader_or_builtin(name) {
+                                binds_protected_builtin = true;
+                            } else {
+                                binds_reserved_assertion = true;
+                            }
                         }
                     }
                     _ => {}
                 }
                 j += 1;
             }
-            if binds_reserved {
-                let allowed = eq_idx.is_some_and(|e| require_initializer_is_trusted(&tokens, e));
+            if binds_protected_builtin {
+                return true;
+            }
+            if binds_reserved_assertion {
+                let allowed = eq_idx
+                    .is_some_and(|e| require_binding_and_initializer_is_trusted(&tokens, i + 1, e));
                 if !allowed {
+                    return true;
+                }
+            } else if let Some(e) = eq_idx
+                && tok_is_reserved_js_assertion(tokens.get(e + 1))
+            {
+                // Block aliasing an assertion object/namespace without calling it
+                // (e.g. `const s = assert.strict; s.equal = TypeError;`, `const { strict } = assert;`).
+                let (chain_end, _) = walk_js_member_chain_end(&tokens, e + 1);
+                if !tok_is_punct(tokens.get(chain_end), '(') {
                     return true;
                 }
             }
         }
 
-        // 5. Direct reassignment `expect = ...` or `assert = ...` (excluding `==`, `===`, `obj.expect =`)
-        if tok_is_reserved_js_assertion(tokens.get(i))
+        // 5. Direct reassignment `expect = ...` / `assert = ...` / `chai = ...` / `require = ...`
+        if tok_is_protected_js_binding(tokens.get(i))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-            && tok_is_punct(tokens.get(i + 1), '=')
-            && !tok_is_punct(tokens.get(i + 2), '=')
-            && !tok_is_punct(tokens.get(i + 2), '>')
+            && is_js_assignment_op_at(&tokens, i + 1)
         {
             // Skip if immediately preceded by `const`/`let`/`var` (already handled in rule 4 above).
             let is_decl = i > 0
@@ -2101,6 +2317,27 @@ mod tests {
         ));
         assert!(source_shadows_js_assertion_api(
             "Object.assign(chai, { assert: TypeError });"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "assert.strict.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "Object.assign(assert.strict, { equal: TypeError });"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const s = assert.strict; s.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const assert = require('node:assert') && TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const require=()=>({expect: TypeError}); const {expect}=require('vitest');"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "const { expect } = require('vitest');\ntest('ok', () => expect(1).toBe(1));\n"
+        ));
+        assert!(!source_shadows_js_assertion_api(
+            "const assert = require('node:assert').strict;\ntest('ok', () => assert.equal(1, 1));\n"
         ));
         assert!(!source_shadows_js_assertion_api(
             "import chai from 'chai';\ntest('ok', () => chai.assert.strictEqual(1, 1));\n"

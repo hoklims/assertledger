@@ -115,10 +115,32 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
     if sub == ["main.rs"] {
         return Some((CargoTargetKind::Bins, Vec::new()));
     }
-    if sub.len() == 2 && sub[0] == "bin" {
-        let stem = sub[1].strip_suffix(".rs")?;
-        if !stem.is_empty() && is_safe_cargo_value(stem) {
-            return Some((CargoTargetKind::Bin(stem.to_string()), Vec::new()));
+    if sub.len() >= 2 && sub[0] == "bin" {
+        if sub.len() == 2 {
+            let stem = sub[1].strip_suffix(".rs")?;
+            if !stem.is_empty() && is_safe_cargo_value(stem) {
+                return Some((CargoTargetKind::Bin(stem.to_string()), Vec::new()));
+            }
+            return None;
+        }
+        // Directory-based Cargo binary target: `src/bin/<name>/main.rs` and `src/bin/<name>/<submod>.rs`
+        let bin_name = sub[1];
+        if !bin_name.is_empty() && is_safe_cargo_value(bin_name) {
+            if sub.len() == 3 && sub[2] == "main.rs" {
+                return Some((CargoTargetKind::Bin(bin_name.to_string()), Vec::new()));
+            }
+            let mut prefix: Vec<String> = Vec::new();
+            for (idx, seg) in sub[2..].iter().enumerate() {
+                if idx + 1 == sub[2..].len() {
+                    let stem = seg.strip_suffix(".rs")?;
+                    if stem != "mod" && !stem.is_empty() {
+                        prefix.push(stem.to_string());
+                    }
+                } else if !seg.is_empty() {
+                    prefix.push((*seg).to_string());
+                }
+            }
+            return Some((CargoTargetKind::Bin(bin_name.to_string()), prefix));
         }
         return None;
     }
@@ -2034,6 +2056,18 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             Some((
                 CargoTargetKind::Integration("candidates".to_string()),
                 vec!["regression".to_string()]
+            ))
+        );
+        // Verify directory-based Cargo binary targets (`src/bin/<name>/main.rs` and submodules)
+        assert_eq!(
+            target_and_file_module_prefix("src/bin/worker/main.rs"),
+            Some((CargoTargetKind::Bin("worker".to_string()), Vec::new()))
+        );
+        assert_eq!(
+            target_and_file_module_prefix("src/bin/worker/queue.rs"),
+            Some((
+                CargoTargetKind::Bin("worker".to_string()),
+                vec!["queue".to_string()]
             ))
         );
 
