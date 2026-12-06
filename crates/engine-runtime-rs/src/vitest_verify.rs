@@ -2193,6 +2193,8 @@ fn workspace_shadows_js_assertion_api(
             } else if ft.is_file()
                 && (name_str.ends_with(".ts")
                     || name_str.ends_with(".tsx")
+                    || name_str.ends_with(".mts")
+                    || name_str.ends_with(".cts")
                     || name_str.ends_with(".js")
                     || name_str.ends_with(".jsx")
                     || name_str.ends_with(".mjs")

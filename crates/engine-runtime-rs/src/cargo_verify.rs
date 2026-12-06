@@ -50,7 +50,7 @@ pub struct CargoVerifyOutcome {
     pub diagnostic: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CargoTargetKind {
     Integration(String),
     Lib,
@@ -1352,6 +1352,87 @@ fn push_common_cargo_args(
     Ok(())
 }
 
+/// Discovers baseline `(CargoTargetKind, qualified_test_name)` pairs from non-candidate `.rs`
+/// files in `workspace` that match `base_tests` filters, so Pass 1 can scope to baseline targets
+/// and Pass 2 only treats a candidate test as a baseline duplicate when BOTH target AND name match.
+fn discover_baseline_targets_and_tests(
+    workspace: &Path,
+    base_tests: &[String],
+    cand_rel_paths: &HashSet<String>,
+) -> (Vec<CargoTargetKind>, HashSet<(CargoTargetKind, String)>) {
+    let mut targets: Vec<CargoTargetKind> = Vec::new();
+    let mut base_pairs: HashSet<(CargoTargetKind, String)> = HashSet::new();
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && name_str.ends_with(".rs") {
+                inspected += 1;
+                if inspected > 512 {
+                    break;
+                }
+                let Ok(rel) = path.strip_prefix(workspace) else {
+                    continue;
+                };
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                let rel_cmp = if cfg!(windows) {
+                    rel_norm.to_ascii_lowercase()
+                } else {
+                    rel_norm.clone()
+                };
+                if cand_rel_paths.contains(&rel_cmp) {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Some((mut target_kind, file_prefix)) = target_and_file_module_prefix(&rel_norm)
+                else {
+                    continue;
+                };
+                if target_kind == CargoTargetKind::Bins
+                    && let Some(bin_name) = resolve_default_bin_name(workspace, &rel_norm)
+                {
+                    target_kind = CargoTargetKind::Bin(bin_name);
+                } else if target_kind == CargoTargetKind::Lib && !file_prefix.is_empty() {
+                    target_kind =
+                        resolve_src_module_target_kind(workspace, &rel_norm, &file_prefix);
+                }
+                for qname in extract_rust_qualified_tests(&file_prefix, &content) {
+                    if base_tests.iter().any(|f| qname.contains(f.as_str())) {
+                        if !targets.contains(&target_kind) {
+                            targets.push(target_kind.clone());
+                        }
+                        base_pairs.insert((target_kind.clone(), qname));
+                    }
+                }
+            }
+        }
+        if inspected > 512 {
+            break;
+        }
+    }
+    targets.sort();
+    (targets, base_pairs)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_cargo_test_observation(
     cfg: &CargoVerifyConfig<'_>,
@@ -1405,8 +1486,26 @@ pub async fn execute_cargo_test_observation(
     let mut target_groups: BTreeMap<CargoTargetKind, CandidateTargetGroup> = BTreeMap::new();
     let mut cand_sources: Vec<(String, String)> = Vec::new();
     let mut cand_skip_names: Vec<String> = Vec::new();
+    let mut cand_rel_set: HashSet<String> = HashSet::new();
     if has_candidate {
-        let base_test_set: HashSet<&str> = cfg.base_tests.iter().map(String::as_str).collect();
+        for f in cand_files {
+            if let Some(rel_path) = f.get("path").and_then(Value::as_str) {
+                let norm = rel_path.replace('\\', "/");
+                let norm = norm.trim_start_matches("./").to_string();
+                cand_rel_set.insert(if cfg!(windows) {
+                    norm.to_ascii_lowercase()
+                } else {
+                    norm
+                });
+            }
+        }
+    }
+    let (discovered_base_targets, baseline_target_tests) = if has_candidate {
+        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
+    } else {
+        (Vec::new(), HashSet::new())
+    };
+    if has_candidate {
         for f in cand_files {
             let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
                 continue;
@@ -1428,12 +1527,15 @@ pub async fn execute_cargo_test_observation(
                     resolve_src_module_target_kind(&canonical_workspace, rel_path, &file_prefix);
             }
             let qualified = extract_rust_qualified_tests(&file_prefix, content);
-            let group = target_groups.entry(target_kind).or_default();
+            let group = target_groups.entry(target_kind.clone()).or_default();
             group
                 .sources
                 .push((rel_path.to_string(), content.to_string()));
             for qname in qualified {
-                if !base_test_set.contains(qname.as_str()) {
+                // Only exclude a candidate test if BOTH its Cargo target AND qualified name
+                // already belong to the baseline (never drop `tests/regression.rs::smoke` just
+                // because `tests/base.rs::smoke` is in `baseTests`!).
+                if !baseline_target_tests.contains(&(target_kind.clone(), qname.clone())) {
                     if !group.exact_names.contains(&qname) {
                         group.exact_names.push(qname.clone());
                     }
@@ -1449,7 +1551,7 @@ pub async fn execute_cargo_test_observation(
         cand_skip_names.sort();
     }
 
-    // ---- Pass 1: Execute base/control tests ONLY (explicitly skipping candidate tests) ----
+    // ---- Pass 1: Execute base/control tests ONLY (scoped to baseline targets & skipping candidate tests) ----
     let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
     push_common_cargo_args(&mut base_args, cfg)?;
     if let Some(target) = cfg.test_target {
@@ -1458,6 +1560,25 @@ pub async fn execute_cargo_test_observation(
         }
         base_args.push("--test".to_string());
         base_args.push(target.to_string());
+    } else if has_candidate && !discovered_base_targets.is_empty() {
+        for base_target in &discovered_base_targets {
+            match base_target {
+                CargoTargetKind::Integration(stem) => {
+                    base_args.push("--test".to_string());
+                    base_args.push(stem.clone());
+                }
+                CargoTargetKind::Lib => {
+                    base_args.push("--lib".to_string());
+                }
+                CargoTargetKind::Bin(stem) => {
+                    base_args.push("--bin".to_string());
+                    base_args.push(stem.clone());
+                }
+                CargoTargetKind::Bins => {
+                    base_args.push("--bins".to_string());
+                }
+            }
+        }
     }
     base_args.push("--".to_string());
     base_args.push("--test-threads=1".to_string());
@@ -2181,6 +2302,33 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             resolve_src_module_target_kind(&bin_only_dir, "src/shared.rs", &["shared".to_string()]),
             CargoTargetKind::Lib
         );
+        // Verify baseline target discovery distinguishes `tests/base.rs::smoke` from candidate `tests/regression.rs::smoke`
+        std::fs::create_dir_all(bin_only_dir.join("tests")).expect("create tests");
+        std::fs::write(
+            bin_only_dir.join("tests/base.rs"),
+            "#[test]\nfn smoke() { assert_eq!(1, 1); }\n",
+        )
+        .expect("write base.rs");
+        std::fs::write(
+            bin_only_dir.join("tests/regression.rs"),
+            "#[test]\nfn smoke() { assert_eq!(1, 2); }\n",
+        )
+        .expect("write regression.rs");
+        let cand_set: HashSet<String> = ["tests/regression.rs".to_string()].into_iter().collect();
+        let (base_targets, base_pairs) =
+            discover_baseline_targets_and_tests(&bin_only_dir, &["smoke".to_string()], &cand_set);
+        assert_eq!(
+            base_targets,
+            vec![CargoTargetKind::Integration("base".to_string())]
+        );
+        assert!(base_pairs.contains(&(
+            CargoTargetKind::Integration("base".to_string()),
+            "smoke".to_string()
+        )));
+        assert!(!base_pairs.contains(&(
+            CargoTargetKind::Integration("regression".to_string()),
+            "smoke".to_string()
+        )));
         let _ = std::fs::remove_dir_all(&bin_only_dir);
 
         // Verify whitespace-independent Rust macro-shadowing detection (including `macro_rules!/**/assert`)
