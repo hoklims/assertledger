@@ -918,6 +918,20 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let configured_cargo_extra_args: Option<Vec<String>> = configured_adapter_obj
+            .as_ref()
+            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
+            .and_then(|a| a.get("extraArgs"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty());
         let is_vitest = !is_cargo_test
             && (imports_specifier(&candidate_content, &test, "vitest")
                 || base_tests.iter().any(|bt| {
@@ -987,6 +1001,9 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
                 }
                 if let Some(target) = configured_cargo_test_target {
                     adapter.insert("testTarget".to_string(), json!(target));
+                }
+                if let Some(extra) = configured_cargo_extra_args {
+                    adapter.insert("extraArgs".to_string(), json!(extra));
                 }
                 Value::Object(adapter)
             } else if is_vitest {

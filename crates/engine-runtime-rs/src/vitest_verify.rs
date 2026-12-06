@@ -2156,6 +2156,121 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     false
 }
 
+fn extract_relative_module_specifiers(source: &str) -> Vec<String> {
+    let tokens = tokenize_js_for_shadow_scan(source);
+    let mut specs = Vec::new();
+    for i in 0..tokens.len() {
+        // `import ... from "./..."` / `export ... from "./..."` / `import "./..."`
+        if (tok_is_ident(tokens.get(i), "from") || tok_is_ident(tokens.get(i), "import"))
+            && let Some(JsTok::Str(spec)) = tokens.get(i + 1)
+            && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/'))
+        {
+            specs.push(spec.clone());
+        }
+        // `require("./...")`
+        if tok_is_ident(tokens.get(i), "require")
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && let Some(JsTok::Str(spec)) = tokens.get(i + 2)
+            && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/'))
+        {
+            specs.push(spec.clone());
+        }
+    }
+    specs
+}
+
+fn resolve_local_js_module(base_dir: &Path, spec: &str) -> Option<std::path::PathBuf> {
+    let clean_spec = spec.split(['?', '#']).next().unwrap_or(spec);
+    let raw = base_dir.join(clean_spec);
+    const EXTS: &[&str] = &[
+        "",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.mts",
+        "/index.cts",
+        "/index.js",
+        "/index.jsx",
+        "/index.mjs",
+        "/index.cjs",
+    ];
+    for ext in EXTS {
+        let candidate = if ext.is_empty() {
+            raw.clone()
+        } else if let Some(rest) = ext.strip_prefix('/') {
+            raw.join(rest)
+        } else {
+            let mut s = raw.as_os_str().to_os_string();
+            s.push(ext);
+            std::path::PathBuf::from(s)
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && (meta.is_file() || meta.file_type().is_symlink())
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Transitively audits every relative module imported by candidate files regardless of directory
+/// name (`dist/`, `coverage/`, etc.), failing closed on symlinks or workspace escapes.
+fn candidate_imported_helpers_patch_assertions(
+    workspace: &Path,
+    cand_sources: &HashMap<String, String>,
+) -> bool {
+    let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, String)> =
+        std::collections::VecDeque::new();
+    for (rel, content) in cand_sources {
+        let base_dir = workspace
+            .join(rel)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workspace.to_path_buf());
+        for spec in extract_relative_module_specifiers(content) {
+            queue.push_back((base_dir.clone(), spec));
+        }
+    }
+    let mut depth_budget = 256usize;
+    while let Some((base_dir, spec)) = queue.pop_front() {
+        if depth_budget == 0 {
+            return true;
+        }
+        depth_budget -= 1;
+        let Some(target) = resolve_local_js_module(&base_dir, &spec) else {
+            continue;
+        };
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+        if !visited.insert(target.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&target) else {
+            return true;
+        };
+        if source_patches_global_js_assertion_api(&text) {
+            return true;
+        }
+        if let Some(next_dir) = target.parent() {
+            for next_spec in extract_relative_module_specifiers(&text) {
+                queue.push_back((next_dir.to_path_buf(), next_spec));
+            }
+        }
+    }
+    false
+}
+
 fn workspace_shadows_js_assertion_api(
     workspace: &Path,
     cand_sources: &HashMap<String, String>,
@@ -2164,6 +2279,9 @@ fn workspace_shadows_js_assertion_api(
         .values()
         .any(|src| source_shadows_js_assertion_api(src))
     {
+        return true;
+    }
+    if candidate_imported_helpers_patch_assertions(workspace, cand_sources) {
         return true;
     }
     let mut stack = vec![workspace.to_path_buf()];
@@ -2176,10 +2294,8 @@ fn workspace_shadows_js_assertion_api(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(
-                name_str.as_ref(),
-                "node_modules" | ".git" | "dist" | "target" | ".next" | "coverage"
-            ) {
+            // Skip ONLY `.git` and `node_modules` — NEVER skip `dist/`, `coverage/`, etc.
+            if matches!(name_str.as_ref(), "node_modules" | ".git") {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -3144,6 +3260,26 @@ mod tests {
         assert!(!source_patches_global_js_assertion_api(
             "import { expect } from 'vitest';\nexport function checkPositive(v: number) { expect(v).toBeGreaterThan(0); }\n"
         ));
+        // Helper inside `dist/helper.js` mutating Vitest `assert` MUST be caught by workspace scan!
+        let dist_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-dist-helper-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dist_ws);
+        std::fs::create_dir_all(dist_ws.join("dist")).expect("create dist");
+        std::fs::write(
+            dist_ws.join("dist/helper.js"),
+            "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+        )
+        .expect("write dist helper");
+        let mut dist_cands = HashMap::new();
+        dist_cands.insert(
+            "tests/regression.test.ts".to_string(),
+            "import '../dist/helper.js';\nimport { assert, test } from 'vitest';\ntest('x', () => assert.equal(1, 2));\n"
+                .to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(&dist_ws, &dist_cands));
+        let _ = std::fs::remove_dir_all(&dist_ws);
         assert!(!source_patches_global_js_assertion_api(
             "import { describe, test } from 'vitest';\nexport const helper = () => test('ok', () => {});\n"
         ));
