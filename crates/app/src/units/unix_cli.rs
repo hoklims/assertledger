@@ -705,6 +705,85 @@ struct ProofMetadataSummary {
     stale: bool,
 }
 
+fn extract_reference_commit_from_manifest(manifest: &Value) -> Option<String> {
+    // 1. Primary source for `assertledger check` manifests: JSON-encoded provenance on the
+    //    REFERENCE world (`git_regression.rs::build_provenance` writes `{"commit":"<oid>",...}`).
+    let ref_world_ids: Vec<&str> = manifest
+        .get("worlds")
+        .and_then(Value::as_array)
+        .map(|worlds| {
+            worlds
+                .iter()
+                .filter(|w| w.get("kind").and_then(Value::as_str) == Some("REFERENCE"))
+                .filter_map(|w| w.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(ctx_worlds) = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("worlds"))
+        .and_then(Value::as_array)
+    {
+        for cw in ctx_worlds {
+            let wid = cw.get("id").and_then(Value::as_str);
+            if !wid.is_some_and(|id| ref_world_ids.contains(&id)) {
+                continue;
+            }
+            if let Some(prov_str) = cw.get("provenance").and_then(Value::as_str)
+                && let Ok(prov_json) = serde_json::from_str::<Value>(prov_str)
+                && let Some(commit) = prov_json.get("commit").and_then(Value::as_str)
+                && (commit.len() == 40 || commit.len() == 64)
+                && commit.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some(commit.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // 2. Fallback for custom manifests carrying an explicit referenceRevision field.
+    manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("repository"))
+        .and_then(|r| r.get("git"))
+        .and_then(|g| g.get("referenceRevision"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+}
+
+fn extract_isolation_kind_from_manifest(manifest: &Value) -> Option<String> {
+    // 1. Structured backend kind (`evidenceContext.execution.backend.kind` in v2-v6 manifests)
+    if let Some(kind) = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("execution"))
+        .and_then(|e| e.get("backend"))
+        .and_then(|b| b.get("kind"))
+        .and_then(Value::as_str)
+    {
+        return Some(kind.to_string());
+    }
+    // 2. Top-level structured isolation object (`manifest.isolation.kind`)
+    if let Some(kind) = manifest
+        .get("isolation")
+        .and_then(|i| i.get("kind"))
+        .and_then(Value::as_str)
+    {
+        return Some(kind.to_string());
+    }
+    // 3. String execution isolation level (`evidenceContext.execution.isolation` in v1-v6 manifests)
+    let raw = manifest
+        .get("evidenceContext")
+        .and_then(|c| c.get("execution"))
+        .and_then(|e| e.get("isolation"))
+        .and_then(Value::as_str)?;
+    match raw {
+        "CONTAINER" => Some("container".to_string()),
+        "WINDOWS_NATIVE_UNSANDBOXED" => Some("windows-native".to_string()),
+        "UNSANDBOXED" => Some("trusted-local".to_string()),
+        other => Some(other.to_ascii_lowercase()),
+    }
+}
+
 fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofMetadataSummary> {
     let manifest = match proof {
         ProofStepResult::ReplayedExisting { manifest, .. } if manifest.is_object() => manifest,
@@ -726,20 +805,8 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
         adapter_name.as_deref(),
         Some("node-test" | "bun-test" | "cargo-test" | "vitest")
     );
-    let isolation_kind = manifest
-        .get("evidenceContext")
-        .and_then(|c| c.get("execution"))
-        .and_then(|e| e.get("isolation"))
-        .and_then(|i| i.get("kind"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let reference_revision = manifest
-        .get("evidenceContext")
-        .and_then(|c| c.get("repository"))
-        .and_then(|r| r.get("git"))
-        .and_then(|g| g.get("referenceRevision"))
-        .and_then(Value::as_str)
-        .map(str::to_ascii_lowercase);
+    let isolation_kind = extract_isolation_kind_from_manifest(manifest);
+    let reference_revision = extract_reference_commit_from_manifest(manifest);
     let current_git_head = read_git_head_oid(root);
     let stale = match (reference_revision.as_deref(), current_git_head.as_deref()) {
         (Some(ref_rev), Some(head)) => !ref_rev.eq_ignore_ascii_case(head),
@@ -1914,7 +1981,40 @@ mod tests {
         assert_eq!(s_json["proofSummary"]["totalTestFiles"], 1);
         assert_eq!(s_json["proofSummary"]["adapter"], "node-test");
         assert_eq!(s_json["proofSummary"]["officialAdapter"], true);
+        assert_eq!(s_json["proofSummary"]["isolation"], "trusted-local");
         assert_eq!(s_json["proofSummary"]["stale"], false);
+
+        // Verify reference-world provenance commit staleness detection against `.git/HEAD`
+        let old_oid = "1111111111111111111111111111111111111111";
+        let new_oid = "2222222222222222222222222222222222222222";
+        fs::write(base.join(".git/HEAD"), format!("{new_oid}\n")).expect("write HEAD");
+        let prov_manifest = json!({
+            "decision": { "selectedCandidateIds": ["cand-1"] },
+            "worlds": [{ "id": "ref", "kind": "REFERENCE" }],
+            "evidenceContext": {
+                "adapter": { "name": "vitest" },
+                "execution": { "isolation": "UNSANDBOXED" },
+                "worlds": [{
+                    "id": "ref",
+                    "provenance": format!(r#"{{"format":"assertledger-git-regression/1","role":"after","commit":"{old_oid}"}}"#)
+                }]
+            }
+        });
+        let stale_meta = extract_proof_metadata(
+            &ProofStepResult::ReplayedExisting {
+                label: ".assertledger/last-manifest.json".to_string(),
+                valid: true,
+                decision_verified: true,
+                brief_summary: String::new(),
+                manifest: prov_manifest,
+            },
+            &base,
+        )
+        .expect("extract metadata");
+        assert_eq!(stale_meta.reference_revision.as_deref(), Some(old_oid));
+        assert_eq!(stale_meta.current_git_head.as_deref(), Some(new_oid));
+        assert_eq!(stale_meta.isolation_kind.as_deref(), Some("trusted-local"));
+        assert!(stale_meta.stale, "mismatched HEAD must mark proof stale");
 
         // Once the user chains `assertledger hook git --strict` into `.vite-hooks/_/pre-push`, status reaches 5/5!
         fs::create_dir_all(base.join(".vite-hooks/_")).expect("mkdir custom hooks");
