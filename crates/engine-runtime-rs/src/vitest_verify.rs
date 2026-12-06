@@ -736,6 +736,8 @@ fn source_site_is_js_assertion_call(source: &str, line: usize, column: usize) ->
 enum JsTok {
     Ident(String),
     Str(String),
+    /// String literal containing at least one backslash escape (e.g. `'node:\u0061ssert/strict'`).
+    EscapedStr,
     Punct(char),
     /// Any `\` outside strings/comments/template-text (e.g. Unicode identifier escape `\u0061ssert`).
     EscapedIdent,
@@ -828,8 +830,10 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
             let quote = c;
             i += 1;
             let mut val = String::new();
+            let mut has_escape = false;
             while i < len {
                 if chars[i] == '\\' && i + 1 < len {
+                    has_escape = true;
                     val.push(chars[i + 1]);
                     i += 2;
                     continue;
@@ -841,7 +845,11 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
                 val.push(chars[i]);
                 i += 1;
             }
-            tokens.push(JsTok::Str(val));
+            if has_escape {
+                tokens.push(JsTok::EscapedStr);
+            } else {
+                tokens.push(JsTok::Str(val));
+            }
             continue;
         }
         if c == '`' {
@@ -1399,7 +1407,26 @@ const ALLOWED_VITEST_NON_ASSERTION_EXPORTS: &[&str] = &[
 ];
 
 fn is_dangerous_js_loader_module(spec: &str) -> bool {
-    matches!(spec, "node:module" | "module" | "node:vm" | "vm")
+    let base = spec.split(['?', '#']).next().unwrap_or(spec);
+    matches!(base, "node:module" | "module" | "node:vm" | "vm")
+        || base.starts_with("node:module/")
+        || base.starts_with("node:vm/")
+}
+
+fn is_assertion_module_subpath_or_query(spec: &str) -> bool {
+    let base = spec.split(['?', '#']).next().unwrap_or(spec);
+    if TRUSTED_JS_ASSERTION_MODULES.contains(&spec) {
+        return false;
+    }
+    TRUSTED_JS_ASSERTION_MODULES.contains(&base)
+        || base.starts_with("node:assert/")
+        || base.starts_with("assert/")
+        || base.starts_with("vitest/")
+        || base.starts_with("@vitest/")
+        || base.starts_with("chai/")
+        || base.contains("/node_modules/vitest")
+        || base.contains("/node_modules/chai")
+        || base.contains("/node_modules/@vitest")
 }
 
 /// Validates that an assertion or loader reference at `start_idx` is a genuine direct call
@@ -1438,6 +1465,7 @@ fn assertion_call_chain_is_valid(tokens: &[JsTok], start_idx: usize) -> bool {
             };
             tok_is_punct(tokens.get(cur + 2), ')')
                 && !TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                && !is_assertion_module_subpath_or_query(spec)
                 && !is_dangerous_js_loader_module(spec)
         }
         "expect" => {
@@ -1593,20 +1621,48 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         ) {
             return true;
         }
-        // Reject `eval`, bare or constructed `Function`, `AsyncFunction`, `with(...)`,
-        // dynamic `import(...)`, and `process[...]` in candidate files.
+        // Reject `eval`, `Function`, `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`
+        // UNCONDITIONALLY (bare, constructed, or qualified such as `globalThis.Function(...)`),
+        // plus `with(...)`, dynamic `import(...)`, and `process[...]` in candidate files.
         if matches!(
             tokens.get(i),
-            Some(JsTok::Ident(s))
-                if matches!(s.as_str(), "eval" | "Function" | "AsyncFunction")
-        ) && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-        {
+            Some(JsTok::Ident(s) | JsTok::Str(s))
+                if matches!(
+                    s.as_str(),
+                    "eval"
+                        | "Function"
+                        | "AsyncFunction"
+                        | "GeneratorFunction"
+                        | "AsyncGeneratorFunction"
+                )
+        ) {
             return true;
         }
         if (tok_is_ident(tokens.get(i), "with") || tok_is_ident(tokens.get(i), "import"))
             && tok_is_punct(tokens.get(i + 1), '(')
         {
             return true;
+        }
+        // Reject `export ... from "<escaped|assertion|loader>"` re-exports in candidates
+        if tok_is_ident(tokens.get(i), "export") {
+            let mut j = i + 1;
+            while j < len && !tok_is_punct(tokens.get(j), ';') {
+                if tok_is_ident(tokens.get(j), "from") {
+                    match tokens.get(j + 1) {
+                        Some(JsTok::EscapedStr) => return true,
+                        Some(JsTok::Str(s))
+                            if TRUSTED_JS_ASSERTION_MODULES.contains(&s.as_str())
+                                || is_assertion_module_subpath_or_query(s)
+                                || is_dangerous_js_loader_module(s) =>
+                        {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                j += 1;
+            }
         }
         if tok_is_ident(tokens.get(i), "process")
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
@@ -1688,7 +1744,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
             let mut from_idx = None;
             while j < len && !tok_is_punct(tokens.get(j), ';') {
                 if tok_is_ident(tokens.get(j), "from")
-                    && matches!(tokens.get(j + 1), Some(JsTok::Str(_)))
+                    && matches!(tokens.get(j + 1), Some(JsTok::Str(_) | JsTok::EscapedStr))
                 {
                     from_idx = Some(j);
                     break;
@@ -1696,11 +1752,16 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                 j += 1;
             }
             if let Some(fidx) = from_idx {
+                // Reject any backslash-escaped module specifier (e.g. `'node:\u0061ssert/strict'`)
+                if matches!(tokens.get(fidx + 1), Some(JsTok::EscapedStr)) {
+                    return true;
+                }
                 let spec = match tokens.get(fidx + 1) {
                     Some(JsTok::Str(s)) => s.as_str(),
                     _ => "",
                 };
-                if is_dangerous_js_loader_module(spec) {
+                if is_dangerous_js_loader_module(spec) || is_assertion_module_subpath_or_query(spec)
+                {
                     return true;
                 }
                 let is_trusted_mod = TRUSTED_JS_ASSERTION_MODULES.contains(&spec);
@@ -2747,6 +2808,18 @@ mod tests {
         ));
         assert!(source_shadows_js_assertion_api(
             "Function('return import(\"node:assert/strict\")')();"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "globalThis.Function('return import(\"node:assert/strict\")')();"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import other from 'node:\\u0061ssert/strict'; other.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import other from 'node:assert/strict?v=1'; other.equal = TypeError;"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import other from 'vitest/dist/index.js';"
         ));
         assert!(source_shadows_js_assertion_api(
             "(() => {}).constructor('return this')();"
