@@ -963,10 +963,22 @@ fn detect_frameworks_from_manifest(
             {
                 return false;
             }
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
             trimmed.contains("org.junit")
                 || trimmed.contains("junit:junit")
+                || trimmed.contains("junit-jupiter")
+                || trimmed.contains("junit-vintage")
+                || trimmed.contains("junit-platform")
                 || trimmed.contains("<artifactid>junit")
                 || trimmed.contains("usejunit")
+                || compact.contains("group:'junit'")
+                || compact.contains("group:\"junit\"")
+                || compact.contains("group='junit'")
+                || compact.contains("group=\"junit\"")
+                || compact.contains("name:'junit'")
+                || compact.contains("name:\"junit\"")
+                || compact.contains("name='junit'")
+                || compact.contains("name=\"junit\"")
         });
         if has_junit_dep {
             frameworks.insert("junit".to_string());
@@ -1823,6 +1835,23 @@ mod tests {
             !report.detected_test_frameworks.iter().any(|f| f == "junit"),
             "commented junit must not trigger false positive: {:?}",
             report.detected_test_frameworks
+        );
+
+        // Gradle map-style JUnit dependency MUST still be detected
+        fs::write(
+            dir.join("build.gradle"),
+            "dependencies {\n    testImplementation group: 'junit', name: 'junit', version: '4.13.2'\n}\n",
+        )
+        .expect("write gradle junit");
+        let report_junit =
+            inspect_repository_universal(&dir, &RepositoryScanOptions::default()).expect("scan 2");
+        assert!(
+            report_junit
+                .detected_test_frameworks
+                .iter()
+                .any(|f| f == "junit"),
+            "expected Gradle map-style junit in {:?}",
+            report_junit.detected_test_frameworks
         );
 
         let _ = fs::remove_dir_all(&dir);

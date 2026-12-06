@@ -359,4 +359,59 @@ mod tests {
         assert!(!is_supported_bun_version(""));
         assert!(!is_supported_bun_version("invalid"));
     }
+
+    #[tokio::test]
+    async fn collect_bun_native_runs_embedded_driver_against_installed_bun() {
+        // Verify the embedded driver.mjs revision check matches bun_native.rs whenever `bun` is available.
+        let probe = std::process::Command::new("bun").arg("--version").output();
+        let Ok(out) = probe else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-bun-native-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        std::fs::write(
+            dir.join("tests/sample.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('ok', () => { expect(1).toBe(1); });\n",
+        )
+        .expect("write test");
+
+        let mut env = indexmap::IndexMap::new();
+        for key in [
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SystemRoot",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+        ] {
+            if let Ok(v) = std::env::var(key) {
+                env.insert(key.to_string(), v);
+            }
+        }
+        let res = collect_bun_native(BunNativeInput {
+            executable: "bun".to_string(),
+            cwd: dir.to_string_lossy().into_owned(),
+            files: vec!["tests/sample.test.ts".to_string()],
+            environment: env,
+            timeout_ms: 15_000,
+            maximum_output_bytes: 64 * 1024,
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            res.state, "COMPLETED",
+            "expected COMPLETED from embedded driver.mjs on installed Bun, got: {res:?}"
+        );
+        assert_eq!(res.facts.test_outcome, "PASS");
+        assert_eq!(res.facts.tests_discovered, 1);
+    }
 }

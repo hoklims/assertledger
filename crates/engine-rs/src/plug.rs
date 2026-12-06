@@ -430,24 +430,32 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
         ..PlugGateDetails::default()
     };
 
-    let Ok(Some(lock)) = read_existing_lock(root) else {
-        return details;
+    let lock_gate = read_existing_lock(root)
+        .ok()
+        .flatten()
+        .is_some_and(|lock| lock.gate);
+
+    let ai_gate_active = if let Ok(Some(lock)) = read_existing_lock(root)
+        && lock.gate
+    {
+        lock.entries.iter().any(|entry| {
+            if entry.path == GIT_HOOK_REL_PATH {
+                return false;
+            }
+            let Some(marker) = blocking_hook_strict_marker(&entry.path) else {
+                return false;
+            };
+            read_text_no_symlink(&root.join(&entry.path), MAX_GIT_META_BYTES)
+                .is_some_and(|content| content.contains(marker))
+        })
+    } else {
+        false
     };
-    if !lock.gate {
-        return details;
-    }
 
-    let ai_gate_active = lock.entries.iter().any(|entry| {
-        if entry.path == GIT_HOOK_REL_PATH {
-            return false;
-        }
-        let Some(marker) = blocking_hook_strict_marker(&entry.path) else {
-            return false;
-        };
-        read_text_no_symlink(&root.join(&entry.path), MAX_GIT_META_BYTES)
-            .is_some_and(|content| content.contains(marker))
-    });
-
+    // Inspect the effective Git pre-push hook independently of `lock.gate`: in repos with a
+    // custom `core.hooksPath`, a Git worktree, or a user-owned pre-push hook (without Claude/Cursor
+    // hooks), AssertLedger does not manage `.git/hooks/pre-push` so `lock.gate` may be `false`,
+    // yet the user can still activate the Git gate externally by chaining `assertledger hook git --strict`.
     let git_gate_active = if let Some(ref info) = git_info {
         if let Some(ref hp) = custom_git_hooks_path {
             let hooks_dir = normalize_lexical_path(root, hp);
@@ -460,9 +468,11 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
                     false
                 }
                 StrictGitHookState::MissingOrUnchained => {
-                    details.gate_warning = Some(format!(
-                        "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
-                    ));
+                    if lock_gate {
+                        details.gate_warning = Some(format!(
+                            "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                        ));
+                    }
                     false
                 }
             }
@@ -477,10 +487,12 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
                     false
                 }
                 StrictGitHookState::MissingOrUnchained => {
-                    details.gate_warning = Some(
-                        "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
-                            .to_string(),
-                    );
+                    if lock_gate {
+                        details.gate_warning = Some(
+                            "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
+                                .to_string(),
+                        );
+                    }
                     false
                 }
             }
@@ -495,10 +507,12 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
                     false
                 }
                 StrictGitHookState::MissingOrUnchained => {
-                    details.gate_warning = Some(
-                        "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
-                            .to_string(),
-                    );
+                    if lock_gate {
+                        details.gate_warning = Some(
+                            "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
+                                .to_string(),
+                        );
+                    }
                     false
                 }
             }

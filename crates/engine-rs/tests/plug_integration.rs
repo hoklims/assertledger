@@ -569,4 +569,30 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
     assert!(details.git_repo_detected);
     assert!(details.git_worktree);
     assert!(!details.git_gate_active);
+
+    // Git-only repo (no Claude/Cursor hooks) with custom core.hooksPath: `plug --write --gate`
+    // writes lock.gate=false, yet chaining an executable strict pre-push hook externally MUST be
+    // detected as an active Git gate.
+    let ext_git = TempRepo::new("plug-external-custom-hooks-path");
+    fs::create_dir_all(ext_git.path().join(".git/hooks")).expect("mkdir .git/hooks");
+    fs::write(
+        ext_git.path().join(".git/config"),
+        "[core]\n\thooksPath = .githooks\n",
+    )
+    .expect("write config");
+    let _ = plug_repository_with_gate(ext_git.path(), HarnessSelection::Auto, true, true)
+        .expect("plug external git");
+    assert!(!read_plug_gate_details(ext_git.path()).git_gate_active);
+    fs::create_dir_all(ext_git.path().join(".githooks")).expect("mkdir .githooks");
+    let ext_hook = ext_git.path().join(".githooks/pre-push");
+    fs::write(&ext_hook, "#!/bin/sh\nassertledger hook git --strict\n").expect("write hook");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ext_hook, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+    let ext_details = read_plug_gate_details(ext_git.path());
+    assert!(ext_details.git_gate_active);
+    assert!(ext_details.full_gate_active);
+    assert!(ext_details.effective_gate_active);
 }
