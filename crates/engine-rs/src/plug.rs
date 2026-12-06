@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -177,16 +177,297 @@ fn has_active_blocking_hook_on_disk<'a>(
     })
 }
 
+const MAX_GIT_META_BYTES: u64 = 256 * 1024;
+const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct GitDirInfo {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub is_worktree: bool,
+}
+
+fn read_text_no_symlink(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > max_bytes
+    {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn normalize_lexical_path(base: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves `.git` both for standard repositories (`.git/` directory) and Git worktrees
+/// (`.git` file containing `gitdir: ...`), strictly refusing symlinks/reparse points.
+pub fn resolve_git_dirs(root: &Path) -> Option<GitDirInfo> {
+    let dot_git = root.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if crate::scan::is_symlink_or_reparse_dir(&meta) {
+        return None;
+    }
+    if meta.file_type().is_dir() {
+        return Some(GitDirInfo {
+            git_dir: dot_git.clone(),
+            common_dir: dot_git,
+            is_worktree: false,
+        });
+    }
+    if meta.file_type().is_file() {
+        let content = read_text_no_symlink(&dot_git, 4096)?;
+        let line = content.lines().next()?.trim();
+        let raw_gitdir = line
+            .strip_prefix("gitdir:")
+            .or_else(|| line.strip_prefix("GITDIR:"))?
+            .trim();
+        if raw_gitdir.is_empty() {
+            return None;
+        }
+        let git_dir = normalize_lexical_path(root, raw_gitdir);
+        let gd_meta = fs::symlink_metadata(&git_dir).ok()?;
+        if crate::scan::is_symlink_or_reparse_dir(&gd_meta) || !gd_meta.file_type().is_dir() {
+            return None;
+        }
+        let common_dir =
+            if let Some(common_raw) = read_text_no_symlink(&git_dir.join("commondir"), 4096) {
+                let trimmed = common_raw.lines().next().unwrap_or("").trim();
+                if trimmed.is_empty() {
+                    git_dir.clone()
+                } else {
+                    normalize_lexical_path(&git_dir, trimmed)
+                }
+            } else {
+                git_dir.clone()
+            };
+        return Some(GitDirInfo {
+            git_dir,
+            common_dir,
+            is_worktree: true,
+        });
+    }
+    None
+}
+
+fn parse_core_hooks_path_from_config(text: &str) -> Option<String> {
+    let mut in_core = false;
+    let mut found: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = line[1..line.len() - 1].trim();
+            in_core = section.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("hookspath")
+        {
+            let trimmed = val.trim();
+            let cleaned =
+                if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    inner.trim()
+                } else {
+                    trimmed.split(['#', ';']).next().unwrap_or("").trim()
+                };
+            if !cleaned.is_empty() {
+                found = Some(cleaned.to_string());
+            }
+        }
+    }
+    found
+}
+
+/// Reads `[core] hooksPath` from Git's worktree or common config in pure Rust (no shell).
+pub fn read_git_core_hooks_path(info: &GitDirInfo) -> Option<String> {
+    if let Some(wt_cfg) =
+        read_text_no_symlink(&info.git_dir.join("config.worktree"), MAX_GIT_META_BYTES)
+        && let Some(hp) = parse_core_hooks_path_from_config(&wt_cfg)
+    {
+        return Some(hp);
+    }
+    let cfg = read_text_no_symlink(&info.common_dir.join("config"), MAX_GIT_META_BYTES)?;
+    parse_core_hooks_path_from_config(&cfg)
+}
+
+fn is_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Resolves the current Git `HEAD` commit OID in pure Rust (supports standard repos, worktrees,
+/// detached HEAD, loose refs, and `packed-refs`).
+pub fn read_git_head_oid(root: &Path) -> Option<String> {
+    let info = resolve_git_dirs(root)?;
+    let head_raw = read_text_no_symlink(&info.git_dir.join("HEAD"), 4096)?;
+    let line = head_raw.lines().next()?.trim();
+    if let Some(ref_name) = line.strip_prefix("ref:").map(str::trim) {
+        if ref_name.is_empty()
+            || ref_name.starts_with('/')
+            || ref_name.contains('\\')
+            || ref_name
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        for base in [&info.git_dir, &info.common_dir] {
+            if let Some(ref_text) = read_text_no_symlink(&base.join(ref_name), 4096) {
+                let oid = ref_text.lines().next().unwrap_or("").trim();
+                if is_hex_oid(oid) {
+                    return Some(oid.to_ascii_lowercase());
+                }
+            }
+        }
+        if let Some(packed) =
+            read_text_no_symlink(&info.common_dir.join("packed-refs"), MAX_PACKED_REFS_BYTES)
+        {
+            for pline in packed.lines() {
+                let trimmed = pline.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                if let (Some(oid), Some(name)) = (parts.next(), parts.next())
+                    && name == ref_name
+                    && is_hex_oid(oid)
+                {
+                    return Some(oid.to_ascii_lowercase());
+                }
+            }
+        }
+        None
+    } else if is_hex_oid(line) {
+        Some(line.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlugGateDetails {
+    /// True when `.assertledger/plug.lock.json` enables `--gate` and at least one blocking hook is active.
+    pub effective_gate_active: bool,
+    /// True when the full expected protection gate is active (in a Git repo, requires active Git pre-push gate).
+    pub full_gate_active: bool,
+    pub git_repo_detected: bool,
+    pub git_worktree: bool,
+    pub git_gate_active: bool,
+    pub ai_gate_active: bool,
+    pub custom_git_hooks_path: Option<String>,
+    pub gate_warning: Option<String>,
+}
+
+fn file_contains_strict_git_hook(path: &Path) -> bool {
+    read_text_no_symlink(path, MAX_GIT_META_BYTES)
+        .is_some_and(|content| content.contains("assertledger hook git --strict"))
+}
+
+/// Inspects the real blocking gate state on disk, including Git worktrees and custom `core.hooksPath`.
+pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
+    let git_info = resolve_git_dirs(root);
+    let git_repo_detected = git_info.is_some();
+    let git_worktree = git_info.as_ref().is_some_and(|g| g.is_worktree);
+    let custom_git_hooks_path = git_info.as_ref().and_then(read_git_core_hooks_path);
+
+    let mut details = PlugGateDetails {
+        git_repo_detected,
+        git_worktree,
+        custom_git_hooks_path: custom_git_hooks_path.clone(),
+        ..PlugGateDetails::default()
+    };
+
+    let Ok(Some(lock)) = read_existing_lock(root) else {
+        return details;
+    };
+    if !lock.gate {
+        return details;
+    }
+
+    let ai_gate_active = lock.entries.iter().any(|entry| {
+        if entry.path == GIT_HOOK_REL_PATH {
+            return false;
+        }
+        let Some(marker) = blocking_hook_strict_marker(&entry.path) else {
+            return false;
+        };
+        read_text_no_symlink(&root.join(&entry.path), MAX_GIT_META_BYTES)
+            .is_some_and(|content| content.contains(marker))
+    });
+
+    let git_gate_active = if let Some(ref info) = git_info {
+        if let Some(ref hp) = custom_git_hooks_path {
+            let hooks_dir = normalize_lexical_path(root, hp);
+            let active = file_contains_strict_git_hook(&hooks_dir.join("pre-push"));
+            if !active {
+                details.gate_warning = Some(format!(
+                    "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                ));
+            }
+            active
+        } else if info.is_worktree {
+            let active =
+                file_contains_strict_git_hook(&info.common_dir.join("hooks").join("pre-push"));
+            if !active {
+                details.gate_warning = Some(
+                    "Git worktree detected: add 'assertledger hook git --strict' to the main repository's .git/hooks/pre-push to activate Git push gating"
+                        .to_string(),
+                );
+            }
+            active
+        } else {
+            let active = file_contains_strict_git_hook(&root.join(GIT_HOOK_REL_PATH));
+            if !active {
+                details.gate_warning = Some(
+                    "Git pre-push hook does not invoke 'assertledger hook git --strict' (custom hook preserved or missing)"
+                        .to_string(),
+                );
+            }
+            active
+        }
+    } else {
+        false
+    };
+
+    details.ai_gate_active = ai_gate_active;
+    details.git_gate_active = git_gate_active;
+    details.effective_gate_active = git_gate_active || ai_gate_active;
+    details.full_gate_active = if git_repo_detected {
+        git_gate_active
+    } else {
+        ai_gate_active
+    };
+    details
+}
+
 /// Returns `true` when `.assertledger/plug.lock.json` records `gate: true` AND at least one
 /// tracked blocking hook file on disk is actually configured in `--strict` mode.
 pub fn read_plug_gate_status(root: &Path) -> bool {
-    let Ok(Some(lock)) = read_existing_lock(root) else {
-        return false;
-    };
-    if !lock.gate {
-        return false;
-    }
-    has_active_blocking_hook_on_disk(root, lock.entries.iter().map(|entry| entry.path.as_str()))
+    read_plug_gate_details(root).effective_gate_active
 }
 
 /// Auto-detects present AI harnesses and Git in `root`.
@@ -204,10 +485,13 @@ pub fn detect_harnesses(root: &Path) -> Vec<Harness> {
     if root.join(".vscode").exists() {
         detected.push(Harness::Vscode);
     }
-    if root.join(".gemini").exists() || root.join(".antigravity").exists() {
+    if root.join(".gemini").exists()
+        || root.join(".antigravity").exists()
+        || root.join(".agent").exists()
+    {
         detected.push(Harness::Antigravity);
     }
-    if root.join(".git").is_dir() {
+    if resolve_git_dirs(root).is_some() {
         detected.push(Harness::Git);
     }
     detected
@@ -230,7 +514,7 @@ Guide the user cleanly to a **5/5 AssertLedger Label** with minimal friction:
 2. **Produce ONE fast, real cryptographic proof** (when `proofVerified` is `false`)
    - Stay **strictly surgical**: target **ONE** fast, concrete regression fix or unit test.
    - **DO NOT** run slow monorepo-wide CI/lint gates or rewrite intentionally skipped legacy tests.
-   - If an eligible recent Git fix exists, run `assertledger check` and copy `.assertledger/check-evidence/manifest.json` to `.assertledger/last-manifest.json`; otherwise build a minimal targeted `assertledger verify` campaign and save the JSON manifest to `.assertledger/last-manifest.json`.
+   - If an eligible recent Git fix exists, run `assertledger check` and copy `.assertledger/check-evidence/manifest.json` to `.assertledger/last-manifest.json`; otherwise build a minimal targeted `assertledger verify` campaign and save the JSON manifest with `--out .assertledger/last-manifest.json`.
    - Verify the manifest offline with `assertledger replay .assertledger/last-manifest.json --brief`.
    - Present the 3-world result clearly (fixed code passes, real bug caught by assertion, neutral change stays green).
 
@@ -1200,45 +1484,80 @@ fn plug_repository_internal(
         planned.push(plan_claude_settings_merge(root, gate, &prev_lock_map)?);
     }
 
-    // 6. Git pre-push hook (only when `.git` directory exists; advisory by default).
-    // When `preserve_existing_git_hook` is true, a pre-existing user-owned `.git/hooks/pre-push`
-    // (e.g. husky, pre-commit, prek, lefthook) is preserved untouched via `SKIP_EXISTING` so it
-    // does not block plugging AI assistants; explicit `--harness git` still reports `CONFLICT`.
+    // 6. Git pre-push hook (handles standard `.git/` directories, Git worktrees, and custom `core.hooksPath`).
+    // When `core.hooksPath` is set (e.g. Husky / `.vite-hooks/_`) or the repo is a Git worktree,
+    // never write a dead `.git/hooks/pre-push` that Git would ignore; emit an explicit notice instead.
     if harness_set.contains(&Harness::Git) {
-        if root.join(".git").is_dir() {
-            let planned_git = plan_managed_text_file(
-                root,
-                GIT_HOOK_REL_PATH,
-                "git-pre-push-hook",
-                GIT_HOOK_MARKER,
-                &git_pre_push_hook_content(gate),
-                true,
-                &prev_lock_map,
-            )?;
-            let planned_git = match planned_git {
-                PlannedWrite::Conflict {
-                    rel_path,
-                    kind,
-                    detail,
-                } if preserve_existing_git_hook
-                    && detail == "existing user-owned file without AssertLedger marker" =>
-                {
-                    let chain_cmd = if gate {
-                        "assertledger hook git --strict"
-                    } else {
-                        "assertledger hook git"
-                    };
-                    PlannedWrite::SkipExisting {
+        let chain_cmd = if gate {
+            "assertledger hook git --strict"
+        } else {
+            "assertledger hook git"
+        };
+        if let Some(git_info) = resolve_git_dirs(root) {
+            if let Some(custom_hp) = read_git_core_hooks_path(&git_info) {
+                let detail = format!(
+                    "custom Git core.hooksPath detected ('{custom_hp}'); .git/hooks/pre-push would be ignored — chain '{chain_cmd}' in {custom_hp}/pre-push"
+                );
+                if preserve_existing_git_hook {
+                    planned.push(PlannedWrite::SkipExisting {
+                        rel_path: GIT_HOOK_REL_PATH.to_string(),
+                        kind: "git-pre-push-hook".to_string(),
+                        detail,
+                    });
+                } else {
+                    planned.push(PlannedWrite::Conflict {
+                        rel_path: GIT_HOOK_REL_PATH.to_string(),
+                        kind: "git-pre-push-hook".to_string(),
+                        detail,
+                    });
+                }
+            } else if git_info.is_worktree {
+                let detail = format!(
+                    "Git worktree detected (.git is a file); configure '{chain_cmd}' in the main repository's .git/hooks/pre-push"
+                );
+                if preserve_existing_git_hook {
+                    planned.push(PlannedWrite::SkipExisting {
+                        rel_path: GIT_HOOK_REL_PATH.to_string(),
+                        kind: "git-pre-push-hook".to_string(),
+                        detail,
+                    });
+                } else {
+                    planned.push(PlannedWrite::Conflict {
+                        rel_path: GIT_HOOK_REL_PATH.to_string(),
+                        kind: "git-pre-push-hook".to_string(),
+                        detail,
+                    });
+                }
+            } else {
+                let planned_git = plan_managed_text_file(
+                    root,
+                    GIT_HOOK_REL_PATH,
+                    "git-pre-push-hook",
+                    GIT_HOOK_MARKER,
+                    &git_pre_push_hook_content(gate),
+                    true,
+                    &prev_lock_map,
+                )?;
+                let planned_git = match planned_git {
+                    PlannedWrite::Conflict {
                         rel_path,
                         kind,
-                        detail: format!(
-                            "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
-                        ),
+                        detail,
+                    } if preserve_existing_git_hook
+                        && detail == "existing user-owned file without AssertLedger marker" =>
+                    {
+                        PlannedWrite::SkipExisting {
+                            rel_path,
+                            kind,
+                            detail: format!(
+                                "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
+                            ),
+                        }
                     }
-                }
-                other => other,
-            };
-            planned.push(planned_git);
+                    other => other,
+                };
+                planned.push(planned_git);
+            }
         } else if require_git_dir {
             planned.push(PlannedWrite::Conflict {
                 rel_path: GIT_HOOK_REL_PATH.to_string(),

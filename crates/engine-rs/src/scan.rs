@@ -33,7 +33,9 @@ pub const DEFAULT_MAX_FILES: usize = 100_000;
 /// Default per-file read ceiling (256 KiB) when inspecting manifests or test headers.
 pub const DEFAULT_MAX_INSPECT_BYTES: u64 = 256 * 1024;
 /// Maximum number of source/test code files whose content headers are sampled for framework clues.
-const MAX_CONTENT_SAMPLE_FILES: usize = 400;
+const MAX_CONTENT_SAMPLE_FILES: usize = 800;
+/// Maximum sampled code files per extension so a large TS/JS monorepo never starves `.py`/`.rs`/`.go`.
+const MAX_CONTENT_SAMPLE_PER_EXT: usize = 120;
 /// Maximum number of test files scanned for read-only static test-hygiene findings.
 const MAX_HYGIENE_TEST_FILES: usize = 2_000;
 /// Per-file read ceiling (64 KiB) for static test-hygiene inspection.
@@ -179,7 +181,7 @@ pub(crate) fn is_windows_reparse_point(_meta: &Metadata) -> bool {
 
 /// Returns `true` when `meta` represents a symlink OR (on Windows) an NTFS directory junction /
 /// mount-point reparse point that must never be descended into.
-pub(crate) fn is_symlink_or_reparse_dir(meta: &Metadata) -> bool {
+pub fn is_symlink_or_reparse_dir(meta: &Metadata) -> bool {
     let ft = meta.file_type();
     if ft.is_symlink() {
         return true;
@@ -952,8 +954,21 @@ fn detect_frameworks_from_manifest(
         return;
     }
     if base == "pom.xml" || base == "build.gradle" || base == "build.gradle.kts" {
-        let low = text.to_ascii_lowercase();
-        if low.contains("junit") {
+        let has_junit_dep = text.lines().any(|raw| {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty()
+                || trimmed.starts_with("//")
+                || trimmed.starts_with('*')
+                || trimmed.starts_with("<!--")
+            {
+                return false;
+            }
+            trimmed.contains("org.junit")
+                || trimmed.contains("junit:junit")
+                || trimmed.contains("<artifactid>junit")
+                || trimmed.contains("usejunit")
+        });
+        if has_junit_dep {
             frameworks.insert("junit".to_string());
         }
         return;
@@ -1210,6 +1225,7 @@ pub fn inspect_repository_universal(
     let mut source_file_count = 0usize;
     let mut test_file_count = 0usize;
     let mut sampled_code_files = 0usize;
+    let mut sampled_by_ext: BTreeMap<String, usize> = BTreeMap::new();
     let mut inline_rust_test_files = 0usize;
     let mut test_hygiene = TestHygieneSummary::default();
     let mut hygiene_bytes_read = 0usize;
@@ -1241,17 +1257,24 @@ pub fn inspect_repository_universal(
         }
 
         let lower = rel.to_ascii_lowercase();
+        let file_ext = Path::new(&lower)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
         let is_samplable_code = matches!(
-            Path::new(&lower).extension().and_then(|e| e.to_str()),
-            Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "py" | "rs" | "go")
+            file_ext,
+            "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "py" | "rs" | "go"
         );
         if is_test && is_samplable_code {
-            let need_framework_sample = sampled_code_files < MAX_CONTENT_SAMPLE_FILES;
+            let ext_count = sampled_by_ext.get(file_ext).copied().unwrap_or(0);
+            let need_framework_sample = sampled_code_files < MAX_CONTENT_SAMPLE_FILES
+                && ext_count < MAX_CONTENT_SAMPLE_PER_EXT;
             let can_hygiene_scan = test_hygiene.scanned_test_files < MAX_HYGIENE_TEST_FILES
                 && hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
             if need_framework_sample || can_hygiene_scan {
                 if need_framework_sample {
                     sampled_code_files += 1;
+                    *sampled_by_ext.entry(file_ext.to_string()).or_insert(0) += 1;
                 }
                 let sample_cap = options.max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
                 match read_bounded_utf8_text_with_truncation(&root.join(rel), sample_cap) {
@@ -1745,6 +1768,62 @@ mod tests {
         assert_eq!(report.test_hygiene.skipped_tests, 1);
         assert_eq!(report.test_hygiene.trivial_assertions, 1);
         assert_eq!(report.test_hygiene.empty_test_files, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn universal_scan_detects_nested_pytest_in_large_ts_monorepo_and_avoids_junit_false_positive() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-monorepo-pytest-junit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("packages/app/__tests__")).expect("mkdir ts tests");
+        fs::create_dir_all(dir.join("tools/checks")).expect("mkdir py tests");
+        // Create 160 TS tests before `tools/` alphabetically to verify per-extension sampling
+        for idx in 0..160 {
+            fs::write(
+                dir.join(format!("packages/app/__tests__/case_{idx:03}.test.ts")),
+                "import { describe, it, expect } from 'vitest';\ndescribe('x', () => { it('ok', () => expect(1).toBe(1)); });\n",
+            )
+            .expect("write ts test");
+        }
+        fs::write(
+            dir.join("tools/checks/test_pipeline.py"),
+            "import pytest\n\ndef test_ok():\n    assert 1 + 1 == 2\n",
+        )
+        .expect("write py test");
+        // Gradle file with only a commented mention of junit must NOT trigger junit detection
+        fs::write(
+            dir.join("build.gradle"),
+            "// placeholder comment mentioning junit reporter\nplugins { id 'base' }\n",
+        )
+        .expect("write build.gradle");
+
+        let report =
+            inspect_repository_universal(&dir, &RepositoryScanOptions::default()).expect("scan");
+        assert!(
+            report
+                .detected_test_frameworks
+                .iter()
+                .any(|f| f == "vitest"),
+            "expected vitest in {:?}",
+            report.detected_test_frameworks
+        );
+        assert!(
+            report
+                .detected_test_frameworks
+                .iter()
+                .any(|f| f == "pytest"),
+            "expected nested pytest in {:?}",
+            report.detected_test_frameworks
+        );
+        assert!(
+            !report.detected_test_frameworks.iter().any(|f| f == "junit"),
+            "commented junit must not trigger false positive: {:?}",
+            report.detected_test_frameworks
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

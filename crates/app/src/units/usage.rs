@@ -66,7 +66,7 @@ pub const USAGE: &str = concat!(
     "          evidence-provider-manifest|evidence-export-request|evidence-export|\n",
     "          evidence-export-replay-result>\n",
     "                                               Print a JSON Schema\n",
-    "  verify [request.json|-] [--report-html PATH] [--container-transport MODE]\n",
+    "  verify [request.json|-] [--out PATH] [--report-html PATH] [--container-transport MODE]\n",
     "        [--container-runtime JSON_ARGV | --allow-unsafe-execution | --allow-windows-native-execution]\n",
     "                                               Execute a v2-v6 container, trusted-local or\n",
     "                                               declared Windows-native campaign\n",

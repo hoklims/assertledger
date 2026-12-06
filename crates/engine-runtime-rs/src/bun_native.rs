@@ -14,9 +14,25 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BUN_NATIVE_REVISION_SHORT: &str = "1.4.4+38afee6c8";
-const BUN_NATIVE_REVISION_FULL: &str = "1.4.4+38afee6c84fcf48c0edb2466aa4b27d287a59c30";
+const BUN_NATIVE_MIN_MAJOR: u64 = 1;
+const BUN_NATIVE_REVISION_DEFAULT: &str = "1.4.4+38afee6c8";
 static BUN_NATIVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_supported_bun_version(version_or_rev: &str) -> bool {
+    let ver = version_or_rev
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut parts = ver.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u64>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
+    let patch = parts.next().and_then(|p| p.parse::<u64>().ok());
+    matches!((major, minor, patch), (Some(maj), Some(_), Some(_)) if maj >= BUN_NATIVE_MIN_MAJOR)
+}
 
 fn normalize_path_separators(file: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -63,7 +79,7 @@ fn empty_collection(state: &str, runtime: BunNativeRuntime) -> BunNativeCollecti
 pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
     let mut runtime = BunNativeRuntime {
         adapter_version: BUN_NATIVE_ADAPTER_VERSION.to_string(),
-        bun_revision: BUN_NATIVE_REVISION_SHORT.to_string(),
+        bun_revision: BUN_NATIVE_REVISION_DEFAULT.to_string(),
         executable: input.executable.clone(),
         executable_digest: String::new(),
         driver_digest: sha256_hex(BUN_NATIVE_DRIVER_MJS.as_bytes()),
@@ -99,9 +115,10 @@ pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
     };
     let rev = identity.get("revision").and_then(Value::as_str);
     let exec_path = identity.get("execPath").and_then(Value::as_str);
-    if rev != Some(BUN_NATIVE_REVISION_FULL) {
+    let Some(resolved_rev) = rev.filter(|r| is_supported_bun_version(r)) else {
         return empty_collection("INFRA_ERROR", runtime);
-    }
+    };
+    runtime.bun_revision = resolved_rev.to_string();
     let Some(exec_path) = exec_path else {
         return empty_collection("INFRA_ERROR", runtime);
     };
@@ -323,5 +340,23 @@ pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
             stderr_digest: Some(execution.stderr.digest),
         },
         runtime,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bun_version_check_accepts_compatible_semver_not_only_pinned_revision() {
+        assert!(is_supported_bun_version("1.4.2+abcdef1234"));
+        assert!(is_supported_bun_version(
+            "1.4.4+38afee6c84fcf48c0edb2466aa4b27d287a59c30"
+        ));
+        assert!(is_supported_bun_version("1.5.0-canary.1+deadbeef"));
+        assert!(is_supported_bun_version("2.0.0+0000"));
+        assert!(!is_supported_bun_version("0.9.5+abc"));
+        assert!(!is_supported_bun_version(""));
+        assert!(!is_supported_bun_version("invalid"));
     }
 }

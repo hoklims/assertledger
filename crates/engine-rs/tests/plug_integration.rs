@@ -518,3 +518,55 @@ fn plug_gate_fails_closed_in_git_hook_and_requires_installed_hook_for_gate_statu
     );
     assert!(!read_plug_gate_status(mixed.path()));
 }
+
+#[test]
+fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
+    use engine_rs::plug::{
+        detect_harnesses, plug_repository_with_gate, read_git_head_oid, read_plug_gate_details,
+    };
+
+    let main_repo = TempRepo::new("plug-worktree-main");
+    let wt_repo = TempRepo::new("plug-worktree-child");
+
+    // Simulate a main repo `.git/` with a worktree admin dir and packed-refs + HEAD
+    let main_git = main_repo.path().join(".git");
+    let wt_admin = main_git.join("worktrees/feat-wt");
+    fs::create_dir_all(&wt_admin).expect("mkdir wt admin");
+    fs::create_dir_all(main_git.join("hooks")).expect("mkdir hooks");
+    fs::write(wt_admin.join("commondir"), "../..\n").expect("write commondir");
+    let fake_oid = "0123456789abcdef0123456789abcdef01234567";
+    fs::write(wt_admin.join("HEAD"), format!("{fake_oid}\n")).expect("write HEAD");
+
+    // Worktree `.git` is a file pointing to `wt_admin`
+    fs::write(
+        wt_repo.path().join(".git"),
+        format!("gitdir: {}\n", wt_admin.display()),
+    )
+    .expect("write worktree .git file");
+    fs::create_dir_all(wt_repo.path().join(".agent")).expect("mkdir .agent");
+
+    let detected = detect_harnesses(wt_repo.path());
+    assert!(
+        detected.contains(&Harness::Git),
+        "Git worktree must be detected as Harness::Git: {detected:?}"
+    );
+    assert!(
+        detected.contains(&Harness::Antigravity),
+        ".agent dir must detect Harness::Antigravity: {detected:?}"
+    );
+    assert_eq!(read_git_head_oid(wt_repo.path()).as_deref(), Some(fake_oid));
+
+    let res = plug_repository_with_gate(wt_repo.path(), HarnessSelection::Auto, true, true)
+        .expect("plug worktree");
+    assert!(
+        res.actions
+            .iter()
+            .any(|a| a.kind == "git-pre-push-hook" && a.action == "SKIP_EXISTING"),
+        "worktree must SKIP_EXISTING on git-pre-push-hook instead of failing on .git file: {:?}",
+        res.actions
+    );
+    let details = read_plug_gate_details(wt_repo.path());
+    assert!(details.git_repo_detected);
+    assert!(details.git_worktree);
+    assert!(!details.git_gate_active);
+}

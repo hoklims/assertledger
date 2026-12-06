@@ -234,10 +234,16 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("repository");
-    let skipped_git = result
+    let skipped_git_detail: Option<&str> = result
         .actions
         .iter()
-        .any(|a| a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING"));
+        .find(|a| a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
+        .map(|a| {
+            a.detail
+                .as_deref()
+                .unwrap_or("existing Git pre-push hook preserved")
+        });
+    let skipped_git = skipped_git_detail.is_some();
 
     if result.status == "CONFLICT" {
         match lang {
@@ -384,15 +390,23 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
                 harnesses_label,
                 style.dim("(skills /assertledger, MCP lecture seule, hooks)")
             ));
-            if skipped_git {
+            if let Some(detail) = skipped_git_detail {
                 lines.push(format!(
                     "  {} {}",
                     style.bold_yellow("!"),
-                    style.yellow("Hook Git pre-push existant conserve intact (rien d'ecrase)")
+                    style.yellow(&format!("Hook Git pre-push non ecrase : {detail}"))
                 ));
             }
             lines.push(String::new());
-            if result.gate {
+            if result.gate && skipped_git {
+                lines.push(format!(
+                    "{} {}",
+                    style.bold_yellow("!"),
+                    style.yellow(
+                        "Gate partiel : hooks assistants actives, mais le hook Git pre-push reste a chainer manuellement (voir ci-dessus)."
+                    )
+                ));
+            } else if result.gate {
                 lines.push(format!(
                     "{} {}",
                     style.bold_green("★"),
@@ -431,15 +445,23 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
                 harnesses_label,
                 style.dim("(/assertledger skills, read-only MCP, hooks)")
             ));
-            if skipped_git {
+            if let Some(detail) = skipped_git_detail {
                 lines.push(format!(
                     "  {} {}",
                     style.bold_yellow("!"),
-                    style.yellow("Existing Git pre-push hook left untouched (nothing overwritten)")
+                    style.yellow(&format!("Git pre-push hook not overwritten: {detail}"))
                 ));
             }
             lines.push(String::new());
-            if result.gate {
+            if result.gate && skipped_git {
+                lines.push(format!(
+                    "{} {}",
+                    style.bold_yellow("!"),
+                    style.yellow(
+                        "Partial gate: AI assistant hooks enabled, but Git pre-push must still be chained manually (see above)."
+                    )
+                ));
+            } else if result.gate {
                 lines.push(format!(
                     "{} {}",
                     style.bold_green("★"),

@@ -18,6 +18,8 @@ use crate::units::brief::{self, Lang};
 
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HOOK_STATE_BYTES: u64 = 16 * 1024;
+const HOOK_STATE_REL_PATH: &str = ".assertledger/.hook-last-state.json";
 
 const MANIFEST_DISCOVERY_CANDIDATES: &[&str] = &[
     ".assertledger/last-manifest.json",
@@ -170,6 +172,9 @@ fn parse_hook_args(args: &[String]) -> Result<HookOptions, String> {
 struct StdinHookContext {
     cwd: Option<PathBuf>,
     hook_event_name: Option<String>,
+    stop_hook_active: bool,
+    session_id: Option<String>,
+    has_payload: bool,
 }
 
 fn parse_stdin_context(raw: &[u8]) -> StdinHookContext {
@@ -204,10 +209,93 @@ fn parse_stdin_context(raw: &[u8]) -> StdinHookContext {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let stop_hook_active = map
+        .get("stop_hook_active")
+        .and_then(Value::as_bool)
+        .or_else(|| map.get("stopHookActive").and_then(Value::as_bool))
+        .unwrap_or(false);
+
+    let session_id = map
+        .get("session_id")
+        .and_then(Value::as_str)
+        .or_else(|| map.get("sessionId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     StdinHookContext {
         cwd,
         hook_event_name,
+        stop_hook_active,
+        session_id,
+        has_payload: true,
     }
+}
+
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| engine_rs::scan::is_symlink_or_reparse_dir(&m))
+        .unwrap_or(false)
+}
+
+fn read_last_hook_fingerprint(root: &Path) -> Option<String> {
+    let state_dir = root.join(".assertledger");
+    if is_symlink_or_reparse(&state_dir) {
+        return None;
+    }
+    let state_path = root.join(HOOK_STATE_REL_PATH);
+    let meta = fs::symlink_metadata(&state_path).ok()?;
+    if engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_HOOK_STATE_BYTES
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(&state_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.get("fingerprint")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn write_last_hook_fingerprint(root: &Path, fingerprint: &str) {
+    let state_dir = root.join(".assertledger");
+    if is_symlink_or_reparse(&state_dir) {
+        return;
+    }
+    if !state_dir.exists() && fs::create_dir_all(&state_dir).is_err() {
+        return;
+    }
+    if is_symlink_or_reparse(&state_dir) {
+        return;
+    }
+    let state_path = root.join(HOOK_STATE_REL_PATH);
+    if is_symlink_or_reparse(&state_path) {
+        return;
+    }
+    let payload = json!({
+        "schemaVersion": "1.0.0",
+        "fingerprint": fingerprint,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = fs::write(&state_path, bytes);
+    }
+}
+
+fn manifest_digest_hint(path: &Path) -> String {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return "missing".to_string();
+    };
+    if engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_MANIFEST_BYTES as u64
+    {
+        return "unreadable".to_string();
+    }
+    let Ok(raw) = fs::read(path) else {
+        return "unreadable".to_string();
+    };
+    engine_rs::common::sha256_bytes(&raw)
 }
 
 fn read_bounded_stdin_safe() -> Vec<u8> {
@@ -367,40 +455,97 @@ pub fn run_hook_with_io(
         .or(stdin_ctx.cwd)
         .unwrap_or_else(|| cwd.to_path_buf());
 
-    let (status, summary) = if let Some(explicit_manifest) = opts.manifest {
+    let (status, summary, manifest_sig) = if let Some(explicit_manifest) = opts.manifest {
         let full_path = if explicit_manifest.is_absolute() {
             explicit_manifest.clone()
         } else {
             effective_root.join(&explicit_manifest)
         };
         let label = explicit_manifest.to_string_lossy().into_owned();
-        evaluate_manifest_file(&full_path, &label, lang)
+        let sig = manifest_digest_hint(&full_path);
+        let (st, sum) = evaluate_manifest_file(&full_path, &label, lang);
+        (st, sum, sig)
     } else if let Some((found_path, rel_label)) = discover_manifest(&effective_root) {
-        evaluate_manifest_file(&found_path, &rel_label, lang)
+        let sig = manifest_digest_hint(&found_path);
+        let (st, sum) = evaluate_manifest_file(&found_path, &rel_label, lang);
+        (st, sum, sig)
     } else {
         (
             ProofEvalStatus::Missing,
             brief::render_missing_manifest_brief(lang)
                 .trim()
                 .to_string(),
+            "missing".to_string(),
         )
     };
 
     let should_block = opts.strict && status != ProofEvalStatus::Ok;
+    let git_head_sig =
+        engine_rs::plug::read_git_head_oid(&effective_root).unwrap_or_else(|| "no-git".to_string());
 
     match harness {
         HookHarness::ClaudeCode => {
+            // Hard anti-loop guard: when Claude Code signals `stop_hook_active: true`, exit
+            // silently so a Stop hook can never re-trigger an infinite turn loop.
+            if stdin_ctx.stop_hook_active {
+                return 0;
+            }
             let event_name = stdin_ctx
                 .hook_event_name
                 .unwrap_or_else(|| "Stop".to_string());
-            let payload = json!({
-                "continue": !should_block,
-                "systemMessage": summary,
-                "hookSpecificOutput": {
-                    "hookEventName": event_name,
-                    "additionalContext": summary,
+            let is_stop_event = event_name.eq_ignore_ascii_case("stop");
+
+            if !should_block && stdin_ctx.has_payload {
+                // On Stop hooks, stay completely silent once the proof is verified, and stay
+                // silent whenever nothing changed since the last reported state.
+                if is_stop_event && status == ProofEvalStatus::Ok {
+                    let fp = format!(
+                        "claude-code|{}|{}|{}|{}",
+                        stdin_ctx.session_id.as_deref().unwrap_or(""),
+                        status.as_codex_status(),
+                        manifest_sig,
+                        git_head_sig
+                    );
+                    write_last_hook_fingerprint(&effective_root, &fp);
+                    return 0;
                 }
-            });
+                let fp = format!(
+                    "claude-code|{}|{}|{}|{}",
+                    stdin_ctx.session_id.as_deref().unwrap_or(""),
+                    status.as_codex_status(),
+                    manifest_sig,
+                    git_head_sig
+                );
+                if read_last_hook_fingerprint(&effective_root).as_deref() == Some(fp.as_str()) {
+                    return 0;
+                }
+                write_last_hook_fingerprint(&effective_root, &fp);
+            }
+
+            // Never emit `hookSpecificOutput.additionalContext` on advisory Stop hooks because
+            // Claude Code treats it as new context and wakes the assistant for empty turns.
+            let payload = if should_block {
+                json!({
+                    "continue": false,
+                    "decision": "block",
+                    "reason": summary,
+                    "systemMessage": summary,
+                })
+            } else if is_stop_event {
+                json!({
+                    "continue": true,
+                    "systemMessage": summary,
+                })
+            } else {
+                json!({
+                    "continue": true,
+                    "systemMessage": summary,
+                    "hookSpecificOutput": {
+                        "hookEventName": event_name,
+                        "additionalContext": summary,
+                    }
+                })
+            };
             let _ = writeln!(
                 stdout,
                 "{}",
@@ -409,6 +554,25 @@ pub fn run_hook_with_io(
             if should_block { 2 } else { 0 }
         }
         HookHarness::Cursor => {
+            if stdin_ctx.stop_hook_active {
+                return 0;
+            }
+            if !should_block && stdin_ctx.has_payload {
+                let fp = format!(
+                    "cursor|{}|{}|{}|{}",
+                    stdin_ctx.session_id.as_deref().unwrap_or(""),
+                    status.as_codex_status(),
+                    manifest_sig,
+                    git_head_sig
+                );
+                if status == ProofEvalStatus::Ok
+                    || read_last_hook_fingerprint(&effective_root).as_deref() == Some(fp.as_str())
+                {
+                    write_last_hook_fingerprint(&effective_root, &fp);
+                    return 0;
+                }
+                write_last_hook_fingerprint(&effective_root, &fp);
+            }
             let payload = json!({
                 "continue": !should_block,
                 "userMessage": summary,
@@ -560,6 +724,124 @@ mod tests {
                 );
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_stop_hook_prevents_infinite_loop_and_silences_unchanged_or_ok_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-hook-stop-loop-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // 1. stop_hook_active=true -> completely silent exit 0 (even with --strict)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_hook_with_io(
+            &[
+                "claude-code".to_string(),
+                "--root".to_string(),
+                dir.to_string_lossy().into_owned(),
+                "--strict".to_string(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            br#"{"hook_event_name":"Stop","stop_hook_active":true,"session_id":"s1"}"#,
+            &dir,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        assert!(
+            out.is_empty(),
+            "stop_hook_active=true must emit empty stdout"
+        );
+        assert!(err.is_empty());
+
+        // 2. First advisory Stop turn (missing proof) emits systemMessage WITHOUT hookSpecificOutput
+        let mut out1 = Vec::new();
+        let code1 = run_hook_with_io(
+            &[
+                "claude-code".to_string(),
+                "--root".to_string(),
+                dir.to_string_lossy().into_owned(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            br#"{"hook_event_name":"Stop","stop_hook_active":false,"session_id":"s1"}"#,
+            &dir,
+            &mut out1,
+            &mut Vec::new(),
+        );
+        assert_eq!(code1, 0);
+        let val1: Value = serde_json::from_slice(&out1).expect("first advisory json");
+        assert_eq!(val1["continue"], true);
+        assert!(val1.get("systemMessage").is_some());
+        assert!(
+            val1.get("hookSpecificOutput").is_none(),
+            "advisory Stop hook must never emit hookSpecificOutput.additionalContext"
+        );
+        assert!(
+            !val1["systemMessage"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--allow-unsafe-execution"),
+            "missing manifest message must not nudge --allow-unsafe-execution"
+        );
+
+        // 3. Second identical advisory Stop turn -> completely silent (deduplicated)
+        let mut out2 = Vec::new();
+        let code2 = run_hook_with_io(
+            &[
+                "claude-code".to_string(),
+                "--root".to_string(),
+                dir.to_string_lossy().into_owned(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            br#"{"hook_event_name":"Stop","stop_hook_active":false,"session_id":"s1"}"#,
+            &dir,
+            &mut out2,
+            &mut Vec::new(),
+        );
+        assert_eq!(code2, 0);
+        assert!(
+            out2.is_empty(),
+            "unchanged Stop hook state must stay silent, got: {}",
+            String::from_utf8_lossy(&out2)
+        );
+
+        // 4. Verified proof present on Stop -> completely silent exit 0
+        let manifest = crate::units::start_cli::cached_verified_fixture_manifest();
+        fs::create_dir_all(dir.join(".assertledger")).expect("mkdir .assertledger");
+        fs::write(
+            dir.join(".assertledger/last-manifest.json"),
+            serde_json::to_string_pretty(manifest).unwrap(),
+        )
+        .expect("write manifest");
+        let mut out3 = Vec::new();
+        let code3 = run_hook_with_io(
+            &[
+                "claude-code".to_string(),
+                "--root".to_string(),
+                dir.to_string_lossy().into_owned(),
+                "--lang".to_string(),
+                "en".to_string(),
+            ],
+            br#"{"hook_event_name":"Stop","stop_hook_active":false,"session_id":"s2"}"#,
+            &dir,
+            &mut out3,
+            &mut Vec::new(),
+        );
+        assert_eq!(code3, 0);
+        assert!(
+            out3.is_empty(),
+            "verified proof on Stop hook must stay silent, got: {}",
+            String::from_utf8_lossy(&out3)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

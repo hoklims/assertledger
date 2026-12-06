@@ -444,7 +444,11 @@ fn hooks_for_claude_code_cursor_codex_and_git() {
     assert_eq!(claude_missing.status.code(), Some(0));
     let cm_json: Value = serde_json::from_slice(&claude_missing.stdout).expect("claude json");
     assert_eq!(cm_json["continue"], true);
-    assert_eq!(cm_json["hookSpecificOutput"]["hookEventName"], "Stop");
+    assert!(cm_json["systemMessage"].as_str().is_some());
+    assert!(
+        cm_json.get("hookSpecificOutput").is_none(),
+        "advisory Stop hook must not emit hookSpecificOutput.additionalContext"
+    );
 
     let codex_missing = run_cli(
         &["hook", "codex", "--root", &root_str, "--lang", "en"],

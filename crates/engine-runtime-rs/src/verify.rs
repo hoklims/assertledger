@@ -340,18 +340,32 @@ pub async fn verify_campaign_with_diagnostics(
             combined_excludes.push((*heavy).to_string());
         }
     }
-    let excludes = effective_excludes(&combined_excludes)?;
+    let mut excludes = effective_excludes(&combined_excludes)?;
+    let include_dependencies = repo
+        .get("includeDependencies")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if include_dependencies {
+        excludes.remove("node_modules");
+    }
+    let collect_links = matches!(schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0");
     let include_enter_filter = |rel: &str| path_may_enter_include(rel, &repo_includes);
     let mut inventory = if repo_includes.is_empty() {
-        walk_files(&root, &excludes, false, None)?
+        walk_files(&root, &excludes, collect_links, None)?
     } else {
-        walk_files(&root, &excludes, false, Some(&include_enter_filter))?
+        walk_files(&root, &excludes, collect_links, Some(&include_enter_filter))?
     };
     if !repo_includes.is_empty() {
         inventory
             .files
             .retain(|rel| path_matches_include(rel, &repo_includes));
+        inventory
+            .links
+            .retain(|rel| path_matches_include(rel, &repo_includes));
     }
+    let mut omitted_links = inventory.links.clone();
+    omitted_links.sort_by(|a, b| compare_ordinal(a, b));
+    omitted_links.dedup();
 
     let budgets = request
         .get("budgets")
@@ -587,6 +601,47 @@ pub async fn verify_campaign_with_diagnostics(
     }
 
     let env_map = Arc::new(environment_from_allowlist(&allowlist));
+    let cargo_shared_target_dir: Option<Arc<PathBuf>> =
+        if adapter_kind == "cargo-test" && container_backend.is_none() {
+            let lock_bytes = std::fs::symlink_metadata(root.join("Cargo.lock"))
+                .ok()
+                .filter(|m| {
+                    !engine_rs::scan::is_symlink_or_reparse_dir(m)
+                        && m.file_type().is_file()
+                        && m.len() <= 16 * 1024 * 1024
+                })
+                .and_then(|_| std::fs::read(root.join("Cargo.lock")).ok())
+                .unwrap_or_default();
+            let rustc_vv = run_process(ProcessInput {
+                executable: "rustc".to_string(),
+                args: vec!["-Vv".to_string()],
+                cwd: root.to_string_lossy().into_owned(),
+                environment: (*env_map).clone(),
+                timeout_ms: 10_000,
+                maximum_output_bytes: 16 * 1024,
+            })
+            .await
+            .ok()
+            .filter(|r| r.outcome == ProcessOutcome::Pass)
+            .map(|r| r.stdout.text)
+            .unwrap_or_default();
+            let mut key_buf = Vec::with_capacity(lock_bytes.len() + rustc_vv.len() + 1);
+            key_buf.extend_from_slice(&lock_bytes);
+            key_buf.push(0);
+            key_buf.extend_from_slice(rustc_vv.as_bytes());
+            let key_hash = sha256_bytes(&key_buf);
+            let short_key = key_hash
+                .strip_prefix("sha256:")
+                .unwrap_or(&key_hash)
+                .chars()
+                .take(16)
+                .collect::<String>();
+            let dir = campaign_root.join(format!("cargo-target-cache-{short_key}"));
+            let _ = std::fs::create_dir_all(&dir);
+            Some(Arc::new(dir))
+        } else {
+            None
+        };
     let vitest_root_arc = Arc::new(
         options
             .vitest_dependency_root
@@ -605,7 +660,14 @@ pub async fn verify_campaign_with_diagnostics(
     let cargo_extra_args_owned = Arc::new(cargo_extra_args);
     let vitest_config_owned = Arc::new(vitest_config);
     let container_backend_arc = container_backend.map(Arc::new);
-    let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some());
+    let concurrency = if cargo_shared_target_dir.is_some() {
+        // Cargo already parallelizes rustc across all CPU cores; serializing observations on the
+        // shared campaign CARGO_TARGET_DIR compiles external deps once while preventing Windows
+        // LNK1104 linker lock races against concurrently executing test binaries.
+        1
+    } else {
+        resolve_campaign_concurrency(container_backend_arc.is_some())
+    };
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
     type ObservationSlot = (ObservationRecord, Option<String>);
@@ -628,6 +690,7 @@ pub async fn verify_campaign_with_diagnostics(
         let cargo_package_clone = Arc::clone(&cargo_package_owned);
         let cargo_test_target_clone = Arc::clone(&cargo_test_target_owned);
         let cargo_extra_args_clone = Arc::clone(&cargo_extra_args_owned);
+        let cargo_shared_target_clone = cargo_shared_target_dir.as_ref().map(Arc::clone);
         let vitest_config_clone = Arc::clone(&vitest_config_owned);
         let container_backend_clone = container_backend_arc.as_ref().map(Arc::clone);
 
@@ -668,6 +731,7 @@ pub async fn verify_campaign_with_diagnostics(
                         cargo_package_clone.as_deref(),
                         cargo_test_target_clone.as_deref(),
                         &cargo_extra_args_clone,
+                        cargo_shared_target_clone.as_deref().map(PathBuf::as_path),
                         vitest_config_clone.as_deref(),
                         &spec.cand_files,
                         &repo_root_clone,
@@ -888,7 +952,7 @@ pub async fn verify_campaign_with_diagnostics(
             "includeDependencies".into(),
             Value::Bool(include_dependencies),
         );
-        repo_ctx.insert("omittedLinks".into(), json!([]));
+        repo_ctx.insert("omittedLinks".into(), json!(omitted_links));
         repo_ctx.insert("git".into(), Value::Null);
         if matches!(schema_version.as_str(), "5.0.0" | "6.0.0") {
             let snapshot = repo
@@ -994,6 +1058,7 @@ async fn execute_single_observation(
     cargo_package: Option<&str>,
     cargo_test_target: Option<&str>,
     cargo_extra_args: &[String],
+    cargo_shared_target_dir: Option<&Path>,
     vitest_config: Option<&str>,
     cand_files: &[Value],
     repo_root: &Path,
@@ -1303,6 +1368,7 @@ async fn execute_single_observation(
             package: cargo_package,
             test_target: cargo_test_target,
             extra_args: cargo_extra_args,
+            shared_target_dir: cargo_shared_target_dir,
         };
         let cargo_res = execute_cargo_test_observation(
             &cfg,
@@ -1493,21 +1559,24 @@ async fn execute_single_observation(
             ));
         }
 
-        let (outcome, tests_discovered, candidate_tests_discovered, attributed) =
+        let (outcome, tests_discovered, candidate_tests_discovered, attributed, reject_reason) =
             parse_structured_command_report(
                 report_value.as_ref(),
                 has_candidate,
                 proc_res.exit_code,
             );
         let diag = if outcome == "INFRA_ERROR" {
-            Some(if report_value.is_none() {
+            let base_reason = reject_reason
+                .unwrap_or_else(|| "report rejected fail-closed as INFRA_ERROR".to_string());
+            let stderr_excerpt = sanitize_stderr_excerpt(&proc_res.stderr.text, 240);
+            Some(if stderr_excerpt.is_empty() {
                 format!(
-                    "testforge-command did not write a valid TESTFORGE_RESULT_FILE JSON (exitCode={:?})",
+                    "testforge-command: {base_reason} (exitCode={:?})",
                     proc_res.exit_code
                 )
             } else {
                 format!(
-                    "testforge-command report rejected fail-closed as INFRA_ERROR (exitCode={:?})",
+                    "testforge-command: {base_reason} (exitCode={:?}; stderr: {stderr_excerpt})",
                     proc_res.exit_code
                 )
             })
@@ -1555,22 +1624,61 @@ async fn execute_single_observation(
     ))
 }
 
+fn sanitize_stderr_excerpt(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if single_line.chars().count() <= max_chars {
+        single_line
+    } else {
+        let mut out: String = single_line.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
 /// Strictly validates a `testforge-command` `1.0.0` result report fail-closed.
 ///
 /// Operational/malformed/unattributed reports NEVER count as an attributed target kill.
+/// Returns `(outcome, tests_discovered, candidate_tests_discovered, attributed, reject_reason)`.
 fn parse_structured_command_report(
     report: Option<&Value>,
     has_candidate: bool,
     exit_code: Option<i32>,
-) -> (String, u64, u64, bool) {
+) -> (String, u64, u64, bool, Option<String>) {
     let Some(obj) = report.and_then(Value::as_object) else {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some("missing or invalid JSON object in TESTFORGE_RESULT_FILE".to_string()),
+        );
     };
-    if obj.get("protocolVersion").and_then(Value::as_str) != Some("1.0.0") {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+    let proto = obj.get("protocolVersion").and_then(Value::as_str);
+    if proto != Some("1.0.0") {
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some(format!(
+                "protocolVersion must be \"1.0.0\" (got {:?})",
+                proto
+            )),
+        );
     }
     let Some(outcome) = obj.get("outcome").and_then(Value::as_str) else {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some("missing string field 'outcome'".to_string()),
+        );
     };
     let valid_outcome = matches!(
         outcome,
@@ -1584,24 +1692,67 @@ fn parse_structured_command_report(
             | "NO_TEST_DISCOVERED"
     );
     if !valid_outcome {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some(format!(
+                "invalid outcome '{outcome}' (expected PASS|ASSERTION_FAILURE|COLLECTION_FAILURE|COMPILE_FAILURE|PROCESS_CRASH|TIMEOUT|INFRA_ERROR|NO_TEST_DISCOVERED)"
+            )),
+        );
     }
     let Some(tests_discovered) = obj.get("testsDiscovered").and_then(Value::as_u64) else {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some("missing non-negative integer field 'testsDiscovered'".to_string()),
+        );
     };
     let Some(candidate_tests_discovered) =
         obj.get("candidateTestsDiscovered").and_then(Value::as_u64)
     else {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some("missing non-negative integer field 'candidateTestsDiscovered'".to_string()),
+        );
     };
     let Some(attributed) = obj.get("attributed").and_then(Value::as_bool) else {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some("missing boolean field 'attributed'".to_string()),
+        );
     };
     if candidate_tests_discovered > tests_discovered {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some(format!(
+                "candidateTestsDiscovered ({candidate_tests_discovered}) exceeds testsDiscovered ({tests_discovered})"
+            )),
+        );
     }
     if !has_candidate && (attributed || candidate_tests_discovered > 0) {
-        return ("INFRA_ERROR".to_string(), 0, 0, false);
+        return (
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            Some(
+                "control run (TESTFORGE_CANDIDATE_FILES=[]) must set attributed=false and candidateTestsDiscovered=0"
+                    .to_string(),
+            ),
+        );
     }
     match outcome {
         "PASS" => {
@@ -1611,10 +1762,17 @@ fn parse_structured_command_report(
                     tests_discovered,
                     candidate_tests_discovered,
                     false,
+                    None,
                 );
             }
             if has_candidate && candidate_tests_discovered == 0 {
-                return ("NO_TEST_DISCOVERED".to_string(), tests_discovered, 0, false);
+                return (
+                    "NO_TEST_DISCOVERED".to_string(),
+                    tests_discovered,
+                    0,
+                    false,
+                    None,
+                );
             }
             let safe_attributed = has_candidate && attributed && candidate_tests_discovered > 0;
             (
@@ -1622,6 +1780,7 @@ fn parse_structured_command_report(
                 tests_discovered,
                 candidate_tests_discovered,
                 safe_attributed,
+                None,
             )
         }
         "ASSERTION_FAILURE" => {
@@ -1631,6 +1790,10 @@ fn parse_structured_command_report(
                     tests_discovered,
                     candidate_tests_discovered,
                     false,
+                    Some(
+                        "expected non-zero exitCode when outcome=ASSERTION_FAILURE (got exitCode=0)"
+                            .to_string(),
+                    ),
                 );
             }
             let safe_attributed = attributed && has_candidate && candidate_tests_discovered > 0;
@@ -1639,6 +1802,7 @@ fn parse_structured_command_report(
                 tests_discovered,
                 candidate_tests_discovered,
                 safe_attributed,
+                None,
             )
         }
         other => (
@@ -1646,6 +1810,11 @@ fn parse_structured_command_report(
             tests_discovered,
             candidate_tests_discovered,
             false,
+            if other == "INFRA_ERROR" {
+                Some("adapter explicitly reported outcome=INFRA_ERROR".to_string())
+            } else {
+                None
+            },
         ),
     }
 }
@@ -1657,12 +1826,16 @@ mod tests {
 
     #[test]
     fn structured_command_report_is_fail_closed_and_never_credits_operational_errors() {
-        // Missing / malformed report -> INFRA_ERROR, unattributed
-        assert_eq!(
-            parse_structured_command_report(None, true, Some(1)),
-            ("INFRA_ERROR".to_string(), 0, 0, false)
+        // Missing / malformed report -> INFRA_ERROR, unattributed + explicit reason
+        let (o, td, ctd, attr, reason) = parse_structured_command_report(None, true, Some(1));
+        assert_eq!((o.as_str(), td, ctd, attr), ("INFRA_ERROR", 0, 0, false));
+        assert!(
+            reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("TESTFORGE_RESULT_FILE")
         );
-        // Exit code 0 claiming ASSERTION_FAILURE -> INFRA_ERROR
+        // Exit code 0 claiming ASSERTION_FAILURE -> INFRA_ERROR + explicit reason
         let forged_zero = json!({
             "protocolVersion": "1.0.0",
             "outcome": "ASSERTION_FAILURE",
@@ -1670,15 +1843,20 @@ mod tests {
             "candidateTestsDiscovered": 1,
             "attributed": true
         });
-        assert_eq!(
-            parse_structured_command_report(Some(&forged_zero), true, Some(0)),
-            ("INFRA_ERROR".to_string(), 2, 1, false)
+        let (o, td, ctd, attr, reason) =
+            parse_structured_command_report(Some(&forged_zero), true, Some(0));
+        assert_eq!((o.as_str(), td, ctd, attr), ("INFRA_ERROR", 2, 1, false));
+        assert!(
+            reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("non-zero exitCode")
         );
-        // Control run claiming attributed=true -> INFRA_ERROR
-        assert_eq!(
-            parse_structured_command_report(Some(&forged_zero), false, Some(1)),
-            ("INFRA_ERROR".to_string(), 0, 0, false)
-        );
+        // Control run claiming attributed=true -> INFRA_ERROR + explicit reason
+        let (o, td, ctd, attr, reason) =
+            parse_structured_command_report(Some(&forged_zero), false, Some(1));
+        assert_eq!((o.as_str(), td, ctd, attr), ("INFRA_ERROR", 0, 0, false));
+        assert!(reason.as_deref().unwrap_or("").contains("control run"));
         // Operational PROCESS_CRASH claiming attributed=true -> forced attributed=false
         let crash = json!({
             "protocolVersion": "1.0.0",
@@ -1687,15 +1865,18 @@ mod tests {
             "candidateTestsDiscovered": 1,
             "attributed": true
         });
-        assert_eq!(
-            parse_structured_command_report(Some(&crash), true, Some(1)),
-            ("PROCESS_CRASH".to_string(), 2, 1, false)
-        );
+        let (o, td, ctd, attr, reason) =
+            parse_structured_command_report(Some(&crash), true, Some(1));
+        assert_eq!((o.as_str(), td, ctd, attr), ("PROCESS_CRASH", 2, 1, false));
+        assert!(reason.is_none());
         // Valid attributed target assertion failure on non-zero exit -> credited
+        let (o, td, ctd, attr, reason) =
+            parse_structured_command_report(Some(&forged_zero), true, Some(1));
         assert_eq!(
-            parse_structured_command_report(Some(&forged_zero), true, Some(1)),
-            ("ASSERTION_FAILURE".to_string(), 2, 1, true)
+            (o.as_str(), td, ctd, attr),
+            ("ASSERTION_FAILURE", 2, 1, true)
         );
+        assert!(reason.is_none());
     }
 
     #[test]

@@ -408,6 +408,44 @@ fn handle_command(
     )
 }
 
+const QUALIFICATION_PLAN_USAGE: &str = "\
+Usage: assertledger qualification-plan [plan.json|-]
+
+Seal an operator-owned qualification obligation inventory with a canonical digest.
+
+Options:
+  -h, --help  Show this help message
+";
+
+const QUALIFICATION_REPLAY_USAGE: &str = "\
+Usage: assertledger qualification-replay [receipt.json|-] [--domain domain.json]
+
+Replay a qualification receipt offline and verify its integrity and optional validity domain.
+
+Options:
+  --domain <path>  Explicit validity domain JSON to verify against
+  -h, --help       Show this help message
+";
+
+const QUALIFICATION_CI_USAGE: &str = "\
+Usage: assertledger qualification-ci [receipt.json|-] --observation observation.json
+
+Admit an independently signed CI observation into a qualification receipt.
+
+Options:
+  --observation <path>  Signed CI observation JSON file (required)
+  -h, --help            Show this help message
+";
+
+fn core_subcommand_help_text(command: &str) -> &'static str {
+    match command {
+        "qualification-plan" => QUALIFICATION_PLAN_USAGE,
+        "qualification-replay" => QUALIFICATION_REPLAY_USAGE,
+        "qualification-ci" => QUALIFICATION_CI_USAGE,
+        _ => USAGE,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_command_with_tty(
     command: &str,
@@ -423,7 +461,7 @@ fn handle_command_with_tty(
         rest.iter()
             .any(|a| a.as_os_str() == OsStr::new("--help") || a.as_os_str() == OsStr::new("-h"))
     }) {
-        let _ = stdout.write_all(USAGE.as_bytes());
+        let _ = stdout.write_all(core_subcommand_help_text(command).as_bytes());
         return Some(ExitCode::SUCCESS);
     }
 

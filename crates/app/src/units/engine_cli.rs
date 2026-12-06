@@ -4970,6 +4970,7 @@ Execute a v2-v6 verification campaign and emit a cryptographically sealed
 evidence manifest.
 
 Options:
+  --out <path>                   Write the JSON manifest directly to a UTF-8 file (no BOM)
   --container-runtime <json>     Container runtime argv JSON
   --container-transport <mode>   Container transport mode
   --allow-unsafe-execution       Authorize UNSANDBOXED trusted-local execution
@@ -4979,6 +4980,66 @@ Options:
   --brief | --json               Compact summary or machine-readable JSON output
   --lang <fr|en>                 Output language
   -h, --help                     Show this help message
+
+Adapters:
+  Official: node-test, bun-test, cargo-test, vitest
+  Custom:   testforge-command (protocolVersion \"1.0.0\")
+
+testforge-command 1.0.0 contract:
+  Environment variables passed to your command:
+    TESTFORGE_RESULT_FILE      Absolute path where your command MUST write JSON
+    TESTFORGE_CANDIDATE_FILES  JSON array of candidate relative paths ([] on control runs)
+
+  Required JSON written to TESTFORGE_RESULT_FILE:
+    {
+      \"protocolVersion\": \"1.0.0\",
+      \"outcome\": \"PASS\" | \"ASSERTION_FAILURE\" | \"COMPILE_FAILURE\" | \"COLLECTION_FAILURE\"
+                 | \"PROCESS_CRASH\" | \"TIMEOUT\" | \"INFRA_ERROR\" | \"NO_TEST_DISCOVERED\",
+      \"testsDiscovered\": <integer >= 0>,
+      \"candidateTestsDiscovered\": <integer >= 0, <= testsDiscovered>,
+      \"attributed\": <boolean>
+    }
+
+  Fail-closed rules:
+    - Control runs (TESTFORGE_CANDIDATE_FILES == \"[]\"): attributed MUST be false,
+      candidateTestsDiscovered MUST be 0.
+    - PASS with candidate: exit code MUST be 0, candidateTestsDiscovered >= 1, attributed: true.
+    - ASSERTION_FAILURE with candidate: exit code MUST be non-zero (never 0) and attributed: true.
+    - Operational errors (COMPILE_FAILURE, PROCESS_CRASH, TIMEOUT, etc.) never count as bug detection.
+";
+
+const IMPORT_WITNESS_USAGE: &str = "\
+Usage: assertledger import-witness [request.json|-] --out DIRECTORY [options]
+
+Replay a recorded red/green witness and emit a sealed evidence bundle (manifest.json + summary.md).
+
+Options:
+  --out <dir>                    Target directory for the witness bundle (required)
+  --container-image <ref>        Container image pinned by digest (NAME@sha256:DIGEST)
+  --container-runtime <json>     Container runtime argv JSON
+  --container-transport <mode>   Container transport mode
+  --allow-unsafe-execution       Authorize UNSANDBOXED trusted-local execution
+  --allow-windows-native-execution
+                                 Authorize declared Windows-native execution
+  --env <NAME>                   Allowlist an environment variable (repeatable)
+  --json                         Emit machine-readable JSON result
+  -h, --help                     Show this help message
+";
+
+const QUALIFY_USAGE: &str = "\
+Usage: assertledger qualify [request.json|-] --allow-unsafe-execution [--json]
+
+Execute a scoped UNSANDBOXED qualification orchestration and emit a sealed receipt.
+
+Options:
+  --allow-unsafe-execution       Explicitly authorize UNSANDBOXED local qualification (required)
+  --json                         Emit machine-readable JSON receipt
+  -h, --help                     Show this help message
+
+Related commands:
+  assertledger qualification-plan --help
+  assertledger qualification-replay --help
+  assertledger qualification-ci --help
 ";
 
 fn is_subcommand_help_request(argv: &[String]) -> bool {
@@ -5029,8 +5090,58 @@ fn subcommand_help_text(command: &str) -> &'static str {
         "init" => INIT_USAGE,
         "demo" => DEMO_USAGE,
         "verify" => VERIFY_USAGE,
+        "import-witness" => IMPORT_WITNESS_USAGE,
+        "qualify" => QUALIFY_USAGE,
         _ => USAGE,
     }
+}
+
+fn optional_flag_eq(
+    argv: &[String],
+    name: &str,
+    missing_code: Option<&str>,
+) -> Result<Option<String>, String> {
+    let prefix = format!("{name}=");
+    for arg in argv {
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            if val.is_empty() {
+                if let Some(code) = missing_code {
+                    return Err(code.to_string());
+                }
+                let suffix = name
+                    .trim_start_matches("--")
+                    .to_ascii_uppercase()
+                    .replace('-', "_");
+                return Err(format!("MISSING_{suffix}"));
+            }
+            return Ok(Some(val.to_string()));
+        }
+    }
+    optional_flag(argv, name, missing_code)
+}
+
+fn write_utf8_no_bom_refusing_symlinks(path: &Path, content: &str) -> Result<(), String> {
+    // Reject symlinks/reparse points on existing ancestor directories and target path.
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+        {
+            return Err(format!("OUTPUT_SYMLINK_REFUSED: {}", cur.display()));
+        }
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (engine_rs::scan::is_symlink_or_reparse_dir(&meta) || meta.file_type().is_dir())
+    {
+        return Err(format!("OUTPUT_PATH_INVALID: {}", path.display()));
+    }
+    fs::write(path, content.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6450,12 +6561,17 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             let verify_pos = positional_arguments(
                 argv,
                 &[
+                    "--out",
                     "--container-runtime",
                     "--container-transport",
                     "--report-html",
                     "--lang",
                 ],
             );
+            let out_manifest_arg = match optional_flag_eq(argv, "--out", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
             let report_html_arg = match optional_flag(argv, "--report-html", None) {
                 Ok(v) => v,
                 Err(code) => return Some(emit_engine_error(&code, stderr)),
@@ -6574,6 +6690,16 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                     .take(6)
                 {
                     let _ = writeln!(stderr, "[INFRA_ERROR diagnostic] {diag}");
+                }
+            }
+            if let Some(ref raw_out) = out_manifest_arg {
+                let manifest_json = match serde_json::to_string_pretty(&result) {
+                    Ok(text) => format!("{text}\n"),
+                    Err(err) => return Some(emit_engine_error(&err.to_string(), stderr)),
+                };
+                let out_path = resolve_path_like_node(cwd, raw_out);
+                if let Err(err) = write_utf8_no_bom_refusing_symlinks(&out_path, &manifest_json) {
+                    return Some(emit_engine_error(&err, stderr));
                 }
             }
             let mut resolved_report_path: Option<PathBuf> = None;
