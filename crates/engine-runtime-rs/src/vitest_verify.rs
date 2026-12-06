@@ -1061,6 +1061,85 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 }
             }
         }
+        // Also track CommonJS `require("<trusted-assertion-module>")` bindings in workspace helpers
+        // so we catch `const { assert } = require('vitest'); assert.equal = TypeError;`.
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s)) if s == "const" || s == "let" || s == "var"
+        ) {
+            let mut j = i + 1;
+            let mut eq_idx = None;
+            let mut depth = 0usize;
+            while j < tokens.len() {
+                match &tokens[j] {
+                    JsTok::Punct('{') | JsTok::Punct('[') | JsTok::Punct('(') => depth += 1,
+                    JsTok::Punct('}') | JsTok::Punct(']') | JsTok::Punct(')') => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    JsTok::Punct('=') if depth == 0 && !tok_is_punct(tokens.get(j + 1), '=') => {
+                        eq_idx = Some(j);
+                        break;
+                    }
+                    JsTok::Punct(';') if depth == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if let Some(e) = eq_idx
+                && tok_is_ident(tokens.get(e + 1), "require")
+                && tok_is_punct(tokens.get(e + 2), '(')
+                && let Some(JsTok::Str(spec)) = tokens.get(e + 3)
+                && (TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                    || is_assertion_module_subpath_or_query(spec))
+            {
+                let pattern = &tokens[i + 1..e];
+                for (pk, ptok) in pattern.iter().enumerate() {
+                    if let JsTok::Ident(name) = ptok
+                        && !tok_is_punct(pattern.get(pk + 1), ':')
+                        && !(spec == "vitest"
+                            && ALLOWED_VITEST_NON_ASSERTION_EXPORTS.contains(&name.as_str()))
+                    {
+                        imported_assertion_locals.insert(name.clone());
+                    }
+                }
+            }
+        }
+        // Catch mutations, deletes, Object.assign/defineProperty/Reflect.set, or uninvoked aliasing
+        // on any imported assertion binding in workspace helpers (e.g. `import { assert } from 'vitest';
+        // assert.equal = TypeError;`).
+        if let Some(JsTok::Ident(name)) = tokens.get(i)
+            && imported_assertion_locals.contains(name)
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            let (chain_end, has_member) = walk_js_member_chain_end(&tokens, i);
+            if has_member && (is_delete || is_js_assignment_op_at(&tokens, chain_end)) {
+                return true;
+            }
+            // Reject `const alias = importedAssert` / `const alias = importedAssert.strict`
+            if i > 0
+                && tok_is_punct(tokens.get(i - 1), '=')
+                && !tok_is_punct(tokens.get(chain_end), '(')
+            {
+                return true;
+            }
+        }
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(s))
+                if matches!(
+                    s.as_str(),
+                    "assign" | "defineProperty" | "defineProperties" | "set"
+                )
+        ) && tok_is_punct(tokens.get(i + 1), '(')
+            && let Some(JsTok::Ident(target)) = tokens.get(i + 2)
+            && imported_assertion_locals.contains(target)
+        {
+            let (chain_end, _) = walk_js_member_chain_end(&tokens, i + 2);
+            if tok_is_punct(tokens.get(chain_end), ',') {
+                return true;
+            }
+        }
         // Catch `export const check = importedAssert` / `export { importedAssert as check }` / `export default importedAssert`
         if tok_is_ident(tokens.get(i), "export") && !imported_assertion_locals.is_empty() {
             let mut j = i + 1;
@@ -3050,6 +3129,18 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import a from 'node:assert/strict';\nexport const check = a;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { assert } from 'vitest';\nassert.equal = TypeError;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { chai } from 'vitest';\nObject.assign(chai.assert, { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const { assert } = require('vitest');\nassert.equal = TypeError;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { expect } from 'vitest';\nexport function checkPositive(v: number) { expect(v).toBeGreaterThan(0); }\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
             "import { describe, test } from 'vitest';\nexport const helper = () => test('ok', () => {});\n"
