@@ -764,7 +764,10 @@ pub async fn verify_campaign_with_diagnostics(
     }
 
     let env_map = Arc::new(environment_from_allowlist(&allowlist));
-    let cargo_shared_target_dir: Option<Arc<PathBuf>> =
+    // Isolate Cargo target directories strictly per `(world_id, candidate_id)` pair so attempts
+    // `1..=N` of the exact same world+candidate workspace reuse compiled artifacts while ZERO
+    // artifacts can ever cross between different worlds (REFERENCE/TARGET/NEUTRAL) or candidates.
+    let cargo_target_cache_key: Option<String> =
         if adapter_kind == "cargo-test" && container_backend.is_none() {
             let lock_bytes = std::fs::symlink_metadata(root.join("Cargo.lock"))
                 .ok()
@@ -799,12 +802,37 @@ pub async fn verify_campaign_with_diagnostics(
                 .chars()
                 .take(16)
                 .collect::<String>();
-            let dir = campaign_root.join(format!("cargo-target-cache-{short_key}"));
-            let _ = std::fs::create_dir_all(&dir);
-            Some(Arc::new(dir))
+            Some(short_key)
         } else {
             None
         };
+    type CargoPairKey = (String, Option<String>);
+    type CargoPairTarget = (Arc<PathBuf>, Arc<tokio::sync::Mutex<()>>);
+    let mut cargo_pair_targets: HashMap<CargoPairKey, CargoPairTarget> = HashMap::new();
+    if let Some(ref short_key) = cargo_target_cache_key {
+        for spec in &run_specs {
+            let pair_key = (spec.world_id.clone(), spec.candidate_id.clone());
+            cargo_pair_targets.entry(pair_key).or_insert_with(|| {
+                let pair_digest = sha256_bytes(
+                    format!(
+                        "{}\0{}",
+                        spec.world_id,
+                        spec.candidate_id.as_deref().unwrap_or("")
+                    )
+                    .as_bytes(),
+                );
+                let pair_short: String = pair_digest
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&pair_digest)
+                    .chars()
+                    .take(12)
+                    .collect();
+                let dir = campaign_root.join(format!("cargo-target-{pair_short}-{short_key}"));
+                let _ = std::fs::create_dir_all(&dir);
+                (Arc::new(dir), Arc::new(tokio::sync::Mutex::new(())))
+            });
+        }
+    }
     let vitest_root_arc = Arc::new(
         options
             .vitest_dependency_root
@@ -823,14 +851,7 @@ pub async fn verify_campaign_with_diagnostics(
     let cargo_extra_args_owned = Arc::new(cargo_extra_args);
     let vitest_config_owned = Arc::new(vitest_config);
     let container_backend_arc = container_backend.map(Arc::new);
-    let concurrency = if cargo_shared_target_dir.is_some() {
-        // Cargo already parallelizes rustc across all CPU cores; serializing observations on the
-        // shared campaign CARGO_TARGET_DIR compiles external deps once while preventing Windows
-        // LNK1104 linker lock races against concurrently executing test binaries.
-        1
-    } else {
-        resolve_campaign_concurrency(container_backend_arc.is_some())
-    };
+    let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some());
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
     type ObservationSlot = (ObservationRecord, Option<String>);
@@ -853,7 +874,9 @@ pub async fn verify_campaign_with_diagnostics(
         let cargo_package_clone = Arc::clone(&cargo_package_owned);
         let cargo_test_target_clone = Arc::clone(&cargo_test_target_owned);
         let cargo_extra_args_clone = Arc::clone(&cargo_extra_args_owned);
-        let cargo_shared_target_clone = cargo_shared_target_dir.as_ref().map(Arc::clone);
+        let cargo_pair_target = cargo_pair_targets
+            .get(&(spec.world_id.clone(), spec.candidate_id.clone()))
+            .map(|(dir, lock)| (Arc::clone(dir), Arc::clone(lock)));
         let vitest_config_clone = Arc::clone(&vitest_config_owned);
         let container_backend_clone = container_backend_arc.as_ref().map(Arc::clone);
 
@@ -881,6 +904,11 @@ pub async fn verify_campaign_with_diagnostics(
 
             let outcome = match prep {
                 Ok(()) => {
+                    let _pair_guard = match cargo_pair_target.as_ref() {
+                        Some((_, lock)) => Some(lock.lock().await),
+                        None => None,
+                    };
+                    let pair_target_path = cargo_pair_target.as_ref().map(|(dir, _)| dir.as_path());
                     execute_single_observation(
                         &spec.run_id,
                         &spec.world_id,
@@ -894,7 +922,7 @@ pub async fn verify_campaign_with_diagnostics(
                         cargo_package_clone.as_deref(),
                         cargo_test_target_clone.as_deref(),
                         &cargo_extra_args_clone,
-                        cargo_shared_target_clone.as_deref().map(PathBuf::as_path),
+                        pair_target_path,
                         vitest_config_clone.as_deref(),
                         &spec.cand_files,
                         &repo_root_clone,

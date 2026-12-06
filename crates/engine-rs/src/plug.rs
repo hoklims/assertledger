@@ -343,6 +343,71 @@ fn parse_git_config_bool(val: &str) -> Option<bool> {
     }
 }
 
+fn is_null_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.eq_ignore_ascii_case("nul")
+            || raw.eq_ignore_ascii_case("\\\\.\\nul")
+            || raw == "/dev/null"
+    }
+    #[cfg(not(windows))]
+    {
+        raw == "/dev/null"
+    }
+}
+
+fn discover_platform_git_system_configs() -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        if let Some(pd) = std::env::var_os("PROGRAMDATA") {
+            push_unique(PathBuf::from(pd).join("Git").join("config"));
+        }
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)"] {
+            if let Some(pf) = std::env::var_os(env_key) {
+                push_unique(PathBuf::from(pf).join("Git").join("etc").join("gitconfig"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        push_unique(PathBuf::from("/etc/gitconfig"));
+        push_unique(PathBuf::from("/usr/local/etc/gitconfig"));
+        push_unique(PathBuf::from("/opt/homebrew/etc/gitconfig"));
+    }
+
+    // Also locate `git` on PATH in pure Rust (zero process spawning) and inspect its prefix's
+    // `etc/gitconfig` (covers custom prefixes, portable Git for Windows, Homebrew, Nix, etc.).
+    if let Some(path_var) = std::env::var_os("PATH") {
+        let exe_name = if cfg!(windows) { "git.exe" } else { "git" };
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                let resolved = node_realpath(&candidate).unwrap_or(candidate);
+                if let Some(bin_dir) = resolved.parent()
+                    && let Some(prefix) = bin_dir.parent()
+                {
+                    push_unique(prefix.join("etc").join("gitconfig"));
+                    // Git for Windows often places `git.exe` in `<Git>/cmd/git.exe` or `<Git>/mingw64/bin/git.exe`
+                    if let Some(grand) = prefix.parent() {
+                        push_unique(grand.join("etc").join("gitconfig"));
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    paths
+}
+
 fn scan_git_config_file_for_hooks_path(
     path: &Path,
     depth: usize,
@@ -351,6 +416,11 @@ fn scan_git_config_file_for_hooks_path(
     worktree_config_enabled: Option<&mut bool>,
 ) {
     if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
+        return;
+    }
+    // Git explicitly documents setting `GIT_CONFIG_GLOBAL=/dev/null` or `GIT_CONFIG_SYSTEM=/dev/null`
+    // to skip reading that configuration scope.
+    if is_null_device_path(path) {
         return;
     }
     let meta = match fs::symlink_metadata(path) {
@@ -444,20 +514,28 @@ fn scan_git_config_file_for_hooks_path(
         };
         let key_trimmed = key.trim();
         let cleaned = clean_git_config_value(val);
+        if section == Section::Core && key_trimmed.eq_ignore_ascii_case("hookspath") {
+            if cleaned.is_empty() {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "Git config '{}' sets an empty core.hooksPath; default .git/hooks is disabled",
+                    path.display()
+                ));
+                return;
+            }
+            if conditional {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "conditional Git [includeIf] in '{}' sets core.hooksPath ('{cleaned}'); cannot statically prove effective hooksPath",
+                    path.display()
+                ));
+                return;
+            }
+            *current = EffectiveGitHooksPath::Custom(cleaned);
+            continue;
+        }
         if cleaned.is_empty() {
             continue;
         }
         match section {
-            Section::Core if key_trimmed.eq_ignore_ascii_case("hookspath") => {
-                if conditional {
-                    *current = EffectiveGitHooksPath::Indeterminate(format!(
-                        "conditional Git [includeIf] in '{}' sets core.hooksPath ('{cleaned}'); cannot statically prove effective hooksPath",
-                        path.display()
-                    ));
-                    return;
-                }
-                *current = EffectiveGitHooksPath::Custom(cleaned);
-            }
             Section::Extensions if key_trimmed.eq_ignore_ascii_case("worktreeconfig") => {
                 if let Some(flag_ref) = wt_flag.as_deref_mut() {
                     if conditional {
@@ -527,14 +605,9 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
                 scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state, None);
             }
         } else {
-            #[cfg(unix)]
-            scan_git_config_file_for_hooks_path(
-                Path::new("/etc/gitconfig"),
-                0,
-                false,
-                &mut state,
-                None,
-            );
+            for sys_cfg in discover_platform_git_system_configs() {
+                scan_git_config_file_for_hooks_path(&sys_cfg, 0, false, &mut state, None);
+            }
         }
     }
 

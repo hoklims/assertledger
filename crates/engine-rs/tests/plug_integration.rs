@@ -649,6 +649,22 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
         "config.worktree must apply once extensions.worktreeConfig = true"
     );
 
+    // Explicitly empty `hooksPath = ""` disables `.git/hooks` in Git and must fail closed.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = \"\"\n",
+    )
+    .expect("write empty hooksPath");
+    let empty_hp = read_plug_gate_details(comment_repo.path());
+    assert!(!empty_hp.git_gate_active);
+    assert!(
+        empty_hp
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("empty core.hooksPath")
+    );
+
     // Included `[include] path = ...` setting `core.hooksPath` is resolved in pure Rust,
     // and `[includeIf]` setting `core.hooksPath` fails closed as Indeterminate.
     let inc_repo = TempRepo::new("plug-git-config-include");
