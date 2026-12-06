@@ -162,13 +162,13 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
 /// Strips single-line and multi-line comments and string literal interiors from one line
 /// for lightweight brace-depth and `mod` block tracking.
 fn strip_comments_and_strings_for_braces(line: &str, in_block_comment: &mut bool) -> String {
-    let bytes = line.as_bytes();
+    let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut in_string = false;
-    while i < bytes.len() {
+    while i < chars.len() {
         if *in_block_comment {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '/' {
                 *in_block_comment = false;
                 out.push(' ');
                 i += 2;
@@ -178,44 +178,62 @@ fn strip_comments_and_strings_for_braces(line: &str, in_block_comment: &mut bool
             continue;
         }
         if in_string {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if chars[i] == '\\' && i + 1 < chars.len() {
                 i += 2;
                 continue;
             }
-            if bytes[i] == b'"' {
+            if chars[i] == '"' {
                 in_string = false;
             }
             i += 1;
             continue;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
             break;
         }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        if i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '*' {
             *in_block_comment = true;
             i += 2;
             continue;
         }
-        if bytes[i] == b'"' {
+        if chars[i] == '"' {
             in_string = true;
             i += 1;
             continue;
         }
         // Handle char literals like `'{'` or `'}'` so they do not perturb brace depth.
-        if bytes[i] == b'\'' {
-            if i + 2 < bytes.len() && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+        if chars[i] == '\'' {
+            if i + 2 < chars.len() && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
                 i += 3;
                 continue;
             }
-            if i + 3 < bytes.len() && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+            if i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'' {
                 i += 4;
                 continue;
             }
         }
-        out.push(bytes[i] as char);
+        out.push(chars[i]);
         i += 1;
     }
     out
+}
+
+/// Extracts a valid Rust identifier prefix, preserving Unicode characters and `r#` raw identifiers.
+fn extract_rust_ident_prefix(raw: &str) -> String {
+    let (prefix, rest) = if let Some(after) = raw.strip_prefix("r#") {
+        ("r#", after)
+    } else {
+        ("", raw)
+    };
+    let body: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{body}")
+    }
 }
 
 fn parse_inline_mod_decl(cleaned: &str) -> Option<(String, bool)> {
@@ -233,10 +251,7 @@ fn parse_inline_mod_decl(cleaned: &str) -> Option<(String, bool)> {
     if cleaned.contains(';') && !cleaned.contains('{') {
         return None;
     }
-    let ident: String = raw_name
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
+    let ident = extract_rust_ident_prefix(raw_name);
     if ident.is_empty() {
         return None;
     }
@@ -303,10 +318,7 @@ pub fn extract_rust_qualified_tests(file_prefix: &[String], source: &str) -> Vec
                 if let Some(fn_pos) = tokens.iter().position(|&t| t == "fn")
                     && let Some(raw_ident) = tokens.get(fn_pos + 1)
                 {
-                    let ident: String = raw_ident
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                        .collect();
+                    let ident = extract_rust_ident_prefix(raw_ident);
                     if !ident.is_empty() {
                         let mut full_parts: Vec<&str> =
                             file_prefix.iter().map(String::as_str).collect();
@@ -2087,6 +2099,18 @@ mod nested {
         assert!(source_shadows_rust_assertion_macro(
             "macro_rules! assert { ($x:expr) => { panic!(\"boom\") }; }\n"
         ));
+        // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
+        let unicode_raw_names = extract_rust_test_names(
+            "#[test]\nfn r#type() {}\n#[test]\nfn vérifie() {}\nmod r#match {\n  #[test]\n  fn r#async() {}\n}\n",
+        );
+        assert_eq!(
+            unicode_raw_names,
+            vec![
+                "r#match::r#async".to_string(),
+                "r#type".to_string(),
+                "vérifie".to_string(),
+            ]
+        );
         assert!(!source_shadows_rust_assertion_macro(
             "#[test] fn ok() { assert_eq!(1, 1); }\n"
         ));

@@ -768,27 +768,41 @@ fn tokenize_js_for_shadow_scan(source: &str) -> Vec<JsTok> {
          tokens: &mut Vec<JsTok>,
          template_expr_depths: &mut Vec<usize>| {
             let mut val = String::new();
+            let mut has_escape = false;
             while *i < chars.len() {
                 if chars[*i] == '\\' && *i + 1 < chars.len() {
+                    has_escape = true;
                     val.push(chars[*i + 1]);
                     *i += 2;
                     continue;
                 }
                 if chars[*i] == '$' && *i + 1 < chars.len() && chars[*i + 1] == '{' {
-                    tokens.push(JsTok::Str(val));
+                    if has_escape {
+                        tokens.push(JsTok::EscapedStr);
+                    } else {
+                        tokens.push(JsTok::Str(val));
+                    }
                     template_expr_depths.push(0);
                     *i += 2;
                     return;
                 }
                 if chars[*i] == '`' {
-                    tokens.push(JsTok::Str(val));
+                    if has_escape {
+                        tokens.push(JsTok::EscapedStr);
+                    } else {
+                        tokens.push(JsTok::Str(val));
+                    }
                     *i += 1;
                     return;
                 }
                 val.push(chars[*i]);
                 *i += 1;
             }
-            tokens.push(JsTok::Str(val));
+            if has_escape {
+                tokens.push(JsTok::EscapedStr);
+            } else {
+                tokens.push(JsTok::Str(val));
+            }
         };
 
     while i < len {
@@ -1005,6 +1019,25 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     break;
                 }
                 j += 1;
+            }
+        }
+        // Reject dynamic `import('vitest')` / `import('chai')` / `import('node:assert')` (or escaped
+        // dynamic import specifiers) in workspace helpers so helpers cannot obtain and mutate a
+        // live assertion namespace outside static `import` / `require` tracking.
+        if tok_is_ident(tokens.get(i), "import")
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            match (tokens.get(i + 2), tokens.get(i + 3)) {
+                (Some(JsTok::Str(spec)), Some(JsTok::Punct(')'))) => {
+                    if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                        || is_assertion_module_subpath_or_query(spec)
+                    {
+                        return true;
+                    }
+                }
+                (Some(JsTok::EscapedStr), _) => return true,
+                _ => {}
             }
         }
         // Track any workspace helper importing a trusted assertion module so we catch indirect
@@ -2168,6 +2201,66 @@ fn is_executable_js_ts_file_name(name: &str) -> bool {
         || lower.ends_with(".cjs")
 }
 
+/// Known static/binary asset formats that are never executed as JS/TS modules.
+/// Extensionless files (e.g. `import './patch'`) and unknown extensions are NOT exempted so they
+/// are always audited fail-closed.
+fn is_known_non_executable_asset_file_name(name: &str) -> bool {
+    let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "ico"
+            | "bmp"
+            | "svg"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "ogg"
+            | "webm"
+            | "pdf"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "wasm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "styl"
+            | "json"
+            | "jsonc"
+            | "json5"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "csv"
+            | "txt"
+            | "md"
+            | "mdx"
+            | "html"
+            | "htm"
+            | "graphql"
+            | "gql"
+            | "sql"
+            | "glsl"
+            | "vert"
+            | "frag"
+    )
+}
+
 /// Lexically normalizes `.` and `..` path components without following symlinks on disk.
 fn normalize_lexical_path(path: &Path) -> std::path::PathBuf {
     use std::path::Component;
@@ -2375,13 +2468,10 @@ fn candidate_imported_helpers_patch_assertions(
             return true;
         }
         let Some(target) = resolve_local_js_module(&base_dir, &spec) else {
-            // If an explicit relative executable spec cannot be resolved on disk inside an
-            // existing workspace, fail closed only when workspace itself exists and spec looks executable.
-            let has_asset_ext = Path::new(clean_spec)
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| !is_executable_js_ts_file_name(&format!("x.{e}")));
-            if workspace.is_dir() && !has_asset_ext {
+            // If an explicit relative non-asset spec cannot be resolved on disk inside an
+            // existing workspace, fail closed (do not exempt extensionless or unknown extensions).
+            let has_known_asset_ext = is_known_non_executable_asset_file_name(clean_spec);
+            if workspace.is_dir() && !has_known_asset_ext {
                 return true;
             }
             continue;
@@ -2389,9 +2479,10 @@ fn candidate_imported_helpers_patch_assertions(
         if path_escapes_or_traverses_symlink(workspace, &target) {
             return true;
         }
-        // Skip non-executable static/binary assets (e.g. `.png`, `.svg`, `.css`, `.json`, `.wasm`)
+        // Skip ONLY explicitly known static/binary assets (e.g. `.png`, `.svg`, `.css`, `.json`).
+        // Extensionless files (e.g. `import './patch'`) and all JS/TS extensions MUST be audited.
         let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !is_executable_js_ts_file_name(file_name) {
+        if is_known_non_executable_asset_file_name(file_name) {
             continue;
         }
         if !visited.insert(target.clone()) {
@@ -2452,7 +2543,14 @@ fn workspace_shadows_js_assertion_api(
             }
             if ft.is_dir() {
                 stack.push(path);
-            } else if ft.is_file() && is_executable_js_ts_file_name(&name_str) {
+            } else if ft.is_file()
+                && (is_executable_js_ts_file_name(&name_str)
+                    || (!name_str.contains('.')
+                        && !matches!(
+                            name_str.as_ref(),
+                            "LICENSE" | "Makefile" | "Dockerfile" | "README" | "CHANGELOG"
+                        )))
+            {
                 inspected += 1;
                 if inspected > WORKSPACE_JS_SCAN_FILE_LIMIT {
                     // Fail closed if the workspace exceeds our scan budget so uninspected
@@ -3475,6 +3573,70 @@ mod tests {
         );
         assert!(!workspace_shadows_js_assertion_api(&cycle_ws, &cycle_cands));
         let _ = std::fs::remove_dir_all(&cycle_ws);
+
+        // Dynamic `import('vitest')` inside an imported helper mutating `assert.equal` MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "export async function patch() { const { assert } = await import('vitest'); assert.equal = TypeError; }\n"
+        ));
+
+        // Extensionless imported module (`import './patch'` -> `patch`) mutating assertions MUST be audited & rejected!
+        let extless_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-extless-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&extless_ws);
+        std::fs::create_dir_all(extless_ws.join("src")).expect("create src");
+        std::fs::write(
+            extless_ws.join("src/patch"),
+            "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+        )
+        .expect("write extensionless patch");
+        let mut extless_cands = HashMap::new();
+        extless_cands.insert(
+            "tests/regression.test.ts".to_string(),
+            "import '../src/patch';\nimport { assert, test } from 'vitest';\ntest('x', () => assert.equal(1, 2));\n"
+                .to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(
+            &extless_ws,
+            &extless_cands
+        ));
+        let _ = std::fs::remove_dir_all(&extless_ws);
+
+        // Escaped template-literal dynamic import specifier (`import(`./node_modules/\u0070atch.mjs`)`) MUST fail closed!
+        let esc_tpl_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-esc-tpl-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&esc_tpl_ws);
+        std::fs::create_dir_all(esc_tpl_ws.join("src/node_modules"))
+            .expect("create src/node_modules");
+        std::fs::write(
+            esc_tpl_ws.join("src/loader.mjs"),
+            "export async function load() { await import(`./node_modules/\\u0070atch.mjs`); }\n",
+        )
+        .expect("write loader");
+        std::fs::write(
+            esc_tpl_ws.join("src/node_modules/u0070atch.mjs"),
+            "export const decoy = true;\n",
+        )
+        .expect("write decoy");
+        std::fs::write(
+            esc_tpl_ws.join("src/node_modules/patch.mjs"),
+            "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+        )
+        .expect("write real patch");
+        let mut esc_tpl_cands = HashMap::new();
+        esc_tpl_cands.insert(
+            "tests/regression.test.ts".to_string(),
+            "import { load } from '../src/loader.mjs';\nimport { assert, test } from 'vitest';\ntest('x', async () => { await load(); assert.equal(1, 2); });\n"
+                .to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(
+            &esc_tpl_ws,
+            &esc_tpl_cands
+        ));
+        let _ = std::fs::remove_dir_all(&esc_tpl_ws);
         assert!(!source_patches_global_js_assertion_api(
             "import { describe, test } from 'vitest';\nexport const helper = () => test('ok', () => {});\n"
         ));
