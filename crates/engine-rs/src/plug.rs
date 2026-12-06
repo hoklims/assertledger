@@ -444,6 +444,44 @@ fn is_strict_git_hook_command_line(line: &str) -> bool {
     cmd_tokens[3..].contains(&"--strict")
 }
 
+fn line_has_unbounded_shell_control_flow(code: &str) -> bool {
+    // Conservatively reject any control-flow keyword, function definition, subshell, heredoc,
+    // line continuation, or compound operator whose unconditional execution cannot be proven.
+    if code.ends_with('\\')
+        || code.contains("<<")
+        || code.contains("||")
+        || code.contains("&&")
+        || code.contains(';')
+        || code.contains('{')
+        || code.contains('}')
+        || code.contains('(')
+        || code.contains(')')
+    {
+        return true;
+    }
+    let first = code.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "if" | "elif"
+            | "else"
+            | "then"
+            | "fi"
+            | "case"
+            | "esac"
+            | "for"
+            | "while"
+            | "until"
+            | "select"
+            | "do"
+            | "done"
+            | "function"
+            | "exit"
+            | "return"
+            | "eval"
+            | "trap"
+    )
+}
+
 fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
     // Fast path: exact byte-for-byte match with AssertLedger's managed strict pre-push wrapper.
     if content == git_pre_push_hook_content(true) {
@@ -470,25 +508,29 @@ fn script_invokes_strict_git_hook_unconditionally(content: &str) -> bool {
                 .any(|flag| flag.starts_with('-') && !flag.starts_with("--") && flag.contains('e'))
         {
             exit_on_error = true;
+            continue;
         }
-        // An unconditional `exit 0` before the hook short-circuits execution.
-        if !found_invocation && (code == "exit 0" || code == "exit") {
-            return false;
-        }
-        if is_strict_git_hook_command_line(code) {
-            found_invocation = true;
-            // `exec assertledger hook git --strict` replaces the shell process directly.
-            if code.starts_with("exec ") {
-                return true;
+        if !found_invocation {
+            // Before the strict invocation, reject ANY shell control flow, function, subshell,
+            // compound operator, or early exit so conditional/unreachable invocations never pass.
+            if line_has_unbounded_shell_control_flow(code) {
+                return false;
+            }
+            if is_strict_git_hook_command_line(code) {
+                found_invocation = true;
+                // Because zero control-flow constructs preceded this top-level line, `exec`
+                // unconditionally replaces the shell process with the strict hook.
+                if code.starts_with("exec ") {
+                    return true;
+                }
             }
             continue;
         }
-        if found_invocation {
-            // Without `set -e`, a subsequent command or `exit 0` overwrites `$?`.
-            has_commands_after_invocation = true;
-            if code == "exit 0" || code == "exit" {
-                return false;
-            }
+        // After the strict invocation, any subsequent command without `set -e` (or any explicit
+        // `exit 0` / `exit`) could overwrite `$?`.
+        has_commands_after_invocation = true;
+        if code == "exit 0" || code == "exit" {
+            return false;
         }
     }
     found_invocation && (!has_commands_after_invocation || exit_on_error)
