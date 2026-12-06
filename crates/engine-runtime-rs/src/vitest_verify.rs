@@ -1281,8 +1281,10 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 }
             }
         }
-        // Reject `vi.stubGlobal(...)` / `stubGlobal(...)` / `vi.mock('vitest', ...)` / `vi.doMock('chai', ...)`
-        // / `vi.spyOn(globalThis, ...)` whether `vi` was explicitly imported or exposed via Vitest `globals: true`.
+        // Reject global/unimported Vitest `vi` mutations (`vi.stubGlobal`, `vi.mock('node:' + 'assert')`,
+        // `vi.doMock`, `vi.hoisted`, `vi.spyOn`, `vi[...]`, `const { mock } = vi`) by enforcing the same
+        // strict `ALLOWED_VI_SAFE_METHODS` positive allowlist on global `vi` member/bracket/alias accesses,
+        // AND fail closed on computed/non-literal `mock(...)` / `doMock(...)` module specifiers.
         if tok_is_ident(tokens.get(i), "stubGlobal") && tok_is_punct(tokens.get(i + 1), '(') {
             return true;
         }
@@ -1293,25 +1295,40 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
         {
             return true;
         }
-        if tok_is_ident(tokens.get(i), "vi")
-            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-            && tok_is_punct(tokens.get(i + 1), '[')
+        if tok_is_ident(tokens.get(i), "vi") && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
         {
-            return true;
+            if tok_is_punct(tokens.get(i + 1), '.') || tok_is_punct(tokens.get(i + 1), '[') {
+                let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
+                if !helper_assertion_call_chain_is_non_mutating(
+                    &tokens,
+                    Some("vi"),
+                    i + 1,
+                    chain_end,
+                ) {
+                    return true;
+                }
+            } else if i > 0 && tok_is_punct(tokens.get(i - 1), '=') {
+                // Reject bare aliasing/destructuring of global `vi` (`const { mock } = vi;`, `const v = vi;`)
+                // while still allowing `const spy = vi.fn();` validated by the branch above.
+                return true;
+            }
         }
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(s)) if s == "mock" || s == "doMock"
         ) && tok_is_punct(tokens.get(i + 1), '(')
-            && (matches!(tokens.get(i + 2), Some(JsTok::EscapedStr))
-                || matches!(
-                    tokens.get(i + 2),
-                    Some(JsTok::Str(spec))
-                        if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
-                            || is_assertion_module_subpath_or_query(spec)
-                ))
         {
-            return true;
+            match (tokens.get(i + 2), tokens.get(i + 3)) {
+                (Some(JsTok::Str(spec)), Some(JsTok::Punct(',' | ')'))) => {
+                    if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                        || is_assertion_module_subpath_or_query(spec)
+                    {
+                        return true;
+                    }
+                }
+                // Fail closed on computed or escaped module names (e.g. `mock('node:' + 'assert/strict', ...)`)
+                _ => return true,
+            }
         }
         // Catch global object mutations (`globalThis.expect = ...`, `Object.defineProperty(globalThis, ...)`, etc.)
         if tok_is_global_object(tokens.get(i)) {
@@ -3768,6 +3785,12 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "vi.stubGlobal('assert', { equal: TypeError });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "vi.hoisted(() => vi.resetModules());\nvi.mock('node:' + 'assert/strict', () => ({ default: { equal: TypeError } }));\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const { mock } = vi;\nmock('node:' + 'assert/strict', () => ({}));\n"
         ));
         assert!(source_shadows_js_assertion_api(
             "import { vi, test } from 'vitest';\ntest('x', () => { vi.stubGlobal('assert', { equal: TypeError }); assert.equal(1, 2); });\n"
