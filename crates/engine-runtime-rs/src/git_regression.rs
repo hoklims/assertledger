@@ -458,7 +458,10 @@ fn require_utf8_entry(
     decode_git_text(bytes, &format!("{code}_INVALID_UTF8"))
 }
 
-fn assert_package_boundary(revisions: &[ResolvedRevision]) -> Result<(), String> {
+fn assert_package_boundary(
+    revisions: &[ResolvedRevision],
+    allow_runtime_dependencies: bool,
+) -> Result<(), String> {
     let mut identity_paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for rev in revisions {
@@ -494,11 +497,13 @@ fn assert_package_boundary(revisions: &[ResolvedRevision]) -> Result<(), String>
         let obj = parsed
             .as_object()
             .ok_or_else(|| "GIT_PACKAGE_JSON_INVALID".to_string())?;
-        for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
-            if let Some(deps) = obj.get(key).and_then(Value::as_object)
-                && !deps.is_empty()
-            {
-                return Err("GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED".to_string());
+        if !allow_runtime_dependencies {
+            for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                if let Some(deps) = obj.get(key).and_then(Value::as_object)
+                    && !deps.is_empty()
+                {
+                    return Err("GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED".to_string());
+                }
             }
         }
     }
@@ -805,9 +810,6 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
     load_blobs(&repository, &mut revisions, &mut budget).await?;
     validate_topology(&revisions, &test, &base_tests)?;
     let is_cargo_test = test.ends_with(".rs");
-    if !is_cargo_test {
-        assert_package_boundary(&revisions)?;
-    }
 
     let reference = &revisions[0];
     let target = &revisions[1];
@@ -821,6 +823,39 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         MAXIMUM_CANDIDATE_BYTES,
         "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
     )?;
+    let configured_adapter_obj =
+        std::fs::read_to_string(repository.join("assertledger.config.json"))
+            .or_else(|_| std::fs::read_to_string(repository.join("testforge.config.json")))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.get("adapter").cloned());
+    let configured_adapter = configured_adapter_obj
+        .as_ref()
+        .and_then(|a| a.get("kind"))
+        .and_then(Value::as_str)
+        .map(String::from);
+    let imports_specifier = |source: &str, file: &str, target_spec: &str| {
+        engine_rs::test_closure::init_javascript_module_specifiers(source, file)
+            .ok()
+            .is_some_and(|specs| specs.iter().any(|spec| spec == target_spec))
+    };
+    let is_vitest = !is_cargo_test
+        && (imports_specifier(&candidate_content, &test, "vitest")
+            || base_tests.iter().any(|bt| {
+                reference
+                    .entries
+                    .get(bt)
+                    .and_then(|e| e.bytes.as_deref())
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .is_some_and(|s| imports_specifier(s, bt, "vitest"))
+            })
+            || configured_adapter.as_deref() == Some("vitest"));
+    if !is_cargo_test {
+        // Vitest apps routinely declare runtime `dependencies` (e.g. React, Zod); enforce
+        // package-identity consistency across revisions for all JS/TS adapters, and apply the
+        // legacy zero-runtime-dependency restriction only to `node-test` / `bun-test`.
+        assert_package_boundary(&revisions, is_vitest)?;
+    }
 
     let out_target = repository.join(&out);
     if std::fs::symlink_metadata(&out_target).is_ok() {
@@ -879,23 +914,6 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
         }
 
         let is_container = container_cfg.is_some();
-        let imports_specifier = |source: &str, file: &str, target_spec: &str| {
-            engine_rs::test_closure::init_javascript_module_specifiers(source, file)
-                .ok()
-                .is_some_and(|specs| specs.iter().any(|spec| spec == target_spec))
-        };
-        let configured_adapter_obj = std::fs::read_to_string(
-            repository.join("assertledger.config.json"),
-        )
-        .or_else(|_| std::fs::read_to_string(repository.join("testforge.config.json")))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|v| v.get("adapter").cloned());
-        let configured_adapter = configured_adapter_obj
-            .as_ref()
-            .and_then(|a| a.get("kind"))
-            .and_then(Value::as_str)
-            .map(String::from);
         let configured_vitest_config = configured_adapter_obj
             .as_ref()
             .filter(|a| a.get("kind").and_then(Value::as_str) == Some("vitest"))
@@ -934,17 +952,6 @@ async fn qualify(options: &GitRegressionOptions, mode: &str) -> Result<Value, St
                     .collect::<Vec<_>>()
             })
             .filter(|v| !v.is_empty());
-        let is_vitest = !is_cargo_test
-            && (imports_specifier(&candidate_content, &test, "vitest")
-                || base_tests.iter().any(|bt| {
-                    reference
-                        .entries
-                        .get(bt)
-                        .and_then(|e| e.bytes.as_deref())
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .is_some_and(|s| imports_specifier(s, bt, "vitest"))
-                })
-                || configured_adapter.as_deref() == Some("vitest"));
         let is_bun_test = !is_cargo_test
             && !is_vitest
             && (imports_specifier(&candidate_content, &test, "bun:test")

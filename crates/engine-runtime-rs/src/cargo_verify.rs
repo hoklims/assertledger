@@ -1332,19 +1332,27 @@ fn parse_libtest_stdout(stdout: &str) -> ParsedCargoTestOutput {
         }
 
         // Individual test result lines: `test foo::bar ... ok` / `FAILED` / `ignored`
+        // Strip libtest's ` - should panic` display annotation so `#[should_panic]` tests match
+        // both `--exact` filter names and `---- <name> stdout ----` failure blocks.
         if let Some(rest) = trimmed.strip_prefix("test ") {
             if let Some(name) = rest.strip_suffix(" ... ok") {
-                out.passed.push(name.trim().to_string());
+                let clean = name.trim();
+                let clean = clean.strip_suffix(" - should panic").unwrap_or(clean);
+                out.passed.push(clean.to_string());
                 continue;
             }
             if let Some(name) = rest.strip_suffix(" ... FAILED") {
-                out.failed.push(name.trim().to_string());
+                let clean = name.trim();
+                let clean = clean.strip_suffix(" - should panic").unwrap_or(clean);
+                out.failed.push(clean.to_string());
                 continue;
             }
             if let Some((name, status)) = rest.rsplit_once(" ... ")
                 && status.starts_with("ignored")
             {
-                out.ignored.push(name.trim().to_string());
+                let clean = name.trim();
+                let clean = clean.strip_suffix(" - should panic").unwrap_or(clean);
+                out.ignored.push(clean.to_string());
                 continue;
             }
         }
@@ -1930,6 +1938,10 @@ pub async fn execute_cargo_test_observation(
                     {
                         candidate_owned_failures += 1;
                     }
+                } else {
+                    // Fail closed on any executed failure in Pass 2 that cannot be accounted for
+                    // in `exact_set` so unexpected runtime failures are never silently dropped.
+                    candidate_failure_count += 1;
                 }
             }
         }
@@ -2288,6 +2300,27 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             false,
             None,
         ));
+
+        // `#[should_panic]` libtest display annotations (` - should panic`) MUST be stripped!
+        let sp_stdout = "\
+running 2 tests
+test tests::panics_ok - should panic ... ok
+test tests::wrong_panic - should panic ... FAILED
+
+failures:
+
+---- tests::wrong_panic stdout ----
+note: panic did not contain expected string
+
+failures:
+    tests::wrong_panic
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        let sp_parsed = parse_libtest_stdout(sp_stdout);
+        assert_eq!(sp_parsed.passed, vec!["tests::panics_ok".to_string()]);
+        assert_eq!(sp_parsed.failed, vec!["tests::wrong_panic".to_string()]);
+        assert!(sp_parsed.failure_blocks.contains_key("tests::wrong_panic"));
 
         // Printing a forged panic header followed by `failures:` before a real panic MUST NOT truncate
         // the failure block — the real panic header remains inside the block so unique-header fails closed!
