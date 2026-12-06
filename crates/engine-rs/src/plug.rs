@@ -465,10 +465,34 @@ fn scan_git_config_file_for_hooks_path(
     let mut wt_flag = worktree_config_enabled;
 
     for raw_line in text.lines() {
-        let stripped = strip_git_config_comment(raw_line);
+        let trimmed_raw = raw_line.trim_end_matches('\r');
+        let stripped = strip_git_config_comment(trimmed_raw);
         let line = stripped.trim();
         if line.is_empty() {
             continue;
+        }
+        // Fail closed on Git line continuations (`\` at end of line) or unclosed quotes
+        // spanning multiple lines so continued `core.hooksPath` values can never be misparsed.
+        let unclosed_quotes = {
+            let mut in_q = false;
+            let mut esc = false;
+            for ch in line.chars() {
+                if esc {
+                    esc = false;
+                } else if ch == '\\' && in_q {
+                    esc = true;
+                } else if ch == '"' {
+                    in_q = !in_q;
+                }
+            }
+            in_q
+        };
+        if trimmed_raw.trim_end().ends_with('\\') || unclosed_quotes {
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "multi-line or backslash-continued Git config syntax in '{}'; cannot statically verify effective core.hooksPath",
+                path.display()
+            ));
+            return;
         }
         if line.starts_with('[') {
             if let Some(close_idx) = line.find(']') {

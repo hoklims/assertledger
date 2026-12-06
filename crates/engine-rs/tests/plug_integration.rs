@@ -665,6 +665,22 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
             .contains("empty core.hooksPath")
     );
 
+    // Backslash-continued multi-line Git config values must fail closed as Indeterminate.
+    fs::write(
+        comment_repo.path().join(".git/config"),
+        "[core]\n\thooksPath = .githooks\\\n/sub\n",
+    )
+    .expect("write continued hooksPath");
+    let cont_hp = read_plug_gate_details(comment_repo.path());
+    assert!(!cont_hp.git_gate_active);
+    assert!(
+        cont_hp
+            .gate_warning
+            .as_deref()
+            .unwrap_or("")
+            .contains("multi-line")
+    );
+
     // Included `[include] path = ...` setting `core.hooksPath` is resolved in pure Rust,
     // and `[includeIf]` setting `core.hooksPath` fails closed as Indeterminate.
     let inc_repo = TempRepo::new("plug-git-config-include");

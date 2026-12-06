@@ -25,10 +25,7 @@ use engine_rs::container::{
     CONTAINER_REPORTER_FILE, CONTAINER_RESULT_FILE, ContainerAsset, ContainerIsolation,
     DEFAULT_CONTAINER_RUNTIME_COMMAND,
 };
-use engine_rs::engine::{
-    assess_repository_links, effective_excludes, repository_inventory_digest, walk_files,
-};
-use engine_rs::test_closure::{TestClosureInput, compute_test_closure};
+use engine_rs::engine::{effective_excludes, repository_inventory_digest, walk_files};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -556,126 +553,13 @@ pub async fn verify_campaign_with_diagnostics(
         }
     }
 
-    // Fail-closed repository link assessment before snapshotting: never silently drop a symlink
-    // that escapes root, enters the base or world/candidate overlay test closure, or cannot be
-    // statically bounded (e.g. non-JS/TS adapters or dynamic imports).
-    let omitted_links: Vec<String> = if inventory.links.is_empty() {
-        Vec::new()
-    } else {
-        let supports_js_closure = matches!(adapter_kind, "node-test" | "bun-test" | "vitest");
-        let mut base_roots: Vec<String> = if supports_js_closure {
-            base_test_files
-                .iter()
-                .filter_map(|p| normalize_relative_path(p).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if adapter_kind == "vitest"
-            && let Some(cfg_path) = vitest_config
-                .as_deref()
-                .and_then(|p| normalize_relative_path(p).ok())
-            && !base_roots.contains(&cfg_path)
-        {
-            base_roots.push(cfg_path);
-        }
-        let closure_roots_opt = if supports_js_closure && !base_roots.is_empty() {
-            Some(base_roots.as_slice())
-        } else {
-            None
-        };
-        let assessment = assess_repository_links(
-            &root,
-            &inventory.files,
-            &inventory.links,
-            closure_roots_opt,
-            true,
-        )?;
-        if let Some((link_path, reason_code)) = assessment.refused {
-            return Err(format!("{reason_code}: {link_path}"));
-        }
-
-        // Also validate every world and candidate overlay variant against the link set so a
-        // candidate or world patch cannot silently depend on an omitted symlink.
-        let mut combined_files_set: HashSet<String> = inventory.files.iter().cloned().collect();
-        let mut overlay_variants: HashMap<String, Vec<String>> = HashMap::new();
-        let mut all_roots: Vec<String> = base_roots;
-        let mut push_overlay = |f: &Value, is_candidate: bool| -> Result<(), String> {
-            let p = f
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "INVALID_OVERLAY_PATH".to_string())?;
-            let c = f
-                .get("content")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "INVALID_OVERLAY_CONTENT".to_string())?;
-            let safe = normalize_relative_path(p)?;
-            let safe_key =
-                engine_rs::common::portable_path_key(&safe).unwrap_or_else(|_| safe.clone());
-            if inventory.links.iter().any(|l| {
-                engine_rs::common::portable_path_key(l).unwrap_or_else(|_| l.clone()) == safe_key
-            }) {
-                return Err(format!("REPOSITORY_LINK_IN_TEST_CLOSURE: {safe}"));
-            }
-            combined_files_set.insert(safe.clone());
-            overlay_variants
-                .entry(safe.clone())
-                .or_default()
-                .push(c.to_string());
-            if is_candidate && !all_roots.contains(&safe) {
-                all_roots.push(safe);
-            }
-            Ok(())
-        };
-        for world in &worlds {
-            if let Some(files) = world.get("files").and_then(Value::as_array) {
-                for f in files {
-                    push_overlay(f, false)?;
-                }
-            }
-        }
-        for cand in &candidates {
-            if let Some(files) = cand.get("files").and_then(Value::as_array) {
-                for f in files {
-                    push_overlay(f, true)?;
-                }
-            }
-        }
-        let mut combined_files: Vec<String> = combined_files_set.into_iter().collect();
-        combined_files.sort_by(|a, b| compare_ordinal(a, b));
-        let closure_input = TestClosureInput {
-            files: combined_files,
-            links: inventory.links.clone(),
-            roots: all_roots,
-            link_targets: None,
-            runner_modules: None,
-            directories: None,
-        };
-        let overlay_closure = compute_test_closure(&closure_input, |rel| {
-            let mut texts = Vec::new();
-            let disk_path = root.join(rel);
-            if std::fs::symlink_metadata(&disk_path).is_ok_and(|m| {
-                !engine_rs::scan::is_symlink_or_reparse_dir(&m) && m.file_type().is_file()
-            }) {
-                texts.push(std::fs::read_to_string(&disk_path).map_err(|e| e.to_string())?);
-            }
-            if let Some(variants) = overlay_variants.get(rel) {
-                texts.extend(variants.iter().cloned());
-            }
-            Ok(texts)
-        })?;
-        if let Some(linked) = overlay_closure.links.first() {
-            return Err(format!("REPOSITORY_LINK_IN_TEST_CLOSURE: {linked}"));
-        }
-        if !overlay_closure.unbounded.is_empty() {
-            return Err(format!("TEST_CLOSURE_UNBOUNDED: {}", inventory.links[0]));
-        }
-
-        let mut safe_omitted = assessment.omitted;
-        safe_omitted.sort_by(|a, b| compare_ordinal(a, b));
-        safe_omitted.dedup();
-        safe_omitted
-    };
+    // Fail closed on ANY unexcluded repository symlink before snapshotting: omitting a symlink
+    // from the frozen snapshot allows tests to branch on its absence via runtime `fs` calls and
+    // seal `VERIFIED` evidence from a tree that diverges from the real checkout.
+    if let Some(first_link) = inventory.links.first() {
+        return Err(format!("UNSUPPORTED_REPOSITORY_SYMLINK: {first_link}"));
+    }
+    let omitted_links: Vec<String> = Vec::new();
 
     let seq = CAMPAIGN_SEQ.fetch_add(1, Ordering::Relaxed);
     let campaign_dir = std::env::temp_dir().join(format!(
