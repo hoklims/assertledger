@@ -2249,20 +2249,55 @@ fn extract_relative_module_specifiers(source: &str) -> Result<Vec<String>, ()> {
     Ok(specs)
 }
 
+/// Checks whether walking `clean_spec` from `base_dir` escapes `workspace` at any intermediate step
+/// or traverses any existing symlink component (including before `..` segments).
+fn raw_spec_escapes_or_traverses_symlink(
+    workspace: &Path,
+    base_dir: &Path,
+    clean_spec: &str,
+) -> bool {
+    use std::path::Component;
+    if path_escapes_or_traverses_symlink(workspace, base_dir) {
+        return true;
+    }
+    let norm_ws = normalize_lexical_path(workspace);
+    let mut cur = normalize_lexical_path(base_dir);
+    for comp in Path::new(clean_spec).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() || !cur.starts_with(&norm_ws) {
+                    return true;
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return true;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
 fn resolve_local_js_module(base_dir: &Path, spec: &str) -> Option<std::path::PathBuf> {
     let clean_spec = spec.split(['?', '#']).next().unwrap_or(spec);
-    let raw = base_dir.join(clean_spec);
+    let raw = normalize_lexical_path(&base_dir.join(clean_spec));
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     candidates.push(raw.clone());
     // TypeScript ESM convention: `import './foo.js'` resolving to `./foo.ts` / `./foo.tsx` / `./foo.mts`
-    if let Some(stem) = clean_spec.strip_suffix(".js") {
+    if let Some(stem) = raw.to_str().and_then(|s| s.strip_suffix(".js")) {
         for ts_ext in &[".ts", ".tsx", ".mts"] {
-            candidates.push(base_dir.join(format!("{stem}{ts_ext}")));
+            candidates.push(std::path::PathBuf::from(format!("{stem}{ts_ext}")));
         }
-    } else if let Some(stem) = clean_spec.strip_suffix(".mjs") {
-        candidates.push(base_dir.join(format!("{stem}.mts")));
-    } else if let Some(stem) = clean_spec.strip_suffix(".cjs") {
-        candidates.push(base_dir.join(format!("{stem}.cts")));
+    } else if let Some(stem) = raw.to_str().and_then(|s| s.strip_suffix(".mjs")) {
+        candidates.push(std::path::PathBuf::from(format!("{stem}.mts")));
+    } else if let Some(stem) = raw.to_str().and_then(|s| s.strip_suffix(".cjs")) {
+        candidates.push(std::path::PathBuf::from(format!("{stem}.cts")));
     }
     const EXTS: &[&str] = &[
         ".ts",
@@ -2335,10 +2370,13 @@ fn candidate_imported_helpers_patch_assertions(
             return true;
         }
         depth_budget -= 1;
+        let clean_spec = spec.split(['?', '#']).next().unwrap_or(&spec);
+        if raw_spec_escapes_or_traverses_symlink(workspace, &base_dir, clean_spec) {
+            return true;
+        }
         let Some(target) = resolve_local_js_module(&base_dir, &spec) else {
             // If an explicit relative executable spec cannot be resolved on disk inside an
             // existing workspace, fail closed only when workspace itself exists and spec looks executable.
-            let clean_spec = spec.split(['?', '#']).next().unwrap_or(&spec);
             let has_asset_ext = Path::new(clean_spec)
                 .extension()
                 .and_then(|e| e.to_str())
