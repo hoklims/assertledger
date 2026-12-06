@@ -187,7 +187,7 @@ fn resolve_inline_path_attr_module_prefix(
 ) -> Option<(CargoTargetKind, Vec<String>)> {
     let norm = rel_path.replace('\\', "/");
     let norm = norm.trim_start_matches("./");
-    let (parent_rel, filename) = match norm.rsplit_once('/') {
+    let (_, filename) = match norm.rsplit_once('/') {
         Some((p, f)) => (p, f),
         None => ("", norm),
     };
@@ -226,47 +226,88 @@ fn resolve_inline_path_attr_module_prefix(
         None
     };
 
-    // Case 1: `src/bin/<bin_name>/__assertledger_inline_cand_*.rs` declared from `src/bin/<bin_name>.rs`
-    if let Some((grandparent_rel, bin_dir)) = parent_rel.rsplit_once('/')
-        && (grandparent_rel == "src/bin" || grandparent_rel.ends_with("/src/bin"))
-    {
-        let bin_host_rel = format!("{grandparent_rel}/{bin_dir}.rs");
-        let attr_val = format!("{bin_dir}/{filename}");
-        if let Some(mod_ident) =
-            find_declared_mod_in_host(&workspace.join(&bin_host_rel), &attr_val)
-            && let Some((kind, mut prefix)) = target_and_file_module_prefix(&bin_host_rel)
-        {
-            prefix.push(mod_ident);
-            return Some((kind, prefix));
-        }
-    }
-
-    // Case 2: Sibling host file in `parent_rel` declaring `#[path = "<filename>"] [vis] mod <ident>;`
-    let search_dir = if parent_rel.is_empty() {
-        workspace.to_path_buf()
-    } else {
-        workspace.join(parent_rel)
-    };
-    let entries = std::fs::read_dir(&search_dir).ok()?;
-    for entry in entries.flatten() {
-        let fname = entry.file_name();
-        let fname_str = fname.to_string_lossy();
-        if !fname_str.ends_with(".rs") || fname_str.starts_with("__assertledger_inline_cand") {
-            continue;
-        }
-        if let Some(mod_ident) = find_declared_mod_in_host(&entry.path(), filename) {
-            let host_rel = if parent_rel.is_empty() {
-                fname_str.into_owned()
+    let find_declaring_host = |target_rel: &str| -> Option<(String, String)> {
+        let t_norm = target_rel.replace('\\', "/");
+        let t_norm = t_norm.trim_start_matches("./");
+        let (p_rel, fname) = match t_norm.rsplit_once('/') {
+            Some((p, f)) => (p, f),
+            None => ("", t_norm),
+        };
+        // Check parent-directory `#[path = "<subdir>/<fname>"]` (covers both `src/bin/<bin>.rs`
+        // and `src/lib.rs` declaring `#[path = "sub/calc.rs"] mod arithmetic;`).
+        if let Some((gp_rel, sub_dir)) = p_rel.rsplit_once('/') {
+            let gp_dir = if gp_rel.is_empty() {
+                workspace.to_path_buf()
             } else {
-                format!("{parent_rel}/{fname_str}")
+                workspace.join(gp_rel)
             };
-            if let Some((kind, mut prefix)) = target_and_file_module_prefix(&host_rel) {
-                prefix.push(mod_ident);
-                return Some((kind, prefix));
+            let attr_val = format!("{sub_dir}/{fname}");
+            if let Ok(entries) = std::fs::read_dir(&gp_dir) {
+                for entry in entries.flatten() {
+                    let e_name = entry.file_name();
+                    let e_str = e_name.to_string_lossy();
+                    if !e_str.ends_with(".rs") || e_str.starts_with("__assertledger_inline_cand") {
+                        continue;
+                    }
+                    if let Some(mod_ident) = find_declared_mod_in_host(&entry.path(), &attr_val) {
+                        let host_rel = if gp_rel.is_empty() {
+                            e_str.into_owned()
+                        } else {
+                            format!("{gp_rel}/{e_str}")
+                        };
+                        return Some((host_rel, mod_ident));
+                    }
+                }
             }
         }
+        // Check sibling `.rs` files in `p_rel` declaring `#[path = "<fname>"] [vis] mod <ident>;`
+        let search_dir = if p_rel.is_empty() {
+            workspace.to_path_buf()
+        } else {
+            workspace.join(p_rel)
+        };
+        let entries = std::fs::read_dir(&search_dir).ok()?;
+        for entry in entries.flatten() {
+            let e_name = entry.file_name();
+            let e_str = e_name.to_string_lossy();
+            if !e_str.ends_with(".rs")
+                || e_str.as_ref() == fname
+                || e_str.starts_with("__assertledger_inline_cand")
+            {
+                continue;
+            }
+            if let Some(mod_ident) = find_declared_mod_in_host(&entry.path(), fname) {
+                let host_rel = if p_rel.is_empty() {
+                    e_str.into_owned()
+                } else {
+                    format!("{p_rel}/{e_str}")
+                };
+                return Some((host_rel, mod_ident));
+            }
+        }
+        None
+    };
+
+    let (first_host, first_mod) = find_declaring_host(norm)?;
+    let mut suffix_mods = vec![first_mod];
+    let mut cur_rel = first_host;
+    let mut visited = HashSet::new();
+    visited.insert(norm.to_string());
+    for _ in 0..4 {
+        if !visited.insert(cur_rel.clone()) {
+            break;
+        }
+        if let Some((parent_host, parent_mod)) = find_declaring_host(&cur_rel) {
+            suffix_mods.push(parent_mod);
+            cur_rel = parent_host;
+        } else {
+            break;
+        }
     }
-    None
+    let (kind, mut prefix) = target_and_file_module_prefix(&cur_rel)?;
+    suffix_mods.reverse();
+    prefix.extend(suffix_mods);
+    Some((kind, prefix))
 }
 
 fn decode_inline_rust_candidate_stem(stem: &str) -> Option<(Option<&str>, String)> {
@@ -2361,6 +2402,42 @@ pub async fn execute_cargo_test_observation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_path_renamed_host_module_for_inline_candidate() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-path-rename-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "#[path = \"calc.rs\"]\npub mod arithmetic;\n",
+        )
+        .expect("write lib.rs");
+        std::fs::write(
+            dir.join("src/calc.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\n#[path = \"__assertledger_inline_cand_calc.rs\"]\nmod tests;\n",
+        )
+        .expect("write calc.rs");
+        std::fs::write(
+            dir.join("src/__assertledger_inline_cand_calc.rs"),
+            "#[test]\nfn smoke() {}\n",
+        )
+        .expect("write cand");
+
+        let resolved =
+            resolve_inline_path_attr_module_prefix(&dir, "src/__assertledger_inline_cand_calc.rs");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            resolved,
+            Some((
+                CargoTargetKind::Lib,
+                vec!["arithmetic".to_string(), "tests".to_string()]
+            ))
+        );
+    }
 
     #[test]
     fn extracts_qualified_rust_test_names_and_rejects_stdout_spoofing() {
