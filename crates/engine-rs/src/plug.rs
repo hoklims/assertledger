@@ -277,13 +277,20 @@ pub enum EffectiveGitHooksPath {
     Indeterminate(String),
 }
 
-fn expand_tilde_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-    {
-        return PathBuf::from(home).join(rest);
+fn resolve_git_pathname(base: &Path, raw: &str) -> Option<PathBuf> {
+    if raw == "~" {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        return Some(PathBuf::from(home));
     }
-    PathBuf::from(raw)
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        return Some(normalize_lexical_path(&PathBuf::from(home), rest));
+    }
+    if raw.starts_with('~') {
+        // `~username/...` expansion cannot be resolved portably without OS passwd lookups; fail closed.
+        return None;
+    }
+    Some(normalize_lexical_path(base, raw))
 }
 
 fn clean_git_config_value(raw: &str) -> String {
@@ -480,11 +487,12 @@ fn scan_git_config_file_for_hooks_path(
                     ));
                     return;
                 }
-                let raw_target = expand_tilde_path(&cleaned);
-                let target = if raw_target.is_absolute() {
-                    raw_target
-                } else {
-                    normalize_lexical_path(base_dir, &cleaned)
+                let Some(target) = resolve_git_pathname(base_dir, &cleaned) else {
+                    *current = EffectiveGitHooksPath::Indeterminate(format!(
+                        "unsupported tilde pathname '{cleaned}' in Git config '{}'; cannot verify effective core.hooksPath",
+                        path.display()
+                    ));
+                    return;
                 };
                 scan_git_config_file_for_hooks_path(
                     &target,
@@ -859,23 +867,29 @@ pub fn read_plug_gate_details(root: &Path) -> PlugGateDetails {
                 false
             }
             EffectiveGitHooksPath::Custom(hp) => {
-                let hooks_dir = normalize_lexical_path(root, hp);
-                match check_strict_git_hook(&hooks_dir.join("pre-push")) {
-                    StrictGitHookState::Active => true,
-                    StrictGitHookState::NotExecutable => {
-                        details.gate_warning = Some(format!(
-                            "Git hook {hp}/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x {hp}/pre-push)"
-                        ));
-                        false
-                    }
-                    StrictGitHookState::MissingOrUnchained => {
-                        if lock_gate {
+                if let Some(hooks_dir) = resolve_git_pathname(root, hp) {
+                    match check_strict_git_hook(&hooks_dir.join("pre-push")) {
+                        StrictGitHookState::Active => true,
+                        StrictGitHookState::NotExecutable => {
                             details.gate_warning = Some(format!(
-                                "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                                "Git hook {hp}/pre-push invokes 'assertledger hook git --strict' but is not executable (run chmod +x {hp}/pre-push)"
                             ));
+                            false
                         }
-                        false
+                        StrictGitHookState::MissingOrUnchained => {
+                            if lock_gate {
+                                details.gate_warning = Some(format!(
+                                    "Git core.hooksPath is set to '{hp}'; add 'assertledger hook git --strict' to {hp}/pre-push to activate Git push gating"
+                                ));
+                            }
+                            false
+                        }
                     }
+                } else {
+                    details.gate_warning = Some(format!(
+                        "Git core.hooksPath '{hp}' uses unsupported tilde expansion or unset HOME; cannot verify Git push gating"
+                    ));
+                    false
                 }
             }
             EffectiveGitHooksPath::Default if info.is_worktree => {

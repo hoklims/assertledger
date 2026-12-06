@@ -362,9 +362,21 @@ pub async fn verify_campaign_with_diagnostics(
         inventory
             .files
             .retain(|rel| path_matches_include(rel, &repo_includes));
+        // Keep both directly included symlinks AND ancestor symlinks of explicitly included paths
+        // (e.g. symlink `data` when `repository.include` names `data/flag`) so link assessment
+        // fails closed instead of silently omitting an explicitly included tree.
         inventory
             .links
-            .retain(|rel| path_matches_include(rel, &repo_includes));
+            .retain(|rel| path_may_enter_include(rel, &repo_includes));
+        for link in &inventory.links {
+            if repo_includes.iter().any(|inc| {
+                let clean = inc.replace('\\', "/").trim_end_matches('/').to_string();
+                let link_norm = link.replace('\\', "/");
+                clean == link_norm || clean.starts_with(&format!("{link_norm}/"))
+            }) {
+                return Err(format!("REPOSITORY_LINK_IN_TEST_CLOSURE: {link}"));
+            }
+        }
     }
 
     let budgets = request
