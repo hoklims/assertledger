@@ -1776,7 +1776,7 @@ fn parse_toml_inline_table_string(inline_table: &str, wanted_key: &str) -> Optio
     None
 }
 
-fn lexical_dep_path_stays_in_workspace(
+fn local_dep_path_manifest_in_workspace(
     workspace: &Path,
     manifest_dir: &Path,
     dep_path: &str,
@@ -1809,7 +1809,29 @@ fn lexical_dep_path_stays_in_workspace(
             std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
         }
     }
-    true
+    // Verify the target manifest actually exists as a real non-symlink file inside `workspace`
+    // so our workspace manifest walk is guaranteed to have parsed all of its `[lib]` target names.
+    let target_manifest = manifest_dir.join(&cleaned).join("Cargo.toml");
+    let Ok(meta) = std::fs::symlink_metadata(&target_manifest) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let canon_ws =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let Ok(canon_target) = engine_rs::common::node_realpath(&target_manifest) else {
+        return false;
+    };
+    let Ok(target_rel) = canon_target.strip_prefix(&canon_ws) else {
+        return false;
+    };
+    !target_rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("target" | ".git" | "node_modules")
+        )
+    })
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1818,6 +1840,7 @@ struct ParsedCargoManifestInfo {
     declared_crates: HashSet<String>,
     dependency_crates: HashSet<String>,
     has_external_path_dep: bool,
+    has_non_local_dep: bool,
 }
 
 fn is_dep_section_name(s: &str) -> bool {
@@ -1830,7 +1853,7 @@ fn is_dep_section_name(s: &str) -> bool {
 /// Parses a `Cargo.toml` manifest handling quoted/spaced TOML table headers (`[ package ]`,
 /// `["package"]`, `[[test]]`, `[target.'...'.dependencies]`, etc.) to extract declared crate/target
 /// identities, declared dependency crate names (including renamed `package = "..."`), and whether
-/// any `path` dependency escapes `workspace`.
+/// any dependency is external/non-local (requiring `cargo metadata` target resolution).
 fn parse_cargo_manifest_info(
     workspace: &Path,
     manifest_path: &Path,
@@ -1844,6 +1867,8 @@ fn parse_cargo_manifest_info(
     let mut info = ParsedCargoManifestInfo::default();
     let mut section_is_array = false;
     let mut section: Vec<String> = Vec::new();
+    let mut declared_dep_slots: HashSet<String> = HashSet::new();
+    let mut local_path_dep_slots: HashSet<String> = HashSet::new();
 
     for raw_line in text.lines() {
         let line = strip_toml_comment(raw_line).trim();
@@ -1864,11 +1889,16 @@ fn parse_cargo_manifest_info(
             if !section_is_array {
                 if section.len() == 2 && is_dep_section_name(&section[0]) {
                     info.dependency_crates.insert(section[1].replace('-', "_"));
+                    declared_dep_slots.insert(format!("{}:{}", section[0], section[1]));
                 } else if section.len() == 4
                     && section[0] == "target"
                     && is_dep_section_name(&section[2])
                 {
                     info.dependency_crates.insert(section[3].replace('-', "_"));
+                    declared_dep_slots.insert(format!(
+                        "{}.{}.{}:{}",
+                        section[0], section[1], section[2], section[3]
+                    ));
                 }
             }
             continue;
@@ -1881,7 +1911,12 @@ fn parse_cargo_manifest_info(
         };
         let rhs = rhs.trim();
 
-        // Package / target declarations
+        // Package / target declarations (plus top-level dotted dependency tables)
+        if section.is_empty() && key_segs.len() >= 2 && is_dep_section_name(&key_segs[0]) {
+            info.dependency_crates.insert(key_segs[1].replace('-', "_"));
+            info.has_non_local_dep = true;
+            continue;
+        }
         if section.is_empty() && key_segs.len() == 2 {
             if key_segs[0] == "package" && key_segs[1] == "name" {
                 if let Some(val) = parse_toml_string_literal(rhs)
@@ -1935,6 +1970,8 @@ fn parse_cargo_manifest_info(
                     && section[0] == "target"
                     && is_dep_section_name(&section[2])));
         if in_dep_table && !key_segs.is_empty() {
+            let slot_key = format!("{}:{}", section.join("."), key_segs[0]);
+            declared_dep_slots.insert(slot_key.clone());
             info.dependency_crates.insert(key_segs[0].replace('-', "_"));
             if key_segs.len() == 1 && rhs.starts_with('{') {
                 if let Some(pkg) = parse_toml_inline_table_string(rhs, "package")
@@ -1942,10 +1979,12 @@ fn parse_cargo_manifest_info(
                 {
                     info.dependency_crates.insert(pkg.replace('-', "_"));
                 }
-                if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path")
-                    && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
-                {
-                    info.has_external_path_dep = true;
+                if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path") {
+                    if local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p) {
+                        local_path_dep_slots.insert(slot_key);
+                    } else {
+                        info.has_external_path_dep = true;
+                    }
                 }
             } else if key_segs.len() == 2 && key_segs[1] == "package" {
                 if let Some(pkg) = parse_toml_string_literal(rhs)
@@ -1956,9 +1995,12 @@ fn parse_cargo_manifest_info(
             } else if key_segs.len() == 2
                 && key_segs[1] == "path"
                 && let Some(dep_p) = parse_toml_string_literal(rhs)
-                && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
             {
-                info.has_external_path_dep = true;
+                if local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p) {
+                    local_path_dep_slots.insert(slot_key);
+                } else {
+                    info.has_external_path_dep = true;
+                }
             }
             continue;
         }
@@ -1970,6 +2012,14 @@ fn parse_cargo_manifest_info(
                     && section[0] == "target"
                     && is_dep_section_name(&section[2])));
         if in_dep_subtable && key_segs.len() == 1 {
+            let slot_key = if section.len() == 2 {
+                format!("{}:{}", section[0], section[1])
+            } else {
+                format!(
+                    "{}.{}.{}:{}",
+                    section[0], section[1], section[2], section[3]
+                )
+            };
             if key_segs[0] == "package" {
                 if let Some(pkg) = parse_toml_string_literal(rhs)
                     && !pkg.is_empty()
@@ -1978,9 +2028,12 @@ fn parse_cargo_manifest_info(
                 }
             } else if key_segs[0] == "path"
                 && let Some(dep_p) = parse_toml_string_literal(rhs)
-                && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
             {
-                info.has_external_path_dep = true;
+                if local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p) {
+                    local_path_dep_slots.insert(slot_key);
+                } else {
+                    info.has_external_path_dep = true;
+                }
             }
             continue;
         }
@@ -1993,18 +2046,24 @@ fn parse_cargo_manifest_info(
         if in_ws_dep_table {
             if section.len() == 2 && key_segs.len() == 1 && rhs.starts_with('{') {
                 if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path")
-                    && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+                    && !local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p)
                 {
                     info.has_external_path_dep = true;
                 }
             } else if ((section.len() == 2 && key_segs.len() == 2 && key_segs[1] == "path")
                 || (section.len() == 3 && key_segs.len() == 1 && key_segs[0] == "path"))
                 && let Some(dep_p) = parse_toml_string_literal(rhs)
-                && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+                && !local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p)
             {
                 info.has_external_path_dep = true;
             }
         }
+    }
+    if declared_dep_slots
+        .iter()
+        .any(|slot| !local_path_dep_slots.contains(slot))
+    {
+        info.has_non_local_dep = true;
     }
     Some(info)
 }
@@ -2063,6 +2122,8 @@ struct PreRunCargoWorkspaceFacts {
     crate_name_owners: HashMap<String, HashSet<String>>,
     cargo_lock_max_counts: HashMap<String, usize>,
     has_external_path_dep: bool,
+    has_non_local_dep: bool,
+    metadata_verified: bool,
     scan_truncated: bool,
 }
 
@@ -2113,6 +2174,9 @@ fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspa
                 if info.has_external_path_dep {
                     facts.has_external_path_dep = true;
                 }
+                if info.has_non_local_dep {
+                    facts.has_non_local_dep = true;
+                }
                 for crate_name in &info.declared_crates {
                     facts
                         .crate_name_owners
@@ -2132,6 +2196,164 @@ fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspa
         }
     }
     facts
+}
+
+/// Applies `cargo metadata --format-version 1` JSON to `facts`, recording every resolved
+/// package's rustc linkable target names (`[lib]` / `rlib` / `dylib` / `cdylib` / `staticlib` /
+/// `proc-macro`) so a dependency whose `[lib] name` differs from its package name (e.g.
+/// `dep-pkg` exposing `[lib] name = "app"`) is detected as a crate-identity collision.
+fn apply_cargo_metadata_json(
+    facts: &mut PreRunCargoWorkspaceFacts,
+    workspace: &Path,
+    json: &Value,
+) -> bool {
+    let Some(packages) = json.get("packages").and_then(Value::as_array) else {
+        return false;
+    };
+    let canon_ws =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    for pkg in packages {
+        let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(mp_str) = pkg.get("manifest_path").and_then(Value::as_str) else {
+            return false;
+        };
+        let mp_path = Path::new(mp_str);
+        let canon_mp =
+            engine_rs::common::node_realpath(mp_path).unwrap_or_else(|_| mp_path.to_path_buf());
+        let owner_key = canon_mp
+            .strip_prefix(&canon_ws)
+            .or_else(|_| mp_path.strip_prefix(workspace))
+            .map(|rel| normalize_ws_rel_key(&rel.to_string_lossy()))
+            .unwrap_or_else(|_| format!("external:{pkg_id}"));
+        let is_workspace_manifest = facts.manifests.contains_key(&owner_key);
+        if let Some(pkg_name) = pkg.get("name").and_then(Value::as_str)
+            && !pkg_name.is_empty()
+        {
+            let norm = pkg_name.replace('-', "_");
+            facts
+                .crate_name_owners
+                .entry(norm.clone())
+                .or_default()
+                .insert(owner_key.clone());
+            if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
+                m.package_name.get_or_insert_with(|| norm.clone());
+                m.declared_crates.insert(norm);
+            }
+        }
+        let Some(targets) = pkg.get("targets").and_then(Value::as_array) else {
+            return false;
+        };
+        for target in targets {
+            let Some(tname) = target.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if tname.is_empty() {
+                continue;
+            }
+            let kinds: Vec<&str> = target
+                .get("kind")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let is_linkable_crate = kinds.iter().any(|k| {
+                matches!(
+                    *k,
+                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                )
+            });
+            let is_candidate_target = kinds.iter().any(|k| matches!(*k, "bin" | "test"));
+            if is_linkable_crate || (is_workspace_manifest && is_candidate_target) {
+                let norm = tname.replace('-', "_");
+                facts
+                    .crate_name_owners
+                    .entry(norm.clone())
+                    .or_default()
+                    .insert(owner_key.clone());
+                if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
+                    m.declared_crates.insert(norm);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Resolves exact rustc target names across the offline dependency graph via
+/// `cargo metadata --format-version 1 --offline` BEFORE executing tests whenever the workspace
+/// has non-local or external-path dependencies. If metadata resolution fails, `metadata_verified`
+/// remains `false` so relative-frame attribution fails closed.
+async fn augment_pre_run_facts_with_cargo_metadata(
+    facts: &mut PreRunCargoWorkspaceFacts,
+    cfg: &CargoVerifyConfig<'_>,
+    canonical_workspace: &Path,
+    cwd: &str,
+    env: &IndexMap<String, String>,
+    timeout_ms: u64,
+) {
+    if facts.scan_truncated || (!facts.has_non_local_dep && !facts.has_external_path_dep) {
+        return;
+    }
+    let mut args = vec![
+        "metadata".to_string(),
+        "--format-version".to_string(),
+        "1".to_string(),
+        "--offline".to_string(),
+    ];
+    let mut idx = 0usize;
+    while idx < cfg.extra_args.len() {
+        let arg = &cfg.extra_args[idx];
+        if !is_safe_cargo_arg(arg) {
+            return;
+        }
+        if matches!(
+            arg.as_str(),
+            "--all-features" | "--no-default-features" | "--locked" | "--frozen"
+        ) {
+            args.push(arg.clone());
+        } else if matches!(
+            arg.as_str(),
+            "--manifest-path" | "--features" | "-F" | "--config"
+        ) {
+            if let Some(val) = cfg.extra_args.get(idx + 1)
+                && is_safe_cargo_arg(val)
+            {
+                args.push(arg.clone());
+                args.push(val.clone());
+                idx += 1;
+            }
+        } else if arg.starts_with("--manifest-path=")
+            || arg.starts_with("--features=")
+            || arg.starts_with("-F")
+            || arg.starts_with("--config=")
+        {
+            args.push(arg.clone());
+        }
+        idx += 1;
+    }
+    let meta_timeout = timeout_ms.clamp(2_000, 15_000);
+    let Ok(proc) = run_process(ProcessInput {
+        executable: cfg.executable.to_string(),
+        args,
+        cwd: cwd.to_string(),
+        environment: env.clone(),
+        timeout_ms: meta_timeout,
+        maximum_output_bytes: 16 * 1024 * 1024,
+    })
+    .await
+    else {
+        return;
+    };
+    if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) || proc.stdout.truncated {
+        return;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(&proc.stdout.text) else {
+        return;
+    };
+    if apply_cargo_metadata_json(facts, canonical_workspace, &json) {
+        facts.metadata_verified = true;
+    }
 }
 
 fn live_cargo_lock_max_count_for_crate(workspace: &Path, sym_crate: &str) -> usize {
@@ -2235,7 +2457,10 @@ fn backtrace_file_matches_panic_file(
     };
 
     let relative_match_is_unambiguous = |manifest_path: &Path, pkg_rel_raw: &str| -> bool {
-        if facts.scan_truncated || facts.has_external_path_dep {
+        if facts.scan_truncated
+            || ((facts.has_non_local_dep || facts.has_external_path_dep)
+                && !facts.metadata_verified)
+        {
             return false;
         }
         // Reject ambiguous relative paths when `<workspace>/<pkg_rel_raw>` existed BEFORE execution
@@ -2903,11 +3128,22 @@ pub async fn execute_cargo_test_observation(
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
     let manifest_dir = extract_manifest_dir_from_extra_args(cfg.extra_args, &canonical_workspace);
-    let pre_run_facts = if has_candidate {
+    let mut pre_run_facts = if has_candidate {
         Some(collect_pre_run_cargo_workspace_facts(&canonical_workspace))
     } else {
         None
     };
+    if let Some(facts) = pre_run_facts.as_mut() {
+        augment_pre_run_facts_with_cargo_metadata(
+            facts,
+            cfg,
+            &canonical_workspace,
+            &cwd,
+            &env,
+            timeout_ms,
+        )
+        .await;
+    }
 
     #[derive(Default)]
     struct CandidateTargetGroup {
@@ -3880,6 +4116,87 @@ mod nested {
             Some(&cargo_ws),
             Some("core"),
             Some(&snapshot_before_delete),
+        ));
+        // Non-local dependency whose package name (`dep-pkg`) differs from its `[lib] name` (`avatar_core`):
+        // 1. Without `cargo metadata` target resolution (`metadata_verified == false`) -> MUST fail closed!
+        // 2. With `cargo metadata` reporting `dep-pkg` has `[lib] name = "avatar_core"` -> MUST reject!
+        // 3. With `cargo metadata` reporting `dep-pkg` has `[lib] name = "dep_pkg"` -> MUST succeed!
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n[dependencies]\ndep-pkg = \"0.1.0\"\n",
+        )
+        .expect("write core Cargo.toml with external dep");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        let mut facts_colliding_lib = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let colliding_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/core#0.1.0",
+                    "name": "avatar_core",
+                    "manifest_path": cargo_ws.join("core/Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "avatar_core", "kind": ["lib"] }]
+                },
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#dep-pkg@0.1.0",
+                    "name": "dep-pkg",
+                    "manifest_path": "/vendor/dep-pkg/Cargo.toml",
+                    "targets": [{ "name": "avatar_core", "kind": ["lib"] }]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_colliding_lib,
+            &cargo_ws,
+            &colliding_meta
+        ));
+        facts_colliding_lib.metadata_verified = true;
+        assert!(!is_rust_assertion_failure_block_with_facts(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+            Some(&facts_colliding_lib),
+        ));
+        let mut facts_distinct_lib = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let distinct_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/core#0.1.0",
+                    "name": "avatar_core",
+                    "manifest_path": cargo_ws.join("core/Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "avatar_core", "kind": ["lib"] }]
+                },
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#dep-pkg@0.1.0",
+                    "name": "dep-pkg",
+                    "manifest_path": "/vendor/dep-pkg/Cargo.toml",
+                    "targets": [{ "name": "dep_pkg", "kind": ["lib"] }]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_distinct_lib,
+            &cargo_ws,
+            &distinct_meta
+        ));
+        facts_distinct_lib.metadata_verified = true;
+        assert!(is_rust_assertion_failure_block_with_facts(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+            Some(&facts_distinct_lib),
         ));
         let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
