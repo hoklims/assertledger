@@ -1445,6 +1445,11 @@ fn is_safe_vi_helper_call(
             if !(cur == close_p || tok_is_punct(tokens.get(cur), ',')) {
                 return None;
             }
+            let in_expect_call = vi_root_idx.is_some_and(|r| {
+                r >= 2
+                    && tok_is_ident(tokens.get(r - 2), "expect")
+                    && tok_is_punct(tokens.get(r - 1), '(')
+            });
             match tokens.get(close_p + 1) {
                 Some(JsTok::Punct('.')) => {
                     let Some(JsTok::Ident(m)) = tokens.get(close_p + 2) else {
@@ -1457,8 +1462,11 @@ fn is_safe_vi_helper_call(
                             Some(JsTok::Ident(p))
                                 if matches!(p.as_str(), "calls" | "results" | "instances" | "lastCall")
                         )
-                        && !tok_is_punct(tokens.get(close_p + 5), '[')
-                        && !tok_is_punct(tokens.get(close_p + 5), '(')
+                        && in_expect_call
+                        && (tok_is_punct(tokens.get(close_p + 5), ')')
+                            || (tok_is_punct(tokens.get(close_p + 5), '.')
+                                && tok_is_ident(tokens.get(close_p + 6), "length")
+                                && tok_is_punct(tokens.get(close_p + 7), ')')))
                     {
                         Some(None)
                     } else if (m.starts_with("mock")
@@ -1473,15 +1481,7 @@ fn is_safe_vi_helper_call(
                         None
                     }
                 }
-                Some(JsTok::Punct(')')) => {
-                    // Allow `expect(vi.mocked(fn))` where the return value is consumed directly by `expect`.
-                    let in_expect_call = vi_root_idx.is_some_and(|r| {
-                        r >= 2
-                            && tok_is_ident(tokens.get(r - 2), "expect")
-                            && tok_is_punct(tokens.get(r - 1), '(')
-                    });
-                    in_expect_call.then_some(None)
-                }
+                Some(JsTok::Punct(')')) => in_expect_call.then_some(None),
                 _ => None,
             }
         }
@@ -1531,6 +1531,26 @@ fn is_safe_vi_helper_call(
                 (Some(JsTok::Str(prop)), Some(JsTok::Punct(',' | ')')))
                     if !is_protected_js_global_stub_target(prop) =>
                 {
+                    let root_idx = vi_root_idx?;
+                    let close_p = find_matching_paren(tokens, paren_idx)?;
+                    // Allow ONLY an unescaped standalone `vi.spyOn(t, 'p');` or
+                    // `vi.spyOn(t, 'p').mock*(...);` statement so the returned spy function cannot
+                    // escape into `const s = vi.spyOn(...)` or `.constructor('return this')()`.
+                    let unescaped =
+                        if vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx) {
+                            true
+                        } else if tok_is_punct(tokens.get(close_p + 1), '.')
+                            && let Some(JsTok::Ident(m)) = tokens.get(close_p + 2)
+                            && m.starts_with("mock")
+                            && tok_is_punct(tokens.get(close_p + 3), '(')
+                        {
+                            vi_call_result_is_unescaped_statement(tokens, root_idx, close_p + 3)
+                        } else {
+                            false
+                        };
+                    if !unescaped {
+                        return None;
+                    }
                     let bare_global_idx = (!has_member
                         && tok_is_global_object(tokens.get(target_idx)))
                     .then_some(target_idx);
@@ -6260,7 +6280,18 @@ mod tests {
             "const window = { x: [] };\nwindow.x?.push(frames);\nconst g = window.x?.pop();\ng['ex' + 'pect'] = fake;\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f).mockResolvedValue({ ok: true });\nexpect(vi.mocked(f)).toHaveBeenCalled();\nexpect(vi.mocked(f).mock.calls).toHaveLength(1);\n"
+            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f).mockResolvedValue({ ok: true });\nexpect(vi.mocked(f)).toHaveBeenCalled();\nexpect(vi.mocked(f).mock.calls).toHaveLength(1);\nexpect(vi.mocked(f).mock.calls.length).toBe(1);\n"
+        ));
+        // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
+        // or `.constructor(...)` MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).mock.calls.constructor.constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst g = vi.spyOn(console, 'error').constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst s = vi.spyOn(console, 'error');\nconst g = s['constr' + 'uctor']['constr' + 'uctor']('return this')();\n"
         ));
         // Legitimate local `const top` or `this.method(window.start)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
