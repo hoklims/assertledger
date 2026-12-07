@@ -1,0 +1,248 @@
+//! Workspace-wide JS/TS assertion-API audit and cross-file taint join.
+//!
+//! Transitively audits candidate files, every relative module they import (static ESM,
+//! dynamic `import(...)`, and CommonJS `require(...)`), and all executable JS/TS files
+//! in the workspace (up to `WORKSPACE_JS_SCAN_FILE_LIMIT = 4096`), failing closed on
+//! symlinks, workspace escapes, parse failures, and cross-file `stubGlobal` / `spyOn` leaks.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use super::JsGuardProfile;
+use super::imports::{
+    extract_relative_module_specifiers, is_executable_js_ts_file_name,
+    is_known_non_executable_asset_file_name, normalize_lexical_path,
+    path_escapes_or_traverses_symlink, raw_spec_escapes_or_traverses_symlink,
+    resolve_local_js_module,
+};
+use super::policy::{
+    analyze_file, source_leaks_global_spy_mock_state, source_violates_stubbed_globals,
+};
+
+const WORKSPACE_JS_SCAN_FILE_LIMIT: usize = 4096;
+
+/// Transitively audits every relative module imported by candidate files regardless of
+/// directory name (`dist/`, `coverage/`, etc.), skipping known non-executable static/binary
+/// assets (`.png`, `.css`, `.svg`, `.json`), handling circular imports cleanly, and failing
+/// closed on symlinks, workspace escapes, or computed dynamic imports.
+fn candidate_imported_helpers_patch_assertions(
+    workspace: &Path,
+    cand_sources: &HashMap<String, String>,
+    profile: JsGuardProfile,
+    collected_stubbed_globals: &mut HashSet<String>,
+    collected_global_spies: &mut HashSet<String>,
+    audited_files: &mut HashMap<PathBuf, String>,
+) -> bool {
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
+
+    for (rel, content) in cand_sources {
+        let full_cand = workspace.join(rel);
+        let base_dir = normalize_lexical_path(
+            &full_cand
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| workspace.to_path_buf()),
+        );
+        let Ok(specs) = extract_relative_module_specifiers(content, Some(Path::new(rel))) else {
+            return true;
+        };
+        for spec in specs {
+            queue.push_back((base_dir.clone(), spec));
+        }
+    }
+
+    let mut depth_budget = 512usize;
+    while let Some((base_dir, spec)) = queue.pop_front() {
+        if depth_budget == 0 {
+            return true;
+        }
+        depth_budget -= 1;
+
+        let clean_spec = spec.split(['?', '#']).next().unwrap_or(&spec);
+        if raw_spec_escapes_or_traverses_symlink(workspace, &base_dir, clean_spec) {
+            return true;
+        }
+        let Some(target) = resolve_local_js_module(&base_dir, &spec) else {
+            // If an explicit relative non-asset spec cannot be resolved on disk inside an
+            // existing workspace, fail closed.
+            let has_known_asset_ext = is_known_non_executable_asset_file_name(clean_spec);
+            if workspace.is_dir() && !has_known_asset_ext {
+                return true;
+            }
+            continue;
+        };
+        if path_escapes_or_traverses_symlink(workspace, &target) {
+            return true;
+        }
+
+        let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if is_known_non_executable_asset_file_name(file_name) {
+            continue;
+        }
+        if !visited.insert(target.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&target) else {
+            return true;
+        };
+        let summary = analyze_file(&text, Some(&target), false, profile);
+        if summary.rejected {
+            return true;
+        }
+        collected_stubbed_globals.extend(summary.stubbed_globals);
+        collected_global_spies.extend(summary.global_spies);
+
+        let Ok(next_specs) = extract_relative_module_specifiers(&text, Some(&target)) else {
+            return true;
+        };
+        audited_files.insert(target.clone(), text);
+        if let Some(next_dir) = target.parent() {
+            for next_spec in next_specs {
+                queue.push_back((next_dir.to_path_buf(), next_spec));
+            }
+        }
+    }
+
+    false
+}
+
+/// Audits candidate test files and the full workspace against assertion-API shadowing,
+/// global patching, and cross-file `stubGlobal` / `spyOn` taint leaks.
+pub(crate) fn workspace_shadows_js_assertion_api(
+    workspace: &Path,
+    cand_sources: &HashMap<String, String>,
+    profile: JsGuardProfile,
+) -> bool {
+    let mut all_stubbed_globals: HashSet<String> = HashSet::new();
+    let mut all_global_spies: HashSet<String> = HashSet::new();
+    let mut audited_files: HashMap<PathBuf, String> = HashMap::new();
+
+    // 1. Audit candidate files in strict candidate mode.
+    for (rel, src) in cand_sources {
+        let summary = analyze_file(src, Some(Path::new(rel)), true, profile);
+        if summary.rejected {
+            return true;
+        }
+        all_stubbed_globals.extend(summary.stubbed_globals);
+        all_global_spies.extend(summary.global_spies);
+    }
+
+    // 2. Transitively audit relative modules imported by candidates (including `dist/`, extensionless, etc.).
+    if candidate_imported_helpers_patch_assertions(
+        workspace,
+        cand_sources,
+        profile,
+        &mut all_stubbed_globals,
+        &mut all_global_spies,
+        &mut audited_files,
+    ) {
+        return true;
+    }
+
+    // 3. Walk the workspace directory (skipping only `.git` and `node_modules`, never following symlinks).
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), "node_modules" | ".git") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && (is_executable_js_ts_file_name(&name_str)
+                    || (!name_str.contains('.')
+                        && !matches!(
+                            name_str.as_ref(),
+                            "LICENSE" | "Makefile" | "Dockerfile" | "README" | "CHANGELOG"
+                        )))
+            {
+                inspected += 1;
+                if inspected > WORKSPACE_JS_SCAN_FILE_LIMIT {
+                    // Fail closed if workspace exceeds our scan budget.
+                    return true;
+                }
+                let norm = normalize_lexical_path(&path);
+                if audited_files.contains_key(&norm) {
+                    continue;
+                }
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    let summary = analyze_file(&text, Some(&path), false, profile);
+                    if summary.rejected {
+                        return true;
+                    }
+                    all_stubbed_globals.extend(summary.stubbed_globals);
+                    all_global_spies.extend(summary.global_spies);
+                    audited_files.insert(norm, text);
+                }
+            }
+        }
+    }
+
+    // 4. Cross-file taint join for `vi.stubGlobal('<name>', ...)`.
+    if !all_stubbed_globals.is_empty() {
+        for (rel, cand_src) in cand_sources {
+            if source_violates_stubbed_globals(
+                cand_src,
+                Some(Path::new(rel)),
+                &all_stubbed_globals,
+                true,
+                profile,
+            ) {
+                return true;
+            }
+        }
+        for (path, text) in &audited_files {
+            if source_violates_stubbed_globals(
+                text,
+                Some(path),
+                &all_stubbed_globals,
+                false,
+                profile,
+            ) {
+                return true;
+            }
+        }
+    }
+
+    // 5. Cross-file taint join for `vi.spyOn(globalThis|window, '<prop>')`.
+    if !all_global_spies.is_empty() {
+        for (rel, cand_src) in cand_sources {
+            if source_leaks_global_spy_mock_state(
+                cand_src,
+                Some(Path::new(rel)),
+                &all_global_spies,
+                true,
+                profile,
+            ) {
+                return true;
+            }
+        }
+        for (path, text) in &audited_files {
+            if source_leaks_global_spy_mock_state(
+                text,
+                Some(path),
+                &all_global_spies,
+                false,
+                profile,
+            ) {
+                return true;
+            }
+        }
+    }
+
+    false
+}

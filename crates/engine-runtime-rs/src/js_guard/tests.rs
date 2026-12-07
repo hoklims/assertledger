@@ -1,0 +1,1680 @@
+//! Regression, adversarial, and real-world TypeScript/TSX tests for `js_guard`.
+
+use std::collections::{HashMap, HashSet};
+
+use super::policy::{source_leaks_global_spy_mock_state, source_violates_stubbed_globals};
+use super::*;
+
+fn tokens_leak_global_spy_mock_state_for_test(source: &str, prop_name: &str) -> bool {
+    let mut set = HashSet::new();
+    set.insert(prop_name.to_string());
+    source_leaks_global_spy_mock_state(source, None, &set, false, JsGuardProfile::Vitest)
+}
+
+fn stub_global_name_is_not_aliased_or_read_for_test(
+    source: &str,
+    stub_name: &str,
+    is_candidate: bool,
+) -> bool {
+    let mut set = HashSet::new();
+    set.insert(stub_name.to_string());
+    !source_violates_stubbed_globals(source, None, &set, is_candidate, JsGuardProfile::Vitest)
+}
+
+#[test]
+fn vitest_source_site_and_shadow_guards_block_forged_errors_and_allow_real_assertions() {
+    // Real Vitest / Chai / node:assert call sites (both matcher column and root column)
+    let real_src = concat!(
+        "import { test, expect } from 'vitest';\n",
+        "import assert from 'node:assert/strict';\n",
+        "test('ok', async () => {\n",
+        "  expect(-7).toBe(0);\n",
+        "  expect(\n",
+        "    compute(1, 2)\n",
+        "  ).not.toEqual(5);\n",
+        "  await expect(Promise.resolve(1)).resolves.toBe(2);\n",
+        "  expect.soft(1).toBe(2);\n",
+        "  assert.strictEqual(1, 2);\n",
+        "  assert(false);\n",
+        "});\n",
+    );
+    assert!(!source_shadows_js_assertion_api(real_src));
+    // Line 4: `  expect(-7).toBe(0);` -> col 14 is `toBe`, col 3 is `expect`
+    assert!(source_site_is_js_assertion_call(real_src, 4, 14));
+    assert!(source_site_is_js_assertion_call(real_src, 4, 3));
+    // Line 7: `  ).not.toEqual(5);` -> col 9 is `toEqual` (multi-line expect receiver!)
+    assert!(source_site_is_js_assertion_call(real_src, 7, 9));
+    // Line 8: `  await expect(Promise.resolve(1)).resolves.toBe(2);` -> col 45 is `toBe`
+    assert!(source_site_is_js_assertion_call(real_src, 8, 45));
+    // Line 9: `  expect.soft(1).toBe(2);` -> col 18 is `toBe`
+    assert!(source_site_is_js_assertion_call(real_src, 9, 18));
+    // Line 10: `  assert.strictEqual(1, 2);` -> col 10 is `strictEqual`, col 3 is `assert`
+    assert!(source_site_is_js_assertion_call(real_src, 10, 10));
+    assert!(source_site_is_js_assertion_call(real_src, 10, 3));
+    // Line 11: `  assert(false);` -> col 3 is `assert`
+    assert!(source_site_is_js_assertion_call(real_src, 11, 3));
+
+    // Forged writable-property TypeError throw -> MUST BE REJECTED!
+    let forged_src = concat!(
+        "import { test } from 'vitest';\n",
+        "test('forged', () => {\n",
+        "  throw Object.assign(new TypeError('backend unavailable'), { name: 'AssertionError', showDiff: false });\n",
+        "});\n",
+    );
+    // Col 27 = `TypeError`, Col 23 = `new`, Col 9 = `Object`, Col 16 = `assign`
+    assert!(!source_site_is_js_assertion_call(forged_src, 3, 27));
+    assert!(!source_site_is_js_assertion_call(forged_src, 3, 23));
+    assert!(!source_site_is_js_assertion_call(forged_src, 3, 16));
+
+    // Same-line decoy `expect(1); throw Object.assign(new TypeError(...), ...)` -> MUST BE REJECTED!
+    let same_line_decoy = "expect(1); throw Object.assign(new TypeError('x'), { name: 'AssertionError', showDiff: false });\n";
+    assert!(!source_site_is_js_assertion_call(same_line_decoy, 1, 36));
+    assert!(!source_site_is_js_assertion_call(same_line_decoy, 1, 25));
+
+    // Inline forged throw inside `expect(...)` argument -> MUST BE REJECTED!
+    let inline_arg_forged = "expect((() => { throw Object.assign(new TypeError('x'), { name: 'AssertionError', showDiff: false }); })()).toBe(1);\n";
+    assert!(!source_site_is_js_assertion_call(inline_arg_forged, 1, 41));
+
+    // Commented `// expect(1).toBe(2)` -> MUST BE REJECTED!
+    let commented = "// expect(1).toBe(2)\n";
+    assert!(!source_site_is_js_assertion_call(commented, 1, 14));
+
+    // Shadowing & monkey-patching attempts -> ALL MUST BE REJECTED!
+    assert!(source_shadows_js_assertion_api(
+        "const expect=()=>({toBe(){}});"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function assert(x) { throw x; }"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { expect } from './fake-expect';"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi as expect } from 'vitest';"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "expect.extend({ toBe() {} });"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Error.captureStackTrace(e, fn);"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Reflect.get(Error, 'captureStackTrace');"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const chai = { assert: TypeError };"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import chai from './fake-chai';"
+    ));
+    assert!(source_shadows_js_assertion_api("chai.assert = TypeError;"));
+    assert!(source_shadows_js_assertion_api(
+        "assert.strictEqual = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Object.assign(chai, { assert: TypeError });"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "assert.strict.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Object.assign(assert.strict, { equal: TypeError });"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const s = assert.strict; s.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const s = (assert.strict); s.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "((x) => { x.equal = TypeError; })(assert.strict);"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const assert: any = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "let assert = require('node:assert/strict'); ({fake: assert} = {fake: TypeError});"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "let assert = require('node:assert/strict'); ([assert] = [TypeError]);"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "({fake: require} = {fake: () => ({ expect: TypeError })});"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const \\u0061ssert = TypeError; assert('boom');"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const s = assert.valueOf(); s.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "globalThis['ex' + 'pect'] = fake;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Error['capture' + 'StackTrace'](e, fn);"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const g = globalThis; g['ex' + 'pect'] = fake;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import assert from 'node:assert/strict';\nimport other from 'node:assert/strict';\nother.equal = TypeError;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const other = require('node:assert/strict'); other.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Function('return import(\"node:assert/strict\")')();"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "globalThis.Function('return import(\"node:assert/strict\")')();"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import other from 'node:\\u0061ssert/strict'; other.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import other from 'node:assert/strict?v=1'; other.equal = TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import other from 'vitest/dist/index.js';"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "(() => {}).constructor('return this')();"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const m = await import('node:assert/strict');"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const m = process.getBuiltinModule('node:assert/strict');"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { describe, it, test, expect, vi, beforeEach } from 'vitest';\ntest('ok', () => expect(() => fail()).toThrow(Error));\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const assert = require('node:assert') && TypeError;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const require=()=>({expect: TypeError}); const {expect}=require('vitest');"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "const { expect } = require('vitest');\ntest('ok', () => expect(1).toBe(1));\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "const assert = require('node:assert').strict;\ntest('ok', () => assert.equal(1, 1));\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import chai from 'chai';\ntest('ok', () => chai.assert.strictEqual(1, 1));\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const s = `${((expect) => expect(1).toBe(2))(fake)}`;"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const f = expect => expect(1).toBe(2);"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function run(expect) { expect(1).toBe(2); }"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "try { boom(); } catch (expect) { expect(1).toBe(2); }"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "test(`clamps ${val}`, () => expect(clamp(val)).toBe(0));\n"
+    ));
+    assert!(source_shadows_js_assertion_api("globalThis.expect = fake;"));
+    assert!(source_shadows_js_assertion_api(
+        "globalThis['expect'] ??= fake;"
+    ));
+    assert!(source_shadows_js_assertion_api("delete globalThis.expect;"));
+    assert!(source_shadows_js_assertion_api(
+        "Object.defineProperty(globalThis, 'expect', { value: fake });"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Reflect.set(globalThis, 'assert', fake);"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Object.assign(globalThis, { expect: fake });"
+    ));
+    assert!(source_shadows_js_assertion_api("expect = fake;"));
+    // Read-only global inspection in workspace/production files MUST remain allowed!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const hasTestRuntime = typeof globalThis.expect === 'function';\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "if (typeof globalThis !== 'undefined' && typeof globalThis.assert === 'function') { console.log('ok'); }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { assert, test } from 'vitest';\ntest('x', () => { const s = globalThis.assert; s.equal = TypeError; assert.equal(1, 2); });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = globalThis;\ng.assert.equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "Reflect.get(globalThis, 'assert').equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "(globalThis).assert.equal = TypeError;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { assert, test } from 'vitest';\ntest('x', () => { const s = self.assert; s.equal = TypeError; assert.equal(1, 2); });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const s = top.assert;\ns.equal = TypeError;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { assert, test } from 'vitest';\ntest('x', () => { const p = globalThis.process; const vm = p['get' + 'BuiltinModule']('node:vm'); vm.runInThisContext('assert.equal=TypeError'); assert.equal(1, 2); });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { assert, test } from 'vitest';\ntest('x', () => { const p = process; const vm = p['get' + 'BuiltinModule']('node:vm'); assert.equal(1, 2); });\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { expect, test } from 'vitest';\ntest('ok', () => { const env = process.env.NODE_ENV; expect(typeof env).toBe('string'); expect('abc_123').toMatch(/\\w+/gi); });\n"
+    ));
+    // Numeric division (`1 / 2`) MUST NOT swallow subsequent mutation as a regex literal!
+    assert!(source_patches_global_js_assertion_api(
+        "import { assert } from 'vitest';\nconst n = 1 / 2; assert.equal = TypeError; // /\n"
+    ));
+    // Writable error `.stack` / `.stacks` / `showDiff` forgery in candidates MUST be rejected!
+    assert!(source_shadows_js_assertion_api(
+        "import { assert, test } from 'vitest';\ntest('forge', () => { const e = new TypeError('boom'); e.name = 'AssertionError'; e.showDiff = false; e.stack = 'AssertionError: boom\\n    at tests/regression.test.ts:2:5'; e.stacks = [{ file: 'tests/regression.test.ts', line: 2, column: 5 }]; throw e; assert.equal(1, 1); });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { assert, test } from 'vitest';\ntest('forge2', () => { const e = new TypeError('boom'); e['st' + 'ack'] = 'forged'; throw e; });\n"
+    ));
+    // Legitimate read-only catch / `expect(() => ...).toThrow(TypeError)` MUST remain allowed!
+    assert!(!source_shadows_js_assertion_api(
+        "import { expect, test } from 'vitest';\ntest('ok', () => { try { throw new TypeError('bad'); } catch (e) { expect(e.message).toContain('bad'); } });\n"
+    ));
+    // Workspace helper re-exporting a trusted assertion module under an alias MUST be blocked!
+    assert!(source_patches_global_js_assertion_api(
+        "export { strict as check } from 'node:assert';\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import a from 'node:assert/strict';\nexport const check = a;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { assert } from 'vitest';\nassert.equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { chai } from 'vitest';\nObject.assign(chai.assert, { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { assert } = require('vitest');\nassert.equal = TypeError;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { expect } from 'vitest';\nexport function checkPositive(v: number) { expect(v).toBeGreaterThan(0); }\n"
+    ));
+    // Helper inside `dist/helper.js` mutating Vitest `assert` MUST be caught by workspace scan!
+    let dist_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-dist-helper-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dist_ws);
+    std::fs::create_dir_all(dist_ws.join("dist")).expect("create dist");
+    std::fs::write(
+        dist_ws.join("dist/helper.js"),
+        "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+    )
+    .expect("write dist helper");
+    let mut dist_cands = HashMap::new();
+    dist_cands.insert(
+        "tests/regression.test.ts".to_string(),
+        "import '../dist/helper.js';\nimport { assert, test } from 'vitest';\ntest('x', () => assert.equal(1, 2));\n"
+            .to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(&dist_ws, &dist_cands));
+    let _ = std::fs::remove_dir_all(&dist_ws);
+
+    // Helper with dynamic `await import('./patch.mjs')` -> caught transitively!
+    let dyn_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-dyn-helper-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dyn_ws);
+    std::fs::create_dir_all(dyn_ws.join("src/sub")).expect("create src/sub");
+    std::fs::write(
+        dyn_ws.join("src/loader.mjs"),
+        "export async function load() { await import('./patch.mjs'); }\n",
+    )
+    .expect("write loader");
+    std::fs::write(
+        dyn_ws.join("src/patch.mjs"),
+        "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+    )
+    .expect("write patch");
+    let mut dyn_cands = HashMap::new();
+    dyn_cands.insert(
+        "tests/regression.test.ts".to_string(),
+        "import { load } from '../src/loader.mjs';\nimport { assert, test } from 'vitest';\ntest('x', async () => { await load(); assert.equal(1, 2); });\n"
+            .to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(&dyn_ws, &dyn_cands));
+    let _ = std::fs::remove_dir_all(&dyn_ws);
+
+    // Harmless circular relative imports (`src/a.js` <-> `src/sub/b.js`) AND binary `.png` asset import MUST pass!
+    let cycle_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-cycle-asset-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cycle_ws);
+    std::fs::create_dir_all(cycle_ws.join("src/sub")).expect("create src/sub");
+    std::fs::create_dir_all(cycle_ws.join("assets")).expect("create assets");
+    std::fs::write(
+        cycle_ws.join("src/a.js"),
+        "import { b } from './sub/b.js';\nexport const a = () => b();\n",
+    )
+    .expect("write a.js");
+    std::fs::write(
+        cycle_ws.join("src/sub/b.js"),
+        "import { a } from '../a.js';\nexport const b = () => (a ? 1 : 0);\n",
+    )
+    .expect("write b.js");
+    // Non-UTF-8 PNG binary bytes
+    std::fs::write(
+        cycle_ws.join("assets/logo.png"),
+        [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFE],
+    )
+    .expect("write logo.png");
+    let mut cycle_cands = HashMap::new();
+    cycle_cands.insert(
+        "tests/regression.test.ts".to_string(),
+        "import { a } from '../src/a.js';\nimport logo from '../assets/logo.png';\nimport { test, expect } from 'vitest';\ntest('ok', () => expect(a() + logo.length).toBe(1));\n"
+            .to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(&cycle_ws, &cycle_cands));
+    let _ = std::fs::remove_dir_all(&cycle_ws);
+
+    // Dynamic `import('vitest')` inside an imported helper mutating `assert.equal` MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "export async function patch() { const { assert } = await import('vitest'); assert.equal = TypeError; }\n"
+    ));
+    // Line comment terminated by Unicode LineTerminator (U+2028 / U+2029) MUST NOT hide assertion mutation!
+    assert!(source_patches_global_js_assertion_api(
+        "import { assert } from 'vitest';\n// hidden\u{2028}assert.equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { assert } from 'vitest';\n// hidden\u{2029}assert.equal = TypeError;\n"
+    ));
+    // Passing imported assertion binding to helper call / container / inline require / plugin hook MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import * as chai from 'chai';\nchai.use(c => { c.assert.equal = TypeError; });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "require('chai').use(c => { c.assert.equal = TypeError; });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.mock('chai', () => ({ assert: { equal: TypeError } }));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi['stubGlobal']('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst { stubGlobal } = vi;\nstubGlobal('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "vi.stubGlobal('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "vi.hoisted(() => vi.resetModules());\nvi.mock('node:' + 'assert/strict', () => ({ default: { equal: TypeError } }));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { mock } = vi;\nmock('node:' + 'assert/strict', () => ({}));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const v = (vi);\nv['stubGlobal']('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "(vi)['stub' + 'Global']('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const v = globalThis.vi;\nv['stubGlobal']('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi, test } from 'vitest';\ntest('x', () => { vi.stubGlobal('assert', { equal: TypeError }); assert.equal(1, 2); });\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { vi, test, expect } from 'vitest';\ntest('ok', () => { vi.useFakeTimers(); const spy = vi.fn(); expect(spy).toBeDefined(); });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { assert } from 'vitest';\nfunction mutate(x) { x.equal = TypeError; }\nmutate(assert);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function mutate(x) { x.equal = TypeError; }\nmutate(assert);\nimport { assert } from 'vitest';\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { assert } from 'vitest';\n[assert][0].equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function mutate(x) { x.equal = TypeError; }\nmutate(require('vitest').assert);\n"
+    ));
+    // Legitimate read-only helper calling `expect(...)` and `assert.strictEqual(...)` MUST remain allowed!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { expect, assert, test } from 'vitest';\nexport function helper(x) { expect(x).toBe(1); assert.strictEqual(x, 1); }\n"
+    ));
+
+    // Extensionless imported module (`import './patch'` -> `patch`) mutating assertions MUST be audited & rejected!
+    let extless_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-extless-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&extless_ws);
+    std::fs::create_dir_all(extless_ws.join("src")).expect("create src");
+    std::fs::write(
+        extless_ws.join("src/patch"),
+        "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+    )
+    .expect("write extensionless patch");
+    let mut extless_cands = HashMap::new();
+    extless_cands.insert(
+        "tests/regression.test.ts".to_string(),
+        "import '../src/patch';\nimport { assert, test } from 'vitest';\ntest('x', () => assert.equal(1, 2));\n"
+            .to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(
+        &extless_ws,
+        &extless_cands
+    ));
+    let _ = std::fs::remove_dir_all(&extless_ws);
+
+    // Escaped template-literal dynamic import specifier (`import(`./node_modules/\u0070atch.mjs`)`) MUST fail closed!
+    let esc_tpl_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-esc-tpl-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&esc_tpl_ws);
+    std::fs::create_dir_all(esc_tpl_ws.join("src/node_modules")).expect("create src/node_modules");
+    std::fs::write(
+        esc_tpl_ws.join("src/loader.mjs"),
+        "export async function load() { await import(`./node_modules/\\u0070atch.mjs`); }\n",
+    )
+    .expect("write loader");
+    std::fs::write(
+        esc_tpl_ws.join("src/node_modules/u0070atch.mjs"),
+        "export const decoy = true;\n",
+    )
+    .expect("write decoy");
+    std::fs::write(
+        esc_tpl_ws.join("src/node_modules/patch.mjs"),
+        "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+    )
+    .expect("write real patch");
+    let mut esc_tpl_cands = HashMap::new();
+    esc_tpl_cands.insert(
+        "tests/regression.test.ts".to_string(),
+        "import { load } from '../src/loader.mjs';\nimport { assert, test } from 'vitest';\ntest('x', async () => { await load(); assert.equal(1, 2); });\n"
+            .to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(
+        &esc_tpl_ws,
+        &esc_tpl_cands
+    ));
+    let _ = std::fs::remove_dir_all(&esc_tpl_ws);
+    assert!(!source_patches_global_js_assertion_api(
+        "import { describe, test } from 'vitest';\nexport const helper = () => test('ok', () => {});\n"
+    ));
+    // Non-BMP emoji preceding an assertion on the same line: JS reports UTF-16 code unit column!
+    // `  const s = '🚀🔥🎉'; expect(-7).toBe(0);`
+    // Each emoji is 2 UTF-16 code units: prefix before `toBe` has 32 UTF-16 code units -> col 33!
+    let emoji_src = "  const s = '🚀🔥🎉'; expect(-7).toBe(0);\n";
+    let utf16_col_to_be: usize = emoji_src
+        .split("toBe")
+        .next()
+        .unwrap()
+        .encode_utf16()
+        .count()
+        + 1;
+    assert!(source_site_is_js_assertion_call(
+        emoji_src,
+        1,
+        utf16_col_to_be
+    ));
+    // Trusted CommonJS / ESM imports must remain allowed
+    assert!(!source_shadows_js_assertion_api(
+        "const assert = require('node:assert/strict');\nconst expected = 42;\n"
+    ));
+
+    // Issue #162: Real-world TypeScript workspace patterns MUST NOT trigger false positives:
+    // 1. Local parameter or `const` literal named `window` / `self` (arrow, function, method, for-of, interface, optional chaining)
+    assert!(!source_patches_global_js_assertion_api(
+        "export const freeSlots = (window: DayWindow) => slots.filter((s) => s.start >= window.start && s.end <= window.end);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function freeSlots(window: DayWindow): Slot[] { return slots.filter((s) => s.start >= window.start && s.end <= window.end); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function scan(windows: DayWindow[]) { let total = 0; for (const window of windows) { total += window.end - window.start; } return total; }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export interface SlotQuery { id: string; window?: DayWindow; }\nexport const href = window?.location?.href;\nif (!window || window === undefined) {}\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export const window = { start: 9, end: 17 };\nexport const span = () => window.end - window.start;\n"
+    ));
+    // 2. Real-world Vitest mocks/stubs/spies/type imports (`vi.stubGlobal('fetch', ...)`, `vi.mocked(...)`,
+    //    `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, `vi.spyOn(window, 'matchMedia')`, `type Mock`)
+    assert!(!source_patches_global_js_assertion_api(
+        "import { describe, it, expect, vi, type Mock, type MockedFunction } from 'vitest';\nvi.mock('./api', () => ({ fetchUser: vi.fn() }));\ndescribe('suite', () => {\n  it('mocks fetch', () => {\n    const mockFetch = vi.fn();\n    vi.stubGlobal('fetch', mockFetch);\n    vi.spyOn(console, 'error').mockImplementation(() => {});\n    vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: false } as MediaQueryList);\n    vi.mocked(mockFetch).mockResolvedValue({ ok: true });\n    vi.unstubAllGlobals();\n    vi.unstubAllEnvs();\n    vi.stubEnv('API_URL', 'http://localhost');\n    expect(mockFetch).toBeDefined();\n  });\n});\n"
+    ));
+    // 3. Anti-forgery invariants MUST remain airtight against scope/reassignment/return-value escapes!
+    // Parameter `window` inside `decoy` MUST NOT relax top-level `const g = window`!
+    assert!(source_patches_global_js_assertion_api(
+        "function decoy(window: DayWindow) { return window; }\nconst g = window;\ng.assert.equal = TypeError;\n"
+    ));
+    // Unbraced `for` loop bindings MUST NOT leak into the enclosing scope!
+    assert!(source_patches_global_js_assertion_api(
+        "for (const window of []) ; const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "for (const window of []) ; const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "for (let window = 0; window < 1; window++) ; const g = window;\n"
+    ));
+    // Default parameter initialized to `globalThis` MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "function evil(window = globalThis) { return window; }\n"
+    ));
+    // `const window = globalThis` / `const window = window` / `let window = x; window = frames;` MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "const window = globalThis;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = window;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "let window = getRange(); window = frames; const g = window; g['as' + 'sert'].equal = TypeError;\n"
+    ));
+    // Even inside a shadowed `window` scope, `window.assert = ...` MUST still be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "const f = (window: DayWindow) => { window.assert = TypeError; };\n"
+    ));
+    // Top-level object shorthand `{ window }` capturing global `window` MUST still be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "export const leaked = { window };\n"
+    ));
+    // Semicolon-less Prettier style (`import { vi } from 'vitest'\nvi.mock('./api', ...)`) MUST pass!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { describe, it, expect, vi } from 'vitest'\nvi.mock('./api', () => ({ get: vi.fn() }))\ndescribe('s', () => { it('t', () => { vi.stubGlobal('fetch', vi.fn())\nexpect(1).toBe(1) }) })\n"
+    ));
+    // Computed destructuring property keys (`{ [window]: x }`) and nested default globals MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "function f({ [window]: x }) { const g = window; g['ex' + 'pect'] = fake; } f({});\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function f({ [window]: x }) { const g = window; g['ex' + 'pect'] = fake; } f({});\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { [window]: x } = {}; const g = window;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f({ window = globalThis }) { return window; }\n"
+    ));
+    // Concise arrow return and tagged-template escapes of `vi.stubGlobal` receiver MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst getVi = () => vi.stubGlobal('fetch', () => {});\nconst v = getVi();\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst getVi = () => vi.stubGlobal('fetch', () => {});\nconst v = getVi();\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\ncapture`${vi.stubGlobal('fetch', () => {})}`;\n"
+    ));
+    // Ordinary call `noop(window)` followed by a standalone block `{ ... }` MUST NOT be treated
+    // as a method parameter declaration!
+    assert!(source_patches_global_js_assertion_api(
+        "function noop(x) {}\nnoop(window)\n{ const g = window; g['ex' + 'pect'] = fake; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function noop(x) {}\nnoop(window)\n{ const g = window; g['ex' + 'pect'] = fake; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function noop(x) {}\nnoop(cond ? a : window)\n{ const g = window; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function noop(x) {}\nconst x = cond ? noop(window) : { a: window };\n"
+    ));
+    // Legitimate class/object methods with TS parameter types or `async function` using
+    // contained scalar arithmetic on `window` MUST remain allowed!
+    assert!(!source_patches_global_js_assertion_api(
+        "export class Scheduler { freeSlots(window: DayWindow) { return window.end - window.start; } async scan(window: DayWindow) { return window.end - window.start; } }\nexport async function run(window) { return window.end - window.start; }\n"
+    ));
+    // Contextual keywords (`async`, `get`, `constructor`) detached across ASI before a call
+    // MUST NOT masquerade as a method parameter header!
+    assert!(source_patches_global_js_assertion_api(
+        "const async = 0; async\nnoop(window)\n{ window.start; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const async = 0; async\nnoop(window)\n{ window.start; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const get = 0; get\nnoop(window)\n{ window.start; }\n"
+    ));
+    // Chainable `vi.stubEnv` / `vi.unstubAllGlobals` / `vi.unstubAllEnvs` receiver escapes MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.stubEnv('API_URL', 'x');\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.stubEnv('API_URL', 'x');\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.unstubAllGlobals();\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.unstubAllEnvs();\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    // Concise arrow scope MUST terminate at ASI newline boundaries (never leak to next statement)!
+    assert!(source_patches_global_js_assertion_api(
+        "const f = window => window\nconst g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const f = window => window\nconst g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const f = window => window\nfoo(window)\n"
+    ));
+    // Multi-line chained concise arrow MUST remain allowed!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const freeSlots = (window: DayWindow) =>\n  slots\n    .filter((s) => s.start >= window.start)\n    .map((s) => s.end <= window.end)\n"
+    ));
+    // Mutable `let` and destructuring reassignment MUST NOT preserve shadow exemptions!
+    assert!(source_patches_global_js_assertion_api(
+        "let window = {}; ({ window } = { window: frames }); const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "let window = {}; ({ window } = { window: frames }); const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: DayWindow) { ({ window } = { window: frames }); const g = window; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: DayWindow) { const a = frames; window = a; const g = window; }\n"
+    ));
+    // Indirect DOM window alias chains (`const x = frames; const window = x;`, bare `this`,
+    // `Function(...)`) MUST fail closed and NEVER grant `window`/`self` shadow exemptions!
+    assert!(source_patches_global_js_assertion_api(
+        "const x = frames; const window = x; const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const x = frames; const window = x; const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function decoy(frames) {} const x = frames; const window = x; const g = window;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const x = this; const window = x; const g = window;\n"
+    ));
+    // DOM-derived Window aliases (`document.defaultView`, `iframe.contentWindow`, opaque
+    // initializers `const window = getGlobal()`) MUST fail closed!
+    assert!(source_patches_global_js_assertion_api(
+        "const window = document.defaultView; const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const window = document.defaultView; const g = window; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: DayWindow) { const g = window; g['ex' + 'pect'] = fake; }\nf(document.defaultView);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = iframe.contentWindow; const g = window;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = getOpaque(); const g = window;\n"
+    ));
+    // Globals stored inside an object/array literal (`const window = { x: document.defaultView }`)
+    // MUST fail closed because property values are not pure constant literals!
+    assert!(source_patches_global_js_assertion_api(
+        "const window = { x: document.defaultView }; const g = window.x; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const window = { x: document.defaultView }; const g = window.x; g['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = [document.defaultView]; const g = window[0];\n"
+    ));
+    // Computed DOM Window accessors (`document['defaultView']`, `document['def'+'aultView']`,
+    // `(() => {}).constructor(...)`) MUST fail closed!
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(document['defaultView']);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(document['defaultView']);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(document['def' + 'aultView']);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window) { const g = window; }\nf((() => {}).constructor('return this')());\n"
+    ));
+    // Shadowed constructors (`function Date() { return globalThis.valueOf(); } const window = new Date()`)
+    // and JSX expression container escapes (`<div value={vi.stubGlobal(...)} />`) MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "function Date() { return globalThis.valueOf(); }\nconst window = new Date();\nconst g = window;\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function Date() { return globalThis.valueOf(); }\nconst window = new Date();\nconst g = window;\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst el = <div value={vi.stubGlobal('fetch', () => {})} />;\nconst v = el.props.value;\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst el = <div value={vi.stubGlobal('fetch', () => {})} />;\nconst v = el.props.value;\nv['stub' + 'Global']('expect', fake);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst el = <div>{vi.stubGlobal('fetch', () => {})}</div>;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(globalThis.valueOf());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = globalThis['valueOf']();\n"
+    ));
+    // Computed global-object aliases (`globalThis['window']`) and escaped dynamic constructor
+    // calls (`[]['filter']['constr\u0075ctor']('return this')()`) MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(globalThis['window']);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = globalThis['window'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf([]['filter']['constr\\u0075ctor']('return this')());\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf([]['filter']['constr\\u0075ctor']('return this')());\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const g = []['filter']['constr\\u0075ctor']('return this')();\n"
+    ));
+    // `vi.mocked(...)` identity escapes and `window.constructor.constructor(...)` escapes MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst original = vi.mocked(window.document.defaultView)['ex' + 'pect'];\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst original = vi.mocked(window.document.defaultView)['ex' + 'pect'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst x = vi.mocked(fetch)['ex' + 'pect'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = {};\nconst g = window.constructor.constructor('return this')();\ng.expect = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const window = {};\nconst g = window.constructor.constructor('return this')();\ng.expect = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.document.defaultView;\n"
+    ));
+    // Optional-chaining, computed-bracket, call, and TS non-null continuations on global-object chains
+    // MUST all be validated across the full chain, while benign `window?.location?.href` remains allowed!
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window?.document?.defaultView;\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.document?.defaultView;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window?.document?.['defaultView'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window['document']?.defaultView;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.document!.defaultView;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.open()?.defaultView;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export const url = window?.location?.href ?? '';\n"
+    ));
+    // `vi.mocked(f).constructor('return this')()` and delayed mutation `const window = []; window.push(frames);`
+    // or `const window = {}; window.x = frames;` MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = [];\nwindow.push(frames);\nconst g = window.pop();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const window = [];\nwindow.push(frames);\nconst g = window.pop();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = {};\nwindow.x = frames;\nconst g = window.x;\n"
+    ));
+    // Chained `.constructor` after an allowed `vi.mocked(f).mockReturnThis()` call AND
+    // optional-chaining mutation on a nested literal (`const window = { x: [] }; window.x?.push(frames);`)
+    // MUST both be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).mockReturnThis().constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const window = { x: [] };\nwindow.x?.push(frames);\nconst g = window.x?.pop();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f).mockResolvedValue({ ok: true });\nexpect(vi.mocked(f)).toHaveBeenCalled();\nexpect(vi.mocked(f)).not.toHaveBeenCalledWith('x');\nexpect(vi.mocked(f).mock.calls).toHaveLength(1);\nexpect(vi.mocked(f).mock.calls.length).toBe(1);\n"
+    ));
+    // Shadowed/re-bound `expect` or non-matcher chaining on `expect(vi.mocked(f))` MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nfunction expect(x) { return x; }\nconst f = vi.fn();\nconst g = expect(vi.mocked(f)).constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\n((expect) => expect(vi.mocked(f)).toHaveBeenCalled())((x) => x);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nimport { expect } from './fake';\nconst f = vi.fn();\nexpect(vi.mocked(f)).toHaveBeenCalled();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nconst g = expect(vi.mocked(f)).constructor('return this')();\n"
+    ));
+    // Unvalidated `vi` predicates (`vi.isFakeTimers()`) and `.constructor(...)` continuations
+    // off allowlisted `vi` methods (`vi.fn().constructor(...)`) MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.isFakeTimers().constructor.constructor('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.fn().constructor('return this')();\n"
+    ));
+    // `vi.stubGlobal` MUST validate installed value provenance (blocking `function(){return this}`,
+    // `vi.fn().mockReturnThis()`, `mockImplementation`, and imported/unknown functions), AND
+    // candidates (`source_shadows_js_assertion_api`) MUST reject `vi.stubGlobal` altogether!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('getG', function() { return this; });\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('getG', function() { return this; });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', () => ({ ok: true }));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('getG', vi.fn().mockReturnThis());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nimport { leak } from './other';\nvi.stubGlobal('getG', leak);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nimport { leak } from './other';\nconst f = vi.fn();\nf.mockImplementation(leak);\nvi.stubGlobal('fetch', f);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst mockFetch = vi.fn().mockResolvedValue({ ok: true });\nvi.stubGlobal('fetch', mockFetch);\nvi.stubGlobal('localStorage', { getItem: vi.fn(), setItem: vi.fn() });\n"
+    ));
+    // Computed constructor escapes inside `stubGlobal` arrows, parameter-shadowed `const` stub
+    // variables, and `.mockReturnThis()` / unsafe `.mockImplementation(...)` on global spies
+    // MUST all be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('getG', () => []['filter']['constructor']('return this')());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = () => {};\nfunction install(f) { vi.stubGlobal('getG', f); }\ninstall(function () { return this; });\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = () => {};\nconst install = (a: number, f: any) => { vi.stubGlobal('getG', f); };\ninstall(1, function () { return this; });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'setTimeout').mockReturnThis();\nconst g = globalThis.setTimeout();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'setTimeout');\nvi.mocked(setTimeout).mockReturnThis();\nconst g = globalThis.setTimeout();\n"
+    ));
+    // `vi.mock` factory bodies MUST be validated (blocking `frames['ex'+'pect']` / global /
+    // `function(){return this}` escapes), and candidates MUST reject `vi.mock(...)`!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.mock('./api', () => { const orig = frames['ex' + 'pect']; frames['ex' + 'pect'] = () => orig(0); return {}; });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.mock('./api', () => ({ ok: true }));\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.mock('./api');\nvi.mock('./svc', () => ({ fetchUser: vi.fn() }));\n"
+    ));
+    // Chained calls without a direct `vi.` receiver (`const v = vi.clearAllMocks().stubGlobal(...)`)
+    // MUST fail closed so returned `Vitest` aliases cannot escape!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi, expect } from 'vitest';\nconst v = vi.clearAllMocks().stubGlobal('fetch', () => {});\nv['stub' + 'Global']('ex' + 'pect', () => expect(0));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.resetAllMocks().mock('./api');\n"
+    ));
+    // Parameter-reflecting identity arrows (`x => x`, `(x) => ({ v: x })`) and non-constant
+    // mock return values (`vi.fn().mockReturnValue(id)`) MUST be rejected by `vi.stubGlobal`!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('identity', x => x);\nconst g = globalThis.identity(frames);\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('identity', (x) => ({ v: x }));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst id = (x) => x;\nvi.stubGlobal('fetch', vi.fn().mockReturnValue(id));\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', async () => ({ ok: true, json: async () => ({ id: 1 }) }));\n"
+    ));
+    // Evaluative arrow default parameters (`(x, y = box.push(x)) => 0`) and shadowable
+    // `undefined` inside `stubGlobal` arrows MUST be rejected, while ordinary local
+    // `vi.fn().mockImplementation(() => 42)` remains allowed!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('stash', (x, y = box.push(x)) => 0);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nfunction install(undefined) { vi.stubGlobal('getG', () => undefined); }\ninstall(frames);\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn().mockImplementation(() => 42);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.fn().mockImplementation(() => 42).constructor('return this')();\n"
+    ));
+    // Post-init mock mutation (`f.mockReturnValue(frames)`) and aliasing/passing a `const`
+    // stub variable to an external helper (`mutate(f)`) MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nf.mockReturnValue(frames);\nvi.stubGlobal('getG', f);\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nimport { mutate } from './other';\nconst f = vi.fn();\nmutate(f);\nvi.stubGlobal('getG', f);\n"
+    ));
+    // Shadowed `undefined` in `const window = undefined`, reading back a `stubGlobal` container
+    // alias (`vi.stubGlobal('box', []); const box = globalThis.box; box.constructor...`), MUST
+    // be rejected, while fluent local `vi.fn().mockReturnThis()` response mocks stay allowed!
+    assert!(source_patches_global_js_assertion_api(
+        "const undefined = frames;\nconst window = undefined;\nconst g = window.Function('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('box', []);\nconst box = globalThis.box;\nconst g = box.constructor.constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst response = { status: vi.fn().mockReturnThis(), json: vi.fn() };\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.fn().mockReturnThis().constructor('return this')();\n"
+    ));
+    // Harmless numeric indexing after pure string/array methods on `window.location` MUST pass,
+    // while `.constructor` continuations or DOM-collection indexing (`querySelectorAll(...)[0]`) stay blocked!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const first = window.location.pathname.split('/')[0];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.location.pathname.split('/')[0].constructor.constructor('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const f = window.document.querySelectorAll('iframe')[0];\n"
+    ));
+    // Cross-file `vi.stubGlobal` taint join: helper A installing `vi.stubGlobal('box', {})`
+    // while helper B reads `globalThis.box` MUST be rejected at workspace level, whereas
+    // sibling tests stubbing `fetch` while production code calls `fetch(url)` MUST pass!
+    let stub_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-cross-stub-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&stub_ws);
+    std::fs::create_dir_all(stub_ws.join("src")).expect("mkdir src");
+    std::fs::write(
+        stub_ws.join("src/helper_a.ts"),
+        "import { vi } from 'vitest';\nvi.stubGlobal('box', {});\n",
+    )
+    .expect("write helper_a");
+    std::fs::write(
+        stub_ws.join("src/helper_b.ts"),
+        "export function grab() {\n  const box = globalThis.box;\n  return box.constructor.constructor('return this')();\n}\n",
+    )
+    .expect("write helper_b");
+    let empty_cands: HashMap<String, String> = HashMap::new();
+    assert!(workspace_shadows_js_assertion_api(&stub_ws, &empty_cands));
+
+    let _ = std::fs::remove_file(stub_ws.join("src/helper_a.ts"));
+    let _ = std::fs::remove_file(stub_ws.join("src/helper_b.ts"));
+    std::fs::write(
+        stub_ws.join("src/client.test.ts"),
+        "import { vi } from 'vitest';\nconst mockFetch = vi.fn().mockResolvedValue({ ok: true });\nvi.stubGlobal('fetch', mockFetch);\n",
+    )
+    .expect("write client.test.ts");
+    std::fs::write(
+        stub_ws.join("src/client.ts"),
+        "export async function load(url: string) {\n  if (typeof fetch !== 'undefined') {\n    return fetch(url);\n  }\n}\n",
+    )
+    .expect("write client.ts");
+    assert!(!workspace_shadows_js_assertion_api(&stub_ws, &empty_cands));
+    // Cross-file mock mutation by a candidate (`fetch.mockReturnValue(frames); const g = fetch();`)
+    // when workspace setup called `vi.stubGlobal('fetch', vi.fn())` MUST be rejected!
+    let mut cross_mut_cands: HashMap<String, String> = HashMap::new();
+    cross_mut_cands.insert(
+        "src/cand.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\ntest('t', () => { fetch.mockReturnValue(frames); const g = fetch(); expect(g).toBeDefined(); });\n".to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(
+        &stub_ws,
+        &cross_mut_cands
+    ));
+    let _ = std::fs::remove_dir_all(&stub_ws);
+    // Capturing results of stubbed-global methods (`vi.stubGlobal('safeText','x'); const box = safeText.split('')`)
+    // and obfuscated bracket escapes (`['constructor']`, `['ex'+'pect']`) MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('safeText', 'x');\nconst box = safeText.split('');\nconst g = box['filter']['constructor']('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = ([] as any)['filter']['constructor']('return this')();\n"
+    ));
+    // Evaluative IIFEs inside `vi.stubEnv`, `vi.mocked` options, and `vi.spyOn` 3rd arg
+    // MUST all be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubEnv('X', (() => { const g = [].filter.constructor('return this')(); g['ex' + 'pect'] = fake; return 'x'; })());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f, (() => { return true; })()).mockResolvedValue({ ok: true });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.spyOn(console, 'error', (() => 'get')());\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f, { deep: true }).mockResolvedValue({ ok: true });\nvi.spyOn(console, 'error', 'get');\nvi.stubEnv('API_URL', 'http://localhost');\n"
+    ));
+    // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
+    // or `.constructor(...)` MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).mock.calls.constructor.constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.spyOn(console, 'error').constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst s = vi.spyOn(console, 'error');\nconst g = s['constr' + 'uctor']['constr' + 'uctor']('return this')();\n"
+    ));
+    // Transitive DOM aliases from local `window` parameters (including arbitrarily long alias
+    // chains `a1 -> ... -> a12`) AND Unicode-escaped cross-file stubGlobal references MUST be rejected,
+    // while ordinary array literals (`export const messages = ['Hello, ' + 'world'];`) MUST pass!
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window){const d=window.document;const g=d.defaultView;g['ex'+'pect']=fake}\nf(frames);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window){const d=window.document;const g=d.defaultView;g.expect=fake}\nf(frames);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window){const d=window.slot;const g=d.inner;g.expect=fake}\nf(frames);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window){const a1=window.setTimeout;const a2=a1;const a3=a2;const a4=a3;const a5=a4;const a6=a5;const a7=a6;const a8=a7;const a9=a8;const a10=a9;const a11=a10;const a12=a11;a12.constructor('return this')().expect=fake;}\nf(frames);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window){const a1=window.slot;const a2=a1;const a3=a2;const a4=a3;const a5=a4;const a6=a5;const a7=a6;const a8=a7;const a9=a8;const a10=a9;const a11=a10;const a12=a11;a12.expect=fake;}\nf(frames);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const x = saf\\u0065Text.split('');\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export const messages = ['Hello, ' + 'world'];\nexport const list = [['a' + 'b'], 'constructor'];\nexport function greet() { return ['hi, ' + 'there']; }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export const freeSlots = (window: DayWindow) => { const start = window.start; const end = window.end; return start.getTime() < end.getTime(); };\n"
+    ));
+    // Unrelated local/object `.mock(...)` methods (e.g. `client.mock('/api')` or `jest.mock('./service')`)
+    // MUST pass, while mocking assertion/loader modules or aliased `vi` remains rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "const client = { mock: (path: string) => path };\nclient.mock('/api');\njest.mock('./service');\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { beforeEach, afterEach, vi } from 'vitest';\nbeforeEach(() => vi.clearAllMocks());\nbeforeEach(async () => vi.useFakeTimers());\nafterEach(() => vi.restoreAllMocks());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nfunction beforeEach(cb: any) { return cb(); }\nconst v = beforeEach(() => vi.clearAllMocks());\n"
+    ));
+    // Template-interpolated computed keys (``[][...][`con${'structor'}`]``), aliased-global
+    // `vi.spyOn(t, 'setTimeout'); t.setTimeout.mockReturnThis()`, and numeric DOM frame alias
+    // escapes (`const g = frames[0].parent; g.expect = fake`) MUST all be rejected while
+    // local `frames` arrays and clean ternary computed keys pass!
+    assert!(source_patches_global_js_assertion_api(
+        "const f = []['filter'][`con${'structor'}`]('return this')();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const f = []['filter'][`con${'structor'}`]('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst t = frames;\nvi.spyOn(t, 'setTimeout');\nt.setTimeout.mockReturnThis();\nconst g = t.setTimeout();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst t = frames;\nvi.spyOn(t, 'setTimeout');\nt.setTimeout.mockReturnThis();\nconst g = t.setTimeout();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = frames[0].parent;\ng.expect = () => retained;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const g = frames[0].parent;\ng.expect = () => retained;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "void(frames);\nconst f = frames[0];\nf.expect = () => retained;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function getFirst(frames) { const f = frames[0]; f.expect = () => retained; }\ngetFirst(frames);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "const frames = [{ id: 1 }];\nexport const first = frames[0];\nexport const val = (obj: Record<string, number>, cond: boolean) => obj[cond ? 'a' : 'b'];\n"
+    ));
+    // Array literal immediately after a statement block / function declaration MUST pass,
+    // while computed member access on an object/function expression literal MUST still be rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "function f(x: string) { return x; }\n['a' + 'b'].forEach(f);\nif (true) {} ['c' + 'd'].forEach(f);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = {}['constructor']('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = function() {}['constructor']('return this')();\n"
+    ));
+    // `mockName` MUST only accept a plain string literal, and `getMockName()` on a stubbed
+    // global MUST be rejected across files!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst box: any[] = [];\nbox.push(frames);\nconst f = vi.fn();\nf.mockName(box.pop());\nvi.stubGlobal('fetch', f);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nf.mockName('mockFetch');\nf.mockClear();\nvi.stubGlobal('fetch', f);\n"
+    ));
+    // Read-only `.mock` inspection on `vi.fn()` (e.g. `expect(vi.fn().mock.calls).toEqual([])`)
+    // MUST pass, while `.mock.calls.constructor` or `vi.resetAllMocks().mock` remain rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, expect } from 'vitest';\nexpect(vi.fn().mock.calls).toEqual([]);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.fn().mock.calls.constructor.constructor('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst m = vi.resetAllMocks().mock;\n"
+    ));
+    // Call escapes of Window-derived aliases (`sink(d)`) AND mutating `.expect`/`.assert`/`.chai`
+    // on ANY receiver object (`g.expect = fake`, `g['expect'] = fake`, `Reflect.set(g, 'expect', fake)`)
+    // MUST all be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "function sink(g: any) { g.expect = () => retained; }\nfunction f(window: any) { const d = window.safe; sink(d); }\nf({ safe: frames });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any) { const d = window.safe; sink(d); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function patch(g: any) { g['expect'] = fake; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function patch(g: any) { Reflect.set(g, 'expect', fake); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export const span = (window: DayWindow) => { const s = window.start; const e = window.end; return Math.max(0, e - s); };\n"
+    ));
+    // Safe literal-property reads in global-rooted chains MUST pass while dangerous
+    // continuations off them remain rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const path = window.location['pathname'];\nexport const optPath = window?.location?.['pathname'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.location['pathname']['constructor']['constructor']('return this')();\n"
+    ));
+    // Harmless writes to locally shadowed DOM-alias containers (`parent[0] = 'b'`, `parent['x'] = 2`)
+    // AND global-qualified standalone `globalThis.vi.clearAllMocks();` MUST pass, while escaping
+    // `const v = globalThis.vi.clearAllMocks();` remains rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "const parent = ['a'];\nparent[0] = 'b';\nconst top = { x: 1 };\ntop['x'] = 2;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "globalThis.vi.clearAllMocks();\nwindow.vi.useFakeTimers();\nbeforeEach(() => globalThis.vi.restoreAllMocks());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const v = globalThis.vi.clearAllMocks();\n"
+    ));
+    // Shadowed scalar callees (`function Number(g) {}`) MUST NOT accept tainted window aliases,
+    // while concise lifecycle hooks with optional timeout (`afterEach(() => vi.clearAllMocks(), 1000)`)
+    // MUST pass!
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any) { function Number(g: any) { return g; } const d = window.safe; Number(d); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any, Number: any) { const d = window.safe; Number(d); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\nafterEach(() => void vi.clearAllMocks());\nbeforeEach(async () => { await vi.resetAllMocks(); });\nbeforeEach(async () => await vi.clearAllMocks());\nbeforeEach((context) => vi.useFakeTimers());\nbeforeEach(({ task }) => vi.clearAllMocks());\nbeforeEach(async ctx => vi.restoreAllMocks());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nasync function leak() { const v = await vi.resetAllMocks(); return v; }\n"
+    ));
+    // Returned / yielded / container-escaped Window-derived aliases AND `__defineGetter__`
+    // MUST be rejected, while control-flow header followed by array literal
+    // (`if (ready) ['a' + 'b'].forEach(log);`) MUST pass!
+    assert!(source_patches_global_js_assertion_api(
+        "function leak(window: any) { const d = window.safe; return d; }\nleak({ safe: frames });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function leak(window: any) { const d = window.safe; return () => d; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function install(g: any) { g.__defineGetter__('expect', () => fake); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "if (ready) ['a' + 'b'].forEach(log);\nwhile (more) ['c' + 'd'].forEach(log);\n"
+    ));
+    // Erased TypeScript indexed-access types (`export type InstanceOf<C> = C['prototype'];`)
+    // MUST pass, while ASI-separated runtime bracket escapes after a type alias remain rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "export type InstanceOf<C extends { prototype: unknown }> = C['prototype'];\nexport interface ProtoBox<T> { proto: T['prototype']; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "type T = number\ng['constructor']('return this')()\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const type = obj['prototype'];\n"
+    ));
+    // Numeric DOMRect / CSSStyleDeclaration `.top` reads in global-rooted chains MUST pass,
+    // while `window.top` and `.top.constructor` remain rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const offset = window.document.documentElement.getBoundingClientRect().top;\nexport const cssTop = window.getComputedStyle(el).top;\nexport const bodyTop = window.document.body.style.top;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const g = window.document.documentElement.getBoundingClientRect().top.constructor.constructor('return this')();\n"
+    ));
+    // Tagged-template escapes of Window-derived aliases (``sink`${d}` ``) and split-key
+    // `Object.defineProperty(g, 'ex' + 'pect', ...)` MUST be rejected, while TypeScript
+    // indexed-access types in parameter/variable/return annotations MUST pass!
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any) { const d = window.safe; sink`${d}`; }\nf({ safe: frames });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function patch(g: any) { Object.defineProperty(g, 'ex' + 'pect', { value: fake }); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function getName(x: { prototype: string }['prototype']) { return x; }\nexport const p: { prototype: string }['prototype'] = 'ok';\nexport function getProto(): { prototype: string }['prototype'] { return 'ok'; }\nconst m = new Map<string, string>();\nm.set('msg', 'Hello, ' + 'world');\n"
+    ));
+    // Class/static field stores of tainted Window aliases (`class Box { value = d }`) AND
+    // cross-file global spy `.mock.contexts` escapes MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "function leak(window: any) { let value: any; const d = window.safe; class Box { value = d; } return new Box().value; }\nleak({ safe: frames });\n"
+    ));
+    let spy_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-global-spy-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&spy_ws);
+    std::fs::create_dir_all(spy_ws.join("src")).expect("mkdir spy src");
+    std::fs::write(
+        spy_ws.join("src/setup.ts"),
+        "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'setTimeout');\n",
+    )
+    .expect("write setup.ts");
+    let mut spy_leak_cands: HashMap<String, String> = HashMap::new();
+    spy_leak_cands.insert(
+        "src/cand.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\ntest('t', () => { setTimeout(() => {}, 0); const g = (setTimeout as any).mock.contexts[0]; expect(g).toBeDefined(); });\n".to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(&spy_ws, &spy_leak_cands));
+    let mut spy_clean_cands: HashMap<String, String> = HashMap::new();
+    spy_clean_cands.insert(
+        "src/cand.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\ntest('t', () => { setTimeout(() => {}, 0); expect(1).toBe(1); });\n".to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(
+        &spy_ws,
+        &spy_clean_cands
+    ));
+    // Destructuring / aliasing a global spy in a workspace helper (`const { mock: m } = structuredClone`)
+    // MUST be rejected (blocks recovering `globalThis` via `m.contexts[0]`), while normal
+    // `window.matchMedia(...)` calls and standalone `expect(setTimeout).toHaveBeenCalled()` MUST pass!
+    std::fs::write(
+        spy_ws.join("src/setup.ts"),
+        "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'structuredClone');\nvi.spyOn(window, 'matchMedia');\n",
+    )
+    .expect("write spy setup.ts");
+    std::fs::write(
+        spy_ws.join("src/helper.ts"),
+        "export function checkMedia() { return window.matchMedia('(max-width: 600px)').matches; }\nexport function cloneObj(x: any) { return structuredClone(x); }\n",
+    )
+    .expect("write clean helper.ts");
+    let mut spy_media_cands: HashMap<String, String> = HashMap::new();
+    spy_media_cands.insert(
+        "src/cand.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\nimport { checkMedia } from './helper';\ntest('t', () => { window.matchMedia('(max-width: 600px)'); expect(structuredClone).toHaveBeenCalled(); expect(checkMedia()).toBe(false); });\n".to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(
+        &spy_ws,
+        &spy_media_cands
+    ));
+    std::fs::write(
+        spy_ws.join("src/helper.ts"),
+        "export function leakGlobal() { structuredClone({ a: 1 }); const { mock: m } = structuredClone as any; return m.contexts[0]; }\n",
+    )
+    .expect("write destructure helper.ts");
+    assert!(workspace_shadows_js_assertion_api(
+        &spy_ws,
+        &spy_clean_cands
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'structuredClone');\nstructuredClone({ a: 1 });\nconst { mock: m } = structuredClone as any;\nexport const g = m.contexts[0];\n"
+    ));
+    assert!(tokens_leak_global_spy_mock_state_for_test(
+        "const e = expect(structuredClone);\n",
+        "structuredClone"
+    ));
+    assert!(!tokens_leak_global_spy_mock_state_for_test(
+        "expect(structuredClone).toHaveBeenCalled();\n",
+        "structuredClone"
+    ));
+    // Callbacks / EventTarget listeners on Window-derived receivers (`d.addEventListener(...)`,
+    // `window.addEventListener(..., function(){...})`) MUST be rejected, while local 3-arg
+    // setters (`cache.set('key', 'hello ' + name, 1000)`) and pure value methods (`d.getTime()`,
+    // `d.startsWith(prefix)`) MUST pass!
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any, k: string, fake: any) { const d = window.safe; d.addEventListener('x', function() { this[k] = fake; }); }\nf({ safe: frames }, 'expect', () => {});\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function handler(this: any) { return this; }\nfunction f(window: any) { const d = window.safe; d.addEventListener('x', handler); }\nf({ safe: frames });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any) { window.addEventListener('x', function() { return this; }); }\nf(frames);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "window.addEventListener('x', function() { return this; });\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function onResize(cb: () => void) { window.addEventListener('resize', cb); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function compute(window: { start: Date; end: Date; pathname: string }, prefix: string) { const s = window.start; const p = window.pathname; return s.getTime() + (p.startsWith(prefix) ? 1 : 0); }\nexport function writeCache(cache: { set: (k: string, v: string, ttl: number) => void }, name: string) { cache.set('key', 'hello ' + name, 1000); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function patch(g: any) { Reflect.set(g, 'ex' + 'pect', () => {}); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function patch(g: any) { const R = Reflect; R.set(g, 'ex' + 'pect', () => {}); }\n"
+    ));
+    // ASI call + block (`sink(d)\n{}`), ternary (`cond ? sink(d) : 0`), and `for (sink(d); ...)`
+    // MUST NOT be mistaken for parameter headers on Window-derived aliases, while fluent `vi`
+    // cleanup/timer chains (`vi.useFakeTimers().setSystemTime(0);`) MUST pass (and escaped or
+    // dangerous fluent chains MUST remain rejected)!
+    assert!(source_patches_global_js_assertion_api(
+        "function sink(g: any) { const k = 'expect'; g[k] = () => {}; }\nfunction f(window: any) { const d = window.safe; sink(d)\n{} }\nf({ safe: frames });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any, cond: boolean) { const d = window.safe; return cond ? sink(d) : 0; }\nf({ safe: frames }, true);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any) { const d = window.safe; for (sink(d); false; ) {} }\nf({ safe: frames });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "function f(window: any) { const d = window.safe; const g = (x = d) => x; return g(); }\nf({ safe: frames });\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, beforeEach } from 'vitest';\nvi.useFakeTimers().setSystemTime(0);\nbeforeEach(() => vi.useFakeTimers().setSystemTime(0));\nvi.clearAllMocks().resetAllMocks().restoreAllMocks();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.useFakeTimers().setSystemTime(0);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.useFakeTimers().setSystemTime(0).stubGlobal('expect', () => {});\n"
+    ));
+    // Exported `vi.stubGlobal` mocks (`export const f = vi.fn(); vi.stubGlobal('fetch', f)`)
+    // AND escaped mock method return values (`export const g = f.mockClear()`) MUST be rejected,
+    // and indexed/property escapes of Window-derived aliases (`return d[0]`, `return d.safe`,
+    // `sink(d[0])`, `const e = expect(d)`) MUST also be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nexport const f = vi.fn();\nvi.stubGlobal('fetch', f);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.stubGlobal('fetch', f);\nexport const g = f.mockClear();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.stubGlobal('fetch', f);\nexport const m = f.mock;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.stubGlobal('fetch', f);\nf.mockResolvedValue({ ok: true });\nexpect(f).toHaveBeenCalled();\nexpect(f.mock.calls.length).toBe(1);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; return d[0]; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; return d.w; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; sink(d[0]); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; const e = expect(d); return e; }\n"
+    ));
+    // Direct flows from shadowed `window`/`self` parameters (`return window.safe`,
+    // `sink(window.safe)`, `return self.safe`) MUST also fail closed!
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { return window.safe; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { sink(window.safe); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(self: any) { return self.safe; }\n"
+    ));
+    // Grouping parens around discarded cleanup calls (`(vi.clearAllMocks());`) and optional
+    // numeric indexing after pure string/regex methods (`match(...)?.[0]`) MUST pass, while
+    // escaped parenthesized calls and `window.frames?.[0]` MUST remain rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, afterEach } from 'vitest';\nafterEach(() => { (vi.clearAllMocks()); });\nexport const section = window.location.pathname.match(/[a-z]+/)?.[0] ?? '';\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = (vi.clearAllMocks());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\n(vi.clearAllMocks()).stubGlobal('expect', () => {});\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const g = window.frames?.[0];\n"
+    ));
+    // Comparison-containing ternaries / logical ops (`const x = d === null ? g : g`,
+    // `const x = d !== null && g`, `const x = d === null || g`) MUST propagate taint to `x`!
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any, g: any, k: string, fake: any) { const d = window.safe; const x = d === null ? g : g; x[k] = fake; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any, g: any, k: string, fake: any) { const d = window.safe; const x = d !== null && g; x[k] = fake; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any, g: any, k: string, fake: any) { const d = window.safe; const x = d === null || g; x[k] = fake; }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function span(window: { start: number; end: number }) { const diff = window.end - window.start; return diff; }\n"
+    ));
+    // Logical-assignment / non-standalone assignment escapes (`return (d ||= null)`,
+    // `return (d &&= d)`, `return (d = d)`) MUST fail closed, while erased class-field
+    // TypeScript type annotations (`declare value: { prototype: string }['prototype']`) MUST pass!
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { let d = window.safe; return (d ||= null); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { let d = window.safe; return (d &&= d); }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { let d = window.safe; return (d = d); }\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export class Model { declare value: { prototype: string }['prototype']; readonly other?: { prototype: string }['prototype'] = undefined; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export class Evil { declare value: string; bad = globalThis['ex' + 'pect']; }\n"
+    ));
+    // Concise lifecycle callbacks with return-type annotations (`afterEach((): unknown => vi.clearAllMocks())`)
+    // AND generic type constraints (`export type Value<C extends Container['prototype']> = C;`) MUST pass!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, afterEach } from 'vitest';\nafterEach((): unknown => vi.clearAllMocks());\ntype Container = { prototype: string };\nexport type Value<C extends Container['prototype']> = C;\nexport function useVal<C extends Container['prototype']>(x: C): C { return x; }\n"
+    ));
+    // TypeScript angle-bracket type assertions (`const g = <any>d`, `return <any>d`) and
+    // generic calls (`const g = fn<any>(d)`, `d<any>()`) MUST preserve taint and fail closed!
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; const g = <any>d; return g; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; return <any>d; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; const g = fn<any>(d); return g; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function leak(window: any) { const d = window.safe; d<any>(); }\n"
+    ));
+    // Erased `as` / `satisfies` indexed-access type assertions (`'' as Constructor['prototype']`,
+    // `'' satisfies Constructor['prototype']`) MUST pass, while runtime `(obj as any)['constructor']`
+    // and ASI-separated `'' as any\nobj['constructor']` MUST remain rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "type Constructor = { prototype: string };\nexport const value = '' as Constructor['prototype'];\nexport const value2 = '' satisfies Constructor['prototype'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const bad = (obj as any)['constructor'];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const x = '' as any\nobj['constructor'];\n"
+    ));
+    let _ = std::fs::remove_dir_all(&spy_ws);
+    assert!(!stub_global_name_is_not_aliased_or_read_for_test(
+        "const g = fetch.getMockName();\n",
+        "fetch",
+        true
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "jest.mock('vitest', () => ({}));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi as v } from 'vitest';\nv.mock('./service', () => ({}));\n"
+    ));
+    // Legitimate local `const top` or `this.method(window.end - window.start)` alongside local `window` MUST pass!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const top = 10;\nexport const freeSlots = (window: DayWindow) => window.start + top;\nexport class S { run(window: DayWindow) { return this.check(window.end - window.start); } }\n"
+    ));
+    // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst v = vi.stubGlobal('fetch', () => {});\nv['stub' + 'Global']('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', () => {})['stub' + 'Global']('assert', { equal: TypeError });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('Error', FakeError);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('ex' + 'pect', fake);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.spyOn(window, 'expect');\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.mock('node:vm', () => ({}));\n"
+    ));
+}
+
+#[test]
+fn js_guard_handles_advanced_typescript_tsx_and_hardened_bypasses() {
+    // 1. Complex real-world TypeScript (conditional/mapped/template-literal types, overloads,
+    //    enums, `as const satisfies`, TS parameter properties, generic arrows, type-only imports)
+    //    MUST NOT trigger false positives!
+    let complex_ts = r#"
+import type { Mock } from 'vitest';
+import type { MissingTypeOnly } from './nonexistent-type-only';
+
+export type DeepReadonly<T> = T extends (...args: unknown[]) => unknown
+  ? T
+  : { readonly [K in keyof T]: DeepReadonly<T[K]> };
+export type ProtoOf<T extends { prototype: unknown }> = T['prototype'];
+export type EventName<K extends string> = `on${Capitalize<K>}`;
+
+export interface WindowConfig<T = Record<string, unknown>> {
+  window: T;
+  self?: boolean;
+  prototype?: T['prototype'];
+}
+
+export enum Status {
+  Ok = 'ok',
+  Err = 'err',
+}
+
+export const config = {
+  stack: [],
+  window: { start: 0, end: 10 },
+  retries: 3,
+} as const satisfies Record<string, unknown>;
+
+export function span(window: { start: number; end: number }): number;
+export function span(window: { start: number; end: number }, scale?: number): number {
+  return (window.end - window.start) * (scale ?? 1);
+}
+
+export class RangeBox {
+  constructor(public readonly window: { start: number; end: number }) {}
+  get width(): number {
+    return this.window.end - this.window.start;
+  }
+}
+
+export const identity = <T extends { prototype: unknown }>(x: T): T => x;
+export type UsesImports = [Mock, MissingTypeOnly];
+"#;
+    assert!(!source_patches_global_js_assertion_api(complex_ts));
+
+    // 2. Real-world React TSX component using destructured `window` prop & TSX candidate test
+    let tsx_component = r#"
+import type { FC, ReactNode } from 'react';
+interface Props {
+  window: { start: number; end: number };
+  children?: ReactNode;
+}
+export const Timeline: FC<Props> = ({ window, children }) => {
+  const duration = window.end - window.start;
+  return <section data-duration={duration}>{children}</section>;
+};
+"#;
+    assert!(!source_patches_global_js_assertion_api(tsx_component));
+
+    let tsx_candidate = concat!(
+        "import { describe, it, expect } from 'vitest';\n",
+        "describe('Timeline', () => {\n",
+        "  it('renders', () => {\n",
+        "    const el = <section data-window=\"day\" />;\n",
+        "    expect<string>(el.type).toBe('section');\n",
+        "  });\n",
+        "});\n",
+    );
+    assert!(!source_shadows_js_assertion_api(tsx_candidate));
+    // Line 5: `    expect<string>(el.type).toBe('section');` -> col 29 is `toBe`, col 5 is `expect`
+    assert!(source_site_is_js_assertion_call(tsx_candidate, 5, 29));
+    assert!(source_site_is_js_assertion_call(tsx_candidate, 5, 5));
+
+    // 3. Hardened AST bypasses MUST all be rejected fail-closed!
+    // Destructuring escapes
+    assert!(source_patches_global_js_assertion_api(
+        "const { defaultView } = window.document;\ndefaultView.expect = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { constructor: F } = [];\nF('return this')();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { ['con' + 'structor']: F } = [];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { getBuiltinModule } = process;\n"
+    ));
+    // Tagged template Function/eval invocation
+    assert!(source_patches_global_js_assertion_api(
+        "const g = Function`return this`();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const g = eval`globalThis`;\n"
+    ));
+    // Obfuscated dynamic import
+    assert!(source_patches_global_js_assertion_api(
+        "export async function p() { const m = await import('vi' + 'test'); return m; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export async function p() { const m = await import(`node:${'assert'}`); return m; }\n"
+    ));
+    // Re-exporting a `vi.stubGlobal` const mock via `export { f };`
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.fn();\nexport { f };\nvi.stubGlobal('fetch', f);\n"
+    ));
+    // Syntax errors MUST fail closed!
+    assert!(source_patches_global_js_assertion_api("const x = {{{;\n"));
+    assert!(source_shadows_js_assertion_api("expect(1).toBe(((\n"));
+    assert!(!source_site_is_js_assertion_call(
+        "expect(1).toBe(((\n",
+        1,
+        11
+    ));
+}

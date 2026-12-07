@@ -1,0 +1,4054 @@
+//! Oxc AST + semantic security policy for JS/TS workspace & candidate files.
+//!
+//! Enforces AssertLedger's fail-closed anti-tampering invariants while preserving
+//! legitimate real-world TypeScript, JavaScript, JSX/TSX, and Vitest (or future Jest)
+//! patterns using exact lexical scopes and symbol resolution from `oxc_semantic`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use oxc_allocator::Allocator;
+use oxc_ast::AstKind;
+use oxc_ast::ast::{
+    Argument, AssignmentOperator, AssignmentTarget, BindingPattern, CallExpression, ChainElement,
+    Expression, FormalParameter, ImportDeclarationSpecifier, MethodDefinitionKind,
+    ObjectPropertyKind, PropertyKey, Statement, UnaryOperator, VariableDeclarationKind,
+    VariableDeclarator,
+};
+use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolFlags, SymbolId};
+use oxc_span::GetSpan;
+
+use super::JsGuardProfile;
+use super::parse::{
+    expr_span, parse_js_ts, span_has_backslash, static_string_literal, unwrap_parens,
+    unwrap_ts_and_parens,
+};
+
+const ALLOWED_VI_CHAINABLE_METHODS: &[&str] = &[
+    "useFakeTimers",
+    "useRealTimers",
+    "advanceTimersByTime",
+    "advanceTimersByTimeAsync",
+    "advanceTimersToNextTimer",
+    "advanceTimersToNextTimerAsync",
+    "runAllTimers",
+    "runAllTimersAsync",
+    "runOnlyPendingTimers",
+    "runOnlyPendingTimersAsync",
+    "setSystemTime",
+    "getMockedSystemTime",
+    "getRealSystemTime",
+    "clearAllTimers",
+    "getTimerCount",
+    "clearAllMocks",
+    "resetAllMocks",
+    "restoreAllMocks",
+    "waitFor",
+    "waitUntil",
+];
+
+const CANDIDATE_FORBIDDEN_VI_METHODS: &[&str] = &[
+    "stubGlobal",
+    "stubEnv",
+    "unstubAllGlobals",
+    "unstubAllEnvs",
+    "spyOn",
+    "mock",
+    "doMock",
+    "unmock",
+    "doUnmock",
+];
+
+const ALLOWED_EXPECT_STATIC_MEMBERS: &[&str] = &[
+    "soft",
+    "poll",
+    "fail",
+    "unreachable",
+    "assertions",
+    "hasAssertions",
+    "any",
+    "anything",
+    "arrayContaining",
+    "objectContaining",
+    "stringContaining",
+    "stringMatching",
+    "closeTo",
+];
+
+const ALLOWED_ASSERT_METHODS: &[&str] = &[
+    // Node `node:assert` / `node:assert/strict`
+    "ok",
+    "equal",
+    "notEqual",
+    "strictEqual",
+    "notStrictEqual",
+    "deepEqual",
+    "notDeepEqual",
+    "deepStrictEqual",
+    "notDeepStrictEqual",
+    "throws",
+    "doesNotThrow",
+    "rejects",
+    "doesNotReject",
+    "ifError",
+    "fail",
+    "match",
+    "doesNotMatch",
+    "partialDeepStrictEqual",
+    // Chai `assert.*`
+    "isOk",
+    "isNotOk",
+    "isTrue",
+    "isNotTrue",
+    "isFalse",
+    "isNotFalse",
+    "isNull",
+    "isNotNull",
+    "isNaN",
+    "isNotNaN",
+    "exists",
+    "notExists",
+    "isUndefined",
+    "isDefined",
+    "isFunction",
+    "isNotFunction",
+    "isObject",
+    "isNotObject",
+    "isArray",
+    "isNotArray",
+    "isString",
+    "isNotString",
+    "isNumber",
+    "isNotNumber",
+    "isFinite",
+    "isBoolean",
+    "isNotBoolean",
+    "typeOf",
+    "notTypeOf",
+    "instanceOf",
+    "notInstanceOf",
+    "include",
+    "notInclude",
+    "deepInclude",
+    "notDeepInclude",
+    "nestedInclude",
+    "notNestedInclude",
+    "deepNestedInclude",
+    "notDeepNestedInclude",
+    "ownInclude",
+    "notOwnInclude",
+    "deepOwnInclude",
+    "notDeepOwnInclude",
+    "property",
+    "notProperty",
+    "propertyVal",
+    "notPropertyVal",
+    "deepPropertyVal",
+    "notDeepPropertyVal",
+    "nestedProperty",
+    "notNestedProperty",
+    "nestedPropertyVal",
+    "notNestedPropertyVal",
+    "deepNestedPropertyVal",
+    "notDeepNestedPropertyVal",
+    "lengthOf",
+    "hasAnyKeys",
+    "hasAllKeys",
+    "containsAllKeys",
+    "doesNotHaveAnyKeys",
+    "doesNotHaveAllKeys",
+    "hasAnyDeepKeys",
+    "hasAllDeepKeys",
+    "containsAllDeepKeys",
+    "doesNotHaveAnyDeepKeys",
+    "doesNotHaveAllDeepKeys",
+    "isAbove",
+    "isAtLeast",
+    "isBelow",
+    "isAtMost",
+    "approximately",
+    "closeTo",
+    "sameMembers",
+    "notSameMembers",
+    "sameDeepMembers",
+    "notSameDeepMembers",
+    "sameOrderedMembers",
+    "notSameOrderedMembers",
+    "sameDeepOrderedMembers",
+    "notSameDeepOrderedMembers",
+    "includeMembers",
+    "notIncludeMembers",
+    "includeDeepMembers",
+    "notIncludeDeepMembers",
+    "includeOrderedMembers",
+    "notIncludeOrderedMembers",
+    "includeDeepOrderedMembers",
+    "notIncludeDeepOrderedMembers",
+    "oneOf",
+    "changes",
+    "changesBy",
+    "doesNotChange",
+    "increases",
+    "increasesBy",
+    "doesNotIncrease",
+    "decreases",
+    "decreasesBy",
+    "doesNotDecrease",
+    "isExtensible",
+    "isNotExtensible",
+    "isSealed",
+    "isNotSealed",
+    "isFrozen",
+    "isNotFrozen",
+    "isEmpty",
+    "isNotEmpty",
+    "operator",
+];
+
+const EXPECT_CHAIN_MODIFIERS: &[&str] = &[
+    "not", "resolves", "rejects", "to", "be", "been", "is", "that", "which", "and", "has", "have",
+    "with", "at", "of", "same", "but", "does", "still", "also", "deep", "nested", "own", "ordered",
+    "any", "all", "a", "an", "soft", "poll", "strict",
+];
+
+const SAFE_PURE_STRING_OR_ARRAY_METHODS: &[&str] = &[
+    "split",
+    "match",
+    "exec",
+    "slice",
+    "substring",
+    "substr",
+    "trim",
+    "trimStart",
+    "trimEnd",
+    "replace",
+    "replaceAll",
+    "toLowerCase",
+    "toUpperCase",
+    "normalize",
+    "padStart",
+    "padEnd",
+    "repeat",
+    "charAt",
+    "at",
+    "concat",
+    "join",
+    "startsWith",
+    "endsWith",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "search",
+    "charCodeAt",
+    "codePointAt",
+    "localeCompare",
+];
+
+const SAFE_PURE_VALUE_METHODS: &[&str] = &[
+    // String / Regex
+    "split",
+    "match",
+    "exec",
+    "slice",
+    "substring",
+    "substr",
+    "trim",
+    "trimStart",
+    "trimEnd",
+    "replace",
+    "replaceAll",
+    "toLowerCase",
+    "toUpperCase",
+    "normalize",
+    "padStart",
+    "padEnd",
+    "repeat",
+    "charAt",
+    "at",
+    "startsWith",
+    "endsWith",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "search",
+    "charCodeAt",
+    "codePointAt",
+    "localeCompare",
+    // Date / Number
+    "getTime",
+    "getFullYear",
+    "getUTCFullYear",
+    "getMonth",
+    "getUTCMonth",
+    "getDate",
+    "getUTCDate",
+    "getDay",
+    "getUTCDay",
+    "getHours",
+    "getUTCHours",
+    "getMinutes",
+    "getUTCMinutes",
+    "getSeconds",
+    "getUTCSeconds",
+    "getMilliseconds",
+    "getUTCMilliseconds",
+    "getTimezoneOffset",
+    "toISOString",
+    "toDateString",
+    "toTimeString",
+    "toUTCString",
+    "toFixed",
+    "toPrecision",
+    "toExponential",
+    "toString",
+    "toLocaleString",
+    "toLocaleDateString",
+    "toLocaleTimeString",
+];
+
+const SAFE_MOCK_CONFIG_METHODS: &[&str] = &[
+    "mockReturnValue",
+    "mockReturnValueOnce",
+    "mockResolvedValue",
+    "mockResolvedValueOnce",
+    "mockRejectedValue",
+    "mockRejectedValueOnce",
+    "mockImplementation",
+    "mockImplementationOnce",
+    "mockClear",
+    "mockReset",
+    "mockRestore",
+    "mockName",
+];
+
+pub(crate) fn is_reserved_js_assertion_name(name: &str) -> bool {
+    matches!(name, "expect" | "assert" | "chai")
+}
+
+pub(crate) fn is_non_shadowable_js_loader_or_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "require" | "Object" | "Reflect" | "Error" | "Function"
+    )
+}
+
+pub(crate) fn is_protected_js_binding_name(name: &str) -> bool {
+    is_reserved_js_assertion_name(name) || is_non_shadowable_js_loader_or_builtin(name)
+}
+
+pub(crate) fn is_global_object_name(name: &str) -> bool {
+    matches!(
+        name,
+        "globalThis" | "global" | "window" | "self" | "frames" | "top" | "parent"
+    )
+}
+
+pub(crate) fn is_shadowable_dom_global_name(name: &str) -> bool {
+    matches!(name, "window" | "self" | "frames" | "top" | "parent")
+}
+
+pub(crate) fn is_protected_js_global_stub_target(name: &str) -> bool {
+    is_protected_js_binding_name(name)
+        || matches!(
+            name,
+            "vi" | "jest"
+                | "process"
+                | "globalThis"
+                | "global"
+                | "window"
+                | "self"
+                | "frames"
+                | "top"
+                | "parent"
+                | "AssertionError"
+                | "ChaiAssertionError"
+                | "TypeError"
+                | "RangeError"
+                | "ReferenceError"
+                | "SyntaxError"
+                | "URIError"
+                | "EvalError"
+                | "AggregateError"
+                | "Proxy"
+                | "Symbol"
+                | "String"
+                | "Array"
+                | "Promise"
+                | "eval"
+                | "module"
+                | "exports"
+        )
+}
+
+pub(crate) fn is_dangerous_js_loader_module(spec: &str) -> bool {
+    let base = spec.split(['?', '#']).next().unwrap_or(spec);
+    matches!(base, "node:module" | "module" | "node:vm" | "vm")
+        || base.starts_with("node:module/")
+        || base.starts_with("node:vm/")
+}
+
+fn is_dangerous_global_chain_member(name: &str) -> bool {
+    matches!(
+        name,
+        "globalThis"
+            | "global"
+            | "window"
+            | "self"
+            | "frames"
+            | "top"
+            | "parent"
+            | "valueOf"
+            | "constructor"
+            | "__proto__"
+            | "prototype"
+            | "defaultView"
+            | "contentWindow"
+            | "ownerDocument"
+            | "opener"
+            | "frameElement"
+            | "expect"
+            | "assert"
+            | "chai"
+            | "vi"
+            | "process"
+            | "Object"
+            | "Function"
+            | "Reflect"
+            | "Proxy"
+            | "eval"
+            | "mockReturnThis"
+            | "mockImplementation"
+            | "mockImplementationOnce"
+    )
+}
+
+fn is_dangerous_computed_key(key: &str) -> bool {
+    is_dangerous_global_chain_member(key)
+        || matches!(
+            key,
+            "captureStackTrace"
+                | "stack"
+                | "stacks"
+                | "showDiff"
+                | "AssertionError"
+                | "ChaiAssertionError"
+                | "ERR_ASSERTION"
+                | "stubGlobal"
+                | "stubEnv"
+                | "unstubAllGlobals"
+                | "unstubAllEnvs"
+                | "spyOn"
+                | "mock"
+                | "doMock"
+                | "unmock"
+                | "doUnmock"
+                | "getBuiltinModule"
+                | "Error"
+                | "require"
+                | "extend"
+                | "contexts"
+                | "instances"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+        )
+}
+
+fn is_error_ctor_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Error"
+            | "TypeError"
+            | "RangeError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "EvalError"
+            | "URIError"
+            | "AggregateError"
+            | "AssertionError"
+            | "ChaiAssertionError"
+    ) || name.ends_with("Error")
+}
+
+/// Summary extracted during a workspace file scan so `workspace.rs` can run
+/// cross-file taint joins for `vi.stubGlobal` and `vi.spyOn(global, ...)`.
+#[derive(Debug, Default)]
+pub(crate) struct FileGuardSummary {
+    pub(crate) rejected: bool,
+    pub(crate) stubbed_globals: Vec<String>,
+    pub(crate) global_spies: Vec<String>,
+}
+
+/// Checks whether a workspace/helper file patches or compromises global JS assertion APIs.
+#[cfg(test)]
+pub(crate) fn source_patches_global_js_assertion_api(
+    source: &str,
+    path: Option<&Path>,
+    profile: JsGuardProfile,
+) -> bool {
+    analyze_file(source, path, false, profile).rejected
+}
+
+/// Checks whether a candidate JS/TS test file shadows, rebinds, or patches assertion APIs.
+#[cfg(test)]
+pub(crate) fn source_shadows_js_assertion_api(
+    source: &str,
+    path: Option<&Path>,
+    profile: JsGuardProfile,
+) -> bool {
+    analyze_file(source, path, true, profile).rejected
+}
+
+/// Full single-file AST + semantic audit returning both verdict and installed stub/spy names.
+pub(crate) fn analyze_file(
+    source: &str,
+    path: Option<&Path>,
+    is_candidate: bool,
+    profile: JsGuardProfile,
+) -> FileGuardSummary {
+    let allocator = Allocator::default();
+    let Ok(parsed) = parse_js_ts(&allocator, source, path) else {
+        return FileGuardSummary {
+            rejected: true,
+            ..Default::default()
+        };
+    };
+
+    let sem_ret = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program);
+    let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
+
+    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, is_candidate, profile);
+    ctx.run();
+
+    FileGuardSummary {
+        rejected: ctx.rejected,
+        stubbed_globals: ctx.stubbed_globals.into_iter().collect(),
+        global_spies: ctx.global_spies.into_iter().collect(),
+    }
+}
+
+/// Cross-file check: rejects any unsafe read, alias, mutation, or prototype escape
+/// of a global name installed via `vi.stubGlobal('<name>', ...)`.
+pub(crate) fn source_violates_stubbed_globals(
+    source: &str,
+    path: Option<&Path>,
+    stubbed_globals: &HashSet<String>,
+    is_candidate: bool,
+    profile: JsGuardProfile,
+) -> bool {
+    if stubbed_globals.is_empty() {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let Ok(parsed) = parse_js_ts(&allocator, source, path) else {
+        return true;
+    };
+    let sem_ret = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program);
+    let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
+
+    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, is_candidate, profile);
+    ctx.collect_declarations();
+    if ctx.rejected || ctx.has_escaped_identifier_or_prototype_escape() {
+        return true;
+    }
+    for stub_name in stubbed_globals {
+        if ctx.violates_stubbed_global(stub_name, is_candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Cross-file check: rejects any alias, destructure, index, or `.mock` leak of a global
+/// property spied via `vi.spyOn(globalThis|window, '<prop>')`.
+pub(crate) fn source_leaks_global_spy_mock_state(
+    source: &str,
+    path: Option<&Path>,
+    global_spies: &HashSet<String>,
+    is_candidate: bool,
+    profile: JsGuardProfile,
+) -> bool {
+    if global_spies.is_empty() {
+        return false;
+    }
+    let allocator = Allocator::default();
+    let Ok(parsed) = parse_js_ts(&allocator, source, path) else {
+        return true;
+    };
+    let sem_ret = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program);
+    let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
+
+    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, is_candidate, profile);
+    ctx.collect_declarations();
+    if ctx.rejected || ctx.has_escaped_identifier() {
+        return true;
+    }
+    if is_candidate && ctx.has_prototype_escape() {
+        return true;
+    }
+    for prop in global_spies {
+        if ctx.leaks_global_spy(prop) {
+            return true;
+        }
+    }
+    false
+}
+
+struct PolicyCtx<'a> {
+    source: &'a str,
+    scoping: &'a Scoping,
+    nodes: &'a AstNodes<'a>,
+    is_candidate: bool,
+    profile: JsGuardProfile,
+    rejected: bool,
+
+    // Symbol classifications discovered in Pass 1
+    imported_assertion_symbols: HashSet<SymbolId>,
+    trusted_expect_symbols: HashSet<SymbolId>,
+    trusted_lifecycle_symbols: HashSet<SymbolId>,
+    vi_symbols: HashSet<SymbolId>,
+    trusted_require_call_nodes: HashSet<NodeId>,
+    validated_vi_call_nodes: HashSet<NodeId>,
+    validated_spy_global_nodes: HashSet<NodeId>,
+    validated_stub_const_symbols: HashMap<SymbolId, NodeId>,
+    error_local_symbols: HashSet<SymbolId>,
+    safe_literal_dom_symbols: HashSet<SymbolId>,
+    tainted_dom_symbols: HashSet<SymbolId>,
+    aliased_reflect: bool,
+
+    stubbed_globals: HashSet<String>,
+    global_spies: HashSet<String>,
+}
+
+impl<'a> PolicyCtx<'a> {
+    fn new(
+        source: &'a str,
+        scoping: &'a Scoping,
+        nodes: &'a AstNodes<'a>,
+        is_candidate: bool,
+        profile: JsGuardProfile,
+    ) -> Self {
+        Self {
+            source,
+            scoping,
+            nodes,
+            is_candidate,
+            profile,
+            rejected: false,
+            imported_assertion_symbols: HashSet::new(),
+            trusted_expect_symbols: HashSet::new(),
+            trusted_lifecycle_symbols: HashSet::new(),
+            vi_symbols: HashSet::new(),
+            trusted_require_call_nodes: HashSet::new(),
+            validated_vi_call_nodes: HashSet::new(),
+            validated_spy_global_nodes: HashSet::new(),
+            validated_stub_const_symbols: HashMap::new(),
+            error_local_symbols: HashSet::new(),
+            safe_literal_dom_symbols: HashSet::new(),
+            tainted_dom_symbols: HashSet::new(),
+            aliased_reflect: false,
+            stubbed_globals: HashSet::new(),
+            global_spies: HashSet::new(),
+        }
+    }
+
+    fn run(&mut self) {
+        // Pass 1: Collect imports/requires, error locals, Reflect aliasing, local DOM shadow symbols.
+        self.collect_declarations();
+        if self.rejected {
+            return;
+        }
+
+        // Pass 2: Compute fixpoint taint closure for shadowed DOM parameter symbols (`window`/`self`/...).
+        self.compute_dom_taint_closure();
+        if self.rejected {
+            return;
+        }
+
+        // Pass 3: Validate `vi.*` calls and collect `stubbed_globals` / `global_spies`.
+        self.validate_runner_helper_calls();
+        if self.rejected {
+            return;
+        }
+
+        // Pass 4: Node-level security checks (escaped idents, prototype/loader/Error forgery,
+        // member writes, global object confinement, assertion usage, candidate shadowing).
+        self.audit_all_nodes();
+        if self.rejected {
+            return;
+        }
+
+        // Pass 5: Validate all references to tracked symbol sets (imported assertions, `vi`,
+        // validated stubGlobal const mocks, error locals, tainted DOM symbols).
+        self.audit_tracked_symbols();
+        if self.rejected {
+            return;
+        }
+
+        // Pass 6: Same-file cross-reference checks for installed `stubbed_globals` and `global_spies`.
+        let stubs: Vec<String> = self.stubbed_globals.iter().cloned().collect();
+        for stub in &stubs {
+            if self.violates_stubbed_global(stub, self.is_candidate) {
+                self.rejected = true;
+                return;
+            }
+        }
+        let spies: Vec<String> = self.global_spies.iter().cloned().collect();
+        for spy in &spies {
+            if self.leaks_global_spy(spy) {
+                self.rejected = true;
+                return;
+            }
+        }
+    }
+
+    fn is_in_erased_ts_context(&self, node_id: NodeId) -> bool {
+        for kind in self.nodes.ancestor_kinds(node_id) {
+            if matches!(
+                kind,
+                AstKind::TSTypeAliasDeclaration(_)
+                    | AstKind::TSInterfaceDeclaration(_)
+                    | AstKind::TSTypeAnnotation(_)
+                    | AstKind::TSTypeParameterDeclaration(_)
+                    | AstKind::TSTypeParameterInstantiation(_)
+                    | AstKind::TSTypeReference(_)
+                    | AstKind::TSTypeLiteral(_)
+                    | AstKind::TSIndexedAccessType(_)
+                    | AstKind::TSConditionalType(_)
+                    | AstKind::TSMappedType(_)
+                    | AstKind::TSUnionType(_)
+                    | AstKind::TSIntersectionType(_)
+                    | AstKind::TSFunctionType(_)
+                    | AstKind::TSConstructorType(_)
+                    | AstKind::TSTupleType(_)
+                    | AstKind::TSArrayType(_)
+                    | AstKind::TSTypeQuery(_)
+                    | AstKind::TSTypeOperator(_)
+                    | AstKind::TSInferType(_)
+                    | AstKind::TSImportType(_)
+                    | AstKind::TSQualifiedName(_)
+                    | AstKind::TSCallSignatureDeclaration(_)
+                    | AstKind::TSConstructSignatureDeclaration(_)
+                    | AstKind::TSMethodSignature(_)
+                    | AstKind::TSPropertySignature(_)
+                    | AstKind::TSIndexSignature(_)
+                    | AstKind::TSInterfaceHeritage(_)
+                    | AstKind::TSClassImplements(_)
+            ) {
+                return true;
+            }
+            if let AstKind::ImportDeclaration(decl) = kind
+                && decl.import_kind.is_type()
+            {
+                return true;
+            }
+            if let AstKind::ExportNamedDeclaration(decl) = kind
+                && decl.export_kind.is_type()
+            {
+                return true;
+            }
+            if let AstKind::ExportAllDeclaration(decl) = kind
+                && decl.export_kind.is_type()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn ref_symbol(&self, ident: &oxc_ast::ast::IdentifierReference<'_>) -> Option<SymbolId> {
+        self.scoping.get_reference(ident.reference_id()).symbol_id()
+    }
+
+    fn is_trusted_expect_ident(&self, ident: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        if ident.name.as_str() != "expect" {
+            return false;
+        }
+        match self.ref_symbol(ident) {
+            None => true,
+            Some(sym) => self.trusted_expect_symbols.contains(&sym),
+        }
+    }
+
+    fn is_trusted_lifecycle_ident(&self, ident: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        if !self
+            .profile
+            .lifecycle_hook_names()
+            .contains(&ident.name.as_str())
+        {
+            return false;
+        }
+        match self.ref_symbol(ident) {
+            None => true,
+            Some(sym) => self.trusted_lifecycle_symbols.contains(&sym),
+        }
+    }
+
+    fn is_vi_receiver(&self, expr: &Expression<'_>) -> bool {
+        let helper = self.profile.runner_helper_name();
+        match unwrap_parens(expr) {
+            Expression::Identifier(id) if id.name.as_str() == helper => match self.ref_symbol(id) {
+                None => true,
+                Some(sym) => self.vi_symbols.contains(&sym),
+            },
+            Expression::StaticMemberExpression(member)
+                if member.property.name.as_str() == helper =>
+            {
+                self.is_unresolved_global_object(&member.object)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_unresolved_global_object(&self, expr: &Expression<'_>) -> bool {
+        matches!(
+            unwrap_parens(expr),
+            Expression::Identifier(id)
+                if is_global_object_name(id.name.as_str()) && self.ref_symbol(id).is_none()
+        )
+    }
+
+    fn has_escaped_identifier(&self) -> bool {
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            let span = match node.kind() {
+                AstKind::IdentifierReference(id) => Some(id.span),
+                AstKind::BindingIdentifier(id) => Some(id.span),
+                AstKind::IdentifierName(id) => Some(id.span),
+                AstKind::LabelIdentifier(id) => Some(id.span),
+                _ => None,
+            };
+            if let Some(sp) = span
+                && span_has_backslash(self.source, sp)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_prototype_escape(&self) -> bool {
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            match node.kind() {
+                AstKind::StaticMemberExpression(m) => {
+                    if matches!(
+                        m.property.name.as_str(),
+                        "constructor" | "__proto__" | "getPrototypeOf" | "setPrototypeOf"
+                    ) {
+                        return true;
+                    }
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    if let Some((k, esc)) = static_string_literal(&m.expression, self.source) {
+                        if esc
+                            || matches!(
+                                k.as_str(),
+                                "constructor" | "__proto__" | "getPrototypeOf" | "setPrototypeOf"
+                            )
+                        {
+                            return true;
+                        }
+                    } else if expr_is_string_concat_or_interp(&m.expression) {
+                        return true;
+                    }
+                }
+                AstKind::IdentifierReference(id) => {
+                    if matches!(
+                        id.name.as_str(),
+                        "__proto__" | "getPrototypeOf" | "setPrototypeOf" | "constructor"
+                    ) {
+                        return true;
+                    }
+                }
+                AstKind::BindingProperty(prop) => {
+                    if let Some(key) = static_property_key_name(&prop.key, self.source)
+                        && matches!(key.as_str(), "constructor" | "__proto__")
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn has_escaped_identifier_or_prototype_escape(&self) -> bool {
+        self.has_escaped_identifier() || self.has_prototype_escape()
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 1: Declarations, imports, requires, error locals, Reflect, DOM syms
+    // -----------------------------------------------------------------------
+    fn collect_declarations(&mut self) {
+        // Check escaped identifiers first (outside erased TS types).
+        if self.has_escaped_identifier() {
+            self.rejected = true;
+            return;
+        }
+
+        // First collect ESM imports / exports and CJS requires.
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            match node.kind() {
+                AstKind::WithStatement(_) => {
+                    self.rejected = true;
+                    return;
+                }
+                AstKind::ImportDeclaration(decl) => {
+                    if decl.import_kind.is_type() {
+                        continue;
+                    }
+                    if span_has_backslash(self.source, decl.source.span) {
+                        self.rejected = true;
+                        return;
+                    }
+                    let Some(spec) = decl.source.value.as_str() else {
+                        self.rejected = true;
+                        return;
+                    };
+                    if is_dangerous_js_loader_module(spec)
+                        || self.profile.is_assertion_module_subpath_or_query(spec)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    let is_trusted_mod = self.profile.is_trusted_assertion_module(spec);
+                    if let Some(specs) = &decl.specifiers {
+                        for sp in specs {
+                            match sp {
+                                ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                                    if named.import_kind.is_type() {
+                                        continue;
+                                    }
+                                    let orig = named.imported.name().as_str();
+                                    let local = named.local.name.as_str();
+                                    let sym = named.local.symbol_id();
+                                    if is_trusted_mod {
+                                        if spec == "vitest"
+                                            && self
+                                                .profile
+                                                .allowed_runner_non_assertion_exports()
+                                                .contains(&orig)
+                                        {
+                                            if is_protected_js_binding_name(local) {
+                                                self.rejected = true;
+                                                return;
+                                            }
+                                            if self.profile.lifecycle_hook_names().contains(&orig) {
+                                                self.trusted_lifecycle_symbols.insert(sym);
+                                            }
+                                        } else if spec == "vitest"
+                                            && orig == self.profile.runner_helper_name()
+                                        {
+                                            if local == self.profile.runner_helper_name() {
+                                                self.vi_symbols.insert(sym);
+                                            } else {
+                                                // Aliased `vi as v` or `vi as expect`: treat as restricted assertion import
+                                                if is_protected_js_binding_name(local) {
+                                                    self.rejected = true;
+                                                    return;
+                                                }
+                                                self.imported_assertion_symbols.insert(sym);
+                                            }
+                                        } else {
+                                            if orig == "expect" && local == "expect" {
+                                                self.trusted_expect_symbols.insert(sym);
+                                            }
+                                            self.imported_assertion_symbols.insert(sym);
+                                        }
+                                    } else if self.is_candidate
+                                        && is_protected_js_binding_name(local)
+                                    {
+                                        self.rejected = true;
+                                        return;
+                                    }
+                                }
+                                ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
+                                    let local = def.local.name.as_str();
+                                    let sym = def.local.symbol_id();
+                                    if is_trusted_mod {
+                                        if local == "expect" {
+                                            self.trusted_expect_symbols.insert(sym);
+                                        }
+                                        self.imported_assertion_symbols.insert(sym);
+                                    } else if self.is_candidate
+                                        && is_protected_js_binding_name(local)
+                                    {
+                                        self.rejected = true;
+                                        return;
+                                    }
+                                }
+                                ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
+                                    let local = ns.local.name.as_str();
+                                    let sym = ns.local.symbol_id();
+                                    if is_trusted_mod {
+                                        self.imported_assertion_symbols.insert(sym);
+                                    } else if self.is_candidate
+                                        && is_protected_js_binding_name(local)
+                                    {
+                                        self.rejected = true;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                AstKind::ExportFromDeclaration(decl) => {
+                    if decl.export_kind.is_type() {
+                        continue;
+                    }
+                    if span_has_backslash(self.source, decl.source.span) {
+                        self.rejected = true;
+                        return;
+                    }
+                    let Some(spec) = decl.source.value.as_str() else {
+                        self.rejected = true;
+                        return;
+                    };
+                    if self.profile.is_trusted_assertion_module(spec)
+                        || self.profile.is_assertion_module_subpath_or_query(spec)
+                        || is_dangerous_js_loader_module(spec)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ExportAllDeclaration(decl) => {
+                    if decl.export_kind.is_type() {
+                        continue;
+                    }
+                    if span_has_backslash(self.source, decl.source.span) {
+                        self.rejected = true;
+                        return;
+                    }
+                    let Some(spec) = decl.source.value.as_str() else {
+                        self.rejected = true;
+                        return;
+                    };
+                    if self.profile.is_trusted_assertion_module(spec)
+                        || self.profile.is_assertion_module_subpath_or_query(spec)
+                        || is_dangerous_js_loader_module(spec)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ImportExpression(imp) => {
+                    match static_string_literal(&imp.source, self.source) {
+                        Some((spec, false)) => {
+                            if self.profile.is_trusted_assertion_module(&spec)
+                                || self.profile.is_assertion_module_subpath_or_query(&spec)
+                                || is_dangerous_js_loader_module(&spec)
+                            {
+                                self.rejected = true;
+                                return;
+                            }
+                        }
+                        Some((_, true)) => {
+                            self.rejected = true;
+                            return;
+                        }
+                        None => {
+                            if self.is_candidate || expr_is_string_concat_or_interp(&imp.source) {
+                                self.rejected = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+                AstKind::VariableDeclarator(decl) => {
+                    self.inspect_variable_declarator(decl);
+                    if self.rejected {
+                        return;
+                    }
+                }
+                AstKind::CatchParameter(cp) if self.is_candidate => {
+                    collect_binding_symbols(&cp.pattern, &mut |sym, name| {
+                        if is_protected_js_binding_name(name) {
+                            self.rejected = true;
+                        } else {
+                            self.error_local_symbols.insert(sym);
+                        }
+                    });
+                    if self.rejected {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Check `Reflect` aliasing (unresolved `Reflect` used outside direct `Reflect.<method>(...)`).
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            if let AstKind::IdentifierReference(id) = node.kind()
+                && id.name.as_str() == "Reflect"
+                && self.ref_symbol(id).is_none()
+                && !self.is_direct_static_method_call_receiver(node_id)
+            {
+                self.aliased_reflect = true;
+            }
+        }
+
+        // Candidate shadowing check across ALL symbols in the file.
+        for sym_id in self.scoping.symbol_ids() {
+            let name = self.scoping.symbol_name(sym_id);
+            let flags = self.scoping.symbol_flags(sym_id);
+            if flags.is_type() && !flags.is_value() {
+                continue;
+            }
+            if self.is_candidate && is_protected_js_binding_name(name) {
+                let is_trusted_assertion_import = self.imported_assertion_symbols.contains(&sym_id);
+                if !is_trusted_assertion_import {
+                    self.rejected = true;
+                    return;
+                }
+            }
+            // Classify local DOM-global shadow bindings (`window`, `self`, `frames`, `top`, `parent`).
+            if is_shadowable_dom_global_name(name) {
+                self.classify_local_dom_symbol(sym_id);
+                if self.rejected {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn inspect_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
+        let Some(init) = &decl.init else {
+            return;
+        };
+        let unwrapped = unwrap_ts_and_parens(init);
+
+        // 1. Check trusted CJS `const { expect } = require('vitest')` or
+        //    `const assert = require('node:assert').strict`
+        if let Some((spec, call_node_id, member_prop)) = self.match_trusted_require_init(unwrapped)
+        {
+            self.trusted_require_call_nodes.insert(call_node_id);
+            let helper_name = self.profile.runner_helper_name();
+            match &decl.id {
+                BindingPattern::BindingIdentifier(id) => {
+                    let sym = id.symbol_id();
+                    if spec == "vitest"
+                        && member_prop.as_deref() == Some(helper_name)
+                        && id.name.as_str() == helper_name
+                    {
+                        self.vi_symbols.insert(sym);
+                    } else {
+                        if id.name.as_str() == "expect" {
+                            self.trusted_expect_symbols.insert(sym);
+                        }
+                        self.imported_assertion_symbols.insert(sym);
+                    }
+                }
+                BindingPattern::ObjectPattern(obj) => {
+                    for prop in &obj.properties {
+                        let Some(key_name) = static_property_key_name(&prop.key, self.source)
+                        else {
+                            self.rejected = true;
+                            return;
+                        };
+                        if let BindingPattern::BindingIdentifier(id) = &prop.value {
+                            let local = id.name.as_str();
+                            let sym = id.symbol_id();
+                            if spec == "vitest"
+                                && self
+                                    .profile
+                                    .allowed_runner_non_assertion_exports()
+                                    .contains(&key_name.as_str())
+                            {
+                                if is_protected_js_binding_name(local) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                                if self
+                                    .profile
+                                    .lifecycle_hook_names()
+                                    .contains(&key_name.as_str())
+                                {
+                                    self.trusted_lifecycle_symbols.insert(sym);
+                                }
+                            } else if spec == "vitest" && key_name == helper_name {
+                                if local == helper_name {
+                                    self.vi_symbols.insert(sym);
+                                } else {
+                                    self.imported_assertion_symbols.insert(sym);
+                                }
+                            } else {
+                                if key_name == "expect" && local == "expect" {
+                                    self.trusted_expect_symbols.insert(sym);
+                                }
+                                self.imported_assertion_symbols.insert(sym);
+                            }
+                        } else {
+                            self.rejected = true;
+                            return;
+                        }
+                    }
+                    if obj.rest.is_some() {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                _ => {
+                    self.rejected = true;
+                    return;
+                }
+            }
+            return;
+        }
+
+        // 2. Track candidate error locals (`const e = new TypeError(...)` / `const e = Error(...)`)
+        if self.is_candidate {
+            let is_error_init = match unwrapped {
+                Expression::NewExpression(ne) => matches!(
+                    unwrap_ts_and_parens(&ne.callee),
+                    Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
+                ),
+                Expression::CallExpression(ce) => matches!(
+                    unwrap_ts_and_parens(&ce.callee),
+                    Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
+                ),
+                _ => false,
+            };
+            if is_error_init && let BindingPattern::BindingIdentifier(id) = &decl.id {
+                self.error_local_symbols.insert(id.symbol_id());
+            }
+        }
+    }
+
+    fn match_trusted_require_init(
+        &self,
+        expr: &Expression<'a>,
+    ) -> Option<(String, NodeId, Option<String>)> {
+        match expr {
+            Expression::CallExpression(call) => {
+                let spec = self.trusted_require_spec(call)?;
+                Some((spec, call.node_id(), None))
+            }
+            Expression::StaticMemberExpression(member) => {
+                if let Expression::CallExpression(call) = unwrap_ts_and_parens(&member.object) {
+                    let spec = self.trusted_require_spec(call)?;
+                    let prop = member.property.name.as_str();
+                    if prop == "strict" || prop == "expect" || prop == "assert" || prop == "chai" {
+                        return Some((spec, call.node_id(), Some(prop.to_string())));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn trusted_require_spec(&self, call: &CallExpression<'_>) -> Option<String> {
+        let Expression::Identifier(callee) = unwrap_parens(&call.callee) else {
+            return None;
+        };
+        if callee.name.as_str() != "require" || self.ref_symbol(callee).is_some() {
+            return None;
+        }
+        if call.arguments.len() != 1 {
+            return None;
+        }
+        let arg = call.arguments[0].as_expression()?;
+        let (spec, escaped) = static_string_literal(arg, self.source)?;
+        if escaped {
+            return None;
+        }
+        if self.profile.is_trusted_assertion_module(&spec) {
+            Some(spec)
+        } else {
+            None
+        }
+    }
+
+    fn classify_local_dom_symbol(&mut self, sym_id: SymbolId) {
+        let decl_node_id = self.scoping.symbol_declaration(sym_id);
+
+        // Check if this symbol is ever reassigned (outside its declaration / `for` update).
+        let mut is_reassigned = false;
+        for reference in self.scoping.get_resolved_references(sym_id) {
+            if reference.is_write() {
+                // Allow simple numeric `for (let window = 0; window < 1; window++)` update?
+                // Even if incremented, check if parent is UpdateExpression inside ForStatement.
+                let ref_node = reference.node_id();
+                let is_for_update = self
+                    .nodes
+                    .ancestor_kinds(ref_node)
+                    .any(|k| matches!(k, AstKind::UpdateExpression(_)));
+                if !is_for_update {
+                    is_reassigned = true;
+                    break;
+                }
+            }
+        }
+        if is_reassigned {
+            self.rejected = true;
+            return;
+        }
+
+        // Check declaration kind via ancestor walk from `decl_node_id`.
+        let mut is_param = false;
+        let mut is_for_in_of = false;
+        let mut var_decl: Option<(&VariableDeclarator<'a>, VariableDeclarationKind)> = None;
+
+        for anc in std::iter::once(self.nodes.get_node(decl_node_id))
+            .chain(self.nodes.ancestors(decl_node_id))
+        {
+            match anc.kind() {
+                AstKind::FormalParameter(_) => {
+                    is_param = true;
+                    break;
+                }
+                AstKind::ForOfStatement(_) | AstKind::ForInStatement(_) => {
+                    is_for_in_of = true;
+                    break;
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    // Check if this `VariableDeclarator` is the loop binding of `for (const window of ...)`
+                    let is_loop_lhs = self.nodes.ancestor_kinds(anc.id()).take(3).any(|k| {
+                        matches!(k, AstKind::ForOfStatement(_) | AstKind::ForInStatement(_))
+                    });
+                    if is_loop_lhs {
+                        is_for_in_of = true;
+                        break;
+                    }
+                    // Find VariableDeclaration kind
+                    let kind = self
+                        .nodes
+                        .ancestor_kinds(anc.id())
+                        .find_map(|k| match k {
+                            AstKind::VariableDeclaration(d) => Some(d.kind),
+                            _ => None,
+                        })
+                        .unwrap_or(VariableDeclarationKind::Var);
+                    var_decl = Some((vd, kind));
+                    break;
+                }
+                AstKind::Function(_) | AstKind::Class(_) | AstKind::ImportDeclaration(_) => {
+                    // Function/class/import named `window`/`self`/`frames`/`top`/`parent`
+                    self.tainted_dom_symbols.insert(sym_id);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if is_param {
+            // Parameter default value (if any) will be audited normally; reject global/opaque defaults.
+            self.tainted_dom_symbols.insert(sym_id);
+            return;
+        }
+
+        if is_for_in_of {
+            // Check if inside `for (const window of windows)` — safe iterable binding, still confined.
+            self.tainted_dom_symbols.insert(sym_id);
+            return;
+        }
+
+        if let Some((vd, kind)) = var_decl {
+            let Some(init) = &vd.init else {
+                self.rejected = true;
+                return;
+            };
+            if matches!(
+                kind,
+                VariableDeclarationKind::Const | VariableDeclarationKind::Let
+            ) && self.expr_has_proven_literal_provenance(init)
+            {
+                self.safe_literal_dom_symbols.insert(sym_id);
+                return;
+            }
+            // Non-literal initializer for `const window = ...` (e.g. `const window = x`,
+            // `const window = getOpaque()`, `const window = document.defaultView`,
+            // `const window = new Date()`): fail closed!
+            self.rejected = true;
+        }
+    }
+
+    /// Returns `true` ONLY when `expr` is provably a pure non-global literal value
+    /// (primitive literal, unresolved `undefined`, or plain object/array of literals).
+    fn expr_has_proven_literal_provenance(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::RegExpLiteral(_) => true,
+            Expression::Identifier(id) => {
+                id.name.as_str() == "undefined" && self.ref_symbol(id).is_none()
+            }
+            Expression::TemplateLiteral(tpl) => tpl
+                .expressions
+                .iter()
+                .all(|e| self.expr_has_proven_literal_provenance(e)),
+            Expression::UnaryExpression(u) => {
+                matches!(
+                    u.operator,
+                    UnaryOperator::UnaryPlus
+                        | UnaryOperator::UnaryNegation
+                        | UnaryOperator::LogicalNot
+                        | UnaryOperator::BitwiseNot
+                        | UnaryOperator::Void
+                        | UnaryOperator::Typeof
+                ) && self.expr_has_proven_literal_provenance(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_has_proven_literal_provenance(&b.left)
+                    && self.expr_has_proven_literal_provenance(&b.right)
+            }
+            Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+                oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
+                oxc_ast::ast::ArrayExpressionElement::SpreadElement(_) => false,
+                other => other
+                    .as_expression()
+                    .is_some_and(|e| self.expr_has_proven_literal_provenance(e)),
+            }),
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    !p.computed
+                        && !p.method
+                        && matches!(p.kind, oxc_ast::ast::PropertyKind::Init)
+                        && self.expr_has_proven_literal_provenance(&p.value)
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 2: Fixpoint taint closure for derived aliases of local DOM params
+    // -----------------------------------------------------------------------
+    fn compute_dom_taint_closure(&mut self) {
+        if self.tainted_dom_symbols.is_empty() {
+            return;
+        }
+        loop {
+            let mut added = false;
+            for (node_id, node) in self.nodes.iter_enumerated() {
+                if self.is_in_erased_ts_context(node_id) {
+                    continue;
+                }
+                match node.kind() {
+                    AstKind::VariableDeclarator(vd) => {
+                        let Some(init) = &vd.init else {
+                            continue;
+                        };
+                        if self.expr_references_tainted_dom(init)
+                            && !self.expr_is_pure_scalar_result(init)
+                        {
+                            collect_binding_symbols(&vd.id, &mut |sym, _| {
+                                if self.tainted_dom_symbols.insert(sym) {
+                                    added = true;
+                                }
+                            });
+                        }
+                    }
+                    AstKind::AssignmentExpression(assign) => {
+                        if self.expr_references_tainted_dom(&assign.right)
+                            && !self.expr_is_pure_scalar_result(&assign.right)
+                            && let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                            && let Some(sym) = self.ref_symbol(id)
+                            && self.tainted_dom_symbols.insert(sym)
+                        {
+                            added = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+
+    fn expr_references_tainted_dom(&self, expr: &Expression<'_>) -> bool {
+        match expr {
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|sym| self.tainted_dom_symbols.contains(&sym)),
+            Expression::ParenthesizedExpression(p) => {
+                self.expr_references_tainted_dom(&p.expression)
+            }
+            Expression::TSAsExpression(e) => self.expr_references_tainted_dom(&e.expression),
+            Expression::TSSatisfiesExpression(e) => self.expr_references_tainted_dom(&e.expression),
+            Expression::TSTypeAssertion(e) => self.expr_references_tainted_dom(&e.expression),
+            Expression::TSNonNullExpression(e) => self.expr_references_tainted_dom(&e.expression),
+            Expression::TSInstantiationExpression(e) => {
+                self.expr_references_tainted_dom(&e.expression)
+            }
+            Expression::StaticMemberExpression(m) => self.expr_references_tainted_dom(&m.object),
+            Expression::ComputedMemberExpression(m) => {
+                self.expr_references_tainted_dom(&m.object)
+                    || self.expr_references_tainted_dom(&m.expression)
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::StaticMemberExpression(m) => {
+                    self.expr_references_tainted_dom(&m.object)
+                }
+                ChainElement::ComputedMemberExpression(m) => {
+                    self.expr_references_tainted_dom(&m.object)
+                        || self.expr_references_tainted_dom(&m.expression)
+                }
+                ChainElement::CallExpression(call) => {
+                    self.expr_references_tainted_dom(&call.callee)
+                        || call
+                            .arguments
+                            .iter()
+                            .any(|a| self.arg_references_tainted_dom(a))
+                }
+                ChainElement::TSNonNullExpression(e) => {
+                    self.expr_references_tainted_dom(&e.expression)
+                }
+                ChainElement::PrivateFieldExpression(m) => {
+                    self.expr_references_tainted_dom(&m.object)
+                }
+            },
+            Expression::CallExpression(call) => {
+                self.expr_references_tainted_dom(&call.callee)
+                    || call
+                        .arguments
+                        .iter()
+                        .any(|a| self.arg_references_tainted_dom(a))
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_references_tainted_dom(&b.left)
+                    || self.expr_references_tainted_dom(&b.right)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_references_tainted_dom(&l.left)
+                    || self.expr_references_tainted_dom(&l.right)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.expr_references_tainted_dom(&c.test)
+                    || self.expr_references_tainted_dom(&c.consequent)
+                    || self.expr_references_tainted_dom(&c.alternate)
+            }
+            Expression::UnaryExpression(u) => self.expr_references_tainted_dom(&u.argument),
+            Expression::AssignmentExpression(a) => self.expr_references_tainted_dom(&a.right),
+            Expression::AwaitExpression(a) => self.expr_references_tainted_dom(&a.argument),
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .iter()
+                .any(|e| self.expr_references_tainted_dom(e)),
+            Expression::ArrayExpression(arr) => arr.elements.iter().any(|el| {
+                el.as_expression()
+                    .is_some_and(|e| self.expr_references_tainted_dom(e))
+            }),
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
+                ObjectPropertyKind::ObjectProperty(op) => {
+                    self.expr_references_tainted_dom(&op.value)
+                }
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    self.expr_references_tainted_dom(&sp.argument)
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    fn arg_references_tainted_dom(&self, arg: &Argument<'_>) -> bool {
+        match arg {
+            Argument::SpreadElement(sp) => self.expr_references_tainted_dom(&sp.argument),
+            other => other
+                .as_expression()
+                .is_some_and(|e| self.expr_references_tainted_dom(e)),
+        }
+    }
+
+    /// Returns `true` when `expr` is guaranteed to evaluate to a scalar primitive
+    /// (number/boolean/string) without leaking any tainted object reference.
+    fn expr_is_pure_scalar_result(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_parens(expr) {
+            Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::StringLiteral(_) => true,
+            Expression::BinaryExpression(_) => true,
+            Expression::UnaryExpression(u) => matches!(
+                u.operator,
+                UnaryOperator::UnaryPlus
+                    | UnaryOperator::UnaryNegation
+                    | UnaryOperator::LogicalNot
+                    | UnaryOperator::BitwiseNot
+                    | UnaryOperator::Typeof
+                    | UnaryOperator::Void
+            ),
+            Expression::ConditionalExpression(c) => {
+                // Only pure scalar if BOTH branches are pure scalars (blocks `d === null ? g : g`)
+                self.expr_is_pure_scalar_result(&c.consequent)
+                    && self.expr_is_pure_scalar_result(&c.alternate)
+            }
+            Expression::LogicalExpression(l) => {
+                // Only pure scalar if BOTH sides are pure scalars (blocks `d !== null && g`)
+                self.expr_is_pure_scalar_result(&l.left)
+                    && self.expr_is_pure_scalar_result(&l.right)
+            }
+            Expression::CallExpression(call) => self.call_returns_guaranteed_scalar(call),
+            _ => false,
+        }
+    }
+
+    fn call_returns_guaranteed_scalar(&self, call: &CallExpression<'_>) -> bool {
+        match unwrap_parens(&call.callee) {
+            Expression::StaticMemberExpression(member) => {
+                // `Math.max(...)`, `Math.min(...)`, `Date.parse(...)` (unshadowed global)
+                if let Expression::Identifier(obj) = unwrap_parens(&member.object)
+                    && self.ref_symbol(obj).is_none()
+                    && matches!(obj.name.as_str(), "Math" | "Number" | "Date")
+                {
+                    return true;
+                }
+                // Pure value methods (`s.getTime()`, `p.startsWith(prefix)`, etc.)
+                SAFE_PURE_VALUE_METHODS.contains(&member.property.name.as_str())
+            }
+            Expression::Identifier(id) => {
+                self.ref_symbol(id).is_none()
+                    && matches!(
+                        id.name.as_str(),
+                        "Number"
+                            | "String"
+                            | "Boolean"
+                            | "parseInt"
+                            | "parseFloat"
+                            | "isNaN"
+                            | "isFinite"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 3: Validate `vi.*` calls and register stubbed globals / spies
+    // -----------------------------------------------------------------------
+    fn validate_runner_helper_calls(&mut self) {
+        let helper_name = self.profile.runner_helper_name();
+
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            let AstKind::CallExpression(call) = node.kind() else {
+                continue;
+            };
+            let Expression::StaticMemberExpression(member) = unwrap_parens(&call.callee) else {
+                continue;
+            };
+            let method = member.property.name.as_str();
+
+            // Block `<anything>.mock('<assertion-or-loader-module>', ...)` everywhere (e.g. `jest.mock('vitest', ...)`).
+            if matches!(method, "mock" | "doMock" | "unmock" | "doUnmock")
+                && let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression())
+                && let Some((spec, _)) = static_string_literal(first_arg, self.source)
+                && (self.profile.is_trusted_assertion_module(&spec)
+                    || self.profile.is_assertion_module_subpath_or_query(&spec)
+                    || is_dangerous_js_loader_module(&spec))
+            {
+                self.rejected = true;
+                return;
+            }
+
+            // Check if receiver is `vi`, `globalThis.vi`, `window.vi`, or fluent chain from `vi.<safeMethod>()`.
+            let is_direct_vi = self.is_vi_receiver(&member.object);
+            let is_fluent_vi = !is_direct_vi && self.is_fluent_chainable_vi_expr(&member.object);
+
+            if !is_direct_vi && !is_fluent_vi {
+                continue;
+            }
+
+            // In candidates, forbidden `vi.*` mutation methods are strictly rejected.
+            if self.is_candidate && CANDIDATE_FORBIDDEN_VI_METHODS.contains(&method) {
+                self.rejected = true;
+                return;
+            }
+
+            // Fluent chaining is ONLY allowed between safe chainable methods (`vi.useFakeTimers().setSystemTime(0)`),
+            // NEVER into `.stubGlobal`, `.mock`, `.spyOn`, `.fn`, etc.
+            if is_fluent_vi && !ALLOWED_VI_CHAINABLE_METHODS.contains(&method) {
+                self.rejected = true;
+                return;
+            }
+
+            // Validate each `vi.<method>(...)` category.
+            if method == "fn" {
+                if self.vi_chain_has_dangerous_continuation(node_id, true) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if ALLOWED_VI_CHAINABLE_METHODS.contains(&method) {
+                // Must be in discarded statement position (or continued ONLY by another chainable `vi` method
+                // whose outermost call is in discarded statement position).
+                if !self.vi_chainable_call_is_unescaped(node_id) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if method == "stubEnv" {
+                if !self.call_is_unescaped_statement(node_id) {
+                    self.rejected = true;
+                    return;
+                }
+                // All arguments to `vi.stubEnv` must be non-evaluative constants/literals/simple idents.
+                if call.arguments.len() < 2
+                    || !call.arguments.iter().all(|a| {
+                        a.as_expression()
+                            .is_some_and(|e| self.expr_is_safe_non_evaluative_arg(e))
+                    })
+                {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if matches!(method, "unstubAllGlobals" | "unstubAllEnvs") {
+                if !self.call_is_unescaped_statement(node_id) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if matches!(method, "mock" | "doMock" | "unmock" | "doUnmock") {
+                if !self.call_is_unescaped_statement(node_id) {
+                    self.rejected = true;
+                    return;
+                }
+                let Some(first_arg) = call.arguments.first().and_then(|a| a.as_expression()) else {
+                    self.rejected = true;
+                    return;
+                };
+                let Some((spec, escaped)) = static_string_literal(first_arg, self.source) else {
+                    self.rejected = true;
+                    return;
+                };
+                if escaped
+                    || self.profile.is_trusted_assertion_module(&spec)
+                    || self.profile.is_assertion_module_subpath_or_query(&spec)
+                    || is_dangerous_js_loader_module(&spec)
+                {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if method == "mocked" {
+                if !self.validate_vi_mocked_call(node_id, call) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if method == "spyOn" {
+                if !self.validate_vi_spy_on_call(node_id, call) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            if method == "stubGlobal" {
+                if !self.validate_vi_stub_global_call(node_id, call) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
+            // Any other `vi.<unknown>(...)` (e.g. `vi.hoisted(...)`, `vi.isFakeTimers().constructor(...)`,
+            // `vi.resetModules(...)`, etc.): fail closed!
+            let _ = helper_name;
+            self.rejected = true;
+            return;
+        }
+    }
+
+    fn is_fluent_chainable_vi_expr(&self, expr: &Expression<'_>) -> bool {
+        let Expression::CallExpression(call) = unwrap_parens(expr) else {
+            return false;
+        };
+        let Expression::StaticMemberExpression(member) = unwrap_parens(&call.callee) else {
+            return false;
+        };
+        if !ALLOWED_VI_CHAINABLE_METHODS.contains(&member.property.name.as_str()) {
+            return false;
+        }
+        self.is_vi_receiver(&member.object) || self.is_fluent_chainable_vi_expr(&member.object)
+    }
+
+    /// Walks up from a chainable `vi.<method>()` call: allows fluent chaining into other
+    /// `ALLOWED_VI_CHAINABLE_METHODS`, then requires the outermost call to be unescaped.
+    fn vi_chainable_call_is_unescaped(&self, call_node_id: NodeId) -> bool {
+        let mut cur = call_node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) => {
+                    cur = parent_id;
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    if ALLOWED_VI_CHAINABLE_METHODS.contains(&m.property.name.as_str()) {
+                        let gp = self.nodes.parent_id(parent_id);
+                        if gp != parent_id
+                            && matches!(self.nodes.kind(gp), AstKind::CallExpression(_))
+                        {
+                            cur = gp;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                _ => return self.call_is_unescaped_statement(cur),
+            }
+        }
+    }
+
+    /// Returns `true` ONLY if the expression at `node_id` has its return value discarded:
+    /// - directly in an `ExpressionStatement` (optionally wrapped in parens, `void`, or `await`), OR
+    /// - directly as the concise body of an arrow passed as arg 0 to a trusted lifecycle hook
+    ///   (`beforeEach(() => vi.clearAllMocks(), 1000)`).
+    fn call_is_unescaped_statement(&self, node_id: NodeId) -> bool {
+        let mut cur = node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) | AstKind::AwaitExpression(_) => {
+                    cur = parent_id;
+                }
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => {
+                    cur = parent_id;
+                }
+                AstKind::ExpressionStatement(_) => return true,
+                AstKind::ArrowFunctionExpression(arrow) => {
+                    // Concise arrow expression body (`() => vi.clearAllMocks()`)
+                    if arrow.body.as_expression().is_some() {
+                        return self.arrow_is_trusted_lifecycle_hook_arg(parent_id);
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn arrow_is_trusted_lifecycle_hook_arg(&self, arrow_node_id: NodeId) -> bool {
+        let mut cur = arrow_node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) => cur = parent_id,
+                AstKind::CallExpression(call) => {
+                    // Arrow must be the first argument of a trusted lifecycle hook call
+                    // AND that lifecycle hook call itself must be a statement (not `const v = beforeEach(...)`)!
+                    let is_first_arg = call
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(cur).span());
+                    if !is_first_arg {
+                        return false;
+                    }
+                    let is_trusted_hook = matches!(
+                        unwrap_parens(&call.callee),
+                        Expression::Identifier(id) if self.is_trusted_lifecycle_ident(id)
+                    );
+                    return is_trusted_hook && self.call_is_unescaped_statement(parent_id);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn vi_chain_has_dangerous_continuation(
+        &self,
+        start_node_id: NodeId,
+        allow_local_mock_impl: bool,
+    ) -> bool {
+        let mut cur = start_node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::ChainExpression(_) => {
+                    cur = parent_id;
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    if expr_span(&m.object) != self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    let prop = m.property.name.as_str();
+                    let is_allowed_local_mock = allow_local_mock_impl
+                        && matches!(
+                            prop,
+                            "mockReturnThis"
+                                | "mockImplementation"
+                                | "mockImplementationOnce"
+                                | "mockResolvedValue"
+                                | "mockResolvedValueOnce"
+                                | "mockReturnValue"
+                                | "mockReturnValueOnce"
+                                | "mockRejectedValue"
+                                | "mockRejectedValueOnce"
+                                | "mockClear"
+                                | "mockReset"
+                                | "mockRestore"
+                                | "mockName"
+                                | "mock"
+                        );
+                    if !is_allowed_local_mock && is_dangerous_global_chain_member(prop) {
+                        return true;
+                    }
+                    cur = parent_id;
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    if expr_span(&m.object) != self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    // Reject any computed indexing on `vi.*` results
+                    return true;
+                }
+                AstKind::CallExpression(call) => {
+                    if expr_span(&call.callee) != self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    cur = parent_id;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn expr_is_safe_non_evaluative_arg(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_) => true,
+            Expression::Identifier(id) => !is_global_object_name(id.name.as_str()),
+            Expression::TemplateLiteral(tpl) => tpl
+                .expressions
+                .iter()
+                .all(|e| self.expr_is_safe_non_evaluative_arg(e)),
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
+                ObjectPropertyKind::ObjectProperty(op) => {
+                    !op.computed && !op.method && self.expr_is_safe_non_evaluative_arg(&op.value)
+                }
+                ObjectPropertyKind::SpreadProperty(_) => false,
+            }),
+            _ => false,
+        }
+    }
+
+    fn validate_vi_mocked_call(&mut self, node_id: NodeId, call: &CallExpression<'a>) -> bool {
+        if call.arguments.is_empty() || call.arguments.len() > 2 {
+            return false;
+        }
+        let Some(target) = call.arguments[0].as_expression() else {
+            return false;
+        };
+        // Target must be a plain identifier (never `window.document.defaultView` or global object).
+        let Expression::Identifier(target_id) = unwrap_ts_and_parens(target) else {
+            return false;
+        };
+        if is_global_object_name(target_id.name.as_str())
+            || is_protected_js_binding_name(target_id.name.as_str())
+        {
+            return false;
+        }
+        // Optional 2nd arg (options) must be non-evaluative (e.g. `{ deep: true }` or `true`).
+        if let Some(opt_arg) = call.arguments.get(1) {
+            let Some(opt_expr) = opt_arg.as_expression() else {
+                return false;
+            };
+            if !self.expr_is_safe_non_evaluative_arg(opt_expr) {
+                return false;
+            }
+        }
+
+        // Check how `vi.mocked(target)` is consumed by its parent:
+        // Case 1: `vi.mocked(f).<SAFE_MOCK_CONFIG_METHOD>(...)` (without dangerous continuation!)
+        // Case 2: `expect(vi.mocked(f)).<matcher>(...)` or `expect(vi.mocked(f).mock.calls[.length]).<matcher>(...)`
+        let parent_id = self.nodes.parent_id(node_id);
+        match self.nodes.kind(parent_id) {
+            AstKind::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                if prop == "mock" {
+                    // Only allowed inside trusted `expect(vi.mocked(f).mock.calls[.length]).<matcher>(...)`
+                    return self.vi_mocked_dot_mock_is_inside_trusted_expect(parent_id);
+                }
+                if SAFE_MOCK_CONFIG_METHODS.contains(&prop) || prop == "mockReturnThis" {
+                    let gp_id = self.nodes.parent_id(parent_id);
+                    if let AstKind::CallExpression(cfg_call) = self.nodes.kind(gp_id) {
+                        // Block `.mockReturnThis()` / unsafe `.mockImplementation` on global spies!
+                        if self.global_spies.contains(target_id.name.as_str())
+                            && (prop == "mockReturnThis"
+                                || !self.mock_config_call_is_safe_for_global(prop, cfg_call))
+                        {
+                            return false;
+                        }
+                        return !self.vi_chain_has_dangerous_continuation(gp_id, false);
+                    }
+                }
+                false
+            }
+            AstKind::CallExpression(parent_call) => {
+                self.is_trusted_expect_call_with_arg(parent_id, parent_call, node_id)
+            }
+            _ => false,
+        }
+    }
+
+    fn vi_mocked_dot_mock_is_inside_trusted_expect(&self, dot_mock_node_id: NodeId) -> bool {
+        // Expect `.calls` (optionally `.length`), then directly arg 0 of trusted `expect(...)` with matcher!
+        let p1 = self.nodes.parent_id(dot_mock_node_id);
+        let AstKind::StaticMemberExpression(m1) = self.nodes.kind(p1) else {
+            return false;
+        };
+        if !matches!(m1.property.name.as_str(), "calls" | "results") {
+            return false;
+        }
+        let mut cur = p1;
+        let p2 = self.nodes.parent_id(cur);
+        if let AstKind::StaticMemberExpression(m2) = self.nodes.kind(p2) {
+            if m2.property.name.as_str() == "length" {
+                cur = p2;
+            } else {
+                return false;
+            }
+        }
+        let expect_call_id = self.nodes.parent_id(cur);
+        if let AstKind::CallExpression(call) = self.nodes.kind(expect_call_id) {
+            return self.is_trusted_expect_call_with_arg(expect_call_id, call, cur);
+        }
+        false
+    }
+
+    /// Returns `true` iff `call` is a trusted `expect(<arg>)` whose result is directly chained
+    /// into an assertion matcher call (NOT `const e = expect(...)` and NOT `.constructor(...)`).
+    fn is_trusted_expect_call_with_arg(
+        &self,
+        call_node_id: NodeId,
+        call: &CallExpression<'_>,
+        arg_node_id: NodeId,
+    ) -> bool {
+        let Expression::Identifier(callee) = unwrap_parens(&call.callee) else {
+            return false;
+        };
+        if !self.is_trusted_expect_ident(callee) {
+            return false;
+        }
+        let arg_span = self.nodes.kind(arg_node_id).span();
+        if !call
+            .arguments
+            .first()
+            .and_then(|a| a.as_expression())
+            .is_some_and(|e| expr_span(e) == arg_span)
+        {
+            return false;
+        }
+        self.expect_call_ends_in_safe_matcher(call_node_id)
+    }
+
+    fn expect_call_ends_in_safe_matcher(&self, expect_call_node_id: NodeId) -> bool {
+        let mut cur = expect_call_node_id;
+        let mut steps = 0usize;
+        while steps < 12 {
+            steps += 1;
+            let parent_id = self.nodes.parent_id(cur);
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) => cur = parent_id,
+                AstKind::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    if is_dangerous_global_chain_member(prop) || prop == "extend" {
+                        return false;
+                    }
+                    if EXPECT_CHAIN_MODIFIERS.contains(&prop) {
+                        cur = parent_id;
+                        continue;
+                    }
+                    // Final matcher property must be invoked as a CallExpression and not escape into dangerous chain.
+                    let gp_id = self.nodes.parent_id(parent_id);
+                    if matches!(self.nodes.kind(gp_id), AstKind::CallExpression(_)) {
+                        return !self.vi_chain_has_dangerous_continuation(gp_id, false);
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn validate_vi_spy_on_call(&mut self, node_id: NodeId, call: &CallExpression<'a>) -> bool {
+        if call.arguments.len() < 2 || call.arguments.len() > 3 {
+            return false;
+        }
+        let Some(target) = call.arguments[0].as_expression() else {
+            return false;
+        };
+        let Some(prop_expr) = call.arguments[1].as_expression() else {
+            return false;
+        };
+        let Some((prop_name, escaped)) = static_string_literal(prop_expr, self.source) else {
+            return false;
+        };
+        if escaped || prop_name.is_empty() || is_protected_js_global_stub_target(&prop_name) {
+            return false;
+        }
+        if is_dangerous_computed_key(&prop_name) {
+            return false;
+        }
+        // Optional 3rd arg (`'get'` | `'set'`) must be a plain string literal (no IIFE!).
+        if let Some(acc) = call.arguments.get(2) {
+            let Some(acc_expr) = acc.as_expression() else {
+                return false;
+            };
+            let Some((acc_str, acc_esc)) = static_string_literal(acc_expr, self.source) else {
+                return false;
+            };
+            if acc_esc || !matches!(acc_str.as_str(), "get" | "set") {
+                return false;
+            }
+        }
+
+        let is_global_target = self.is_unresolved_global_object(target);
+        if is_global_target {
+            // Mark the target node so Pass 4 doesn't flag `window` / `globalThis` inside `vi.spyOn(window, ...)`.
+            if let Expression::Identifier(id) = unwrap_parens(target) {
+                self.validated_spy_global_nodes.insert(id.node_id());
+            }
+            self.global_spies.insert(prop_name);
+        }
+
+        // Check continuation of `vi.spyOn(...)`:
+        // - Never `.constructor(...)` or computed bracket!
+        // - Must end in discarded statement position (optionally after safe mock config calls).
+        let mut cur = node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) => cur = parent_id,
+                AstKind::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    if prop == "mockReturnThis" && is_global_target {
+                        return false;
+                    }
+                    if !SAFE_MOCK_CONFIG_METHODS.contains(&prop)
+                        && !(prop == "mockReturnThis" && !is_global_target)
+                    {
+                        return false;
+                    }
+                    let gp_id = self.nodes.parent_id(parent_id);
+                    let AstKind::CallExpression(cfg_call) = self.nodes.kind(gp_id) else {
+                        return false;
+                    };
+                    if is_global_target && !self.mock_config_call_is_safe_for_global(prop, cfg_call)
+                    {
+                        return false;
+                    }
+                    cur = gp_id;
+                }
+                _ => return self.call_is_unescaped_statement(cur),
+            }
+        }
+    }
+
+    fn validate_vi_stub_global_call(&mut self, node_id: NodeId, call: &CallExpression<'a>) -> bool {
+        if !self.call_is_unescaped_statement(node_id) {
+            return false;
+        }
+        if call.arguments.len() != 2 {
+            return false;
+        }
+        let Some(name_expr) = call.arguments[0].as_expression() else {
+            return false;
+        };
+        let Some((stub_name, escaped)) = static_string_literal(name_expr, self.source) else {
+            return false;
+        };
+        if escaped || stub_name.is_empty() || is_protected_js_global_stub_target(&stub_name) {
+            return false;
+        }
+        let Some(val_expr) = call.arguments[1].as_expression() else {
+            return false;
+        };
+
+        if !self.validate_stub_global_value(val_expr) {
+            return false;
+        }
+
+        self.stubbed_globals.insert(stub_name);
+        true
+    }
+
+    fn validate_stub_global_value(&mut self, expr: &Expression<'a>) -> bool {
+        let unwrapped = unwrap_ts_and_parens(expr);
+        // Case A: local non-exported `const` mock variable (e.g. `const mockFetch = vi.fn(); vi.stubGlobal('fetch', mockFetch);`)
+        if let Expression::Identifier(id) = unwrapped {
+            if id.name.as_str() == "undefined" && self.ref_symbol(id).is_none() {
+                return true;
+            }
+            let Some(sym) = self.ref_symbol(id) else {
+                return false;
+            };
+            return self.validate_stub_global_const_symbol(sym);
+        }
+        self.expr_is_safe_stub_global_inline(unwrapped)
+    }
+
+    fn validate_stub_global_const_symbol(&mut self, sym: SymbolId) -> bool {
+        if self.validated_stub_const_symbols.contains_key(&sym) {
+            return true;
+        }
+        let flags = self.scoping.symbol_flags(sym);
+        // Must be a `const` variable (never parameter, import, function, let, var).
+        if !flags.contains(SymbolFlags::ConstVariable) {
+            return false;
+        }
+        let decl_node_id = self.scoping.symbol_declaration(sym);
+
+        // Must NOT be exported (`export const f = vi.fn();`, `export { f };`, or `export default f;`).
+        for kind in self.nodes.ancestor_kinds(decl_node_id) {
+            match kind {
+                AstKind::ExportDeclaration(_)
+                | AstKind::ExportNamedDeclaration(_)
+                | AstKind::ExportDefaultDeclaration(_) => return false,
+                AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => break,
+                _ => {}
+            }
+        }
+        let sym_name = self.scoping.symbol_name(sym);
+        for (nid, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(nid) {
+                continue;
+            }
+            if let AstKind::ExportNamedDeclaration(exp) = node.kind()
+                && !exp.export_kind.is_type()
+                && exp
+                    .specifiers
+                    .iter()
+                    .any(|sp| !sp.export_kind.is_type() && sp.local.name().as_str() == sym_name)
+            {
+                return false;
+            }
+        }
+
+        // Find the `VariableDeclarator` and verify its initializer is a safe inline stub value.
+        let declarator = std::iter::once(self.nodes.get_node(decl_node_id))
+            .chain(self.nodes.ancestors(decl_node_id))
+            .find_map(|n| match n.kind() {
+                AstKind::VariableDeclarator(vd) => Some((n.id(), vd)),
+                _ => None,
+            });
+        let Some((vd_node_id, vd)) = declarator else {
+            return false;
+        };
+        let Some(init) = &vd.init else {
+            return false;
+        };
+        if !self.expr_is_safe_stub_global_inline(unwrap_ts_and_parens(init)) {
+            return false;
+        }
+        self.validated_stub_const_symbols.insert(sym, vd_node_id);
+        true
+    }
+
+    fn expr_is_safe_stub_global_inline(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::StringLiteral(_) => true,
+            Expression::Identifier(id) => {
+                // Only unresolved global `undefined` is allowed; shadowed `undefined` is rejected!
+                id.name.as_str() == "undefined" && self.ref_symbol(id).is_none()
+            }
+            Expression::TemplateLiteral(tpl) => tpl
+                .expressions
+                .iter()
+                .all(|e| self.expr_is_safe_stub_global_inline(e)),
+            Expression::UnaryExpression(u) => {
+                matches!(
+                    u.operator,
+                    UnaryOperator::UnaryPlus
+                        | UnaryOperator::UnaryNegation
+                        | UnaryOperator::LogicalNot
+                        | UnaryOperator::BitwiseNot
+                        | UnaryOperator::Void
+                ) && self.expr_is_safe_stub_global_inline(&u.argument)
+            }
+            Expression::BinaryExpression(b) => {
+                self.expr_is_safe_stub_global_inline(&b.left)
+                    && self.expr_is_safe_stub_global_inline(&b.right)
+            }
+            Expression::ArrayExpression(arr) => arr.elements.iter().all(|el| match el {
+                oxc_ast::ast::ArrayExpressionElement::Elision(_) => true,
+                oxc_ast::ast::ArrayExpressionElement::SpreadElement(_) => false,
+                other => other
+                    .as_expression()
+                    .is_some_and(|e| self.expr_is_safe_stub_global_inline(e)),
+            }),
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
+                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::ObjectProperty(op) => {
+                    !op.computed
+                        && !op.method
+                        && matches!(op.kind, oxc_ast::ast::PropertyKind::Init)
+                        && self.expr_is_safe_stub_global_inline(&op.value)
+                }
+            }),
+            Expression::ArrowFunctionExpression(arrow) => self.arrow_is_pure_constant_stub(arrow),
+            Expression::CallExpression(call) => self.call_is_safe_stub_vi_fn_chain(call),
+            // Reject `FunctionExpression` (`function() { return this; }`), arbitrary calls, variables, etc.
+            _ => false,
+        }
+    }
+
+    /// Validates that an arrow function installed into `vi.stubGlobal` or a global spy:
+    /// - has non-evaluative parameters (no default values!),
+    /// - NEVER references its own parameters, `this`, `arguments`, or globals,
+    /// - only returns pure constant expressions (or has an empty block body `{}`).
+    fn arrow_is_pure_constant_stub(
+        &self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
+    ) -> bool {
+        // Reject any default parameter initializers (`(x, y = box.push(x)) => 0`) or computed keys.
+        for param in &arrow.params.items {
+            if param_has_default_or_computed(param) {
+                return false;
+            }
+        }
+        if let Some(rest) = &arrow.params.rest
+            && matches!(rest.rest.argument, BindingPattern::AssignmentPattern(_))
+        {
+            return false;
+        }
+
+        match &arrow.body {
+            oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) => {
+                // Block body: allow empty `{}` or single `return <safe_const>;`
+                if body.statements.is_empty() {
+                    return true;
+                }
+                if body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                {
+                    return ret
+                        .argument
+                        .as_ref()
+                        .is_none_or(|arg| self.expr_is_safe_stub_global_inline(arg));
+                }
+                false
+            }
+            other => other
+                .as_expression()
+                .is_some_and(|e| self.expr_is_safe_stub_global_inline(e)),
+        }
+    }
+
+    fn call_is_safe_stub_vi_fn_chain(&self, call: &CallExpression<'_>) -> bool {
+        let Expression::StaticMemberExpression(member) = unwrap_parens(&call.callee) else {
+            return false;
+        };
+        let prop = member.property.name.as_str();
+        if prop == "fn" && self.is_vi_receiver(&member.object) {
+            return call.arguments.is_empty()
+                || (call.arguments.len() == 1
+                    && call.arguments[0]
+                        .as_expression()
+                        .is_some_and(|e| self.expr_is_safe_stub_global_inline(e)));
+        }
+        if SAFE_MOCK_CONFIG_METHODS.contains(&prop)
+            && self.mock_config_call_is_safe_for_global(prop, call)
+            && let Expression::CallExpression(prev_call) = unwrap_parens(&member.object)
+        {
+            return self.call_is_safe_stub_vi_fn_chain(prev_call);
+        }
+        false
+    }
+
+    fn mock_config_call_is_safe_for_global(&self, method: &str, call: &CallExpression<'_>) -> bool {
+        match method {
+            "mockClear" | "mockReset" | "mockRestore" => call.arguments.is_empty(),
+            "mockName" => {
+                call.arguments.len() == 1
+                    && call.arguments[0]
+                        .as_expression()
+                        .and_then(|e| static_string_literal(e, self.source))
+                        .is_some_and(|(_, esc)| !esc)
+            }
+            "mockReturnValue"
+            | "mockReturnValueOnce"
+            | "mockResolvedValue"
+            | "mockResolvedValueOnce"
+            | "mockRejectedValue"
+            | "mockRejectedValueOnce" => {
+                call.arguments.is_empty()
+                    || (call.arguments.len() == 1
+                        && call.arguments[0]
+                            .as_expression()
+                            .is_some_and(|e| self.expr_is_safe_stub_global_inline(e)))
+            }
+            "mockImplementation" | "mockImplementationOnce" => {
+                call.arguments.len() == 1
+                    && call.arguments[0].as_expression().is_some_and(
+                        |e| match unwrap_ts_and_parens(e) {
+                            Expression::ArrowFunctionExpression(arrow) => {
+                                self.arrow_is_pure_constant_stub(arrow)
+                            }
+                            _ => false,
+                        },
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 4: Node-level security checks
+    // -----------------------------------------------------------------------
+    fn audit_all_nodes(&mut self) {
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            match node.kind() {
+                AstKind::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    // 1. Prototype/constructor/DOM-window escapes everywhere.
+                    if matches!(
+                        prop,
+                        "constructor"
+                            | "__proto__"
+                            | "__defineGetter__"
+                            | "__defineSetter__"
+                            | "__lookupGetter__"
+                            | "__lookupSetter__"
+                            | "defaultView"
+                            | "contentWindow"
+                            | "captureStackTrace"
+                    ) {
+                        self.rejected = true;
+                        return;
+                    }
+                    // 2. Candidate `.mock.contexts` / `.mock.instances` ban.
+                    if self.is_candidate
+                        && matches!(prop, "contexts" | "instances")
+                        && matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::StaticMemberExpression(inner)
+                                if inner.property.name.as_str() == "mock"
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    // 3. `process.getBuiltinModule` / `Object.getPrototypeOf` / `Object.setPrototypeOf`
+                    if matches!(
+                        prop,
+                        "getBuiltinModule" | "getPrototypeOf" | "setPrototypeOf"
+                    ) {
+                        self.rejected = true;
+                        return;
+                    }
+                    // 4. `expect.extend` everywhere.
+                    if prop == "extend"
+                        && matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(id) if id.name.as_str() == "expect"
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    // Reject escaped bracket strings in candidates, dangerous literal keys, and
+                    // string-concat/template-interpolated obfuscated keys everywhere.
+                    if let Some((key, escaped)) = static_string_literal(&m.expression, self.source)
+                    {
+                        if (self.is_candidate && escaped) || is_dangerous_computed_key(&key) {
+                            self.rejected = true;
+                            return;
+                        }
+                    } else if expr_is_string_concat_or_interp(&m.expression) {
+                        self.rejected = true;
+                        return;
+                    }
+                    // Block `Object[...]` / `Function[...]` / `Error[...]` / `Reflect[...]` / `process[...]`
+                    if let Expression::Identifier(obj) = unwrap_ts_and_parens(&m.object)
+                        && matches!(
+                            obj.name.as_str(),
+                            "Object" | "Function" | "Error" | "Reflect" | "process" | "vi"
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::AssignmentExpression(assign) => {
+                    if self.assignment_is_forbidden(&assign.left, &assign.right, assign.operator) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
+                    if self.delete_is_forbidden(&u.argument) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ObjectExpression(obj) => {
+                    if self.object_literal_forges_error(node_id, obj) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::CallExpression(call) => {
+                    if self.call_is_forbidden(node_id, call) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::BindingProperty(bp) => {
+                    // Reject destructuring prototype/DOM-window/loader escape properties
+                    // (e.g. `const { defaultView } = window.document`, `const { constructor } = []`,
+                    // `const { ['con'+'structor']: F } = []`).
+                    if bp.computed {
+                        if let Some(expr) = bp.key.as_expression() {
+                            if let Some((k, esc)) = static_string_literal(expr, self.source) {
+                                if (self.is_candidate && esc) || is_dangerous_destructure_key(&k) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                            } else if expr_is_string_concat_or_interp(expr) {
+                                self.rejected = true;
+                                return;
+                            }
+                        }
+                    } else if let Some(key) = static_property_key_name(&bp.key, self.source)
+                        && is_dangerous_destructure_key(&key)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::TaggedTemplateExpression(tt) => {
+                    // Block `` Function`return this`() `` and `` eval`...` ``.
+                    if matches!(
+                        unwrap_ts_and_parens(&tt.tag),
+                        Expression::Identifier(id) if matches!(id.name.as_str(), "eval" | "Function")
+                    ) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::NewExpression(ne) => {
+                    if matches!(
+                        unwrap_ts_and_parens(&ne.callee),
+                        Expression::Identifier(id) if id.name.as_str() == "Function"
+                    ) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::IdentifierReference(id) => {
+                    if self.identifier_reference_is_forbidden(node_id, id) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::StringLiteral(s) => {
+                    if self.is_candidate
+                        && matches!(
+                            s.value.as_str(),
+                            Some("stacks" | "showDiff" | "ChaiAssertionError")
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::MethodDefinition(md) => {
+                    // Reject `constructor` only when it's NOT a class constructor method — `MethodDefinition`
+                    // with `MethodDefinitionKind::Constructor` is always allowed!
+                    let _ = matches!(md.kind, MethodDefinitionKind::Constructor);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn assignment_is_forbidden(
+        &self,
+        left: &AssignmentTarget<'_>,
+        right: &Expression<'_>,
+        _op: AssignmentOperator,
+    ) -> bool {
+        // 1. Writing `AssertionError` / `ChaiAssertionError` / `ERR_ASSERTION` to any member property.
+        let rhs_is_forged_assertion_str = matches!(
+            static_string_literal(right, self.source),
+            Some((ref s, _)) if matches!(s.as_str(), "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION")
+        );
+
+        match left {
+            AssignmentTarget::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                if rhs_is_forged_assertion_str
+                    || matches!(
+                        prop,
+                        "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                    )
+                {
+                    return true;
+                }
+                if self.member_chain_writes_protected_or_prototype(&m.object, Some(prop)) {
+                    return true;
+                }
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                if rhs_is_forged_assertion_str {
+                    return true;
+                }
+                if let Some((k, _)) = static_string_literal(&m.expression, self.source)
+                    && matches!(
+                        k.as_str(),
+                        "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                    )
+                {
+                    return true;
+                }
+                if self.member_chain_writes_protected_or_prototype(&m.object, None) {
+                    return true;
+                }
+            }
+            AssignmentTarget::AssignmentTargetIdentifier(id) => {
+                let name = id.name.as_str();
+                if self.is_candidate && is_protected_js_binding_name(name) {
+                    return true;
+                }
+                if is_reserved_js_assertion_name(name) && self.ref_symbol(id).is_none() {
+                    return true;
+                }
+                if let Some(sym) = self.ref_symbol(id)
+                    && (self.imported_assertion_symbols.contains(&sym)
+                        || self.vi_symbols.contains(&sym))
+                {
+                    return true;
+                }
+            }
+            AssignmentTarget::ObjectAssignmentTarget(_)
+            | AssignmentTarget::ArrayAssignmentTarget(_) => {
+                // Destructuring assignment targeting protected/imported assertion bindings.
+                let mut bad = false;
+                visit_assignment_target_idents(left, &mut |id| {
+                    let name = id.name.as_str();
+                    if (self.is_candidate && is_protected_js_binding_name(name))
+                        || (is_reserved_js_assertion_name(name) && self.ref_symbol(id).is_none())
+                        || self.ref_symbol(id).is_some_and(|sym| {
+                            self.imported_assertion_symbols.contains(&sym)
+                                || self.vi_symbols.contains(&sym)
+                        })
+                    {
+                        bad = true;
+                    }
+                });
+                if bad {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn delete_is_forbidden(&self, arg: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(arg) {
+            Expression::StaticMemberExpression(m) => {
+                let prop = m.property.name.as_str();
+                matches!(
+                    prop,
+                    "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                ) || self.member_chain_writes_protected_or_prototype(&m.object, Some(prop))
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.member_chain_writes_protected_or_prototype(&m.object, None)
+            }
+            _ => false,
+        }
+    }
+
+    fn member_chain_writes_protected_or_prototype(
+        &self,
+        root_obj: &Expression<'_>,
+        _final_prop: Option<&str>,
+    ) -> bool {
+        let mut cur = unwrap_ts_and_parens(root_obj);
+        loop {
+            match cur {
+                Expression::Identifier(id) => {
+                    let name = id.name.as_str();
+                    if is_protected_js_binding_name(name) {
+                        return true;
+                    }
+                    if is_global_object_name(name) && self.ref_symbol(id).is_none() {
+                        return true;
+                    }
+                    if let Some(sym) = self.ref_symbol(id)
+                        && (self.imported_assertion_symbols.contains(&sym)
+                            || self.vi_symbols.contains(&sym)
+                            || self.error_local_symbols.contains(&sym)
+                            || self.tainted_dom_symbols.contains(&sym))
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                Expression::StaticMemberExpression(m) => {
+                    if m.property.name.as_str() == "prototype" {
+                        return true;
+                    }
+                    cur = unwrap_ts_and_parens(&m.object);
+                }
+                Expression::ComputedMemberExpression(m) => {
+                    cur = unwrap_ts_and_parens(&m.object);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn object_literal_forges_error(
+        &self,
+        obj_node_id: NodeId,
+        obj: &oxc_ast::ast::ObjectExpression<'_>,
+    ) -> bool {
+        let mut has_stack = false;
+        let mut has_error_sibling = false;
+
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            if let Some(key) = static_property_key_name(&p.key, self.source) {
+                if matches!(key.as_str(), "stacks" | "showDiff") {
+                    return true;
+                }
+                if key == "stack" {
+                    has_stack = true;
+                }
+                if matches!(
+                    key.as_str(),
+                    "name" | "code" | "message" | "actual" | "expected" | "operator"
+                ) {
+                    has_error_sibling = true;
+                }
+            }
+            // Reject `{ name: 'AssertionError' }` / `{ code: 'ERR_ASSERTION' }` everywhere
+            if let Some((val, _)) = static_string_literal(&p.value, self.source)
+                && matches!(
+                    val.as_str(),
+                    "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                )
+            {
+                return true;
+            }
+        }
+
+        if has_stack {
+            if self.is_candidate || has_error_sibling {
+                return true;
+            }
+            if matches!(
+                self.nodes.parent_kind(obj_node_id),
+                AstKind::ThrowStatement(_)
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn call_is_forbidden(&self, call_node_id: NodeId, call: &CallExpression<'_>) -> bool {
+        let callee = unwrap_ts_and_parens(&call.callee);
+
+        // 1. Direct `eval(...)` or `Function(...)`
+        if let Expression::Identifier(id) = callee {
+            let name = id.name.as_str();
+            if matches!(name, "eval" | "Function") {
+                return true;
+            }
+            // Candidate ban on bare `stubGlobal(...)`, `spyOn(...)`, `mock(...)`, etc.
+            if self.is_candidate && CANDIDATE_FORBIDDEN_VI_METHODS.contains(&name) {
+                return true;
+            }
+            // `require(...)` outside validated Rule-4 declarators
+            if name == "require" && !self.trusted_require_call_nodes.contains(&call_node_id) {
+                if call.arguments.len() != 1 {
+                    return true;
+                }
+                let Some(arg) = call.arguments[0].as_expression() else {
+                    return true;
+                };
+                let Some((spec, escaped)) = static_string_literal(arg, self.source) else {
+                    return true;
+                };
+                if escaped
+                    || self.profile.is_trusted_assertion_module(&spec)
+                    || self.profile.is_assertion_module_subpath_or_query(&spec)
+                    || is_dangerous_js_loader_module(&spec)
+                {
+                    return true;
+                }
+            }
+        }
+
+        // 2. Member calls: `Object.assign`, `Object.defineProperty`, `Object.defineProperties`,
+        //    `Reflect.set`, `Reflect.get`, `Reflect.defineProperty`, `window.addEventListener`, etc.
+        if let Expression::StaticMemberExpression(member) = callee {
+            let method = member.property.name.as_str();
+            let obj = unwrap_ts_and_parens(&member.object);
+
+            if self.is_candidate && CANDIDATE_FORBIDDEN_VI_METHODS.contains(&method) {
+                return true;
+            }
+
+            // `Object.defineProperty` / `Object.defineProperties`
+            if matches!(method, "defineProperty" | "defineProperties") {
+                if self.is_candidate {
+                    return true;
+                }
+                // In workspace: reject if property name is dangerous or non-literal (e.g. `'ex' + 'pect'`),
+                // or target is a global/assertion/Error/prototype.
+                if let Some(target) = call.arguments.first().and_then(|a| a.as_expression())
+                    && self.expr_touches_protected_or_global(target)
+                {
+                    return true;
+                }
+                if method == "defineProperty" {
+                    let Some(prop_arg) = call.arguments.get(1).and_then(|a| a.as_expression())
+                    else {
+                        return true;
+                    };
+                    match static_string_literal(prop_arg, self.source) {
+                        Some((k, false)) if !is_dangerous_computed_key(&k) => {}
+                        _ => return true,
+                    }
+                } else if self.call_args_mention_forged_error_or_protected(call) {
+                    return true;
+                }
+            }
+
+            // `Object.assign(...)`
+            if method == "assign"
+                && matches!(obj, Expression::Identifier(id) if id.name.as_str() == "Object")
+            {
+                if let Some(target) = call.arguments.first().and_then(|a| a.as_expression()) {
+                    if self.expr_touches_protected_or_global(target) {
+                        return true;
+                    }
+                    if self.is_candidate && self.expr_is_error_instance_or_local(target) {
+                        return true;
+                    }
+                }
+                if self.call_args_mention_forged_error_or_protected(call) {
+                    return true;
+                }
+            }
+
+            // `Reflect.*` (and any `<aliasedReflect>.set(...)`)
+            let is_reflect_recv = matches!(obj, Expression::Identifier(id) if id.name.as_str() == "Reflect")
+                || (self.aliased_reflect
+                    && matches!(method, "set" | "get" | "defineProperty" | "deleteProperty"));
+            if is_reflect_recv {
+                if self.is_candidate {
+                    return true;
+                }
+                if matches!(method, "set" | "defineProperty" | "deleteProperty") {
+                    let Some(prop_arg) = call.arguments.get(1).and_then(|a| a.as_expression())
+                    else {
+                        return true;
+                    };
+                    match static_string_literal(prop_arg, self.source) {
+                        Some((k, false)) if !is_dangerous_computed_key(&k) => {}
+                        _ => return true,
+                    }
+                    if let Some(target) = call.arguments.first().and_then(|a| a.as_expression())
+                        && self.expr_touches_protected_or_global(target)
+                    {
+                        return true;
+                    }
+                }
+                if method == "get"
+                    && let Some(target) = call.arguments.first().and_then(|a| a.as_expression())
+                    && self.expr_touches_protected_or_global(target)
+                {
+                    return true;
+                }
+            }
+
+            // `window.addEventListener('x', function() { return this; })`
+            if method == "addEventListener"
+                && self.is_unresolved_global_object(obj)
+                && call
+                    .arguments
+                    .get(1)
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|cb| {
+                        matches!(unwrap_ts_and_parens(cb), Expression::FunctionExpression(_))
+                    })
+            {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn call_args_mention_forged_error_or_protected(&self, call: &CallExpression<'_>) -> bool {
+        let span = call.span;
+        for (nid, node) in self.nodes.iter_enumerated() {
+            let ns = node.span();
+            if ns.start < span.start || ns.end > span.end || self.is_in_erased_ts_context(nid) {
+                continue;
+            }
+            match node.kind() {
+                AstKind::IdentifierReference(id) => {
+                    if self.is_candidate && is_error_ctor_name(id.name.as_str()) {
+                        return true;
+                    }
+                    if matches!(
+                        id.name.as_str(),
+                        "AssertionError" | "ChaiAssertionError" | "showDiff" | "stacks"
+                    ) {
+                        return true;
+                    }
+                }
+                AstKind::StringLiteral(s) => {
+                    if matches!(
+                        s.value.as_str(),
+                        Some(
+                            "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "AssertionError"
+                                | "ChaiAssertionError"
+                                | "ERR_ASSERTION"
+                                | "expect"
+                                | "assert"
+                                | "chai"
+                        )
+                    ) {
+                        return true;
+                    }
+                }
+                AstKind::ObjectProperty(p) => {
+                    if let Some(k) = static_property_key_name(&p.key, self.source)
+                        && matches!(
+                            k.as_str(),
+                            "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                        )
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn expr_is_error_instance_or_local(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::NewExpression(ne) => matches!(
+                unwrap_ts_and_parens(&ne.callee),
+                Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
+            ),
+            Expression::CallExpression(ce) => matches!(
+                unwrap_ts_and_parens(&ce.callee),
+                Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
+            ),
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|sym| self.error_local_symbols.contains(&sym)),
+            _ => false,
+        }
+    }
+
+    fn expr_touches_protected_or_global(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                is_protected_js_binding_name(name)
+                    || (is_global_object_name(name) && self.ref_symbol(id).is_none())
+                    || self.ref_symbol(id).is_some_and(|sym| {
+                        self.imported_assertion_symbols.contains(&sym)
+                            || self.vi_symbols.contains(&sym)
+                    })
+            }
+            Expression::StaticMemberExpression(m) => {
+                m.property.name.as_str() == "prototype"
+                    || self.expr_touches_protected_or_global(&m.object)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.expr_touches_protected_or_global(&m.object)
+            }
+            _ => false,
+        }
+    }
+
+    fn identifier_reference_is_forbidden(
+        &self,
+        node_id: NodeId,
+        id: &oxc_ast::ast::IdentifierReference<'_>,
+    ) -> bool {
+        let name = id.name.as_str();
+
+        // 1. Candidate-only bans on `Reflect`, `stacks`, `showDiff`, `ChaiAssertionError`.
+        if self.is_candidate {
+            if name == "Reflect" || matches!(name, "stacks" | "showDiff" | "ChaiAssertionError") {
+                return true;
+            }
+            // Reject aliasing `Error` (`const E = Error`) in candidates.
+            if name == "Error"
+                && self.ref_symbol(id).is_none()
+                && self.ident_is_aliased_value(node_id)
+            {
+                return true;
+            }
+            // Reject aliasing `process` (`const p = process`) in candidates.
+            if name == "process"
+                && self.ref_symbol(id).is_none()
+                && !self.is_direct_static_member_object(node_id)
+            {
+                return true;
+            }
+        }
+
+        // 2. Unresolved global `vi` usage (must ONLY be inside validated `vi.*` calls).
+        if name == self.profile.runner_helper_name()
+            && self.ref_symbol(id).is_none()
+            && !self.vi_reference_is_validated(node_id)
+        {
+            return true;
+        }
+
+        // 3. Unresolved global `expect` / `assert` / `chai` usage in candidates:
+        //    must follow strict assertion-call-only usage (no aliasing `const s = assert.strict`,
+        //    no `assert.valueOf()`, no `mutate(assert)`).
+        if self.is_candidate
+            && is_reserved_js_assertion_name(name)
+            && self.ref_symbol(id).is_none()
+            && !self.assertion_reference_is_safe(node_id, name)
+        {
+            return true;
+        }
+
+        // 4. Unresolved global object references (`globalThis`, `global`, `window`, `self`, `frames`, `top`, `parent`).
+        if is_global_object_name(name) && self.ref_symbol(id).is_none() {
+            if self.validated_spy_global_nodes.contains(&node_id) {
+                return false;
+            }
+            if !self.unresolved_global_object_reference_is_safe(node_id, name) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    fn ident_is_aliased_value(&self, node_id: NodeId) -> bool {
+        let mut cur = node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_) => cur = parent_id,
+                AstKind::VariableDeclarator(vd) => {
+                    return vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(cur).span());
+                }
+                AstKind::AssignmentExpression(a) => {
+                    return expr_span(&a.right) == self.nodes.kind(cur).span();
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn is_direct_static_member_object(&self, node_id: NodeId) -> bool {
+        let p = self.nodes.parent_id(node_id);
+        match self.nodes.kind(p) {
+            AstKind::StaticMemberExpression(m) => {
+                expr_span(&m.object) == self.nodes.kind(node_id).span()
+            }
+            _ => false,
+        }
+    }
+
+    fn is_direct_static_method_call_receiver(&self, node_id: NodeId) -> bool {
+        let p = self.nodes.parent_id(node_id);
+        if let AstKind::StaticMemberExpression(m) = self.nodes.kind(p)
+            && expr_span(&m.object) == self.nodes.kind(node_id).span()
+        {
+            let gp = self.nodes.parent_id(p);
+            return matches!(self.nodes.kind(gp), AstKind::CallExpression(c) if expr_span(&c.callee) == self.nodes.kind(p).span());
+        }
+        false
+    }
+
+    fn vi_reference_is_validated(&self, ident_node_id: NodeId) -> bool {
+        let p = self.nodes.parent_id(ident_node_id);
+        if let AstKind::StaticMemberExpression(m) = self.nodes.kind(p)
+            && expr_span(&m.object) == self.nodes.kind(ident_node_id).span()
+        {
+            let gp = self.nodes.parent_id(p);
+            if self.validated_vi_call_nodes.contains(&gp) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Validates that an unresolved global object reference (`globalThis`, `window`, `self`,
+    /// `frames`, `top`, `parent`, `global`) is ONLY used in read-only benign ways:
+    /// - `typeof globalThis` / `typeof globalThis.expect`
+    /// - `!window` / `window === undefined` / `window !== undefined`
+    /// - `globalThis.vi.<validated>(...)` / `window.vi.<validated>(...)`
+    /// - read-only non-dangerous member chains (`window?.location?.href`, `window.location.pathname.split('/')[0]`,
+    ///   `window.document.documentElement.getBoundingClientRect().top`, `window.matchMedia(...).matches`,
+    ///   `window.addEventListener('resize', cb)`) without dangerous members, computed escapes, or aliasing.
+    fn unresolved_global_object_reference_is_safe(&self, node_id: NodeId, name: &str) -> bool {
+        let p = self.nodes.parent_id(node_id);
+
+        // Allow `typeof globalThis`, `!window`, `window === undefined`, `window !== null`, `window != null`
+        match self.nodes.kind(p) {
+            AstKind::UnaryExpression(u)
+                if matches!(
+                    u.operator,
+                    UnaryOperator::Typeof | UnaryOperator::LogicalNot
+                ) =>
+            {
+                return true;
+            }
+            AstKind::BinaryExpression(b)
+                if matches!(
+                    b.operator,
+                    oxc_ast::ast::BinaryOperator::StrictEquality
+                        | oxc_ast::ast::BinaryOperator::StrictInequality
+                        | oxc_ast::ast::BinaryOperator::Equality
+                        | oxc_ast::ast::BinaryOperator::Inequality
+                ) =>
+            {
+                // Ensure the other side is `undefined` or `null`
+                let my_span = self.nodes.kind(node_id).span();
+                let other = if expr_span(&b.left) == my_span {
+                    &b.right
+                } else {
+                    &b.left
+                };
+                return match unwrap_parens(other) {
+                    Expression::NullLiteral(_) => true,
+                    Expression::Identifier(id) if id.name.as_str() == "undefined" => true,
+                    _ => false,
+                };
+            }
+            _ => {}
+        }
+
+        // In candidates, only read-only plain dot-member access (`globalThis.<plainProp>`) is allowed
+        // (and NEVER `frames[0]`, `globalThis.assert`, `globalThis.process`, `globalThis.Function`, etc.)!
+        // Walk upward along the member/call chain rooted at this global object.
+        let mut cur = node_id;
+        let mut saw_member = false;
+        let mut prev_method_or_prop: Option<&str> = None;
+
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return saw_member;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ChainExpression(_) | AstKind::TSNonNullExpression(_) => {
+                    cur = parent_id;
+                }
+                AstKind::ParenthesizedExpression(_) => {
+                    // Reject `(globalThis).assert...` or bare `(window)` aliasing!
+                    if !saw_member {
+                        return false;
+                    }
+                    cur = parent_id;
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    if expr_span(&m.object) != self.nodes.kind(cur).span() {
+                        return saw_member;
+                    }
+                    let prop = m.property.name.as_str();
+                    // Special case 1: `globalThis.vi.<validated>(...)` or `window.vi.<validated>(...)`
+                    if !saw_member && prop == self.profile.runner_helper_name() {
+                        let gp = self.nodes.parent_id(parent_id);
+                        if let AstKind::StaticMemberExpression(_) = self.nodes.kind(gp) {
+                            let ggp = self.nodes.parent_id(gp);
+                            if self.validated_vi_call_nodes.contains(&ggp) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    // Special case 2: `typeof globalThis.expect` / `typeof globalThis.assert`
+                    if !saw_member
+                        && matches!(
+                            self.nodes.parent_kind(parent_id),
+                            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof
+                        )
+                    {
+                        return true;
+                    }
+                    // Special case 3: numeric DOMRect / CSSStyleDeclaration `.top`
+                    let is_safe_css_or_rect_top = prop == "top"
+                        && matches!(
+                            prev_method_or_prop,
+                            Some("getBoundingClientRect" | "getComputedStyle" | "style")
+                        );
+                    if !is_safe_css_or_rect_top && is_dangerous_global_chain_member(prop) {
+                        return false;
+                    }
+                    // Block `window.open()` (returns another Window!)
+                    if !saw_member && prop == "open" {
+                        return false;
+                    }
+                    saw_member = true;
+                    prev_method_or_prop = Some(prop);
+                    cur = parent_id;
+                }
+                AstKind::ComputedMemberExpression(m) => {
+                    if expr_span(&m.object) != self.nodes.kind(cur).span() {
+                        return saw_member;
+                    }
+                    if self.is_candidate {
+                        return false;
+                    }
+                    // Reject direct `globalThis[...]` / `window[...]` / `frames[0]` (saw_member == false)!
+                    if !saw_member {
+                        return false;
+                    }
+                    // Allow safe static string literal property (`window.location['pathname']`)
+                    if let Some((k, esc)) = static_string_literal(&m.expression, self.source) {
+                        if esc || is_dangerous_computed_key(&k) {
+                            return false;
+                        }
+                        prev_method_or_prop = None;
+                        cur = parent_id;
+                        continue;
+                    }
+                    // Allow numeric index (`[0]`, `?.[0]`) ONLY right after a pure string/regex method
+                    // (e.g. `window.location.pathname.split('/')[0]`, `.match(...)?[0]`), NEVER after
+                    // `querySelectorAll` or `frames`!
+                    if matches!(unwrap_parens(&m.expression), Expression::NumericLiteral(_))
+                        && prev_method_or_prop
+                            .is_some_and(|m| SAFE_PURE_STRING_OR_ARRAY_METHODS.contains(&m))
+                    {
+                        prev_method_or_prop = None;
+                        cur = parent_id;
+                        continue;
+                    }
+                    return false;
+                }
+                AstKind::CallExpression(call) => {
+                    if expr_span(&call.callee) != self.nodes.kind(cur).span() {
+                        // Passed as an argument — only allowed if `saw_member` is true (e.g. `foo(window.location.href)`),
+                        // NEVER bare `noop(window)` or `f(frames)`!
+                        return saw_member;
+                    }
+                    if !saw_member {
+                        // Calling `window()` / `globalThis()` directly
+                        return false;
+                    }
+                    // Keep `prev_method_or_prop` (e.g. `split`, `match`, `getBoundingClientRect`, `getComputedStyle`)
+                    cur = parent_id;
+                }
+                AstKind::AssignmentExpression(a) => {
+                    if expr_span(&a.right) == self.nodes.kind(cur).span() {
+                        // Assigning the read-only member value (`x = window.location.href`) is ok if `saw_member`;
+                        // assigning bare `g = window` is forbidden (`saw_member == false`).
+                        return saw_member;
+                    }
+                    // Writing to a global member (`window.x = ...`) is forbidden!
+                    return false;
+                }
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
+                    return false;
+                }
+                _ => {
+                    // Reject bare `frames`, `window`, `globalThis`, `top`, `parent`, `self` in value position!
+                    let _ = name;
+                    return saw_member;
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pass 5: Audit all references to tracked symbol sets
+    // -----------------------------------------------------------------------
+    fn audit_tracked_symbols(&mut self) {
+        // 5a. Imported assertion symbols: NEVER reassigned, NEVER mutated, NEVER escaped!
+        let assertion_syms: Vec<SymbolId> =
+            self.imported_assertion_symbols.iter().copied().collect();
+        for sym in assertion_syms {
+            let name = self.scoping.symbol_name(sym);
+            for reference in self.scoping.get_resolved_references(sym) {
+                if reference.is_write() {
+                    self.rejected = true;
+                    return;
+                }
+                let ref_node = reference.node_id();
+                if self.is_in_erased_ts_context(ref_node) {
+                    continue;
+                }
+                if !self.assertion_reference_is_safe(ref_node, name) {
+                    self.rejected = true;
+                    return;
+                }
+            }
+        }
+
+        // 5b. `vi` symbols: ONLY allowed inside validated `vi.*` calls!
+        let vi_syms: Vec<SymbolId> = self.vi_symbols.iter().copied().collect();
+        for sym in vi_syms {
+            for reference in self.scoping.get_resolved_references(sym) {
+                if reference.is_write() {
+                    self.rejected = true;
+                    return;
+                }
+                let ref_node = reference.node_id();
+                if self.is_in_erased_ts_context(ref_node) {
+                    continue;
+                }
+                if !self.vi_reference_is_validated(ref_node) {
+                    self.rejected = true;
+                    return;
+                }
+            }
+        }
+
+        // 5c. Validated `const` mock variables installed via `vi.stubGlobal('<name>', f)`:
+        //     every reference MUST be either the `vi.stubGlobal` arg, a safe mock config call
+        //     in discarded statement position, `vi.mocked(f).<safe>`, or a standalone trusted `expect(f...)`.
+        let stub_syms: Vec<SymbolId> = self.validated_stub_const_symbols.keys().copied().collect();
+        for sym in stub_syms {
+            for reference in self.scoping.get_resolved_references(sym) {
+                if reference.is_write() {
+                    self.rejected = true;
+                    return;
+                }
+                let ref_node = reference.node_id();
+                if self.is_in_erased_ts_context(ref_node) {
+                    continue;
+                }
+                if !self.stub_const_reference_is_safe(ref_node) {
+                    self.rejected = true;
+                    return;
+                }
+            }
+        }
+
+        // 5d. Tainted DOM parameter symbols & their derived aliases (`window`, `self`, `d`, `a1..a12`):
+        //     every reference MUST remain strictly confined (no returns, no arbitrary calls/sinks,
+        //     no container stores, no mutations, no indexing, no non-standalone assignments).
+        let tainted_syms: Vec<SymbolId> = self.tainted_dom_symbols.iter().copied().collect();
+        for sym in tainted_syms {
+            for reference in self.scoping.get_resolved_references(sym) {
+                let ref_node = reference.node_id();
+                if self.is_in_erased_ts_context(ref_node) {
+                    continue;
+                }
+                if !self.tainted_dom_reference_is_confined(ref_node) {
+                    self.rejected = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn assertion_reference_is_safe(&self, ident_node_id: NodeId, name: &str) -> bool {
+        let p = self.nodes.parent_id(ident_node_id);
+        // Allow `typeof assert` / `typeof expect`
+        if matches!(
+            self.nodes.kind(p),
+            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof
+        ) {
+            return true;
+        }
+
+        match self.nodes.kind(p) {
+            // Direct call: `expect(...)` or `assert(...)`
+            AstKind::CallExpression(call)
+                if expr_span(&call.callee) == self.nodes.kind(ident_node_id).span() =>
+            {
+                if name == "expect" {
+                    return self.expect_call_ends_in_safe_matcher(p);
+                }
+                // `assert(...)` or custom alias `a(...)`: disallow dangerous continuation
+                !self.vi_chain_has_dangerous_continuation(p, false)
+            }
+            // Static member access: `expect.<static>`, `assert.<method>`, `assert.strict.<method>`,
+            // `chai.expect(...)`, `chai.assert.<method>(...)`
+            AstKind::StaticMemberExpression(m)
+                if expr_span(&m.object) == self.nodes.kind(ident_node_id).span() =>
+            {
+                let prop = m.property.name.as_str();
+                // Allow `typeof assert.strictEqual`
+                if matches!(
+                    self.nodes.parent_kind(p),
+                    AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof
+                ) {
+                    return true;
+                }
+                if name == "expect" {
+                    if !ALLOWED_EXPECT_STATIC_MEMBERS.contains(&prop) {
+                        return false;
+                    }
+                    let gp = self.nodes.parent_id(p);
+                    if let AstKind::CallExpression(call) = self.nodes.kind(gp)
+                        && expr_span(&call.callee) == self.nodes.kind(p).span()
+                    {
+                        if matches!(prop, "soft" | "poll") {
+                            return self.expect_call_ends_in_safe_matcher(gp);
+                        }
+                        return !self.vi_chain_has_dangerous_continuation(gp, false);
+                    }
+                    return false;
+                }
+                if prop == "strict" || prop == "assert" || prop == "expect" {
+                    // `assert.strict.<method>(...)`, `chai.assert.<method>(...)`, `chai.expect(...).<matcher>(...)`
+                    let gp = self.nodes.parent_id(p);
+                    match self.nodes.kind(gp) {
+                        AstKind::CallExpression(call)
+                            if expr_span(&call.callee) == self.nodes.kind(p).span() =>
+                        {
+                            if prop == "expect" {
+                                return self.expect_call_ends_in_safe_matcher(gp);
+                            }
+                            return !self.vi_chain_has_dangerous_continuation(gp, false);
+                        }
+                        AstKind::StaticMemberExpression(m2)
+                            if expr_span(&m2.object) == self.nodes.kind(p).span() =>
+                        {
+                            let m2_prop = m2.property.name.as_str();
+                            if prop == "expect" && !ALLOWED_EXPECT_STATIC_MEMBERS.contains(&m2_prop)
+                            {
+                                return false;
+                            }
+                            if prop != "expect" && !ALLOWED_ASSERT_METHODS.contains(&m2_prop) {
+                                return false;
+                            }
+                            let ggp = self.nodes.parent_id(gp);
+                            return matches!(
+                                self.nodes.kind(ggp),
+                                AstKind::CallExpression(c) if expr_span(&c.callee) == self.nodes.kind(gp).span()
+                            ) && !self.vi_chain_has_dangerous_continuation(ggp, false);
+                        }
+                        _ => return false,
+                    }
+                }
+                // `assert.<ALLOWED_ASSERT_METHODS>(...)`
+                if !ALLOWED_ASSERT_METHODS.contains(&prop) {
+                    return false;
+                }
+                let gp = self.nodes.parent_id(p);
+                matches!(
+                    self.nodes.kind(gp),
+                    AstKind::CallExpression(c) if expr_span(&c.callee) == self.nodes.kind(p).span()
+                ) && !self.vi_chain_has_dangerous_continuation(gp, false)
+            }
+            _ => false,
+        }
+    }
+
+    fn stub_const_reference_is_safe(&self, ref_node_id: NodeId) -> bool {
+        let p = self.nodes.parent_id(ref_node_id);
+        match self.nodes.kind(p) {
+            // 1. Direct argument to validated `vi.stubGlobal('...', f)` or `vi.mocked(f)`
+            AstKind::CallExpression(call) => {
+                if self.validated_vi_call_nodes.contains(&p) {
+                    return true;
+                }
+                // 2. Trusted `expect(f).toHaveBeenCalled()`
+                self.is_trusted_expect_call_with_arg(p, call, ref_node_id)
+            }
+            // 3. `f.mockResolvedValue(...)` / `f.mockClear()` / `f.mockName('lit')` in discarded statement,
+            //    OR `expect(f.mock.calls[.length]).toBe(...)`
+            AstKind::StaticMemberExpression(m)
+                if expr_span(&m.object) == self.nodes.kind(ref_node_id).span() =>
+            {
+                let prop = m.property.name.as_str();
+                if prop == "mock" {
+                    return self.vi_mocked_dot_mock_is_inside_trusted_expect(p);
+                }
+                if SAFE_MOCK_CONFIG_METHODS.contains(&prop) {
+                    let gp = self.nodes.parent_id(p);
+                    if let AstKind::CallExpression(cfg_call) = self.nodes.kind(gp)
+                        && expr_span(&cfg_call.callee) == self.nodes.kind(p).span()
+                    {
+                        return self.mock_config_call_is_safe_for_global(prop, cfg_call)
+                            && self.call_is_unescaped_statement(gp);
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn tainted_dom_reference_is_confined(&self, ref_node_id: NodeId) -> bool {
+        // Walk up through parens/TS casts and at most ONE static non-dangerous property read (`window.start`, `d.end`).
+        let mut cur = ref_node_id;
+        let mut stepped_member = false;
+        let mut saw_ts_cast = false;
+
+        loop {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_) => {
+                    cur = p;
+                }
+                AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_) => {
+                    saw_ts_cast = true;
+                    cur = p;
+                }
+                AstKind::TSInstantiationExpression(_) => {
+                    // `d<any>()` — calling tainted alias directly is forbidden!
+                    return false;
+                }
+                AstKind::ChainExpression(_) => {
+                    cur = p;
+                }
+                AstKind::StaticMemberExpression(m)
+                    if expr_span(&m.object) == self.nodes.kind(cur).span() =>
+                {
+                    let prop = m.property.name.as_str();
+                    if is_dangerous_global_chain_member(prop) {
+                        return false;
+                    }
+                    // Check if this is a pure scalar method call (`s.getTime()`, `p.startsWith(prefix)`)!
+                    let gp = self.nodes.parent_id(p);
+                    if let AstKind::CallExpression(call) = self.nodes.kind(gp)
+                        && expr_span(&call.callee) == self.nodes.kind(p).span()
+                    {
+                        return SAFE_PURE_VALUE_METHODS.contains(&prop)
+                            && !self.vi_chain_has_dangerous_continuation(gp, false);
+                    }
+                    if stepped_member {
+                        // Deep chaining off tainted alias (`d.inner.x`) unless it ends in a pure scalar expr
+                        return self.ancestor_consumes_as_pure_scalar(p);
+                    }
+                    stepped_member = true;
+                    cur = p;
+                }
+                AstKind::ComputedMemberExpression(_) => {
+                    // Indexing a tainted DOM alias (`d[0]`, `d[k]`, `frames[0]`) is forbidden!
+                    return false;
+                }
+                AstKind::BinaryExpression(_) => {
+                    // Arithmetic / comparison (`window.end - window.start`, `s.start >= window.start`)!
+                    // Make sure it's not inside a ternary/logical that escapes a tainted object?
+                    // A BinaryExpression always produces a primitive (number/boolean/string)!
+                    return true;
+                }
+                AstKind::UnaryExpression(u) => {
+                    return matches!(
+                        u.operator,
+                        UnaryOperator::UnaryPlus
+                            | UnaryOperator::UnaryNegation
+                            | UnaryOperator::LogicalNot
+                            | UnaryOperator::BitwiseNot
+                            | UnaryOperator::Typeof
+                            | UnaryOperator::Void
+                    );
+                }
+                AstKind::UpdateExpression(_) => {
+                    // `for (let window = 0; window < 1; window++)`
+                    return true;
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    // Assigning to a local variable (`const d = window.safe`, `const a2 = a1`, `const g = <any>d`):
+                    // Allowed here ONLY because Pass 2 propagated taint to the bound symbol, so ALL uses of `d`/`g`
+                    // are themselves checked by this very function!
+                    // Reject if the declarator is `export const ...`!
+                    if vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(cur).span())
+                    {
+                        for anc_k in self.nodes.ancestor_kinds(p) {
+                            match anc_k {
+                                AstKind::ExportDeclaration(_)
+                                | AstKind::ExportNamedDeclaration(_)
+                                | AstKind::ExportDefaultDeclaration(_) => return false,
+                                AstKind::Function(_)
+                                | AstKind::ArrowFunctionExpression(_)
+                                | AstKind::BlockStatement(_) => break,
+                                _ => {}
+                            }
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                AstKind::AssignmentExpression(a) => {
+                    // Standalone `total += window.end - window.start` is handled at `BinaryExpression` above.
+                    // Non-standalone assignment `(d ||= null)`, `(d &&= d)`, `(d = d)` in value position -> REJECT!
+                    if !matches!(self.nodes.parent_kind(p), AstKind::ExpressionStatement(_)) {
+                        return false;
+                    }
+                    if expr_span(&a.right) == self.nodes.kind(cur).span()
+                        && let AssignmentTarget::AssignmentTargetIdentifier(lhs) = &a.left
+                        && self
+                            .ref_symbol(lhs)
+                            .is_some_and(|s| self.tainted_dom_symbols.contains(&s))
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                AstKind::CallExpression(call) => {
+                    // Direct call `d()` or `d<any>()` -> forbidden!
+                    if expr_span(&call.callee) == self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    // Passing tainted `d` as an argument:
+                    // ONLY allowed to unshadowed global scalar builtins (`Math.*`, `Number`, `String`, `Boolean`)
+                    // OR standalone trusted `expect(d).<matcher>(...)`!
+                    if self.call_returns_guaranteed_scalar(call) {
+                        return true;
+                    }
+                    if self.is_trusted_expect_call_with_arg(p, call, cur) {
+                        return true;
+                    }
+                    return false;
+                }
+                AstKind::IfStatement(_)
+                | AstKind::WhileStatement(_)
+                | AstKind::DoWhileStatement(_) => {
+                    return true;
+                }
+                AstKind::LogicalExpression(_) => {
+                    // Allowed only if consumed as a boolean test (e.g. `if (d && ...)` or `s.start >= ... && ...`),
+                    // NOT `const x = d !== null && g` (which is already handled via BinaryExpression/taint propagation,
+                    // or if bare `d && g`, reject unless in boolean condition!).
+                    return self.ancestor_is_boolean_condition(p);
+                }
+                AstKind::ConditionalExpression(c) => {
+                    if expr_span(&c.test) == self.nodes.kind(cur).span() {
+                        return self.expr_is_pure_scalar_result(&c.consequent)
+                            && self.expr_is_pure_scalar_result(&c.alternate);
+                    }
+                    return false;
+                }
+                _ => {
+                    // Blocks: `return d`, `return window.safe`, `return <any>d`, `return () => d`,
+                    // `sink\`${d}\``, `class Box { value = d }`, `(x = d) => x`, `{ x: d }`, `[d]`, etc.!
+                    let _ = saw_ts_cast;
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn ancestor_consumes_as_pure_scalar(&self, node_id: NodeId) -> bool {
+        let p = self.nodes.parent_id(node_id);
+        match self.nodes.kind(p) {
+            AstKind::BinaryExpression(_) => true,
+            AstKind::UnaryExpression(u) => matches!(
+                u.operator,
+                UnaryOperator::UnaryPlus
+                    | UnaryOperator::UnaryNegation
+                    | UnaryOperator::LogicalNot
+                    | UnaryOperator::BitwiseNot
+                    | UnaryOperator::Typeof
+            ),
+            AstKind::CallExpression(call) => {
+                expr_span(&call.callee) != self.nodes.kind(node_id).span()
+                    && self.call_returns_guaranteed_scalar(call)
+            }
+            _ => false,
+        }
+    }
+
+    fn ancestor_is_boolean_condition(&self, node_id: NodeId) -> bool {
+        let mut cur = node_id;
+        loop {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_) | AstKind::LogicalExpression(_) => cur = p,
+                AstKind::IfStatement(_)
+                | AstKind::WhileStatement(_)
+                | AstKind::DoWhileStatement(_) => {
+                    return true;
+                }
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-file checks: stubbed globals & global spies
+    // -----------------------------------------------------------------------
+    fn violates_stubbed_global(&self, stub_name: &str, is_candidate: bool) -> bool {
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            match node.kind() {
+                // `globalThis['<stub>']` / `window?.['<stub>']`
+                AstKind::ComputedMemberExpression(m) => {
+                    if self.is_unresolved_global_object(&m.object)
+                        && let Some((k, _)) = static_string_literal(&m.expression, self.source)
+                        && k == stub_name
+                    {
+                        return true;
+                    }
+                }
+                // `globalThis.<stub>` / `window.<stub>`
+                AstKind::StaticMemberExpression(m) if m.property.name.as_str() == stub_name => {
+                    if self.is_unresolved_global_object(&m.object)
+                        && !self.stubbed_global_expr_use_is_safe(node_id, is_candidate)
+                    {
+                        return true;
+                    }
+                }
+                // Unresolved bare `<stub>` reference (skip locally shadowed variables of same name!)
+                AstKind::IdentifierReference(id)
+                    if id.name.as_str() == stub_name
+                        && self.ref_symbol(id).is_none()
+                        && !self.stubbed_global_expr_use_is_safe(node_id, is_candidate) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// For a stubbed global `<name>` (or `globalThis.<name>`):
+    /// - ONLY allowed: `typeof <name>`, direct call `<name>(...)` without dangerous continuation
+    ///   (and in non-candidates, or in candidates without mock mutation!), or standalone trusted `expect(<name>).<matcher>(...)`.
+    /// - Rejects: `const box = globalThis.box`, `safeText.split('')`, `fetch.mockReturnValue(...)`,
+    ///   `const g = fetch.getMockName()`, `fn(fetch)`, etc.!
+    fn stubbed_global_expr_use_is_safe(&self, expr_node_id: NodeId, _is_candidate: bool) -> bool {
+        let mut cur = expr_node_id;
+        loop {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ChainExpression(_) => cur = p,
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => return true,
+                AstKind::CallExpression(call) => {
+                    // Direct call `<name>(...)` (e.g. `fetch(url)`)
+                    if expr_span(&call.callee) == self.nodes.kind(cur).span() {
+                        return !self.vi_chain_has_dangerous_continuation(p, false);
+                    }
+                    // Trusted `expect(<name>).<matcher>(...)`
+                    return self.is_trusted_expect_call_with_arg(p, call, cur);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn leaks_global_spy(&self, prop_name: &str) -> bool {
+        for (node_id, node) in self.nodes.iter_enumerated() {
+            if self.is_in_erased_ts_context(node_id) {
+                continue;
+            }
+            match node.kind() {
+                AstKind::ComputedMemberExpression(m) => {
+                    if self.is_unresolved_global_object(&m.object)
+                        && let Some((k, _)) = static_string_literal(&m.expression, self.source)
+                        && k == prop_name
+                    {
+                        return true;
+                    }
+                }
+                AstKind::StaticMemberExpression(m) if m.property.name.as_str() == prop_name => {
+                    if self.is_unresolved_global_object(&m.object)
+                        && !self.global_spy_expr_use_is_safe(node_id)
+                    {
+                        return true;
+                    }
+                }
+                AstKind::IdentifierReference(id)
+                    if id.name.as_str() == prop_name
+                        && self.ref_symbol(id).is_none()
+                        && !self.global_spy_expr_use_is_safe(node_id) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Permits ONLY `typeof <prop>`, direct calls `<prop>(...)` / `window.<prop>(...)` without
+    /// dangerous continuations, and standalone trusted `expect(<prop>).<matcher>(...)`.
+    /// Rejects `const { mock: m } = structuredClone`, `setTimeout.mock.contexts[0]`,
+    /// `const e = expect(structuredClone)`, `vi.mocked(setTimeout).mockReturnThis()`, etc.!
+    fn global_spy_expr_use_is_safe(&self, expr_node_id: NodeId) -> bool {
+        let mut cur = expr_node_id;
+        loop {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ChainExpression(_) => cur = p,
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => return true,
+                AstKind::CallExpression(call) => {
+                    if expr_span(&call.callee) == self.nodes.kind(cur).span() {
+                        return !self.vi_chain_has_dangerous_continuation(p, false);
+                    }
+                    // Allow `vi.mocked(<prop>)` ONLY when already validated by Pass 3 (which blocks `mockReturnThis`)!
+                    if self.validated_vi_call_nodes.contains(&p) {
+                        return true;
+                    }
+                    return self.is_trusted_expect_call_with_arg(p, call, cur);
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+fn is_dangerous_destructure_key(key: &str) -> bool {
+    matches!(
+        key,
+        "constructor"
+            | "__proto__"
+            | "prototype"
+            | "defaultView"
+            | "contentWindow"
+            | "ownerDocument"
+            | "opener"
+            | "frameElement"
+            | "captureStackTrace"
+            | "valueOf"
+            | "getBuiltinModule"
+            | "getPrototypeOf"
+            | "setPrototypeOf"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
+    )
+}
+
+fn static_property_key_name(key: &PropertyKey<'_>, source: &str) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
+        PropertyKey::StringLiteral(s) => Some(s.value.as_str()?.to_string()),
+        PropertyKey::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
+            let q = &t.quasis[0];
+            Some(
+                q.value
+                    .cooked
+                    .as_ref()
+                    .and_then(|c| c.as_str())
+                    .unwrap_or_else(|| q.value.raw.as_str())
+                    .to_string(),
+            )
+        }
+        other => other
+            .as_expression()
+            .and_then(|e| static_string_literal(e, source))
+            .map(|(s, _)| s),
+    }
+}
+
+fn expr_is_string_concat_or_interp(expr: &Expression<'_>) -> bool {
+    match unwrap_ts_and_parens(expr) {
+        Expression::BinaryExpression(b) if b.operator == oxc_ast::ast::BinaryOperator::Addition => {
+            true
+        }
+        Expression::TemplateLiteral(t) if !t.expressions.is_empty() => true,
+        _ => false,
+    }
+}
+
+fn param_has_default_or_computed(param: &FormalParameter<'_>) -> bool {
+    param.initializer.is_some() || pattern_has_default_or_computed(&param.pattern)
+}
+
+fn pattern_has_default_or_computed(pat: &BindingPattern<'_>) -> bool {
+    match pat {
+        BindingPattern::AssignmentPattern(_) => true,
+        BindingPattern::ObjectPattern(obj) => obj
+            .properties
+            .iter()
+            .any(|p| p.computed || pattern_has_default_or_computed(&p.value)),
+        BindingPattern::ArrayPattern(arr) => arr
+            .elements
+            .iter()
+            .flatten()
+            .any(pattern_has_default_or_computed),
+        BindingPattern::BindingIdentifier(_) => false,
+    }
+}
+
+fn collect_binding_symbols(pat: &BindingPattern<'_>, f: &mut impl FnMut(SymbolId, &str)) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            f(id.symbol_id(), id.name.as_str());
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for p in &obj.properties {
+                collect_binding_symbols(&p.value, f);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_symbols(&rest.argument, f);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for el in arr.elements.iter().flatten() {
+                collect_binding_symbols(el, f);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_symbols(&rest.argument, f);
+            }
+        }
+        BindingPattern::AssignmentPattern(ap) => {
+            collect_binding_symbols(&ap.left, f);
+        }
+    }
+}
+
+fn visit_assignment_target_idents<'a>(
+    target: &AssignmentTarget<'a>,
+    f: &mut impl FnMut(&oxc_ast::ast::IdentifierReference<'a>),
+) {
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => f(id),
+        AssignmentTarget::ObjectAssignmentTarget(obj) => {
+            for prop in &obj.properties {
+                match prop {
+                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
+                        p,
+                    ) => f(&p.binding),
+                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                        visit_maybe_default_target(&p.binding, f);
+                    }
+                }
+            }
+            if let Some(rest) = &obj.rest {
+                visit_assignment_target_idents(&rest.target, f);
+            }
+        }
+        AssignmentTarget::ArrayAssignmentTarget(arr) => {
+            for el in arr.elements.iter().flatten() {
+                visit_maybe_default_target(el, f);
+            }
+            if let Some(rest) = &arr.rest {
+                visit_assignment_target_idents(&rest.target, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_maybe_default_target<'a>(
+    target: &oxc_ast::ast::AssignmentTargetMaybeDefault<'a>,
+    f: &mut impl FnMut(&oxc_ast::ast::IdentifierReference<'a>),
+) {
+    match target {
+        oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+            visit_assignment_target_idents(&d.binding, f);
+        }
+        other => {
+            if let Some(at) = other.as_assignment_target() {
+                visit_assignment_target_idents(at, f);
+            }
+        }
+    }
+}
