@@ -1233,6 +1233,9 @@ fn is_dangerous_global_chain_member(name: &str) -> bool {
             | "chai"
             | "vi"
             | "process"
+            | "mockReturnThis"
+            | "mockImplementation"
+            | "mockImplementationOnce"
     )
 }
 
@@ -1606,6 +1609,341 @@ fn vi_mocked_expect_wrapper_is_safe(
     vi_call_result_is_unescaped_statement(tokens, stmt_root, cur + 2)
 }
 
+fn stub_global_value_slice_has_forbidden_tokens(slice: &[JsTok]) -> bool {
+    for (idx, t) in slice.iter().enumerate() {
+        match t {
+            JsTok::EscapedIdent | JsTok::EscapedStr => return true,
+            JsTok::Ident(s) => {
+                // Allow `vi.fn(...)` inside a stub value, while rejecting all other `vi` accesses.
+                if s == "vi"
+                    && tok_is_punct(slice.get(idx + 1), '.')
+                    && tok_is_ident(slice.get(idx + 2), "fn")
+                    && tok_is_punct(slice.get(idx + 3), '(')
+                {
+                    continue;
+                }
+                if is_protected_js_global_stub_target(s)
+                    || matches!(
+                        s.as_str(),
+                        "this"
+                            | "function"
+                            | "arguments"
+                            | "new"
+                            | "class"
+                            | "Function"
+                            | "Object"
+                            | "Reflect"
+                            | "require"
+                            | "import"
+                            | "defaultView"
+                            | "contentWindow"
+                            | "ownerDocument"
+                            | "opener"
+                            | "valueOf"
+                            | "constructor"
+                            | "__proto__"
+                            | "mockReturnThis"
+                            | "mockImplementation"
+                            | "mockImplementationOnce"
+                    )
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stub_global_tokens_forbid_unsafe_mock_mutation(tokens: &[JsTok]) -> bool {
+    for (idx, t) in tokens.iter().enumerate() {
+        if let JsTok::Ident(s) = t {
+            if s == "mockReturnThis" {
+                return false;
+            }
+            if matches!(s.as_str(), "mockImplementation" | "mockImplementationOnce") {
+                if !tok_is_punct(tokens.get(idx + 1), '(') {
+                    return false;
+                }
+                let Some(close_p) = find_matching_paren(tokens, idx + 1) else {
+                    return false;
+                };
+                if !stub_global_inline_value_is_safe(tokens, idx + 2, close_p, false) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Checks whether `tokens[start..end]` is a safe inline primitive, arrow function, or `vi.fn(...)`
+/// expression that cannot dynamically bind `this` to `globalThis` when installed via `vi.stubGlobal`.
+fn stub_global_inline_value_is_safe(
+    tokens: &[JsTok],
+    start: usize,
+    end: usize,
+    allow_object_literal: bool,
+) -> bool {
+    if start >= end || end > tokens.len() {
+        return false;
+    }
+    let slice = &tokens[start..end];
+    if stub_global_value_slice_has_forbidden_tokens(slice) {
+        return false;
+    }
+    // Form 1: Primitive literal (`"..."`, number, `-num`, `true`, `false`, `null`, `undefined`).
+    if slice.len() == 1 {
+        return match &slice[0] {
+            JsTok::Str(_) | JsTok::Num => true,
+            JsTok::Ident(s) => matches!(s.as_str(), "true" | "false" | "null" | "undefined"),
+            _ => false,
+        };
+    }
+    if slice.len() == 2 && matches!((&slice[0], &slice[1]), (JsTok::Punct('-'), JsTok::Num)) {
+        return true;
+    }
+    // Form 2: Inline arrow function (`[async] (...) => ...` or `[async] x => ...`).
+    let arrow_base = if tok_is_ident(tokens.get(start), "async") {
+        start + 1
+    } else {
+        start
+    };
+    if arrow_base < end {
+        if tok_is_punct(tokens.get(arrow_base), '(')
+            && let Some(close_p) = find_matching_paren(tokens, arrow_base)
+            && close_p < end
+        {
+            // Skip optional TypeScript return type annotation before `=>`.
+            let mut arrow_pos = close_p + 1;
+            if tok_is_punct(tokens.get(arrow_pos), ':') {
+                while arrow_pos + 1 < end {
+                    if tok_is_punct(tokens.get(arrow_pos), '=')
+                        && tok_is_punct(tokens.get(arrow_pos + 1), '>')
+                    {
+                        break;
+                    }
+                    arrow_pos += 1;
+                }
+            }
+            if arrow_pos + 1 < end
+                && tok_is_punct(tokens.get(arrow_pos), '=')
+                && tok_is_punct(tokens.get(arrow_pos + 1), '>')
+            {
+                return true;
+            }
+        } else if matches!(tokens.get(arrow_base), Some(JsTok::Ident(_)))
+            && arrow_base + 2 < end
+            && tok_is_punct(tokens.get(arrow_base + 1), '=')
+            && tok_is_punct(tokens.get(arrow_base + 2), '>')
+        {
+            return true;
+        }
+    }
+    // Form 3: Inline `vi.fn([arrowFn])[.mockResolvedValue(...)|.mockReturnValue(...)|...]`.
+    if tok_is_ident(tokens.get(start), "vi")
+        && tok_is_punct(tokens.get(start + 1), '.')
+        && tok_is_ident(tokens.get(start + 2), "fn")
+        && tok_is_punct(tokens.get(start + 3), '(')
+        && let Some(fn_close) = find_matching_paren(tokens, start + 3)
+        && fn_close < end
+    {
+        if !stub_global_tokens_forbid_unsafe_mock_mutation(tokens) {
+            return false;
+        }
+        // Optional argument to `vi.fn(...)` MUST be empty or a safe inline arrow function.
+        if fn_close > start + 4
+            && !stub_global_inline_value_is_safe(tokens, start + 4, fn_close, false)
+        {
+            return false;
+        }
+        let mut cur = fn_close + 1;
+        while cur < end {
+            if tok_is_punct(tokens.get(cur), '.')
+                && let Some(JsTok::Ident(m)) = tokens.get(cur + 1)
+                && matches!(
+                    m.as_str(),
+                    "mockResolvedValue"
+                        | "mockRejectedValue"
+                        | "mockReturnValue"
+                        | "mockResolvedValueOnce"
+                        | "mockRejectedValueOnce"
+                        | "mockReturnValueOnce"
+                        | "mockName"
+                )
+                && tok_is_punct(tokens.get(cur + 2), '(')
+                && let Some(m_close) = find_matching_paren(tokens, cur + 2)
+                && m_close < end
+            {
+                cur = m_close + 1;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+    // Form 4: Inline plain object literal `{ key: <Form 1 | Form 2 | Form 3>, ... }`
+    // (rejects method shorthand `{ getG() {} }`, getters/setters, computed keys, and spread).
+    if allow_object_literal
+        && tok_is_punct(tokens.get(start), '{')
+        && tok_is_punct(tokens.get(end - 1), '}')
+    {
+        let mut cur = start + 1;
+        let inner_end = end - 1;
+        while cur < inner_end {
+            let valid_key = matches!(tokens.get(cur), Some(JsTok::Ident(_)) | Some(JsTok::Str(_)));
+            if !valid_key || !tok_is_punct(tokens.get(cur + 1), ':') {
+                return false;
+            }
+            let val_s = cur + 2;
+            let mut val_e = val_s;
+            let mut p_depth = 0usize;
+            let mut b_depth = 0usize;
+            let mut k_depth = 0usize;
+            while val_e < inner_end {
+                match &tokens[val_e] {
+                    JsTok::Punct('(') => p_depth += 1,
+                    JsTok::Punct(')') => p_depth = p_depth.saturating_sub(1),
+                    JsTok::Punct('{') => b_depth += 1,
+                    JsTok::Punct('}') => b_depth = b_depth.saturating_sub(1),
+                    JsTok::Punct('[') => k_depth += 1,
+                    JsTok::Punct(']') => k_depth = k_depth.saturating_sub(1),
+                    JsTok::Punct(',') if p_depth == 0 && b_depth == 0 && k_depth == 0 => break,
+                    _ => {}
+                }
+                val_e += 1;
+            }
+            if !stub_global_inline_value_is_safe(tokens, val_s, val_e, false) {
+                return false;
+            }
+            cur = if val_e < inner_end && tok_is_punct(tokens.get(val_e), ',') {
+                val_e + 1
+            } else {
+                val_e
+            };
+        }
+        return true;
+    }
+    false
+}
+
+/// Validates the 2nd argument of `vi.stubGlobal('<safe-name>', <value>)`:
+/// accepts ONLY inline primitives, inline arrow functions (no `this`/`function`),
+/// inline `vi.fn(...)` with safe data matchers, inline plain object literals of those,
+/// or a single same-file `const <id> = <inline primitive | arrow | vi.fn(...)>` binding.
+fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usize) -> bool {
+    if val_start >= val_end || val_end > tokens.len() {
+        return false;
+    }
+    if stub_global_inline_value_is_safe(tokens, val_start, val_end, true) {
+        return true;
+    }
+    // Form 5: Single same-file `const <var_name> = <Form 1 | Form 2 | Form 3>` declaration.
+    if val_end == val_start + 1
+        && let Some(JsTok::Ident(var_name)) = tokens.get(val_start)
+        && !is_protected_js_global_stub_target(var_name)
+    {
+        let mut decl_inits: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if tok_is_ident(tokens.get(i), var_name)
+                && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+                && !is_obj_or_type_property_key(tokens, i)
+            {
+                if i > 0 && tok_is_ident(tokens.get(i - 1), "const") {
+                    // Locate `=` (skipping optional TS type annotation `const x: Type = ...`).
+                    let mut eq_idx = i + 1;
+                    while eq_idx < tokens.len()
+                        && !tok_is_punct(tokens.get(eq_idx), '=')
+                        && !tok_is_punct(tokens.get(eq_idx), ';')
+                    {
+                        eq_idx += 1;
+                    }
+                    if !tok_is_punct(tokens.get(eq_idx), '=')
+                        || tok_is_punct(tokens.get(eq_idx + 1), '=')
+                        || tok_is_punct(tokens.get(eq_idx + 1), '>')
+                    {
+                        return false;
+                    }
+                    let init_start = eq_idx + 1;
+                    let init_end = if tok_is_ident(tokens.get(init_start), "vi")
+                        && tok_is_punct(tokens.get(init_start + 1), '.')
+                        && tok_is_ident(tokens.get(init_start + 2), "fn")
+                        && tok_is_punct(tokens.get(init_start + 3), '(')
+                        && let Some(fn_close) = find_matching_paren(tokens, init_start + 3)
+                    {
+                        let mut cur = fn_close + 1;
+                        while tok_is_punct(tokens.get(cur), '.')
+                            && matches!(tokens.get(cur + 1), Some(JsTok::Ident(_)))
+                            && tok_is_punct(tokens.get(cur + 2), '(')
+                            && let Some(m_close) = find_matching_paren(tokens, cur + 2)
+                        {
+                            cur = m_close + 1;
+                        }
+                        cur
+                    } else {
+                        let mut cur = init_start;
+                        let mut p_depth = 0usize;
+                        let mut b_depth = 0usize;
+                        let mut k_depth = 0usize;
+                        while cur < tokens.len() {
+                            match &tokens[cur] {
+                                JsTok::Punct('(') => p_depth += 1,
+                                JsTok::Punct(')') => {
+                                    if p_depth == 0 {
+                                        break;
+                                    }
+                                    p_depth -= 1;
+                                }
+                                JsTok::Punct('{') => b_depth += 1,
+                                JsTok::Punct('}') => {
+                                    if b_depth == 0 {
+                                        break;
+                                    }
+                                    b_depth -= 1;
+                                }
+                                JsTok::Punct('[') => k_depth += 1,
+                                JsTok::Punct(']') => {
+                                    if k_depth == 0 {
+                                        break;
+                                    }
+                                    k_depth -= 1;
+                                }
+                                JsTok::Punct(';' | ',')
+                                    if p_depth == 0 && b_depth == 0 && k_depth == 0 =>
+                                {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                            cur += 1;
+                        }
+                        cur
+                    };
+                    decl_inits.push((init_start, init_end));
+                } else if (i > 0
+                    && matches!(
+                        tokens.get(i - 1),
+                        Some(JsTok::Ident(kw))
+                            if matches!(kw.as_str(), "let" | "var" | "function" | "class" | "import")
+                    ))
+                    || is_js_assignment_op_at(tokens, i + 1)
+                    || tok_is_punct(tokens.get(i + 1), '[')
+                {
+                    return false;
+                }
+            }
+            i += 1;
+        }
+        if decl_inits.len() == 1 {
+            let (init_s, init_e) = decl_inits[0];
+            return stub_global_inline_value_is_safe(tokens, init_s, init_e, false);
+        }
+    }
+    false
+}
+
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
 /// `unmock`, `doUnmock`, `spyOn`) so ordinary workspace mocks such as `vi.stubGlobal('fetch', ...)`,
 /// `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, and `vi.spyOn(window, 'matchMedia')`
@@ -1630,11 +1968,16 @@ fn is_safe_vi_helper_call(
             {
                 return None;
             }
+            let close_p = find_matching_paren(tokens, paren_idx)?;
             match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
-                (Some(JsTok::Str(name)), Some(JsTok::Punct(',' | ')')))
+                (Some(JsTok::Str(name)), Some(JsTok::Punct(',')))
                     if !is_protected_js_global_stub_target(name) =>
                 {
-                    Some(None)
+                    let mut val_end = close_p;
+                    if val_end > paren_idx + 3 && tok_is_punct(tokens.get(val_end - 1), ',') {
+                        val_end -= 1;
+                    }
+                    vi_stub_global_value_is_safe(tokens, paren_idx + 3, val_end).then_some(None)
                 }
                 _ => None,
             }
@@ -3775,6 +4118,11 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         //    defeats `globalThis['ex'+'pect'] = ...`, `Error['capture'+'StackTrace']`,
         //    `Reflect.get(Error, ...)`, `const g = globalThis; g[...] = ...`, `const E = Error; E[...]`.
         if tok_is_ident(tokens.get(i), "Reflect") {
+            return true;
+        }
+        // Candidate tests MUST NOT mutate globals via `vi.stubGlobal(...)` (allowed only for
+        // value-validated workspace helpers in `source_patches_global_js_assertion_api`).
+        if tok_is_ident(tokens.get(i), "stubGlobal") && tok_is_punct(tokens.get(i + 1), '(') {
             return true;
         }
         if tok_is_global_object(tokens.get(i))
@@ -6549,6 +6897,30 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst g = vi.fn().constructor('return this')();\n"
+        ));
+        // `vi.stubGlobal` MUST validate installed value provenance (blocking `function(){return this}`,
+        // `vi.fn().mockReturnThis()`, `mockImplementation`, and imported/unknown functions), AND
+        // candidates (`source_shadows_js_assertion_api`) MUST reject `vi.stubGlobal` altogether!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('getG', function() { return this; });\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('getG', function() { return this; });\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('fetch', () => ({ ok: true }));\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('getG', vi.fn().mockReturnThis());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nimport { leak } from './other';\nvi.stubGlobal('getG', leak);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nimport { leak } from './other';\nconst f = vi.fn();\nf.mockImplementation(leak);\nvi.stubGlobal('fetch', f);\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst mockFetch = vi.fn().mockResolvedValue({ ok: true });\nvi.stubGlobal('fetch', mockFetch);\nvi.stubGlobal('localStorage', { getItem: vi.fn(), setItem: vi.fn() });\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
