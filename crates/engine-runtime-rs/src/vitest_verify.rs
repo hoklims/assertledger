@@ -3980,6 +3980,66 @@ fn local_window_derived_aliases_are_unsafe(
                 )
                 .is_none()
             {
+                let builtin_is_unshadowed = |root_name: &str| -> bool {
+                    if root_name == "expect" {
+                        return expect_binding_is_trusted_in_file(tokens);
+                    }
+                    if tokens.iter().any(|t| {
+                        matches!(t, JsTok::Ident(s) if matches!(s.as_str(), "with" | "eval" | "Function"))
+                    }) {
+                        return false;
+                    }
+                    for (idx, tok) in tokens.iter().enumerate() {
+                        if tok_is_ident(Some(tok), "import")
+                            && !tok_is_punct(tokens.get(idx + 1), '(')
+                        {
+                            let mut j = idx + 1;
+                            while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                                if tok_is_ident(tokens.get(j), "from") {
+                                    break;
+                                }
+                                if tok_is_ident(tokens.get(j), root_name) {
+                                    return false;
+                                }
+                                j += 1;
+                            }
+                        }
+                        if let JsTok::Ident(s) = tok
+                            && s == root_name
+                            && !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
+                        {
+                            if (idx > 0
+                                && matches!(
+                                    tokens.get(idx - 1),
+                                    Some(JsTok::Ident(kw))
+                                        if matches!(
+                                            kw.as_str(),
+                                            "function"
+                                                | "class"
+                                                | "const"
+                                                | "let"
+                                                | "var"
+                                                | "import"
+                                                | "as"
+                                                | "catch"
+                                        )
+                                ))
+                                || token_index_is_in_shadowing_binding_context(tokens, idx)
+                                || is_js_assignment_op_at(tokens, idx + 1)
+                            {
+                                return false;
+                            }
+                            let (chain_end, has_member) = walk_js_member_chain_end(tokens, idx);
+                            if has_member
+                                && (is_js_assignment_op_at(tokens, chain_end)
+                                    || (idx > 0 && tok_is_ident(tokens.get(idx - 1), "delete")))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                };
                 let callee_is_pure_scalar = match tokens.get(op - 1) {
                     Some(JsTok::Ident(c))
                         if matches!(
@@ -3995,14 +4055,15 @@ fn local_window_derived_aliases_are_unsafe(
                                 | "expect"
                         ) && !tok_is_punct(tokens.get(op.saturating_sub(2)), '.') =>
                     {
-                        true
+                        builtin_is_unshadowed(c)
                     }
                     Some(JsTok::Ident(_))
                         if op >= 3
                             && tok_is_punct(tokens.get(op - 2), '.')
-                            && tok_is_ident(tokens.get(op - 3), "Math") =>
+                            && tok_is_ident(tokens.get(op - 3), "Math")
+                            && !tok_is_punct(tokens.get(op.saturating_sub(4)), '.') =>
                     {
-                        true
+                        builtin_is_unshadowed("Math")
                     }
                     _ => false,
                 };
@@ -4162,20 +4223,48 @@ fn helper_assertion_call_chain_is_non_mutating(
             ) {
                 return false;
             }
-            let hook_is_shadowed = tokens.windows(2).any(|w| {
-                matches!(
-                    (&w[0], &w[1]),
-                    (
-                        JsTok::Ident(kw),
-                        JsTok::Ident(name)
-                    ) if name == hook
-                        && matches!(kw.as_str(), "function" | "const" | "let" | "var" | "class")
-                )
+            let hook_is_shadowed = (0..tokens.len()).any(|idx| {
+                tok_is_ident(tokens.get(idx), hook)
+                    && !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
+                    && ((idx > 0
+                        && matches!(
+                            tokens.get(idx - 1),
+                            Some(JsTok::Ident(kw))
+                                if matches!(
+                                    kw.as_str(),
+                                    "function" | "const" | "let" | "var" | "class" | "catch"
+                                )
+                        ))
+                        || token_index_is_in_shadowing_binding_context(tokens, idx)
+                        || is_js_assignment_op_at(tokens, idx + 1))
+            });
+            let hook_imported_untrusted = (0..tokens.len()).any(|idx| {
+                if !tok_is_ident(tokens.get(idx), "import")
+                    || tok_is_punct(tokens.get(idx + 1), '(')
+                {
+                    return false;
+                }
+                let mut j = idx + 1;
+                let mut saw_hook = false;
+                while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                    if tok_is_ident(tokens.get(j), "from") {
+                        return saw_hook
+                            && !matches!(tokens.get(j + 1), Some(JsTok::Str(m)) if m == "vitest");
+                    }
+                    if tok_is_ident(tokens.get(j), hook) {
+                        saw_hook = true;
+                    }
+                    j += 1;
+                }
+                saw_hook
             });
             !hook_is_shadowed
+                && !hook_imported_untrusted
                 && vi_call_result_is_unescaped_statement(tokens, hook_idx, hook_open_p)
-                && find_matching_paren(tokens, paren_idx)
-                    .is_some_and(|close_p| tok_is_punct(tokens.get(close_p + 1), ')'))
+                && find_matching_paren(tokens, paren_idx).is_some_and(|close_p| {
+                    tok_is_punct(tokens.get(close_p + 1), ')')
+                        || tok_is_punct(tokens.get(close_p + 1), ',')
+                })
         };
         return props.len() == 1
             && ((ALLOWED_VI_SAFE_METHODS.contains(&props[0])
@@ -8966,6 +9055,18 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const v = globalThis.vi.clearAllMocks();\n"
+        ));
+        // Shadowed scalar callees (`function Number(g) {}`) MUST NOT accept tainted window aliases,
+        // while concise lifecycle hooks with optional timeout (`afterEach(() => vi.clearAllMocks(), 1000)`)
+        // MUST pass!
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any) { function Number(g: any) { return g; } const d = window.safe; Number(d); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any, Number: any) { const d = window.safe; Number(d); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
