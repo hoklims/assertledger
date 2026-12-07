@@ -1515,7 +1515,15 @@ fn global_chain_has_dangerous_continuation_inner(
     allow_local_mock_impl: bool,
     is_vi_fn: bool,
 ) -> bool {
-    let is_dangerous = |s: &str, prop_idx: usize| {
+    let is_dangerous = |s: &str, prop_idx: usize, prev_prop: Option<&str>| {
+        if s == "top"
+            && matches!(
+                prev_prop,
+                Some("getBoundingClientRect" | "getComputedStyle" | "style")
+            )
+        {
+            return false;
+        }
         if allow_local_mock_impl
             && matches!(
                 s,
@@ -1559,7 +1567,10 @@ fn global_chain_has_dangerous_continuation_inner(
         is_dangerous_global_chain_member(s)
     };
     let mut cur = start_idx + 1;
-    let mut last_prop: Option<&str> = None;
+    let mut last_prop: Option<&str> = match tokens.get(start_idx) {
+        Some(JsTok::Ident(s)) => Some(s.as_str()),
+        _ => None,
+    };
     while cur < tokens.len() {
         // Step over TypeScript non-null assertions (e.g. `window.document!.defaultView`).
         if tok_is_punct(tokens.get(cur), '!')
@@ -1574,7 +1585,7 @@ fn global_chain_has_dangerous_continuation_inner(
         if tok_is_punct(tokens.get(cur), '.') {
             match tokens.get(cur + 1) {
                 Some(JsTok::Ident(s)) => {
-                    if is_dangerous(s, cur + 1) {
+                    if is_dangerous(s, cur + 1, last_prop) {
                         return true;
                     }
                     last_prop = Some(s.as_str());
@@ -1587,7 +1598,7 @@ fn global_chain_has_dangerous_continuation_inner(
         if tok_is_punct(tokens.get(cur), '?') && tok_is_punct(tokens.get(cur + 1), '.') {
             match tokens.get(cur + 2) {
                 Some(JsTok::Ident(s)) => {
-                    if is_dangerous(s, cur + 2) {
+                    if is_dangerous(s, cur + 2, last_prop) {
                         return true;
                     }
                     last_prop = Some(s.as_str());
@@ -1605,7 +1616,7 @@ fn global_chain_has_dangerous_continuation_inner(
                     if let Some(JsTok::Str(s)) = tokens.get(cur + 3)
                         && tok_is_punct(tokens.get(cur + 4), ']')
                         && !is_protected_js_binding_name(s)
-                        && !is_dangerous(s, cur + 3)
+                        && !is_dangerous(s, cur + 3, last_prop)
                         && !matches!(s.as_str(), "document" | "mock")
                         && !is_js_assignment_op_at(tokens, cur + 5)
                     {
@@ -1624,7 +1635,7 @@ fn global_chain_has_dangerous_continuation_inner(
             if let Some(JsTok::Str(s)) = tokens.get(cur + 1)
                 && tok_is_punct(tokens.get(cur + 2), ']')
                 && !is_protected_js_binding_name(s)
-                && !is_dangerous(s, cur + 1)
+                && !is_dangerous(s, cur + 1, last_prop)
                 && !matches!(s.as_str(), "document" | "mock")
                 && !is_js_assignment_op_at(tokens, cur + 3)
             {
@@ -9435,6 +9446,14 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const type = obj['prototype'];\n"
+        ));
+        // Numeric DOMRect / CSSStyleDeclaration `.top` reads in global-rooted chains MUST pass,
+        // while `window.top` and `.top.constructor` remain rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "export const offset = window.document.documentElement.getBoundingClientRect().top;\nexport const cssTop = window.getComputedStyle(el).top;\nexport const bodyTop = window.document.body.style.top;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.document.documentElement.getBoundingClientRect().top.constructor.constructor('return this')();\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
