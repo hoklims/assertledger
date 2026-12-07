@@ -3083,13 +3083,20 @@ fn read_configured_cargo_build_target(
     }
     let mut dir = Some(start_dir);
     while let Some(cur) = dir {
-        for name in ["config.toml", "config"] {
-            let cfg_path = cur.join(".cargo").join(name);
-            if let Ok(text) = std::fs::read_to_string(&cfg_path)
-                && let Some(triple) = parse_cargo_config_build_target_toml(&text)
-            {
-                return Some(triple);
-            }
+        // Cargo prefers legacy extensionless `.cargo/config` over `.cargo/config.toml` when both
+        // exist in the same directory (and does not fall through to `config.toml` if `config` exists).
+        let legacy = cur.join(".cargo").join("config");
+        let cfg_path = if legacy.is_file() {
+            Some(legacy)
+        } else {
+            let toml = cur.join(".cargo").join("config.toml");
+            toml.is_file().then_some(toml)
+        };
+        if let Some(path) = cfg_path
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+        {
+            return Some(triple);
         }
         dir = cur.parent();
     }
@@ -3103,13 +3110,18 @@ fn read_configured_cargo_build_target(
                 .map(|h| std::path::PathBuf::from(h).join(".cargo"))
         });
     if let Some(home) = cargo_home {
-        for name in ["config.toml", "config"] {
-            let cfg_path = home.join(name);
-            if let Ok(text) = std::fs::read_to_string(&cfg_path)
-                && let Some(triple) = parse_cargo_config_build_target_toml(&text)
-            {
-                return Some(triple);
-            }
+        let legacy = home.join("config");
+        let cfg_path = if legacy.is_file() {
+            Some(legacy)
+        } else {
+            let toml = home.join("config.toml");
+            toml.is_file().then_some(toml)
+        };
+        if let Some(path) = cfg_path
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+        {
+            return Some(triple);
         }
     }
     None
@@ -6927,6 +6939,16 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 &dir,
             )
             .as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        // Legacy `.cargo/config` takes precedence over `.cargo/config.toml` when both exist!
+        std::fs::write(
+            dir.join(".cargo/config"),
+            "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env).as_deref(),
             Some("x86_64-unknown-linux-gnu")
         );
 
