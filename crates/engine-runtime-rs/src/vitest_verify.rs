@@ -4720,6 +4720,210 @@ fn tokens_forge_error_stack_or_metadata(tokens: &[JsTok], is_candidate: bool) ->
     false
 }
 
+/// Collects token indices belonging to erased TypeScript `type <Name> = ...` aliases and
+/// `interface <Name> { ... }` declarations so type-only indexed-access expressions such as
+/// `export type InstanceOf<C extends { prototype: unknown }> = C['prototype'];` are not
+/// misclassified as runtime computed property escapes, while preventing ASI spoofing into
+/// following runtime statements.
+fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
+    let mut erased = HashSet::new();
+    let is_stmt_boundary = |idx: usize| -> bool {
+        if idx == 0 {
+            return true;
+        }
+        match tokens.get(idx - 1) {
+            Some(JsTok::Punct(';' | '{' | '}')) => true,
+            Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "export" | "declare") => {
+                idx == 1
+                    || matches!(tokens.get(idx - 2), Some(JsTok::Punct(';' | '{' | '}')))
+                    || tok_is_ident(tokens.get(idx - 2), "export")
+            }
+            _ => false,
+        }
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        // 1. `interface <Name>[<...>][extends ...] { ... }`
+        if tok_is_ident(tokens.get(i), "interface")
+            && is_stmt_boundary(i)
+            && matches!(tokens.get(i + 1), Some(JsTok::Ident(_)))
+        {
+            let mut j = i + 2;
+            let mut angle = 0usize;
+            while j < tokens.len() {
+                match &tokens[j] {
+                    JsTok::Punct('<') => angle += 1,
+                    JsTok::Punct('>') => angle = angle.saturating_sub(1),
+                    JsTok::Punct('{') if angle == 0 => {
+                        let mut bdepth = 1usize;
+                        let mut k = j + 1;
+                        while k < tokens.len() && bdepth > 0 {
+                            match &tokens[k] {
+                                JsTok::Punct('{') => bdepth += 1,
+                                JsTok::Punct('}') => bdepth -= 1,
+                                _ => {}
+                            }
+                            k += 1;
+                        }
+                        if bdepth == 0 {
+                            for idx in j..k {
+                                erased.insert(idx);
+                            }
+                            i = k;
+                            break;
+                        }
+                        break;
+                    }
+                    JsTok::Punct(';') if angle == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if i > j {
+                continue;
+            }
+        }
+        // 2. `type <Name>[<...>] = <TypeExpr>;`
+        if tok_is_ident(tokens.get(i), "type")
+            && is_stmt_boundary(i)
+            && matches!(tokens.get(i + 1), Some(JsTok::Ident(_)))
+        {
+            let mut j = i + 2;
+            if tok_is_punct(tokens.get(j), '<') {
+                let mut depth = 1usize;
+                j += 1;
+                while j < tokens.len() && depth > 0 {
+                    match &tokens[j] {
+                        JsTok::Punct('<') => depth += 1,
+                        JsTok::Punct('>')
+                            if !tok_is_punct(tokens.get(j.saturating_sub(1)), '=') =>
+                        {
+                            depth -= 1;
+                        }
+                        JsTok::Punct(';') => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth != 0 {
+                    i += 1;
+                    continue;
+                }
+            }
+            if tok_is_punct(tokens.get(j), '=')
+                && !tok_is_punct(tokens.get(j + 1), '=')
+                && !tok_is_punct(tokens.get(j + 1), '>')
+            {
+                let rhs_start = j + 1;
+                let mut k = rhs_start;
+                let mut b_depth = 0usize;
+                let mut p_depth = 0usize;
+                let mut k_depth = 0usize;
+                let mut a_depth = 0usize;
+                while k < tokens.len() {
+                    let at_top = b_depth == 0 && p_depth == 0 && k_depth == 0 && a_depth == 0;
+                    match &tokens[k] {
+                        JsTok::Punct('{') => b_depth += 1,
+                        JsTok::Punct('}') => {
+                            if b_depth == 0 {
+                                break;
+                            }
+                            b_depth -= 1;
+                        }
+                        JsTok::Punct('(') => p_depth += 1,
+                        JsTok::Punct(')') => {
+                            if p_depth == 0 {
+                                break;
+                            }
+                            p_depth -= 1;
+                        }
+                        JsTok::Punct('[') => k_depth += 1,
+                        JsTok::Punct(']') => {
+                            if k_depth == 0 {
+                                break;
+                            }
+                            k_depth -= 1;
+                        }
+                        JsTok::Punct('<') => a_depth += 1,
+                        JsTok::Punct('>')
+                            if !tok_is_punct(tokens.get(k.saturating_sub(1)), '=') =>
+                        {
+                            a_depth = a_depth.saturating_sub(1);
+                        }
+                        JsTok::Punct(';') if at_top => break,
+                        // Stop at ASI statement starters so a semicolon-less `type T = Foo\nconst g = ...`
+                        // can never absorb a following runtime statement.
+                        JsTok::Ident(kw)
+                            if at_top
+                                && matches!(
+                                    kw.as_str(),
+                                    "const"
+                                        | "let"
+                                        | "var"
+                                        | "function"
+                                        | "class"
+                                        | "import"
+                                        | "export"
+                                        | "return"
+                                        | "if"
+                                        | "for"
+                                        | "while"
+                                        | "try"
+                                        | "throw"
+                                        | "type"
+                                        | "interface"
+                                        | "declare"
+                                ) =>
+                        {
+                            break;
+                        }
+                        // Two adjacent non-keyword identifiers at top level (`type T = number\ng[...]`)
+                        // indicate an ASI statement boundary (excluding TS type operators `extends`/`is`/`infer`/`as`/`in`/`keyof`/`typeof`/`readonly`).
+                        JsTok::Ident(cur_id)
+                            if at_top
+                                && k > rhs_start
+                                && !matches!(
+                                    cur_id.as_str(),
+                                    "extends" | "is" | "infer" | "as" | "in"
+                                )
+                                && matches!(
+                                    tokens.get(k - 1),
+                                    Some(JsTok::Ident(prev))
+                                        if !matches!(
+                                            prev.as_str(),
+                                            "extends"
+                                                | "is"
+                                                | "infer"
+                                                | "as"
+                                                | "in"
+                                                | "keyof"
+                                                | "typeof"
+                                                | "readonly"
+                                                | "new"
+                                                | "abstract"
+                                                | "unique"
+                                                | "asserts"
+                                        )
+                                ) =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                for idx in rhs_start..k {
+                    erased.insert(idx);
+                }
+                i = k;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    erased
+}
+
 /// Checks whether a workspace JS/TS file mutates or patches `globalThis`/`global`/`window`
 /// `.expect`/`.assert`/`.chai`, re-exports a trusted assertion module (`node:assert`, `chai`,
 /// `vitest`, `@vitest/expect`), dynamically imports an assertion module, or lets an imported
@@ -4738,6 +4942,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let mut tracked_require_indices: HashSet<usize> = HashSet::new();
     let mut safe_spy_target_indices: HashSet<usize> = HashSet::new();
     let local_window_decl_indices = collect_local_window_self_decl_indices(&tokens);
+    let ts_erased_type_indices = collect_ts_erased_type_indices(&tokens);
     if !local_window_decl_indices.is_empty()
         && local_window_derived_aliases_are_unsafe(&tokens, &local_window_decl_indices)
     {
@@ -4998,20 +5203,26 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     return true;
                 }
             }
+            let is_erased_ts_indexed_type = ts_erased_type_indices.contains(&i)
+                && inner_slice.len() == 1
+                && matches!(inner_slice.first(), Some(JsTok::Str(_)))
+                && !tok_is_punct(tokens.get(close_b), '(')
+                && !is_js_assignment_op_at(&tokens, close_b);
             for (k, tok) in inner_slice.iter().enumerate() {
                 match tok {
                     JsTok::EscapedStr | JsTok::EscapedIdent => return true,
                     JsTok::Str(s)
-                        if matches!(
-                            s.as_str(),
-                            "constructor"
-                                | "__proto__"
-                                | "prototype"
-                                | "defaultView"
-                                | "contentWindow"
-                                | "__defineGetter__"
-                                | "__defineSetter__"
-                        ) =>
+                        if !is_erased_ts_indexed_type
+                            && matches!(
+                                s.as_str(),
+                                "constructor"
+                                    | "__proto__"
+                                    | "prototype"
+                                    | "defaultView"
+                                    | "contentWindow"
+                                    | "__defineGetter__"
+                                    | "__defineSetter__"
+                            ) =>
                     {
                         return true;
                     }
@@ -9213,6 +9424,17 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "if (ready) ['a' + 'b'].forEach(log);\nwhile (more) ['c' + 'd'].forEach(log);\n"
+        ));
+        // Erased TypeScript indexed-access types (`export type InstanceOf<C> = C['prototype'];`)
+        // MUST pass, while ASI-separated runtime bracket escapes after a type alias remain rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "export type InstanceOf<C extends { prototype: unknown }> = C['prototype'];\nexport interface ProtoBox<T> { proto: T['prototype']; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "type T = number\ng['constructor']('return this')()\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const type = obj['prototype'];\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
