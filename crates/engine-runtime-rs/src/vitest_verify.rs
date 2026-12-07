@@ -2031,8 +2031,11 @@ fn vi_mock_config_method_is_safe(tokens: &[JsTok], method: &str, paren_idx: usiz
             close_p == paren_idx + 1
                 || stub_global_const_expr_is_safe(tokens, paren_idx + 1, close_p, 0)
         }
-        "mockClear" | "mockReset" | "mockRestore" | "mockName" => {
-            !stub_global_value_slice_has_forbidden_tokens(&tokens[paren_idx + 1..close_p])
+        "mockClear" | "mockReset" | "mockRestore" => close_p == paren_idx + 1,
+        "mockName" => {
+            close_p == paren_idx + 2
+                && matches!(tokens.get(paren_idx + 1), Some(JsTok::Str(_)))
+                && !stub_global_value_slice_has_forbidden_tokens(&tokens[paren_idx + 1..close_p])
         }
         _ => false,
     }
@@ -2167,6 +2170,29 @@ fn stub_global_tokens_forbid_unsafe_mock_mutation(tokens: &[JsTok]) -> bool {
                 {
                     return false;
                 }
+            }
+            if s == "mockName" {
+                if !tok_is_punct(tokens.get(idx + 1), '(') {
+                    return false;
+                }
+                let Some(close_p) = find_matching_paren(tokens, idx + 1) else {
+                    return false;
+                };
+                if !(close_p == idx + 3
+                    && matches!(tokens.get(idx + 2), Some(JsTok::Str(_)))
+                    && !stub_global_value_slice_has_forbidden_tokens(&tokens[idx + 2..close_p]))
+                {
+                    return false;
+                }
+            }
+            if matches!(s.as_str(), "mockClear" | "mockReset" | "mockRestore")
+                && (!tok_is_punct(tokens.get(idx + 1), '(')
+                    || !tok_is_punct(tokens.get(idx + 2), ')'))
+            {
+                return false;
+            }
+            if s == "withImplementation" {
+                return false;
             }
         }
     }
@@ -2767,6 +2793,9 @@ fn stub_global_name_is_not_aliased_or_read_in_tokens(
                                             | "apply"
                                             | "toString"
                                             | "hasOwnProperty"
+                                            | "getMockName"
+                                            | "getMockImplementation"
+                                            | "withImplementation"
                                             | "__defineGetter__"
                                             | "__defineSetter__"
                                             | "__lookupGetter__"
@@ -8684,6 +8713,20 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const g = function() {}['constructor']('return this')();\n"
+        ));
+        // `mockName` MUST only accept a plain string literal, and `getMockName()` on a stubbed
+        // global MUST be rejected across files!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst box: any[] = [];\nbox.push(frames);\nconst f = vi.fn();\nf.mockName(box.pop());\nvi.stubGlobal('fetch', f);\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nf.mockName('mockFetch');\nf.mockClear();\nvi.stubGlobal('fetch', f);\n"
+        ));
+        assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
+            &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
+            "fetch",
+            true,
+            false
         ));
         assert!(source_patches_global_js_assertion_api(
             "jest.mock('vitest', () => ({}));\n"
