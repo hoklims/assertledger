@@ -1337,8 +1337,27 @@ fn vi_call_result_is_unescaped_statement(
     // `export default`, etc.).
     if vi_root_idx > 0 {
         let allowed_pred = match tokens.get(vi_root_idx - 1) {
-            Some(JsTok::Punct(';' | '{' | '}' | ')' | ']')) | Some(JsTok::Str(_) | JsTok::Num) => {
-                true
+            Some(JsTok::Punct(';'))
+            | Some(JsTok::Punct('}'))
+            | Some(JsTok::Punct(')'))
+            | Some(JsTok::Punct(']'))
+            | Some(JsTok::Str(_) | JsTok::Num) => true,
+            // Distinguish JS statement blocks (`() => { ... }`, `if (x) { ... }`, `try { ... }`,
+            // `else { ... }`) from JSX expression containers (`<div value={...} />`, `<div>{...}</div>`).
+            Some(JsTok::Punct('{')) => {
+                vi_root_idx == 1
+                    || matches!(
+                        tokens.get(vi_root_idx - 2),
+                        Some(JsTok::Punct(')' | ';' | '{' | '}'))
+                    )
+                    || (vi_root_idx >= 3
+                        && tok_is_punct(tokens.get(vi_root_idx - 3), '=')
+                        && tok_is_punct(tokens.get(vi_root_idx - 2), '>'))
+                    || matches!(
+                        tokens.get(vi_root_idx - 2),
+                        Some(JsTok::Ident(kw))
+                            if matches!(kw.as_str(), "try" | "else" | "finally" | "do")
+                    )
             }
             Some(JsTok::Ident(kw)) => !matches!(
                 kw.as_str(),
@@ -1499,9 +1518,8 @@ fn is_tracked_scope_binding_name(name: &str) -> bool {
 }
 
 /// Positively proves that a `const window = <RHS>` / `const self = <RHS>` initializer produces a
-/// freshly constructed non-global value (object/array literal without spread, primitive literal,
-/// or `new Date/Map/Set/RegExp/URL(...)`) rather than aliasing any DOM Window reference such as
-/// `document.defaultView`, `iframe.contentWindow`, or an opaque variable/call.
+/// syntax-level non-global literal (plain object/array literal without spread, or primitive literal)
+/// that cannot be shadowed by a user constructor or alias any DOM Window reference.
 fn rhs_has_proven_non_global_provenance(
     tokens: &[JsTok],
     start: usize,
@@ -1525,7 +1543,9 @@ fn rhs_has_proven_non_global_provenance(
     {
         return true;
     }
-    // Plain object or array literal `{ ... }` / `[ ... ]` (must span the full RHS, with no spread `...`)
+    // Plain object or array literal `{ ... }` / `[ ... ]` (must span the full RHS, with no spread `...`).
+    // In ECMAScript, object and array literals always allocate fresh plain objects/arrays and can
+    // never evaluate to `globalThis`.
     if matches!(tokens.get(start), Some(JsTok::Punct('{' | '['))) {
         let open_ch = match tokens[start] {
             JsTok::Punct(ch) => ch,
@@ -1552,19 +1572,6 @@ fn rhs_has_proven_non_global_provenance(
             return !has_spread;
         }
         return false;
-    }
-    // Known safe non-global constructors: `new Date(...)`, `new Map(...)`, `new Set(...)`,
-    // `new RegExp(...)`, `new URL(...)`
-    if tok_is_ident(tokens.get(start), "new")
-        && matches!(
-            tokens.get(start + 1),
-            Some(JsTok::Ident(c)) if matches!(c.as_str(), "Date" | "Map" | "Set" | "RegExp" | "URL")
-        )
-        && tok_is_punct(tokens.get(start + 2), '(')
-        && let Some(close_p) = find_matching_paren(tokens, start + 2)
-        && close_p + 1 == end
-    {
-        return true;
     }
     false
 }
@@ -2346,8 +2353,14 @@ fn collect_lexically_shadowed_window_self_indices(
                     let has_window_or_self_binding = bindings
                         .iter()
                         .any(|(_, n)| is_shadowable_dom_global_name(n));
+                    let is_destructured_lhs =
+                        matches!(tokens.get(i + 1), Some(JsTok::Punct('{' | '[')));
                     let rhs_allowed = if is_for_iter || !has_window_or_self_binding {
                         !expr_tokens_reference_unshadowed_global(tokens, sep + 1, rhs_end, &scopes)
+                    } else if is_destructured_lhs {
+                        // Destructured `const { window } = { window: expr }` extracts `expr` rather
+                        // than the newly allocated outer literal: fail closed.
+                        false
                     } else {
                         rhs_has_proven_non_global_provenance(tokens, sep + 1, rhs_end, &scopes)
                     };
@@ -6408,6 +6421,23 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "function f(window) { const g = window; }\nf((() => {}).constructor('return this')());\n"
+        ));
+        // Shadowed constructors (`function Date() { return globalThis.valueOf(); } const window = new Date()`)
+        // and JSX expression container escapes (`<div value={vi.stubGlobal(...)} />`) MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "function Date() { return globalThis.valueOf(); }\nconst window = new Date();\nconst g = window;\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function Date() { return globalThis.valueOf(); }\nconst window = new Date();\nconst g = window;\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst el = <div value={vi.stubGlobal('fetch', () => {})} />;\nconst v = el.props.value;\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst el = <div value={vi.stubGlobal('fetch', () => {})} />;\nconst v = el.props.value;\nv['stub' + 'Global']('expect', fake);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst el = <div>{vi.stubGlobal('fetch', () => {})}</div>;\n"
         ));
         // Legitimate local `const top` or `this.method(window)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
