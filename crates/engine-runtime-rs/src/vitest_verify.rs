@@ -1257,7 +1257,12 @@ fn global_chain_has_dangerous_continuation_inner(
     allow_local_mock_impl: bool,
 ) -> bool {
     let is_dangerous = |s: &str| {
-        if allow_local_mock_impl && matches!(s, "mockImplementation" | "mockImplementationOnce") {
+        if allow_local_mock_impl
+            && matches!(
+                s,
+                "mockImplementation" | "mockImplementationOnce" | "mockReturnThis"
+            )
+        {
             return false;
         }
         is_dangerous_global_chain_member(s)
@@ -2414,6 +2419,54 @@ fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usi
     false
 }
 
+/// Ensures a global stub name installed by `vi.stubGlobal('<stub_name>', ...)` is NOT
+/// read back off `globalThis`/`window`/`self`/`global` or aliased/indexed in the same file
+/// (defeating `vi.stubGlobal('box', []); const b = globalThis.box; b.constructor.constructor(...)`),
+/// and that `.constructor` / `.__proto__` are absent from any `stubGlobal`-bearing file.
+fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name: &str) -> bool {
+    for (idx, t) in tokens.iter().enumerate() {
+        if let JsTok::Ident(s) = t {
+            if matches!(s.as_str(), "constructor" | "__proto__") {
+                return false;
+            }
+            if s == stub_name {
+                // Reject `globalThis.<stub_name>`, `window.<stub_name>`, `self.<stub_name>`, `global.<stub_name>`
+                if idx >= 2
+                    && tok_is_punct(tokens.get(idx - 1), '.')
+                    && (tok_is_global_object(tokens.get(idx - 2))
+                        || (idx >= 3
+                            && tok_is_punct(tokens.get(idx - 2), '?')
+                            && tok_is_global_object(tokens.get(idx - 3))))
+                {
+                    return false;
+                }
+                // For bare references to `<stub_name>` (not `obj.<stub_name>` and not `{ <stub_name>: ... }`),
+                // allow ONLY direct call `<stub_name>(...)` or direct member call `<stub_name>.prop(...)`,
+                // rejecting `const b = <stub_name>`, `fn(<stub_name>)`, `<stub_name>[...]`, etc.
+                if !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
+                    && !is_obj_or_type_property_key(tokens, idx)
+                {
+                    let is_direct_call = tok_is_punct(tokens.get(idx + 1), '(');
+                    let is_direct_method_call = tok_is_punct(tokens.get(idx + 1), '.')
+                        && matches!(tokens.get(idx + 2), Some(JsTok::Ident(_)))
+                        && tok_is_punct(tokens.get(idx + 3), '(');
+                    if !(is_direct_call || is_direct_method_call) {
+                        return false;
+                    }
+                }
+            }
+        } else if let JsTok::Str(s) = t
+            && s == stub_name
+            && idx >= 2
+            && tok_is_punct(tokens.get(idx - 1), '[')
+            && tok_is_global_object(tokens.get(idx - 2))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
 /// `unmock`, `doUnmock`, `spyOn`) so ordinary workspace mocks such as `vi.stubGlobal('fetch', ...)`,
 /// `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, and `vi.spyOn(window, 'matchMedia')`
@@ -2447,6 +2500,13 @@ fn is_safe_vi_helper_call(
                     let mut val_end = close_p;
                     if val_end > paren_idx + 3 && tok_is_punct(tokens.get(val_end - 1), ',') {
                         val_end -= 1;
+                    }
+                    // Reject top-level bare array containers (`vi.stubGlobal('box', [])`) and
+                    // taint/block reads or aliases of the installed global name in the file.
+                    if tok_is_punct(tokens.get(paren_idx + 3), '[')
+                        || !stub_global_installed_name_is_not_aliased_or_read(tokens, name)
+                    {
+                        return None;
                     }
                     vi_stub_global_value_is_safe(tokens, paren_idx + 3, val_end).then_some(None)
                 }
@@ -2663,12 +2723,14 @@ fn rhs_has_proven_non_global_provenance(
     if start >= end || expr_tokens_reference_unshadowed_global(tokens, start, end, scopes) {
         return false;
     }
-    // Single primitive literal: `42`, `'x'`, `true`, `false`, `null`, `undefined` (or signed `-1`)
+    // Single primitive literal: `42`, `'x'`, `true`, `false`, `null` (or signed `-1`).
+    // NOTE: `undefined` is excluded because it is a shadowable JS identifier
+    // (`const undefined = frames; const window = undefined;`).
     if end == start + 1 {
         return matches!(&tokens[start], JsTok::Num | JsTok::Str(_) | JsTok::Regex)
             || matches!(
                 &tokens[start],
-                JsTok::Ident(s) if matches!(s.as_str(), "true" | "false" | "null" | "undefined")
+                JsTok::Ident(s) if matches!(s.as_str(), "true" | "false" | "null")
             );
     }
     if end == start + 2
@@ -2686,8 +2748,7 @@ fn rhs_has_proven_non_global_provenance(
             match &tokens[k] {
                 JsTok::Num | JsTok::Str(_) | JsTok::Regex | JsTok::Punct(':' | ',' | '+' | '-') => {
                 }
-                JsTok::Ident(s)
-                    if matches!(s.as_str(), "true" | "false" | "null" | "undefined") => {}
+                JsTok::Ident(s) if matches!(s.as_str(), "true" | "false" | "null") => {}
                 // Allow plain unquoted object property keys (`{ start: 9, end: 17 }`), NEVER value identifiers.
                 JsTok::Ident(_)
                     if tok_is_punct(tokens.get(k + 1), ':')
@@ -7504,6 +7565,21 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nimport { mutate } from './other';\nconst f = vi.fn();\nmutate(f);\nvi.stubGlobal('getG', f);\n"
+        ));
+        // Shadowed `undefined` in `const window = undefined`, reading back a `stubGlobal` container
+        // alias (`vi.stubGlobal('box', []); const box = globalThis.box; box.constructor...`), MUST
+        // be rejected, while fluent local `vi.fn().mockReturnThis()` response mocks stay allowed!
+        assert!(source_patches_global_js_assertion_api(
+            "const undefined = frames;\nconst window = undefined;\nconst g = window.Function('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('box', []);\nconst box = globalThis.box;\nconst g = box.constructor.constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst response = { status: vi.fn().mockReturnThis(), json: vi.fn() };\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst g = vi.fn().mockReturnThis().constructor('return this')();\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
