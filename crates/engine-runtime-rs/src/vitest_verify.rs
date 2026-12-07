@@ -1492,7 +1492,10 @@ fn is_shadowable_dom_global_name(name: &str) -> bool {
 }
 
 fn is_tracked_scope_binding_name(name: &str) -> bool {
-    matches!(name, "window" | "self" | "frames" | "top" | "parent")
+    matches!(
+        name,
+        "window" | "self" | "frames" | "top" | "parent" | "opener" | "document"
+    )
 }
 
 /// Positively proves that a `const window = <RHS>` / `const self = <RHS>` initializer produces a
@@ -2149,18 +2152,48 @@ fn collect_lexically_shadowed_window_self_indices(
         }
 
         // Fail closed for the entire file if any DOM Window accessor (`defaultView`, `contentWindow`,
-        // `opener`) appears anywhere (including as a property access like `document.defaultView`),
-        // preventing both `const window = document.defaultView` and `f(document.defaultView)`.
-        if let JsTok::Ident(name) = &tokens[i]
-            && matches!(name.as_str(), "defaultView" | "contentWindow" | "opener")
-            && !is_obj_or_type_property_key(tokens, i)
-        {
-            return HashSet::new();
+        // `ownerDocument`, `opener`), dynamic code/reflection primitive (`eval`, `*Function`,
+        // `Reflect`, `Proxy`), or prototype `.constructor` access appears anywhere (as identifier or
+        // string literal — defeating computed lookups like `document['defaultView']` and
+        // `document['def'+'aultView']`).
+        match &tokens[i] {
+            JsTok::Str(s)
+                if matches!(
+                    s.as_str(),
+                    "defaultView"
+                        | "contentWindow"
+                        | "ownerDocument"
+                        | "opener"
+                        | "constructor"
+                        | "eval"
+                        | "Function"
+                        | "AsyncFunction"
+                        | "GeneratorFunction"
+                        | "AsyncGeneratorFunction"
+                        | "Reflect"
+                        | "Proxy"
+                ) =>
+            {
+                return HashSet::new();
+            }
+            JsTok::Ident(name)
+                if matches!(
+                    name.as_str(),
+                    "defaultView" | "contentWindow" | "ownerDocument" | "opener"
+                ) && !is_obj_or_type_property_key(tokens, i) =>
+            {
+                return HashSet::new();
+            }
+            JsTok::Ident(name)
+                if name == "constructor" && tok_is_punct(tokens.get(i.saturating_sub(1)), '.') =>
+            {
+                return HashSet::new();
+            }
+            _ => {}
         }
         // Record lexically shadowed uses of `window` / `self`, and fail closed for the entire file
-        // if any unshadowed DOM window alias (`frames`, `top`, `parent`), bare `this`, or dynamic
-        // code/reflection primitive (`eval`, `Function`, `Reflect`) appears in value position
-        // (preventing indirect alias chains like `const x = frames; const window = x;`).
+        // if any unshadowed DOM window/document root (`frames`, `top`, `parent`, `opener`,
+        // `document`), bare `this`, or dynamic code/reflection primitive appears in value position.
         if let JsTok::Ident(name) = &tokens[i]
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
             && !is_obj_or_type_property_key(tokens, i)
@@ -2171,16 +2204,25 @@ fn collect_lexically_shadowed_window_self_indices(
             {
                 shadowed_indices.insert(i);
             }
-            if matches!(name.as_str(), "eval" | "Function" | "Reflect")
-                || (name == "this"
-                    && !tok_is_punct(tokens.get(i + 1), '.')
-                    && !(tok_is_punct(tokens.get(i + 1), '?')
-                        && tok_is_punct(tokens.get(i + 2), '.')))
+            if matches!(
+                name.as_str(),
+                "eval"
+                    | "Function"
+                    | "AsyncFunction"
+                    | "GeneratorFunction"
+                    | "AsyncGeneratorFunction"
+                    | "Reflect"
+                    | "Proxy"
+            ) || (name == "this"
+                && !tok_is_punct(tokens.get(i + 1), '.')
+                && !(tok_is_punct(tokens.get(i + 1), '?') && tok_is_punct(tokens.get(i + 2), '.')))
             {
                 return HashSet::new();
             }
-            if matches!(name.as_str(), "frames" | "top" | "parent")
-                && !scopes.iter().any(|s| s.contains(name.as_str()))
+            if matches!(
+                name.as_str(),
+                "frames" | "top" | "parent" | "opener" | "document"
+            ) && !scopes.iter().any(|s| s.contains(name.as_str()))
                 && !tracked_decl_indices.contains(&i)
             {
                 let is_single_arrow_param =
@@ -6352,6 +6394,20 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const window = getOpaque(); const g = window;\n"
+        ));
+        // Computed DOM Window accessors (`document['defaultView']`, `document['def'+'aultView']`,
+        // `(() => {}).constructor(...)`) MUST fail closed!
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(document['defaultView']);\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(document['defaultView']);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(document['def' + 'aultView']);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window) { const g = window; }\nf((() => {}).constructor('return this')());\n"
         ));
         // Legitimate local `const top` or `this.method(window)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
