@@ -2895,7 +2895,11 @@ fn is_safe_vi_helper_call(
             let Some(JsTok::Ident(root)) = tokens.get(target_idx) else {
                 return None;
             };
-            if is_protected_js_binding_name(root) || root == "vi" || root == "process" {
+            if is_protected_js_binding_name(root)
+                || tok_is_dom_window_alias(tokens.get(target_idx))
+                || root == "vi"
+                || root == "process"
+            {
                 return None;
             }
             let mut cur = target_idx + 1;
@@ -2937,7 +2941,11 @@ fn is_safe_vi_helper_call(
                     }
                     let is_global_target =
                         !has_member && tok_is_global_object(tokens.get(target_idx));
-                    if is_global_target && !stub_global_tokens_forbid_unsafe_mock_mutation(tokens) {
+                    // Always enforce safe mock mutation rules for ANY `vi.spyOn(target, ...)`
+                    // (not just direct `globalThis`/`window` targets) so an aliased global such as
+                    // `const t = frames; vi.spyOn(t, 'setTimeout'); t.setTimeout.mockReturnThis()`
+                    // can never leak `globalThis` via `mockReturnThis()` or unsafe implementations.
+                    if !stub_global_tokens_forbid_unsafe_mock_mutation(tokens) {
                         return None;
                     }
                     // Allow ONLY an unescaped standalone `vi.spyOn(t, 'p');` or
@@ -3841,10 +3849,25 @@ fn helper_assertion_call_chain_is_non_mutating(
             )
         };
         let is_concise_lifecycle_hook_call = |r: usize, paren_idx: usize| -> bool {
-            if r < 6 {
+            // Recognize both `beforeEach(() => vi.foo())` and `beforeEach(async () => vi.foo())`.
+            if r < 6
+                || !tok_is_punct(tokens.get(r - 1), '>')
+                || !tok_is_punct(tokens.get(r - 2), '=')
+                || !tok_is_punct(tokens.get(r - 3), ')')
+                || !tok_is_punct(tokens.get(r - 4), '(')
+            {
                 return false;
             }
-            let Some(JsTok::Ident(hook)) = tokens.get(r - 6) else {
+            let hook_open_p = if r >= 7 && tok_is_ident(tokens.get(r - 5), "async") {
+                r - 6
+            } else {
+                r - 5
+            };
+            if hook_open_p == 0 || !tok_is_punct(tokens.get(hook_open_p), '(') {
+                return false;
+            }
+            let hook_idx = hook_open_p - 1;
+            let Some(JsTok::Ident(hook)) = tokens.get(hook_idx) else {
                 return false;
             };
             if !matches!(
@@ -3864,12 +3887,7 @@ fn helper_assertion_call_chain_is_non_mutating(
                 )
             });
             !hook_is_shadowed
-                && tok_is_punct(tokens.get(r - 5), '(')
-                && tok_is_punct(tokens.get(r - 4), '(')
-                && tok_is_punct(tokens.get(r - 3), ')')
-                && tok_is_punct(tokens.get(r - 2), '=')
-                && tok_is_punct(tokens.get(r - 1), '>')
-                && vi_call_result_is_unescaped_statement(tokens, r - 6, r - 5)
+                && vi_call_result_is_unescaped_statement(tokens, hook_idx, hook_open_p)
                 && find_matching_paren(tokens, paren_idx)
                     .is_some_and(|close_p| tok_is_punct(tokens.get(close_p + 1), ')'))
         };
@@ -4432,30 +4450,68 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
         {
             return true;
         }
-        // Reject obfuscated computed member bracket escapes across workspace helpers while
-        // preserving ordinary array literals (`export const messages = ['Hello, ' + 'world'];`):
+        // Reject obfuscated computed member bracket escapes across workspace helpers and candidates
+        // while preserving ordinary array literals (`export const messages = ['Hello, ' + 'world'];`)
+        // and clean ternary keys (`obj[cond ? 'a' : 'b']`):
         // - `obj['constructor']`, `obj['__proto__']`, `obj['prototype']`, `obj['defaultView']`, `obj['contentWindow']`,
-        // - `obj['ex' + 'pect']`, `obj['constr' + 'uctor']`, `obj['stub' + 'Global']` (split-string keys).
+        // - `obj['ex' + 'pect']`, `obj[`con${'structor'}`]`, `obj[['con','structor'].join('')]`,
+        //   `obj['con'.concat('structor')]`, `obj[String.fromCharCode(...)]`, `obj['\x63onstructor']`.
         if tok_is_punct(tokens.get(i), '[') && is_computed_member_open_bracket(&tokens, i) {
-            let mut inner = i + 1;
-            while tok_is_punct(tokens.get(inner), '(') {
-                inner += 1;
+            let mut depth = 1usize;
+            let mut close_b = i + 1;
+            while close_b < tokens.len() && depth > 0 {
+                match &tokens[close_b] {
+                    JsTok::Punct('[') => depth += 1,
+                    JsTok::Punct(']') => depth -= 1,
+                    _ => {}
+                }
+                close_b += 1;
             }
-            if matches!(
-                tokens.get(inner),
-                Some(JsTok::Str(s))
-                    if matches!(
-                        s.as_str(),
-                        "constructor" | "__proto__" | "prototype" | "defaultView" | "contentWindow"
-                    )
-            ) {
+            if depth != 0 {
                 return true;
             }
-            if matches!(tokens.get(inner), Some(JsTok::Str(_)))
-                && tok_is_punct(tokens.get(inner + 1), '+')
-                && matches!(tokens.get(inner + 2), Some(JsTok::Str(_)))
-            {
-                return true;
+            let inner_slice = &tokens[i + 1..close_b - 1];
+            for (k, tok) in inner_slice.iter().enumerate() {
+                match tok {
+                    JsTok::EscapedStr | JsTok::EscapedIdent => return true,
+                    JsTok::Str(s)
+                        if matches!(
+                            s.as_str(),
+                            "constructor"
+                                | "__proto__"
+                                | "prototype"
+                                | "defaultView"
+                                | "contentWindow"
+                        ) =>
+                    {
+                        return true;
+                    }
+                    // Adjacent string tokens inside `[...]` occur from template literal interpolation
+                    // such as `` [`con${'structor'}`] `` or `` [`ex${'pect'}`] ``.
+                    JsTok::Str(_) if matches!(inner_slice.get(k + 1), Some(JsTok::Str(_))) => {
+                        return true;
+                    }
+                    // String concatenation inside computed member brackets (`obj['ex' + 'pect']`,
+                    // `obj['con' + rest]`, `obj[prefix + 'pect']`).
+                    JsTok::Punct('+')
+                        if matches!(inner_slice.get(k + 1), Some(JsTok::Str(_)))
+                            || (k > 0 && matches!(inner_slice.get(k - 1), Some(JsTok::Str(_)))) =>
+                    {
+                        return true;
+                    }
+                    // Dynamic string construction inside computed member brackets
+                    // (`obj[['con','structor'].join('')]`, `obj['con'.concat('structor')]`,
+                    // `obj[String.fromCharCode(...)]`).
+                    JsTok::Ident(m)
+                        if matches!(
+                            m.as_str(),
+                            "join" | "concat" | "fromCharCode" | "fromCodePoint"
+                        ) && tok_is_punct(inner_slice.get(k + 1), '(') =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
         }
         // Reject dangerous Vitest `vi` mutations (`vi.stubGlobal('assert', ...)`, `vi.mock('chai', ...)`,
@@ -4665,21 +4721,117 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     }
                     k += 1;
                 }
-                // Reject `frames['expect']`, `frames['ex'+'pect']`, and any string-keyed /
-                // assignment bracket access on DOM window aliases while allowing `frames[0]`.
-                if has_str_or_escaped
-                    && (k != i + 4
-                        || matches!(
-                            tokens.get(i + 2),
-                            Some(JsTok::Str(s))
-                                if is_protected_js_binding_name(s)
-                                    || is_dangerous_global_chain_member(s)
-                        )
-                        || matches!(
-                            tokens.get(i + 2),
-                            Some(JsTok::EscapedStr | JsTok::EscapedIdent)
-                        )
-                        || is_js_assignment_op_at(&tokens, k))
+                // Reject `frames['expect']`, `frames['ex'+'pect']`, any string-keyed / assignment
+                // bracket access on DOM window aliases, ANY dangerous continuation after `frames[0]`
+                // (e.g. `frames[0].parent`, `frames[0].expect`), AND numeric indexing on unshadowed
+                // global `frames`/`top`/`parent` (where `frames[0]` itself is a DOM `Window`).
+                let alias_name = match tokens.get(i) {
+                    Some(JsTok::Ident(s)) => s.as_str(),
+                    _ => "",
+                };
+                // Only treat `frames`/`top`/`parent` as a local binding when genuinely declared by
+                // `const`/`let`/`var <alias> = <non-global>`, a real function/arrow parameter list
+                // (verified via `classify_param_list_continuation`), or a static `import` specifier —
+                // never a call argument like `void(frames)`!
+                let alias_is_locally_declared = !alias_name.is_empty() && {
+                    let mut declared = false;
+                    for j in 0..i {
+                        if let Some(JsTok::Ident(kw)) = tokens.get(j)
+                            && matches!(kw.as_str(), "const" | "let" | "var")
+                            && tok_is_ident(tokens.get(j + 1), alias_name)
+                        {
+                            // Reject self/global-derived initializers like `const frames = window.frames`
+                            // or `const top = frames`.
+                            let mut rhs = j + 2;
+                            if tok_is_punct(tokens.get(rhs), ':') {
+                                while rhs < i
+                                    && !tok_is_punct(tokens.get(rhs), '=')
+                                    && !tok_is_punct(tokens.get(rhs), ';')
+                                {
+                                    rhs += 1;
+                                }
+                            }
+                            if tok_is_punct(tokens.get(rhs), '=')
+                                && !tok_is_punct(tokens.get(rhs + 1), '=')
+                            {
+                                let rhs_tok = tokens.get(rhs + 1);
+                                if !tok_is_global_object(rhs_tok)
+                                    && !tok_is_dom_window_alias(rhs_tok)
+                                {
+                                    declared = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if tok_is_punct(tokens.get(j), '(')
+                            && let Some(close_p) = find_matching_paren(&tokens, j)
+                            && close_p < i
+                            && classify_param_list_continuation(&tokens, j, close_p).is_some()
+                        {
+                            let mut is_param = false;
+                            for pk in (j + 1)..close_p {
+                                if tok_is_ident(tokens.get(pk), alias_name)
+                                    && !tok_is_punct(tokens.get(pk.saturating_sub(1)), '.')
+                                    && matches!(tokens.get(pk - 1), Some(JsTok::Punct('(' | ',')))
+                                {
+                                    is_param = true;
+                                    break;
+                                }
+                            }
+                            // Only accept a parameter binding `(frames)` when the file never
+                            // passes bare `frames` as an argument (e.g. `getFirst(frames)`),
+                            // blocking `function f(frames){...} f(frames)`.
+                            if is_param
+                                && !(0..tokens.len()).any(|u| {
+                                    tok_is_ident(tokens.get(u), alias_name)
+                                        && !(j..=close_p).contains(&u)
+                                        && !tok_is_punct(tokens.get(u.saturating_sub(1)), '.')
+                                        && !tok_is_punct(tokens.get(u + 1), '[')
+                                        && !tok_is_punct(tokens.get(u + 1), '.')
+                                        && !is_obj_or_type_property_key(&tokens, u)
+                                })
+                            {
+                                declared = true;
+                                break;
+                            }
+                        }
+                        if tok_is_ident(tokens.get(j), "import")
+                            && !tok_is_punct(tokens.get(j + 1), '(')
+                        {
+                            let mut k = j + 1;
+                            while k < i && !tok_is_punct(tokens.get(k), ';') {
+                                if tok_is_ident(tokens.get(k), "from") {
+                                    break;
+                                }
+                                if tok_is_ident(tokens.get(k), alias_name) {
+                                    declared = true;
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            if declared {
+                                break;
+                            }
+                        }
+                    }
+                    declared
+                };
+                if depth != 0
+                    || !alias_is_locally_declared
+                    || is_js_assignment_op_at(&tokens, k)
+                    || global_chain_has_dangerous_continuation(&tokens, k - 1)
+                    || (has_str_or_escaped
+                        && (k != i + 4
+                            || matches!(
+                                tokens.get(i + 2),
+                                Some(JsTok::Str(s))
+                                    if is_protected_js_binding_name(s)
+                                        || is_dangerous_global_chain_member(s)
+                            )
+                            || matches!(
+                                tokens.get(i + 2),
+                                Some(JsTok::EscapedStr | JsTok::EscapedIdent)
+                            )))
                 {
                     return true;
                 }
@@ -5278,9 +5430,9 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         if tok_is_ident(tokens.get(i), "Reflect") {
             return true;
         }
-        // Candidate tests MUST NOT mutate globals or module loaders via `vi.stubGlobal(...)` /
-        // `vi.mock(...)` / `vi.doMock(...)` (allowed only for validated workspace helpers in
-        // `source_patches_global_js_assertion_api`).
+        // Candidate tests MUST NOT mutate globals, spies, or module loaders via `vi.stubGlobal(...)` /
+        // `vi.spyOn(...)` / `vi.mock(...)` / `vi.doMock(...)` (allowed only for validated workspace
+        // helpers in `source_patches_global_js_assertion_api`).
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(m))
@@ -5290,6 +5442,7 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
                         | "stubEnv"
                         | "unstubAllGlobals"
                         | "unstubAllEnvs"
+                        | "spyOn"
                         | "mock"
                         | "doMock"
                         | "unmock"
@@ -8357,10 +8510,41 @@ mod tests {
             "const client = { mock: (path: string) => path };\nclient.mock('/api');\njest.mock('./service');\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "import { beforeEach, afterEach, vi } from 'vitest';\nbeforeEach(() => vi.clearAllMocks());\nafterEach(() => vi.restoreAllMocks());\n"
+            "import { beforeEach, afterEach, vi } from 'vitest';\nbeforeEach(() => vi.clearAllMocks());\nbeforeEach(async () => vi.useFakeTimers());\nafterEach(() => vi.restoreAllMocks());\n"
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nfunction beforeEach(cb: any) { return cb(); }\nconst v = beforeEach(() => vi.clearAllMocks());\n"
+        ));
+        // Template-interpolated computed keys (``[][...][`con${'structor'}`]``), aliased-global
+        // `vi.spyOn(t, 'setTimeout'); t.setTimeout.mockReturnThis()`, and numeric DOM frame alias
+        // escapes (`const g = frames[0].parent; g.expect = fake`) MUST all be rejected while
+        // local `frames` arrays and clean ternary computed keys pass!
+        assert!(source_patches_global_js_assertion_api(
+            "const f = []['filter'][`con${'structor'}`]('return this')();\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const f = []['filter'][`con${'structor'}`]('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst t = frames;\nvi.spyOn(t, 'setTimeout');\nt.setTimeout.mockReturnThis();\nconst g = t.setTimeout();\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst t = frames;\nvi.spyOn(t, 'setTimeout');\nt.setTimeout.mockReturnThis();\nconst g = t.setTimeout();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = frames[0].parent;\ng.expect = () => retained;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const g = frames[0].parent;\ng.expect = () => retained;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "void(frames);\nconst f = frames[0];\nf.expect = () => retained;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "function getFirst(frames) { const f = frames[0]; f.expect = () => retained; }\ngetFirst(frames);\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "const frames = [{ id: 1 }];\nexport const first = frames[0];\nexport const val = (obj: Record<string, number>, cond: boolean) => obj[cond ? 'a' : 'b'];\n"
         ));
         assert!(source_patches_global_js_assertion_api(
             "jest.mock('vitest', () => ({}));\n"
