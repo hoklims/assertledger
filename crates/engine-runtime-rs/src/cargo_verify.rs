@@ -1463,7 +1463,8 @@ fn workspace_shadows_rust_assertion_macro(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == "target" || name_str == ".git" || name_str == "node_modules" {
+            if name_str == ".git" || name_str == "node_modules" || is_cargo_build_output_dir(&path)
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -2662,6 +2663,20 @@ struct PreRunCargoWorkspaceFacts {
     scan_truncated: bool,
 }
 
+/// Returns `true` when `path` is a Cargo build-output `target/` directory rather than a Rust
+/// source package directory named `target` (e.g. `crates/target` containing `Cargo.toml`).
+fn is_cargo_build_output_dir(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some("target")
+        && !path.join("Cargo.toml").is_file()
+        && (path.join("CACHEDIR.TAG").is_file()
+            || path.join("debug").is_dir()
+            || path.join("release").is_dir()
+            || path.join(".rustc_info.json").is_file()
+            || path
+                .parent()
+                .is_some_and(|p| p.join("Cargo.toml").is_file()))
+}
+
 fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspaceFacts {
     let mut facts = PreRunCargoWorkspaceFacts::default();
     let mut stack = vec![workspace.to_path_buf()];
@@ -2674,7 +2689,9 @@ fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspa
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+            if matches!(name_str.as_ref(), ".git" | "node_modules")
+                || is_cargo_build_output_dir(&path)
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -2774,6 +2791,9 @@ fn apply_cargo_metadata_json(
             .or_else(|_| mp_path.strip_prefix(workspace))
             .map(|rel| normalize_ws_rel_key(&rel.to_string_lossy()))
             .unwrap_or_else(|_| format!("external:{pkg_id}"));
+        if !owner_key.starts_with("external:") {
+            facts.manifests.entry(owner_key.clone()).or_default();
+        }
         let is_workspace_manifest = facts.manifests.contains_key(&owner_key);
         if is_workspace_manifest {
             ws_manifest_to_pkg_id.insert(owner_key.clone(), pkg_id.to_string());
@@ -3101,7 +3121,6 @@ async fn resolve_effective_cargo_target_triple(
     env: &IndexMap<String, String>,
 ) -> Option<String> {
     let mut idx = 0usize;
-    let mut manifest_dir_override: Option<std::path::PathBuf> = None;
     while idx < cfg.extra_args.len() {
         let arg = &cfg.extra_args[idx];
         if arg == "--target" {
@@ -3114,31 +3133,12 @@ async fn resolve_effective_cargo_target_triple(
             && is_safe_cargo_value(val)
         {
             return Some(val.to_string());
-        } else if arg == "--manifest-path" {
-            if let Some(mp) = cfg.extra_args.get(idx + 1) {
-                let p = Path::new(mp);
-                let abs = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    Path::new(cwd).join(p)
-                };
-                manifest_dir_override = abs.parent().map(Path::to_path_buf);
-            }
-        } else if let Some(mp) = arg.strip_prefix("--manifest-path=") {
-            let p = Path::new(mp);
-            let abs = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                Path::new(cwd).join(p)
-            };
-            manifest_dir_override = abs.parent().map(Path::to_path_buf);
         }
         idx += 1;
     }
-    let start_dir = manifest_dir_override
-        .as_deref()
-        .unwrap_or_else(|| Path::new(cwd));
-    if let Some(configured) = read_configured_cargo_build_target(start_dir, env) {
+    // Cargo discovers `.cargo/config.toml` starting from the execution directory (`cwd`), NOT
+    // from `--manifest-path`'s directory.
+    if let Some(configured) = read_configured_cargo_build_target(Path::new(cwd), env) {
         return Some(configured);
     }
     let rustc_exe = env
@@ -3471,7 +3471,9 @@ fn live_cargo_lock_max_count_for_crate(workspace: &Path, sym_crate: &str) -> usi
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+            if matches!(name_str.as_ref(), ".git" | "node_modules")
+                || is_cargo_build_output_dir(&path)
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -4193,7 +4195,9 @@ fn discover_baseline_targets_and_tests(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+            if matches!(name_str.as_ref(), ".git" | "node_modules")
+                || is_cargo_build_output_dir(&path)
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -6871,6 +6875,38 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(
             read_configured_cargo_build_target(&dir.join("a"), &override_env).as_deref(),
             Some("aarch64-unknown-linux-musl")
+        );
+
+        // Case 9: Source package in a directory named `crates/target` (containing `Cargo.toml`)
+        // MUST NOT be skipped by the build-output `target/` filter!
+        std::fs::create_dir_all(dir.join("crates/target/src")).unwrap();
+        std::fs::write(
+            dir.join("crates/target/Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/target/src/lib.rs"),
+            "pub fn candidate() { assert_eq!(1, 2); }\n",
+        )
+        .unwrap();
+        let facts_target_pkg = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(
+            facts_target_pkg
+                .manifests
+                .contains_key(&normalize_ws_rel_key("crates/target/Cargo.toml")),
+            "source package in `crates/target` MUST be preserved in pre-run facts"
+        );
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "crates/target/src/lib.rs",
+                Some("probe::candidate"),
+                Some(&dir),
+                Some("crates/target"),
+                Some(&facts_target_pkg),
+            ),
+            "source package `crates/target` MUST attribute `./src/lib.rs` frames cleanly"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

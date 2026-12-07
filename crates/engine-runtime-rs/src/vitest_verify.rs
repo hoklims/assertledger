@@ -5089,10 +5089,40 @@ fn helper_assertion_call_chain_is_non_mutating(
             {
                 return false;
             }
-            let mut param_start = match tokens.get(r - 3) {
+            // Skip optional TypeScript return-type annotation (`afterEach((): unknown => vi.clearAllMocks())`,
+            // `afterEach((ctx): Promise<void> => vi.clearAllMocks())`) right before `=>`.
+            let mut param_end = r - 3;
+            if !tok_is_punct(tokens.get(param_end), ')') {
+                let mut depth = 0usize;
+                let mut scan = param_end;
+                loop {
+                    match tokens.get(scan) {
+                        Some(JsTok::Punct(')' | ']' | '}' | '>')) => depth += 1,
+                        Some(JsTok::Punct('(' | '[' | '{' | '<')) => {
+                            if depth == 0 {
+                                break;
+                            }
+                            depth -= 1;
+                        }
+                        Some(JsTok::Punct(':')) if depth == 0 => {
+                            if scan > 0 && tok_is_punct(tokens.get(scan - 1), ')') {
+                                param_end = scan - 1;
+                            }
+                            break;
+                        }
+                        Some(JsTok::Punct(';')) => break,
+                        _ => {}
+                    }
+                    if scan == 0 {
+                        break;
+                    }
+                    scan -= 1;
+                }
+            }
+            let mut param_start = match tokens.get(param_end) {
                 Some(JsTok::Punct(')')) => {
                     let mut pdepth = 1usize;
-                    let mut k = r - 3;
+                    let mut k = param_end;
                     let mut open_p = None;
                     while k > 0 {
                         k -= 1;
@@ -5113,7 +5143,7 @@ fn helper_assertion_call_chain_is_non_mutating(
                     };
                     op
                 }
-                Some(JsTok::Ident(_)) => r - 3,
+                Some(JsTok::Ident(_)) => param_end,
                 _ => return false,
             };
             if param_start > 0 && tok_is_ident(tokens.get(param_start - 1), "async") {
@@ -5563,8 +5593,16 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
             let mut angle = 0usize;
             while j < tokens.len() {
                 match &tokens[j] {
-                    JsTok::Punct('<') => angle += 1,
-                    JsTok::Punct('>') => angle = angle.saturating_sub(1),
+                    JsTok::Punct('<') => {
+                        erased.insert(j);
+                        angle += 1;
+                    }
+                    JsTok::Punct('>') => {
+                        if angle > 0 {
+                            erased.insert(j);
+                        }
+                        angle = angle.saturating_sub(1);
+                    }
                     JsTok::Punct('{') if angle == 0 => {
                         let mut bdepth = 1usize;
                         let mut k = j + 1;
@@ -5586,7 +5624,11 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
                         break;
                     }
                     JsTok::Punct(';') if angle == 0 => break,
-                    _ => {}
+                    _ => {
+                        if angle > 0 {
+                            erased.insert(j);
+                        }
+                    }
                 }
                 j += 1;
             }
@@ -5601,6 +5643,7 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
         {
             let mut j = i + 2;
             if tok_is_punct(tokens.get(j), '<') {
+                let gen_start = j;
                 let mut depth = 1usize;
                 j += 1;
                 while j < tokens.len() && depth > 0 {
@@ -5619,6 +5662,9 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
                 if depth != 0 {
                     i += 1;
                     continue;
+                }
+                for idx in gen_start..j {
+                    erased.insert(idx);
                 }
             }
             if tok_is_punct(tokens.get(j), '=')
@@ -5737,6 +5783,30 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
             && let Some(close_p) = find_matching_paren(tokens, i)
             && classify_param_list_continuation(tokens, i, close_p).is_some()
         {
+            // Also mark generic type parameters immediately before `(` as erased
+            // (`function f<C extends Container['prototype']>(x: C) {}`, `<C extends T>(x: C) => x`).
+            if i > 0 && tok_is_punct(tokens.get(i - 1), '>') {
+                let mut gdepth = 1usize;
+                let mut g = i - 1;
+                while g > 0 && gdepth > 0 {
+                    g -= 1;
+                    match &tokens[g] {
+                        JsTok::Punct('>')
+                            if !tok_is_punct(tokens.get(g.saturating_sub(1)), '=') =>
+                        {
+                            gdepth += 1;
+                        }
+                        JsTok::Punct('<') => gdepth -= 1,
+                        JsTok::Punct(';' | '{' | '}') => break,
+                        _ => {}
+                    }
+                }
+                if gdepth == 0 {
+                    for idx in g..i {
+                        erased.insert(idx);
+                    }
+                }
+            }
             let mut k = i + 1;
             let mut depth = 0usize;
             let mut in_param_type = false;
@@ -5866,8 +5936,16 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
             let mut angle = 0usize;
             while j < tokens.len() {
                 match &tokens[j] {
-                    JsTok::Punct('<') => angle += 1,
-                    JsTok::Punct('>') => angle = angle.saturating_sub(1),
+                    JsTok::Punct('<') => {
+                        erased.insert(j);
+                        angle += 1;
+                    }
+                    JsTok::Punct('>') => {
+                        if angle > 0 {
+                            erased.insert(j);
+                        }
+                        angle = angle.saturating_sub(1);
+                    }
                     JsTok::Punct('{') if angle == 0 => {
                         // Scan top-level members inside the class body `{ ... }`.
                         let mut bdepth = 1usize;
@@ -5961,7 +6039,11 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
                         break;
                     }
                     JsTok::Punct(';' | '}') if angle == 0 => break,
-                    _ => {}
+                    _ => {
+                        if angle > 0 {
+                            erased.insert(j);
+                        }
+                    }
                 }
                 j += 1;
             }
@@ -10860,6 +10942,11 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "export class Evil { declare value: string; bad = globalThis['ex' + 'pect']; }\n"
+        ));
+        // Concise lifecycle callbacks with return-type annotations (`afterEach((): unknown => vi.clearAllMocks())`)
+        // AND generic type constraints (`export type Value<C extends Container['prototype']> = C;`) MUST pass!
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, afterEach } from 'vitest';\nafterEach((): unknown => vi.clearAllMocks());\ntype Container = { prototype: string };\nexport type Value<C extends Container['prototype']> = C;\nexport function useVal<C extends Container['prototype']>(x: C): C { return x; }\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
