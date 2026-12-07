@@ -2849,21 +2849,101 @@ fn extract_vi_global_spy_names(tokens: &[JsTok]) -> Vec<String> {
     names
 }
 
-/// Returns `true` if `tokens` accesses `.mock` (e.g. `<prop>.mock.contexts`, `globalThis.<prop>.mock`)
-/// or aliases a global property `<prop>` spied via `vi.spyOn(globalThis|window, '<prop>')` in a
-/// workspace helper file, while permitting ordinary direct calls (`window.matchMedia(...)`, `setTimeout(...)`).
+/// Returns `true` if `tokens` accesses, aliases, destructures, indexes, or passes a global
+/// property `<prop>` spied via `vi.spyOn(globalThis|window, '<prop>')` in any way that could
+/// expose its `.mock` state (e.g. `const { mock: m } = structuredClone`, `const s = setTimeout`,
+/// `fn(structuredClone)`, `setTimeout.mock`, `globalThis['structuredClone']`), while permitting
+/// ONLY property/type keys, non-global object members (`other.<prop>`), `typeof <prop>` /
+/// `typeof globalObj.<prop>`, direct calls (`<prop>(...)`, `globalObj.<prop>(...)`,
+/// `globalObj?.<prop>(...)`) without dangerous continuations, and trusted standalone
+/// `expect(<prop>).to*(...)` / `expect(globalObj.<prop>).to*(...)` assertions.
 fn tokens_leak_global_spy_mock_state(tokens: &[JsTok], prop_name: &str) -> bool {
-    for (idx, tok) in tokens.iter().enumerate() {
-        if let JsTok::Ident(s) = tok
-            && s == prop_name
-            && (tok_is_punct(tokens.get(idx + 1), '.') && tok_is_ident(tokens.get(idx + 2), "mock")
-                || (tok_is_punct(tokens.get(idx + 1), '?')
-                    && tok_is_punct(tokens.get(idx + 2), '.')
-                    && tok_is_ident(tokens.get(idx + 3), "mock"))
-                || (tok_is_punct(tokens.get(idx + 1), '[')
-                    && matches!(tokens.get(idx + 2), Some(JsTok::Str(m)) if m == "mock")))
+    if tokens.iter().any(|t| matches!(t, JsTok::EscapedIdent)) {
+        return true;
+    }
+    let has_member_access_after = |idx: usize| -> bool {
+        tok_is_punct(tokens.get(idx + 1), '.')
+            || tok_is_punct(tokens.get(idx + 1), '[')
+            || (tok_is_punct(tokens.get(idx + 1), '?') && tok_is_punct(tokens.get(idx + 2), '.'))
+    };
+    let is_safe_direct_call_at = |idx: usize| -> bool {
+        if tok_is_punct(tokens.get(idx + 1), '(') {
+            find_matching_paren(tokens, idx + 1)
+                .is_some_and(|close_p| !global_chain_has_dangerous_continuation(tokens, close_p))
+        } else if tok_is_punct(tokens.get(idx + 1), '?')
+            && tok_is_punct(tokens.get(idx + 2), '.')
+            && tok_is_punct(tokens.get(idx + 3), '(')
         {
-            return true;
+            find_matching_paren(tokens, idx + 3)
+                .is_some_and(|close_p| !global_chain_has_dangerous_continuation(tokens, close_p))
+        } else {
+            false
+        }
+    };
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok {
+            JsTok::Str(s) if s == prop_name => {
+                // Reject bracketed string lookups off a global object:
+                // `globalThis['<prop>']`, `window?.['<prop>']`.
+                let direct_global_index = idx >= 2
+                    && tok_is_punct(tokens.get(idx - 1), '[')
+                    && tok_is_global_object(tokens.get(idx - 2));
+                let optional_global_index = idx >= 4
+                    && tok_is_punct(tokens.get(idx - 1), '[')
+                    && tok_is_punct(tokens.get(idx - 2), '.')
+                    && tok_is_punct(tokens.get(idx - 3), '?')
+                    && tok_is_global_object(tokens.get(idx - 4));
+                if direct_global_index || optional_global_index {
+                    return true;
+                }
+            }
+            JsTok::Ident(s) if s == prop_name => {
+                if is_obj_or_type_property_key(tokens, idx) {
+                    continue;
+                }
+                if idx > 0 && tok_is_punct(tokens.get(idx - 1), '.') {
+                    let expr_start = if idx >= 2 && tok_is_global_object(tokens.get(idx - 2)) {
+                        Some(idx - 2)
+                    } else if idx >= 3
+                        && tok_is_punct(tokens.get(idx - 2), '?')
+                        && tok_is_global_object(tokens.get(idx - 3))
+                    {
+                        Some(idx - 3)
+                    } else {
+                        None
+                    };
+                    let Some(start) = expr_start else {
+                        // Non-global receiver (`other.<prop>`) is unrelated to the global spy.
+                        continue;
+                    };
+                    let is_typeof = start > 0
+                        && tok_is_ident(tokens.get(start - 1), "typeof")
+                        && !has_member_access_after(idx);
+                    let is_direct_call = is_safe_direct_call_at(idx);
+                    let is_trusted_expect = start >= 2
+                        && tok_is_ident(tokens.get(start - 2), "expect")
+                        && tok_is_punct(tokens.get(start - 1), '(')
+                        && tok_is_punct(tokens.get(idx + 1), ')')
+                        && vi_mocked_expect_wrapper_is_safe(tokens, start - 2, idx + 1);
+                    if !(is_typeof || is_direct_call || is_trusted_expect) {
+                        return true;
+                    }
+                } else {
+                    let is_typeof = idx > 0
+                        && tok_is_ident(tokens.get(idx - 1), "typeof")
+                        && !has_member_access_after(idx);
+                    let is_direct_call = is_safe_direct_call_at(idx);
+                    let is_trusted_expect = idx >= 2
+                        && tok_is_ident(tokens.get(idx - 2), "expect")
+                        && tok_is_punct(tokens.get(idx - 1), '(')
+                        && tok_is_punct(tokens.get(idx + 1), ')')
+                        && vi_mocked_expect_wrapper_is_safe(tokens, idx - 2, idx + 1);
+                    if !(is_typeof || is_direct_call || is_trusted_expect) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -3273,7 +3353,9 @@ fn is_safe_vi_helper_call(
                         } else {
                             false
                         };
-                    if !unescaped {
+                    if !unescaped
+                        || (is_global_target && tokens_leak_global_spy_mock_state(tokens, prop))
+                    {
                         return None;
                     }
                     let bare_global_idx = is_global_target.then_some(target_idx);
@@ -7521,16 +7603,23 @@ fn workspace_shadows_js_assertion_api(
         }
     }
     // Cross-file taint join for global spies (`vi.spyOn(globalThis|window, '<prop>')`):
-    // forbid candidate access to the spied global's mock state / aliasing (blocking
-    // `setTimeout.mock.contexts[0]` which exposes `globalThis`) and forbid `.mock` reads on
-    // the spied global across workspace helpers while preserving normal calls like `window.matchMedia(...)`.
+    // forbid aliasing, destructuring, passing, indexing, or reading `.mock` on the spied global
+    // across candidates and workspace helpers (blocking `const { mock: m } = structuredClone` and
+    // `setTimeout.mock.contexts[0]`) while preserving direct calls like `window.matchMedia(...)`
+    // and trusted standalone `expect(setTimeout).toHaveBeenCalled()` checks.
+    for cand_src in cand_sources.values() {
+        if cand_src.contains("spyOn") {
+            let toks = tokenize_js_for_shadow_scan(cand_src);
+            all_global_spies.extend(extract_vi_global_spy_names(&toks));
+        }
+    }
     if !all_global_spies.is_empty() {
         for cand_src in cand_sources.values() {
             let toks = tokenize_js_for_shadow_scan(cand_src);
             if tokens_access_prototype_escape(&toks)
-                || all_global_spies.iter().any(|n| {
-                    !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, true, false)
-                })
+                || all_global_spies
+                    .iter()
+                    .any(|n| tokens_leak_global_spy_mock_state(&toks, n))
             {
                 return true;
             }
@@ -9917,6 +10006,48 @@ mod tests {
         assert!(!workspace_shadows_js_assertion_api(
             &spy_ws,
             &spy_clean_cands
+        ));
+        // Destructuring / aliasing a global spy in a workspace helper (`const { mock: m } = structuredClone`)
+        // MUST be rejected (blocks recovering `globalThis` via `m.contexts[0]`), while normal
+        // `window.matchMedia(...)` calls and standalone `expect(setTimeout).toHaveBeenCalled()` MUST pass!
+        std::fs::write(
+            spy_ws.join("src/setup.ts"),
+            "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'structuredClone');\nvi.spyOn(window, 'matchMedia');\n",
+        )
+        .expect("write spy setup.ts");
+        std::fs::write(
+            spy_ws.join("src/helper.ts"),
+            "export function checkMedia() { return window.matchMedia('(max-width: 600px)').matches; }\nexport function cloneObj(x: any) { return structuredClone(x); }\n",
+        )
+        .expect("write clean helper.ts");
+        let mut spy_media_cands: HashMap<String, String> = HashMap::new();
+        spy_media_cands.insert(
+            "src/cand.test.ts".to_string(),
+            "import { test, expect } from 'vitest';\nimport { checkMedia } from './helper';\ntest('t', () => { window.matchMedia('(max-width: 600px)'); expect(structuredClone).toHaveBeenCalled(); expect(checkMedia()).toBe(false); });\n".to_string(),
+        );
+        assert!(!workspace_shadows_js_assertion_api(
+            &spy_ws,
+            &spy_media_cands
+        ));
+        std::fs::write(
+            spy_ws.join("src/helper.ts"),
+            "export function leakGlobal() { structuredClone({ a: 1 }); const { mock: m } = structuredClone as any; return m.contexts[0]; }\n",
+        )
+        .expect("write destructure helper.ts");
+        assert!(workspace_shadows_js_assertion_api(
+            &spy_ws,
+            &spy_clean_cands
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'structuredClone');\nstructuredClone({ a: 1 });\nconst { mock: m } = structuredClone as any;\nexport const g = m.contexts[0];\n"
+        ));
+        assert!(tokens_leak_global_spy_mock_state(
+            &tokenize_js_for_shadow_scan("const e = expect(structuredClone);\n"),
+            "structuredClone"
+        ));
+        assert!(!tokens_leak_global_spy_mock_state(
+            &tokenize_js_for_shadow_scan("expect(structuredClone).toHaveBeenCalled();\n"),
+            "structuredClone"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
