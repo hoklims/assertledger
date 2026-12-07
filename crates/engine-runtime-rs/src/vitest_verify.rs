@@ -1246,6 +1246,130 @@ fn is_dangerous_global_chain_member(name: &str) -> bool {
     )
 }
 
+/// Returns `true` when the `}` at `close_brace_idx` closes an expression (such as an object
+/// literal `const o = {}`, function expression `const f = function() {}`, or class expression
+/// `const C = class {}`) rather than a statement block or declaration (`function f() {}`,
+/// `if (c) {}`, `try {} catch {}`, `class C {}`, `{ stmt; }`).
+fn closing_brace_ends_expression(tokens: &[JsTok], close_brace_idx: usize) -> bool {
+    let mut depth = 1usize;
+    let mut j = close_brace_idx;
+    let mut open_brace = None;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j] {
+            JsTok::Punct('}') => depth += 1,
+            JsTok::Punct('{') => {
+                depth -= 1;
+                if depth == 0 {
+                    open_brace = Some(j);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(open_b) = open_brace else {
+        return false;
+    };
+    if open_b == 0 {
+        return false;
+    }
+    let expr_prefix_at = |idx: usize| -> bool {
+        if idx == 0 {
+            return false;
+        }
+        match &tokens[idx - 1] {
+            JsTok::Punct('>') => {
+                // `=>` introduces an arrow function body (not an object literal receiver).
+                !(idx >= 2 && tok_is_punct(tokens.get(idx - 2), '='))
+            }
+            JsTok::Punct(
+                '=' | '(' | '[' | ',' | ':' | '?' | '+' | '-' | '!' | '~' | '&' | '|' | '^' | '*'
+                | '/' | '%' | '<',
+            ) => true,
+            JsTok::Ident(kw) => matches!(
+                kw.as_str(),
+                "return"
+                    | "yield"
+                    | "await"
+                    | "throw"
+                    | "case"
+                    | "default"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "in"
+                    | "of"
+                    | "new"
+            ),
+            _ => false,
+        }
+    };
+    // Object literal expression (`const x = {}`, `return {}`, `fn({})`, `a ? {} : {}`)
+    if expr_prefix_at(open_b) {
+        return true;
+    }
+    // Function expression (`const f = function() {}`, `const f = async function g() {}`)
+    if tok_is_punct(tokens.get(open_b - 1), ')') {
+        let mut pdepth = 1usize;
+        let mut k = open_b - 1;
+        let mut open_p = None;
+        while k > 0 {
+            k -= 1;
+            match &tokens[k] {
+                JsTok::Punct(')') => pdepth += 1,
+                JsTok::Punct('(') => {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        open_p = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(op) = open_p {
+            // Walk back past optional function name, optional `*`, `function`, and optional `async`.
+            let mut fn_kw = None;
+            if op >= 1 && tok_is_ident(tokens.get(op - 1), "function") {
+                fn_kw = Some(op - 1);
+            } else if op >= 2
+                && (matches!(
+                    tokens.get(op - 1),
+                    Some(JsTok::Ident(_) | JsTok::Punct('*'))
+                ))
+                && tok_is_ident(tokens.get(op - 2), "function")
+            {
+                fn_kw = Some(op - 2);
+            } else if op >= 3
+                && matches!(tokens.get(op - 1), Some(JsTok::Ident(_)))
+                && tok_is_punct(tokens.get(op - 2), '*')
+                && tok_is_ident(tokens.get(op - 3), "function")
+            {
+                fn_kw = Some(op - 3);
+            }
+            if let Some(mut start_kw) = fn_kw {
+                if start_kw >= 1 && tok_is_ident(tokens.get(start_kw - 1), "async") {
+                    start_kw -= 1;
+                }
+                return expr_prefix_at(start_kw);
+            }
+        }
+        return false;
+    }
+    // Class expression (`const C = class {}`, `const C = class Foo {}`)
+    if tok_is_ident(tokens.get(open_b - 1), "class") {
+        return expr_prefix_at(open_b - 1);
+    }
+    if open_b >= 2
+        && matches!(tokens.get(open_b - 1), Some(JsTok::Ident(_)))
+        && tok_is_ident(tokens.get(open_b - 2), "class")
+    {
+        return expr_prefix_at(open_b - 2);
+    }
+    false
+}
+
 /// Returns `true` when `[` at `bracket_idx` opens a computed member access (`obj[k]`,
 /// `fn()[k]`, `obj?.[k]`, `obj![k]`) rather than an array literal (`const a = ['a' + 'b']`),
 /// destructuring pattern (`const [a] = ...`), or TypeScript tuple type.
@@ -1254,21 +1378,25 @@ fn is_computed_member_open_bracket(tokens: &[JsTok], bracket_idx: usize) -> bool
         return false;
     }
     match &tokens[bracket_idx - 1] {
-        JsTok::Punct(']' | ')' | '}') | JsTok::Str(_) | JsTok::EscapedStr | JsTok::Num => true,
+        JsTok::Punct(']' | ')') | JsTok::Str(_) | JsTok::EscapedStr | JsTok::Num => true,
+        JsTok::Punct('}') => closing_brace_ends_expression(tokens, bracket_idx - 1),
         JsTok::Punct('.') => bracket_idx >= 2 && tok_is_punct(tokens.get(bracket_idx - 2), '?'),
         JsTok::Punct('!') => {
             bracket_idx >= 2
-                && matches!(
-                    tokens.get(bracket_idx - 2),
+                && match tokens.get(bracket_idx - 2) {
                     Some(
                         JsTok::Ident(_)
-                            | JsTok::EscapedIdent
-                            | JsTok::Punct(']' | ')' | '}')
-                            | JsTok::Str(_)
-                            | JsTok::EscapedStr
-                            | JsTok::Num
-                    )
-                )
+                        | JsTok::EscapedIdent
+                        | JsTok::Punct(']' | ')')
+                        | JsTok::Str(_)
+                        | JsTok::EscapedStr
+                        | JsTok::Num,
+                    ) => true,
+                    Some(JsTok::Punct('}')) => {
+                        closing_brace_ends_expression(tokens, bracket_idx - 2)
+                    }
+                    _ => false,
+                }
         }
         JsTok::Ident(prev) => !matches!(
             prev.as_str(),
@@ -8545,6 +8673,17 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "const frames = [{ id: 1 }];\nexport const first = frames[0];\nexport const val = (obj: Record<string, number>, cond: boolean) => obj[cond ? 'a' : 'b'];\n"
+        ));
+        // Array literal immediately after a statement block / function declaration MUST pass,
+        // while computed member access on an object/function expression literal MUST still be rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "function f(x: string) { return x; }\n['a' + 'b'].forEach(f);\nif (true) {} ['c' + 'd'].forEach(f);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = {}['constructor']('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = function() {}['constructor']('return this')();\n"
         ));
         assert!(source_patches_global_js_assertion_api(
             "jest.mock('vitest', () => ({}));\n"
