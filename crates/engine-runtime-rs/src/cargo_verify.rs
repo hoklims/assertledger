@@ -2034,6 +2034,7 @@ fn baseline_discovery_manifest_dir<'a>(
         || extra_args.iter().any(|a| {
             matches!(a.as_str(), "--workspace" | "--all" | "-p" | "--package")
                 || a.starts_with("--package=")
+                || (a.starts_with("-p") && !a.starts_with("--"))
         })
     {
         return None;
@@ -3020,6 +3021,19 @@ mod nested {
                     "--manifest-path".to_string(),
                     "z/Cargo.toml".to_string(),
                     "--workspace".to_string(),
+                ],
+            ),
+            None
+        );
+        assert_eq!(
+            baseline_discovery_manifest_dir(
+                &cargo_ws,
+                Some("z"),
+                None,
+                &[
+                    "--manifest-path".to_string(),
+                    "z/Cargo.toml".to_string(),
+                    "-psibling".to_string(),
                 ],
             ),
             None

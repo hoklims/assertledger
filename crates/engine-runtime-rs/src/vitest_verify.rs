@@ -1495,6 +1495,77 @@ fn is_tracked_scope_binding_name(name: &str) -> bool {
     matches!(name, "window" | "self" | "frames" | "top" | "parent")
 }
 
+/// Positively proves that a `const window = <RHS>` / `const self = <RHS>` initializer produces a
+/// freshly constructed non-global value (object/array literal without spread, primitive literal,
+/// or `new Date/Map/Set/RegExp/URL(...)`) rather than aliasing any DOM Window reference such as
+/// `document.defaultView`, `iframe.contentWindow`, or an opaque variable/call.
+fn rhs_has_proven_non_global_provenance(
+    tokens: &[JsTok],
+    start: usize,
+    end: usize,
+    scopes: &[HashSet<String>],
+) -> bool {
+    if start >= end || expr_tokens_reference_unshadowed_global(tokens, start, end, scopes) {
+        return false;
+    }
+    // Single primitive literal: `42`, `'x'`, `true`, `false`, `null`, `undefined` (or signed `-1`)
+    if end == start + 1 {
+        return matches!(&tokens[start], JsTok::Num | JsTok::Str(_) | JsTok::Regex)
+            || matches!(
+                &tokens[start],
+                JsTok::Ident(s) if matches!(s.as_str(), "true" | "false" | "null" | "undefined")
+            );
+    }
+    if end == start + 2
+        && matches!(tokens.get(start), Some(JsTok::Punct('+' | '-')))
+        && matches!(tokens.get(start + 1), Some(JsTok::Num))
+    {
+        return true;
+    }
+    // Plain object or array literal `{ ... }` / `[ ... ]` (must span the full RHS, with no spread `...`)
+    if matches!(tokens.get(start), Some(JsTok::Punct('{' | '['))) {
+        let open_ch = match tokens[start] {
+            JsTok::Punct(ch) => ch,
+            _ => unreachable!(),
+        };
+        let close_ch = if open_ch == '{' { '}' } else { ']' };
+        let mut depth = 1usize;
+        let mut j = start + 1;
+        while j < end && depth > 0 {
+            match tokens[j] {
+                JsTok::Punct(c) if c == open_ch => depth += 1,
+                JsTok::Punct(c) if c == close_ch => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth == 0 && j == end {
+            // Reject spread (`...`) inside the literal so `{ ...globalThis }` cannot sneak in.
+            let has_spread = (start + 1..end.saturating_sub(2)).any(|k| {
+                tok_is_punct(tokens.get(k), '.')
+                    && tok_is_punct(tokens.get(k + 1), '.')
+                    && tok_is_punct(tokens.get(k + 2), '.')
+            });
+            return !has_spread;
+        }
+        return false;
+    }
+    // Known safe non-global constructors: `new Date(...)`, `new Map(...)`, `new Set(...)`,
+    // `new RegExp(...)`, `new URL(...)`
+    if tok_is_ident(tokens.get(start), "new")
+        && matches!(
+            tokens.get(start + 1),
+            Some(JsTok::Ident(c)) if matches!(c.as_str(), "Date" | "Map" | "Set" | "RegExp" | "URL")
+        )
+        && tok_is_punct(tokens.get(start + 2), '(')
+        && let Some(close_p) = find_matching_paren(tokens, start + 2)
+        && close_p + 1 == end
+    {
+        return true;
+    }
+    false
+}
+
 /// Checks whether a token slice (an initializer RHS, iterable expression, or default parameter
 /// value) references any unshadowed global object or bare `this` that could alias `globalThis`.
 fn expr_tokens_reference_unshadowed_global(
@@ -1787,7 +1858,7 @@ fn extract_safe_shadowable_bindings(
                       def_start: &mut Option<usize>,
                       item_end: usize| {
         let safe = match *def_start {
-            Some(ds) => !expr_tokens_reference_unshadowed_global(tokens, ds, item_end, scopes),
+            Some(ds) => rhs_has_proven_non_global_provenance(tokens, ds, item_end, scopes),
             None => true,
         };
         if safe {
@@ -2077,6 +2148,15 @@ fn collect_lexically_shadowed_window_self_indices(
             }
         }
 
+        // Fail closed for the entire file if any DOM Window accessor (`defaultView`, `contentWindow`,
+        // `opener`) appears anywhere (including as a property access like `document.defaultView`),
+        // preventing both `const window = document.defaultView` and `f(document.defaultView)`.
+        if let JsTok::Ident(name) = &tokens[i]
+            && matches!(name.as_str(), "defaultView" | "contentWindow" | "opener")
+            && !is_obj_or_type_property_key(tokens, i)
+        {
+            return HashSet::new();
+        }
         // Record lexically shadowed uses of `window` / `self`, and fail closed for the entire file
         // if any unshadowed DOM window alias (`frames`, `top`, `parent`), bare `this`, or dynamic
         // code/reflection primitive (`eval`, `Function`, `Reflect`) appears in value position
@@ -2221,7 +2301,15 @@ fn collect_lexically_shadowed_window_self_indices(
                         }
                         rhs_end += 1;
                     }
-                    if !expr_tokens_reference_unshadowed_global(tokens, sep + 1, rhs_end, &scopes) {
+                    let has_window_or_self_binding = bindings
+                        .iter()
+                        .any(|(_, n)| is_shadowable_dom_global_name(n));
+                    let rhs_allowed = if is_for_iter || !has_window_or_self_binding {
+                        !expr_tokens_reference_unshadowed_global(tokens, sep + 1, rhs_end, &scopes)
+                    } else {
+                        rhs_has_proven_non_global_provenance(tokens, sep + 1, rhs_end, &scopes)
+                    };
+                    if rhs_allowed {
                         let is_for_header = i >= 2
                             && tok_is_ident(tokens.get(i - 2), "for")
                             && tok_is_punct(tokens.get(i - 1), '(');
@@ -6247,6 +6335,23 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const x = this; const window = x; const g = window;\n"
+        ));
+        // DOM-derived Window aliases (`document.defaultView`, `iframe.contentWindow`, opaque
+        // initializers `const window = getGlobal()`) MUST fail closed!
+        assert!(source_patches_global_js_assertion_api(
+            "const window = document.defaultView; const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const window = document.defaultView; const g = window; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: DayWindow) { const g = window; g['ex' + 'pect'] = fake; }\nf(document.defaultView);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = iframe.contentWindow; const g = window;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = getOpaque(); const g = window;\n"
         ));
         // Legitimate local `const top` or `this.method(window)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
