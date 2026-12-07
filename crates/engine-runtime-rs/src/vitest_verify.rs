@@ -1333,8 +1333,6 @@ fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
 
 const ALLOWED_VI_SAFE_METHODS: &[&str] = &[
     "fn",
-    "isFakeTimers",
-    "isMockFunction",
     "useFakeTimers",
     "useRealTimers",
     "advanceTimersByTime",
@@ -2466,7 +2464,10 @@ fn helper_assertion_call_chain_is_non_mutating(
     if root_name == Some("vi") {
         let vi_root_idx = member_start.checked_sub(1);
         return props.len() == 1
-            && (ALLOWED_VI_SAFE_METHODS.contains(&props[0])
+            && ((ALLOWED_VI_SAFE_METHODS.contains(&props[0])
+                && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
+                    !global_chain_has_dangerous_continuation(tokens, close_p)
+                }))
                 || is_safe_vi_helper_call(tokens, vi_root_idx, props[0], chain_end).is_some());
     }
     match props.as_slice() {
@@ -2497,7 +2498,10 @@ fn helper_assertion_call_chain_is_non_mutating(
             ((*p0 == "strict" || *p0 == "assert") && ALLOWED_ASSERT_METHODS.contains(p1))
                 || (*p0 == "expect" && ALLOWED_EXPECT_STATIC_MEMBERS.contains(p1))
                 || (*p0 == "vi"
-                    && (ALLOWED_VI_SAFE_METHODS.contains(p1)
+                    && ((ALLOWED_VI_SAFE_METHODS.contains(p1)
+                        && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
+                            !global_chain_has_dangerous_continuation(tokens, close_p)
+                        }))
                         || is_safe_vi_helper_call(
                             tokens,
                             member_start.checked_sub(1),
@@ -6537,6 +6541,14 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nconst g = expect(vi.mocked(f)).constructor('return this')();\n"
+        ));
+        // Unvalidated `vi` predicates (`vi.isFakeTimers()`) and `.constructor(...)` continuations
+        // off allowlisted `vi` methods (`vi.fn().constructor(...)`) MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst g = vi.isFakeTimers().constructor.constructor('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst g = vi.fn().constructor('return this')();\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
