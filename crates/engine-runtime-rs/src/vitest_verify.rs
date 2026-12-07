@@ -1239,11 +1239,29 @@ fn is_dangerous_global_chain_member(name: &str) -> bool {
     )
 }
 
-/// Checks every chained continuation after `start_idx` on a global-object access
+fn global_chain_has_dangerous_continuation(tokens: &[JsTok], start_idx: usize) -> bool {
+    global_chain_has_dangerous_continuation_inner(tokens, start_idx, false)
+}
+
+fn vi_safe_call_has_dangerous_continuation(tokens: &[JsTok], close_paren: usize) -> bool {
+    global_chain_has_dangerous_continuation_inner(tokens, close_paren, true)
+}
+
+/// Checks every chained continuation after `start_idx` on a global-object or `vi` access
 /// (`.prop`, `?.prop`, `[...]`, `?.[...]`, `(...)`, `?.(...)`, and TypeScript non-null `!`)
 /// and returns `true` if any step uses computed brackets, reaches a prototype/DOM-window/assertion
 /// escape property, or has malformed delimiters.
-fn global_chain_has_dangerous_continuation(tokens: &[JsTok], start_idx: usize) -> bool {
+fn global_chain_has_dangerous_continuation_inner(
+    tokens: &[JsTok],
+    start_idx: usize,
+    allow_local_mock_impl: bool,
+) -> bool {
+    let is_dangerous = |s: &str| {
+        if allow_local_mock_impl && matches!(s, "mockImplementation" | "mockImplementationOnce") {
+            return false;
+        }
+        is_dangerous_global_chain_member(s)
+    };
     let mut cur = start_idx + 1;
     while cur < tokens.len() {
         // Step over TypeScript non-null assertions (e.g. `window.document!.defaultView`).
@@ -1259,7 +1277,7 @@ fn global_chain_has_dangerous_continuation(tokens: &[JsTok], start_idx: usize) -
         if tok_is_punct(tokens.get(cur), '.') {
             match tokens.get(cur + 1) {
                 Some(JsTok::Ident(s)) => {
-                    if is_dangerous_global_chain_member(s) {
+                    if is_dangerous(s) {
                         return true;
                     }
                     cur += 2;
@@ -1271,7 +1289,7 @@ fn global_chain_has_dangerous_continuation(tokens: &[JsTok], start_idx: usize) -
         if tok_is_punct(tokens.get(cur), '?') && tok_is_punct(tokens.get(cur + 1), '.') {
             match tokens.get(cur + 2) {
                 Some(JsTok::Ident(s)) => {
-                    if is_dangerous_global_chain_member(s) {
+                    if is_dangerous(s) {
                         return true;
                     }
                     cur += 3;
@@ -1858,6 +1876,106 @@ fn stub_global_tokens_forbid_unsafe_mock_mutation(tokens: &[JsTok]) -> bool {
     true
 }
 
+/// Validates that an arrow function's parenthesized parameter list `tokens[start..end]`
+/// contains ONLY non-evaluative identifier parameters (optional `...` rest, optional `?`,
+/// optional simple TS type annotations like `: string` / `: RequestInit[]`), rejecting
+/// default initializers (`y = box.push(x)`), destructuring patterns (`{ a = ... }`), and calls.
+fn arrow_params_are_non_evaluative(tokens: &[JsTok], start: usize, end: usize) -> bool {
+    let mut cur = start;
+    while cur < end {
+        // Optional `...` rest parameter prefix
+        if cur + 2 < end
+            && tok_is_punct(tokens.get(cur), '.')
+            && tok_is_punct(tokens.get(cur + 1), '.')
+            && tok_is_punct(tokens.get(cur + 2), '.')
+        {
+            cur += 3;
+        }
+        let Some(JsTok::Ident(_)) = tokens.get(cur) else {
+            return false;
+        };
+        cur += 1;
+        if cur < end && tok_is_punct(tokens.get(cur), '?') {
+            cur += 1;
+        }
+        if cur < end && tok_is_punct(tokens.get(cur), ':') {
+            cur += 1;
+            let mut saw_type = false;
+            let mut angle_depth = 0usize;
+            while cur < end {
+                match tokens.get(cur) {
+                    Some(JsTok::Punct(',')) if angle_depth == 0 => break,
+                    Some(JsTok::Ident(_)) => {
+                        saw_type = true;
+                        cur += 1;
+                    }
+                    Some(JsTok::Punct('|' | '&')) => {
+                        cur += 1;
+                    }
+                    Some(JsTok::Punct('<')) => {
+                        angle_depth += 1;
+                        cur += 1;
+                    }
+                    Some(JsTok::Punct('>')) if angle_depth > 0 => {
+                        angle_depth -= 1;
+                        cur += 1;
+                    }
+                    Some(JsTok::Punct('[')) if tok_is_punct(tokens.get(cur + 1), ']') => {
+                        cur += 2;
+                    }
+                    _ => return false,
+                }
+            }
+            if !saw_type || angle_depth != 0 {
+                return false;
+            }
+        }
+        if cur < end {
+            if tok_is_punct(tokens.get(cur), ',') {
+                cur += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validates that an optional TypeScript return type annotation `tokens[start..end]` contains
+/// only non-evaluative type tokens (no `=`, `(`, `{`, calls, or expressions).
+fn arrow_return_type_is_simple(tokens: &[JsTok], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let mut cur = start;
+    let mut saw_type = false;
+    let mut angle_depth = 0usize;
+    while cur < end {
+        match tokens.get(cur) {
+            Some(JsTok::Ident(_)) => {
+                saw_type = true;
+                cur += 1;
+            }
+            Some(JsTok::Punct('|' | '&' | ',')) => {
+                cur += 1;
+            }
+            Some(JsTok::Punct('<')) => {
+                angle_depth += 1;
+                cur += 1;
+            }
+            Some(JsTok::Punct('>')) if angle_depth > 0 => {
+                angle_depth -= 1;
+                cur += 1;
+            }
+            Some(JsTok::Punct('[')) if tok_is_punct(tokens.get(cur + 1), ']') => {
+                cur += 2;
+            }
+            _ => return false,
+        }
+    }
+    saw_type && angle_depth == 0
+}
+
 /// Strips trailing simple TypeScript `as <Type>` assertions (e.g. `{ matches: false } as MediaQueryList`
 /// or `x as unknown as Foo`) from `tokens[start..end]`.
 fn strip_trailing_simple_ts_as(tokens: &[JsTok], start: usize, mut end: usize) -> usize {
@@ -1904,11 +2022,13 @@ fn stub_global_const_expr_is_safe(
     if stub_global_value_slice_has_forbidden_tokens(slice) {
         return false;
     }
-    // 1. Primitive literal (`"..."`, number, `-num`, `true`, `false`, `null`, `undefined`).
+    // 1. Primitive literal (`"..."`, number, `-num`, `true`, `false`, `null`).
+    //    NOTE: `undefined` is intentionally excluded because it is a shadowable JS identifier
+    //    (e.g. `function install(undefined) { vi.stubGlobal('g', () => undefined); }`); use `() => {}`.
     if slice.len() == 1 {
         return match &slice[0] {
             JsTok::Str(_) | JsTok::Num => true,
-            JsTok::Ident(s) => matches!(s.as_str(), "true" | "false" | "null" | "undefined"),
+            JsTok::Ident(s) => matches!(s.as_str(), "true" | "false" | "null"),
             _ => false,
         };
     }
@@ -1916,7 +2036,8 @@ fn stub_global_const_expr_is_safe(
         return true;
     }
     // 2. Inline constant arrow function (`[async] (...) [: Ret] => <empty-block | return const | const>`
-    //    or `[async] x => <empty-block | return const | const>`).
+    //    or `[async] x => <empty-block | return const | const>`), with strictly non-evaluative
+    //    parameters (no default initializers `y = expr`, no destructuring, no calls).
     let arrow_base = if tok_is_ident(tokens.get(start), "async") {
         start + 1
     } else {
@@ -1925,9 +2046,12 @@ fn stub_global_const_expr_is_safe(
     let arrow_body_start = if arrow_base < end && tok_is_punct(tokens.get(arrow_base), '(') {
         if let Some(close_p) = find_matching_paren(tokens, arrow_base)
             && close_p < end
+            && arrow_params_are_non_evaluative(tokens, arrow_base + 1, close_p)
         {
             let mut arrow_pos = close_p + 1;
+            let mut ret_type_ok = true;
             if tok_is_punct(tokens.get(arrow_pos), ':') {
+                let ret_start = arrow_pos + 1;
                 while arrow_pos + 1 < end {
                     if tok_is_punct(tokens.get(arrow_pos), '=')
                         && tok_is_punct(tokens.get(arrow_pos + 1), '>')
@@ -1936,8 +2060,10 @@ fn stub_global_const_expr_is_safe(
                     }
                     arrow_pos += 1;
                 }
+                ret_type_ok = arrow_return_type_is_simple(tokens, ret_start, arrow_pos);
             }
-            if arrow_pos + 1 < end
+            if ret_type_ok
+                && arrow_pos + 1 < end
                 && tok_is_punct(tokens.get(arrow_pos), '=')
                 && tok_is_punct(tokens.get(arrow_pos + 1), '>')
             {
@@ -3111,7 +3237,7 @@ fn helper_assertion_call_chain_is_non_mutating(
         return props.len() == 1
             && ((ALLOWED_VI_SAFE_METHODS.contains(&props[0])
                 && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
-                    !global_chain_has_dangerous_continuation(tokens, close_p)
+                    !vi_safe_call_has_dangerous_continuation(tokens, close_p)
                 }))
                 || is_safe_vi_helper_call(tokens, vi_root_idx, props[0], chain_end).is_some());
     }
@@ -3145,7 +3271,7 @@ fn helper_assertion_call_chain_is_non_mutating(
                 || (*p0 == "vi"
                     && ((ALLOWED_VI_SAFE_METHODS.contains(p1)
                         && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
-                            !global_chain_has_dangerous_continuation(tokens, close_p)
+                            !vi_safe_call_has_dangerous_continuation(tokens, close_p)
                         }))
                         || is_safe_vi_helper_call(
                             tokens,
@@ -7306,6 +7432,21 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nvi.stubGlobal('fetch', async () => ({ ok: true, json: async () => ({ id: 1 }) }));\n"
+        ));
+        // Evaluative arrow default parameters (`(x, y = box.push(x)) => 0`) and shadowable
+        // `undefined` inside `stubGlobal` arrows MUST be rejected, while ordinary local
+        // `vi.fn().mockImplementation(() => 42)` remains allowed!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('stash', (x, y = box.push(x)) => 0);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nfunction install(undefined) { vi.stubGlobal('getG', () => undefined); }\ninstall(frames);\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn().mockImplementation(() => 42);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst g = vi.fn().mockImplementation(() => 42).constructor('return this')();\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
