@@ -1370,6 +1370,34 @@ fn closing_brace_ends_expression(tokens: &[JsTok], close_brace_idx: usize) -> bo
     false
 }
 
+/// Returns `true` when the `)` at `close_paren_idx` closes a control-flow statement header
+/// (`if (...)`, `while (...)`, `for (...)`, `with (...)`) rather than a value expression, so an
+/// immediately following `[...]` (e.g. `if (ready) ['a' + 'b'].forEach(log);`) is an array literal.
+fn closing_paren_ends_control_flow_header(tokens: &[JsTok], close_paren_idx: usize) -> bool {
+    let mut depth = 1usize;
+    let mut j = close_paren_idx;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j] {
+            JsTok::Punct(')') => depth += 1,
+            JsTok::Punct('(') => {
+                depth -= 1;
+                if depth == 0 {
+                    return j > 0
+                        && !tok_is_punct(tokens.get(j.saturating_sub(2)), '.')
+                        && matches!(
+                            tokens.get(j - 1),
+                            Some(JsTok::Ident(kw))
+                                if matches!(kw.as_str(), "if" | "while" | "for" | "with")
+                        );
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Returns `true` when `[` at `bracket_idx` opens a computed member access (`obj[k]`,
 /// `fn()[k]`, `obj?.[k]`, `obj![k]`) rather than an array literal (`const a = ['a' + 'b']`),
 /// destructuring pattern (`const [a] = ...`), or TypeScript tuple type.
@@ -1378,7 +1406,8 @@ fn is_computed_member_open_bracket(tokens: &[JsTok], bracket_idx: usize) -> bool
         return false;
     }
     match &tokens[bracket_idx - 1] {
-        JsTok::Punct(']' | ')') | JsTok::Str(_) | JsTok::EscapedStr | JsTok::Num => true,
+        JsTok::Punct(']') | JsTok::Str(_) | JsTok::EscapedStr | JsTok::Num => true,
+        JsTok::Punct(')') => !closing_paren_ends_control_flow_header(tokens, bracket_idx - 1),
         JsTok::Punct('}') => closing_brace_ends_expression(tokens, bracket_idx - 1),
         JsTok::Punct('.') => bracket_idx >= 2 && tok_is_punct(tokens.get(bracket_idx - 2), '?'),
         JsTok::Punct('!') => {
@@ -1734,6 +1763,24 @@ fn vi_call_result_is_unescaped_statement(
     vi_root_idx: usize,
     paren_idx: usize,
 ) -> bool {
+    let Some(close_paren) = find_matching_paren(tokens, paren_idx) else {
+        return false;
+    };
+    // Explicitly discarded `void vi.<method>(...)` (e.g. `afterEach(() => void vi.clearAllMocks())`)
+    // always evaluates to `undefined`, so the returned `vi` receiver cannot escape as long as no
+    // property/call continuation is chained onto the call itself.
+    if vi_root_idx > 0
+        && tok_is_ident(tokens.get(vi_root_idx - 1), "void")
+        && !tok_is_punct(tokens.get(vi_root_idx.saturating_sub(2)), '.')
+    {
+        return match tokens.get(close_paren + 1) {
+            None | Some(JsTok::Punct(';' | '}' | ')' | ',')) => true,
+            Some(JsTok::Ident(next)) => {
+                !matches!(next.as_str(), "in" | "instanceof" | "as" | "satisfies")
+            }
+            _ => false,
+        };
+    }
     // Strictly positive allowlist of tokens that may immediately precede a standalone
     // `vi.stubGlobal(...)` / `vi.mock(...)` expression statement (blocks `=`, `=>` (`>`),
     // `(`, `[`, `,`, `:`, `?`, unary/binary operators, `return`, `throw`, `yield`, `await`,
@@ -1785,9 +1832,6 @@ fn vi_call_result_is_unescaped_statement(
             return false;
         }
     }
-    let Some(close_paren) = find_matching_paren(tokens, paren_idx) else {
-        return false;
-    };
     // Strictly positive allowlist of tokens that may immediately follow the call's closing `)`:
     // EOF, `;`, `}`, or a new ASI statement identifier (blocks `[...]`, `.prop`, `(`, `)`, `]`,
     // `,`, operators, `as`/`satisfies`, and template tail `Str` from tagged templates like
@@ -3853,7 +3897,9 @@ fn local_window_derived_aliases_are_unsafe(
                 && !tok_is_punct(tokens.get(i + 1), '>')
                 && !matches!(
                     tokens.get(i.saturating_sub(1)),
-                    Some(JsTok::Punct('=' | '!' | '<' | '>'))
+                    Some(JsTok::Punct(
+                        '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+                    ))
                 )
             {
                 // Find start of LHS statement/declarator
@@ -3890,7 +3936,47 @@ fn local_window_derived_aliases_are_unsafe(
                     }
                     rhs_end += 1;
                 }
-                if rhs_reads_tainted(i + 1, rhs_end, &tainted) {
+                let rhs_is_primitive_math_or_cmp = {
+                    let mut md = 0usize;
+                    let mut is_prim = false;
+                    let mut m = i + 1;
+                    while m < rhs_end {
+                        match &tokens[m] {
+                            JsTok::Punct('(' | '[' | '{') => md += 1,
+                            JsTok::Punct(')' | ']' | '}') => md = md.saturating_sub(1),
+                            JsTok::Punct('-' | '*' | '/' | '%' | '<') if md == 0 && m > i + 1 => {
+                                is_prim = true;
+                                break;
+                            }
+                            JsTok::Punct('>')
+                                if md == 0
+                                    && m > i + 1
+                                    && !tok_is_punct(tokens.get(m - 1), '=') =>
+                            {
+                                is_prim = true;
+                                break;
+                            }
+                            JsTok::Punct('=' | '!')
+                                if md == 0 && tok_is_punct(tokens.get(m + 1), '=') =>
+                            {
+                                is_prim = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        m += 1;
+                    }
+                    is_prim
+                };
+                if !rhs_is_primitive_math_or_cmp && rhs_reads_tainted(i + 1, rhs_end, &tainted) {
+                    // Reject storing a tainted alias into an object/array property (`out.x = d`,
+                    // `out[0] = d`), which would escape the alias outside simple variable tracking.
+                    if i >= 2
+                        && (tok_is_punct(tokens.get(i - 1), ']')
+                            || tok_is_punct(tokens.get(i - 2), '.'))
+                    {
+                        return true;
+                    }
                     collect_lhs_targets(lhs_start, i, &mut newly_tainted);
                 }
             }
@@ -3942,6 +4028,45 @@ fn local_window_derived_aliases_are_unsafe(
             )
         {
             return true;
+        }
+        // Reject returning, yielding, throwing, arrow-returning, or storing a bare derived alias
+        // into an array/object container (`return d`, `return (d)`, `yield d`, `() => d`, `[d]`,
+        // `{ a: d }`, `{ d }`), while preserving scalar expressions (`return e - s`, `return s < e`,
+        // `return s.getTime()`).
+        let mut left_outer = i;
+        while left_outer > 0 && tok_is_punct(tokens.get(left_outer - 1), '(') {
+            left_outer -= 1;
+        }
+        let mut right_outer = i + 1;
+        while tok_is_punct(tokens.get(right_outer), ')')
+            && left_outer < i
+            && right_outer - (i + 1) < i - left_outer
+        {
+            right_outer += 1;
+        }
+        let next_ends_bare_value = matches!(
+            tokens.get(right_outer),
+            None | Some(JsTok::Punct(';' | '}' | ']' | ',' | ')'))
+        );
+        if next_ends_bare_value
+            && left_outer > 0
+            && !token_index_is_in_shadowing_binding_context(tokens, i)
+        {
+            let prev_escapes_bare_value = match tokens.get(left_outer - 1) {
+                Some(JsTok::Ident(kw)) => matches!(kw.as_str(), "return" | "yield" | "throw"),
+                Some(JsTok::Punct('>')) => {
+                    left_outer >= 2 && tok_is_punct(tokens.get(left_outer - 2), '=')
+                }
+                Some(JsTok::Punct('[' | '{' | ':')) => true,
+                Some(JsTok::Punct(',')) => {
+                    // Reject `[a, d]` / `{ a, d }` container element escapes (excluding var decls).
+                    !matches!(tokens.get(right_outer), Some(JsTok::Punct(')')))
+                }
+                _ => false,
+            };
+            if prev_escapes_bare_value {
+                return true;
+            }
         }
         // Reject passing a derived `window`/`self` alias directly as a call argument to an
         // arbitrary callee (`sink(d)`, `helper(a, d)`) unless the callee is a known pure scalar
@@ -4815,11 +4940,15 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             }
         }
         // Reject DOM Window bridge accessors (`.defaultView`, `?.defaultView`, `.contentWindow`,
-        // `?.contentWindow`) anywhere in workspace helpers so `document.defaultView` / `d.defaultView`
-        // / `iframe.contentWindow` can never recover an unguarded `Window`/`globalThis` reference.
+        // `?.contentWindow`) and deprecated prototype getter/setter installers (`__defineGetter__`,
+        // `__defineSetter__`) anywhere in workspace helpers.
         if matches!(
             tokens.get(i),
-            Some(JsTok::Ident(s)) if matches!(s.as_str(), "defaultView" | "contentWindow")
+            Some(JsTok::Ident(s))
+                if matches!(
+                    s.as_str(),
+                    "defaultView" | "contentWindow" | "__defineGetter__" | "__defineSetter__"
+                )
         ) && i > 0
             && tok_is_punct(tokens.get(i - 1), '.')
         {
@@ -4880,6 +5009,8 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                                 | "prototype"
                                 | "defaultView"
                                 | "contentWindow"
+                                | "__defineGetter__"
+                                | "__defineSetter__"
                         ) =>
                     {
                         return true;
@@ -9066,7 +9197,22 @@ mod tests {
             "function f(window: any, Number: any) { const d = window.safe; Number(d); }\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\n"
+            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\nafterEach(() => void vi.clearAllMocks());\n"
+        ));
+        // Returned / yielded / container-escaped Window-derived aliases AND `__defineGetter__`
+        // MUST be rejected, while control-flow header followed by array literal
+        // (`if (ready) ['a' + 'b'].forEach(log);`) MUST pass!
+        assert!(source_patches_global_js_assertion_api(
+            "function leak(window: any) { const d = window.safe; return d; }\nleak({ safe: frames });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function leak(window: any) { const d = window.safe; return () => d; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function install(g: any) { g.__defineGetter__('expect', () => fake); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "if (ready) ['a' + 'b'].forEach(log);\nwhile (more) ['c' + 'd'].forEach(log);\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),

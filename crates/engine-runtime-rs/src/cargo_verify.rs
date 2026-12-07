@@ -2285,6 +2285,11 @@ fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspa
             if !ft.is_file() {
                 continue;
             }
+            let is_relevant =
+                name_str.ends_with(".rs") || name_str == "Cargo.toml" || name_str == "Cargo.lock";
+            if !is_relevant {
+                continue;
+            }
             inspected += 1;
             if inspected > 16_384 {
                 facts.scan_truncated = true;
