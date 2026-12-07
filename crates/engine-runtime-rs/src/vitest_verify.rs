@@ -4479,8 +4479,10 @@ fn helper_assertion_call_chain_is_non_mutating(
             )
         };
         let is_concise_lifecycle_hook_call = |r: usize, paren_idx: usize| -> bool {
-            // Recognize `beforeEach(() => vi.foo())`, `beforeEach(async () => vi.foo())`,
-            // and `beforeEach(async () => await vi.foo())`.
+            // Recognize concise arrow callbacks in Vitest lifecycle hooks regardless of parameter
+            // form: `beforeEach(() => vi.foo())`, `beforeEach((ctx) => vi.foo())`,
+            // `beforeEach(({ task }) => vi.foo())`, `beforeEach(ctx => vi.foo())`,
+            // `beforeEach(async (ctx) => await vi.foo())`, with optional timeout argument.
             let r = if r > 0
                 && tok_is_ident(tokens.get(r - 1), "await")
                 && !tok_is_punct(tokens.get(r.saturating_sub(2)), '.')
@@ -4489,22 +4491,46 @@ fn helper_assertion_call_chain_is_non_mutating(
             } else {
                 r
             };
-            if r < 6
+            if r < 4
                 || !tok_is_punct(tokens.get(r - 1), '>')
                 || !tok_is_punct(tokens.get(r - 2), '=')
-                || !tok_is_punct(tokens.get(r - 3), ')')
-                || !tok_is_punct(tokens.get(r - 4), '(')
             {
                 return false;
             }
-            let hook_open_p = if r >= 7 && tok_is_ident(tokens.get(r - 5), "async") {
-                r - 6
-            } else {
-                r - 5
+            let mut param_start = match tokens.get(r - 3) {
+                Some(JsTok::Punct(')')) => {
+                    let mut pdepth = 1usize;
+                    let mut k = r - 3;
+                    let mut open_p = None;
+                    while k > 0 {
+                        k -= 1;
+                        match &tokens[k] {
+                            JsTok::Punct(')') => pdepth += 1,
+                            JsTok::Punct('(') => {
+                                pdepth -= 1;
+                                if pdepth == 0 {
+                                    open_p = Some(k);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(op) = open_p else {
+                        return false;
+                    };
+                    op
+                }
+                Some(JsTok::Ident(_)) => r - 3,
+                _ => return false,
             };
-            if hook_open_p == 0 || !tok_is_punct(tokens.get(hook_open_p), '(') {
+            if param_start > 0 && tok_is_ident(tokens.get(param_start - 1), "async") {
+                param_start -= 1;
+            }
+            if param_start < 2 || !tok_is_punct(tokens.get(param_start - 1), '(') {
                 return false;
             }
+            let hook_open_p = param_start - 1;
             let hook_idx = hook_open_p - 1;
             let Some(JsTok::Ident(hook)) = tokens.get(hook_idx) else {
                 return false;
@@ -9810,7 +9836,7 @@ mod tests {
             "function f(window: any, Number: any) { const d = window.safe; Number(d); }\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\nafterEach(() => void vi.clearAllMocks());\nbeforeEach(async () => { await vi.resetAllMocks(); });\nbeforeEach(async () => await vi.clearAllMocks());\n"
+            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\nafterEach(() => void vi.clearAllMocks());\nbeforeEach(async () => { await vi.resetAllMocks(); });\nbeforeEach(async () => await vi.clearAllMocks());\nbeforeEach((context) => vi.useFakeTimers());\nbeforeEach(({ task }) => vi.clearAllMocks());\nbeforeEach(async ctx => vi.restoreAllMocks());\n"
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nasync function leak() { const v = await vi.resetAllMocks(); return v; }\n"
