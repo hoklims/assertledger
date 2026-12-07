@@ -1777,12 +1777,23 @@ fn vi_call_result_is_unescaped_statement(
     let Some(close_paren) = find_matching_paren(tokens, paren_idx) else {
         return false;
     };
-    // Explicitly discarded `void vi.<method>(...)` (e.g. `afterEach(() => void vi.clearAllMocks())`)
+    // Step back across a leading `await` (`beforeEach(async () => { await vi.resetAllMocks(); })`)
+    // so standalone awaited cleanup statements pass while `const v = await vi.resetAllMocks()` and
+    // `return await vi.resetAllMocks()` remain rejected.
+    let root_idx = if vi_root_idx > 0
+        && tok_is_ident(tokens.get(vi_root_idx - 1), "await")
+        && !tok_is_punct(tokens.get(vi_root_idx.saturating_sub(2)), '.')
+    {
+        vi_root_idx - 1
+    } else {
+        vi_root_idx
+    };
+    // Explicitly discarded `void vi.<method>(...)` or `void await vi.<method>(...)`
     // always evaluates to `undefined`, so the returned `vi` receiver cannot escape as long as no
     // property/call continuation is chained onto the call itself.
-    if vi_root_idx > 0
-        && tok_is_ident(tokens.get(vi_root_idx - 1), "void")
-        && !tok_is_punct(tokens.get(vi_root_idx.saturating_sub(2)), '.')
+    if root_idx > 0
+        && tok_is_ident(tokens.get(root_idx - 1), "void")
+        && !tok_is_punct(tokens.get(root_idx.saturating_sub(2)), '.')
     {
         return match tokens.get(close_paren + 1) {
             None | Some(JsTok::Punct(';' | '}' | ')' | ',')) => true,
@@ -1796,8 +1807,8 @@ fn vi_call_result_is_unescaped_statement(
     // `vi.stubGlobal(...)` / `vi.mock(...)` expression statement (blocks `=`, `=>` (`>`),
     // `(`, `[`, `,`, `:`, `?`, unary/binary operators, `return`, `throw`, `yield`, `await`,
     // `export default`, etc.).
-    if vi_root_idx > 0 {
-        let allowed_pred = match tokens.get(vi_root_idx - 1) {
+    if root_idx > 0 {
+        let allowed_pred = match tokens.get(root_idx - 1) {
             Some(JsTok::Punct(';'))
             | Some(JsTok::Punct('}'))
             | Some(JsTok::Punct(')'))
@@ -1806,16 +1817,16 @@ fn vi_call_result_is_unescaped_statement(
             // Distinguish JS statement blocks (`() => { ... }`, `if (x) { ... }`, `try { ... }`,
             // `else { ... }`) from JSX expression containers (`<div value={...} />`, `<div>{...}</div>`).
             Some(JsTok::Punct('{')) => {
-                vi_root_idx == 1
+                root_idx == 1
                     || matches!(
-                        tokens.get(vi_root_idx - 2),
+                        tokens.get(root_idx - 2),
                         Some(JsTok::Punct(')' | ';' | '{' | '}'))
                     )
-                    || (vi_root_idx >= 3
-                        && tok_is_punct(tokens.get(vi_root_idx - 3), '=')
-                        && tok_is_punct(tokens.get(vi_root_idx - 2), '>'))
+                    || (root_idx >= 3
+                        && tok_is_punct(tokens.get(root_idx - 3), '=')
+                        && tok_is_punct(tokens.get(root_idx - 2), '>'))
                     || matches!(
-                        tokens.get(vi_root_idx - 2),
+                        tokens.get(root_idx - 2),
                         Some(JsTok::Ident(kw))
                             if matches!(kw.as_str(), "try" | "else" | "finally" | "do")
                     )
@@ -4331,7 +4342,16 @@ fn helper_assertion_call_chain_is_non_mutating(
             )
         };
         let is_concise_lifecycle_hook_call = |r: usize, paren_idx: usize| -> bool {
-            // Recognize both `beforeEach(() => vi.foo())` and `beforeEach(async () => vi.foo())`.
+            // Recognize `beforeEach(() => vi.foo())`, `beforeEach(async () => vi.foo())`,
+            // and `beforeEach(async () => await vi.foo())`.
+            let r = if r > 0
+                && tok_is_ident(tokens.get(r - 1), "await")
+                && !tok_is_punct(tokens.get(r.saturating_sub(2)), '.')
+            {
+                r - 1
+            } else {
+                r
+            };
             if r < 6
                 || !tok_is_punct(tokens.get(r - 1), '>')
                 || !tok_is_punct(tokens.get(r - 2), '=')
@@ -9608,7 +9628,10 @@ mod tests {
             "function f(window: any, Number: any) { const d = window.safe; Number(d); }\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\nafterEach(() => void vi.clearAllMocks());\n"
+            "import { vi, afterEach, beforeEach } from 'vitest';\nafterEach(() => vi.clearAllMocks(), 1000);\nbeforeEach(async () => vi.useFakeTimers(), 5000);\nafterEach(() => void vi.clearAllMocks());\nbeforeEach(async () => { await vi.resetAllMocks(); });\nbeforeEach(async () => await vi.clearAllMocks());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nasync function leak() { const v = await vi.resetAllMocks(); return v; }\n"
         ));
         // Returned / yielded / container-escaped Window-derived aliases AND `__defineGetter__`
         // MUST be rejected, while control-flow header followed by array literal
