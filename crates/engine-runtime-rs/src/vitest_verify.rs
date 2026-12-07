@@ -3162,7 +3162,14 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                         }
                     } else if matches!(
                         prop.as_str(),
-                        "globalThis" | "global" | "window" | "self" | "frames" | "top" | "parent"
+                        "globalThis"
+                            | "global"
+                            | "window"
+                            | "self"
+                            | "frames"
+                            | "top"
+                            | "parent"
+                            | "valueOf"
                     ) || (is_protected_js_binding_name(prop)
                         && (is_delete || is_js_assignment_op_at(&tokens, prop_idx + 1)))
                     {
@@ -3177,6 +3184,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                         if !is_protected_js_binding_name(s)
                             && s != "vi"
                             && s != "process"
+                            && s != "valueOf"
                             && !is_delete
                             && !is_js_assignment_op_at(&tokens, i + 4) => {}
                     _ => return true,
@@ -6438,6 +6446,12 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst el = <div>{vi.stubGlobal('fetch', () => {})}</div>;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window) { const g = window; g['ex' + 'pect'] = fake; }\nf(globalThis.valueOf());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = globalThis['valueOf']();\n"
         ));
         // Legitimate local `const top` or `this.method(window)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
