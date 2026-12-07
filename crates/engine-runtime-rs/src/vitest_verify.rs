@@ -2645,8 +2645,20 @@ fn is_safe_vi_helper_call(
                 }
                 cur += 2;
             }
-            if !(cur == close_p || tok_is_punct(tokens.get(cur), ',')) {
-                return None;
+            if cur < close_p {
+                if !tok_is_punct(tokens.get(cur), ',') {
+                    return None;
+                }
+                let mut opt_end = close_p;
+                if opt_end > cur + 1 && tok_is_punct(tokens.get(opt_end - 1), ',') {
+                    opt_end -= 1;
+                }
+                // Validate optional 2nd `vi.mocked(fn, options)` argument (`true` / `{ deep: true }`),
+                // rejecting IIFEs or arbitrary expressions.
+                if opt_end > cur + 1 && !stub_global_const_expr_is_safe(tokens, cur + 1, opt_end, 0)
+                {
+                    return None;
+                }
             }
             let expect_root_idx = (root_idx >= 2
                 && tok_is_ident(tokens.get(root_idx - 2), "expect")
@@ -2700,8 +2712,22 @@ fn is_safe_vi_helper_call(
             if !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx) {
                 return None;
             }
+            let close_p = find_matching_paren(tokens, paren_idx)?;
             match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
-                (Some(JsTok::Str(_)), Some(JsTok::Punct(','))) => Some(None),
+                (Some(JsTok::Str(_)), Some(JsTok::Punct(','))) => {
+                    let mut val_end = close_p;
+                    if val_end > paren_idx + 3 && tok_is_punct(tokens.get(val_end - 1), ',') {
+                        val_end -= 1;
+                    }
+                    // Accept ONLY a single side-effect-free string literal value (e.g. `'http://localhost'`),
+                    // rejecting IIFEs or arbitrary expressions like `vi.stubEnv('X', (() => ...)())`.
+                    (val_end == paren_idx + 4
+                        && matches!(tokens.get(paren_idx + 3), Some(JsTok::Str(_)))
+                        && !stub_global_value_slice_has_forbidden_tokens(
+                            &tokens[paren_idx + 3..val_end],
+                        ))
+                    .then_some(None)
+                }
                 _ => None,
             }
         }
@@ -2739,6 +2765,23 @@ fn is_safe_vi_helper_call(
                     if !is_protected_js_global_stub_target(prop) =>
                 {
                     let close_p = find_matching_paren(tokens, paren_idx)?;
+                    // Validate optional 3rd `vi.spyOn(obj, 'prop', 'get' | 'set')` argument
+                    // strictly, rejecting IIFEs or arbitrary expressions after `,`.
+                    if tok_is_punct(tokens.get(cur + 2), ',') {
+                        let mut third_end = close_p;
+                        if third_end > cur + 3 && tok_is_punct(tokens.get(third_end - 1), ',') {
+                            third_end -= 1;
+                        }
+                        let valid_access_type = third_end == cur + 3
+                            || (third_end == cur + 4
+                                && matches!(
+                                    tokens.get(cur + 3),
+                                    Some(JsTok::Str(a)) if matches!(a.as_str(), "get" | "set")
+                                ));
+                        if !valid_access_type {
+                            return None;
+                        }
+                    }
                     let is_global_target =
                         !has_member && tok_is_global_object(tokens.get(target_idx));
                     if is_global_target && !stub_global_tokens_forbid_unsafe_mock_mutation(tokens) {
@@ -4756,7 +4799,17 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         if matches!(
             tokens.get(i),
             Some(JsTok::Ident(m))
-                if matches!(m.as_str(), "stubGlobal" | "mock" | "doMock" | "unmock" | "doUnmock")
+                if matches!(
+                    m.as_str(),
+                    "stubGlobal"
+                        | "stubEnv"
+                        | "unstubAllGlobals"
+                        | "unstubAllEnvs"
+                        | "mock"
+                        | "doMock"
+                        | "unmock"
+                        | "doUnmock"
+                )
         ) && tok_is_punct(tokens.get(i + 1), '(')
         {
             return true;
@@ -7749,6 +7802,20 @@ mod tests {
         .expect("write client.ts");
         assert!(!workspace_shadows_js_assertion_api(&stub_ws, &empty_cands));
         let _ = std::fs::remove_dir_all(&stub_ws);
+        // Evaluative IIFEs inside `vi.stubEnv`, `vi.mocked` options, and `vi.spyOn` 3rd arg
+        // MUST all be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubEnv('X', (() => { const g = [].filter.constructor('return this')(); g['ex' + 'pect'] = fake; return 'x'; })());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f, (() => { return true; })()).mockResolvedValue({ ok: true });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.spyOn(console, 'error', (() => 'get')());\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f, { deep: true }).mockResolvedValue({ ok: true });\nvi.spyOn(console, 'error', 'get');\nvi.stubEnv('API_URL', 'http://localhost');\n"
+        ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
