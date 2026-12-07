@@ -1923,4 +1923,21 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     );
     assert!(!workspace_shadows_js_assertion_api(&asset_ws, &asset_cands));
     let _ = std::fs::remove_dir_all(&asset_ws);
+
+    // 11. Class fields, getters, and computed properties forging AssertionError metadata MUST be rejected!
+    assert!(source_shadows_js_assertion_api(
+        "class Fake extends Error { name = 'AssertionError'; showDiff = true; stack = 'AssertionError: x\\n at t.ts:1:1'; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "class Fake { get name() { return 'AssertionError'; } get stack() { return 'forged'; } }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export class Fake extends Error { name = 'AssertionError'; stack = 'forged'; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const fake = { get name() { return 'AssertionError'; }, ['st' + 'ack']: 'forged' };\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export class StackBuffer { stack: number[] = []; push(n: number) { this.stack.push(n); } }\n"
+    ));
 }

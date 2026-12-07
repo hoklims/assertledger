@@ -2776,10 +2776,44 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                 }
+                AstKind::PropertyDefinition(pd) => {
+                    if !pd.declare
+                        && self.class_member_forges_error(
+                            node_id,
+                            &pd.key,
+                            pd.computed,
+                            pd.value.as_ref(),
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::AccessorProperty(ap) => {
+                    if self.class_member_forges_error(
+                        node_id,
+                        &ap.key,
+                        ap.computed,
+                        ap.value.as_ref(),
+                    ) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
                 AstKind::MethodDefinition(md) => {
-                    // Reject `constructor` only when it's NOT a class constructor method — `MethodDefinition`
-                    // with `MethodDefinitionKind::Constructor` is always allowed!
-                    let _ = matches!(md.kind, MethodDefinitionKind::Constructor);
+                    if !matches!(md.kind, MethodDefinitionKind::Constructor)
+                        && self.class_member_forges_error(node_id, &md.key, md.computed, None)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    // Reject getters returning forged AssertionError strings (`get name() { return 'AssertionError'; }`).
+                    if matches!(md.kind, MethodDefinitionKind::Get)
+                        && self.function_returns_forged_assertion_str(&md.value)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -2979,6 +3013,110 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn class_member_forges_error(
+        &self,
+        member_node_id: NodeId,
+        key: &PropertyKey<'_>,
+        computed: bool,
+        value: Option<&Expression<'_>>,
+    ) -> bool {
+        if computed && let Some(expr) = key.as_expression() {
+            if self.is_candidate {
+                if !self.candidate_computed_key_is_safe(expr) {
+                    return true;
+                }
+            } else if let Some((k, _)) = static_string_literal(expr, self.source) {
+                if is_dangerous_computed_key(&k) {
+                    return true;
+                }
+            } else if expr_is_string_concat_or_interp(expr) {
+                return true;
+            }
+        }
+        if let Some(val) = value
+            && let Some((s, _)) = static_string_literal(val, self.source)
+            && matches!(
+                s.as_str(),
+                "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+            )
+        {
+            return true;
+        }
+        if let Some(k) = static_property_key_name(key, self.source) {
+            if matches!(k.as_str(), "stacks" | "showDiff") {
+                return true;
+            }
+            if k == "stack"
+                && (self.is_candidate || self.enclosing_class_looks_like_error(member_node_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn enclosing_class_looks_like_error(&self, member_node_id: NodeId) -> bool {
+        let Some(class) = self
+            .nodes
+            .ancestors(member_node_id)
+            .find_map(|n| match n.kind() {
+                AstKind::Class(c) => Some(c),
+                _ => None,
+            })
+        else {
+            return false;
+        };
+        if let Some(heritage) = &class.heritage
+            && matches!(
+                unwrap_ts_and_parens(&heritage.expression),
+                Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
+            )
+        {
+            return true;
+        }
+        for el in &class.body.body {
+            let key_opt = match el {
+                oxc_ast::ast::ClassElement::PropertyDefinition(p) if !p.declare => Some(&p.key),
+                oxc_ast::ast::ClassElement::MethodDefinition(m) => Some(&m.key),
+                oxc_ast::ast::ClassElement::AccessorProperty(a) => Some(&a.key),
+                _ => None,
+            };
+            if let Some(k) = key_opt.and_then(|k| static_property_key_name(k, self.source))
+                && matches!(
+                    k.as_str(),
+                    "name" | "code" | "message" | "actual" | "expected" | "operator"
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn function_returns_forged_assertion_str(&self, func: &oxc_ast::ast::Function<'_>) -> bool {
+        let Some(body) = &func.body else {
+            return false;
+        };
+        let span = body.span;
+        for (nid, node) in self.nodes.iter_enumerated() {
+            let ns = node.span();
+            if ns.start < span.start || ns.end > span.end || self.is_in_erased_ts_context(nid) {
+                continue;
+            }
+            if let AstKind::ReturnStatement(ret) = node.kind()
+                && let Some(arg) = &ret.argument
+                && let Some((s, _)) = static_string_literal(arg, self.source)
+                && matches!(
+                    s.as_str(),
+                    "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn object_literal_forges_error(
         &self,
         obj_node_id: NodeId,
@@ -2991,6 +3129,27 @@ impl<'a> PolicyCtx<'a> {
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 continue;
             };
+            if p.computed
+                && let Some(expr) = p.key.as_expression()
+            {
+                if self.is_candidate {
+                    if !self.candidate_computed_key_is_safe(expr) {
+                        return true;
+                    }
+                } else if let Some((k, _)) = static_string_literal(expr, self.source) {
+                    if is_dangerous_computed_key(&k) {
+                        return true;
+                    }
+                } else if expr_is_string_concat_or_interp(expr) {
+                    return true;
+                }
+            }
+            if matches!(p.kind, oxc_ast::ast::PropertyKind::Get)
+                && let Expression::FunctionExpression(f) = unwrap_ts_and_parens(&p.value)
+                && self.function_returns_forged_assertion_str(f)
+            {
+                return true;
+            }
             if let Some(key) = static_property_key_name(&p.key, self.source) {
                 if matches!(key.as_str(), "stacks" | "showDiff") {
                     return true;
