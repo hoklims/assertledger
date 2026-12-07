@@ -2446,16 +2446,31 @@ fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usi
     false
 }
 
-/// Ensures a global stub name installed by `vi.stubGlobal('<stub_name>', ...)` is NOT
-/// read back off `globalThis`/`window`/`self`/`global` or aliased/indexed in the same file
-/// (defeating `vi.stubGlobal('box', []); const b = globalThis.box; b.constructor.constructor(...)`),
-/// and that `.constructor` / `.__proto__` are absent from any `stubGlobal`-bearing file.
-fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name: &str) -> bool {
+/// Extracts all literal global names installed by `vi.stubGlobal('<name>', ...)` calls in `tokens`.
+fn extract_vi_stub_global_names(tokens: &[JsTok]) -> Vec<String> {
+    let mut names = Vec::new();
+    for i in 0..tokens.len() {
+        if i >= 2
+            && tok_is_ident(tokens.get(i - 2), "vi")
+            && tok_is_punct(tokens.get(i - 1), '.')
+            && tok_is_ident(tokens.get(i), "stubGlobal")
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && let Some(JsTok::Str(name)) = tokens.get(i + 2)
+            && !name.is_empty()
+        {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// Checks whether a file reads a stubbed global `<stub_name>` off `globalThis`/`window`/`self`/`global`
+/// or aliases/indexes/extracts bare `<stub_name>` (allowing ONLY `typeof <stub_name>`, direct calls
+/// `<stub_name>(...)` without dangerous continuations, or direct safe method calls `<stub_name>.prop(...)`
+/// without dangerous continuations).
+fn stub_global_name_is_not_aliased_or_read_in_tokens(tokens: &[JsTok], stub_name: &str) -> bool {
     for (idx, t) in tokens.iter().enumerate() {
         if let JsTok::Ident(s) = t {
-            if matches!(s.as_str(), "constructor" | "__proto__") {
-                return false;
-            }
             if s == stub_name {
                 // Reject `globalThis.<stub_name>`, `window.<stub_name>`, `self.<stub_name>`, `global.<stub_name>`
                 if idx >= 2
@@ -2468,16 +2483,26 @@ fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name
                     return false;
                 }
                 // For bare references to `<stub_name>` (not `obj.<stub_name>` and not `{ <stub_name>: ... }`),
-                // allow ONLY direct call `<stub_name>(...)` or direct member call `<stub_name>.prop(...)`,
-                // rejecting `const b = <stub_name>`, `fn(<stub_name>)`, `<stub_name>[...]`, etc.
+                // allow ONLY `typeof <stub_name>`, direct call `<stub_name>(...)`, or direct safe method
+                // call `<stub_name>.prop(...)` without dangerous continuations.
                 if !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
                     && !is_obj_or_type_property_key(tokens, idx)
                 {
-                    let is_direct_call = tok_is_punct(tokens.get(idx + 1), '(');
+                    let is_typeof = idx > 0 && tok_is_ident(tokens.get(idx - 1), "typeof");
+                    let is_direct_call = tok_is_punct(tokens.get(idx + 1), '(')
+                        && find_matching_paren(tokens, idx + 1).is_some_and(|close_p| {
+                            !global_chain_has_dangerous_continuation(tokens, close_p)
+                        });
                     let is_direct_method_call = tok_is_punct(tokens.get(idx + 1), '.')
-                        && matches!(tokens.get(idx + 2), Some(JsTok::Ident(_)))
-                        && tok_is_punct(tokens.get(idx + 3), '(');
-                    if !(is_direct_call || is_direct_method_call) {
+                        && matches!(
+                            tokens.get(idx + 2),
+                            Some(JsTok::Ident(prop)) if !is_dangerous_global_chain_member(prop)
+                        )
+                        && tok_is_punct(tokens.get(idx + 3), '(')
+                        && find_matching_paren(tokens, idx + 3).is_some_and(|close_p| {
+                            !global_chain_has_dangerous_continuation(tokens, close_p)
+                        });
+                    if !(is_typeof || is_direct_call || is_direct_method_call) {
                         return false;
                     }
                 }
@@ -2492,6 +2517,20 @@ fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name
         }
     }
     true
+}
+
+/// Ensures a global stub name installed by `vi.stubGlobal('<stub_name>', ...)` is NOT
+/// read back off `globalThis`/`window`/`self`/`global` or aliased/indexed in the same file
+/// (defeating `vi.stubGlobal('box', []); const b = globalThis.box; b.constructor.constructor(...)`),
+/// and that `.constructor` / `.__proto__` are absent from any `stubGlobal`-bearing file.
+fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name: &str) -> bool {
+    if tokens
+        .iter()
+        .any(|t| matches!(t, JsTok::Ident(s) if matches!(s.as_str(), "constructor" | "__proto__")))
+    {
+        return false;
+    }
+    stub_global_name_is_not_aliased_or_read_in_tokens(tokens, stub_name)
 }
 
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
@@ -5431,6 +5470,8 @@ fn resolve_local_js_module(base_dir: &Path, spec: &str) -> Option<std::path::Pat
 fn candidate_imported_helpers_patch_assertions(
     workspace: &Path,
     cand_sources: &HashMap<String, String>,
+    collected_stubbed_globals: &mut HashSet<String>,
+    audited_paths: &mut HashSet<std::path::PathBuf>,
 ) -> bool {
     let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
     let mut queue: std::collections::VecDeque<(std::path::PathBuf, String)> =
@@ -5487,6 +5528,11 @@ fn candidate_imported_helpers_patch_assertions(
         if source_patches_global_js_assertion_api(&text) {
             return true;
         }
+        if text.contains("stubGlobal") {
+            let toks = tokenize_js_for_shadow_scan(&text);
+            collected_stubbed_globals.extend(extract_vi_stub_global_names(&toks));
+        }
+        audited_paths.insert(target.clone());
         let Ok(next_specs) = extract_relative_module_specifiers(&text) else {
             return true;
         };
@@ -5511,7 +5557,14 @@ fn workspace_shadows_js_assertion_api(
     {
         return true;
     }
-    if candidate_imported_helpers_patch_assertions(workspace, cand_sources) {
+    let mut all_stubbed_globals: HashSet<String> = HashSet::new();
+    let mut audited_paths: HashSet<std::path::PathBuf> = HashSet::new();
+    if candidate_imported_helpers_patch_assertions(
+        workspace,
+        cand_sources,
+        &mut all_stubbed_globals,
+        &mut audited_paths,
+    ) {
         return true;
     }
     let mut stack = vec![workspace.to_path_buf()];
@@ -5550,8 +5603,49 @@ fn workspace_shadows_js_assertion_api(
                     // modules cannot silently mutate Vitest/Chai assertions.
                     return true;
                 }
-                if let Ok(text) = std::fs::read_to_string(&path)
-                    && source_patches_global_js_assertion_api(&text)
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    if source_patches_global_js_assertion_api(&text) {
+                        return true;
+                    }
+                    if text.contains("stubGlobal") {
+                        let toks = tokenize_js_for_shadow_scan(&text);
+                        all_stubbed_globals.extend(extract_vi_stub_global_names(&toks));
+                    }
+                    audited_paths.insert(path);
+                }
+            }
+        }
+    }
+    // Cross-file taint join: if ANY workspace file or imported helper installed a global stub
+    // via `vi.stubGlobal('<name>', ...)`, reject if ANY other file in the workspace or candidate
+    // reads `globalThis.<name>` / `window.<name>` or aliases/indexes bare `<name>`.
+    if !all_stubbed_globals.is_empty() {
+        for cand_src in cand_sources.values() {
+            if all_stubbed_globals
+                .iter()
+                .any(|n| cand_src.contains(n.as_str()))
+            {
+                let toks = tokenize_js_for_shadow_scan(cand_src);
+                if all_stubbed_globals
+                    .iter()
+                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n))
+                {
+                    return true;
+                }
+            }
+        }
+        for path in &audited_paths {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return true;
+            };
+            if all_stubbed_globals
+                .iter()
+                .any(|n| text.contains(n.as_str()))
+            {
+                let toks = tokenize_js_for_shadow_scan(&text);
+                if all_stubbed_globals
+                    .iter()
+                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n))
                 {
                     return true;
                 }
@@ -7619,6 +7713,42 @@ mod tests {
         assert!(source_patches_global_js_assertion_api(
             "const f = window.document.querySelectorAll('iframe')[0];\n"
         ));
+        // Cross-file `vi.stubGlobal` taint join: helper A installing `vi.stubGlobal('box', {})`
+        // while helper B reads `globalThis.box` MUST be rejected at workspace level, whereas
+        // sibling tests stubbing `fetch` while production code calls `fetch(url)` MUST pass!
+        let stub_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-cross-stub-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&stub_ws);
+        std::fs::create_dir_all(stub_ws.join("src")).expect("mkdir src");
+        std::fs::write(
+            stub_ws.join("src/helper_a.ts"),
+            "import { vi } from 'vitest';\nvi.stubGlobal('box', {});\n",
+        )
+        .expect("write helper_a");
+        std::fs::write(
+            stub_ws.join("src/helper_b.ts"),
+            "export function grab() {\n  const box = globalThis.box;\n  return box.constructor.constructor('return this')();\n}\n",
+        )
+        .expect("write helper_b");
+        let empty_cands: HashMap<String, String> = HashMap::new();
+        assert!(workspace_shadows_js_assertion_api(&stub_ws, &empty_cands));
+
+        let _ = std::fs::remove_file(stub_ws.join("src/helper_a.ts"));
+        let _ = std::fs::remove_file(stub_ws.join("src/helper_b.ts"));
+        std::fs::write(
+            stub_ws.join("src/client.test.ts"),
+            "import { vi } from 'vitest';\nconst mockFetch = vi.fn().mockResolvedValue({ ok: true });\nvi.stubGlobal('fetch', mockFetch);\n",
+        )
+        .expect("write client.test.ts");
+        std::fs::write(
+            stub_ws.join("src/client.ts"),
+            "export async function load(url: string) {\n  if (typeof fetch !== 'undefined') {\n    return fetch(url);\n  }\n}\n",
+        )
+        .expect("write client.ts");
+        assert!(!workspace_shadows_js_assertion_api(&stub_ws, &empty_cands));
+        let _ = std::fs::remove_dir_all(&stub_ws);
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
