@@ -1,5 +1,32 @@
 # Changelog
 
+## [3.15.2] - 2026-12-07
+
+AssertLedger v3.15.2 resolves the two remaining real-world false negatives reported on
+[#162](https://github.com/hoklims/assertledger/issues/162) when running `cargo-test` on a
+subdirectory crate and `vitest` on large TypeScript codebases:
+
+- **Cargo `--manifest-path` subdirectory attribution (`cargo_verify.rs`)**:
+  - Extracts the workspace-relative manifest directory from `--manifest-path <dir>/Cargo.toml` or
+    `--manifest-path=<dir>/Cargo.toml` in `adapter.extraArgs` (rejecting traversal/out-of-workspace
+    paths).
+  - Matches libtest panic headers relative to the manifest directory (e.g.
+    `src\__assertledger_inline_cand_avatar.rs`) against repository-root candidate paths
+    (`core/src/__assertledger_inline_cand_avatar.rs`) and locks Windows/Unix backtrace validation
+    strictly to the matched candidate path.
+- **Vitest workspace anti-shadowing false positives (`vitest_verify.rs`)**:
+  - Exempts local `window` and `self` binding declaration targets
+    (`(window: DayWindow) => ...`, `function f(window: T)`, pure-constant literal `const window = { ... }`,
+    and braced `for (const window of ...) { ... }`) while keeping value-position escapes strictly
+    blocked, plus support for TypeScript property declarations (`window?: DayWindow;`), optional
+    chaining (`window?.location`), and non-escaping nullish/boolean checks (`!window`, `window === undefined`).
+  - Allows validated non-assertion `vi` helpers across workspace files: `vi.mocked(...)`,
+    `vi.isFakeTimers()`, `vi.isMockFunction(...)`, `vi.unstubAllGlobals()`, `vi.unstubAllEnvs()`,
+    `vi.stubEnv(...)`, `vi.stubGlobal('<safe-global>', ...)`, `vi.mock('<non-assertion-module>', ...)`,
+    `vi.spyOn(<target>, '<safe-prop>')`, and inline TypeScript `import { type Mock } from 'vitest'`,
+    while keeping all assertion/error/loader/computed/return-value-escape tampering attempts
+    fail-closed.
+
 ## [3.15.1] - 2026-12-06
 
 AssertLedger v3.15.1 fixes a real-world Rust workspace false positive caught while dogfooding

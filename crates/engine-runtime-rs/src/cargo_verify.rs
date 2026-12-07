@@ -820,10 +820,65 @@ fn parse_panic_header_line(line: &str) -> Option<(&str, &str, usize, usize)> {
     Some((thread_name, file_part, line_num, col_num))
 }
 
+/// Extracts the workspace-relative parent directory of `--manifest-path <path>` or
+/// `--manifest-path=<path>` from `extra_args` (e.g. `core/Cargo.toml` -> `Some("core")`,
+/// `Cargo.toml` -> `None`). Rejects path traversal (`..`) and paths outside `workspace`.
+fn extract_manifest_dir_from_extra_args(extra_args: &[String], workspace: &Path) -> Option<String> {
+    let mut raw_manifest: Option<&str> = None;
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--manifest-path" {
+            if let Some(val) = extra_args.get(i + 1) {
+                raw_manifest = Some(val.as_str());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            raw_manifest = Some(val);
+        }
+        i += 1;
+    }
+    let raw = raw_manifest?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let norm_raw = raw.replace('\\', "/");
+    let rel_manifest = if Path::new(raw).is_absolute() {
+        let ws_norm = workspace.to_string_lossy().replace('\\', "/");
+        let ws_trimmed = ws_norm.trim_end_matches('/');
+        if cfg!(windows) {
+            let raw_lower = norm_raw.to_ascii_lowercase();
+            let ws_lower = ws_trimmed.to_ascii_lowercase();
+            let prefix = format!("{ws_lower}/");
+            if !raw_lower.starts_with(&prefix) {
+                return None;
+            }
+            norm_raw[prefix.len()..].to_string()
+        } else {
+            let prefix = format!("{ws_trimmed}/");
+            norm_raw.strip_prefix(&prefix)?.to_string()
+        }
+    } else {
+        norm_raw.trim_start_matches("./").to_string()
+    };
+    let (parent, _file) = rel_manifest.rsplit_once('/')?;
+    let parent = parent.trim_matches('/');
+    if parent.is_empty()
+        || parent
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(parent.to_string())
+}
+
 fn find_matching_candidate_source<'a>(
     panic_file: &str,
     cand_sources: &'a [(String, String)],
-) -> Option<&'a str> {
+    manifest_dir: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
     let norm_panic = panic_file.replace('\\', "/");
     let norm_panic = norm_panic.trim_start_matches("./");
     let panic_cmp = if cfg!(windows) {
@@ -831,6 +886,26 @@ fn find_matching_candidate_source<'a>(
     } else {
         norm_panic.to_string()
     };
+    let prefixed_panic_cmp = manifest_dir.and_then(|dir| {
+        if Path::new(panic_file).is_absolute() {
+            return None;
+        }
+        let dir_norm = dir.replace('\\', "/");
+        let dir_norm = dir_norm.trim_matches('/');
+        if dir_norm.is_empty() {
+            return None;
+        }
+        let dir_cmp = if cfg!(windows) {
+            dir_norm.to_ascii_lowercase()
+        } else {
+            dir_norm.to_string()
+        };
+        if panic_cmp.starts_with(&format!("{dir_cmp}/")) {
+            None
+        } else {
+            Some(format!("{dir_cmp}/{panic_cmp}"))
+        }
+    });
     cand_sources.iter().find_map(|(cand_path, content)| {
         let norm_cand = cand_path.replace('\\', "/");
         let norm_cand = norm_cand.trim_start_matches("./");
@@ -839,8 +914,8 @@ fn find_matching_candidate_source<'a>(
         } else {
             norm_cand.to_string()
         };
-        if panic_cmp == cand_cmp {
-            Some(content.as_str())
+        if panic_cmp == cand_cmp || prefixed_panic_cmp.as_deref() == Some(cand_cmp.as_str()) {
+            Some((cand_path.as_str(), content.as_str()))
         } else {
             None
         }
@@ -1388,7 +1463,8 @@ fn workspace_shadows_rust_assertion_macro(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == "target" || name_str == ".git" || name_str == "node_modules" {
+            if name_str == ".git" || name_str == "node_modules" || is_cargo_build_output_dir(&path)
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -1467,23 +1543,2044 @@ fn is_rust_panic_runtime_frame(sym: &str) -> bool {
         || sym.contains("__rust_begin_short_backtrace")
 }
 
+fn is_rust_stdlib_crate_name(name: &str) -> bool {
+    matches!(name, "core" | "std" | "alloc" | "proc_macro")
+}
+
+/// Extracts the owning crate identifier of a Rust type or trait path fragment from a backtrace
+/// symbol:
+/// - If the stripped head type/trait itself starts with a non-stdlib crate path
+///   (`member::Wrapper<external::Item>`, `&mut member::Wrapper<external::Item>`,
+///   `external::Check<other::Arg>`), that head crate is unambiguously the owning crate
+///   (generic arguments inside `<...>` do NOT make ownership ambiguous, because only stdlib
+///   types are `#[fundamental]`).
+/// - Otherwise (stdlib container/fundamental/tuple/slice/fn/primitive such as
+///   `alloc::vec::Vec<u32>`, `alloc::boxed::Box<member::Wrapper<external::Item>>`,
+///   `core::fmt::Display`, `(member::A, u32)`), inspects inner type arguments and returns:
+///   - `Ok(Some(c))` when every non-stdlib crate found is `c`,
+///   - `Ok(None)` when only primitives or stdlib crates (`core`/`std`/`alloc`/`proc_macro`) appear,
+///   - `Err(())` when two or more distinct non-stdlib crates appear (fail-closed ambiguity).
+fn extract_unique_non_std_crate_in_type(fragment: &str) -> Result<Option<&str>, ()> {
+    // Strip leading reference / lifetime / mutability / raw-pointer / dyn qualifiers to inspect
+    // the head type constructor (`&'a mut member::Wrapper<external::Item>` -> `member::Wrapper<...>`).
+    let mut head = fragment.trim();
+    loop {
+        if let Some(rest) = head.strip_prefix('&') {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix('\'') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            head = rest[end..].trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("mut ") {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("*const ") {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("*mut ") {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("dyn ") {
+            head = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let head_bytes = head.as_bytes();
+    if let Some(&first) = head_bytes.first()
+        && (first.is_ascii_alphabetic() || first == b'_')
+    {
+        let mut end = 1usize;
+        while end < head_bytes.len()
+            && (head_bytes[end].is_ascii_alphanumeric() || head_bytes[end] == b'_')
+        {
+            end += 1;
+        }
+        if end + 1 < head_bytes.len() && &head_bytes[end..end + 2] == b"::" {
+            let leading_crate = &head[..end];
+            if !is_rust_stdlib_crate_name(leading_crate) {
+                return Ok(Some(leading_crate));
+            }
+            // Stdlib outer wrapper (`alloc::boxed::Box<member::Wrapper<external::Item>>`,
+            // `alloc::vec::Vec<...>`, `core::option::Option<...>`): split top-level generic
+            // arguments and recurse so inner local generic types still separate their own head
+            // crate from their generic arguments.
+            if let Some(lt_pos) = head.find('<')
+                && head.ends_with('>')
+            {
+                let inner = &head[lt_pos + 1..head.len() - 1];
+                let mut found: Option<&str> = None;
+                let mut depth = 0usize;
+                let mut arg_start = 0usize;
+                let ib = inner.as_bytes();
+                for (pos, &b) in ib.iter().enumerate() {
+                    match b {
+                        b'<' | b'(' | b'[' => depth += 1,
+                        b'>' if pos > 0 && ib[pos - 1] == b'-' => {}
+                        b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+                        b',' if depth == 0 => {
+                            if let Some(c) =
+                                extract_unique_non_std_crate_in_type(&inner[arg_start..pos])?
+                            {
+                                match found {
+                                    None => found = Some(c),
+                                    Some(prev) if prev == c => {}
+                                    Some(_) => return Err(()),
+                                }
+                            }
+                            arg_start = pos + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(c) = extract_unique_non_std_crate_in_type(&inner[arg_start..])? {
+                    match found {
+                        None => found = Some(c),
+                        Some(prev) if prev == c => {}
+                        Some(_) => return Err(()),
+                    }
+                }
+                return Ok(found);
+            }
+        }
+    }
+
+    let bytes = head.as_bytes();
+    let mut found: Option<&str> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let preceded_by_colon = start > 0 && bytes[start - 1] == b':';
+            let followed_by_path_sep = i + 1 < bytes.len() && &bytes[i..i + 2] == b"::";
+            if !preceded_by_colon && followed_by_path_sep {
+                let ident = &head[start..i];
+                if !is_rust_stdlib_crate_name(ident) {
+                    match found {
+                        None => found = Some(ident),
+                        Some(prev) if prev == ident => {}
+                        Some(_) => return Err(()),
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BacktraceSymbolCrate<'a> {
+    Single(&'a str),
+    QualifiedTraitImpl {
+        self_crate: &'a str,
+        trait_crate: &'a str,
+        self_leaf: Option<&'a str>,
+        trait_leaf: Option<&'a str>,
+        method_leaf: Option<&'a str>,
+    },
+}
+
+fn extract_rust_path_leaf_ident(path: &str) -> Option<&str> {
+    let mut s = path.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('\'') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            s = rest[end..].trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*const ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*mut ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("dyn ") {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    // Strip top-level generic arguments (`Local<u32>` -> `Local`).
+    let mut depth = 0usize;
+    let mut top_lt = None;
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => {
+                if depth == 0 {
+                    top_lt = Some(idx);
+                    break;
+                }
+                depth += 1;
+            }
+            b'>' if idx > 0 && bytes[idx - 1] == b'-' => {}
+            b'>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let head = match top_lt {
+        Some(pos) => s[..pos].trim(),
+        None => s.trim(),
+    };
+    let leaf = head.rsplit("::").next()?.trim();
+    if leaf.is_empty() || !leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        None
+    } else {
+        Some(leaf)
+    }
+}
+
+/// Checks whether Rust source `src` defines a concrete `impl ... <trait_leaf> ... for ... <self_leaf> { ... fn <method_leaf> ... }`
+/// block (stripping comments and string literals), defeating blanket-impl spoofing (`impl<T> external::Check for T`).
+fn rust_source_defines_trait_impl(
+    src: &str,
+    trait_leaf: &str,
+    self_leaf: &str,
+    method_leaf: &str,
+) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum RTok {
+        Ident(String),
+        Punct(char),
+    }
+    let bytes = src.as_bytes();
+    let mut toks: Vec<RTok> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'r'
+            && (bytes.get(i + 1) == Some(&b'#') || bytes.get(i + 1) == Some(&b'"'))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut hashes = 0usize;
+            let mut k = i + 1;
+            while bytes.get(k) == Some(&b'#') {
+                hashes += 1;
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'"') {
+                k += 1;
+                while k < bytes.len() {
+                    if bytes[k] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && bytes.get(k + 1 + h) == Some(&b'#') {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            k += 1 + hashes;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RTok::Ident(src[start..i].to_string()));
+            continue;
+        }
+        if matches!(b, b'{' | b'}' | b';' | b'(' | b')' | b'<' | b'>' | b'=') {
+            toks.push(RTok::Punct(b as char));
+        }
+        i += 1;
+    }
+
+    // Resolve local import/type aliases (`use external::Check as Verify;`, `type MyLocal = Local;`)
+    // to fixed point so `impl Verify for MyLocal { fn check(...) }` matches the demangled names.
+    let mut trait_names: HashSet<&str> = HashSet::from([trait_leaf]);
+    let mut self_names: HashSet<&str> = HashSet::from([self_leaf]);
+    loop {
+        let mut added = false;
+        for idx in 0..toks.len() {
+            // `... Orig as Alias ...` inside `use` statements
+            if idx > 0
+                && idx + 1 < toks.len()
+                && matches!(&toks[idx], RTok::Ident(kw) if kw == "as")
+                && let (RTok::Ident(orig), RTok::Ident(alias)) = (&toks[idx - 1], &toks[idx + 1])
+            {
+                if trait_names.contains(orig.as_str()) && trait_names.insert(alias.as_str()) {
+                    added = true;
+                }
+                if self_names.contains(orig.as_str()) && self_names.insert(alias.as_str()) {
+                    added = true;
+                }
+            }
+            // `type Alias = ... Orig ...;`
+            if matches!(&toks[idx], RTok::Ident(kw) if kw == "type")
+                && let Some(RTok::Ident(alias)) = toks.get(idx + 1)
+            {
+                let mut k = idx + 2;
+                let mut saw_eq = false;
+                while k < toks.len() && !matches!(&toks[k], RTok::Punct(';' | '{' | '}')) {
+                    if matches!(&toks[k], RTok::Punct('=')) {
+                        saw_eq = true;
+                    } else if saw_eq && let RTok::Ident(rhs_id) = &toks[k] {
+                        if self_names.contains(rhs_id.as_str()) && self_names.insert(alias.as_str())
+                        {
+                            added = true;
+                        }
+                        if trait_names.contains(rhs_id.as_str())
+                            && trait_names.insert(alias.as_str())
+                        {
+                            added = true;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    for idx in 0..toks.len() {
+        if !matches!(&toks[idx], RTok::Ident(s) if s == "impl") {
+            continue;
+        }
+        let mut saw_trait = false;
+        let mut saw_for = false;
+        let mut saw_self = false;
+        let mut body_open = None;
+        let mut j = idx + 1;
+        while j < toks.len() {
+            match &toks[j] {
+                RTok::Punct('{') => {
+                    body_open = Some(j);
+                    break;
+                }
+                RTok::Punct(';' | '}') => break,
+                RTok::Ident(s) if s == "for" && !saw_for => {
+                    saw_for = true;
+                }
+                RTok::Ident(s) if !saw_for && trait_names.contains(s.as_str()) => {
+                    saw_trait = true;
+                }
+                RTok::Ident(s) if saw_for && self_names.contains(s.as_str()) => {
+                    saw_self = true;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if !(saw_trait && saw_for && saw_self) {
+            continue;
+        }
+        let Some(open_b) = body_open else {
+            continue;
+        };
+        let mut depth = 1usize;
+        let mut k = open_b + 1;
+        while k < toks.len() && depth > 0 {
+            match &toks[k] {
+                RTok::Punct('{') => depth += 1,
+                RTok::Punct('}') => depth -= 1,
+                RTok::Ident(s)
+                    if depth == 1
+                        && s == "fn"
+                        && matches!(toks.get(k + 1), Some(RTok::Ident(m)) if m == method_leaf) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
+/// Extracts the owning local Rust crate identifier(s) from a backtrace frame symbol:
+/// - Plain paths: `avatar_core::avatar::check::h123` -> `Single("avatar_core")`,
+/// - Qualified trait impls:
+///   - `<u32 as traitprobe::Check>::check` -> `Single("traitprobe")`,
+///   - `<alloc::vec::Vec<u32> as traitprobe::Check>::check` -> `Single("traitprobe")`,
+///   - `<my_crate::Foo as core::fmt::Display>::fmt` -> `Single("my_crate")`,
+///   - `<my_crate::Foo as my_crate::Check>::check` -> `Single("my_crate")`,
+///   - `<member::Local as external::Check>::check` -> `QualifiedTraitImpl { ... }`
+///     (disambiguated against Cargo's resolved dependency DAG and candidate source).
+fn extract_backtrace_symbol_crates(sym: &str) -> Option<BacktraceSymbolCrate<'_>> {
+    let s = sym.trim();
+    if let Some(after_lt) = s.strip_prefix('<') {
+        let mut depth = 1usize;
+        let mut close_gt = None;
+        let mut top_as_pos = None;
+        let bytes = after_lt.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'<' | b'(' | b'[' => depth += 1,
+                b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+                b'>' | b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && bytes[i] == b'>' {
+                        close_gt = Some(i);
+                        break;
+                    }
+                }
+                b' ' if depth == 1 && top_as_pos.is_none() && after_lt[i..].starts_with(" as ") => {
+                    top_as_pos = Some(i);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let close_gt = close_gt?;
+        let inner = &after_lt[..close_gt];
+        let method_leaf = after_lt[close_gt + 1..]
+            .strip_prefix("::")
+            .and_then(|rest| rest.split("::").next())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        if let Some(as_pos) = top_as_pos {
+            let self_ty = inner[..as_pos].trim();
+            let trait_path = inner[as_pos + 4..].trim();
+            let self_crate = extract_unique_non_std_crate_in_type(self_ty).ok()?;
+            let trait_crate = extract_unique_non_std_crate_in_type(trait_path).ok()?;
+            return match (self_crate, trait_crate) {
+                (Some(c1), Some(c2)) if c1 == c2 => Some(BacktraceSymbolCrate::Single(c1)),
+                (Some(c1), Some(c2)) => Some(BacktraceSymbolCrate::QualifiedTraitImpl {
+                    self_crate: c1,
+                    trait_crate: c2,
+                    self_leaf: extract_rust_path_leaf_ident(self_ty),
+                    trait_leaf: extract_rust_path_leaf_ident(trait_path),
+                    method_leaf,
+                }),
+                (Some(c), None) | (None, Some(c)) => Some(BacktraceSymbolCrate::Single(c)),
+                (None, None) => None,
+            };
+        }
+        return extract_unique_non_std_crate_in_type(inner)
+            .ok()?
+            .map(BacktraceSymbolCrate::Single);
+    }
+    let (crate_seg, _) = s.split_once("::")?;
+    let crate_seg = crate_seg.trim();
+    if crate_seg.is_empty()
+        || !crate_seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        None
+    } else {
+        Some(BacktraceSymbolCrate::Single(crate_seg))
+    }
+}
+
+#[cfg(test)]
+fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
+    match extract_backtrace_symbol_crates(sym) {
+        Some(BacktraceSymbolCrate::Single(c)) => Some(c),
+        _ => None,
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_toml_outside_quotes(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            c if c == delim && brace_depth == 0 && bracket_depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn split_once_toml_outside_quotes(input: &str, delim: char) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in input.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            c if c == delim => return Some((&input[..idx], &input[idx + c.len_utf8()..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix("'''").and_then(|r| r.strip_suffix("'''")) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = s
+        .strip_prefix("\"\"\"")
+        .and_then(|r| r.strip_suffix("\"\"\""))
+    {
+        return Some(inner.to_string());
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        if !rest[end + 1..].trim().is_empty() {
+            return None;
+        }
+        return Some(rest[..end].to_string());
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let (_, esc) = chars.next()?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                }
+                '"' => {
+                    if !rest[idx + 1..].trim().is_empty() {
+                        return None;
+                    }
+                    return Some(out);
+                }
+                other => out.push(other),
+            }
+        }
+    }
+    None
+}
+
+fn normalize_toml_key_segment(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('"') || s.starts_with('\'') {
+        let parsed = parse_toml_string_literal(s)?;
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    } else if s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_toml_key_path(raw: &str) -> Option<Vec<String>> {
+    let parts = split_toml_outside_quotes(raw.trim(), '.');
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push(normalize_toml_key_segment(part)?);
+    }
+    Some(out)
+}
+
+fn parse_toml_header(line: &str) -> Option<(bool, Vec<String>)> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
+        let inner = &trimmed[2..trimmed.len() - 2];
+        return Some((true, parse_toml_key_path(inner)?));
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return Some((false, parse_toml_key_path(inner)?));
+    }
+    None
+}
+
+fn parse_toml_inline_table_string(inline_table: &str, wanted_key: &str) -> Option<String> {
+    let s = inline_table.trim();
+    let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+    for entry in split_toml_outside_quotes(inner, ',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = split_once_toml_outside_quotes(entry, '=') else {
+            continue;
+        };
+        if let Some(segs) = parse_toml_key_path(k)
+            && segs.len() == 1
+            && segs[0] == wanted_key
+        {
+            return parse_toml_string_literal(v);
+        }
+    }
+    None
+}
+
+fn local_dep_path_manifest_in_workspace(
+    workspace: &Path,
+    manifest_dir: &Path,
+    dep_path: &str,
+) -> bool {
+    let cleaned = dep_path.trim().replace('\\', "/");
+    if cleaned.is_empty() || cleaned.starts_with('/') || Path::new(&cleaned).is_absolute() {
+        return false;
+    }
+    let Ok(base_rel) = manifest_dir.strip_prefix(workspace) else {
+        return false;
+    };
+    let mut depth: isize = 0;
+    for comp in base_rel.components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    // Verify the target manifest actually exists as a real non-symlink file inside `workspace`
+    // so our workspace manifest walk is guaranteed to have parsed all of its `[lib]` target names.
+    let target_manifest = manifest_dir.join(&cleaned).join("Cargo.toml");
+    let Ok(meta) = std::fs::symlink_metadata(&target_manifest) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    let canon_ws =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let Ok(canon_target) = engine_rs::common::node_realpath(&target_manifest) else {
+        return false;
+    };
+    let Ok(target_rel) = canon_target.strip_prefix(&canon_ws) else {
+        return false;
+    };
+    !target_rel.components().any(|c| {
+        matches!(
+            c.as_os_str().to_str(),
+            Some("target" | ".git" | "node_modules")
+        )
+    })
+}
+
+#[derive(Debug, Default, Clone)]
+struct ParsedCargoManifestInfo {
+    package_name: Option<String>,
+    declared_crates: HashSet<String>,
+    linkable_crates: HashSet<String>,
+    dependency_crates: HashSet<String>,
+    has_external_path_dep: bool,
+    has_non_local_dep: bool,
+}
+
+fn is_dep_section_name(s: &str) -> bool {
+    matches!(
+        s,
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    )
+}
+
+/// Parses a `Cargo.toml` manifest handling quoted/spaced TOML table headers (`[ package ]`,
+/// `["package"]`, `[[test]]`, `[target.'...'.dependencies]`, etc.) to extract declared crate/target
+/// identities, declared dependency crate names (including renamed `package = "..."`), and whether
+/// any dependency is external/non-local (requiring `cargo metadata` target resolution).
+fn parse_cargo_manifest_info(
+    workspace: &Path,
+    manifest_path: &Path,
+) -> Option<ParsedCargoManifestInfo> {
+    let meta = std::fs::symlink_metadata(manifest_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let manifest_dir = manifest_path.parent().unwrap_or(workspace);
+    let mut info = ParsedCargoManifestInfo::default();
+    let mut explicit_lib_name: Option<String> = None;
+    let mut section_is_array = false;
+    let mut section: Vec<String> = Vec::new();
+    let mut declared_dep_slots: HashSet<String> = HashSet::new();
+    let mut local_path_dep_slots: HashSet<String> = HashSet::new();
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let Some((is_arr, segs)) = parse_toml_header(line) else {
+                // Malformed table header: stop crediting subsequent keys to the prior table.
+                section_is_array = false;
+                section.clear();
+                section.push("<invalid>".to_string());
+                continue;
+            };
+            section_is_array = is_arr;
+            section = segs;
+            // Table-form dependency entry, e.g. `[dependencies.foo]` or `[target.'...'.dependencies.foo]`.
+            if !section_is_array {
+                if section.len() == 2 && is_dep_section_name(&section[0]) {
+                    info.dependency_crates.insert(section[1].replace('-', "_"));
+                    declared_dep_slots.insert(format!("{}:{}", section[0], section[1]));
+                } else if section.len() == 4
+                    && section[0] == "target"
+                    && is_dep_section_name(&section[2])
+                {
+                    info.dependency_crates.insert(section[3].replace('-', "_"));
+                    declared_dep_slots.insert(format!(
+                        "{}.{}.{}:{}",
+                        section[0], section[1], section[2], section[3]
+                    ));
+                }
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = split_once_toml_outside_quotes(line, '=') else {
+            continue;
+        };
+        let Some(key_segs) = parse_toml_key_path(lhs) else {
+            continue;
+        };
+        let rhs = rhs.trim();
+
+        // Package / target declarations (plus root-level inline or dotted dependency/target/patch tables)
+        if section.is_empty()
+            && !key_segs.is_empty()
+            && (is_dep_section_name(&key_segs[0])
+                || matches!(
+                    key_segs[0].as_str(),
+                    "target" | "patch" | "replace" | "workspace"
+                ))
+        {
+            if key_segs.len() >= 2 && is_dep_section_name(&key_segs[0]) {
+                info.dependency_crates.insert(key_segs[1].replace('-', "_"));
+            }
+            info.has_non_local_dep = true;
+            continue;
+        }
+        if section.is_empty() && key_segs.len() == 2 {
+            if key_segs[0] == "package" && key_segs[1] == "name" {
+                if let Some(val) = parse_toml_string_literal(rhs)
+                    && !val.is_empty()
+                {
+                    let norm = val.replace('-', "_");
+                    info.package_name = Some(norm.clone());
+                    info.declared_crates.insert(norm);
+                }
+            } else if key_segs[0] == "lib"
+                && key_segs[1] == "name"
+                && let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
+            {
+                let norm = val.replace('-', "_");
+                info.declared_crates.insert(norm.clone());
+                explicit_lib_name = Some(norm);
+            }
+            continue;
+        }
+        if !section_is_array && section.len() == 1 && section[0] == "package" {
+            if key_segs.len() == 1
+                && key_segs[0] == "name"
+                && let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
+            {
+                let norm = val.replace('-', "_");
+                info.package_name = Some(norm.clone());
+                info.declared_crates.insert(norm);
+            }
+            continue;
+        }
+        if !section_is_array
+            && section.len() == 1
+            && section[0] == "lib"
+            && key_segs.len() == 1
+            && key_segs[0] == "name"
+        {
+            if let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
+            {
+                let norm = val.replace('-', "_");
+                info.declared_crates.insert(norm.clone());
+                explicit_lib_name = Some(norm);
+            }
+            continue;
+        }
+        if section_is_array
+            && section.len() == 1
+            && matches!(section[0].as_str(), "bin" | "test")
+            && key_segs.len() == 1
+            && key_segs[0] == "name"
+        {
+            if let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
+            {
+                // Executable `[[bin]]` / `[[test]]` names identify the candidate's own test
+                // binaries, but are NOT linkable library crates that can collide across packages.
+                info.declared_crates.insert(val.replace('-', "_"));
+            }
+            continue;
+        }
+
+        // Direct dependency tables: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
+        // `[target.<cfg>.dependencies]`, etc.
+        let in_dep_table = !section_is_array
+            && ((section.len() == 1 && is_dep_section_name(&section[0]))
+                || (section.len() == 3
+                    && section[0] == "target"
+                    && is_dep_section_name(&section[2])));
+        if in_dep_table && !key_segs.is_empty() {
+            let slot_key = format!("{}:{}", section.join("."), key_segs[0]);
+            declared_dep_slots.insert(slot_key.clone());
+            info.dependency_crates.insert(key_segs[0].replace('-', "_"));
+            if key_segs.len() == 1 && rhs.starts_with('{') {
+                if let Some(pkg) = parse_toml_inline_table_string(rhs, "package")
+                    && !pkg.is_empty()
+                {
+                    info.dependency_crates.insert(pkg.replace('-', "_"));
+                }
+                if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path") {
+                    if local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p) {
+                        local_path_dep_slots.insert(slot_key);
+                    } else {
+                        info.has_external_path_dep = true;
+                    }
+                }
+            } else if key_segs.len() == 2 && key_segs[1] == "package" {
+                if let Some(pkg) = parse_toml_string_literal(rhs)
+                    && !pkg.is_empty()
+                {
+                    info.dependency_crates.insert(pkg.replace('-', "_"));
+                }
+            } else if key_segs.len() == 2
+                && key_segs[1] == "path"
+                && let Some(dep_p) = parse_toml_string_literal(rhs)
+            {
+                if local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p) {
+                    local_path_dep_slots.insert(slot_key);
+                } else {
+                    info.has_external_path_dep = true;
+                }
+            }
+            continue;
+        }
+
+        // Subtable dependency entries: `[dependencies.<dep>]`, `[target.<cfg>.dependencies.<dep>]`
+        let in_dep_subtable = !section_is_array
+            && ((section.len() == 2 && is_dep_section_name(&section[0]))
+                || (section.len() == 4
+                    && section[0] == "target"
+                    && is_dep_section_name(&section[2])));
+        if in_dep_subtable && key_segs.len() == 1 {
+            let slot_key = if section.len() == 2 {
+                format!("{}:{}", section[0], section[1])
+            } else {
+                format!(
+                    "{}.{}.{}:{}",
+                    section[0], section[1], section[2], section[3]
+                )
+            };
+            if key_segs[0] == "package" {
+                if let Some(pkg) = parse_toml_string_literal(rhs)
+                    && !pkg.is_empty()
+                {
+                    info.dependency_crates.insert(pkg.replace('-', "_"));
+                }
+            } else if key_segs[0] == "path"
+                && let Some(dep_p) = parse_toml_string_literal(rhs)
+            {
+                if local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p) {
+                    local_path_dep_slots.insert(slot_key);
+                } else {
+                    info.has_external_path_dep = true;
+                }
+            }
+            continue;
+        }
+
+        // `[workspace.dependencies]` external path check
+        let in_ws_dep_table = !section_is_array
+            && section.len() >= 2
+            && section[0] == "workspace"
+            && section[1] == "dependencies";
+        if in_ws_dep_table {
+            if section.len() == 2 && key_segs.len() == 1 && rhs.starts_with('{') {
+                if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path")
+                    && !local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p)
+                {
+                    info.has_external_path_dep = true;
+                }
+            } else if ((section.len() == 2 && key_segs.len() == 2 && key_segs[1] == "path")
+                || (section.len() == 3 && key_segs.len() == 1 && key_segs[0] == "path"))
+                && let Some(dep_p) = parse_toml_string_literal(rhs)
+                && !local_dep_path_manifest_in_workspace(workspace, manifest_dir, &dep_p)
+            {
+                info.has_external_path_dep = true;
+            }
+        }
+    }
+    if let Some(lib_name) = explicit_lib_name {
+        info.linkable_crates.insert(lib_name);
+    } else if let Some(pkg_name) = &info.package_name {
+        info.linkable_crates.insert(pkg_name.clone());
+    }
+    if declared_dep_slots
+        .iter()
+        .any(|slot| !local_path_dep_slots.contains(slot))
+    {
+        info.has_non_local_dep = true;
+    }
+    Some(info)
+}
+
+fn parse_cargo_lock_package_counts(lock_path: &Path) -> Option<HashMap<String, usize>> {
+    let meta = std::fs::symlink_metadata(lock_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = std::fs::read_to_string(lock_path).ok()?;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut in_package = false;
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = matches!(
+                parse_toml_header(line),
+                Some((true, segs)) if segs.len() == 1 && segs[0] == "package"
+            );
+            continue;
+        }
+        if in_package
+            && let Some((lhs, rhs)) = split_once_toml_outside_quotes(line, '=')
+            && let Some(segs) = parse_toml_key_path(lhs)
+            && segs.len() == 1
+            && segs[0] == "name"
+            && let Some(val) = parse_toml_string_literal(rhs)
+            && !val.is_empty()
+        {
+            *counts.entry(val.replace('-', "_")).or_insert(0) += 1;
+        }
+    }
+    Some(counts)
+}
+
+fn normalize_ws_rel_key(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let s = s.trim_start_matches("./").to_string();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Snapshot of workspace `.rs` files, `Cargo.toml` crate/dependency identities, and `Cargo.lock`
+/// package counts collected BEFORE running `cargo test` so hostile candidate code cannot defeat
+/// relative-frame disambiguation by deleting colliding source files or lockfiles at runtime.
+#[derive(Debug, Default, Clone)]
+struct PreRunCargoWorkspaceFacts {
+    pre_existing_rs_rel_paths: HashSet<String>,
+    manifests: HashMap<String, ParsedCargoManifestInfo>,
+    crate_name_owners: HashMap<String, HashSet<String>>,
+    /// Per-workspace-manifest set of linkable crate names (`lib`/`rlib`/`dylib`/`cdylib`/
+    /// `staticlib`/`proc-macro`) exposed by OTHER packages transitively reachable from that
+    /// manifest in Cargo's resolved dependency graph (`cargo metadata` `resolve.nodes`).
+    /// When populated for a manifest, collision checks are scoped to crates that can actually
+    /// be linked into that package instead of unrelated sibling workspace members.
+    reachable_dep_linkable_crates: HashMap<String, HashSet<String>>,
+    /// Per-workspace-manifest set of linkable crate names exposed by OTHER packages in the
+    /// resolved Cargo metadata graph that transitively depend on this manifest (via normal or
+    /// dev dependencies). Used to prove whether an external crate in a mixed-crate trait impl
+    /// (`<member::Local as external::Check>::check`) could possibly depend on the candidate crate.
+    dep_crates_depending_on_pkg: HashMap<String, HashSet<String>>,
+    cargo_lock_max_counts: HashMap<String, usize>,
+    has_external_path_dep: bool,
+    has_non_local_dep: bool,
+    require_metadata: bool,
+    metadata_verified: bool,
+    scan_truncated: bool,
+}
+
+/// Returns `true` when `path` is a Cargo build-output `target/` directory rather than a Rust
+/// source package directory named `target` (e.g. `crates/target` containing `Cargo.toml`).
+fn is_cargo_build_output_dir(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some("target")
+        && !path.join("Cargo.toml").is_file()
+        && (path.join("CACHEDIR.TAG").is_file()
+            || path.join("debug").is_dir()
+            || path.join("release").is_dir()
+            || path.join(".rustc_info.json").is_file()
+            || path
+                .parent()
+                .is_some_and(|p| p.join("Cargo.toml").is_file()))
+}
+
+fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspaceFacts {
+    let mut facts = PreRunCargoWorkspaceFacts::default();
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), ".git" | "node_modules")
+                || is_cargo_build_output_dir(&path)
+            {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let is_relevant =
+                name_str.ends_with(".rs") || name_str == "Cargo.toml" || name_str == "Cargo.lock";
+            if !is_relevant {
+                continue;
+            }
+            inspected += 1;
+            if inspected > 16_384 {
+                facts.scan_truncated = true;
+                return facts;
+            }
+            let Ok(rel) = path.strip_prefix(workspace) else {
+                continue;
+            };
+            let rel_key = normalize_ws_rel_key(&rel.to_string_lossy());
+            if name_str.ends_with(".rs") {
+                facts.pre_existing_rs_rel_paths.insert(rel_key);
+            } else if name_str == "Cargo.toml" {
+                let Some(info) = parse_cargo_manifest_info(workspace, &path) else {
+                    facts.scan_truncated = true;
+                    continue;
+                };
+                if info.has_external_path_dep {
+                    facts.has_external_path_dep = true;
+                }
+                if info.has_non_local_dep {
+                    facts.has_non_local_dep = true;
+                }
+                for crate_name in &info.linkable_crates {
+                    facts
+                        .crate_name_owners
+                        .entry(crate_name.clone())
+                        .or_default()
+                        .insert(rel_key.clone());
+                }
+                facts.manifests.insert(rel_key, info);
+            } else if name_str == "Cargo.lock"
+                && let Some(counts) = parse_cargo_lock_package_counts(&path)
+            {
+                for (crate_name, count) in counts {
+                    let slot = facts.cargo_lock_max_counts.entry(crate_name).or_insert(0);
+                    *slot = (*slot).max(count);
+                }
+            }
+        }
+    }
+    facts
+}
+
+/// Applies `cargo metadata --format-version 1` JSON to `facts`, recording every resolved
+/// package's rustc linkable target names (`[lib]` / `rlib` / `dylib` / `cdylib` / `staticlib` /
+/// `proc-macro`) so a dependency whose `[lib] name` differs from its package name (e.g.
+/// `dep-pkg` exposing `[lib] name = "app"`) is detected as a crate-identity collision.
+fn apply_cargo_metadata_json(
+    facts: &mut PreRunCargoWorkspaceFacts,
+    workspace: &Path,
+    json: &Value,
+) -> bool {
+    let Some(packages) = json.get("packages").and_then(Value::as_array) else {
+        return false;
+    };
+    let canon_ws =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    // Rebuild `crate_name_owners` purely from Cargo's authoritative resolved linkable targets
+    // so a sibling package whose `[lib] name` overrides its package name (e.g. package `util`
+    // with `[lib] name = "other_util"`) does NOT falsely collide with `a/tests/util.rs`.
+    let mut resolved_linkable_owners: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut pkg_id_to_linkable: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut proc_macro_pkg_ids: HashSet<String> = HashSet::new();
+    let mut ws_manifest_to_pkg_id: HashMap<String, String> = HashMap::new();
+    for pkg in packages {
+        let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(mp_str) = pkg.get("manifest_path").and_then(Value::as_str) else {
+            return false;
+        };
+        let mp_path = Path::new(mp_str);
+        let canon_mp =
+            engine_rs::common::node_realpath(mp_path).unwrap_or_else(|_| mp_path.to_path_buf());
+        let owner_key = canon_mp
+            .strip_prefix(&canon_ws)
+            .or_else(|_| mp_path.strip_prefix(workspace))
+            .map(|rel| normalize_ws_rel_key(&rel.to_string_lossy()))
+            .unwrap_or_else(|_| format!("external:{pkg_id}"));
+        if !owner_key.starts_with("external:") {
+            facts.manifests.entry(owner_key.clone()).or_default();
+        }
+        let is_workspace_manifest = facts.manifests.contains_key(&owner_key);
+        if is_workspace_manifest {
+            ws_manifest_to_pkg_id.insert(owner_key.clone(), pkg_id.to_string());
+        }
+        let Some(targets) = pkg.get("targets").and_then(Value::as_array) else {
+            return false;
+        };
+        let mut pkg_has_runtime_lib = false;
+        let mut pkg_has_proc_macro = false;
+        for target in targets {
+            let Some(tname) = target.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if tname.is_empty() {
+                continue;
+            }
+            let kinds: Vec<&str> = target
+                .get("kind")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let is_runtime_linkable_crate = kinds
+                .iter()
+                .any(|k| matches!(*k, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"));
+            let is_proc_macro_target = kinds.contains(&"proc-macro");
+            let is_candidate_target = kinds.iter().any(|k| matches!(*k, "bin" | "test"));
+            if is_runtime_linkable_crate {
+                pkg_has_runtime_lib = true;
+                let norm = tname.replace('-', "_");
+                resolved_linkable_owners
+                    .entry(norm.clone())
+                    .or_default()
+                    .insert(owner_key.clone());
+                pkg_id_to_linkable
+                    .entry(pkg_id.to_string())
+                    .or_default()
+                    .insert(norm.clone());
+                if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
+                    m.declared_crates.insert(norm.clone());
+                    m.linkable_crates.insert(norm);
+                }
+            } else if is_proc_macro_target {
+                pkg_has_proc_macro = true;
+                // Proc-macro crates execute only at compile time (never linked into downstream
+                // test executables), so they are NOT registered as runtime collision owners,
+                // while still identifying their own crate name when tested directly.
+                if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
+                    m.declared_crates.insert(tname.replace('-', "_"));
+                }
+            } else if is_workspace_manifest
+                && is_candidate_target
+                && let Some(m) = facts.manifests.get_mut(&owner_key)
+            {
+                // Executable `bin`/`test` targets identify the candidate's own frames,
+                // but are NEVER registered in `crate_name_owners` because separate test
+                // executables in sibling workspace members cannot be linked into this test.
+                m.declared_crates.insert(tname.replace('-', "_"));
+            }
+        }
+        if pkg_has_proc_macro && !pkg_has_runtime_lib {
+            proc_macro_pkg_ids.insert(pkg_id.to_string());
+        }
+        if let Some(pkg_name) = pkg.get("name").and_then(Value::as_str)
+            && !pkg_name.is_empty()
+            && is_workspace_manifest
+            && let Some(m) = facts.manifests.get_mut(&owner_key)
+        {
+            m.package_name
+                .get_or_insert_with(|| pkg_name.replace('-', "_"));
+        }
+    }
+    facts.crate_name_owners = resolved_linkable_owners;
+    if let Some(nodes) = json
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+    {
+        // Track normal edges vs dev-only edges separately, excluding build-only dependencies
+        // (`dep_kinds` containing only `"build"`), which are linked into `build.rs` and never
+        // into the test executable.
+        let mut adj_normal: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut adj_dev: HashMap<&str, Vec<&str>> = HashMap::new();
+        for node in nodes {
+            let Some(id) = node.get("id").and_then(Value::as_str) else {
+                return false;
+            };
+            if let Some(detailed_deps) = node.get("deps").and_then(Value::as_array) {
+                let mut normal_edges = Vec::new();
+                let mut dev_edges = Vec::new();
+                for dep in detailed_deps {
+                    let Some(pkg_id) = dep.get("pkg").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let kinds = dep.get("dep_kinds").and_then(Value::as_array);
+                    let (is_normal, is_dev) = match kinds {
+                        None => (true, false),
+                        Some(arr) if arr.is_empty() => (true, false),
+                        Some(arr) => {
+                            let mut has_normal = false;
+                            let mut has_dev = false;
+                            for entry in arr {
+                                match entry.get("kind") {
+                                    None | Some(Value::Null) => has_normal = true,
+                                    Some(Value::String(k)) if k == "dev" => has_dev = true,
+                                    _ => {}
+                                }
+                            }
+                            (has_normal, has_dev)
+                        }
+                    };
+                    if is_normal {
+                        normal_edges.push(pkg_id);
+                    } else if is_dev {
+                        dev_edges.push(pkg_id);
+                    }
+                }
+                adj_normal.insert(id, normal_edges);
+                adj_dev.insert(id, dev_edges);
+            } else {
+                let deps: Vec<&str> = node
+                    .get("dependencies")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                adj_normal.insert(id, deps);
+            }
+        }
+        let mut reachable_map: HashMap<String, HashSet<String>> = HashMap::new();
+        for (manifest_rel, root_pkg_id) in &ws_manifest_to_pkg_id {
+            if !adj_normal.contains_key(root_pkg_id.as_str()) {
+                continue;
+            }
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+            visited.insert(root_pkg_id.as_str());
+            queue.push_back(root_pkg_id.as_str());
+            let mut dep_crates: HashSet<String> = HashSet::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(neighbors) = adj_normal.get(cur) {
+                    for &dep_id in neighbors {
+                        if proc_macro_pkg_ids.contains(dep_id) {
+                            continue;
+                        }
+                        if visited.insert(dep_id) {
+                            if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
+                                dep_crates.extend(crates.iter().cloned());
+                            }
+                            queue.push_back(dep_id);
+                        }
+                    }
+                }
+                if cur == root_pkg_id.as_str()
+                    && let Some(dev_neighbors) = adj_dev.get(cur)
+                {
+                    for &dep_id in dev_neighbors {
+                        if proc_macro_pkg_ids.contains(dep_id) {
+                            continue;
+                        }
+                        if visited.insert(dep_id) {
+                            if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
+                                dep_crates.extend(crates.iter().cloned());
+                            }
+                            queue.push_back(dep_id);
+                        }
+                    }
+                }
+            }
+            reachable_map.insert(manifest_rel.clone(), dep_crates);
+        }
+        facts.reachable_dep_linkable_crates = reachable_map;
+        // Also build reverse dependency reachability (normal + dev edges) so mixed-crate
+        // qualified trait impls (`<member::Local as external::Check>::check`) can prove whether
+        // the external crate can transitively depend on the candidate package.
+        let mut rev_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&src, dsts) in &adj_normal {
+            for &dst in dsts {
+                rev_adj.entry(dst).or_default().push(src);
+            }
+        }
+        for (&src, dsts) in &adj_dev {
+            for &dst in dsts {
+                rev_adj.entry(dst).or_default().push(src);
+            }
+        }
+        let mut reverse_dep_map: HashMap<String, HashSet<String>> = HashMap::new();
+        for (manifest_rel, root_pkg_id) in &ws_manifest_to_pkg_id {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+            visited.insert(root_pkg_id.as_str());
+            queue.push_back(root_pkg_id.as_str());
+            let mut dependents: HashSet<String> = HashSet::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(parents) = rev_adj.get(cur) {
+                    for &parent_id in parents {
+                        if visited.insert(parent_id) {
+                            if let Some(crates) = pkg_id_to_linkable.get(parent_id) {
+                                dependents.extend(crates.iter().cloned());
+                            }
+                            queue.push_back(parent_id);
+                        }
+                    }
+                }
+            }
+            reverse_dep_map.insert(manifest_rel.clone(), dependents);
+        }
+        facts.dep_crates_depending_on_pkg = reverse_dep_map;
+    }
+    true
+}
+
+/// Parses `[build] target = "..."` (or top-level `build.target = "..."`) from a Cargo config TOML file.
+fn parse_cargo_config_build_target_toml(text: &str) -> Option<String> {
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let is_target_key = (section == "build" && key == "target")
+            || (section.is_empty() && key == "build.target");
+        if !is_target_key {
+            continue;
+        }
+        if let Some(triple) = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        {
+            let trimmed = triple.trim();
+            if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            // Single-element array `target = ["x86_64-unknown-linux-musl"]`
+            let elems: Vec<&str> = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if elems.len() == 1
+                && let Some(triple) = elems[0]
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        elems[0]
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+            {
+                let trimmed = triple.trim();
+                if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves Cargo's configured `build.target` from `CARGO_BUILD_TARGET` or `.cargo/config.toml` /
+/// `.cargo/config` (walking upward from `start_dir`, then falling back to `CARGO_HOME`).
+fn read_configured_cargo_build_target(
+    start_dir: &Path,
+    env: &IndexMap<String, String>,
+) -> Option<String> {
+    if let Some(val) = env
+        .get("CARGO_BUILD_TARGET")
+        .cloned()
+        .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok())
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    let mut dir = Some(start_dir);
+    while let Some(cur) = dir {
+        // Cargo prefers legacy extensionless `.cargo/config` over `.cargo/config.toml` when both
+        // exist in the same directory (and does not fall through to `config.toml` if `config` exists).
+        let legacy = cur.join(".cargo").join("config");
+        let cfg_path = if legacy.is_file() {
+            Some(legacy)
+        } else {
+            let toml = cur.join(".cargo").join("config.toml");
+            toml.is_file().then_some(toml)
+        };
+        if let Some(path) = cfg_path
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+        {
+            return Some(triple);
+        }
+        dir = cur.parent();
+    }
+    let cargo_home = env
+        .get("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| std::path::PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(home) = cargo_home {
+        let legacy = home.join("config");
+        let cfg_path = if legacy.is_file() {
+            Some(legacy)
+        } else {
+            let toml = home.join("config.toml");
+            toml.is_file().then_some(toml)
+        };
+        if let Some(path) = cfg_path
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+        {
+            return Some(triple);
+        }
+    }
+    None
+}
+
+/// Extracts `build.target` from `--config <KEY=VALUE|PATH>` / `--config=<KEY=VALUE|PATH>`
+/// command-line overrides in `extra_args` (last matching override wins, matching Cargo).
+fn read_cli_config_build_target(extra_args: &[String], cwd: &Path) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let spec = if extra_args[idx] == "--config" {
+            idx += 1;
+            extra_args.get(idx).map(String::as_str)
+        } else {
+            extra_args[idx].strip_prefix("--config=")
+        };
+        if let Some(raw_spec) = spec {
+            let trimmed = raw_spec.trim();
+            if trimmed.contains('=') {
+                if let Some(triple) = parse_cargo_config_build_target_toml(trimmed) {
+                    found = Some(triple);
+                }
+            } else if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                let path = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
+                };
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+                {
+                    found = Some(triple);
+                }
+            }
+        }
+        idx += 1;
+    }
+    found
+}
+
+async fn resolve_effective_cargo_target_triple(
+    cfg: &CargoVerifyConfig<'_>,
+    cwd: &str,
+    env: &IndexMap<String, String>,
+) -> Option<String> {
+    let mut idx = 0usize;
+    while idx < cfg.extra_args.len() {
+        let arg = &cfg.extra_args[idx];
+        if arg == "--target" {
+            if let Some(val) = cfg.extra_args.get(idx + 1)
+                && is_safe_cargo_value(val)
+            {
+                return Some(val.clone());
+            }
+        } else if let Some(val) = arg.strip_prefix("--target=")
+            && is_safe_cargo_value(val)
+        {
+            return Some(val.to_string());
+        }
+        idx += 1;
+    }
+    // Honor command-line `--config build.target="..."` / `--config path/to/config.toml`
+    // before on-disk `.cargo/config.toml`, `CARGO_BUILD_TARGET`, and host fallback.
+    if let Some(cli_cfg_target) = read_cli_config_build_target(cfg.extra_args, Path::new(cwd)) {
+        return Some(cli_cfg_target);
+    }
+    // Cargo discovers `.cargo/config.toml` starting from the execution directory (`cwd`), NOT
+    // from `--manifest-path`'s directory.
+    if let Some(configured) = read_configured_cargo_build_target(Path::new(cwd), env) {
+        return Some(configured);
+    }
+    let rustc_exe = env
+        .get("RUSTC")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "rustc".to_string());
+    let proc = run_process(ProcessInput {
+        executable: rustc_exe,
+        args: vec!["-vV".to_string()],
+        cwd: cwd.to_string(),
+        environment: env.clone(),
+        timeout_ms: 5_000,
+        maximum_output_bytes: 65_536,
+    })
+    .await
+    .ok()?;
+    if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) {
+        return None;
+    }
+    proc.stdout
+        .text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("host:"))
+        .map(str::trim)
+        .filter(|triple| !triple.is_empty() && is_safe_cargo_value(triple))
+        .map(str::to_string)
+}
+
+/// Unconditionally resolves exact rustc target names across the offline dependency graph via
+/// `cargo metadata --format-version 1 --offline --filter-platform <target>` BEFORE executing
+/// tests so Cargo's own TOML parser and resolver (scoped to the execution platform so uncached
+/// foreign-OS deps never break offline metadata) is authoritative for crate-identity uniqueness.
+/// Sets `require_metadata = true` so relative-frame attribution fails closed whenever metadata
+/// resolution does not succeed.
+async fn augment_pre_run_facts_with_cargo_metadata(
+    facts: &mut PreRunCargoWorkspaceFacts,
+    cfg: &CargoVerifyConfig<'_>,
+    canonical_workspace: &Path,
+    cwd: &str,
+    env: &IndexMap<String, String>,
+    timeout_ms: u64,
+) {
+    facts.require_metadata = true;
+    if facts.scan_truncated {
+        return;
+    }
+    let mut args = vec![
+        "metadata".to_string(),
+        "--format-version".to_string(),
+        "1".to_string(),
+        "--offline".to_string(),
+    ];
+    if let Some(triple) = resolve_effective_cargo_target_triple(cfg, cwd, env).await {
+        args.push("--filter-platform".to_string());
+        args.push(triple);
+    }
+    let mut idx = 0usize;
+    while idx < cfg.extra_args.len() {
+        let arg = &cfg.extra_args[idx];
+        if !is_safe_cargo_arg(arg) {
+            return;
+        }
+        if matches!(
+            arg.as_str(),
+            "--all-features" | "--no-default-features" | "--locked" | "--frozen"
+        ) {
+            args.push(arg.clone());
+        } else if matches!(
+            arg.as_str(),
+            "--manifest-path" | "--features" | "-F" | "--config"
+        ) {
+            if let Some(val) = cfg.extra_args.get(idx + 1)
+                && is_safe_cargo_arg(val)
+            {
+                args.push(arg.clone());
+                args.push(val.clone());
+                idx += 1;
+            }
+        } else if arg.starts_with("--manifest-path=")
+            || arg.starts_with("--features=")
+            || arg.starts_with("-F")
+            || arg.starts_with("--config=")
+        {
+            args.push(arg.clone());
+        }
+        idx += 1;
+    }
+    let meta_timeout = timeout_ms.clamp(2_000, 15_000);
+    let Ok(proc) = run_process(ProcessInput {
+        executable: cfg.executable.to_string(),
+        args,
+        cwd: cwd.to_string(),
+        environment: env.clone(),
+        timeout_ms: meta_timeout,
+        maximum_output_bytes: 16 * 1024 * 1024,
+    })
+    .await
+    else {
+        return;
+    };
+    if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) || proc.stdout.truncated {
+        return;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(&proc.stdout.text) else {
+        return;
+    };
+    if apply_cargo_metadata_json(facts, canonical_workspace, &json) {
+        facts.metadata_verified = true;
+        // Refine per-manifest reachable dependency crates using `cargo tree` scoped to the exact
+        // selected package / feature set (avoiding false collisions from workspace-wide feature
+        // unification when an unrelated workspace member enables an optional dependency on the
+        // selected package). If `cargo tree` fails or truncates, keep metadata's conservative graph.
+        let mut tree_args = vec![
+            "tree".to_string(),
+            "--offline".to_string(),
+            "--edges".to_string(),
+            "no-build,no-proc-macro".to_string(),
+            "--prefix".to_string(),
+            "depth".to_string(),
+            "--format".to_string(),
+            "{p} || {lib}".to_string(),
+        ];
+        if let Some(triple) = resolve_effective_cargo_target_triple(cfg, cwd, env).await {
+            tree_args.push("--target".to_string());
+            tree_args.push(triple);
+        }
+        if let Some(pkg) = cfg.package {
+            if !is_safe_cargo_value(pkg) {
+                return;
+            }
+            tree_args.push("-p".to_string());
+            tree_args.push(pkg.to_string());
+        }
+        let mut tidx = 0usize;
+        while tidx < cfg.extra_args.len() {
+            let arg = &cfg.extra_args[tidx];
+            if !is_safe_cargo_arg(arg) {
+                return;
+            }
+            if arg == "--all" {
+                tree_args.push("--workspace".to_string());
+            } else if matches!(
+                arg.as_str(),
+                "--workspace"
+                    | "--all-features"
+                    | "--no-default-features"
+                    | "--locked"
+                    | "--frozen"
+            ) {
+                tree_args.push(arg.clone());
+            } else if matches!(
+                arg.as_str(),
+                "-p" | "--package"
+                    | "--exclude"
+                    | "--manifest-path"
+                    | "--features"
+                    | "-F"
+                    | "--config"
+            ) {
+                if let Some(val) = cfg.extra_args.get(tidx + 1)
+                    && is_safe_cargo_arg(val)
+                {
+                    tree_args.push(arg.clone());
+                    tree_args.push(val.clone());
+                    tidx += 1;
+                }
+            } else if arg.starts_with("--package=")
+                || (arg.starts_with("-p") && arg.len() > 2)
+                || arg.starts_with("--exclude=")
+                || arg.starts_with("--manifest-path=")
+                || arg.starts_with("--features=")
+                || (arg.starts_with("-F") && arg.len() > 2)
+                || arg.starts_with("--config=")
+            {
+                tree_args.push(arg.clone());
+            }
+            tidx += 1;
+        }
+        if let Ok(tree_proc) = run_process(ProcessInput {
+            executable: cfg.executable.to_string(),
+            args: tree_args,
+            cwd: cwd.to_string(),
+            environment: env.clone(),
+            timeout_ms: meta_timeout,
+            maximum_output_bytes: 16 * 1024 * 1024,
+        })
+        .await
+            && tree_proc.outcome == ProcessOutcome::Pass
+            && tree_proc.exit_code == Some(0)
+            && !tree_proc.stdout.truncated
+        {
+            apply_cargo_tree_output(facts, canonical_workspace, &tree_proc.stdout.text);
+        }
+    }
+}
+
+/// Parses `cargo tree --offline --prefix depth --format "{p} || {lib}"` output and refines
+/// `facts.reachable_dep_linkable_crates` for each depth-0 workspace root manifest so collisions
+/// reflect the exact selected package & feature set (without over-approximation from workspace-wide
+/// feature unification across unselected sibling members).
+fn apply_cargo_tree_output(
+    facts: &mut PreRunCargoWorkspaceFacts,
+    workspace: &Path,
+    stdout: &str,
+) -> bool {
+    let canon_ws =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pkg_to_lib: HashMap<String, String> = HashMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let digit_len = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            continue;
+        }
+        let Ok(depth) = line[..digit_len].parse::<usize>() else {
+            return false;
+        };
+        let rest = line[digit_len..].trim();
+        let rest = rest.strip_suffix(" (*)").unwrap_or(rest).trim();
+        let Some((pkg_part, lib_part)) = rest.split_once("||") else {
+            return false;
+        };
+        let pkg_label = pkg_part.trim().to_string();
+        if pkg_label.is_empty() {
+            return false;
+        }
+        let lib_norm = lib_part.trim().replace('-', "_");
+        if !lib_norm.is_empty() {
+            pkg_to_lib.insert(pkg_label.clone(), lib_norm);
+        }
+        if depth == 0 {
+            roots.push(pkg_label.clone());
+            stack.clear();
+            stack.push(pkg_label);
+        } else {
+            if depth > stack.len() {
+                return false;
+            }
+            let parent = stack[depth - 1].clone();
+            adj.entry(parent).or_default().push(pkg_label.clone());
+            stack.truncate(depth);
+            stack.push(pkg_label);
+        }
+    }
+    if roots.is_empty() {
+        return false;
+    }
+    let resolve_root_manifest_rel = |pkg_label: &str| -> Option<String> {
+        let trimmed = pkg_label
+            .strip_suffix(" (proc-macro)")
+            .unwrap_or(pkg_label)
+            .trim();
+        let open = trimmed.find('(')?;
+        let close = trimmed.rfind(')')?;
+        if close <= open + 1 {
+            return None;
+        }
+        let inner = trimmed[open + 1..close].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        let raw_mp = Path::new(inner).join("Cargo.toml");
+        let canon_mp = engine_rs::common::node_realpath(&raw_mp).unwrap_or_else(|_| raw_mp.clone());
+        if let Ok(rel) = canon_mp
+            .strip_prefix(&canon_ws)
+            .or_else(|_| raw_mp.strip_prefix(workspace))
+        {
+            let key = normalize_ws_rel_key(&rel.to_string_lossy());
+            if facts.manifests.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
+    };
+    let mut updated_any = false;
+    for root in &roots {
+        let Some(manifest_rel) = resolve_root_manifest_rel(root) else {
+            continue;
+        };
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        visited.insert(root.as_str());
+        queue.push_back(root.as_str());
+        let mut dep_crates: HashSet<String> = HashSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(neighbors) = adj.get(cur) {
+                for dep in neighbors {
+                    if visited.insert(dep.as_str()) {
+                        if let Some(lib_name) = pkg_to_lib.get(dep) {
+                            dep_crates.insert(lib_name.clone());
+                        }
+                        queue.push_back(dep.as_str());
+                    }
+                }
+            }
+        }
+        // Intersect `cargo tree`'s feature-scoped reachability with `cargo metadata`'s edge-kind-
+        // exact reachability: `metadata` already limits dev-dependencies strictly to each root
+        // (so a normal dependency `b`'s dev-dependency `util` never leaks into `a` in multi-root
+        // `--workspace` trees), while `cargo tree` drops optional dependencies enabled only by
+        // unselected workspace members.
+        if let Some(existing) = facts.reachable_dep_linkable_crates.get_mut(&manifest_rel) {
+            existing.retain(|c| dep_crates.contains(c));
+        } else {
+            facts
+                .reachable_dep_linkable_crates
+                .insert(manifest_rel, dep_crates);
+        }
+        updated_any = true;
+    }
+    updated_any
+}
+
+fn live_cargo_lock_max_count_for_crate(workspace: &Path, sym_crate: &str) -> usize {
+    let mut max_count = 0usize;
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), ".git" | "node_modules")
+                || is_cargo_build_output_dir(&path)
+            {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if ft.is_file() && name_str == "Cargo.lock" {
+                inspected += 1;
+                if inspected > 256 {
+                    return usize::MAX;
+                }
+                if let Some(counts) = parse_cargo_lock_package_counts(&path)
+                    && let Some(&count) = counts.get(sym_crate)
+                {
+                    max_count = max_count.max(count);
+                }
+            }
+        }
+    }
+    max_count
+}
+
+/// Verifies that backtrace frame location `at_file` (with frame symbol `sym`) resolves to the exact
+/// canonical candidate file `cand_path` (repository-root-relative, e.g.
+/// `core/src/__assertledger_inline_cand_avatar.rs`).
+///
+/// Exact repository-relative and workspace-absolute matches are unambiguous. Any manifest-relative
+/// or package-relative fallback (`./src/...` stripped from `core/src/...`) additionally requires:
+/// 1. No colliding file at `<workspace>/<relative_path>` EITHER before execution (pre-run snapshot,
+///    defeating post-compile runtime deletion) OR on live disk,
+/// 2. The candidate's own `Cargo.toml` was parsed into a non-empty set of declared crate/target
+///    identities (fail-closed on unparseable manifests), and
+/// 3. The backtrace frame's leading crate symbol matches a crate/target declared by the candidate's
+///    own `Cargo.toml` AND is globally unique across workspace manifests, the candidate's declared
+///    dependencies, and any `Cargo.lock` entries (preventing a dependency frame sharing the same
+///    crate name from ever being credited to the candidate package).
 fn backtrace_file_matches_panic_file(
     at_file: &str,
-    panic_file: &str,
+    cand_path: &str,
+    sym: Option<&str>,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
-    let norm = |p: &str| {
-        let s = p.replace('\\', "/");
-        let s = s.trim_start_matches("./").to_string();
-        if cfg!(windows) {
-            s.to_ascii_lowercase()
-        } else {
-            s
-        }
-    };
-    let at_norm = norm(at_file);
-    let panic_norm = norm(panic_file);
-    if at_norm == panic_norm {
+    let at_norm = normalize_ws_rel_key(at_file);
+    let cand_norm = normalize_ws_rel_key(cand_path);
+    if at_norm == cand_norm {
         return true;
     }
     if let Some(ws) = workspace {
@@ -1494,36 +3591,213 @@ fn backtrace_file_matches_panic_file(
         } else {
             ws_trimmed.to_string()
         };
-        let expected_abs = format!("{ws_cmp}/{panic_norm}");
+        let expected_abs = format!("{ws_cmp}/{cand_norm}");
         if at_norm == expected_abs {
             return true;
         }
-        // In Cargo workspaces, panic headers report workspace-relative paths (e.g. `z/src/lib.rs`)
-        // while backtrace frames often report paths relative to the executing package root
-        // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
-        // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
-        let panic_rel = panic_file.replace('\\', "/");
-        let panic_rel = panic_rel.trim_start_matches("./");
-        let full_panic = ws.join(panic_rel);
-        let mut cur = full_panic.parent();
-        while let Some(dir) = cur {
-            if !dir.starts_with(ws) || dir == ws {
-                break;
+    }
+
+    let Some(ws) = workspace else {
+        return false;
+    };
+    let Some(sym_str) = sym else {
+        return false;
+    };
+    let Some(sym_crates) = extract_backtrace_symbol_crates(sym_str) else {
+        return false;
+    };
+    let owned_facts;
+    let facts = match pre_run_facts {
+        Some(f) => f,
+        None => {
+            owned_facts = collect_pre_run_cargo_workspace_facts(ws);
+            &owned_facts
+        }
+    };
+
+    let relative_match_is_unambiguous = |manifest_path: &Path, pkg_rel_raw: &str| -> bool {
+        if facts.scan_truncated
+            || ((facts.require_metadata || facts.has_non_local_dep || facts.has_external_path_dep)
+                && !facts.metadata_verified)
+        {
+            return false;
+        }
+        // Reject ambiguous relative paths when `<workspace>/<pkg_rel_raw>` existed BEFORE execution
+        // (defeating post-compile runtime file deletion) OR exists on live disk.
+        if facts
+            .pre_existing_rs_rel_paths
+            .contains(&normalize_ws_rel_key(pkg_rel_raw))
+            || std::fs::symlink_metadata(ws.join(pkg_rel_raw)).is_ok()
+        {
+            return false;
+        }
+        let Ok(manifest_rel_path) = manifest_path.strip_prefix(ws) else {
+            return false;
+        };
+        let manifest_rel = normalize_ws_rel_key(&manifest_rel_path.to_string_lossy());
+        let Some(manifest_info) = facts.manifests.get(&manifest_rel) else {
+            return false;
+        };
+        // Fail closed if the candidate's own manifest could not yield any declared crate identity.
+        if manifest_info.declared_crates.is_empty() {
+            return false;
+        }
+        let mut expected_crates = manifest_info.declared_crates.clone();
+        if let Some((CargoTargetKind::Integration(stem) | CargoTargetKind::Bin(stem), _)) =
+            target_and_file_module_prefix(cand_path)
+        {
+            expected_crates.insert(stem.replace('-', "_"));
+        }
+        let sym_crate = match &sym_crates {
+            BacktraceSymbolCrate::Single(c) => {
+                if !expected_crates.contains(*c) {
+                    return false;
+                }
+                *c
             }
-            let manifest = dir.join("Cargo.toml");
-            if std::fs::symlink_metadata(&manifest)
-                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            {
-                if let Ok(pkg_rel) = full_panic.strip_prefix(dir) {
-                    let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
-                    if at_norm == pkg_rel_norm {
-                        return true;
+            BacktraceSymbolCrate::QualifiedTraitImpl {
+                self_crate,
+                trait_crate,
+                self_leaf,
+                trait_leaf,
+                method_leaf,
+            } => {
+                if !facts.metadata_verified {
+                    return false;
+                }
+                let Some(reachable_deps) = facts.reachable_dep_linkable_crates.get(&manifest_rel)
+                else {
+                    return false;
+                };
+                let Some(reverse_dep_crates) = facts.dep_crates_depending_on_pkg.get(&manifest_rel)
+                else {
+                    return false;
+                };
+                let (cand_crate, other_crate, cand_is_self) = if expected_crates
+                    .contains(*self_crate)
+                    && !expected_crates.contains(*trait_crate)
+                {
+                    (*self_crate, *trait_crate, true)
+                } else if expected_crates.contains(*trait_crate)
+                    && !expected_crates.contains(*self_crate)
+                {
+                    (*trait_crate, *self_crate, false)
+                } else {
+                    return false;
+                };
+                if reachable_deps.contains(cand_crate)
+                    || !reachable_deps.contains(other_crate)
+                    || reverse_dep_crates.contains(other_crate)
+                {
+                    return false;
+                }
+                if cand_is_self {
+                    let (Some(sl), Some(tl), Some(ml)) = (self_leaf, trait_leaf, method_leaf)
+                    else {
+                        return false;
+                    };
+                    let Ok(cand_src) = std::fs::read_to_string(ws.join(cand_path)) else {
+                        return false;
+                    };
+                    if !rust_source_defines_trait_impl(&cand_src, tl, sl, ml) {
+                        return false;
                     }
                 }
-                break;
+                cand_crate
             }
-            cur = dir.parent();
+        };
+        // Reject non-unique crate identities:
+        // When `cargo metadata` resolved the package's transitive dependency graph (`resolve.nodes`)
+        // under the active target platform and feature flags, only reject when a reachable dependency
+        // package exposes a linkable crate named `sym_crate` (neither unrelated sibling workspace
+        // members nor disabled optional dependencies can be linked into this test binary).
+        // Otherwise fall back conservatively to all workspace manifests and raw Cargo.toml declarations.
+        if let Some(reachable_deps) = facts.reachable_dep_linkable_crates.get(&manifest_rel) {
+            if reachable_deps.contains(sym_crate) {
+                return false;
+            }
+        } else {
+            if let Some(owners) = facts.crate_name_owners.get(sym_crate)
+                && owners.iter().any(|owner| owner != &manifest_rel)
+            {
+                return false;
+            }
+            // Reject when the candidate's own manifest declares a dependency (or renamed `package`) matching `sym_crate`.
+            if manifest_info.dependency_crates.contains(sym_crate) {
+                return false;
+            }
         }
+        // When `cargo metadata` has verified the complete set of resolved linkable rustc targets,
+        // `crate_name_owners` above is authoritative (handling `[lib] name` overrides cleanly).
+        // Fall back to `Cargo.lock` package-name counts only when metadata was not run.
+        if facts.metadata_verified {
+            return true;
+        }
+        // Reject when any `Cargo.lock` (pre-run OR post-run) contains a colliding package named `sym_crate`.
+        let max_allowed_lock = if manifest_info.package_name.as_deref() == Some(sym_crate) {
+            1
+        } else {
+            0
+        };
+        let pre_lock = facts
+            .cargo_lock_max_counts
+            .get(sym_crate)
+            .copied()
+            .unwrap_or(0);
+        let live_lock = live_cargo_lock_max_count_for_crate(ws, sym_crate);
+        pre_lock.max(live_lock) <= max_allowed_lock
+    };
+
+    if let Some(d_raw) = manifest_dir {
+        let d_clean = d_raw.replace('\\', "/");
+        let d_clean = d_clean.trim_matches('/');
+        if !d_clean.is_empty() {
+            let d_prefix = format!("{}/", normalize_ws_rel_key(d_clean));
+            let cand_rel_norm = cand_path.replace('\\', "/");
+            let cand_rel_norm = cand_rel_norm.trim_start_matches("./");
+            if let Some(manifest_rel_cand) = cand_norm.strip_prefix(&d_prefix)
+                && at_norm == manifest_rel_cand
+            {
+                let raw_rel = cand_rel_norm
+                    .get(d_prefix.len()..)
+                    .unwrap_or(manifest_rel_cand);
+                let manifest_path = ws.join(d_clean).join("Cargo.toml");
+                if std::fs::symlink_metadata(&manifest_path)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    && relative_match_is_unambiguous(&manifest_path, raw_rel)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // In Cargo workspaces, canonical candidate paths are workspace-relative (e.g. `z/src/lib.rs`)
+    // while backtrace frames often report paths relative to the executing package root
+    // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
+    // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
+    let cand_rel = cand_path.replace('\\', "/");
+    let cand_rel = cand_rel.trim_start_matches("./");
+    let full_cand = ws.join(cand_rel);
+    let mut cur = full_cand.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(ws) || dir == ws {
+            break;
+        }
+        let manifest = dir.join("Cargo.toml");
+        if std::fs::symlink_metadata(&manifest)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            if let Ok(pkg_rel) = full_cand.strip_prefix(dir) {
+                let pkg_rel_str = pkg_rel.to_string_lossy().replace('\\', "/");
+                let pkg_rel_norm = normalize_ws_rel_key(&pkg_rel_str);
+                if at_norm == pkg_rel_norm && relative_match_is_unambiguous(&manifest, &pkg_rel_str)
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
     }
     false
 }
@@ -1535,6 +3809,7 @@ fn backtrace_file_matches_panic_file(
 ///   among the panicking runtime frames before the first user frame.
 /// - Requires the VERY FIRST non-panic-runtime frame to report exact `(file, line)` matching the
 ///   panic header's `(panic_file, line_num)`.
+#[allow(clippy::too_many_arguments)]
 fn verify_rust_panic_backtrace(
     lines: &[&str],
     header_idx: usize,
@@ -1542,6 +3817,8 @@ fn verify_rust_panic_backtrace(
     line_num: usize,
     macro_kind: RustAssertionMacroKind,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
     let after_header = &lines[header_idx + 1..];
     let bt_indices: Vec<usize> = after_header
@@ -1591,17 +3868,46 @@ fn verify_rust_panic_backtrace(
             return false;
         };
         return at_line == line_num
-            && backtrace_file_matches_panic_file(at_file, panic_file, workspace);
+            && backtrace_file_matches_panic_file(
+                at_file,
+                panic_file,
+                Some(sym),
+                workspace,
+                manifest_dir,
+                pre_run_facts,
+            );
     }
     false
 }
 
+#[cfg(test)]
 fn is_rust_assertion_failure_block(
     test_name: &str,
     block: &str,
     cand_sources: &[(String, String)],
     macro_shadowed: bool,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+) -> bool {
+    is_rust_assertion_failure_block_with_facts(
+        test_name,
+        block,
+        cand_sources,
+        macro_shadowed,
+        workspace,
+        manifest_dir,
+        None,
+    )
+}
+
+fn is_rust_assertion_failure_block_with_facts(
+    test_name: &str,
+    block: &str,
+    cand_sources: &[(String, String)],
+    macro_shadowed: bool,
+    workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
     if macro_shadowed {
         return false;
@@ -1620,14 +3926,23 @@ fn is_rust_assertion_failure_block(
         return false;
     }
     let (header_idx, panic_file, line_num, col_num) = matching_headers[0];
-    let Some(cand_source) = find_matching_candidate_source(panic_file, cand_sources) else {
+    let Some((cand_path, cand_source)) =
+        find_matching_candidate_source(panic_file, cand_sources, manifest_dir)
+    else {
         return false;
     };
     let Some(macro_kind) = source_site_assertion_macro_kind(cand_source, line_num, col_num) else {
         return false;
     };
     if !verify_rust_panic_backtrace(
-        &lines, header_idx, panic_file, line_num, macro_kind, workspace,
+        &lines,
+        header_idx,
+        cand_path,
+        line_num,
+        macro_kind,
+        workspace,
+        manifest_dir,
+        pre_run_facts,
     ) {
         return false;
     }
@@ -1934,7 +4249,9 @@ fn discover_baseline_targets_and_tests(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+            if matches!(name_str.as_ref(), ".git" | "node_modules")
+                || is_cargo_build_output_dir(&path)
+            {
                 continue;
             }
             let Ok(ft) = entry.file_type() else {
@@ -2043,6 +4360,23 @@ pub async fn execute_cargo_test_observation(
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
+    let manifest_dir = extract_manifest_dir_from_extra_args(cfg.extra_args, &canonical_workspace);
+    let mut pre_run_facts = if has_candidate {
+        Some(collect_pre_run_cargo_workspace_facts(&canonical_workspace))
+    } else {
+        None
+    };
+    if let Some(facts) = pre_run_facts.as_mut() {
+        augment_pre_run_facts_with_cargo_metadata(
+            facts,
+            cfg,
+            &canonical_workspace,
+            &cwd,
+            &env,
+            timeout_ms,
+        )
+        .await;
+    }
 
     #[derive(Default)]
     struct CandidateTargetGroup {
@@ -2479,12 +4813,14 @@ pub async fn execute_cargo_test_observation(
                     candidate_tests_discovered += 1;
                     candidate_failure_count += 1;
                     if let Some(block) = cand_parsed.failure_blocks.get(name)
-                        && is_rust_assertion_failure_block(
+                        && is_rust_assertion_failure_block_with_facts(
                             name,
                             block,
                             &target_sources,
                             macro_shadowed,
                             Some(&canonical_workspace),
+                            manifest_dir.as_deref(),
+                            pre_run_facts.as_ref(),
                         )
                     {
                         candidate_owned_failures += 1;
@@ -2685,6 +5021,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
         assert!(is_rust_assertion_failure_block(
             "x",
@@ -2699,6 +5036,7 @@ mod nested {
             ),
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2718,6 +5056,7 @@ mod nested {
             ),
             &cands,
             false,
+            None,
             None,
         ));
         assert!(source_shadows_rust_assertion_macro_scoped(
@@ -2758,6 +5097,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
 
         // 1c. Genuine `assert!(cond, "custom message")` at line 3 col 5 -> MUST return true!
@@ -2774,6 +5114,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
 
         // 1d. Embedded fake header INSIDE a panic payload pointing at line 3 col 5 (`assert!`) -> MUST return false!
@@ -2782,6 +5123,7 @@ mod nested {
             "thread 'embedded_spoof' panicked at tests/regression.rs:4:5:\nfake\nthread 'embedded_spoof' panicked at tests/regression.rs:3:5:\nassertion failed: forged\n",
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2803,12 +5145,420 @@ mod nested {
         assert!(backtrace_file_matches_panic_file(
             "./src/lib.rs",
             "z/src/lib.rs",
+            Some("z::smoke"),
             Some(&cargo_ws),
+            None,
+            None,
         ));
         assert!(!backtrace_file_matches_panic_file(
             "./src/other.rs",
             "z/src/lib.rs",
+            Some("z::smoke"),
             Some(&cargo_ws),
+            None,
+            None,
+        ));
+        // A different crate symbol (`root::fail`) MUST NOT match `z/src/lib.rs` via relative fallback!
+        assert!(!backtrace_file_matches_panic_file(
+            "./src/lib.rs",
+            "z/src/lib.rs",
+            Some("root::fail"),
+            Some(&cargo_ws),
+            Some("z"),
+            None,
+        ));
+        // `--manifest-path core/Cargo.toml` subdirectory attribution: libtest reports `src\...`
+        // relative to `core/` while candidate path is `core/src/...` and Windows backtraces emit
+        // `<ws>\core\src\...`!
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path".to_string(), "core/Cargo.toml".to_string()],
+                &cargo_ws,
+            ),
+            Some("core".to_string())
+        );
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path=crates\\core\\Cargo.toml".to_string()],
+                &cargo_ws,
+            ),
+            Some("crates/core".to_string())
+        );
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path=Cargo.toml".to_string()],
+                &cargo_ws
+            ),
+            None
+        );
+        assert_eq!(
+            extract_manifest_dir_from_extra_args(
+                &["--manifest-path=../escape/Cargo.toml".to_string()],
+                &cargo_ws,
+            ),
+            None
+        );
+        let subdir_cands = vec![(
+            "core/src/__assertledger_inline_cand_avatar.rs".to_string(),
+            "\n\n    assert_eq!(1, 2);\n".to_string(),
+        )];
+        let abs_subdir_bt = format!(
+            "{}\\core\\src\\__assertledger_inline_cand_avatar.rs",
+            cargo_ws.to_string_lossy()
+        );
+        assert!(is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            &format!(
+                "thread 'avatar::cand::check' panicked at src\\__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: core::avatar::cand::check\n             at {abs_subdir_bt}:3\n"
+            ),
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Without `manifest_dir`, `src/...` MUST STILL NOT spuriously match `core/src/...`!
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            &format!(
+                "thread 'avatar::cand::check' panicked at src\\__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: core::avatar::cand::check\n             at {abs_subdir_bt}:3\n"
+            ),
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            None,
+        ));
+        // A workspace-root dependency panicking at `<ws>/src/lib.rs` (reported in panic header as
+        // `src/lib.rs`) MUST NEVER be credited to child candidate `core/src/lib.rs` even with
+        // `--manifest-path core/Cargo.toml`!
+        let child_lib_cands = vec![(
+            "core/src/lib.rs".to_string(),
+            "#[test]\nfn x() { assert!(root::fail()); }\n".to_string(),
+        )];
+        let root_lib_abs = format!("{}/src/lib.rs", cargo_ws.to_string_lossy());
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            &format!(
+                "thread 'x' panicked at src/lib.rs:2:10:\nassertion failed: false\nstack backtrace:\n   0: core::panicking::panic\n   1: root::fail\n             at {root_lib_abs}:2\n"
+            ),
+            &child_lib_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Even under `--remap-path-prefix=<workspace>=.` where a root dependency frame reports
+        // `./src/lib.rs:2`, mismatched crate symbol (`root::fail`) and/or colliding `<ws>/src/lib.rs`
+        // MUST reject crediting it to child candidate `core/src/lib.rs`!
+        std::fs::create_dir_all(cargo_ws.join("core/src")).expect("create core/src");
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("write core/Cargo.toml");
+        std::fs::create_dir_all(cargo_ws.join("src")).expect("create root src");
+        std::fs::write(cargo_ws.join("src/lib.rs"), "pub fn fail() {}\n").expect("write root lib");
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at src/lib.rs:2:10:\nassertion failed: false\nstack backtrace:\n   0: core::panicking::panic\n   1: root::fail\n             at ./src/lib.rs:2\n",
+            &child_lib_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Non-ambiguous child candidate (`core/src/__assertledger_inline_cand_avatar.rs`) with
+        // matching `avatar_core::` symbol and remapped `./src/__assertledger_inline_cand_avatar.rs`
+        // frame MUST still be attributed cleanly!
+        assert!(is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Spaced/quoted TOML table headers (`[ package ]`, `["package"]`) MUST parse crate names
+        // cleanly, AND an unparseable manifest MUST fail closed rather than skipping crate validation!
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[ \"package\" ]\nname = \"avatar_core\"\n",
+        )
+        .expect("write quoted package header");
+        assert!(is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: foreign_dep::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "# unparseable / no package name\n",
+        )
+        .expect("write unparseable manifest");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Non-unique crate identity: if candidate crate shares its name (`root`) with another
+        // manifest or dependency, relative-frame fallback MUST fail closed!
+        std::fs::write(cargo_ws.join("Cargo.toml"), "[package]\nname = \"root\"\n")
+            .expect("write root Cargo.toml");
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"root\"\n[dependencies]\nroot = { path = \"..\" }\n",
+        )
+        .expect("write colliding core Cargo.toml");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: root::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Pre-run snapshot MUST still reject a colliding `<ws>/src/__assertledger_inline_cand_avatar.rs`
+        // even if a hostile candidate deletes that root file during test execution!
+        let _ = std::fs::remove_file(cargo_ws.join("Cargo.toml"));
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("restore unique core Cargo.toml");
+        let colliding_root_file = cargo_ws.join("src/__assertledger_inline_cand_avatar.rs");
+        std::fs::write(&colliding_root_file, "pub fn decoy() {}\n")
+            .expect("write colliding root file");
+        let snapshot_before_delete = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        std::fs::remove_file(&colliding_root_file).expect("simulate runtime deletion");
+        assert!(!is_rust_assertion_failure_block_with_facts(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+            Some(&snapshot_before_delete),
+        ));
+        // Root-level inline `dependencies = { ... }` MUST also mark `has_non_local_dep` and fail closed!
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("write root-inline baseline");
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "dependencies = { dep-pkg = \"0.1.0\" }\n[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("write core Cargo.toml with root-level inline dependencies");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Non-local dependency whose package name (`dep-pkg`) differs from its `[lib] name` (`avatar_core`):
+        // 1. Without `cargo metadata` target resolution (`metadata_verified == false`) -> MUST fail closed!
+        // 2. With `cargo metadata` reporting `dep-pkg` has `[lib] name = "avatar_core"` -> MUST reject!
+        // 3. With `cargo metadata` reporting `dep-pkg` has `[lib] name = "dep_pkg"` -> MUST succeed!
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n[dependencies]\ndep-pkg = \"0.1.0\"\n",
+        )
+        .expect("write core Cargo.toml with external dep");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        let mut facts_colliding_lib = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let colliding_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/core#0.1.0",
+                    "name": "avatar_core",
+                    "manifest_path": cargo_ws.join("core/Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "avatar_core", "kind": ["lib"] }]
+                },
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#dep-pkg@0.1.0",
+                    "name": "dep-pkg",
+                    "manifest_path": "/vendor/dep-pkg/Cargo.toml",
+                    "targets": [{ "name": "avatar_core", "kind": ["lib"] }]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_colliding_lib,
+            &cargo_ws,
+            &colliding_meta
+        ));
+        facts_colliding_lib.metadata_verified = true;
+        assert!(!is_rust_assertion_failure_block_with_facts(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+            Some(&facts_colliding_lib),
+        ));
+        let mut facts_distinct_lib = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let distinct_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/core#0.1.0",
+                    "name": "avatar_core",
+                    "manifest_path": cargo_ws.join("core/Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "avatar_core", "kind": ["lib"] }]
+                },
+                {
+                    "id": "registry+https://github.com/rust-lang/crates.io-index#dep-pkg@0.1.0",
+                    "name": "dep-pkg",
+                    "manifest_path": "/vendor/dep-pkg/Cargo.toml",
+                    "targets": [{ "name": "dep_pkg", "kind": ["lib"] }]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_distinct_lib,
+            &cargo_ws,
+            &distinct_meta
+        ));
+        facts_distinct_lib.metadata_verified = true;
+        assert!(is_rust_assertion_failure_block_with_facts(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+            Some(&facts_distinct_lib),
+        ));
+        // Sibling workspace members that both have an integration test `tests/regression.rs`
+        // MUST NOT collide in `crate_name_owners` (test executables are never linked across packages)!
+        std::fs::create_dir_all(cargo_ws.join("a/tests")).expect("create a/tests");
+        std::fs::create_dir_all(cargo_ws.join("b/tests")).expect("create b/tests");
+        std::fs::write(
+            cargo_ws.join("a/Cargo.toml"),
+            "[package]\nname = \"pkg_a\"\n",
+        )
+        .expect("write a/Cargo.toml");
+        std::fs::write(
+            cargo_ws.join("b/Cargo.toml"),
+            "[package]\nname = \"pkg_b\"\n",
+        )
+        .expect("write b/Cargo.toml");
+        let mut facts_sibling_tests = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let sibling_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/a#0.1.0",
+                    "name": "pkg_a",
+                    "manifest_path": cargo_ws.join("a/Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "pkg_a", "kind": ["lib"] },
+                        { "name": "regression", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+file:///ws/b#0.1.0",
+                    "name": "pkg_b",
+                    "manifest_path": cargo_ws.join("b/Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "pkg_b", "kind": ["lib"] },
+                        { "name": "regression", "kind": ["test"] }
+                    ]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_sibling_tests,
+            &cargo_ws,
+            &sibling_meta
+        ));
+        facts_sibling_tests.metadata_verified = true;
+        let a_reg_cands = vec![(
+            "a/tests/regression.rs".to_string(),
+            "#[test]\nfn candidate() {\n    assert_eq!(1, 2);\n}\n".to_string(),
+        )];
+        assert!(is_rust_assertion_failure_block_with_facts(
+            "candidate",
+            "thread 'candidate' panicked at a/tests/regression.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: regression::candidate\n             at ./tests/regression.rs:3\n",
+            &a_reg_cands,
+            false,
+            Some(&cargo_ws),
+            None,
+            Some(&facts_sibling_tests),
+        ));
+        // Sibling package named `util` with `[lib] name = "other_util"` MUST NOT falsely collide
+        // with `a/tests/util.rs` (`util::candidate`) because its resolved library target is `other_util`!
+        std::fs::create_dir_all(cargo_ws.join("util/src")).expect("create util/src");
+        std::fs::write(
+            cargo_ws.join("util/Cargo.toml"),
+            "[package]\nname = \"util\"\n[lib]\nname = \"other_util\"\n",
+        )
+        .expect("write util/Cargo.toml");
+        std::fs::write(
+            cargo_ws.join("Cargo.lock"),
+            "[[package]]\nname = \"pkg_a\"\n[[package]]\nname = \"util\"\n",
+        )
+        .expect("write Cargo.lock");
+        let mut facts_renamed_lib = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let renamed_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/a#0.1.0",
+                    "name": "pkg_a",
+                    "manifest_path": cargo_ws.join("a/Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "pkg_a", "kind": ["lib"] },
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+file:///ws/util#0.1.0",
+                    "name": "util",
+                    "manifest_path": cargo_ws.join("util/Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "other_util", "kind": ["lib"] }
+                    ]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_renamed_lib,
+            &cargo_ws,
+            &renamed_meta
+        ));
+        facts_renamed_lib.metadata_verified = true;
+        let a_util_cands = vec![(
+            "a/tests/util.rs".to_string(),
+            "#[test]\nfn candidate() {\n    assert_eq!(1, 2);\n}\n".to_string(),
+        )];
+        assert!(is_rust_assertion_failure_block_with_facts(
+            "candidate",
+            "thread 'candidate' panicked at a/tests/util.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: util::candidate\n             at ./tests/util.rs:3\n",
+            &a_util_cands,
+            false,
+            Some(&cargo_ws),
+            None,
+            Some(&facts_renamed_lib),
         ));
         let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
@@ -2881,6 +5631,7 @@ mod nested {
             &cands,
             true,
             None,
+            None,
         ));
 
         // 2. Printed assertion-like stdout BEFORE a runtime panic -> MUST return false!
@@ -2889,6 +5640,7 @@ mod nested {
             "assertion failed: earlier diagnostic\n\nthread 'spoofed' (999) panicked at tests/regression.rs:4:5:\nbackend unavailable\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2899,6 +5651,7 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
 
         // 4. Assertion inside production code (src/lib.rs), NOT in candidate file -> false!
@@ -2907,6 +5660,7 @@ mod nested {
             "thread 'x' panicked at src/lib.rs:3:5:\nassertion failed: internal_invariant\n",
             &cands,
             false,
+            None,
             None,
         ));
 
@@ -2917,12 +5671,14 @@ mod nested {
             &cands,
             false,
             None,
+            None,
         ));
         assert!(!is_rust_assertion_failure_block(
             "x",
             "thread 'x' panicked at tests/regression.rs:4:5:\nindex out of bounds: the len is 1 but the index is 2\n",
             &cands,
             false,
+            None,
             None,
         ));
     }
@@ -2965,6 +5721,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
             )],
             false,
+            None,
             None,
         ));
 
@@ -3018,6 +5775,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 "\n\n\n    assert_eq!(-1, 5);\n".to_string(),
             )],
             false,
+            None,
             None,
         ));
     }
@@ -3171,7 +5929,193 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             &decoy_cands,
             false,
             None,
+            None,
         ));
+    }
+
+    #[tokio::test]
+    async fn live_cargo_test_subdir_manifest_path_attributes_inline_candidate_assertions() {
+        use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
+        use core_rs::evidence::replay_evidence_manifest;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-subdir-manifest-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("core/src")).expect("create core/src");
+        std::fs::write(
+            dir.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write core/Cargo.toml");
+        std::fs::write(dir.join("core/src/lib.rs"), "pub mod avatar;\n").expect("write lib.rs");
+        std::fs::write(
+            dir.join("core/src/avatar.rs"),
+            concat!(
+                "pub fn sanitize_size(px: i32) -> i32 { if px < 16 { 16 } else { px } }\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    use super::*;\n",
+                "    #[test]\n",
+                "    fn keeps_valid_size() { assert_eq!(sanitize_size(64), 64); }\n",
+                "}\n",
+                "#[cfg(test)]\n",
+                "#[path = \"__assertledger_inline_cand_avatar.rs\"]\n",
+                "mod __assertledger_inline_cand_avatar;\n",
+            ),
+        )
+        .expect("write avatar.rs");
+        // Placeholder inline candidate file in the base repo (overlaid with real candidate test during campaign).
+        std::fs::write(
+            dir.join("core/src/__assertledger_inline_cand_avatar.rs"),
+            "",
+        )
+        .expect("write placeholder inline cand");
+
+        let allowlist = vec![
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "USERPROFILE",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+        ];
+
+        let request = json!({
+            "schemaVersion": "6.0.0",
+            "repository": { "root": dir.to_string_lossy() },
+            "adapter": {
+                "kind": "cargo-test",
+                "executable": "cargo",
+                "baseTests": ["keeps_valid_size"],
+                "extraArgs": ["--manifest-path", "core/Cargo.toml"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": allowlist
+            },
+            "budgets": {
+                "maximumCandidates": 2,
+                "maximumWorlds": 3,
+                "maximumExecutions": 20,
+                "maximumRepositoryFiles": 100,
+                "maximumRepositoryBytes": 1_048_576,
+                "maximumWorldOverlayBytes": 65_536,
+                "maximumCandidateBytes": 65_536,
+                "maximumTotalCandidateBytes": 262_144,
+                "timeoutMsPerExecution": 60_000,
+                "maximumOutputBytes": 262_144
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 1,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                {
+                    "id": "ref",
+                    "kind": "REFERENCE",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": "fixed",
+                    "files": []
+                },
+                {
+                    "id": "bug",
+                    "kind": "TARGET",
+                    "required": true,
+                    "weight": 100,
+                    "provenance": "buggy",
+                    "files": [{
+                        "path": "core/src/avatar.rs",
+                        "content": concat!(
+                            "pub fn sanitize_size(px: i32) -> i32 { px }\n",
+                            "#[cfg(test)]\n",
+                            "mod tests {\n",
+                            "    use super::*;\n",
+                            "    #[test]\n",
+                            "    fn keeps_valid_size() { assert_eq!(sanitize_size(64), 64); }\n",
+                            "}\n",
+                            "#[cfg(test)]\n",
+                            "#[path = \"__assertledger_inline_cand_avatar.rs\"]\n",
+                            "mod __assertledger_inline_cand_avatar;\n",
+                        )
+                    }]
+                },
+                {
+                    "id": "neu",
+                    "kind": "NEUTRAL",
+                    "required": true,
+                    "weight": 0,
+                    "provenance": "neutral",
+                    "files": [{
+                        "path": "core/src/avatar.rs",
+                        "content": concat!(
+                            "pub fn sanitize_size(px: i32) -> i32 { px.max(16) }\n",
+                            "#[cfg(test)]\n",
+                            "mod tests {\n",
+                            "    use super::*;\n",
+                            "    #[test]\n",
+                            "    fn keeps_valid_size() { assert_eq!(sanitize_size(64), 64); }\n",
+                            "}\n",
+                            "#[cfg(test)]\n",
+                            "#[path = \"__assertledger_inline_cand_avatar.rs\"]\n",
+                            "mod __assertledger_inline_cand_avatar;\n",
+                        )
+                    }]
+                }
+            ],
+            "candidates": [
+                {
+                    "id": "inline-subdir-regression",
+                    "files": [{
+                        "path": "core/src/__assertledger_inline_cand_avatar.rs",
+                        "content": concat!(
+                            "use super::sanitize_size;\n",
+                            "#[test]\n",
+                            "fn clamps_undersized_avatar_to_min() {\n",
+                            "    assert_eq!(sanitize_size(4), 16);\n",
+                            "}\n",
+                        )
+                    }]
+                }
+            ],
+            "candidateRoots": ["core/src/__assertledger_inline_cand_avatar.rs"]
+        });
+
+        let (manifest, diags) =
+            verify_campaign_with_diagnostics(request, &VerifyCampaignOptions::default())
+                .await
+                .expect("subdir cargo-test campaign should run");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            manifest["decision"]["status"], "VERIFIED",
+            "expected VERIFIED for --manifest-path core/Cargo.toml inline candidate; diags={diags:?}; manifest={manifest}"
+        );
+        let obs = manifest["observations"].as_array().expect("observations");
+        let bug_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "inline-subdir-regression" && o["worldId"] == "bug")
+            .expect("bug observation");
+        assert_eq!(bug_obs["outcome"], "ASSERTION_FAILURE");
+        assert_eq!(bug_obs["attributed"], true);
+
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(
+            replayed.valid,
+            "subdir cargo-test manifest must replay cleanly: {replayed:?}"
+        );
     }
 
     #[tokio::test]
@@ -3381,5 +6325,665 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             replayed.valid,
             "v6 cargo-test manifest must replay cleanly: {replayed:?}"
         );
+    }
+
+    #[test]
+    fn unrelated_sibling_workspace_lib_does_not_block_integration_test_relative_frame() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-sibling-unreachable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a").join("tests")).unwrap();
+        std::fs::create_dir_all(dir.join("util").join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"util\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a").join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a").join("tests").join("util.rs"),
+            "#[test]\nfn checks_a() { assert_eq!(1, 2); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("util").join("Cargo.toml"),
+            "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("util").join("src").join("lib.rs"),
+            "pub fn h() {}\n",
+        )
+        .unwrap();
+
+        // Case 1: `util` is an unrelated sibling member (NOT in `a`'s resolve.nodes).
+        let mut facts = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_unrelated = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+a", "dependencies": [] },
+                    { "id": "path+util", "dependencies": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(&mut facts, &dir, &meta_unrelated));
+        facts.metadata_verified = true;
+        facts.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts),
+            ),
+            "unrelated sibling workspace member `util` must NOT block `a/tests/util.rs`"
+        );
+
+        // Case 2: `a` DOES depend on sibling `util` (reachable in `resolve.nodes`) -> MUST still reject.
+        let mut facts_dep = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_reachable = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+a", "dependencies": ["path+util"] },
+                    { "id": "path+util", "dependencies": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_dep,
+            &dir,
+            &meta_reachable
+        ));
+        facts_dep.metadata_verified = true;
+        facts_dep.require_metadata = true;
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_dep),
+            ),
+            "reachable dependency `util` MUST still block ambiguous relative frame for `a/tests/util.rs`"
+        );
+
+        // Case 3: `a/Cargo.toml` declares an inactive optional dependency `util = { path = "../util", optional = true }`,
+        // yet Cargo metadata's resolved node has `dependencies: []` (feature not enabled) -> MUST pass!
+        std::fs::write(
+            dir.join("a").join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { path = \"../util\", optional = true }\n",
+        )
+        .unwrap();
+        let mut facts_opt_disabled = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(apply_cargo_metadata_json(
+            &mut facts_opt_disabled,
+            &dir,
+            &meta_unrelated
+        ));
+        facts_opt_disabled.metadata_verified = true;
+        facts_opt_disabled.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_opt_disabled),
+            ),
+            "disabled optional dependency `util` must NOT block `a/tests/util.rs` when metadata shows it is unreachable"
+        );
+
+        // Case 4: Another workspace member `b` enables `a`'s optional `util` feature, so workspace-unified
+        // `cargo metadata` reports `a -> util`, while `cargo tree -p a` shows `a` has NO active deps ->
+        // `apply_cargo_tree_output` scopes reachability to `-p a`'s actual feature set and passes!
+        let mut facts_unified = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(apply_cargo_metadata_json(
+            &mut facts_unified,
+            &dir,
+            &meta_reachable
+        ));
+        facts_unified.metadata_verified = true;
+        facts_unified.require_metadata = true;
+        let tree_only_a = format!("0a v0.1.0 ({}) || \n", dir.join("a").display());
+        assert!(apply_cargo_tree_output(
+            &mut facts_unified,
+            &dir,
+            &tree_only_a
+        ));
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_unified),
+            ),
+            "workspace-unified feature from sibling member must NOT block `-p a` when `cargo tree -p a` shows no active `util` dep"
+        );
+        // Conversely, when `cargo tree -p a --features util` includes `util`, collision MUST still reject!
+        let mut facts_unified_with_util = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(apply_cargo_metadata_json(
+            &mut facts_unified_with_util,
+            &dir,
+            &meta_reachable
+        ));
+        facts_unified_with_util.metadata_verified = true;
+        facts_unified_with_util.require_metadata = true;
+        let tree_with_util = format!(
+            "0a v0.1.0 ({}) || \n1util v0.1.0 ({}) || util\n",
+            dir.join("a").display(),
+            dir.join("util").display()
+        );
+        assert!(apply_cargo_tree_output(
+            &mut facts_unified_with_util,
+            &dir,
+            &tree_with_util
+        ));
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_unified_with_util),
+            ),
+            "active `util` dependency in `cargo tree -p a --features util` MUST still reject ambiguous relative frame"
+        );
+
+        // Case 7: Multi-root `--workspace` tree with `a -> b` (normal) and `b -> util` (dev-only)
+        // MUST preserve metadata's dev-edge scoping so `b`'s dev-dep `util` does NOT collide with `a/tests/util.rs`!
+        let mut facts_multi = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_multi = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "util", "kind": ["test"] }]
+                },
+                {
+                    "id": "path+b",
+                    "name": "b",
+                    "manifest_path": dir.join("b").join("Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "b", "kind": ["lib"] }]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "util", "kind": ["lib"] }]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["path+b"],
+                        "deps": [{ "name": "b", "pkg": "path+b", "dep_kinds": [{ "kind": null, "target": null }] }]
+                    },
+                    {
+                        "id": "path+b",
+                        "dependencies": ["path+util"],
+                        "deps": [{ "name": "util", "pkg": "path+util", "dep_kinds": [{ "kind": "dev", "target": null }] }]
+                    },
+                    { "id": "path+util", "dependencies": [], "deps": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_multi,
+            &dir,
+            &meta_multi
+        ));
+        facts_multi.metadata_verified = true;
+        facts_multi.require_metadata = true;
+        let tree_multi = format!(
+            "0a v0.1.0 ({}) || \n1b v0.1.0 ({}) || b\n0b v0.1.0 ({}) || b\n1util v0.1.0 ({}) || util\n",
+            dir.join("a").display(),
+            dir.join("b").display(),
+            dir.join("b").display(),
+            dir.join("util").display()
+        );
+        assert!(apply_cargo_tree_output(&mut facts_multi, &dir, &tree_multi));
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_multi),
+            ),
+            "dependency `b`'s dev-dep `util` must NOT leak into `a` across multi-root `--workspace` tree"
+        );
+
+        // Case 5: `util` is ONLY a `[build-dependencies]` of `a` (dep_kinds = [{"kind": "build"}]) ->
+        // excluded from runtime test collisions even in the metadata fallback!
+        let mut facts_build_only = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_build_only = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["path+util"],
+                        "deps": [
+                            { "name": "util", "pkg": "path+util", "dep_kinds": [{ "kind": "build", "target": null }] }
+                        ]
+                    },
+                    { "id": "path+util", "dependencies": [], "deps": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_build_only,
+            &dir,
+            &meta_build_only
+        ));
+        facts_build_only.metadata_verified = true;
+        facts_build_only.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_build_only),
+            ),
+            "build-only dependency `util` must NOT block runtime `a/tests/util.rs` attribution"
+        );
+
+        // Qualified trait implementation backtrace frames (`<u32 as util::Check>::check`, etc.)
+        assert_eq!(
+            extract_backtrace_symbol_crate("avatar_core::avatar::check::h123"),
+            Some("avatar_core")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<u32 as traitprobe::Check>::check"),
+            Some("traitprobe")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<fn() -> u32 as traitprobe::Check>::check"),
+            Some("traitprobe")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<alloc::vec::Vec<u32> as traitprobe::Check>::check"),
+            Some("traitprobe")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<&my_crate::Foo as core::fmt::Display>::fmt"),
+            Some("my_crate")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate(
+                "<member::Wrapper<external::Item> as core::fmt::Display>::fmt"
+            ),
+            Some("member")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate(
+                "<alloc::boxed::Box<member::Wrapper<external::Item>> as core::fmt::Display>::fmt"
+            ),
+            Some("member")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate(
+                "<external::Wrapper<member::Local> as core::fmt::Display>::fmt"
+            ),
+            Some("external")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<my_crate::Foo as my_crate::Check>::check"),
+            Some("my_crate")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<dep_b::Evil as my_crate::Check>::check"),
+            None
+        );
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("<u32 as util::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_build_only),
+            ),
+            "qualified trait impl frame `<u32 as util::Check>::check` MUST match local crate `util`"
+        );
+
+        // Case 6: Proc-macro dependency `util` (`kind: ["proc-macro"]`) and its compile-time-only
+        // descendant `pm_dep` (`kind: ["lib"]`) MUST be excluded from runtime test collisions!
+        let mut facts_pm = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_pm = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["proc-macro"] }
+                    ]
+                },
+                {
+                    "id": "registry+pm_dep",
+                    "name": "pm_dep",
+                    "manifest_path": "/external/pm_dep/Cargo.toml",
+                    "targets": [
+                        { "name": "pm_dep", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["path+util"],
+                        "deps": [
+                            { "name": "util", "pkg": "path+util", "dep_kinds": [{ "kind": null, "target": null }] }
+                        ]
+                    },
+                    {
+                        "id": "path+util",
+                        "dependencies": ["registry+pm_dep"],
+                        "deps": [
+                            { "name": "pm_dep", "pkg": "registry+pm_dep", "dep_kinds": [{ "kind": null, "target": null }] }
+                        ]
+                    },
+                    { "id": "registry+pm_dep", "dependencies": [], "deps": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(&mut facts_pm, &dir, &meta_pm));
+        facts_pm.metadata_verified = true;
+        facts_pm.require_metadata = true;
+        assert!(
+            !facts_pm
+                .reachable_dep_linkable_crates
+                .get(&normalize_ws_rel_key("a/Cargo.toml"))
+                .is_some_and(|s| s.contains("util") || s.contains("pm_dep")),
+            "proc-macro crate and its compile-time-only descendants must be excluded from runtime collisions"
+        );
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_pm),
+            ),
+            "proc-macro dependency `util` must NOT block runtime `a/tests/util.rs` attribution"
+        );
+
+        // Case 7: Local implementation of an external trait (`impl external::Check for a::Local`)
+        // produces `<a::Local as external::Check>::check` at `./src/lib.rs`:
+        // - MUST match when `external` does not depend on `a` and `a/src/lib.rs` defines the impl,
+        // - MUST reject when `a/src/lib.rs` does NOT define the impl (blanket impl in `external`),
+        // - MUST reject when `dep_b` depends back on `a` (`<dep_b::Evil as a::Check>::check`).
+        std::fs::create_dir_all(dir.join("a/src")).unwrap();
+        std::fs::write(
+            dir.join("a/src/lib.rs"),
+            "pub struct Local;\nimpl external::Check for Local {\n    fn check(&self) {\n        assert_eq!(1, 2);\n    }\n}\n",
+        )
+        .unwrap();
+        let mut facts_trait = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_trait = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "a", "kind": ["lib"] }
+                    ]
+                },
+                {
+                    "id": "registry+external",
+                    "name": "external",
+                    "manifest_path": "/external/external/Cargo.toml",
+                    "targets": [
+                        { "name": "external", "kind": ["lib"] }
+                    ]
+                },
+                {
+                    "id": "path+dep_b",
+                    "name": "dep_b",
+                    "manifest_path": "/external/dep_b/Cargo.toml",
+                    "targets": [
+                        { "name": "dep_b", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["registry+external", "path+dep_b"],
+                        "deps": [
+                            { "name": "external", "pkg": "registry+external", "dep_kinds": [{ "kind": null, "target": null }] },
+                            { "name": "dep_b", "pkg": "path+dep_b", "dep_kinds": [{ "kind": "dev", "target": null }] }
+                        ]
+                    },
+                    { "id": "registry+external", "dependencies": [], "deps": [] },
+                    {
+                        "id": "path+dep_b",
+                        "dependencies": ["path+a"],
+                        "deps": [
+                            { "name": "a", "pkg": "path+a", "dep_kinds": [{ "kind": null, "target": null }] }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_trait,
+            &dir,
+            &meta_trait
+        ));
+        facts_trait.metadata_verified = true;
+        facts_trait.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<a::Local as external::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "local impl of external trait `<a::Local as external::Check>::check` MUST match `a/src/lib.rs`"
+        );
+        // Aliased trait import (`use external::Check as Verify; impl Verify for Local`) MUST also match!
+        std::fs::write(
+            dir.join("a/src/lib.rs"),
+            "use external::Check as Verify;\npub struct Local;\nimpl Verify for Local {\n    fn check(&self) {\n        assert_eq!(1, 2);\n    }\n}\n",
+        )
+        .unwrap();
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<a::Local as external::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "aliased local impl (`use external::Check as Verify; impl Verify for Local`) MUST match `a/src/lib.rs`"
+        );
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<dep_b::Evil as a::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "dev-dep cycle impl `<dep_b::Evil as a::Check>::check` MUST be rejected"
+        );
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<a::Other as external::Blanket>::boom"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "blanket impl in `external` without matching local `impl` in `a/src/lib.rs` MUST be rejected"
+        );
+
+        // Case 8: `.cargo/config.toml` `[build] target = "..."` and `CARGO_BUILD_TARGET` MUST be
+        // honored before falling back to the host triple!
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\ntarget = \"x86_64-unknown-linux-musl\"\n",
+        )
+        .unwrap();
+        let empty_env: IndexMap<String, String> = IndexMap::new();
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env).as_deref(),
+            Some("x86_64-unknown-linux-musl")
+        );
+        let mut override_env: IndexMap<String, String> = IndexMap::new();
+        override_env.insert(
+            "CARGO_BUILD_TARGET".to_string(),
+            "aarch64-unknown-linux-musl".to_string(),
+        );
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &override_env).as_deref(),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &[
+                    "--config".to_string(),
+                    "build.target=\"x86_64-unknown-linux-gnu\"".to_string(),
+                ],
+                &dir,
+            )
+            .as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        // Legacy `.cargo/config` takes precedence over `.cargo/config.toml` when both exist!
+        std::fs::write(
+            dir.join(".cargo/config"),
+            "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env).as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+
+        // Case 9: Source package in a directory named `crates/target` (containing `Cargo.toml`)
+        // MUST NOT be skipped by the build-output `target/` filter!
+        std::fs::create_dir_all(dir.join("crates/target/src")).unwrap();
+        std::fs::write(
+            dir.join("crates/target/Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crates/target/src/lib.rs"),
+            "pub fn candidate() { assert_eq!(1, 2); }\n",
+        )
+        .unwrap();
+        let facts_target_pkg = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(
+            facts_target_pkg
+                .manifests
+                .contains_key(&normalize_ws_rel_key("crates/target/Cargo.toml")),
+            "source package in `crates/target` MUST be preserved in pre-run facts"
+        );
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "crates/target/src/lib.rs",
+                Some("probe::candidate"),
+                Some(&dir),
+                Some("crates/target"),
+                Some(&facts_target_pkg),
+            ),
+            "source package `crates/target` MUST attribute `./src/lib.rs` frames cleanly"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
