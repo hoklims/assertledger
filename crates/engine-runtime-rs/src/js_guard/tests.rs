@@ -1848,6 +1848,16 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_shadows_js_assertion_api(
         "const { getOwnPropertyDescriptors } = Object;\n"
     ));
+    assert!(source_shadows_js_assertion_api(
+        "const gopd = Object.getOwnPropertyDescriptor;\nconst d = gopd(Object.prototype, 'constructor');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const dp = Object.defineProperty;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const gopd = Object.getOwnPropertyDescriptor;\n"
+    ));
+    assert!(source_shadows_js_assertion_api("const k = Object.keys;\n"));
     assert!(source_patches_global_js_assertion_api(
         "const d = Object.getOwnPropertyDescriptors(Object);\n"
     ));
@@ -1856,5 +1866,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect } from 'vitest';\ntest('ok', () => { const obj = { a: 1 }; expect(Object.keys(obj)).toEqual(['a']); expect(Object.values(obj)).toEqual([1]); });\n"
+    ));
+
+    // 8. Read-only value-returning `vi` helpers (`getTimerCount`, `getRealSystemTime`,
+    //    `getMockedSystemTime`, `waitFor`) MUST be consumable in assertions & locals,
+    //    while `.constructor(...)` continuations off them remain rejected.
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect, vi } from 'vitest';\ntest('timers', () => { const now = vi.getRealSystemTime(); expect(vi.getTimerCount()).toBe(0); expect(now).toBeGreaterThan(0); });\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nexport const t = vi.getMockedSystemTime();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nconst g = vi.getTimerCount().constructor.constructor('return this')();\n"
     ));
 }

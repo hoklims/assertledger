@@ -36,13 +36,19 @@ const ALLOWED_VI_CHAINABLE_METHODS: &[&str] = &[
     "runOnlyPendingTimers",
     "runOnlyPendingTimersAsync",
     "setSystemTime",
-    "getMockedSystemTime",
-    "getRealSystemTime",
     "clearAllTimers",
-    "getTimerCount",
     "clearAllMocks",
     "resetAllMocks",
     "restoreAllMocks",
+];
+
+/// Read-only Vitest helpers that return plain values (number / Date / Promise) rather than
+/// the `vi` namespace, so their return values may be asserted or stored while still
+/// rejecting dangerous continuations (e.g. `.constructor(...)`).
+const ALLOWED_VI_VALUE_METHODS: &[&str] = &[
+    "getMockedSystemTime",
+    "getRealSystemTime",
+    "getTimerCount",
     "waitFor",
     "waitUntil",
 ];
@@ -1744,6 +1750,15 @@ impl<'a> PolicyCtx<'a> {
                 continue;
             }
 
+            if ALLOWED_VI_VALUE_METHODS.contains(&method) {
+                if self.vi_chain_has_dangerous_continuation(node_id, false) {
+                    self.rejected = true;
+                    return;
+                }
+                self.validated_vi_call_nodes.insert(node_id);
+                continue;
+            }
+
             if ALLOWED_VI_CHAINABLE_METHODS.contains(&method) {
                 // Must be in discarded statement position (or continued ONLY by another chainable `vi` method
                 // whose outermost call is in discarded statement position).
@@ -2568,6 +2583,43 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    // 3b. Block aliasing/reading reflective `Object` methods (`const f = Object.getOwnPropertyDescriptor`,
+                    //     `const f = Object.defineProperty`, `Object.prototype`, etc.) — not just direct calls!
+                    if matches!(
+                        prop,
+                        "getOwnPropertyDescriptor"
+                            | "getOwnPropertyDescriptors"
+                            | "defineProperty"
+                            | "defineProperties"
+                    ) {
+                        if self.is_candidate {
+                            self.rejected = true;
+                            return;
+                        }
+                        // In workspace, only allow direct call position (validated by `call_is_forbidden`).
+                        let p = self.nodes.parent_id(node_id);
+                        let is_direct_call = matches!(
+                            self.nodes.kind(p),
+                            AstKind::CallExpression(c) if expr_span(&c.callee) == m.span
+                        );
+                        if !is_direct_call {
+                            self.rejected = true;
+                            return;
+                        }
+                    }
+                    // 3c. In candidates, reject reading `.prototype` on protected built-ins (`Object.prototype`,
+                    //     `Error.prototype`, `Function.prototype`, `Array.prototype`).
+                    if self.is_candidate
+                        && prop == "prototype"
+                        && matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(id)
+                                if matches!(id.name.as_str(), "Object" | "Error" | "Function" | "Array")
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     // 4. `expect.extend` everywhere.
                     if prop == "extend"
                         && matches!(
@@ -3196,15 +3248,40 @@ impl<'a> PolicyCtx<'a> {
                 return true;
             }
             // Reject aliasing/destructuring `Object` (`const O = Object`, `const { values } = Object`)
-            // in candidates: allow only `Object.<method>(...)`, `typeof Object`, `x instanceof Object`,
-            // and `expect.any(Object)`.
+            // and aliasing reflective `Object.<method>` values (`const g = Object.getOwnPropertyDescriptor`)
+            // in candidates: allow ONLY direct calls to an explicit allowlist of non-reflective
+            // `Object.<method>(...)`, `typeof Object`, `x instanceof Object`, and `expect.any(Object)`.
             if name == "Object" && self.ref_symbol(id).is_none() {
                 let p = self.nodes.parent_id(node_id);
                 let allowed = match self.nodes.kind(p) {
                     AstKind::StaticMemberExpression(m)
                         if expr_span(&m.object) == self.nodes.kind(node_id).span() =>
                     {
-                        true
+                        let prop = m.property.name.as_str();
+                        let gp = self.nodes.parent_id(p);
+                        let is_direct_call = gp != p
+                            && matches!(
+                                self.nodes.kind(gp),
+                                AstKind::CallExpression(c) if expr_span(&c.callee) == m.span
+                            );
+                        is_direct_call
+                            && matches!(
+                                prop,
+                                "keys"
+                                    | "values"
+                                    | "entries"
+                                    | "fromEntries"
+                                    | "assign"
+                                    | "is"
+                                    | "hasOwn"
+                                    | "freeze"
+                                    | "seal"
+                                    | "isFrozen"
+                                    | "isSealed"
+                                    | "isExtensible"
+                                    | "preventExtensions"
+                                    | "create"
+                            )
                     }
                     AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
                     AstKind::BinaryExpression(b)
