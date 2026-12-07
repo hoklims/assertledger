@@ -1582,15 +1582,245 @@ fn extract_unique_non_std_crate_in_type(fragment: &str) -> Result<Option<&str>, 
     Ok(found)
 }
 
-/// Extracts the owning local Rust crate identifier from a backtrace frame symbol:
-/// - Plain paths: `avatar_core::avatar::check::h123` -> `Some("avatar_core")`,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BacktraceSymbolCrate<'a> {
+    Single(&'a str),
+    QualifiedTraitImpl {
+        self_crate: &'a str,
+        trait_crate: &'a str,
+        self_leaf: Option<&'a str>,
+        trait_leaf: Option<&'a str>,
+        method_leaf: Option<&'a str>,
+    },
+}
+
+fn extract_rust_path_leaf_ident(path: &str) -> Option<&str> {
+    let mut s = path.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('\'') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            s = rest[end..].trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("mut ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*const ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("*mut ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("dyn ") {
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    // Strip top-level generic arguments (`Local<u32>` -> `Local`).
+    let mut depth = 0usize;
+    let mut top_lt = None;
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'<' => {
+                if depth == 0 {
+                    top_lt = Some(idx);
+                    break;
+                }
+                depth += 1;
+            }
+            b'>' if idx > 0 && bytes[idx - 1] == b'-' => {}
+            b'>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let head = match top_lt {
+        Some(pos) => s[..pos].trim(),
+        None => s.trim(),
+    };
+    let leaf = head.rsplit("::").next()?.trim();
+    if leaf.is_empty() || !leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        None
+    } else {
+        Some(leaf)
+    }
+}
+
+/// Checks whether Rust source `src` defines a concrete `impl ... <trait_leaf> ... for ... <self_leaf> { ... fn <method_leaf> ... }`
+/// block (stripping comments and string literals), defeating blanket-impl spoofing (`impl<T> external::Check for T`).
+fn rust_source_defines_trait_impl(
+    src: &str,
+    trait_leaf: &str,
+    self_leaf: &str,
+    method_leaf: &str,
+) -> bool {
+    #[derive(PartialEq, Eq)]
+    enum RTok {
+        Ident(String),
+        Punct(char),
+    }
+    let bytes = src.as_bytes();
+    let mut toks: Vec<RTok> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'r'
+            && (bytes.get(i + 1) == Some(&b'#') || bytes.get(i + 1) == Some(&b'"'))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut hashes = 0usize;
+            let mut k = i + 1;
+            while bytes.get(k) == Some(&b'#') {
+                hashes += 1;
+                k += 1;
+            }
+            if bytes.get(k) == Some(&b'"') {
+                k += 1;
+                while k < bytes.len() {
+                    if bytes[k] == b'"' {
+                        let mut h = 0usize;
+                        while h < hashes && bytes.get(k + 1 + h) == Some(&b'#') {
+                            h += 1;
+                        }
+                        if h == hashes {
+                            k += 1 + hashes;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                i = k;
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            toks.push(RTok::Ident(src[start..i].to_string()));
+            continue;
+        }
+        if matches!(b, b'{' | b'}' | b';' | b'(' | b')' | b'<' | b'>') {
+            toks.push(RTok::Punct(b as char));
+        }
+        i += 1;
+    }
+
+    for idx in 0..toks.len() {
+        if !matches!(&toks[idx], RTok::Ident(s) if s == "impl") {
+            continue;
+        }
+        let mut saw_trait = false;
+        let mut saw_for = false;
+        let mut saw_self = false;
+        let mut body_open = None;
+        let mut j = idx + 1;
+        while j < toks.len() {
+            match &toks[j] {
+                RTok::Punct('{') => {
+                    body_open = Some(j);
+                    break;
+                }
+                RTok::Punct(';' | '}') => break,
+                RTok::Ident(s) if s == "for" && !saw_for => {
+                    saw_for = true;
+                }
+                RTok::Ident(s) if !saw_for && s == trait_leaf => {
+                    saw_trait = true;
+                }
+                RTok::Ident(s) if saw_for && s == self_leaf => {
+                    saw_self = true;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if !(saw_trait && saw_for && saw_self) {
+            continue;
+        }
+        let Some(open_b) = body_open else {
+            continue;
+        };
+        let mut depth = 1usize;
+        let mut k = open_b + 1;
+        while k < toks.len() && depth > 0 {
+            match &toks[k] {
+                RTok::Punct('{') => depth += 1,
+                RTok::Punct('}') => depth -= 1,
+                RTok::Ident(s)
+                    if depth == 1
+                        && s == "fn"
+                        && matches!(toks.get(k + 1), Some(RTok::Ident(m)) if m == method_leaf) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
+/// Extracts the owning local Rust crate identifier(s) from a backtrace frame symbol:
+/// - Plain paths: `avatar_core::avatar::check::h123` -> `Single("avatar_core")`,
 /// - Qualified trait impls:
-///   - `<u32 as traitprobe::Check>::check` -> `Some("traitprobe")`,
-///   - `<alloc::vec::Vec<u32> as traitprobe::Check>::check` -> `Some("traitprobe")`,
-///   - `<my_crate::Foo as core::fmt::Display>::fmt` -> `Some("my_crate")`,
-///   - `<my_crate::Foo as my_crate::Check>::check` -> `Some("my_crate")`,
-///   - `<dep::Evil as my_crate::Check>::check` -> `None` (two distinct non-stdlib crates; fail-closed).
-fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
+///   - `<u32 as traitprobe::Check>::check` -> `Single("traitprobe")`,
+///   - `<alloc::vec::Vec<u32> as traitprobe::Check>::check` -> `Single("traitprobe")`,
+///   - `<my_crate::Foo as core::fmt::Display>::fmt` -> `Single("my_crate")`,
+///   - `<my_crate::Foo as my_crate::Check>::check` -> `Single("my_crate")`,
+///   - `<member::Local as external::Check>::check` -> `QualifiedTraitImpl { ... }`
+///     (disambiguated against Cargo's resolved dependency DAG and candidate source).
+fn extract_backtrace_symbol_crates(sym: &str) -> Option<BacktraceSymbolCrate<'_>> {
     let s = sym.trim();
     if let Some(after_lt) = s.strip_prefix('<') {
         let mut depth = 1usize;
@@ -1618,19 +1848,32 @@ fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
         }
         let close_gt = close_gt?;
         let inner = &after_lt[..close_gt];
+        let method_leaf = after_lt[close_gt + 1..]
+            .strip_prefix("::")
+            .and_then(|rest| rest.split("::").next())
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
         if let Some(as_pos) = top_as_pos {
             let self_ty = inner[..as_pos].trim();
             let trait_path = inner[as_pos + 4..].trim();
             let self_crate = extract_unique_non_std_crate_in_type(self_ty).ok()?;
             let trait_crate = extract_unique_non_std_crate_in_type(trait_path).ok()?;
             return match (self_crate, trait_crate) {
-                (Some(c1), Some(c2)) if c1 == c2 => Some(c1),
-                (Some(_), Some(_)) => None,
-                (Some(c), None) | (None, Some(c)) => Some(c),
+                (Some(c1), Some(c2)) if c1 == c2 => Some(BacktraceSymbolCrate::Single(c1)),
+                (Some(c1), Some(c2)) => Some(BacktraceSymbolCrate::QualifiedTraitImpl {
+                    self_crate: c1,
+                    trait_crate: c2,
+                    self_leaf: extract_rust_path_leaf_ident(self_ty),
+                    trait_leaf: extract_rust_path_leaf_ident(trait_path),
+                    method_leaf,
+                }),
+                (Some(c), None) | (None, Some(c)) => Some(BacktraceSymbolCrate::Single(c)),
                 (None, None) => None,
             };
         }
-        return extract_unique_non_std_crate_in_type(inner).ok()?;
+        return extract_unique_non_std_crate_in_type(inner)
+            .ok()?
+            .map(BacktraceSymbolCrate::Single);
     }
     let (crate_seg, _) = s.split_once("::")?;
     let crate_seg = crate_seg.trim();
@@ -1641,7 +1884,15 @@ fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
     {
         None
     } else {
-        Some(crate_seg)
+        Some(BacktraceSymbolCrate::Single(crate_seg))
+    }
+}
+
+#[cfg(test)]
+fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
+    match extract_backtrace_symbol_crates(sym) {
+        Some(BacktraceSymbolCrate::Single(c)) => Some(c),
+        _ => None,
     }
 }
 
@@ -2249,6 +2500,11 @@ struct PreRunCargoWorkspaceFacts {
     /// When populated for a manifest, collision checks are scoped to crates that can actually
     /// be linked into that package instead of unrelated sibling workspace members.
     reachable_dep_linkable_crates: HashMap<String, HashSet<String>>,
+    /// Per-workspace-manifest set of linkable crate names exposed by OTHER packages in the
+    /// resolved Cargo metadata graph that transitively depend on this manifest (via normal or
+    /// dev dependencies). Used to prove whether an external crate in a mixed-crate trait impl
+    /// (`<member::Local as external::Check>::check`) could possibly depend on the candidate crate.
+    dep_crates_depending_on_pkg: HashMap<String, HashSet<String>>,
     cargo_lock_max_counts: HashMap<String, usize>,
     has_external_path_dep: bool,
     has_non_local_dep: bool,
@@ -2539,6 +2795,42 @@ fn apply_cargo_metadata_json(
             reachable_map.insert(manifest_rel.clone(), dep_crates);
         }
         facts.reachable_dep_linkable_crates = reachable_map;
+        // Also build reverse dependency reachability (normal + dev edges) so mixed-crate
+        // qualified trait impls (`<member::Local as external::Check>::check`) can prove whether
+        // the external crate can transitively depend on the candidate package.
+        let mut rev_adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (&src, dsts) in &adj_normal {
+            for &dst in dsts {
+                rev_adj.entry(dst).or_default().push(src);
+            }
+        }
+        for (&src, dsts) in &adj_dev {
+            for &dst in dsts {
+                rev_adj.entry(dst).or_default().push(src);
+            }
+        }
+        let mut reverse_dep_map: HashMap<String, HashSet<String>> = HashMap::new();
+        for (manifest_rel, root_pkg_id) in &ws_manifest_to_pkg_id {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+            visited.insert(root_pkg_id.as_str());
+            queue.push_back(root_pkg_id.as_str());
+            let mut dependents: HashSet<String> = HashSet::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(parents) = rev_adj.get(cur) {
+                    for &parent_id in parents {
+                        if visited.insert(parent_id) {
+                            if let Some(crates) = pkg_id_to_linkable.get(parent_id) {
+                                dependents.extend(crates.iter().cloned());
+                            }
+                            queue.push_back(parent_id);
+                        }
+                    }
+                }
+            }
+            reverse_dep_map.insert(manifest_rel.clone(), dependents);
+        }
+        facts.dep_crates_depending_on_pkg = reverse_dep_map;
     }
     true
 }
@@ -2970,7 +3262,7 @@ fn backtrace_file_matches_panic_file(
     let Some(sym_str) = sym else {
         return false;
     };
-    let Some(sym_crate) = extract_backtrace_symbol_crate(sym_str) else {
+    let Some(sym_crates) = extract_backtrace_symbol_crates(sym_str) else {
         return false;
     };
     let owned_facts;
@@ -3015,9 +3307,64 @@ fn backtrace_file_matches_panic_file(
         {
             expected_crates.insert(stem.replace('-', "_"));
         }
-        if !expected_crates.contains(sym_crate) {
-            return false;
-        }
+        let sym_crate = match &sym_crates {
+            BacktraceSymbolCrate::Single(c) => {
+                if !expected_crates.contains(*c) {
+                    return false;
+                }
+                *c
+            }
+            BacktraceSymbolCrate::QualifiedTraitImpl {
+                self_crate,
+                trait_crate,
+                self_leaf,
+                trait_leaf,
+                method_leaf,
+            } => {
+                if !facts.metadata_verified {
+                    return false;
+                }
+                let Some(reachable_deps) = facts.reachable_dep_linkable_crates.get(&manifest_rel)
+                else {
+                    return false;
+                };
+                let Some(reverse_dep_crates) = facts.dep_crates_depending_on_pkg.get(&manifest_rel)
+                else {
+                    return false;
+                };
+                let (cand_crate, other_crate, cand_is_self) = if expected_crates
+                    .contains(*self_crate)
+                    && !expected_crates.contains(*trait_crate)
+                {
+                    (*self_crate, *trait_crate, true)
+                } else if expected_crates.contains(*trait_crate)
+                    && !expected_crates.contains(*self_crate)
+                {
+                    (*trait_crate, *self_crate, false)
+                } else {
+                    return false;
+                };
+                if reachable_deps.contains(cand_crate)
+                    || !reachable_deps.contains(other_crate)
+                    || reverse_dep_crates.contains(other_crate)
+                {
+                    return false;
+                }
+                if cand_is_self {
+                    let (Some(sl), Some(tl), Some(ml)) = (self_leaf, trait_leaf, method_leaf)
+                    else {
+                        return false;
+                    };
+                    let Ok(cand_src) = std::fs::read_to_string(ws.join(cand_path)) else {
+                        return false;
+                    };
+                    if !rust_source_defines_trait_impl(&cand_src, tl, sl, ml) {
+                        return false;
+                    }
+                }
+                cand_crate
+            }
+        };
         // Reject non-unique crate identities:
         // When `cargo metadata` resolved the package's transitive dependency graph (`resolve.nodes`)
         // under the active target platform and feature flags, only reject when a reachable dependency
@@ -6080,6 +6427,107 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_pm),
             ),
             "proc-macro dependency `util` must NOT block runtime `a/tests/util.rs` attribution"
+        );
+
+        // Case 7: Local implementation of an external trait (`impl external::Check for a::Local`)
+        // produces `<a::Local as external::Check>::check` at `./src/lib.rs`:
+        // - MUST match when `external` does not depend on `a` and `a/src/lib.rs` defines the impl,
+        // - MUST reject when `a/src/lib.rs` does NOT define the impl (blanket impl in `external`),
+        // - MUST reject when `dep_b` depends back on `a` (`<dep_b::Evil as a::Check>::check`).
+        std::fs::create_dir_all(dir.join("a/src")).unwrap();
+        std::fs::write(
+            dir.join("a/src/lib.rs"),
+            "pub struct Local;\nimpl external::Check for Local {\n    fn check(&self) {\n        assert_eq!(1, 2);\n    }\n}\n",
+        )
+        .unwrap();
+        let mut facts_trait = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_trait = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "a", "kind": ["lib"] }
+                    ]
+                },
+                {
+                    "id": "registry+external",
+                    "name": "external",
+                    "manifest_path": "/external/external/Cargo.toml",
+                    "targets": [
+                        { "name": "external", "kind": ["lib"] }
+                    ]
+                },
+                {
+                    "id": "path+dep_b",
+                    "name": "dep_b",
+                    "manifest_path": "/external/dep_b/Cargo.toml",
+                    "targets": [
+                        { "name": "dep_b", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["registry+external", "path+dep_b"],
+                        "deps": [
+                            { "name": "external", "pkg": "registry+external", "dep_kinds": [{ "kind": null, "target": null }] },
+                            { "name": "dep_b", "pkg": "path+dep_b", "dep_kinds": [{ "kind": "dev", "target": null }] }
+                        ]
+                    },
+                    { "id": "registry+external", "dependencies": [], "deps": [] },
+                    {
+                        "id": "path+dep_b",
+                        "dependencies": ["path+a"],
+                        "deps": [
+                            { "name": "a", "pkg": "path+a", "dep_kinds": [{ "kind": null, "target": null }] }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_trait,
+            &dir,
+            &meta_trait
+        ));
+        facts_trait.metadata_verified = true;
+        facts_trait.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<a::Local as external::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "local impl of external trait `<a::Local as external::Check>::check` MUST match `a/src/lib.rs`"
+        );
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<dep_b::Evil as a::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "dev-dep cycle impl `<dep_b::Evil as a::Check>::check` MUST be rejected"
+        );
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<a::Other as external::Blanket>::boom"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "blanket impl in `external` without matching local `impl` in `a/src/lib.rs` MUST be rejected"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

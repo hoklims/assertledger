@@ -2151,6 +2151,106 @@ fn vi_mock_config_method_is_safe(tokens: &[JsTok], method: &str, paren_idx: usiz
     }
 }
 
+/// Strictly returns `true` ONLY when token index `idx` is provably a binding target — never an
+/// ordinary call argument such as `sink(d)\n{}`, `cond ? sink(d) : 0`, `for (sink(d);;)`,
+/// or a default-value expression `function g(x = d) {}`.
+fn token_index_is_proven_binding_target(tokens: &[JsTok], idx: usize) -> bool {
+    // Direct arrow single-parameter `d => ...`
+    if tok_is_punct(tokens.get(idx + 1), '=') && tok_is_punct(tokens.get(idx + 2), '>') {
+        return true;
+    }
+    if idx == 0 {
+        return false;
+    }
+    // In any parameter/destructuring binding target, the bound identifier is immediately preceded
+    // by `(`, `,`, `{`, `[`, `:` (renamed property `{ a: d }`), or `...`, NEVER `=` (default value).
+    let prev_is_binding_sep = matches!(
+        tokens.get(idx - 1),
+        Some(JsTok::Punct('(' | ',' | '{' | '[' | ':'))
+    ) || (idx >= 3
+        && tok_is_punct(tokens.get(idx - 1), '.')
+        && tok_is_punct(tokens.get(idx - 2), '.')
+        && tok_is_punct(tokens.get(idx - 3), '.'));
+    let next_is_binding_end = matches!(
+        tokens.get(idx + 1),
+        Some(JsTok::Punct(')' | ',' | ':' | '=' | '}' | ']' | '?'))
+    );
+    if !prev_is_binding_sep || !next_is_binding_end {
+        return false;
+    }
+    let mut p_depth = 0usize;
+    let mut b_depth = 0usize;
+    let mut k_depth = 0usize;
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j] {
+            JsTok::Punct(';') if p_depth == 0 && b_depth == 0 && k_depth == 0 => break,
+            JsTok::Punct(')') => p_depth += 1,
+            JsTok::Punct('(') => {
+                if p_depth == 0 {
+                    // Stop at the innermost enclosing `(...)` so `((x = sink(d)) => {})` never
+                    // climbs out of `sink(d)` into the outer arrow parameter list.
+                    return find_matching_paren(tokens, j).is_some_and(|close_p| {
+                        classify_param_list_continuation(tokens, j, close_p).is_some()
+                    });
+                }
+                p_depth -= 1;
+            }
+            JsTok::Punct('}') => b_depth += 1,
+            JsTok::Punct('{') => {
+                if b_depth == 0 {
+                    let mut d = 1usize;
+                    let mut m = j + 1;
+                    while m < tokens.len() && d > 0 {
+                        match &tokens[m] {
+                            JsTok::Punct('{') => d += 1,
+                            JsTok::Punct('}') => d -= 1,
+                            _ => {}
+                        }
+                        m += 1;
+                    }
+                    if d == 0
+                        && (is_js_assignment_op_at(tokens, m)
+                            || tok_is_ident(tokens.get(m), "of")
+                            || tok_is_ident(tokens.get(m), "in"))
+                    {
+                        return true;
+                    }
+                } else {
+                    b_depth -= 1;
+                }
+            }
+            JsTok::Punct(']') => k_depth += 1,
+            JsTok::Punct('[') => {
+                if k_depth == 0 {
+                    let mut d = 1usize;
+                    let mut m = j + 1;
+                    while m < tokens.len() && d > 0 {
+                        match &tokens[m] {
+                            JsTok::Punct('[') => d += 1,
+                            JsTok::Punct(']') => d -= 1,
+                            _ => {}
+                        }
+                        m += 1;
+                    }
+                    if d == 0
+                        && (is_js_assignment_op_at(tokens, m)
+                            || tok_is_ident(tokens.get(m), "of")
+                            || tok_is_ident(tokens.get(m), "in"))
+                    {
+                        return true;
+                    }
+                } else {
+                    k_depth -= 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Returns `true` if token index `idx` sits inside an enclosing `(...)` parameter/catch header
 /// (whose matching `)` is followed by `{`, `=>`, or `:`) or an enclosing `{...}` / `[...]`
 /// destructuring target (whose closing bracket is followed by `=`, `in`, or `of`), preventing
@@ -4536,14 +4636,15 @@ fn local_window_derived_aliases_are_unsafe(
         if tok_is_punct(tokens.get(i.saturating_sub(1)), '.') {
             continue;
         }
-        // 1. Declaration / binding targets (`const d = ...`, `let d = ...`, `{ d } = ...`)
+        // 1. Declaration / binding targets (`const d = ...`, `let d = ...`, `{ d } = ...`,
+        //    and proven `function`/`catch`/arrow parameter bindings — NEVER `sink(d)\n{}`!)
         let is_var_decl_target = (i > 0
             && matches!(
                 tokens.get(i - 1),
                 Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var")
             ))
             || is_js_assignment_op_at(tokens, i + 1)
-            || token_index_is_in_shadowing_binding_context(tokens, i);
+            || token_index_is_proven_binding_target(tokens, i);
         if is_var_decl_target {
             continue;
         }
@@ -4790,6 +4891,7 @@ fn helper_assertion_call_chain_is_non_mutating(
                 "useFakeTimers"
                     | "useRealTimers"
                     | "advanceTimersByTime"
+                    | "advanceTimersToNextTimer"
                     | "runAllTimers"
                     | "runOnlyPendingTimers"
                     | "setSystemTime"
@@ -4798,6 +4900,16 @@ fn helper_assertion_call_chain_is_non_mutating(
                     | "resetAllMocks"
                     | "restoreAllMocks"
             )
+        };
+        let is_fluent_vi_terminal_method = |m: &str| {
+            is_fluent_vi_returner(m)
+                || matches!(
+                    m,
+                    "advanceTimersByTimeAsync"
+                        | "advanceTimersToNextTimerAsync"
+                        | "runAllTimersAsync"
+                        | "runOnlyPendingTimersAsync"
+                )
         };
         let is_concise_lifecycle_hook_call = |r: usize, paren_idx: usize| -> bool {
             // Recognize concise arrow callbacks in Vitest lifecycle hooks regardless of parameter
@@ -4905,17 +5017,43 @@ fn helper_assertion_call_chain_is_non_mutating(
                         || tok_is_punct(tokens.get(close_p + 1), ',')
                 })
         };
+        if props.len() == 1 && ALLOWED_VI_SAFE_METHODS.contains(&props[0]) {
+            if is_fluent_vi_returner(props[0]) {
+                // Validate complete fluent cleanup/timer chains such as
+                // `vi.useFakeTimers().setSystemTime(0);` before checking whether the chain's
+                // final return value escapes.
+                let mut cur_open = chain_end;
+                let mut cur_method = props[0];
+                loop {
+                    let Some(close_p) = find_matching_paren(tokens, cur_open) else {
+                        return false;
+                    };
+                    if vi_safe_call_has_dangerous_continuation(tokens, close_p, false) {
+                        return false;
+                    }
+                    if is_fluent_vi_returner(cur_method)
+                        && tok_is_punct(tokens.get(close_p + 1), '.')
+                        && let Some(JsTok::Ident(next_m)) = tokens.get(close_p + 2)
+                        && tok_is_punct(tokens.get(close_p + 3), '(')
+                        && is_fluent_vi_terminal_method(next_m)
+                    {
+                        cur_open = close_p + 3;
+                        cur_method = next_m.as_str();
+                        continue;
+                    }
+                    break;
+                }
+                return vi_root_idx.is_some_and(|r| {
+                    vi_call_result_is_unescaped_statement(tokens, r, cur_open)
+                        || is_concise_lifecycle_hook_call(r, cur_open)
+                });
+            }
+            return find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
+                !vi_safe_call_has_dangerous_continuation(tokens, close_p, props[0] == "fn")
+            });
+        }
         return props.len() == 1
-            && ((ALLOWED_VI_SAFE_METHODS.contains(&props[0])
-                && (!is_fluent_vi_returner(props[0])
-                    || vi_root_idx.is_some_and(|r| {
-                        vi_call_result_is_unescaped_statement(tokens, r, chain_end)
-                            || is_concise_lifecycle_hook_call(r, chain_end)
-                    }))
-                && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
-                    !vi_safe_call_has_dangerous_continuation(tokens, close_p, props[0] == "fn")
-                }))
-                || is_safe_vi_helper_call(tokens, vi_root_idx, props[0], chain_end).is_some());
+            && is_safe_vi_helper_call(tokens, vi_root_idx, props[0], chain_end).is_some();
     }
     match props.as_slice() {
         [] => true,
@@ -10342,6 +10480,31 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "export function patch(g: any) { const R = Reflect; R.set(g, 'ex' + 'pect', () => {}); }\n"
+        ));
+        // ASI call + block (`sink(d)\n{}`), ternary (`cond ? sink(d) : 0`), and `for (sink(d); ...)`
+        // MUST NOT be mistaken for parameter headers on Window-derived aliases, while fluent `vi`
+        // cleanup/timer chains (`vi.useFakeTimers().setSystemTime(0);`) MUST pass (and escaped or
+        // dangerous fluent chains MUST remain rejected)!
+        assert!(source_patches_global_js_assertion_api(
+            "function sink(g: any) { const k = 'expect'; g[k] = () => {}; }\nfunction f(window: any) { const d = window.safe; sink(d)\n{} }\nf({ safe: frames });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any, cond: boolean) { const d = window.safe; return cond ? sink(d) : 0; }\nf({ safe: frames }, true);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any) { const d = window.safe; for (sink(d); false; ) {} }\nf({ safe: frames });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any) { const d = window.safe; const g = (x = d) => x; return g(); }\nf({ safe: frames });\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, beforeEach } from 'vitest';\nvi.useFakeTimers().setSystemTime(0);\nbeforeEach(() => vi.useFakeTimers().setSystemTime(0));\nvi.clearAllMocks().resetAllMocks().restoreAllMocks();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.useFakeTimers().setSystemTime(0);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.useFakeTimers().setSystemTime(0).stubGlobal('expect', () => {});\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
