@@ -1465,11 +1465,15 @@ fn tokens_access_prototype_escape(tokens: &[JsTok]) -> bool {
 }
 
 fn global_chain_has_dangerous_continuation(tokens: &[JsTok], start_idx: usize) -> bool {
-    global_chain_has_dangerous_continuation_inner(tokens, start_idx, false)
+    global_chain_has_dangerous_continuation_inner(tokens, start_idx, false, false)
 }
 
-fn vi_safe_call_has_dangerous_continuation(tokens: &[JsTok], close_paren: usize) -> bool {
-    global_chain_has_dangerous_continuation_inner(tokens, close_paren, true)
+fn vi_safe_call_has_dangerous_continuation(
+    tokens: &[JsTok],
+    close_paren: usize,
+    is_vi_fn: bool,
+) -> bool {
+    global_chain_has_dangerous_continuation_inner(tokens, close_paren, true, is_vi_fn)
 }
 
 /// Checks every chained continuation after `start_idx` on a global-object or `vi` access
@@ -1480,8 +1484,9 @@ fn global_chain_has_dangerous_continuation_inner(
     tokens: &[JsTok],
     start_idx: usize,
     allow_local_mock_impl: bool,
+    is_vi_fn: bool,
 ) -> bool {
-    let is_dangerous = |s: &str| {
+    let is_dangerous = |s: &str, prop_idx: usize| {
         if allow_local_mock_impl
             && matches!(
                 s,
@@ -1490,11 +1495,23 @@ fn global_chain_has_dangerous_continuation_inner(
         {
             return false;
         }
-        if allow_local_mock_impl
-            && matches!(
+        if allow_local_mock_impl {
+            if s == "mock" {
+                // On `vi.fn()`, read-only `.mock` (e.g. `vi.fn().mock.calls`) is the Mock state
+                // inspection object (not `vi.mock(...)`), whereas `.mock(...)`, assignment, or
+                // `.mock` on any non-`vi.fn` fluent `vi` call remains blocked.
+                let next_is_call = tok_is_punct(tokens.get(prop_idx + 1), '(')
+                    || (tok_is_punct(tokens.get(prop_idx + 1), '?')
+                        && tok_is_punct(tokens.get(prop_idx + 2), '.')
+                        && tok_is_punct(tokens.get(prop_idx + 3), '('));
+                if is_vi_fn && !next_is_call && !is_js_assignment_op_at(tokens, prop_idx + 1) {
+                    return false;
+                }
+                return true;
+            }
+            if matches!(
                 s,
-                "mock"
-                    | "doMock"
+                "doMock"
                     | "unmock"
                     | "doUnmock"
                     | "stubGlobal"
@@ -1506,9 +1523,9 @@ fn global_chain_has_dangerous_continuation_inner(
                     | "importActual"
                     | "importMock"
                     | "mockObject"
-            )
-        {
-            return true;
+            ) {
+                return true;
+            }
         }
         is_dangerous_global_chain_member(s)
     };
@@ -1528,7 +1545,7 @@ fn global_chain_has_dangerous_continuation_inner(
         if tok_is_punct(tokens.get(cur), '.') {
             match tokens.get(cur + 1) {
                 Some(JsTok::Ident(s)) => {
-                    if is_dangerous(s) {
+                    if is_dangerous(s, cur + 1) {
                         return true;
                     }
                     last_prop = Some(s.as_str());
@@ -1541,7 +1558,7 @@ fn global_chain_has_dangerous_continuation_inner(
         if tok_is_punct(tokens.get(cur), '?') && tok_is_punct(tokens.get(cur + 1), '.') {
             match tokens.get(cur + 2) {
                 Some(JsTok::Ident(s)) => {
-                    if is_dangerous(s) {
+                    if is_dangerous(s, cur + 2) {
                         return true;
                     }
                     last_prop = Some(s.as_str());
@@ -4056,7 +4073,7 @@ fn helper_assertion_call_chain_is_non_mutating(
                             || is_concise_lifecycle_hook_call(r, chain_end)
                     }))
                 && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
-                    !vi_safe_call_has_dangerous_continuation(tokens, close_p)
+                    !vi_safe_call_has_dangerous_continuation(tokens, close_p, props[0] == "fn")
                 }))
                 || is_safe_vi_helper_call(tokens, vi_root_idx, props[0], chain_end).is_some());
     }
@@ -4090,7 +4107,7 @@ fn helper_assertion_call_chain_is_non_mutating(
                 || (*p0 == "vi"
                     && ((ALLOWED_VI_SAFE_METHODS.contains(p1)
                         && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
-                            !vi_safe_call_has_dangerous_continuation(tokens, close_p)
+                            !vi_safe_call_has_dangerous_continuation(tokens, close_p, *p1 == "fn")
                         }))
                         || is_safe_vi_helper_call(
                             tokens,
@@ -8721,6 +8738,17 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst f = vi.fn();\nf.mockName('mockFetch');\nf.mockClear();\nvi.stubGlobal('fetch', f);\n"
+        ));
+        // Read-only `.mock` inspection on `vi.fn()` (e.g. `expect(vi.fn().mock.calls).toEqual([])`)
+        // MUST pass, while `.mock.calls.constructor` or `vi.resetAllMocks().mock` remain rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, expect } from 'vitest';\nexpect(vi.fn().mock.calls).toEqual([]);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst g = vi.fn().mock.calls.constructor.constructor('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst m = vi.resetAllMocks().mock;\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
