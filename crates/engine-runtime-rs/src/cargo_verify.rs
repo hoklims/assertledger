@@ -2339,21 +2339,59 @@ fn apply_cargo_metadata_json(
         .and_then(|r| r.get("nodes"))
         .and_then(Value::as_array)
     {
-        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        // Track normal edges vs dev-only edges separately, excluding build-only dependencies
+        // (`dep_kinds` containing only `"build"`), which are linked into `build.rs` and never
+        // into the test executable.
+        let mut adj_normal: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut adj_dev: HashMap<&str, Vec<&str>> = HashMap::new();
         for node in nodes {
             let Some(id) = node.get("id").and_then(Value::as_str) else {
                 return false;
             };
-            let deps: Vec<&str> = node
-                .get("dependencies")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            adj.insert(id, deps);
+            if let Some(detailed_deps) = node.get("deps").and_then(Value::as_array) {
+                let mut normal_edges = Vec::new();
+                let mut dev_edges = Vec::new();
+                for dep in detailed_deps {
+                    let Some(pkg_id) = dep.get("pkg").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let kinds = dep.get("dep_kinds").and_then(Value::as_array);
+                    let (is_normal, is_dev) = match kinds {
+                        None => (true, false),
+                        Some(arr) if arr.is_empty() => (true, false),
+                        Some(arr) => {
+                            let mut has_normal = false;
+                            let mut has_dev = false;
+                            for entry in arr {
+                                match entry.get("kind") {
+                                    None | Some(Value::Null) => has_normal = true,
+                                    Some(Value::String(k)) if k == "dev" => has_dev = true,
+                                    _ => {}
+                                }
+                            }
+                            (has_normal, has_dev)
+                        }
+                    };
+                    if is_normal {
+                        normal_edges.push(pkg_id);
+                    } else if is_dev {
+                        dev_edges.push(pkg_id);
+                    }
+                }
+                adj_normal.insert(id, normal_edges);
+                adj_dev.insert(id, dev_edges);
+            } else {
+                let deps: Vec<&str> = node
+                    .get("dependencies")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                adj_normal.insert(id, deps);
+            }
         }
         let mut reachable_map: HashMap<String, HashSet<String>> = HashMap::new();
         for (manifest_rel, root_pkg_id) in &ws_manifest_to_pkg_id {
-            if !adj.contains_key(root_pkg_id.as_str()) {
+            if !adj_normal.contains_key(root_pkg_id.as_str()) {
                 continue;
             }
             let mut visited: HashSet<&str> = HashSet::new();
@@ -2362,8 +2400,20 @@ fn apply_cargo_metadata_json(
             queue.push_back(root_pkg_id.as_str());
             let mut dep_crates: HashSet<String> = HashSet::new();
             while let Some(cur) = queue.pop_front() {
-                if let Some(neighbors) = adj.get(cur) {
+                if let Some(neighbors) = adj_normal.get(cur) {
                     for &dep_id in neighbors {
+                        if visited.insert(dep_id) {
+                            if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
+                                dep_crates.extend(crates.iter().cloned());
+                            }
+                            queue.push_back(dep_id);
+                        }
+                    }
+                }
+                if cur == root_pkg_id.as_str()
+                    && let Some(dev_neighbors) = adj_dev.get(cur)
+                {
+                    for &dep_id in dev_neighbors {
                         if visited.insert(dep_id) {
                             if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
                                 dep_crates.extend(crates.iter().cloned());
@@ -2515,6 +2565,8 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         let mut tree_args = vec![
             "tree".to_string(),
             "--offline".to_string(),
+            "--edges".to_string(),
+            "no-build".to_string(),
             "--prefix".to_string(),
             "depth".to_string(),
             "--format".to_string(),
@@ -5657,6 +5709,60 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_unified),
             ),
             "active `util` dependency in `cargo tree -p a --features util` MUST still reject ambiguous relative frame"
+        );
+
+        // Case 5: `util` is ONLY a `[build-dependencies]` of `a` (dep_kinds = [{"kind": "build"}]) ->
+        // excluded from runtime test collisions even in the metadata fallback!
+        let mut facts_build_only = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_build_only = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["path+util"],
+                        "deps": [
+                            { "name": "util", "pkg": "path+util", "dep_kinds": [{ "kind": "build", "target": null }] }
+                        ]
+                    },
+                    { "id": "path+util", "dependencies": [], "deps": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_build_only,
+            &dir,
+            &meta_build_only
+        ));
+        facts_build_only.metadata_verified = true;
+        facts_build_only.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_build_only),
+            ),
+            "build-only dependency `util` must NOT block runtime `a/tests/util.rs` attribution"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

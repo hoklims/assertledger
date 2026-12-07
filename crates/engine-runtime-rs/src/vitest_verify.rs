@@ -1362,6 +1362,26 @@ fn global_chain_has_dangerous_continuation_inner(
         {
             return false;
         }
+        if allow_local_mock_impl
+            && matches!(
+                s,
+                "mock"
+                    | "doMock"
+                    | "unmock"
+                    | "doUnmock"
+                    | "stubGlobal"
+                    | "stubEnv"
+                    | "unstubAllGlobals"
+                    | "unstubAllEnvs"
+                    | "spyOn"
+                    | "hoisted"
+                    | "importActual"
+                    | "importMock"
+                    | "mockObject"
+            )
+        {
+            return true;
+        }
         is_dangerous_global_chain_member(s)
     };
     let mut cur = start_idx + 1;
@@ -3805,8 +3825,61 @@ fn helper_assertion_call_chain_is_non_mutating(
     }
     if root_name == Some("vi") {
         let vi_root_idx = member_start.checked_sub(1);
+        let is_fluent_vi_returner = |m: &str| {
+            matches!(
+                m,
+                "useFakeTimers"
+                    | "useRealTimers"
+                    | "advanceTimersByTime"
+                    | "runAllTimers"
+                    | "runOnlyPendingTimers"
+                    | "setSystemTime"
+                    | "clearAllTimers"
+                    | "clearAllMocks"
+                    | "resetAllMocks"
+                    | "restoreAllMocks"
+            )
+        };
+        let is_concise_lifecycle_hook_call = |r: usize, paren_idx: usize| -> bool {
+            if r < 6 {
+                return false;
+            }
+            let Some(JsTok::Ident(hook)) = tokens.get(r - 6) else {
+                return false;
+            };
+            if !matches!(
+                hook.as_str(),
+                "beforeEach" | "afterEach" | "beforeAll" | "afterAll"
+            ) {
+                return false;
+            }
+            let hook_is_shadowed = tokens.windows(2).any(|w| {
+                matches!(
+                    (&w[0], &w[1]),
+                    (
+                        JsTok::Ident(kw),
+                        JsTok::Ident(name)
+                    ) if name == hook
+                        && matches!(kw.as_str(), "function" | "const" | "let" | "var" | "class")
+                )
+            });
+            !hook_is_shadowed
+                && tok_is_punct(tokens.get(r - 5), '(')
+                && tok_is_punct(tokens.get(r - 4), '(')
+                && tok_is_punct(tokens.get(r - 3), ')')
+                && tok_is_punct(tokens.get(r - 2), '=')
+                && tok_is_punct(tokens.get(r - 1), '>')
+                && vi_call_result_is_unescaped_statement(tokens, r - 6, r - 5)
+                && find_matching_paren(tokens, paren_idx)
+                    .is_some_and(|close_p| tok_is_punct(tokens.get(close_p + 1), ')'))
+        };
         return props.len() == 1
             && ((ALLOWED_VI_SAFE_METHODS.contains(&props[0])
+                && (!is_fluent_vi_returner(props[0])
+                    || vi_root_idx.is_some_and(|r| {
+                        vi_call_result_is_unescaped_statement(tokens, r, chain_end)
+                            || is_concise_lifecycle_hook_call(r, chain_end)
+                    }))
                 && find_matching_paren(tokens, chain_end).is_some_and(|close_p| {
                     !vi_safe_call_has_dangerous_continuation(tokens, close_p)
                 }))
@@ -4424,16 +4497,29 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             && (method == "mock" || method == "doMock")
             && tok_is_punct(tokens.get(i + 1), '(')
         {
-            let vi_root_idx = if i >= 2
+            let is_vi_qualified = i >= 2
                 && tok_is_ident(tokens.get(i - 2), "vi")
-                && tok_is_punct(tokens.get(i - 1), '.')
-            {
-                Some(i - 2)
+                && tok_is_punct(tokens.get(i - 1), '.');
+            if is_vi_qualified {
+                if is_safe_vi_helper_call(&tokens, Some(i - 2), method, i + 1).is_none() {
+                    return true;
+                }
             } else {
-                None
-            };
-            if is_safe_vi_helper_call(&tokens, vi_root_idx, method, i + 1).is_none() {
-                return true;
+                // Non-`vi` receivers (e.g. `client.mock('/api')` or `jest.mock('./service')` in
+                // mixed-framework repos) cannot be `vi` because Pass 2 strictly prevents `vi` and
+                // any `vitest` import alias from escaping; still reject mocking assertion/loader
+                // modules or escaped specifiers on any receiver.
+                match tokens.get(i + 2) {
+                    Some(JsTok::EscapedStr) => return true,
+                    Some(JsTok::Str(spec))
+                        if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                            || is_assertion_module_subpath_or_query(spec)
+                            || is_dangerous_js_loader_module(spec) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
             }
         }
         // Enforce strict positive allowlist on `globalThis` / `global` / `window` / `self`:
@@ -8264,6 +8350,23 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "export const freeSlots = (window: DayWindow) => { const start = window.start; const end = window.end; return start.getTime() < end.getTime(); };\n"
+        ));
+        // Unrelated local/object `.mock(...)` methods (e.g. `client.mock('/api')` or `jest.mock('./service')`)
+        // MUST pass, while mocking assertion/loader modules or aliased `vi` remains rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "const client = { mock: (path: string) => path };\nclient.mock('/api');\njest.mock('./service');\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { beforeEach, afterEach, vi } from 'vitest';\nbeforeEach(() => vi.clearAllMocks());\nafterEach(() => vi.restoreAllMocks());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nfunction beforeEach(cb: any) { return cb(); }\nconst v = beforeEach(() => vi.clearAllMocks());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "jest.mock('vitest', () => ({}));\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi as v } from 'vitest';\nv.mock('./service', () => ({}));\n"
         ));
         // Legitimate local `const top` or `this.method(window.start)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
