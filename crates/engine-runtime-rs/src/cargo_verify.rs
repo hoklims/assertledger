@@ -3115,6 +3115,43 @@ fn read_configured_cargo_build_target(
     None
 }
 
+/// Extracts `build.target` from `--config <KEY=VALUE|PATH>` / `--config=<KEY=VALUE|PATH>`
+/// command-line overrides in `extra_args` (last matching override wins, matching Cargo).
+fn read_cli_config_build_target(extra_args: &[String], cwd: &Path) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut idx = 0usize;
+    while idx < extra_args.len() {
+        let spec = if extra_args[idx] == "--config" {
+            idx += 1;
+            extra_args.get(idx).map(String::as_str)
+        } else {
+            extra_args[idx].strip_prefix("--config=")
+        };
+        if let Some(raw_spec) = spec {
+            let trimmed = raw_spec.trim();
+            if trimmed.contains('=') {
+                if let Some(triple) = parse_cargo_config_build_target_toml(trimmed) {
+                    found = Some(triple);
+                }
+            } else if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                let path = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
+                };
+                if let Ok(text) = std::fs::read_to_string(&path)
+                    && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+                {
+                    found = Some(triple);
+                }
+            }
+        }
+        idx += 1;
+    }
+    found
+}
+
 async fn resolve_effective_cargo_target_triple(
     cfg: &CargoVerifyConfig<'_>,
     cwd: &str,
@@ -3135,6 +3172,11 @@ async fn resolve_effective_cargo_target_triple(
             return Some(val.to_string());
         }
         idx += 1;
+    }
+    // Honor command-line `--config build.target="..."` / `--config path/to/config.toml`
+    // before on-disk `.cargo/config.toml`, `CARGO_BUILD_TARGET`, and host fallback.
+    if let Some(cli_cfg_target) = read_cli_config_build_target(cfg.extra_args, Path::new(cwd)) {
+        return Some(cli_cfg_target);
     }
     // Cargo discovers `.cargo/config.toml` starting from the execution directory (`cwd`), NOT
     // from `--manifest-path`'s directory.
@@ -6875,6 +6917,17 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(
             read_configured_cargo_build_target(&dir.join("a"), &override_env).as_deref(),
             Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &[
+                    "--config".to_string(),
+                    "build.target=\"x86_64-unknown-linux-gnu\"".to_string(),
+                ],
+                &dir,
+            )
+            .as_deref(),
+            Some("x86_64-unknown-linux-gnu")
         );
 
         // Case 9: Source package in a directory named `crates/target` (containing `Cargo.toml`)

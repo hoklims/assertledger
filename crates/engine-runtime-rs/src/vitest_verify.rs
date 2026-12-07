@@ -6145,6 +6145,106 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
                 j += 1;
             }
         }
+        // 6. TypeScript `as <Type>` and `satisfies <Type>` type-assertion expressions:
+        //    `export const value = '' as Constructor['prototype'];`
+        //    `export const value2 = '' satisfies Constructor['prototype'];`
+        //    Stops strictly at expression delimiters (`)`, `]`, `}`, `;`, `,`, `=`, `?`, `:`,
+        //    binary ops, or ASI statement boundaries) so `(obj as any)['constructor']` and
+        //    `'' as any\nobj['constructor']` remain caught as runtime accesses.
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "as" | "satisfies")
+        ) && i > 0
+            && !tok_is_punct(tokens.get(i - 1), '.')
+            && matches!(
+                tokens.get(i - 1),
+                Some(JsTok::Str(_) | JsTok::Num | JsTok::Punct(')' | ']' | '}'))
+                    | Some(JsTok::Ident(_))
+            )
+        {
+            let mut k = i + 1;
+            let mut tdepth = 0usize;
+            while k < tokens.len() {
+                let at_top = tdepth == 0;
+                match &tokens[k] {
+                    JsTok::Punct('(' | '[' | '{' | '<') => {
+                        erased.insert(k);
+                        tdepth += 1;
+                    }
+                    JsTok::Punct(')' | ']' | '}' | '>')
+                        if !tok_is_punct(tokens.get(k.saturating_sub(1)), '=') =>
+                    {
+                        if at_top {
+                            break;
+                        }
+                        tdepth = tdepth.saturating_sub(1);
+                        erased.insert(k);
+                    }
+                    JsTok::Punct(
+                        ';' | ',' | '=' | '?' | ':' | '+' | '-' | '*' | '/' | '%' | '!',
+                    ) if at_top && !tok_is_punct(tokens.get(k + 1), '>') => {
+                        break;
+                    }
+                    JsTok::Punct('&') if at_top && tok_is_punct(tokens.get(k + 1), '&') => break,
+                    JsTok::Punct('|') if at_top && tok_is_punct(tokens.get(k + 1), '|') => break,
+                    JsTok::Ident(kw)
+                        if at_top
+                            && matches!(
+                                kw.as_str(),
+                                "const"
+                                    | "let"
+                                    | "var"
+                                    | "function"
+                                    | "class"
+                                    | "import"
+                                    | "export"
+                                    | "return"
+                                    | "if"
+                                    | "for"
+                                    | "while"
+                                    | "try"
+                                    | "throw"
+                                    | "type"
+                                    | "interface"
+                                    | "declare"
+                                    | "as"
+                                    | "satisfies"
+                            ) =>
+                    {
+                        break;
+                    }
+                    JsTok::Ident(cur_id)
+                        if at_top
+                            && k > i + 1
+                            && !matches!(cur_id.as_str(), "extends" | "is" | "infer" | "in")
+                            && matches!(
+                                tokens.get(k - 1),
+                                Some(JsTok::Ident(prev))
+                                    if !matches!(
+                                        prev.as_str(),
+                                        "extends"
+                                            | "is"
+                                            | "infer"
+                                            | "in"
+                                            | "keyof"
+                                            | "typeof"
+                                            | "readonly"
+                                            | "new"
+                                            | "abstract"
+                                            | "unique"
+                                            | "asserts"
+                                    )
+                            ) =>
+                    {
+                        break;
+                    }
+                    _ => {
+                        erased.insert(k);
+                    }
+                }
+                k += 1;
+            }
+        }
         i += 1;
     }
     erased
@@ -11058,6 +11158,18 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "export function leak(window: any) { const d = window.safe; d<any>(); }\n"
+        ));
+        // Erased `as` / `satisfies` indexed-access type assertions (`'' as Constructor['prototype']`,
+        // `'' satisfies Constructor['prototype']`) MUST pass, while runtime `(obj as any)['constructor']`
+        // and ASI-separated `'' as any\nobj['constructor']` MUST remain rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "type Constructor = { prototype: string };\nexport const value = '' as Constructor['prototype'];\nexport const value2 = '' satisfies Constructor['prototype'];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export const bad = (obj as any)['constructor'];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const x = '' as any\nobj['constructor'];\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
