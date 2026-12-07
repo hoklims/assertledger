@@ -12,16 +12,14 @@ subdirectory crate and `vitest` on large TypeScript codebases:
     paths).
   - Matches libtest panic headers relative to the manifest directory (e.g.
     `src\__assertledger_inline_cand_avatar.rs`) against repository-root candidate paths
-    (`core/src/__assertledger_inline_cand_avatar.rs`) and matches Windows/Unix backtrace frames
-    against `<workspace>/<manifest_dir>/<panic_file>` and nested workspace member manifests.
-  - Scopes baseline target discovery to the manifest directory when present so sibling crates
-    outside `--manifest-path` cannot leak foreign `--test` targets into Pass 1.
+    (`core/src/__assertledger_inline_cand_avatar.rs`) and locks Windows/Unix backtrace validation
+    strictly to the matched candidate path.
 - **Vitest workspace anti-shadowing false positives (`vitest_verify.rs`)**:
-  - Adds lexical scope tracking for local `window` and `self` parameters/variables
-    (`(window: DayWindow) => ...`, `function f(window: T)`, `const window = ...`, `for (const window of ...)`)
-    with strict non-global initializer and reassignment checks, plus support for TypeScript
-    property declarations (`window?: DayWindow;`), optional chaining (`window?.location`), and
-    non-escaping nullish/boolean checks (`!window`, `window === undefined`).
+  - Exempts local `window` and `self` binding declaration targets
+    (`(window: DayWindow) => ...`, `function f(window: T)`, pure-constant literal `const window = { ... }`,
+    and braced `for (const window of ...) { ... }`) while keeping value-position escapes strictly
+    blocked, plus support for TypeScript property declarations (`window?: DayWindow;`), optional
+    chaining (`window?.location`), and non-escaping nullish/boolean checks (`!window`, `window === undefined`).
   - Allows validated non-assertion `vi` helpers across workspace files: `vi.mocked(...)`,
     `vi.isFakeTimers()`, `vi.isMockFunction(...)`, `vi.unstubAllGlobals()`, `vi.unstubAllEnvs()`,
     `vi.stubEnv(...)`, `vi.stubGlobal('<safe-global>', ...)`, `vi.mock('<non-assertion-module>', ...)`,

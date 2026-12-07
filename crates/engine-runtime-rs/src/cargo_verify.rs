@@ -2019,51 +2019,14 @@ fn resolve_manifest_test_target(
     None
 }
 
-/// Determines whether baseline target discovery can safely be narrowed to `manifest_dir`.
-/// Returns `None` (scan the full repository) whenever package selection can span sibling crates
-/// outside `manifest_dir` (e.g. `--workspace`, `--all`, `-p`/`--package`, or a manifest whose
-/// `[workspace]` references parent-relative `..` members).
-fn baseline_discovery_manifest_dir<'a>(
-    workspace: &Path,
-    manifest_dir: Option<&'a str>,
-    package: Option<&str>,
-    extra_args: &[String],
-) -> Option<&'a str> {
-    let dir = manifest_dir?;
-    if package.is_some()
-        || extra_args.iter().any(|a| {
-            matches!(a.as_str(), "--workspace" | "--all" | "-p" | "--package")
-                || a.starts_with("--package=")
-                || (a.starts_with("-p") && !a.starts_with("--"))
-        })
-    {
-        return None;
-    }
-    let manifest_path = workspace.join(dir).join("Cargo.toml");
-    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
-        return None;
-    };
-    if text.contains("[workspace]") && text.contains("..") {
-        return None;
-    }
-    Some(dir)
-}
-
 fn discover_baseline_targets_and_tests(
     workspace: &Path,
     base_tests: &[String],
     cand_rel_paths: &HashSet<String>,
-    manifest_dir: Option<&str>,
 ) -> (Vec<CargoTargetKind>, HashSet<(CargoTargetKind, String)>) {
     let mut targets: Vec<CargoTargetKind> = Vec::new();
     let mut base_pairs: HashSet<(CargoTargetKind, String)> = HashSet::new();
-    let scan_root = manifest_dir
-        .map(|d| workspace.join(d))
-        .filter(|p| {
-            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        })
-        .unwrap_or_else(|| workspace.to_path_buf());
-    let mut stack = vec![scan_root];
+    let mut stack = vec![workspace.to_path_buf()];
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -2210,19 +2173,8 @@ pub async fn execute_cargo_test_observation(
             }
         }
     }
-    let discovery_manifest_dir = baseline_discovery_manifest_dir(
-        &canonical_workspace,
-        manifest_dir.as_deref(),
-        cfg.package,
-        cfg.extra_args,
-    );
     let (discovered_base_targets, baseline_target_tests) = if has_candidate {
-        discover_baseline_targets_and_tests(
-            &canonical_workspace,
-            cfg.base_tests,
-            &cand_rel_set,
-            discovery_manifest_dir,
-        )
+        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
     } else {
         (Vec::new(), HashSet::new())
     };
@@ -3001,52 +2953,6 @@ mod nested {
             ),
             None
         );
-        // Workspace-wide flags (`--workspace`, `--all`, `-p`) with `--manifest-path` MUST NOT narrow
-        // baseline target discovery away from sibling workspace members!
-        assert_eq!(
-            baseline_discovery_manifest_dir(
-                &cargo_ws,
-                Some("z"),
-                None,
-                &["--manifest-path".to_string(), "z/Cargo.toml".to_string()],
-            ),
-            Some("z")
-        );
-        assert_eq!(
-            baseline_discovery_manifest_dir(
-                &cargo_ws,
-                Some("z"),
-                None,
-                &[
-                    "--manifest-path".to_string(),
-                    "z/Cargo.toml".to_string(),
-                    "--workspace".to_string(),
-                ],
-            ),
-            None
-        );
-        assert_eq!(
-            baseline_discovery_manifest_dir(
-                &cargo_ws,
-                Some("z"),
-                None,
-                &[
-                    "--manifest-path".to_string(),
-                    "z/Cargo.toml".to_string(),
-                    "-psibling".to_string(),
-                ],
-            ),
-            None
-        );
-        assert_eq!(
-            baseline_discovery_manifest_dir(
-                &cargo_ws,
-                Some("z"),
-                Some("sibling"),
-                &["--manifest-path".to_string(), "z/Cargo.toml".to_string()],
-            ),
-            None
-        );
         let subdir_cands = vec![(
             "core/src/__assertledger_inline_cand_avatar.rs".to_string(),
             "\n\n    assert_eq!(1, 2);\n".to_string(),
@@ -3413,12 +3319,8 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         )
         .expect("write regression.rs");
         let cand_set: HashSet<String> = ["tests/regression.rs".to_string()].into_iter().collect();
-        let (base_targets, base_pairs) = discover_baseline_targets_and_tests(
-            &bin_only_dir,
-            &["smoke".to_string()],
-            &cand_set,
-            None,
-        );
+        let (base_targets, base_pairs) =
+            discover_baseline_targets_and_tests(&bin_only_dir, &["smoke".to_string()], &cand_set);
         assert_eq!(
             base_targets,
             vec![CargoTargetKind::Integration("base".to_string())]

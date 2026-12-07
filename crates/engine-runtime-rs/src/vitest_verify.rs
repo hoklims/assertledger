@@ -1494,9 +1494,10 @@ fn rhs_has_proven_non_global_provenance(
     {
         return true;
     }
-    // Plain object or array literal `{ ... }` / `[ ... ]` (must span the full RHS, with no spread `...`).
-    // In ECMAScript, object and array literals always allocate fresh plain objects/arrays and can
-    // never evaluate to `globalThis`.
+    // Plain pure-constant object or array literal `{ ... }` / `[ ... ]` (must span the full RHS,
+    // and every nested value MUST itself be a pure primitive/object/array literal — NO value
+    // identifiers, NO member `.`, NO calls `(`, NO spread `...` — so `const window = { x: document.defaultView }`
+    // can never smuggle a global Window reference inside a freshly allocated object literal).
     if matches!(tokens.get(start), Some(JsTok::Punct('{' | '['))) {
         let open_ch = match tokens[start] {
             JsTok::Punct(ch) => ch,
@@ -1513,16 +1514,25 @@ fn rhs_has_proven_non_global_provenance(
             }
             j += 1;
         }
-        if depth == 0 && j == end {
-            // Reject spread (`...`) inside the literal so `{ ...globalThis }` cannot sneak in.
-            let has_spread = (start + 1..end.saturating_sub(2)).any(|k| {
-                tok_is_punct(tokens.get(k), '.')
-                    && tok_is_punct(tokens.get(k + 1), '.')
-                    && tok_is_punct(tokens.get(k + 2), '.')
-            });
-            return !has_spread;
+        if depth != 0 || j != end {
+            return false;
         }
-        return false;
+        for k in (start + 1)..(end - 1) {
+            match &tokens[k] {
+                JsTok::Num
+                | JsTok::Str(_)
+                | JsTok::Regex
+                | JsTok::Punct('{' | '}' | '[' | ']' | ':' | ',' | '+' | '-') => {}
+                JsTok::Ident(s)
+                    if matches!(s.as_str(), "true" | "false" | "null" | "undefined") => {}
+                // Allow plain unquoted object property keys (`{ start: 9, end: 17 }`), NEVER value identifiers.
+                JsTok::Ident(_)
+                    if tok_is_punct(tokens.get(k + 1), ':')
+                        && matches!(tokens.get(k - 1), Some(JsTok::Punct('{' | ','))) => {}
+                _ => return false,
+            }
+        }
+        return true;
     }
     false
 }
@@ -6017,6 +6027,17 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const window = getOpaque(); const g = window;\n"
+        ));
+        // Globals stored inside an object/array literal (`const window = { x: document.defaultView }`)
+        // MUST fail closed because property values are not pure constant literals!
+        assert!(source_patches_global_js_assertion_api(
+            "const window = { x: document.defaultView }; const g = window.x; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const window = { x: document.defaultView }; const g = window.x; g['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = [document.defaultView]; const g = window[0];\n"
         ));
         // Computed DOM Window accessors (`document['defaultView']`, `document['def'+'aultView']`,
         // `(() => {}).constructor(...)`) MUST fail closed!
