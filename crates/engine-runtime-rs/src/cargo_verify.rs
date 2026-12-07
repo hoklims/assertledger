@@ -1542,14 +1542,103 @@ fn is_rust_panic_runtime_frame(sym: &str) -> bool {
         || sym.contains("__rust_begin_short_backtrace")
 }
 
-/// Extracts the leading Rust crate identifier from a backtrace frame symbol
-/// (e.g. `avatar_core::avatar::check::h123` -> `Some("avatar_core")`,
-/// `<my_crate::Foo as Trait>::bar` -> `Some("my_crate")`).
+fn is_rust_stdlib_crate_name(name: &str) -> bool {
+    matches!(name, "core" | "std" | "alloc" | "proc_macro")
+}
+
+/// Scans a Rust type or trait path fragment from a backtrace symbol for all leading path crate
+/// identifiers (`crate_name::...`, excluding mid-path segments preceded by `:`) and returns:
+/// - `Ok(Some(c))` when every non-stdlib crate appearing in the fragment is `c`,
+/// - `Ok(None)` when only primitives or stdlib crates (`core`/`std`/`alloc`/`proc_macro`) appear,
+/// - `Err(())` when two or more distinct non-stdlib crates appear (fail-closed ambiguity).
+fn extract_unique_non_std_crate_in_type(fragment: &str) -> Result<Option<&str>, ()> {
+    let bytes = fragment.as_bytes();
+    let mut found: Option<&str> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let preceded_by_colon = start > 0 && bytes[start - 1] == b':';
+            let followed_by_path_sep = i + 1 < bytes.len() && &bytes[i..i + 2] == b"::";
+            if !preceded_by_colon && followed_by_path_sep {
+                let ident = &fragment[start..i];
+                if !is_rust_stdlib_crate_name(ident) {
+                    match found {
+                        None => found = Some(ident),
+                        Some(prev) if prev == ident => {}
+                        Some(_) => return Err(()),
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(found)
+}
+
+/// Extracts the owning local Rust crate identifier from a backtrace frame symbol:
+/// - Plain paths: `avatar_core::avatar::check::h123` -> `Some("avatar_core")`,
+/// - Qualified trait impls:
+///   - `<u32 as traitprobe::Check>::check` -> `Some("traitprobe")`,
+///   - `<alloc::vec::Vec<u32> as traitprobe::Check>::check` -> `Some("traitprobe")`,
+///   - `<my_crate::Foo as core::fmt::Display>::fmt` -> `Some("my_crate")`,
+///   - `<my_crate::Foo as my_crate::Check>::check` -> `Some("my_crate")`,
+///   - `<dep::Evil as my_crate::Check>::check` -> `None` (two distinct non-stdlib crates; fail-closed).
 fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
-    let s = sym.trim().trim_start_matches('<');
+    let s = sym.trim();
+    if let Some(after_lt) = s.strip_prefix('<') {
+        let mut depth = 1usize;
+        let mut close_gt = None;
+        let mut top_as_pos = None;
+        let bytes = after_lt.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'<' | b'(' | b'[' => depth += 1,
+                b'>' if i > 0 && bytes[i - 1] == b'-' => {}
+                b'>' | b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && bytes[i] == b'>' {
+                        close_gt = Some(i);
+                        break;
+                    }
+                }
+                b' ' if depth == 1 && top_as_pos.is_none() && after_lt[i..].starts_with(" as ") => {
+                    top_as_pos = Some(i);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let close_gt = close_gt?;
+        let inner = &after_lt[..close_gt];
+        if let Some(as_pos) = top_as_pos {
+            let self_ty = inner[..as_pos].trim();
+            let trait_path = inner[as_pos + 4..].trim();
+            let self_crate = extract_unique_non_std_crate_in_type(self_ty).ok()?;
+            let trait_crate = extract_unique_non_std_crate_in_type(trait_path).ok()?;
+            return match (self_crate, trait_crate) {
+                (Some(c1), Some(c2)) if c1 == c2 => Some(c1),
+                (Some(_), Some(_)) => None,
+                (Some(c), None) | (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+        }
+        return extract_unique_non_std_crate_in_type(inner).ok()?;
+    }
     let (crate_seg, _) = s.split_once("::")?;
     let crate_seg = crate_seg.trim();
-    if crate_seg.is_empty() {
+    if crate_seg.is_empty()
+        || !crate_seg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
         None
     } else {
         Some(crate_seg)
@@ -5763,6 +5852,47 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_build_only),
             ),
             "build-only dependency `util` must NOT block runtime `a/tests/util.rs` attribution"
+        );
+
+        // Qualified trait implementation backtrace frames (`<u32 as util::Check>::check`, etc.)
+        assert_eq!(
+            extract_backtrace_symbol_crate("avatar_core::avatar::check::h123"),
+            Some("avatar_core")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<u32 as traitprobe::Check>::check"),
+            Some("traitprobe")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<fn() -> u32 as traitprobe::Check>::check"),
+            Some("traitprobe")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<alloc::vec::Vec<u32> as traitprobe::Check>::check"),
+            Some("traitprobe")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<&my_crate::Foo as core::fmt::Display>::fmt"),
+            Some("my_crate")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<my_crate::Foo as my_crate::Check>::check"),
+            Some("my_crate")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate("<dep_b::Evil as my_crate::Check>::check"),
+            None
+        );
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("<u32 as util::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_build_only),
+            ),
+            "qualified trait impl frame `<u32 as util::Check>::check` MUST match local crate `util`"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
