@@ -1546,13 +1546,113 @@ fn is_rust_stdlib_crate_name(name: &str) -> bool {
     matches!(name, "core" | "std" | "alloc" | "proc_macro")
 }
 
-/// Scans a Rust type or trait path fragment from a backtrace symbol for all leading path crate
-/// identifiers (`crate_name::...`, excluding mid-path segments preceded by `:`) and returns:
-/// - `Ok(Some(c))` when every non-stdlib crate appearing in the fragment is `c`,
-/// - `Ok(None)` when only primitives or stdlib crates (`core`/`std`/`alloc`/`proc_macro`) appear,
-/// - `Err(())` when two or more distinct non-stdlib crates appear (fail-closed ambiguity).
+/// Extracts the owning crate identifier of a Rust type or trait path fragment from a backtrace
+/// symbol:
+/// - If the stripped head type/trait itself starts with a non-stdlib crate path
+///   (`member::Wrapper<external::Item>`, `&mut member::Wrapper<external::Item>`,
+///   `external::Check<other::Arg>`), that head crate is unambiguously the owning crate
+///   (generic arguments inside `<...>` do NOT make ownership ambiguous, because only stdlib
+///   types are `#[fundamental]`).
+/// - Otherwise (stdlib container/fundamental/tuple/slice/fn/primitive such as
+///   `alloc::vec::Vec<u32>`, `alloc::boxed::Box<member::Wrapper<external::Item>>`,
+///   `core::fmt::Display`, `(member::A, u32)`), inspects inner type arguments and returns:
+///   - `Ok(Some(c))` when every non-stdlib crate found is `c`,
+///   - `Ok(None)` when only primitives or stdlib crates (`core`/`std`/`alloc`/`proc_macro`) appear,
+///   - `Err(())` when two or more distinct non-stdlib crates appear (fail-closed ambiguity).
 fn extract_unique_non_std_crate_in_type(fragment: &str) -> Result<Option<&str>, ()> {
-    let bytes = fragment.as_bytes();
+    // Strip leading reference / lifetime / mutability / raw-pointer / dyn qualifiers to inspect
+    // the head type constructor (`&'a mut member::Wrapper<external::Item>` -> `member::Wrapper<...>`).
+    let mut head = fragment.trim();
+    loop {
+        if let Some(rest) = head.strip_prefix('&') {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix('\'') {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            head = rest[end..].trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("mut ") {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("*const ") {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("*mut ") {
+            head = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = head.strip_prefix("dyn ") {
+            head = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let head_bytes = head.as_bytes();
+    if let Some(&first) = head_bytes.first()
+        && (first.is_ascii_alphabetic() || first == b'_')
+    {
+        let mut end = 1usize;
+        while end < head_bytes.len()
+            && (head_bytes[end].is_ascii_alphanumeric() || head_bytes[end] == b'_')
+        {
+            end += 1;
+        }
+        if end + 1 < head_bytes.len() && &head_bytes[end..end + 2] == b"::" {
+            let leading_crate = &head[..end];
+            if !is_rust_stdlib_crate_name(leading_crate) {
+                return Ok(Some(leading_crate));
+            }
+            // Stdlib outer wrapper (`alloc::boxed::Box<member::Wrapper<external::Item>>`,
+            // `alloc::vec::Vec<...>`, `core::option::Option<...>`): split top-level generic
+            // arguments and recurse so inner local generic types still separate their own head
+            // crate from their generic arguments.
+            if let Some(lt_pos) = head.find('<')
+                && head.ends_with('>')
+            {
+                let inner = &head[lt_pos + 1..head.len() - 1];
+                let mut found: Option<&str> = None;
+                let mut depth = 0usize;
+                let mut arg_start = 0usize;
+                let ib = inner.as_bytes();
+                for (pos, &b) in ib.iter().enumerate() {
+                    match b {
+                        b'<' | b'(' | b'[' => depth += 1,
+                        b'>' if pos > 0 && ib[pos - 1] == b'-' => {}
+                        b'>' | b')' | b']' => depth = depth.saturating_sub(1),
+                        b',' if depth == 0 => {
+                            if let Some(c) =
+                                extract_unique_non_std_crate_in_type(&inner[arg_start..pos])?
+                            {
+                                match found {
+                                    None => found = Some(c),
+                                    Some(prev) if prev == c => {}
+                                    Some(_) => return Err(()),
+                                }
+                            }
+                            arg_start = pos + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(c) = extract_unique_non_std_crate_in_type(&inner[arg_start..])? {
+                    match found {
+                        None => found = Some(c),
+                        Some(prev) if prev == c => {}
+                        Some(_) => return Err(()),
+                    }
+                }
+                return Ok(found);
+            }
+        }
+    }
+
+    let bytes = head.as_bytes();
     let mut found: Option<&str> = None;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1566,7 +1666,7 @@ fn extract_unique_non_std_crate_in_type(fragment: &str) -> Result<Option<&str>, 
             let preceded_by_colon = start > 0 && bytes[start - 1] == b':';
             let followed_by_path_sep = i + 1 < bytes.len() && &bytes[i..i + 2] == b"::";
             if !preceded_by_colon && followed_by_path_sep {
-                let ident = &fragment[start..i];
+                let ident = &head[start..i];
                 if !is_rust_stdlib_crate_name(ident) {
                     match found {
                         None => found = Some(ident),
@@ -6336,6 +6436,24 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert_eq!(
             extract_backtrace_symbol_crate("<&my_crate::Foo as core::fmt::Display>::fmt"),
             Some("my_crate")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate(
+                "<member::Wrapper<external::Item> as core::fmt::Display>::fmt"
+            ),
+            Some("member")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate(
+                "<alloc::boxed::Box<member::Wrapper<external::Item>> as core::fmt::Display>::fmt"
+            ),
+            Some("member")
+        );
+        assert_eq!(
+            extract_backtrace_symbol_crate(
+                "<external::Wrapper<member::Local> as core::fmt::Display>::fmt"
+            ),
+            Some("external")
         );
         assert_eq!(
             extract_backtrace_symbol_crate("<my_crate::Foo as my_crate::Check>::check"),

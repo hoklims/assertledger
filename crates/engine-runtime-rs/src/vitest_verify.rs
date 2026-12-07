@@ -2800,6 +2800,12 @@ fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usi
                 && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
             {
                 if i > 0 && tok_is_ident(tokens.get(i - 1), "const") {
+                    // Reject exported stub bindings (`export const f = vi.fn()`) so an untrusted
+                    // candidate cannot import `f` and call `f.mockReturnValue(frames)` without
+                    // referencing the stubbed global name.
+                    if i >= 2 && tok_is_ident(tokens.get(i - 2), "export") {
+                        return false;
+                    }
                     // Locate `=` (skipping optional TS type annotation `const x: Type = ...`).
                     let mut eq_idx = i + 1;
                     while eq_idx < tokens.len()
@@ -2895,22 +2901,45 @@ fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usi
                     let is_expect_arg = i >= 2
                         && tok_is_ident(tokens.get(i - 2), "expect")
                         && tok_is_punct(tokens.get(i - 1), '(')
-                        && tok_is_punct(tokens.get(i + 1), ')');
+                        && tok_is_punct(tokens.get(i + 1), ')')
+                        && vi_mocked_expect_wrapper_is_safe(tokens, i - 2, i + 1);
                     let is_vi_mocked_arg = i >= 4
                         && tok_is_ident(tokens.get(i - 4), "vi")
                         && tok_is_punct(tokens.get(i - 3), '.')
                         && tok_is_ident(tokens.get(i - 2), "mocked")
                         && tok_is_punct(tokens.get(i - 1), '(')
                         && tok_is_punct(tokens.get(i + 1), ')');
-                    let is_safe_mock_member = tok_is_punct(tokens.get(i + 1), '.')
+                    let is_safe_mock_config_stmt = tok_is_punct(tokens.get(i + 1), '.')
                         && matches!(
                             tokens.get(i + 2),
                             Some(JsTok::Ident(m))
-                                if m == "mock"
-                                    || (tok_is_punct(tokens.get(i + 3), '(')
-                                        && vi_mock_config_method_is_safe(tokens, m, i + 3))
+                                if tok_is_punct(tokens.get(i + 3), '(')
+                                    && vi_mock_config_method_is_safe(tokens, m, i + 3)
+                                    && vi_call_result_is_unescaped_statement(tokens, i, i + 3)
                         );
-                    if !(is_stub_arg || is_expect_arg || is_vi_mocked_arg || is_safe_mock_member) {
+                    let is_safe_mock_expect_read = tok_is_punct(tokens.get(i + 1), '.')
+                        && tok_is_ident(tokens.get(i + 2), "mock")
+                        && tok_is_punct(tokens.get(i + 3), '.')
+                        && matches!(
+                            tokens.get(i + 4),
+                            Some(JsTok::Ident(p))
+                                if matches!(p.as_str(), "calls" | "results" | "instances" | "lastCall")
+                        )
+                        && i >= 2
+                        && tok_is_ident(tokens.get(i - 2), "expect")
+                        && tok_is_punct(tokens.get(i - 1), '(')
+                        && ((tok_is_punct(tokens.get(i + 5), ')')
+                            && vi_mocked_expect_wrapper_is_safe(tokens, i - 2, i + 5))
+                            || (tok_is_punct(tokens.get(i + 5), '.')
+                                && tok_is_ident(tokens.get(i + 6), "length")
+                                && tok_is_punct(tokens.get(i + 7), ')')
+                                && vi_mocked_expect_wrapper_is_safe(tokens, i - 2, i + 7)));
+                    if !(is_stub_arg
+                        || is_expect_arg
+                        || is_vi_mocked_arg
+                        || is_safe_mock_config_stmt
+                        || is_safe_mock_expect_read)
+                    {
                         return false;
                     }
                 }
@@ -4659,58 +4688,91 @@ fn local_window_derived_aliases_are_unsafe(
         if i > 0 && tok_is_ident(tokens.get(i - 1), "new") {
             return true;
         }
-        // 3. Direct read-only member access (`d.getTime()`, `d?.length`) or read-only numeric index (`d[0]`)
+        // 3. Walk any read-only member / call / numeric-index chain starting at `i`
+        //    (`d.getTime()`, `d?.length`, `d[0]`, `d.pathname.startsWith(prefix)`) and compute
+        //    its inclusive end token `expr_end`, rejecting mutations, dangerous continuations,
+        //    unsafe callbacks, and non-numeric bracket keys. Then UNIFORMLY require the entire
+        //    expression `tokens[i..=expr_end]` to stay in a non-escaping scalar/local/builtin
+        //    context (blocking `return d[0]`, `return d.safe`, `sink(d[0])`, `sink(d.safe)`, etc.)!
         let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
-        let mut cur = i + 1;
-        if tok_is_punct(tokens.get(cur), '!') {
-            cur += 1;
-        }
-        let dot_prop_idx = if tok_is_punct(tokens.get(cur), '.') {
-            Some(cur + 1)
-        } else if tok_is_punct(tokens.get(cur), '?') && tok_is_punct(tokens.get(cur + 1), '.') {
-            Some(cur + 2)
-        } else {
-            None
-        };
-        if let Some(prop_idx) = dot_prop_idx {
-            let Some(JsTok::Ident(prop)) = tokens.get(prop_idx) else {
-                return true;
+        let mut expr_end = i;
+        loop {
+            let mut cur = expr_end + 1;
+            if tok_is_punct(tokens.get(cur), '!') {
+                expr_end = cur;
+                cur += 1;
+            }
+            let dot_prop_idx = if tok_is_punct(tokens.get(cur), '.') {
+                Some(cur + 1)
+            } else if tok_is_punct(tokens.get(cur), '?') && tok_is_punct(tokens.get(cur + 1), '.') {
+                Some(cur + 2)
+            } else {
+                None
             };
-            if is_dangerous_global_chain_member(prop)
-                || is_protected_js_binding_name(prop)
-                || prop == "document"
-            {
-                return true;
+            if let Some(prop_idx) = dot_prop_idx {
+                let Some(JsTok::Ident(prop)) = tokens.get(prop_idx) else {
+                    return true;
+                };
+                if is_dangerous_global_chain_member(prop)
+                    || is_protected_js_binding_name(prop)
+                    || prop == "document"
+                {
+                    return true;
+                }
+                if global_chain_has_dangerous_continuation(tokens, prop_idx)
+                    || member_chain_has_unsafe_call(prop_idx)
+                {
+                    return true;
+                }
+                let mut step_end = prop_idx;
+                let mut call_check = prop_idx + 1;
+                if tok_is_punct(tokens.get(call_check), '!') {
+                    step_end = call_check;
+                    call_check += 1;
+                }
+                let open_p = if tok_is_punct(tokens.get(call_check), '(') {
+                    Some(call_check)
+                } else if tok_is_punct(tokens.get(call_check), '?')
+                    && tok_is_punct(tokens.get(call_check + 1), '.')
+                    && tok_is_punct(tokens.get(call_check + 2), '(')
+                {
+                    Some(call_check + 2)
+                } else {
+                    None
+                };
+                if let Some(op) = open_p {
+                    let Some(close_p) = find_matching_paren(tokens, op) else {
+                        return true;
+                    };
+                    step_end = close_p;
+                }
+                expr_end = step_end;
+                continue;
             }
-            if global_chain_has_dangerous_continuation(tokens, prop_idx) {
-                return true;
+            if tok_is_punct(tokens.get(cur), '[') {
+                let is_safe_num = matches!(tokens.get(cur + 1), Some(JsTok::Num))
+                    && tok_is_punct(tokens.get(cur + 2), ']')
+                    && !global_chain_has_dangerous_continuation(tokens, cur + 2);
+                if !is_safe_num {
+                    return true;
+                }
+                expr_end = cur + 2;
+                continue;
             }
-            if member_chain_has_unsafe_call(prop_idx) {
-                return true;
-            }
-            let (chain_end, _) = walk_js_member_chain_end(tokens, i);
-            if is_delete || is_js_assignment_op_at(tokens, chain_end) {
-                return true;
-            }
-            continue;
+            break;
         }
-        if tok_is_punct(tokens.get(cur), '[') {
-            let is_safe_num = matches!(tokens.get(cur + 1), Some(JsTok::Num))
-                && tok_is_punct(tokens.get(cur + 2), ']')
-                && !is_delete
-                && !is_js_assignment_op_at(tokens, cur + 3)
-                && !global_chain_has_dangerous_continuation(tokens, cur + 2);
-            if !is_safe_num {
-                return true;
-            }
-            continue;
+        if expr_end > i && (is_delete || is_js_assignment_op_at(tokens, expr_end + 1)) {
+            return true;
         }
-        // 4. Pure scalar / unary boolean / arithmetic / comparison operand (never adjacent to template `Str`)
-        let adjacent_template_str =
-            matches!(
-                tokens.get(i.saturating_sub(1)),
-                Some(JsTok::Str(_) | JsTok::EscapedStr)
-            ) || matches!(tokens.get(i + 1), Some(JsTok::Str(_) | JsTok::EscapedStr));
+        // 4. Pure scalar / unary boolean / arithmetic / comparison / ternary-condition operand
+        //    (never adjacent to a template `Str`, blocking `` sink`${d}` `` and `` sink`${d[0]}` ``)
+        let adjacent_template_str = matches!(
+            tokens.get(i.saturating_sub(1)),
+            Some(JsTok::Str(_) | JsTok::EscapedStr)
+        ) || matches!(
+            tokens.get(expr_end + 1),
+            Some(JsTok::Str(_) | JsTok::EscapedStr)
+        );
         if adjacent_template_str {
             return true;
         }
@@ -4725,16 +4787,28 @@ fn local_window_derived_aliases_are_unsafe(
                 }
                 _ => false,
             };
-        let next_is_scalar_op = match tokens.get(i + 1) {
+        let next_is_scalar_op = match tokens.get(expr_end + 1) {
             Some(JsTok::Punct('+' | '-' | '*' | '/' | '%' | '<' | '>')) => true,
-            Some(JsTok::Punct('=' | '!')) => tok_is_punct(tokens.get(i + 2), '='),
+            Some(JsTok::Punct('=' | '!')) => tok_is_punct(tokens.get(expr_end + 2), '='),
+            Some(JsTok::Punct('?')) => {
+                !tok_is_punct(tokens.get(expr_end + 2), '.')
+                    && !tok_is_punct(tokens.get(expr_end + 2), '?')
+            }
             _ => false,
         };
-        if is_typeof_or_not || prev_is_scalar_op || next_is_scalar_op {
+        let is_if_or_while_cond = i >= 2
+            && matches!(
+                tokens.get(i - 2),
+                Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "if" | "while")
+            )
+            && tok_is_punct(tokens.get(i - 1), '(')
+            && tok_is_punct(tokens.get(expr_end + 1), ')');
+        if is_typeof_or_not || prev_is_scalar_op || next_is_scalar_op || is_if_or_while_cond {
             continue;
         }
-        // 5. Simple RHS of a tracked local variable copy (`const a2 = a1;` / `a2 = a1;` where `a2`
-        //    is a genuine local `const`/`let`/`var` binding, NEVER a class/static field `value = d`)
+        // 5. Simple RHS of a tracked local variable copy (`const a2 = d[0];` / `a2 = d.prop;` where
+        //    `a2` is a genuine local `const`/`let`/`var` binding in `declared_local_vars` — NEVER a
+        //    class/static field `value = d` — so `a2` itself is tainted by the fixed-point loop)
         let is_tracked_var_copy = i >= 2
             && !is_direct_class_body_member(i - 2)
             && tok_is_punct(tokens.get(i - 1), '=')
@@ -4744,18 +4818,30 @@ fn local_window_derived_aliases_are_unsafe(
                 Some(JsTok::Ident(lhs_id)) if declared_local_vars.contains(lhs_id)
             )
             && matches!(
-                tokens.get(i + 1),
+                tokens.get(expr_end + 1),
                 None | Some(JsTok::Punct(';' | ',' | '}'))
             );
         if is_tracked_var_copy {
             continue;
         }
-        // 6. Direct argument to a proven-unshadowed scalar builtin (`Math.*`, `Number`, `String`,
-        //    `Boolean`, `Date`, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `expect`)
-        let is_bare_arg_pos = matches!(
-            tokens.get(i.saturating_sub(1)),
-            Some(JsTok::Punct('(' | ','))
-        ) && matches!(tokens.get(i + 1), Some(JsTok::Punct(')' | ',')));
+        // 6. Discarded standalone read-only chain statement (`d.trim();`)
+        let is_discarded_chain_stmt = expr_end > i
+            && (i == 0 || matches!(tokens.get(i - 1), Some(JsTok::Punct(';' | '{' | '}'))))
+            && matches!(
+                tokens.get(expr_end + 1),
+                None | Some(JsTok::Punct(';' | '}'))
+            );
+        if is_discarded_chain_stmt {
+            continue;
+        }
+        // 7. Direct argument to a proven-unshadowed scalar builtin (`Math.*`, `Number`, `String`,
+        //    `Boolean`, `Date`, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, or trusted standalone
+        //    `expect(<expr>).to*(...)`)
+        let is_bare_arg_pos =
+            matches!(
+                tokens.get(i.saturating_sub(1)),
+                Some(JsTok::Punct('(' | ','))
+            ) && matches!(tokens.get(expr_end + 1), Some(JsTok::Punct(')' | ',')));
         if is_bare_arg_pos {
             let mut pdepth = 0usize;
             let mut open_p = None;
@@ -4777,12 +4863,8 @@ fn local_window_derived_aliases_are_unsafe(
             if let Some(op) = open_p
                 && op > 0
                 && matches!(tokens.get(op - 1), Some(JsTok::Ident(_)))
-                && classify_param_list_continuation(
-                    tokens,
-                    op,
-                    find_matching_paren(tokens, op).unwrap_or(op),
-                )
-                .is_none()
+                && let Some(close_p) = find_matching_paren(tokens, op)
+                && classify_param_list_continuation(tokens, op, close_p).is_none()
             {
                 let callee_is_pure_scalar = match tokens.get(op - 1) {
                     Some(JsTok::Ident(c))
@@ -4796,10 +4878,15 @@ fn local_window_derived_aliases_are_unsafe(
                                 | "parseFloat"
                                 | "isNaN"
                                 | "isFinite"
-                                | "expect"
                         ) && !tok_is_punct(tokens.get(op.saturating_sub(2)), '.') =>
                     {
                         builtin_is_unshadowed(c)
+                    }
+                    Some(JsTok::Ident(c))
+                        if c == "expect"
+                            && !tok_is_punct(tokens.get(op.saturating_sub(2)), '.') =>
+                    {
+                        vi_mocked_expect_wrapper_is_safe(tokens, op - 1, close_p)
                     }
                     Some(JsTok::Ident(_))
                         if op >= 3
@@ -4817,7 +4904,8 @@ fn local_window_derived_aliases_are_unsafe(
             }
         }
         // Fail closed on every other use (tagged template `` sink`${d}` ``, unknown call `sink(d)`,
-        // `return d`, `yield d`, `() => d`, `[d]`, `{ d }`, `(0, d)`, `d()`, etc.).
+        // `return d`, `return d[0]`, `return d.safe`, `sink(d[0])`, `yield d`, `() => d`, `[d]`,
+        // `{ d }`, `(0, d)`, `d()`, `const e = expect(d)`, etc.).
         return true;
     }
     false
@@ -10505,6 +10593,34 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nvi.useFakeTimers().setSystemTime(0).stubGlobal('expect', () => {});\n"
+        ));
+        // Exported `vi.stubGlobal` mocks (`export const f = vi.fn(); vi.stubGlobal('fetch', f)`)
+        // AND escaped mock method return values (`export const g = f.mockClear()`) MUST be rejected,
+        // and indexed/property escapes of Window-derived aliases (`return d[0]`, `return d.safe`,
+        // `sink(d[0])`, `const e = expect(d)`) MUST also be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nexport const f = vi.fn();\nvi.stubGlobal('fetch', f);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.stubGlobal('fetch', f);\nexport const g = f.mockClear();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nvi.stubGlobal('fetch', f);\nexport const m = f.mock;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.stubGlobal('fetch', f);\nf.mockResolvedValue({ ok: true });\nexpect(f).toHaveBeenCalled();\nexpect(f.mock.calls.length).toBe(1);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; return d[0]; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; return d.w; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; sink(d[0]); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; const e = expect(d); return e; }\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
