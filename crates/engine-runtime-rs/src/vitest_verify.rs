@@ -1461,6 +1461,153 @@ fn vi_call_result_is_unescaped_statement(
     }
 }
 
+/// Returns `true` only when `expect` in `tokens` cannot be locally shadowed, re-bound,
+/// or imported from a non-`'vitest'` module (and no `with` statement is present).
+fn expect_binding_is_trusted_in_file(tokens: &[JsTok]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tok_is_ident(tokens.get(i), "with") {
+            return false;
+        }
+        // Allow `import { ..., expect, ... } from 'vitest'` (rejecting `foo as expect` or other modules).
+        if tok_is_ident(tokens.get(i), "import")
+            && tok_is_punct(tokens.get(i + 1), '{')
+            && let Some(close_b) = ((i + 2)..tokens.len())
+                .find(|&k| tok_is_punct(tokens.get(k), '}') || tok_is_punct(tokens.get(k), '{'))
+            && tok_is_punct(tokens.get(close_b), '}')
+            && tok_is_ident(tokens.get(close_b + 1), "from")
+            && matches!(tokens.get(close_b + 2), Some(JsTok::Str(m)) if m == "vitest")
+        {
+            let mut valid_import = true;
+            for j in (i + 2)..close_b {
+                if tok_is_ident(tokens.get(j), "expect") && tok_is_ident(tokens.get(j - 1), "as") {
+                    valid_import = false;
+                    break;
+                }
+            }
+            if valid_import {
+                i = close_b + 3;
+                continue;
+            }
+        }
+        if tok_is_ident(tokens.get(i), "expect") {
+            // Property accesses (`obj.expect`) do not bind the free identifier `expect`.
+            if tok_is_punct(tokens.get(i.saturating_sub(1)), '.') {
+                i += 1;
+                continue;
+            }
+            // Reject any keyword that can declare or re-bind `expect`.
+            if i > 0
+                && matches!(
+                    tokens.get(i - 1),
+                    Some(JsTok::Ident(kw))
+                        if matches!(
+                            kw.as_str(),
+                            "function"
+                                | "class"
+                                | "const"
+                                | "let"
+                                | "var"
+                                | "import"
+                                | "export"
+                                | "as"
+                                | "get"
+                                | "set"
+                                | "static"
+                                | "public"
+                                | "private"
+                                | "protected"
+                                | "override"
+                                | "readonly"
+                                | "abstract"
+                                | "declare"
+                                | "async"
+                        )
+                )
+            {
+                return false;
+            }
+            if i > 0 && tok_is_punct(tokens.get(i - 1), '*') {
+                return false;
+            }
+            if tok_is_punct(tokens.get(i + 1), '(') {
+                let Some(close_p) = find_matching_paren(tokens, i + 1) else {
+                    return false;
+                };
+                // Reject method/function declarations (`expect(x) { ... }` or `expect(x): T { ... }`).
+                if matches!(
+                    tokens.get(close_p + 1),
+                    Some(JsTok::Punct('{')) | Some(JsTok::Punct(':'))
+                ) {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            if tok_is_punct(tokens.get(i + 1), '.')
+                && matches!(tokens.get(i + 2), Some(JsTok::Ident(_)))
+            {
+                let (chain_end, _) = walk_js_member_chain_end(tokens, i);
+                if is_js_assignment_op_at(tokens, chain_end) {
+                    return false;
+                }
+                i += 1;
+                continue;
+            }
+            // Any other bare occurrence (`(expect) =>`, `(a, expect: any) =>`, `const { expect } =`,
+            // `expect = ...`, `import { expect } from './fake'`) fails closed.
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Validates that `expect(...)` ending at `expect_close_paren` (starting at `expect_idx`)
+/// is a standalone, unescaped Vitest matcher assertion
+/// (`[await] expect(...)[.not|.resolves|.rejects].to*(...)`) whose `expect` binding is
+/// unshadowed in the file.
+fn vi_mocked_expect_wrapper_is_safe(
+    tokens: &[JsTok],
+    expect_idx: usize,
+    expect_close_paren: usize,
+) -> bool {
+    if !tok_is_ident(tokens.get(expect_idx), "expect")
+        || tok_is_punct(tokens.get(expect_idx.saturating_sub(1)), '.')
+        || !tok_is_punct(tokens.get(expect_close_paren), ')')
+        || !expect_binding_is_trusted_in_file(tokens)
+    {
+        return false;
+    }
+    let mut cur = expect_close_paren + 1;
+    let mut mods = 0usize;
+    while mods < 2
+        && tok_is_punct(tokens.get(cur), '.')
+        && matches!(
+            tokens.get(cur + 1),
+            Some(JsTok::Ident(m)) if matches!(m.as_str(), "not" | "resolves" | "rejects")
+        )
+    {
+        cur += 2;
+        mods += 1;
+    }
+    if !tok_is_punct(tokens.get(cur), '.') {
+        return false;
+    }
+    let Some(JsTok::Ident(matcher)) = tokens.get(cur + 1) else {
+        return false;
+    };
+    if !matcher.starts_with("to") || !tok_is_punct(tokens.get(cur + 2), '(') {
+        return false;
+    }
+    let stmt_root = if expect_idx > 0 && tok_is_ident(tokens.get(expect_idx - 1), "await") {
+        expect_idx - 1
+    } else {
+        expect_idx
+    };
+    vi_call_result_is_unescaped_statement(tokens, stmt_root, cur + 2)
+}
+
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
 /// `unmock`, `doUnmock`, `spyOn`) so ordinary workspace mocks such as `vi.stubGlobal('fetch', ...)`,
 /// `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, and `vi.spyOn(window, 'matchMedia')`
@@ -1551,10 +1698,11 @@ fn is_safe_vi_helper_call(
             if !(cur == close_p || tok_is_punct(tokens.get(cur), ',')) {
                 return None;
             }
-            let in_expect_call = vi_root_idx.is_some_and(|r| {
-                r >= 2
+            let expect_root_idx = vi_root_idx.and_then(|r| {
+                (r >= 2
                     && tok_is_ident(tokens.get(r - 2), "expect")
-                    && tok_is_punct(tokens.get(r - 1), '(')
+                    && tok_is_punct(tokens.get(r - 1), '('))
+                .then_some(r - 2)
             });
             match tokens.get(close_p + 1) {
                 Some(JsTok::Punct('.')) => {
@@ -1568,13 +1716,21 @@ fn is_safe_vi_helper_call(
                             Some(JsTok::Ident(p))
                                 if matches!(p.as_str(), "calls" | "results" | "instances" | "lastCall")
                         )
-                        && in_expect_call
-                        && (tok_is_punct(tokens.get(close_p + 5), ')')
-                            || (tok_is_punct(tokens.get(close_p + 5), '.')
-                                && tok_is_ident(tokens.get(close_p + 6), "length")
-                                && tok_is_punct(tokens.get(close_p + 7), ')')))
+                        && let Some(expect_idx) = expect_root_idx
                     {
-                        Some(None)
+                        let expect_close = if tok_is_punct(tokens.get(close_p + 5), ')') {
+                            Some(close_p + 5)
+                        } else if tok_is_punct(tokens.get(close_p + 5), '.')
+                            && tok_is_ident(tokens.get(close_p + 6), "length")
+                            && tok_is_punct(tokens.get(close_p + 7), ')')
+                        {
+                            Some(close_p + 7)
+                        } else {
+                            None
+                        };
+                        expect_close
+                            .filter(|&c| vi_mocked_expect_wrapper_is_safe(tokens, expect_idx, c))
+                            .map(|_| None)
                     } else if (m.starts_with("mock")
                         || m == "getMockName"
                         || m == "getMockImplementation")
@@ -1587,7 +1743,11 @@ fn is_safe_vi_helper_call(
                         None
                     }
                 }
-                Some(JsTok::Punct(')')) => in_expect_call.then_some(None),
+                Some(JsTok::Punct(')')) => expect_root_idx
+                    .filter(|&expect_idx| {
+                        vi_mocked_expect_wrapper_is_safe(tokens, expect_idx, close_p + 1)
+                    })
+                    .map(|_| None),
                 _ => None,
             }
         }
@@ -6363,7 +6523,20 @@ mod tests {
             "const window = { x: [] };\nwindow.x?.push(frames);\nconst g = window.x?.pop();\ng['ex' + 'pect'] = fake;\n"
         ));
         assert!(!source_patches_global_js_assertion_api(
-            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f).mockResolvedValue({ ok: true });\nexpect(vi.mocked(f)).toHaveBeenCalled();\nexpect(vi.mocked(f).mock.calls).toHaveLength(1);\nexpect(vi.mocked(f).mock.calls.length).toBe(1);\n"
+            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f).mockResolvedValue({ ok: true });\nexpect(vi.mocked(f)).toHaveBeenCalled();\nexpect(vi.mocked(f)).not.toHaveBeenCalledWith('x');\nexpect(vi.mocked(f).mock.calls).toHaveLength(1);\nexpect(vi.mocked(f).mock.calls.length).toBe(1);\n"
+        ));
+        // Shadowed/re-bound `expect` or non-matcher chaining on `expect(vi.mocked(f))` MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nfunction expect(x) { return x; }\nconst f = vi.fn();\nconst g = expect(vi.mocked(f)).constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\n((expect) => expect(vi.mocked(f)).toHaveBeenCalled())((x) => x);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nimport { expect } from './fake';\nconst f = vi.fn();\nexpect(vi.mocked(f)).toHaveBeenCalled();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nconst g = expect(vi.mocked(f)).constructor('return this')();\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
