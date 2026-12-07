@@ -4729,15 +4729,20 @@ fn local_window_derived_aliases_are_unsafe(
             continue;
         }
         // 1. Declaration / binding targets (`const d = ...`, `let d = ...`, `{ d } = ...`,
-        //    validated local `window`/`self` declarations, and proven `function`/`catch`/arrow
-        //    parameter bindings — NEVER `sink(d)\n{}`!)
+        //    validated local `window`/`self` declarations, standalone plain `d = ...` statements,
+        //    and proven `function`/`catch`/arrow parameter bindings — NEVER `sink(d)\n{}`,
+        //    `return (d ||= null)`, `return (d &&= d)`, or `return (d = d)`!)
+        let is_plain_standalone_assign_lhs = tok_is_punct(tokens.get(i + 1), '=')
+            && !tok_is_punct(tokens.get(i + 2), '=')
+            && !tok_is_punct(tokens.get(i + 2), '>')
+            && (i == 0 || matches!(tokens.get(i - 1), Some(JsTok::Punct(';' | '{' | '}'))));
         let is_var_decl_target = local_window_decl_indices.contains(&i)
             || (i > 0
                 && matches!(
                     tokens.get(i - 1),
                     Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var")
                 ))
-            || is_js_assignment_op_at(tokens, i + 1)
+            || is_plain_standalone_assign_lhs
             || token_index_is_proven_binding_target(tokens, i);
         if is_var_decl_target {
             continue;
@@ -5850,6 +5855,115 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
                     }
                 }
                 k += 1;
+            }
+        }
+        // 5. Class-field type annotations:
+        //    `export class Model { declare value: { prototype: string }['prototype']; readonly x?: T = v; }`
+        if tok_is_ident(tokens.get(i), "class")
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+        {
+            let mut j = i + 1;
+            let mut angle = 0usize;
+            while j < tokens.len() {
+                match &tokens[j] {
+                    JsTok::Punct('<') => angle += 1,
+                    JsTok::Punct('>') => angle = angle.saturating_sub(1),
+                    JsTok::Punct('{') if angle == 0 => {
+                        // Scan top-level members inside the class body `{ ... }`.
+                        let mut bdepth = 1usize;
+                        let mut m = j + 1;
+                        while m < tokens.len() && bdepth > 0 {
+                            if bdepth == 1 {
+                                let at_member_start = m == j + 1
+                                    || matches!(
+                                        tokens.get(m - 1),
+                                        Some(JsTok::Punct(';' | '{' | '}'))
+                                    );
+                                if at_member_start {
+                                    let mut cur = m;
+                                    while matches!(
+                                        tokens.get(cur),
+                                        Some(JsTok::Ident(mod_kw))
+                                            if matches!(
+                                                mod_kw.as_str(),
+                                                "declare"
+                                                    | "public"
+                                                    | "private"
+                                                    | "protected"
+                                                    | "readonly"
+                                                    | "static"
+                                                    | "abstract"
+                                                    | "override"
+                                                    | "accessor"
+                                            )
+                                    ) {
+                                        cur += 1;
+                                    }
+                                    if matches!(tokens.get(cur), Some(JsTok::Ident(_))) {
+                                        let mut after_name = cur + 1;
+                                        if matches!(
+                                            tokens.get(after_name),
+                                            Some(JsTok::Punct('?' | '!'))
+                                        ) {
+                                            after_name += 1;
+                                        }
+                                        if tok_is_punct(tokens.get(after_name), ':') {
+                                            let mut k = after_name + 1;
+                                            let mut tdepth = 0usize;
+                                            while k < tokens.len() {
+                                                match &tokens[k] {
+                                                    JsTok::Punct('(' | '[' | '{' | '<') => {
+                                                        erased.insert(k);
+                                                        tdepth += 1;
+                                                    }
+                                                    JsTok::Punct(')' | ']' | '}' | '>')
+                                                        if !tok_is_punct(
+                                                            tokens.get(k.saturating_sub(1)),
+                                                            '=',
+                                                        ) =>
+                                                    {
+                                                        if tdepth == 0
+                                                            && tok_is_punct(tokens.get(k), '}')
+                                                        {
+                                                            break;
+                                                        }
+                                                        tdepth = tdepth.saturating_sub(1);
+                                                        erased.insert(k);
+                                                    }
+                                                    JsTok::Punct('=' | ';')
+                                                        if tdepth == 0
+                                                            && !tok_is_punct(
+                                                                tokens.get(k + 1),
+                                                                '>',
+                                                            ) =>
+                                                    {
+                                                        break;
+                                                    }
+                                                    _ => {
+                                                        erased.insert(k);
+                                                    }
+                                                }
+                                                k += 1;
+                                            }
+                                            m = k;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            match &tokens[m] {
+                                JsTok::Punct('{') => bdepth += 1,
+                                JsTok::Punct('}') => bdepth -= 1,
+                                _ => {}
+                            }
+                            m += 1;
+                        }
+                        break;
+                    }
+                    JsTok::Punct(';' | '}') if angle == 0 => break,
+                    _ => {}
+                }
+                j += 1;
             }
         }
         i += 1;
@@ -10728,6 +10842,24 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "export function span(window: { start: number; end: number }) { const diff = window.end - window.start; return diff; }\n"
+        ));
+        // Logical-assignment / non-standalone assignment escapes (`return (d ||= null)`,
+        // `return (d &&= d)`, `return (d = d)`) MUST fail closed, while erased class-field
+        // TypeScript type annotations (`declare value: { prototype: string }['prototype']`) MUST pass!
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { let d = window.safe; return (d ||= null); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { let d = window.safe; return (d &&= d); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { let d = window.safe; return (d = d); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export class Model { declare value: { prototype: string }['prototype']; readonly other?: { prototype: string }['prototype'] = undefined; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export class Evil { declare value: string; bad = globalThis['ex' + 'pect']; }\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(

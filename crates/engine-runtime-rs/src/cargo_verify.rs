@@ -2984,12 +2984,124 @@ fn apply_cargo_metadata_json(
     true
 }
 
+/// Parses `[build] target = "..."` (or top-level `build.target = "..."`) from a Cargo config TOML file.
+fn parse_cargo_config_build_target_toml(text: &str) -> Option<String> {
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim()
+                .to_string();
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        let is_target_key = (section == "build" && key == "target")
+            || (section.is_empty() && key == "build.target");
+        if !is_target_key {
+            continue;
+        }
+        if let Some(triple) = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        {
+            let trimmed = triple.trim();
+            if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+                return Some(trimmed.to_string());
+            }
+        } else if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            // Single-element array `target = ["x86_64-unknown-linux-musl"]`
+            let elems: Vec<&str> = inner
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if elems.len() == 1
+                && let Some(triple) = elems[0]
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        elems[0]
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+            {
+                let trimmed = triple.trim();
+                if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves Cargo's configured `build.target` from `CARGO_BUILD_TARGET` or `.cargo/config.toml` /
+/// `.cargo/config` (walking upward from `start_dir`, then falling back to `CARGO_HOME`).
+fn read_configured_cargo_build_target(
+    start_dir: &Path,
+    env: &IndexMap<String, String>,
+) -> Option<String> {
+    if let Some(val) = env
+        .get("CARGO_BUILD_TARGET")
+        .cloned()
+        .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok())
+    {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    let mut dir = Some(start_dir);
+    while let Some(cur) = dir {
+        for name in ["config.toml", "config"] {
+            let cfg_path = cur.join(".cargo").join(name);
+            if let Ok(text) = std::fs::read_to_string(&cfg_path)
+                && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+            {
+                return Some(triple);
+            }
+        }
+        dir = cur.parent();
+    }
+    let cargo_home = env
+        .get("CARGO_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| std::path::PathBuf::from(h).join(".cargo"))
+        });
+    if let Some(home) = cargo_home {
+        for name in ["config.toml", "config"] {
+            let cfg_path = home.join(name);
+            if let Ok(text) = std::fs::read_to_string(&cfg_path)
+                && let Some(triple) = parse_cargo_config_build_target_toml(&text)
+            {
+                return Some(triple);
+            }
+        }
+    }
+    None
+}
+
 async fn resolve_effective_cargo_target_triple(
     cfg: &CargoVerifyConfig<'_>,
     cwd: &str,
     env: &IndexMap<String, String>,
 ) -> Option<String> {
     let mut idx = 0usize;
+    let mut manifest_dir_override: Option<std::path::PathBuf> = None;
     while idx < cfg.extra_args.len() {
         let arg = &cfg.extra_args[idx];
         if arg == "--target" {
@@ -3002,8 +3114,32 @@ async fn resolve_effective_cargo_target_triple(
             && is_safe_cargo_value(val)
         {
             return Some(val.to_string());
+        } else if arg == "--manifest-path" {
+            if let Some(mp) = cfg.extra_args.get(idx + 1) {
+                let p = Path::new(mp);
+                let abs = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    Path::new(cwd).join(p)
+                };
+                manifest_dir_override = abs.parent().map(Path::to_path_buf);
+            }
+        } else if let Some(mp) = arg.strip_prefix("--manifest-path=") {
+            let p = Path::new(mp);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                Path::new(cwd).join(p)
+            };
+            manifest_dir_override = abs.parent().map(Path::to_path_buf);
         }
         idx += 1;
+    }
+    let start_dir = manifest_dir_override
+        .as_deref()
+        .unwrap_or_else(|| Path::new(cwd));
+    if let Some(configured) = read_configured_cargo_build_target(start_dir, env) {
+        return Some(configured);
     }
     let rustc_exe = env
         .get("RUSTC")
@@ -6712,6 +6848,29 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_trait),
             ),
             "blanket impl in `external` without matching local `impl` in `a/src/lib.rs` MUST be rejected"
+        );
+
+        // Case 8: `.cargo/config.toml` `[build] target = "..."` and `CARGO_BUILD_TARGET` MUST be
+        // honored before falling back to the host triple!
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[build]\ntarget = \"x86_64-unknown-linux-musl\"\n",
+        )
+        .unwrap();
+        let empty_env: IndexMap<String, String> = IndexMap::new();
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env).as_deref(),
+            Some("x86_64-unknown-linux-musl")
+        );
+        let mut override_env: IndexMap<String, String> = IndexMap::new();
+        override_env.insert(
+            "CARGO_BUILD_TARGET".to_string(),
+            "aarch64-unknown-linux-musl".to_string(),
+        );
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &override_env).as_deref(),
+            Some("aarch64-unknown-linux-musl")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
