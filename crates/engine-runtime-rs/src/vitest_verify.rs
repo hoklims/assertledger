@@ -4290,11 +4290,247 @@ fn local_window_derived_aliases_are_unsafe(
         true
     };
 
+    let is_window_callback_or_receiver_exposing_method = |name: &str| -> bool {
+        is_dangerous_global_chain_member(name)
+            || is_protected_js_binding_name(name)
+            || name == "document"
+            || (name.starts_with("on") && name.len() > 2)
+            || matches!(
+                name,
+                "addEventListener"
+                    | "removeEventListener"
+                    | "dispatchEvent"
+                    | "postMessage"
+                    | "setTimeout"
+                    | "setInterval"
+                    | "setImmediate"
+                    | "queueMicrotask"
+                    | "requestAnimationFrame"
+                    | "requestIdleCallback"
+                    | "reportError"
+                    | "open"
+                    | "close"
+                    | "bind"
+                    | "call"
+                    | "apply"
+                    | "then"
+                    | "catch"
+                    | "finally"
+                    | "forEach"
+                    | "map"
+                    | "filter"
+                    | "some"
+                    | "every"
+                    | "find"
+                    | "findIndex"
+                    | "findLast"
+                    | "findLastIndex"
+                    | "flatMap"
+                    | "reduce"
+                    | "reduceRight"
+                    | "sort"
+                    | "toSorted"
+                    | "replace"
+                    | "replaceAll"
+                    | "addListener"
+                    | "removeListener"
+                    | "on"
+                    | "once"
+                    | "off"
+                    | "emit"
+                    | "prependListener"
+                    | "prependOnceListener"
+                    | "defineProperty"
+                    | "defineProperties"
+                    | "assign"
+                    | "setPrototypeOf"
+                    | "getOwnPropertyDescriptor"
+                    | "getOwnPropertyDescriptors"
+                    | "__defineGetter__"
+                    | "__defineSetter__"
+                    | "__lookupGetter__"
+                    | "__lookupSetter__"
+            )
+    };
+    let is_proven_non_callback_value_method = |name: &str| -> bool {
+        matches!(
+            name,
+            "getTime"
+                | "toISOString"
+                | "toJSON"
+                | "toString"
+                | "toDateString"
+                | "toTimeString"
+                | "toUTCString"
+                | "toLocaleString"
+                | "toLocaleDateString"
+                | "toLocaleTimeString"
+                | "getFullYear"
+                | "getMonth"
+                | "getDate"
+                | "getDay"
+                | "getHours"
+                | "getMinutes"
+                | "getSeconds"
+                | "getMilliseconds"
+                | "trim"
+                | "trimStart"
+                | "trimEnd"
+                | "toLowerCase"
+                | "toUpperCase"
+                | "startsWith"
+                | "endsWith"
+                | "includes"
+                | "indexOf"
+                | "lastIndexOf"
+                | "slice"
+                | "substring"
+                | "substr"
+                | "split"
+                | "charAt"
+                | "charCodeAt"
+                | "codePointAt"
+                | "at"
+                | "padStart"
+                | "padEnd"
+                | "repeat"
+                | "normalize"
+                | "localeCompare"
+                | "toFixed"
+                | "toPrecision"
+                | "toExponential"
+                | "get"
+                | "has"
+                | "join"
+                | "concat"
+                | "match"
+                | "search"
+                | "matchMedia"
+                | "getBoundingClientRect"
+                | "getClientRects"
+                | "getComputedStyle"
+                | "getAttribute"
+                | "hasAttribute"
+                | "querySelector"
+                | "querySelectorAll"
+                | "closest"
+                | "contains"
+        )
+    };
+    // Walk a member/call chain starting at the property identifier `first_prop_idx` and reject
+    // any method call that can expose its receiver (`this === d` or `event.currentTarget === d`,
+    // such as `d.addEventListener(..., function() { ... })`, `d.addEventListener(..., handler)`,
+    // `d.forEach(cb)`, or arbitrary non-allowlisted calls passing callbacks/objects/identifiers).
+    let member_chain_has_unsafe_call = |first_prop_idx: usize| -> bool {
+        let mut p_idx = first_prop_idx;
+        loop {
+            let Some(JsTok::Ident(method_name)) = tokens.get(p_idx) else {
+                return true;
+            };
+            let mut next = p_idx + 1;
+            if tok_is_punct(tokens.get(next), '!') {
+                next += 1;
+            }
+            let open_p = if tok_is_punct(tokens.get(next), '(') {
+                Some(next)
+            } else if tok_is_punct(tokens.get(next), '?')
+                && tok_is_punct(tokens.get(next + 1), '.')
+                && tok_is_punct(tokens.get(next + 2), '(')
+            {
+                Some(next + 2)
+            } else {
+                None
+            };
+            let after_step = if let Some(op) = open_p {
+                if is_window_callback_or_receiver_exposing_method(method_name) {
+                    return true;
+                }
+                let Some(close_p) = find_matching_paren(tokens, op) else {
+                    return true;
+                };
+                let args = &tokens[op + 1..close_p];
+                if !args.is_empty() {
+                    let has_callback_or_obj = args.iter().enumerate().any(|(ak, at)| match at {
+                        JsTok::EscapedIdent | JsTok::EscapedStr => true,
+                        JsTok::Punct('{') => true,
+                        JsTok::Punct('=') => tok_is_punct(args.get(ak + 1), '>'),
+                        JsTok::Ident(id) => matches!(
+                            id.as_str(),
+                            "function"
+                                | "class"
+                                | "new"
+                                | "this"
+                                | "eval"
+                                | "Function"
+                                | "Reflect"
+                                | "Proxy"
+                        ),
+                        _ => false,
+                    });
+                    if has_callback_or_obj {
+                        return true;
+                    }
+                    let args_are_pure_literals = args.iter().all(|at| match at {
+                        JsTok::Str(_) | JsTok::Num => true,
+                        JsTok::Ident(id) => {
+                            matches!(id.as_str(), "true" | "false" | "null" | "undefined")
+                        }
+                        JsTok::Punct(',' | '-' | '+' | '!' | '(' | ')') => true,
+                        _ => false,
+                    });
+                    if !args_are_pure_literals && !is_proven_non_callback_value_method(method_name)
+                    {
+                        return true;
+                    }
+                }
+                close_p + 1
+            } else {
+                next
+            };
+            let mut cont = after_step;
+            if tok_is_punct(tokens.get(cont), '!') {
+                cont += 1;
+            }
+            if tok_is_punct(tokens.get(cont), '.') {
+                p_idx = cont + 1;
+            } else if tok_is_punct(tokens.get(cont), '?') && tok_is_punct(tokens.get(cont + 1), '.')
+            {
+                p_idx = cont + 2;
+            } else {
+                break;
+            }
+        }
+        false
+    };
+
     for i in 0..tokens.len() {
         let Some(JsTok::Ident(name)) = tokens.get(i) else {
             continue;
         };
-        if is_shadowable_dom_global_name(name) || !tainted.contains(name) {
+        if is_shadowable_dom_global_name(name) {
+            if !tok_is_punct(tokens.get(i.saturating_sub(1)), '.') {
+                let mut cur = i + 1;
+                if tok_is_punct(tokens.get(cur), '!') {
+                    cur += 1;
+                }
+                let dot_prop_idx = if tok_is_punct(tokens.get(cur), '.') {
+                    Some(cur + 1)
+                } else if tok_is_punct(tokens.get(cur), '?')
+                    && tok_is_punct(tokens.get(cur + 1), '.')
+                {
+                    Some(cur + 2)
+                } else {
+                    None
+                };
+                if let Some(prop_idx) = dot_prop_idx
+                    && member_chain_has_unsafe_call(prop_idx)
+                {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if !tainted.contains(name) {
             continue;
         }
         if tok_is_punct(tokens.get(i.saturating_sub(1)), '.') {
@@ -4346,6 +4582,9 @@ fn local_window_derived_aliases_are_unsafe(
                 return true;
             }
             if global_chain_has_dangerous_continuation(tokens, prop_idx) {
+                return true;
+            }
+            if member_chain_has_unsafe_call(prop_idx) {
                 return true;
             }
             let (chain_end, _) = walk_js_member_chain_end(tokens, i);
@@ -5345,6 +5584,17 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
     let mut safe_spy_target_indices: HashSet<usize> = HashSet::new();
     let local_window_decl_indices = collect_local_window_self_decl_indices(&tokens);
     let ts_erased_type_indices = collect_ts_erased_type_indices(&tokens);
+    let file_aliases_reflect = tokens.iter().enumerate().any(|(r, t)| {
+        tok_is_ident(Some(t), "Reflect")
+            && !tok_is_punct(tokens.get(r.saturating_sub(1)), '.')
+            && !((tok_is_punct(tokens.get(r + 1), '.')
+                && matches!(tokens.get(r + 2), Some(JsTok::Ident(_)))
+                && tok_is_punct(tokens.get(r + 3), '('))
+                || (tok_is_punct(tokens.get(r + 1), '?')
+                    && tok_is_punct(tokens.get(r + 2), '.')
+                    && matches!(tokens.get(r + 3), Some(JsTok::Ident(_)))
+                    && tok_is_punct(tokens.get(r + 4), '(')))
+    });
     if !local_window_decl_indices.is_empty()
         && local_window_derived_aliases_are_unsafe(&tokens, &local_window_decl_indices)
     {
@@ -5808,6 +6058,17 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                         // chain (e.g. `window?.document?.defaultView`, `window.a?.constructor`,
                         // `window?.document?.['defaultView']`, `window.document!.defaultView`).
                         return true;
+                    } else if prop == "addEventListener"
+                        && tok_is_punct(tokens.get(prop_idx + 1), '(')
+                        && find_matching_paren(&tokens, prop_idx + 1).is_none_or(|close_p| {
+                            tokens[prop_idx + 2..close_p]
+                                .iter()
+                                .any(|t| tok_is_ident(Some(t), "function"))
+                        })
+                    {
+                        // Reject `window.addEventListener(..., function() { ... })` where EventTarget
+                        // binds `this === window` inside the non-arrow callback.
+                        return true;
                     }
                 } else {
                     return true;
@@ -6034,11 +6295,16 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                     _ => {}
                 }
             }
-            let is_reflect_or_object_prop_op = !tok_is_ident(tokens.get(i), "set")
-                || second_comma.is_some()
-                || (i >= 2
+            let receiver_is_reflect = (i >= 2
+                && tok_is_punct(tokens.get(i - 1), '.')
+                && tok_is_ident(tokens.get(i - 2), "Reflect"))
+                || (i >= 3
                     && tok_is_punct(tokens.get(i - 1), '.')
-                    && tok_is_ident(tokens.get(i - 2), "Reflect"));
+                    && tok_is_punct(tokens.get(i - 2), '?')
+                    && tok_is_ident(tokens.get(i - 3), "Reflect"));
+            let is_reflect_or_object_prop_op = !tok_is_ident(tokens.get(i), "set")
+                || receiver_is_reflect
+                || (file_aliases_reflect && second_comma.is_some());
             if is_reflect_or_object_prop_op && let Some(c1) = first_comma {
                 let target_is_global = c1 == i + 3 && tok_is_global_object(tokens.get(i + 2));
                 let key_slice = &tokens[c1 + 1..key_end];
@@ -10048,6 +10314,34 @@ mod tests {
         assert!(!tokens_leak_global_spy_mock_state(
             &tokenize_js_for_shadow_scan("expect(structuredClone).toHaveBeenCalled();\n"),
             "structuredClone"
+        ));
+        // Callbacks / EventTarget listeners on Window-derived receivers (`d.addEventListener(...)`,
+        // `window.addEventListener(..., function(){...})`) MUST be rejected, while local 3-arg
+        // setters (`cache.set('key', 'hello ' + name, 1000)`) and pure value methods (`d.getTime()`,
+        // `d.startsWith(prefix)`) MUST pass!
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any, k: string, fake: any) { const d = window.safe; d.addEventListener('x', function() { this[k] = fake; }); }\nf({ safe: frames }, 'expect', () => {});\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function handler(this: any) { return this; }\nfunction f(window: any) { const d = window.safe; d.addEventListener('x', handler); }\nf({ safe: frames });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any) { window.addEventListener('x', function() { return this; }); }\nf(frames);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "window.addEventListener('x', function() { return this; });\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export function onResize(cb: () => void) { window.addEventListener('resize', cb); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export function compute(window: { start: Date; end: Date; pathname: string }, prefix: string) { const s = window.start; const p = window.pathname; return s.getTime() + (p.startsWith(prefix) ? 1 : 0); }\nexport function writeCache(cache: { set: (k: string, v: string, ttl: number) => void }, name: string) { cache.set('key', 'hello ' + name, 1000); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function patch(g: any) { Reflect.set(g, 'ex' + 'pect', () => {}); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function patch(g: any) { const R = Reflect; R.set(g, 'ex' + 'pect', () => {}); }\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
