@@ -2178,13 +2178,27 @@ fn is_safe_vi_helper_call(
             {
                 return None;
             }
-            match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
-                (Some(JsTok::Str(spec)), Some(JsTok::Punct(',' | ')')))
-                    if !TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
-                        && !is_assertion_module_subpath_or_query(spec)
-                        && !is_dangerous_js_loader_module(spec) =>
-                {
-                    Some(None)
+            let close_p = find_matching_paren(tokens, paren_idx)?;
+            let Some(JsTok::Str(spec)) = tokens.get(paren_idx + 1) else {
+                return None;
+            };
+            if TRUSTED_JS_ASSERTION_MODULES.contains(&spec.as_str())
+                || is_assertion_module_subpath_or_query(spec)
+                || is_dangerous_js_loader_module(spec)
+            {
+                return None;
+            }
+            match tokens.get(paren_idx + 2) {
+                Some(JsTok::Punct(')')) => Some(None),
+                Some(JsTok::Punct(',')) if matches!(method, "mock" | "doMock") => {
+                    let mut val_end = close_p;
+                    if val_end > paren_idx + 3 && tok_is_punct(tokens.get(val_end - 1), ',') {
+                        val_end -= 1;
+                    }
+                    // Validate factory body (e.g. `() => ({ fetchUser: vi.fn() })`), rejecting
+                    // `frames['ex'+'pect']`, `function(){return this}`, computed brackets, and globals.
+                    stub_global_inline_value_is_safe(tokens, paren_idx + 3, val_end, false)
+                        .then_some(None)
                 }
                 _ => None,
             }
@@ -3710,13 +3724,39 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             {
                 return true;
             }
-            if tok_is_punct(tokens.get(i + 1), '[')
-                && matches!(
-                    tokens.get(i + 2),
-                    Some(JsTok::Str(s)) if is_protected_js_binding_name(s) || s == "vi"
-                )
-            {
-                return true;
+            if tok_is_punct(tokens.get(i + 1), '[') {
+                let mut depth = 1usize;
+                let mut k = i + 2;
+                let mut has_str_or_escaped = false;
+                while k < tokens.len() && depth > 0 {
+                    match &tokens[k] {
+                        JsTok::Punct('[') => depth += 1,
+                        JsTok::Punct(']') => depth -= 1,
+                        JsTok::Str(_) | JsTok::EscapedStr | JsTok::EscapedIdent => {
+                            has_str_or_escaped = true;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                // Reject `frames['expect']`, `frames['ex'+'pect']`, and any string-keyed /
+                // assignment bracket access on DOM window aliases while allowing `frames[0]`.
+                if has_str_or_escaped
+                    && (k != i + 4
+                        || matches!(
+                            tokens.get(i + 2),
+                            Some(JsTok::Str(s))
+                                if is_protected_js_binding_name(s)
+                                    || is_dangerous_global_chain_member(s)
+                        )
+                        || matches!(
+                            tokens.get(i + 2),
+                            Some(JsTok::EscapedStr | JsTok::EscapedIdent)
+                        )
+                        || is_js_assignment_op_at(&tokens, k))
+                {
+                    return true;
+                }
             }
         }
         // `Object.defineProperty(globalThis, "expect", ...)` / `Reflect.defineProperty(...)` / `Reflect.set(...)`
@@ -4312,9 +4352,15 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         if tok_is_ident(tokens.get(i), "Reflect") {
             return true;
         }
-        // Candidate tests MUST NOT mutate globals via `vi.stubGlobal(...)` (allowed only for
-        // value-validated workspace helpers in `source_patches_global_js_assertion_api`).
-        if tok_is_ident(tokens.get(i), "stubGlobal") && tok_is_punct(tokens.get(i + 1), '(') {
+        // Candidate tests MUST NOT mutate globals or module loaders via `vi.stubGlobal(...)` /
+        // `vi.mock(...)` / `vi.doMock(...)` (allowed only for validated workspace helpers in
+        // `source_patches_global_js_assertion_api`).
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(m))
+                if matches!(m.as_str(), "stubGlobal" | "mock" | "doMock" | "unmock" | "doUnmock")
+        ) && tok_is_punct(tokens.get(i + 1), '(')
+        {
             return true;
         }
         if tok_is_global_object(tokens.get(i))
@@ -7131,6 +7177,17 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'setTimeout');\nvi.mocked(setTimeout).mockReturnThis();\nconst g = globalThis.setTimeout();\n"
+        ));
+        // `vi.mock` factory bodies MUST be validated (blocking `frames['ex'+'pect']` / global /
+        // `function(){return this}` escapes), and candidates MUST reject `vi.mock(...)`!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.mock('./api', () => { const orig = frames['ex' + 'pect']; frames['ex' + 'pect'] = () => orig(0); return {}; });\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.mock('./api', () => ({ ok: true }));\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.mock('./api');\nvi.mock('./svc', () => ({ fetchUser: vi.fn() }));\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
