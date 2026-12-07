@@ -1408,11 +1408,39 @@ fn is_safe_vi_helper_call(
         "mocked" => {
             // `vi.mocked(fn[, options])` is a TypeScript identity helper returning its first
             // argument at runtime. Allow ONLY a plain non-global, non-protected identifier or
-            // safe dot-property chain (blocking `vi.mocked(window.document.defaultView)`,
-            // `vi.mocked(globalThis)`, computed brackets, and `[...]` indexing on the return value).
+            // safe dot-property chain, AND enforce a strict positive allowlist on what may follow
+            // `vi.mocked(...)` (ONLY Vitest mock methods `.mock*` / `.getMockName` /
+            // `.getMockImplementation` without brackets, or non-member delimiters `;`/`,`/`)`/`}`).
+            // This blocks `vi.mocked(f).constructor('return this')()` and `vi.mocked(x)['ex'+'pect']`.
             let close_p = find_matching_paren(tokens, paren_idx)?;
-            if tok_is_punct(tokens.get(close_p + 1), '[') {
-                return None;
+            match tokens.get(close_p + 1) {
+                Some(JsTok::Punct('.')) => {
+                    let Some(JsTok::Ident(m)) = tokens.get(close_p + 2) else {
+                        return None;
+                    };
+                    if !(m.starts_with("mock")
+                        || m == "getMockName"
+                        || m == "getMockImplementation")
+                    {
+                        return None;
+                    }
+                    let (after_chain, _) = walk_js_member_chain_end(tokens, close_p + 2);
+                    if tokens[close_p + 2..after_chain].iter().any(|t| {
+                        matches!(t, JsTok::Punct('['))
+                            || matches!(
+                                t,
+                                JsTok::Ident(s)
+                                    if matches!(
+                                        s.as_str(),
+                                        "constructor" | "__proto__" | "valueOf"
+                                    )
+                            )
+                    }) {
+                        return None;
+                    }
+                }
+                None | Some(JsTok::Punct(';' | ',' | ')' | '}')) => {}
+                _ => return None,
             }
             let Some(JsTok::Ident(root)) = tokens.get(paren_idx + 1) else {
                 return None;
@@ -1536,22 +1564,17 @@ fn rhs_has_proven_non_global_provenance(
     {
         return true;
     }
-    // Plain pure-constant object or array literal `{ ... }` / `[ ... ]` (must span the full RHS,
-    // and every nested value MUST itself be a pure primitive/object/array literal — NO value
-    // identifiers, NO member `.`, NO calls `(`, NO spread `...` — so `const window = { x: document.defaultView }`
-    // can never smuggle a global Window reference inside a freshly allocated object literal).
-    if matches!(tokens.get(start), Some(JsTok::Punct('{' | '['))) {
-        let open_ch = match tokens[start] {
-            JsTok::Punct(ch) => ch,
-            _ => unreachable!(),
-        };
-        let close_ch = if open_ch == '{' { '}' } else { ']' };
+    // Plain pure-constant object literal `{ ... }` (must span the full RHS, and every nested
+    // value MUST itself be a pure primitive/object/array literal — NO value identifiers, NO `.`,
+    // NO `(`, NO spread `...`). Array literals `[...]` are intentionally excluded so mutating
+    // methods like `window.push(frames)` cannot smuggle globals into them.
+    if tok_is_punct(tokens.get(start), '{') {
         let mut depth = 1usize;
         let mut j = start + 1;
         while j < end && depth > 0 {
             match tokens[j] {
-                JsTok::Punct(c) if c == open_ch => depth += 1,
-                JsTok::Punct(c) if c == close_ch => depth -= 1,
+                JsTok::Punct('{') => depth += 1,
+                JsTok::Punct('}') => depth -= 1,
                 _ => {}
             }
             j += 1;
@@ -1959,6 +1982,27 @@ fn extract_safe_shadowable_bindings(
 fn collect_local_window_self_decl_indices(tokens: &[JsTok]) -> HashSet<usize> {
     let mut decl_indices: HashSet<usize> = HashSet::new();
     let empty_scopes: [HashSet<String>; 0] = [];
+    // Detect if the file ever mutates or invokes a method on `window` / `self` (`window.x = ...`,
+    // `window.push(...)`, `delete window.x`), so `const window = { ... }` is NEVER exempted when
+    // mutated later (preventing delayed smuggling such as `const window = {}; window.x = frames;`).
+    let mut mutated_names: HashSet<&str> = HashSet::new();
+    for i in 0..tokens.len() {
+        if let Some(JsTok::Ident(name)) = tokens.get(i)
+            && is_shadowable_dom_global_name(name)
+            && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
+            && tok_is_punct(tokens.get(i + 1), '.')
+        {
+            let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
+            let (chain_end, has_member) = walk_js_member_chain_end(tokens, i);
+            if has_member
+                && (is_delete
+                    || is_js_assignment_op_at(tokens, chain_end)
+                    || tok_is_punct(tokens.get(chain_end), '('))
+            {
+                mutated_names.insert(if name == "window" { "window" } else { "self" });
+            }
+        }
+    }
 
     for i in 0..tokens.len() {
         // 1. Single-parameter arrow declaration: `window => ...` or `self => ...`
@@ -2077,8 +2121,10 @@ fn collect_local_window_self_decl_indices(tokens: &[JsTok]) -> HashSet<usize> {
                             &empty_scopes,
                         )
                     {
-                        for (pk, _) in bindings {
-                            decl_indices.insert(pk);
+                        for (pk, name) in bindings {
+                            if !mutated_names.contains(name.as_str()) {
+                                decl_indices.insert(pk);
+                            }
                         }
                     }
                 }
@@ -3479,7 +3525,6 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
     if tokens_forge_error_stack_or_metadata(&tokens, true) {
         return true;
     }
-    let local_window_decl_indices = collect_local_window_self_decl_indices(&tokens);
     let len = tokens.len();
     let mut i = 0usize;
     while i < len {
@@ -3492,7 +3537,6 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         if tok_is_global_object(tokens.get(i))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
             && !is_obj_or_type_property_key(&tokens, i)
-            && !local_window_decl_indices.contains(&i)
         {
             // In candidate files, only allow read-only `globalThis.<plainProp>` (no `[...]`,
             // no assignment/delete, no aliasing `const g = globalThis` or `fn(globalThis)`).
@@ -5934,8 +5978,8 @@ mod tests {
         assert!(!source_patches_global_js_assertion_api(
             "export interface SlotQuery { id: string; window?: DayWindow; }\nexport const href = window?.location?.href;\nif (!window || window === undefined) {}\n"
         ));
-        assert!(!source_shadows_js_assertion_api(
-            "import { test, expect } from 'vitest';\ntest('day window', () => { const window = { start: 9, end: 17 }; expect(window.end).toBe(17); });\n"
+        assert!(!source_patches_global_js_assertion_api(
+            "export const window = { start: 9, end: 17 };\nexport const span = () => window.end - window.start;\n"
         ));
         // 2. Real-world Vitest mocks/stubs/spies/type imports (`vi.stubGlobal('fetch', ...)`, `vi.mocked(...)`,
         //    `vi.mock('./api', ...)`, `vi.spyOn(console, 'error')`, `vi.spyOn(window, 'matchMedia')`, `type Mock`)
@@ -6189,6 +6233,23 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const g = window.document.defaultView;\n"
+        ));
+        // `vi.mocked(f).constructor('return this')()` and delayed mutation `const window = []; window.push(frames);`
+        // or `const window = {}; window.x = frames;` MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = [];\nwindow.push(frames);\nconst g = window.pop();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const window = [];\nwindow.push(frames);\nconst g = window.pop();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = {};\nwindow.x = frames;\nconst g = window.x;\n"
         ));
         // Legitimate local `const top` or `this.method(window.start)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
