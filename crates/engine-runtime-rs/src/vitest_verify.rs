@@ -2472,6 +2472,7 @@ fn stub_global_name_is_not_aliased_or_read_in_tokens(
     tokens: &[JsTok],
     stub_name: &str,
     is_candidate: bool,
+    in_stubbing_file: bool,
 ) -> bool {
     for (idx, t) in tokens.iter().enumerate() {
         if let JsTok::Ident(s) = t {
@@ -2489,16 +2490,22 @@ fn stub_global_name_is_not_aliased_or_read_in_tokens(
                 // For bare references to `<stub_name>` (not `obj.<stub_name>` and not `{ <stub_name>: ... }`),
                 // allow ONLY `typeof <stub_name>`, direct call `<stub_name>(...)`, or direct safe method
                 // call `<stub_name>.prop(...)` without dangerous continuations or unsafe mock mutations.
+                // Inside the file that calls `vi.stubGlobal`, additionally require any call on `<stub_name>`
+                // to be an unescaped standalone statement (blocking `const box = safeText.split('')`).
                 if !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
                     && !is_obj_or_type_property_key(tokens, idx)
                 {
                     let is_typeof = idx > 0 && tok_is_ident(tokens.get(idx - 1), "typeof");
                     let is_direct_call = tok_is_punct(tokens.get(idx + 1), '(')
+                        && (!in_stubbing_file
+                            || vi_call_result_is_unescaped_statement(tokens, idx, idx + 1))
                         && find_matching_paren(tokens, idx + 1).is_some_and(|close_p| {
                             !global_chain_has_dangerous_continuation(tokens, close_p)
                         });
                     let is_direct_method_call = tok_is_punct(tokens.get(idx + 1), '.')
                         && matches!(tokens.get(idx + 3), Some(JsTok::Punct('(')))
+                        && (!in_stubbing_file
+                            || vi_call_result_is_unescaped_statement(tokens, idx, idx + 3))
                         && matches!(
                             tokens.get(idx + 2),
                             Some(JsTok::Ident(prop))
@@ -2554,7 +2561,7 @@ fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name
     {
         return false;
     }
-    stub_global_name_is_not_aliased_or_read_in_tokens(tokens, stub_name, false)
+    stub_global_name_is_not_aliased_or_read_in_tokens(tokens, stub_name, false, true)
 }
 
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
@@ -4010,6 +4017,24 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                         pk += 1;
                     }
                 }
+            }
+        }
+        // Reject obfuscated bracket escapes across workspace helpers:
+        // - `obj['constructor']`, `obj['__proto__']`, `obj['prototype']` (prototype/Function recovery),
+        // - `obj['ex' + 'pect']`, `obj['constr' + 'uctor']`, `obj['stub' + 'Global']` (split-string keys).
+        if tok_is_punct(tokens.get(i), '[') {
+            if matches!(
+                tokens.get(i + 1),
+                Some(JsTok::Str(s)) if matches!(s.as_str(), "constructor" | "__proto__" | "prototype")
+            ) && tok_is_punct(tokens.get(i + 2), ']')
+            {
+                return true;
+            }
+            if matches!(tokens.get(i + 1), Some(JsTok::Str(_)))
+                && tok_is_punct(tokens.get(i + 2), '+')
+                && matches!(tokens.get(i + 3), Some(JsTok::Str(_)))
+            {
+                return true;
             }
         }
         // Reject dangerous Vitest `vi` mutations (`vi.stubGlobal('assert', ...)`, `vi.mock('chai', ...)`,
@@ -5703,10 +5728,9 @@ fn workspace_shadows_js_assertion_api(
                 .any(|n| cand_src.contains(n.as_str()))
             {
                 let toks = tokenize_js_for_shadow_scan(cand_src);
-                if all_stubbed_globals
-                    .iter()
-                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, true))
-                {
+                if all_stubbed_globals.iter().any(|n| {
+                    !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, true, false)
+                }) {
                     return true;
                 }
             }
@@ -5720,10 +5744,9 @@ fn workspace_shadows_js_assertion_api(
                 .any(|n| text.contains(n.as_str()))
             {
                 let toks = tokenize_js_for_shadow_scan(&text);
-                if all_stubbed_globals
-                    .iter()
-                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, false))
-                {
+                if all_stubbed_globals.iter().any(|n| {
+                    !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, false, false)
+                }) {
                     return true;
                 }
             }
@@ -7837,6 +7860,14 @@ mod tests {
             &cross_mut_cands
         ));
         let _ = std::fs::remove_dir_all(&stub_ws);
+        // Capturing results of stubbed-global methods (`vi.stubGlobal('safeText','x'); const box = safeText.split('')`)
+        // and obfuscated bracket escapes (`['constructor']`, `['ex'+'pect']`) MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nvi.stubGlobal('safeText', 'x');\nconst box = safeText.split('');\nconst g = box['filter']['constructor']('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = ([] as any)['filter']['constructor']('return this')();\n"
+        ));
         // Evaluative IIFEs inside `vi.stubEnv`, `vi.mocked` options, and `vi.spyOn` 3rd arg
         // MUST all be rejected!
         assert!(source_patches_global_js_assertion_api(

@@ -2154,6 +2154,12 @@ struct PreRunCargoWorkspaceFacts {
     pre_existing_rs_rel_paths: HashSet<String>,
     manifests: HashMap<String, ParsedCargoManifestInfo>,
     crate_name_owners: HashMap<String, HashSet<String>>,
+    /// Per-workspace-manifest set of linkable crate names (`lib`/`rlib`/`dylib`/`cdylib`/
+    /// `staticlib`/`proc-macro`) exposed by OTHER packages transitively reachable from that
+    /// manifest in Cargo's resolved dependency graph (`cargo metadata` `resolve.nodes`).
+    /// When populated for a manifest, collision checks are scoped to crates that can actually
+    /// be linked into that package instead of unrelated sibling workspace members.
+    reachable_dep_linkable_crates: HashMap<String, HashSet<String>>,
     cargo_lock_max_counts: HashMap<String, usize>,
     has_external_path_dep: bool,
     has_non_local_dep: bool,
@@ -2251,6 +2257,8 @@ fn apply_cargo_metadata_json(
     // so a sibling package whose `[lib] name` overrides its package name (e.g. package `util`
     // with `[lib] name = "other_util"`) does NOT falsely collide with `a/tests/util.rs`.
     let mut resolved_linkable_owners: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut pkg_id_to_linkable: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut ws_manifest_to_pkg_id: HashMap<String, String> = HashMap::new();
     for pkg in packages {
         let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
             return false;
@@ -2267,6 +2275,9 @@ fn apply_cargo_metadata_json(
             .map(|rel| normalize_ws_rel_key(&rel.to_string_lossy()))
             .unwrap_or_else(|_| format!("external:{pkg_id}"));
         let is_workspace_manifest = facts.manifests.contains_key(&owner_key);
+        if is_workspace_manifest {
+            ws_manifest_to_pkg_id.insert(owner_key.clone(), pkg_id.to_string());
+        }
         let Some(targets) = pkg.get("targets").and_then(Value::as_array) else {
             return false;
         };
@@ -2295,6 +2306,10 @@ fn apply_cargo_metadata_json(
                     .entry(norm.clone())
                     .or_default()
                     .insert(owner_key.clone());
+                pkg_id_to_linkable
+                    .entry(pkg_id.to_string())
+                    .or_default()
+                    .insert(norm.clone());
                 if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
                     m.declared_crates.insert(norm.clone());
                     m.linkable_crates.insert(norm);
@@ -2319,6 +2334,49 @@ fn apply_cargo_metadata_json(
         }
     }
     facts.crate_name_owners = resolved_linkable_owners;
+    if let Some(nodes) = json
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+    {
+        let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
+        for node in nodes {
+            let Some(id) = node.get("id").and_then(Value::as_str) else {
+                return false;
+            };
+            let deps: Vec<&str> = node
+                .get("dependencies")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            adj.insert(id, deps);
+        }
+        let mut reachable_map: HashMap<String, HashSet<String>> = HashMap::new();
+        for (manifest_rel, root_pkg_id) in &ws_manifest_to_pkg_id {
+            if !adj.contains_key(root_pkg_id.as_str()) {
+                continue;
+            }
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+            visited.insert(root_pkg_id.as_str());
+            queue.push_back(root_pkg_id.as_str());
+            let mut dep_crates: HashSet<String> = HashSet::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(neighbors) = adj.get(cur) {
+                    for &dep_id in neighbors {
+                        if visited.insert(dep_id) {
+                            if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
+                                dep_crates.extend(crates.iter().cloned());
+                            }
+                            queue.push_back(dep_id);
+                        }
+                    }
+                }
+            }
+            reachable_map.insert(manifest_rel.clone(), dep_crates);
+        }
+        facts.reachable_dep_linkable_crates = reachable_map;
+    }
     true
 }
 
@@ -2589,8 +2647,16 @@ fn backtrace_file_matches_panic_file(
         if !expected_crates.contains(sym_crate) {
             return false;
         }
-        // Reject non-unique crate identities: no OTHER manifest in the workspace may declare `sym_crate`.
-        if let Some(owners) = facts.crate_name_owners.get(sym_crate)
+        // Reject non-unique crate identities:
+        // When `cargo metadata` resolved the package's transitive dependency graph (`resolve.nodes`),
+        // only reject when a reachable dependency package exposes a linkable crate named `sym_crate`
+        // (an unrelated sibling workspace member that is not in this package's dependency closure
+        // cannot be linked into this test binary). Otherwise fall back to checking all workspace manifests.
+        if let Some(reachable_deps) = facts.reachable_dep_linkable_crates.get(&manifest_rel) {
+            if reachable_deps.contains(sym_crate) {
+                return false;
+            }
+        } else if let Some(owners) = facts.crate_name_owners.get(sym_crate)
             && owners.iter().any(|owner| owner != &manifest_rel)
         {
             return false;
@@ -5195,5 +5261,133 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             replayed.valid,
             "v6 cargo-test manifest must replay cleanly: {replayed:?}"
         );
+    }
+
+    #[test]
+    fn unrelated_sibling_workspace_lib_does_not_block_integration_test_relative_frame() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-cargo-sibling-unreachable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a").join("tests")).unwrap();
+        std::fs::create_dir_all(dir.join("util").join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"util\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a").join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("a").join("tests").join("util.rs"),
+            "#[test]\nfn checks_a() { assert_eq!(1, 2); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("util").join("Cargo.toml"),
+            "[package]\nname = \"util\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("util").join("src").join("lib.rs"),
+            "pub fn h() {}\n",
+        )
+        .unwrap();
+
+        // Case 1: `util` is an unrelated sibling member (NOT in `a`'s resolve.nodes).
+        let mut facts = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_unrelated = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+a", "dependencies": [] },
+                    { "id": "path+util", "dependencies": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(&mut facts, &dir, &meta_unrelated));
+        facts.metadata_verified = true;
+        facts.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts),
+            ),
+            "unrelated sibling workspace member `util` must NOT block `a/tests/util.rs`"
+        );
+
+        // Case 2: `a` DOES depend on sibling `util` (reachable in `resolve.nodes`) -> MUST still reject.
+        let mut facts_dep = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_reachable = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    { "id": "path+a", "dependencies": ["path+util"] },
+                    { "id": "path+util", "dependencies": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_dep,
+            &dir,
+            &meta_reachable
+        ));
+        facts_dep.metadata_verified = true;
+        facts_dep.require_metadata = true;
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_dep),
+            ),
+            "reachable dependency `util` MUST still block ambiguous relative frame for `a/tests/util.rs`"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
