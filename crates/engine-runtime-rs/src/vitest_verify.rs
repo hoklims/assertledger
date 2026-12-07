@@ -1572,10 +1572,37 @@ fn global_chain_has_dangerous_continuation_inner(
                     cur = close + 1;
                     continue;
                 }
+                Some(JsTok::Punct('[')) => {
+                    if let Some(JsTok::Str(s)) = tokens.get(cur + 3)
+                        && tok_is_punct(tokens.get(cur + 4), ']')
+                        && !is_protected_js_binding_name(s)
+                        && !is_dangerous(s, cur + 3)
+                        && !matches!(s.as_str(), "document" | "mock")
+                        && !is_js_assignment_op_at(tokens, cur + 5)
+                    {
+                        last_prop = Some(s.as_str());
+                        cur += 5;
+                        continue;
+                    }
+                    return true;
+                }
                 _ => return true,
             }
         }
         if tok_is_punct(tokens.get(cur), '[') {
+            // Allow read-only plain string-literal property reads (e.g. `window.location['pathname']`)
+            // while continuing to validate every subsequent chained access for dangerous properties.
+            if let Some(JsTok::Str(s)) = tokens.get(cur + 1)
+                && tok_is_punct(tokens.get(cur + 2), ']')
+                && !is_protected_js_binding_name(s)
+                && !is_dangerous(s, cur + 1)
+                && !matches!(s.as_str(), "document" | "mock")
+                && !is_js_assignment_op_at(tokens, cur + 3)
+            {
+                last_prop = Some(s.as_str());
+                cur += 3;
+                continue;
+            }
             // Allow harmless numeric indexing (e.g. `window.location.pathname.split('/')[0]`)
             // ONLY directly after pure string/array methods that cannot return a DOM Window/Element,
             // while still continuing to validate any chained property after `]`.
@@ -8903,6 +8930,14 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "export const span = (window: DayWindow) => { const s = window.start; const e = window.end; return Math.max(0, e - s); };\n"
+        ));
+        // Safe literal-property reads in global-rooted chains MUST pass while dangerous
+        // continuations off them remain rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "export const path = window.location['pathname'];\nexport const optPath = window?.location?.['pathname'];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.location['pathname']['constructor']['constructor']('return this')();\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
