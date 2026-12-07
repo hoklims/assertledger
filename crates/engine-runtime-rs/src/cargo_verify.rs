@@ -1542,13 +1542,72 @@ fn is_rust_panic_runtime_frame(sym: &str) -> bool {
         || sym.contains("__rust_begin_short_backtrace")
 }
 
-/// Verifies that backtrace frame location `at_file` resolves to the exact canonical candidate
-/// file `cand_path` (repository-root-relative, e.g. `core/src/__assertledger_inline_cand_avatar.rs`).
-/// Locking backtrace provenance to `cand_path` ensures a panic from a workspace-root dependency
-/// (`<ws>/src/lib.rs`) can NEVER be falsely credited to a child candidate (`core/src/lib.rs`).
+/// Extracts the leading Rust crate identifier from a backtrace frame symbol
+/// (e.g. `avatar_core::avatar::check::h123` -> `Some("avatar_core")`,
+/// `<my_crate::Foo as Trait>::bar` -> `Some("my_crate")`).
+fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
+    let s = sym.trim().trim_start_matches('<');
+    let (crate_seg, _) = s.split_once("::")?;
+    let crate_seg = crate_seg.trim();
+    if crate_seg.is_empty() {
+        None
+    } else {
+        Some(crate_seg)
+    }
+}
+
+/// Collects valid Rust crate/target identifiers (with `-` normalized to `_`) declared by
+/// `manifest_path` (`[package] name`, `[lib] name`, `[[bin]] name`, `[[test]] name`) plus the
+/// file-derived integration/bin target stem for `cand_path` when applicable.
+fn candidate_manifest_crate_names(manifest_path: &Path, cand_path: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string(manifest_path) {
+        let mut section = String::new();
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line.to_string();
+                continue;
+            }
+            if matches!(
+                section.as_str(),
+                "[package]" | "[lib]" | "[[bin]]" | "[[test]]"
+            ) && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "name"
+            {
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    names.insert(val.replace('-', "_"));
+                }
+            }
+        }
+    }
+    if let Some((CargoTargetKind::Integration(stem) | CargoTargetKind::Bin(stem), _)) =
+        target_and_file_module_prefix(cand_path)
+    {
+        names.insert(stem.replace('-', "_"));
+    }
+    names
+}
+
+/// Verifies that backtrace frame location `at_file` (with frame symbol `sym`) resolves to the exact
+/// canonical candidate file `cand_path` (repository-root-relative, e.g.
+/// `core/src/__assertledger_inline_cand_avatar.rs`).
+///
+/// Exact repository-relative and workspace-absolute matches are unambiguous. Any manifest-relative
+/// or package-relative fallback (`./src/...` stripped from `core/src/...`) additionally requires:
+/// 1. No colliding file at `<workspace>/<relative_path>` (rejecting root-vs-child path ambiguity
+///    under `--remap-path-prefix=<workspace>=.`), and
+/// 2. The backtrace frame's leading crate symbol matches a crate/target declared by the candidate's
+///    own `Cargo.toml` (preventing a dependency frame such as `root::fail` or `dep::fail` from
+///    ever being credited to the candidate package).
 fn backtrace_file_matches_panic_file(
     at_file: &str,
     cand_path: &str,
+    sym: Option<&str>,
     workspace: Option<&Path>,
     manifest_dir: Option<&str>,
 ) -> bool {
@@ -1566,18 +1625,6 @@ fn backtrace_file_matches_panic_file(
     if at_norm == cand_norm {
         return true;
     }
-    if let Some(d_raw) = manifest_dir {
-        let d_clean = d_raw.replace('\\', "/");
-        let d_clean = d_clean.trim_matches('/');
-        if !d_clean.is_empty() {
-            let d_prefix = format!("{}/", norm(d_clean));
-            if let Some(manifest_rel_cand) = cand_norm.strip_prefix(&d_prefix)
-                && at_norm == manifest_rel_cand
-            {
-                return true;
-            }
-        }
-    }
     if let Some(ws) = workspace {
         let ws_str = ws.to_string_lossy().replace('\\', "/");
         let ws_trimmed = ws_str.trim_end_matches('/');
@@ -1590,6 +1637,56 @@ fn backtrace_file_matches_panic_file(
         if at_norm == expected_abs {
             return true;
         }
+    }
+
+    let relative_match_is_unambiguous = |manifest_path: &Path, pkg_rel_raw: &str| -> bool {
+        if let Some(ws) = workspace {
+            // Reject ambiguous relative paths when `<workspace>/<pkg_rel_raw>` ALSO exists on disk
+            // (e.g. both `<ws>/src/lib.rs` and `<ws>/core/src/lib.rs` exist under `--remap-path-prefix`).
+            if std::fs::symlink_metadata(ws.join(pkg_rel_raw)).is_ok() {
+                return false;
+            }
+        }
+        if let Some(sym_str) = sym {
+            let expected_crates = candidate_manifest_crate_names(manifest_path, cand_path);
+            if !expected_crates.is_empty() {
+                let Some(sym_crate) = extract_backtrace_symbol_crate(sym_str) else {
+                    return false;
+                };
+                if !expected_crates.contains(sym_crate) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    if let Some(d_raw) = manifest_dir
+        && let Some(ws) = workspace
+    {
+        let d_clean = d_raw.replace('\\', "/");
+        let d_clean = d_clean.trim_matches('/');
+        if !d_clean.is_empty() {
+            let d_prefix = format!("{}/", norm(d_clean));
+            let cand_rel_norm = cand_path.replace('\\', "/");
+            let cand_rel_norm = cand_rel_norm.trim_start_matches("./");
+            if let Some(manifest_rel_cand) = cand_norm.strip_prefix(&d_prefix)
+                && at_norm == manifest_rel_cand
+            {
+                let raw_rel = cand_rel_norm
+                    .get(d_prefix.len()..)
+                    .unwrap_or(manifest_rel_cand);
+                let manifest_path = ws.join(d_clean).join("Cargo.toml");
+                if std::fs::symlink_metadata(&manifest_path)
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    && relative_match_is_unambiguous(&manifest_path, raw_rel)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(ws) = workspace {
         // In Cargo workspaces, canonical candidate paths are workspace-relative (e.g. `z/src/lib.rs`)
         // while backtrace frames often report paths relative to the executing package root
         // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
@@ -1607,8 +1704,11 @@ fn backtrace_file_matches_panic_file(
                 .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
             {
                 if let Ok(pkg_rel) = full_cand.strip_prefix(dir) {
-                    let pkg_rel_norm = norm(&pkg_rel.to_string_lossy());
-                    if at_norm == pkg_rel_norm {
+                    let pkg_rel_str = pkg_rel.to_string_lossy().replace('\\', "/");
+                    let pkg_rel_norm = norm(&pkg_rel_str);
+                    if at_norm == pkg_rel_norm
+                        && relative_match_is_unambiguous(&manifest, &pkg_rel_str)
+                    {
                         return true;
                     }
                 }
@@ -1684,7 +1784,13 @@ fn verify_rust_panic_backtrace(
             return false;
         };
         return at_line == line_num
-            && backtrace_file_matches_panic_file(at_file, panic_file, workspace, manifest_dir);
+            && backtrace_file_matches_panic_file(
+                at_file,
+                panic_file,
+                Some(sym),
+                workspace,
+                manifest_dir,
+            );
     }
     false
 }
@@ -2913,14 +3019,24 @@ mod nested {
         assert!(backtrace_file_matches_panic_file(
             "./src/lib.rs",
             "z/src/lib.rs",
+            Some("z::smoke"),
             Some(&cargo_ws),
             None,
         ));
         assert!(!backtrace_file_matches_panic_file(
             "./src/other.rs",
             "z/src/lib.rs",
+            Some("z::smoke"),
             Some(&cargo_ws),
             None,
+        ));
+        // A different crate symbol (`root::fail`) MUST NOT match `z/src/lib.rs` via relative fallback!
+        assert!(!backtrace_file_matches_panic_file(
+            "./src/lib.rs",
+            "z/src/lib.rs",
+            Some("root::fail"),
+            Some(&cargo_ws),
+            Some("z"),
         ));
         // `--manifest-path core/Cargo.toml` subdirectory attribution: libtest reports `src\...`
         // relative to `core/` while candidate path is `core/src/...` and Windows backtraces emit
@@ -2996,6 +3112,36 @@ mod nested {
                 "thread 'x' panicked at src/lib.rs:2:10:\nassertion failed: false\nstack backtrace:\n   0: core::panicking::panic\n   1: root::fail\n             at {root_lib_abs}:2\n"
             ),
             &child_lib_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Even under `--remap-path-prefix=<workspace>=.` where a root dependency frame reports
+        // `./src/lib.rs:2`, mismatched crate symbol (`root::fail`) and/or colliding `<ws>/src/lib.rs`
+        // MUST reject crediting it to child candidate `core/src/lib.rs`!
+        std::fs::create_dir_all(cargo_ws.join("core/src")).expect("create core/src");
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("write core/Cargo.toml");
+        std::fs::create_dir_all(cargo_ws.join("src")).expect("create root src");
+        std::fs::write(cargo_ws.join("src/lib.rs"), "pub fn fail() {}\n").expect("write root lib");
+        assert!(!is_rust_assertion_failure_block(
+            "x",
+            "thread 'x' panicked at src/lib.rs:2:10:\nassertion failed: false\nstack backtrace:\n   0: core::panicking::panic\n   1: root::fail\n             at ./src/lib.rs:2\n",
+            &child_lib_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Non-ambiguous child candidate (`core/src/__assertledger_inline_cand_avatar.rs`) with
+        // matching `avatar_core::` symbol and remapped `./src/__assertledger_inline_cand_avatar.rs`
+        // frame MUST still be attributed cleanly!
+        assert!(is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
             false,
             Some(&cargo_ws),
             Some("core"),
