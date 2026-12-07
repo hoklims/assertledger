@@ -2648,22 +2648,25 @@ fn backtrace_file_matches_panic_file(
             return false;
         }
         // Reject non-unique crate identities:
-        // When `cargo metadata` resolved the package's transitive dependency graph (`resolve.nodes`),
-        // only reject when a reachable dependency package exposes a linkable crate named `sym_crate`
-        // (an unrelated sibling workspace member that is not in this package's dependency closure
-        // cannot be linked into this test binary). Otherwise fall back to checking all workspace manifests.
+        // When `cargo metadata` resolved the package's transitive dependency graph (`resolve.nodes`)
+        // under the active target platform and feature flags, only reject when a reachable dependency
+        // package exposes a linkable crate named `sym_crate` (neither unrelated sibling workspace
+        // members nor disabled optional dependencies can be linked into this test binary).
+        // Otherwise fall back conservatively to all workspace manifests and raw Cargo.toml declarations.
         if let Some(reachable_deps) = facts.reachable_dep_linkable_crates.get(&manifest_rel) {
             if reachable_deps.contains(sym_crate) {
                 return false;
             }
-        } else if let Some(owners) = facts.crate_name_owners.get(sym_crate)
-            && owners.iter().any(|owner| owner != &manifest_rel)
-        {
-            return false;
-        }
-        // Reject when the candidate's own manifest declares a dependency (or renamed `package`) matching `sym_crate`.
-        if manifest_info.dependency_crates.contains(sym_crate) {
-            return false;
+        } else {
+            if let Some(owners) = facts.crate_name_owners.get(sym_crate)
+                && owners.iter().any(|owner| owner != &manifest_rel)
+            {
+                return false;
+            }
+            // Reject when the candidate's own manifest declares a dependency (or renamed `package`) matching `sym_crate`.
+            if manifest_info.dependency_crates.contains(sym_crate) {
+                return false;
+            }
         }
         // When `cargo metadata` has verified the complete set of resolved linkable rustc targets,
         // `crate_name_owners` above is authoritative (handling `[lib] name` overrides cleanly).
@@ -5386,6 +5389,33 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_dep),
             ),
             "reachable dependency `util` MUST still block ambiguous relative frame for `a/tests/util.rs`"
+        );
+
+        // Case 3: `a/Cargo.toml` declares an inactive optional dependency `util = { path = "../util", optional = true }`,
+        // yet Cargo metadata's resolved node has `dependencies: []` (feature not enabled) -> MUST pass!
+        std::fs::write(
+            dir.join("a").join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nutil = { path = \"../util\", optional = true }\n",
+        )
+        .unwrap();
+        let mut facts_opt_disabled = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(apply_cargo_metadata_json(
+            &mut facts_opt_disabled,
+            &dir,
+            &meta_unrelated
+        ));
+        facts_opt_disabled.metadata_verified = true;
+        facts_opt_disabled.require_metadata = true;
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_opt_disabled),
+            ),
+            "disabled optional dependency `util` must NOT block `a/tests/util.rs` when metadata shows it is unreachable"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
