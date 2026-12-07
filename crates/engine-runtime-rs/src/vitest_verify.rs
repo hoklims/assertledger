@@ -2151,11 +2151,12 @@ fn is_safe_vi_helper_call(
     if !tok_is_punct(tokens.get(paren_idx), '(') {
         return None;
     }
+    // Always require a proven direct `vi.` receiver so chained calls like
+    // `const v = vi.clearAllMocks().stubGlobal('fetch', () => {})` never skip containment checks.
+    let root_idx = vi_root_idx?;
     match method {
         "stubGlobal" => {
-            if let Some(root_idx) = vi_root_idx
-                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
-            {
+            if !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx) {
                 return None;
             }
             let close_p = find_matching_paren(tokens, paren_idx)?;
@@ -2173,9 +2174,7 @@ fn is_safe_vi_helper_call(
             }
         }
         "mock" | "doMock" | "unmock" | "doUnmock" => {
-            if let Some(root_idx) = vi_root_idx
-                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
-            {
+            if !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx) {
                 return None;
             }
             let close_p = find_matching_paren(tokens, paren_idx)?;
@@ -2243,12 +2242,10 @@ fn is_safe_vi_helper_call(
             if !(cur == close_p || tok_is_punct(tokens.get(cur), ',')) {
                 return None;
             }
-            let expect_root_idx = vi_root_idx.and_then(|r| {
-                (r >= 2
-                    && tok_is_ident(tokens.get(r - 2), "expect")
-                    && tok_is_punct(tokens.get(r - 1), '('))
-                .then_some(r - 2)
-            });
+            let expect_root_idx = (root_idx >= 2
+                && tok_is_ident(tokens.get(root_idx - 2), "expect")
+                && tok_is_punct(tokens.get(root_idx - 1), '('))
+            .then_some(root_idx - 2);
             match tokens.get(close_p + 1) {
                 Some(JsTok::Punct('.')) => {
                     let Some(JsTok::Ident(m)) = tokens.get(close_p + 2) else {
@@ -2278,7 +2275,6 @@ fn is_safe_vi_helper_call(
                             .map(|_| None)
                     } else if tok_is_punct(tokens.get(close_p + 3), '(')
                         && vi_mock_config_method_is_safe(tokens, m, close_p + 3)
-                        && let Some(root_idx) = vi_root_idx
                         && vi_call_result_is_unescaped_statement(tokens, root_idx, close_p + 3)
                     {
                         Some(None)
@@ -2295,9 +2291,7 @@ fn is_safe_vi_helper_call(
             }
         }
         "stubEnv" => {
-            if let Some(root_idx) = vi_root_idx
-                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
-            {
+            if !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx) {
                 return None;
             }
             match (tokens.get(paren_idx + 1), tokens.get(paren_idx + 2)) {
@@ -2306,9 +2300,7 @@ fn is_safe_vi_helper_call(
             }
         }
         "unstubAllGlobals" | "unstubAllEnvs" => {
-            if let Some(root_idx) = vi_root_idx
-                && !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx)
-            {
+            if !vi_call_result_is_unescaped_statement(tokens, root_idx, paren_idx) {
                 return None;
             }
             tok_is_punct(tokens.get(paren_idx + 1), ')').then_some(None)
@@ -2340,7 +2332,6 @@ fn is_safe_vi_helper_call(
                 (Some(JsTok::Str(prop)), Some(JsTok::Punct(',' | ')')))
                     if !is_protected_js_global_stub_target(prop) =>
                 {
-                    let root_idx = vi_root_idx?;
                     let close_p = find_matching_paren(tokens, paren_idx)?;
                     let is_global_target =
                         !has_member && tok_is_global_object(tokens.get(target_idx));
@@ -7188,6 +7179,14 @@ mod tests {
         ));
         assert!(!source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nvi.mock('./api');\nvi.mock('./svc', () => ({ fetchUser: vi.fn() }));\n"
+        ));
+        // Chained calls without a direct `vi.` receiver (`const v = vi.clearAllMocks().stubGlobal(...)`)
+        // MUST fail closed so returned `Vitest` aliases cannot escape!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi, expect } from 'vitest';\nconst v = vi.clearAllMocks().stubGlobal('fetch', () => {});\nv['stub' + 'Global']('ex' + 'pect', () => expect(0));\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = vi.resetAllMocks().mock('./api');\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
