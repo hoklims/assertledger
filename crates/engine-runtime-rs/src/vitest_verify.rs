@@ -1407,41 +1407,13 @@ fn is_safe_vi_helper_call(
         }
         "mocked" => {
             // `vi.mocked(fn[, options])` is a TypeScript identity helper returning its first
-            // argument at runtime. Allow ONLY a plain non-global, non-protected identifier or
-            // safe dot-property chain, AND enforce a strict positive allowlist on what may follow
-            // `vi.mocked(...)` (ONLY Vitest mock methods `.mock*` / `.getMockName` /
-            // `.getMockImplementation` without brackets, or non-member delimiters `;`/`,`/`)`/`}`).
-            // This blocks `vi.mocked(f).constructor('return this')()` and `vi.mocked(x)['ex'+'pect']`.
+            // argument at runtime. Allow ONLY:
+            //   1. Standalone statement `vi.mocked(fn).mock*(...);` (return value unescaped & unchained),
+            //   2. Read-only mock inspection `vi.mocked(fn).mock.<calls|results|instances|lastCall>`,
+            //   3. Direct assertion subject `expect(vi.mocked(fn))`.
+            // All other uses (`const g = vi.mocked(f)`, `vi.mocked(f).constructor(...)`,
+            // `vi.mocked(f).mockReturnThis().constructor(...)`, `vi.mocked(x)['ex'+'pect']`) fail closed.
             let close_p = find_matching_paren(tokens, paren_idx)?;
-            match tokens.get(close_p + 1) {
-                Some(JsTok::Punct('.')) => {
-                    let Some(JsTok::Ident(m)) = tokens.get(close_p + 2) else {
-                        return None;
-                    };
-                    if !(m.starts_with("mock")
-                        || m == "getMockName"
-                        || m == "getMockImplementation")
-                    {
-                        return None;
-                    }
-                    let (after_chain, _) = walk_js_member_chain_end(tokens, close_p + 2);
-                    if tokens[close_p + 2..after_chain].iter().any(|t| {
-                        matches!(t, JsTok::Punct('['))
-                            || matches!(
-                                t,
-                                JsTok::Ident(s)
-                                    if matches!(
-                                        s.as_str(),
-                                        "constructor" | "__proto__" | "valueOf"
-                                    )
-                            )
-                    }) {
-                        return None;
-                    }
-                }
-                None | Some(JsTok::Punct(';' | ',' | ')' | '}')) => {}
-                _ => return None,
-            }
             let Some(JsTok::Ident(root)) = tokens.get(paren_idx + 1) else {
                 return None;
             };
@@ -1470,10 +1442,47 @@ fn is_safe_vi_helper_call(
                 }
                 cur += 2;
             }
-            if cur == close_p || tok_is_punct(tokens.get(cur), ',') {
-                Some(None)
-            } else {
-                None
+            if !(cur == close_p || tok_is_punct(tokens.get(cur), ',')) {
+                return None;
+            }
+            match tokens.get(close_p + 1) {
+                Some(JsTok::Punct('.')) => {
+                    let Some(JsTok::Ident(m)) = tokens.get(close_p + 2) else {
+                        return None;
+                    };
+                    if m == "mock"
+                        && tok_is_punct(tokens.get(close_p + 3), '.')
+                        && matches!(
+                            tokens.get(close_p + 4),
+                            Some(JsTok::Ident(p))
+                                if matches!(p.as_str(), "calls" | "results" | "instances" | "lastCall")
+                        )
+                        && !tok_is_punct(tokens.get(close_p + 5), '[')
+                        && !tok_is_punct(tokens.get(close_p + 5), '(')
+                    {
+                        Some(None)
+                    } else if (m.starts_with("mock")
+                        || m == "getMockName"
+                        || m == "getMockImplementation")
+                        && tok_is_punct(tokens.get(close_p + 3), '(')
+                        && let Some(root_idx) = vi_root_idx
+                        && vi_call_result_is_unescaped_statement(tokens, root_idx, close_p + 3)
+                    {
+                        Some(None)
+                    } else {
+                        None
+                    }
+                }
+                Some(JsTok::Punct(')')) => {
+                    // Allow `expect(vi.mocked(fn))` where the return value is consumed directly by `expect`.
+                    let in_expect_call = vi_root_idx.is_some_and(|r| {
+                        r >= 2
+                            && tok_is_ident(tokens.get(r - 2), "expect")
+                            && tok_is_punct(tokens.get(r - 1), '(')
+                    });
+                    in_expect_call.then_some(None)
+                }
+                _ => None,
             }
         }
         "stubEnv" => {
@@ -1564,30 +1573,15 @@ fn rhs_has_proven_non_global_provenance(
     {
         return true;
     }
-    // Plain pure-constant object literal `{ ... }` (must span the full RHS, and every nested
-    // value MUST itself be a pure primitive/object/array literal — NO value identifiers, NO `.`,
-    // NO `(`, NO spread `...`). Array literals `[...]` are intentionally excluded so mutating
-    // methods like `window.push(frames)` cannot smuggle globals into them.
-    if tok_is_punct(tokens.get(start), '{') {
-        let mut depth = 1usize;
-        let mut j = start + 1;
-        while j < end && depth > 0 {
-            match tokens[j] {
-                JsTok::Punct('{') => depth += 1,
-                JsTok::Punct('}') => depth -= 1,
-                _ => {}
-            }
-            j += 1;
-        }
-        if depth != 0 || j != end {
-            return false;
-        }
+    // Plain flat primitive-only object literal `{ start: 9, end: 17 }` (NO nested objects `{`,
+    // NO nested arrays `[`, NO value identifiers, NO `.`, NO `(`, NO spread `...`). Because every
+    // property is an immutable primitive, nested container mutations like `window.x?.push(frames)`
+    // are structurally impossible.
+    if tok_is_punct(tokens.get(start), '{') && tok_is_punct(tokens.get(end - 1), '}') {
         for k in (start + 1)..(end - 1) {
             match &tokens[k] {
-                JsTok::Num
-                | JsTok::Str(_)
-                | JsTok::Regex
-                | JsTok::Punct('{' | '}' | '[' | ']' | ':' | ',' | '+' | '-') => {}
+                JsTok::Num | JsTok::Str(_) | JsTok::Regex | JsTok::Punct(':' | ',' | '+' | '-') => {
+                }
                 JsTok::Ident(s)
                     if matches!(s.as_str(), "true" | "false" | "null" | "undefined") => {}
                 // Allow plain unquoted object property keys (`{ start: 9, end: 17 }`), NEVER value identifiers.
@@ -1982,23 +1976,28 @@ fn extract_safe_shadowable_bindings(
 fn collect_local_window_self_decl_indices(tokens: &[JsTok]) -> HashSet<usize> {
     let mut decl_indices: HashSet<usize> = HashSet::new();
     let empty_scopes: [HashSet<String>; 0] = [];
-    // Detect if the file ever mutates or invokes a method on `window` / `self` (`window.x = ...`,
-    // `window.push(...)`, `delete window.x`), so `const window = { ... }` is NEVER exempted when
-    // mutated later (preventing delayed smuggling such as `const window = {}; window.x = frames;`).
+    // Detect if the file ever mutates, calls a method on, or optional-chains deeply on `window` /
+    // `self` (`window.x = ...`, `window.push(...)`, `window.x?.push(...)`, `delete window.x`), so
+    // `const window = { ... }` is ONLY exempted for pure read-only flat primitive property access.
     let mut mutated_names: HashSet<&str> = HashSet::new();
     for i in 0..tokens.len() {
         if let Some(JsTok::Ident(name)) = tokens.get(i)
             && is_shadowable_dom_global_name(name)
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
-            && tok_is_punct(tokens.get(i + 1), '.')
         {
             let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
-            let (chain_end, has_member) = walk_js_member_chain_end(tokens, i);
-            if has_member
-                && (is_delete
-                    || is_js_assignment_op_at(tokens, chain_end)
-                    || tok_is_punct(tokens.get(chain_end), '('))
-            {
+            if tok_is_punct(tokens.get(i + 1), '.') {
+                let (chain_end, has_member) = walk_js_member_chain_end(tokens, i);
+                if has_member
+                    && (is_delete
+                        || is_js_assignment_op_at(tokens, chain_end)
+                        || tok_is_punct(tokens.get(chain_end), '(')
+                        || (tok_is_punct(tokens.get(chain_end), '?')
+                            && tok_is_punct(tokens.get(chain_end + 1), '.')))
+                {
+                    mutated_names.insert(if name == "window" { "window" } else { "self" });
+                }
+            } else if tok_is_punct(tokens.get(i + 1), '?') && tok_is_punct(tokens.get(i + 2), '.') {
                 mutated_names.insert(if name == "window" { "window" } else { "self" });
             }
         }
@@ -6250,6 +6249,18 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const window = {};\nwindow.x = frames;\nconst g = window.x;\n"
+        ));
+        // Chained `.constructor` after an allowed `vi.mocked(f).mockReturnThis()` call AND
+        // optional-chaining mutation on a nested literal (`const window = { x: [] }; window.x?.push(frames);`)
+        // MUST both be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nconst g = vi.mocked(f).mockReturnThis().constructor('return this')();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = { x: [] };\nwindow.x?.push(frames);\nconst g = window.x?.pop();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, expect } from 'vitest';\nconst f = vi.fn();\nvi.mocked(f).mockResolvedValue({ ok: true });\nexpect(vi.mocked(f)).toHaveBeenCalled();\nexpect(vi.mocked(f).mock.calls).toHaveLength(1);\n"
         ));
         // Legitimate local `const top` or `this.method(window.start)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
