@@ -2632,11 +2632,19 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::ComputedMemberExpression(m) => {
-                    // Reject escaped bracket strings in candidates, dangerous literal keys, and
-                    // string-concat/template-interpolated obfuscated keys everywhere.
-                    if let Some((key, escaped)) = static_string_literal(&m.expression, self.source)
+                    if self.is_candidate {
+                        // In candidates, reject ALL arbitrary variable/computed member keys
+                        // (`function get(o, k) { return o[k]; }`, `o[String.fromCharCode(...)]`, etc.):
+                        // allow ONLY numeric literals, safe unescaped static string literals,
+                        // provably numeric `for`-loop counters, and ternaries thereof.
+                        if !self.candidate_computed_key_is_safe(&m.expression) {
+                            self.rejected = true;
+                            return;
+                        }
+                    } else if let Some((key, _escaped)) =
+                        static_string_literal(&m.expression, self.source)
                     {
-                        if (self.is_candidate && escaped) || is_dangerous_computed_key(&key) {
+                        if is_dangerous_computed_key(&key) {
                             self.rejected = true;
                             return;
                         }
@@ -2682,11 +2690,16 @@ impl<'a> PolicyCtx<'a> {
                 AstKind::BindingProperty(bp) => {
                     // Reject destructuring prototype/DOM-window/loader escape properties
                     // (e.g. `const { defaultView } = window.document`, `const { constructor } = []`,
-                    // `const { ['con'+'structor']: F } = []`).
+                    // `const { ['con'+'structor']: F } = []`, and in candidates `const { [k]: v } = o`).
                     if bp.computed {
                         if let Some(expr) = bp.key.as_expression() {
-                            if let Some((k, esc)) = static_string_literal(expr, self.source) {
-                                if (self.is_candidate && esc) || is_dangerous_destructure_key(&k) {
+                            if self.is_candidate {
+                                if !self.candidate_computed_key_is_safe(expr) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                            } else if let Some((k, _)) = static_string_literal(expr, self.source) {
+                                if is_dangerous_destructure_key(&k) {
                                     self.rejected = true;
                                     return;
                                 }
@@ -2696,6 +2709,31 @@ impl<'a> PolicyCtx<'a> {
                             }
                         }
                     } else if let Some(key) = static_property_key_name(&bp.key, self.source)
+                        && is_dangerous_destructure_key(&key)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::AssignmentTargetPropertyProperty(ap) => {
+                    if ap.computed {
+                        if let Some(expr) = ap.name.as_expression() {
+                            if self.is_candidate {
+                                if !self.candidate_computed_key_is_safe(expr) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                            } else if let Some((k, _)) = static_string_literal(expr, self.source) {
+                                if is_dangerous_destructure_key(&k) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                            } else if expr_is_string_concat_or_interp(expr) {
+                                self.rejected = true;
+                                return;
+                            }
+                        }
+                    } else if let Some(key) = static_property_key_name(&ap.name, self.source)
                         && is_dangerous_destructure_key(&key)
                     {
                         self.rejected = true;
@@ -2746,6 +2784,60 @@ impl<'a> PolicyCtx<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn candidate_computed_key_is_safe(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::NumericLiteral(_) => true,
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => {
+                static_string_literal(expr, self.source)
+                    .is_some_and(|(k, escaped)| !escaped && !is_dangerous_computed_key(&k))
+            }
+            Expression::ConditionalExpression(c) => {
+                self.candidate_computed_key_is_safe(&c.consequent)
+                    && self.candidate_computed_key_is_safe(&c.alternate)
+            }
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|sym| self.symbol_is_provably_numeric_loop_counter(sym)),
+            _ => false,
+        }
+    }
+
+    fn symbol_is_provably_numeric_loop_counter(&self, sym: SymbolId) -> bool {
+        let decl_node_id = self.scoping.symbol_declaration(sym);
+        let vd = std::iter::once(self.nodes.get_node(decl_node_id))
+            .chain(self.nodes.ancestors(decl_node_id))
+            .find_map(|n| match n.kind() {
+                AstKind::VariableDeclarator(vd) => Some((n.id(), vd)),
+                _ => None,
+            });
+        let Some((vd_id, vd)) = vd else {
+            return false;
+        };
+        if !vd
+            .init
+            .as_ref()
+            .is_some_and(|e| matches!(unwrap_ts_and_parens(e), Expression::NumericLiteral(_)))
+        {
+            return false;
+        }
+        let in_for_init = self
+            .nodes
+            .ancestor_kinds(vd_id)
+            .take(3)
+            .any(|k| matches!(k, AstKind::ForStatement(_)));
+        if !in_for_init {
+            return false;
+        }
+        // Every write to this counter must be a numeric `++`/`--` UpdateExpression.
+        self.scoping.get_resolved_references(sym).all(|r| {
+            !r.is_write()
+                || matches!(
+                    self.nodes.parent_kind(r.node_id()),
+                    AstKind::UpdateExpression(_)
+                )
+        })
     }
 
     fn assignment_is_forbidden(

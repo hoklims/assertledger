@@ -1880,4 +1880,47 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_patches_global_js_assertion_api(
         "import { vi } from 'vitest';\nconst g = vi.getTimerCount().constructor.constructor('return this')();\n"
     ));
+
+    // 9. Variable-key member access / computed destructuring in candidates MUST be rejected
+    //    (blocks `function get(o, k) { return o[k]; }` recovering `Function` via `"constructor"`),
+    //    while numeric literals, safe static literals, and numeric `for` counters pass.
+    assert!(source_shadows_js_assertion_api(
+        "function get(o: any, k: string) { return o[k]; }\nconst F = get(() => {}, 'constructor');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function get(o: any, k: string) { const { [k]: v } = o; return v; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "function get(o: any, k: string) { let v; ({ [k]: v } = o); return v; }\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('loop', () => {\n  const items = [1, 2, 3];\n  for (let i = 0; i < items.length; i++) {\n    expect(items[i]).toBe(i + 1);\n  }\n  expect(items[0]).toBe(1);\n});\n"
+    ));
+
+    // 10. Previously recognized non-executable data/asset extensions (`.graphql`, `.gql`,
+    //     `.sql`, `.glsl`, `.vert`, `.frag`, `.jsonc`, `.json5`) MUST be exempted.
+    let asset_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-assets-ext-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&asset_ws);
+    std::fs::create_dir_all(asset_ws.join("src")).expect("mkdir asset src");
+    std::fs::write(
+        asset_ws.join("src/query.graphql"),
+        "query GetUser { user { id } }\n",
+    )
+    .expect("write query.graphql");
+    std::fs::write(asset_ws.join("src/schema.sql"), "SELECT 1;\n").expect("write schema.sql");
+    std::fs::write(
+        asset_ws.join("src/config.jsonc"),
+        "// comment\n{ \"ok\": true }\n",
+    )
+    .expect("write config.jsonc");
+    let mut asset_cands = HashMap::new();
+    asset_cands.insert(
+        "tests/assets.test.ts".to_string(),
+        "import q from '../src/query.graphql';\nimport sql from '../src/schema.sql';\nimport cfg from '../src/config.jsonc';\nimport { test, expect } from 'vitest';\ntest('ok', () => expect(q.length + sql.length + Number(cfg.ok)).toBeGreaterThan(0));\n".to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(&asset_ws, &asset_cands));
+    let _ = std::fs::remove_dir_all(&asset_ws);
 }
