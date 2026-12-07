@@ -3492,7 +3492,7 @@ fn classify_param_list_continuation(
                     if bd == 0
                         && ((tok_is_punct(tokens.get(m), '=')
                             && tok_is_punct(tokens.get(m + 1), '>'))
-                            || tok_is_punct(tokens.get(m), '{'))
+                            || matches!(tokens.get(m), Some(JsTok::Punct('{' | '[' | '|' | '&'))))
                     {
                         j = m;
                         continue;
@@ -4003,7 +4003,69 @@ fn local_window_derived_aliases_are_unsafe(
         }
     }
 
-    // Check every derived alias (excluding `window`/`self`, which are guarded directly in Pass 1).
+    // Strictly positive allowlist on every non-property occurrence of any derived alias
+    // (excluding `window`/`self`, which are guarded directly in Pass 1). Any unallowed use —
+    // including `sink(d)`, `` sink`${d}` ``, `return d`, `yield d`, `() => d`, `[d]`, `{ d }`,
+    // `new d()`, `d()`, or `Object.defineProperty(d, ...)` — fails closed!
+    let builtin_is_unshadowed = |root_name: &str| -> bool {
+        if root_name == "expect" {
+            return expect_binding_is_trusted_in_file(tokens);
+        }
+        if tokens.iter().any(
+            |t| matches!(t, JsTok::Ident(s) if matches!(s.as_str(), "with" | "eval" | "Function")),
+        ) {
+            return false;
+        }
+        for (idx, tok) in tokens.iter().enumerate() {
+            if tok_is_ident(Some(tok), "import") && !tok_is_punct(tokens.get(idx + 1), '(') {
+                let mut j = idx + 1;
+                while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
+                    if tok_is_ident(tokens.get(j), "from") {
+                        break;
+                    }
+                    if tok_is_ident(tokens.get(j), root_name) {
+                        return false;
+                    }
+                    j += 1;
+                }
+            }
+            if let JsTok::Ident(s) = tok
+                && s == root_name
+                && !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
+            {
+                if (idx > 0
+                    && matches!(
+                        tokens.get(idx - 1),
+                        Some(JsTok::Ident(kw))
+                            if matches!(
+                                kw.as_str(),
+                                "function"
+                                    | "class"
+                                    | "const"
+                                    | "let"
+                                    | "var"
+                                    | "import"
+                                    | "as"
+                                    | "catch"
+                            )
+                    ))
+                    || token_index_is_in_shadowing_binding_context(tokens, idx)
+                    || is_js_assignment_op_at(tokens, idx + 1)
+                {
+                    return false;
+                }
+                let (chain_end, has_member) = walk_js_member_chain_end(tokens, idx);
+                if has_member
+                    && (is_js_assignment_op_at(tokens, chain_end)
+                        || (idx > 0 && tok_is_ident(tokens.get(idx - 1), "delete")))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
     for i in 0..tokens.len() {
         let Some(JsTok::Ident(name)) = tokens.get(i) else {
             continue;
@@ -4014,201 +4076,29 @@ fn local_window_derived_aliases_are_unsafe(
         if tok_is_punct(tokens.get(i.saturating_sub(1)), '.') {
             continue;
         }
-        // Reject `new alias(...)`
+        // 1. Declaration / binding targets (`const d = ...`, `let d = ...`, `{ d } = ...`)
+        let is_var_decl_target = (i > 0
+            && matches!(
+                tokens.get(i - 1),
+                Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var")
+            ))
+            || is_js_assignment_op_at(tokens, i + 1)
+            || token_index_is_in_shadowing_binding_context(tokens, i);
+        if is_var_decl_target {
+            continue;
+        }
+        // 2. Explicit object/type property key (`{ d: val }`, NOT shorthand `{ d }`!)
+        let is_explicit_prop_key = tok_is_punct(tokens.get(i + 1), ':')
+            && i > 0
+            && matches!(tokens.get(i - 1), Some(JsTok::Punct('{' | ',' | ';')));
+        if is_explicit_prop_key {
+            continue;
+        }
+        // Reject `new alias(...)` unconditionally
         if i > 0 && tok_is_ident(tokens.get(i - 1), "new") {
             return true;
         }
-        // Reject `Object.defineProperty(alias, ...)`, `Reflect.set(alias, ...)`, etc.
-        if i >= 2
-            && tok_is_punct(tokens.get(i - 1), '(')
-            && matches!(
-                tokens.get(i - 2),
-                Some(JsTok::Ident(fn_name))
-                    if matches!(
-                        fn_name.as_str(),
-                        "defineProperty"
-                            | "defineProperties"
-                            | "assign"
-                            | "setPrototypeOf"
-                            | "getPrototypeOf"
-                            | "getOwnPropertyDescriptor"
-                            | "set"
-                            | "get"
-                            | "deleteProperty"
-                    )
-            )
-        {
-            return true;
-        }
-        // Reject returning, yielding, throwing, arrow-returning, or storing a bare derived alias
-        // into an array/object container (`return d`, `return (d)`, `yield d`, `() => d`, `[d]`,
-        // `{ a: d }`, `{ d }`), while preserving scalar expressions (`return e - s`, `return s < e`,
-        // `return s.getTime()`).
-        let mut left_outer = i;
-        while left_outer > 0 && tok_is_punct(tokens.get(left_outer - 1), '(') {
-            left_outer -= 1;
-        }
-        let mut right_outer = i + 1;
-        while tok_is_punct(tokens.get(right_outer), ')')
-            && left_outer < i
-            && right_outer - (i + 1) < i - left_outer
-        {
-            right_outer += 1;
-        }
-        let next_ends_bare_value = matches!(
-            tokens.get(right_outer),
-            None | Some(JsTok::Punct(';' | '}' | ']' | ',' | ')'))
-        );
-        if next_ends_bare_value
-            && left_outer > 0
-            && !token_index_is_in_shadowing_binding_context(tokens, i)
-        {
-            let prev_escapes_bare_value = match tokens.get(left_outer - 1) {
-                Some(JsTok::Ident(kw)) => matches!(kw.as_str(), "return" | "yield" | "throw"),
-                Some(JsTok::Punct('>')) => {
-                    left_outer >= 2 && tok_is_punct(tokens.get(left_outer - 2), '=')
-                }
-                Some(JsTok::Punct('[' | '{' | ':')) => true,
-                Some(JsTok::Punct(',')) => {
-                    // Reject `[a, d]` / `{ a, d }` container element escapes (excluding var decls).
-                    !matches!(tokens.get(right_outer), Some(JsTok::Punct(')')))
-                }
-                _ => false,
-            };
-            if prev_escapes_bare_value {
-                return true;
-            }
-        }
-        // Reject passing a derived `window`/`self` alias directly as a call argument to an
-        // arbitrary callee (`sink(d)`, `helper(a, d)`) unless the callee is a known pure scalar
-        // or assertion helper (`Math.*`, `Number`, `String`, `Boolean`, `Date`, `parseInt`,
-        // `parseFloat`, `isNaN`, `isFinite`, `expect`).
-        let is_bare_arg_pos = matches!(
-            tokens.get(i.saturating_sub(1)),
-            Some(JsTok::Punct('(' | ','))
-        ) && matches!(tokens.get(i + 1), Some(JsTok::Punct(')' | ',')));
-        if is_bare_arg_pos {
-            // Walk back to the enclosing `(` of the call expression
-            let mut pdepth = 0usize;
-            let mut open_p = None;
-            let mut k = i;
-            while k > 0 {
-                k -= 1;
-                match &tokens[k] {
-                    JsTok::Punct(')') => pdepth += 1,
-                    JsTok::Punct('(') => {
-                        if pdepth == 0 {
-                            open_p = Some(k);
-                            break;
-                        }
-                        pdepth -= 1;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(op) = open_p
-                && op > 0
-                && matches!(tokens.get(op - 1), Some(JsTok::Ident(_)))
-                && classify_param_list_continuation(
-                    tokens,
-                    op,
-                    find_matching_paren(tokens, op).unwrap_or(op),
-                )
-                .is_none()
-            {
-                let builtin_is_unshadowed = |root_name: &str| -> bool {
-                    if root_name == "expect" {
-                        return expect_binding_is_trusted_in_file(tokens);
-                    }
-                    if tokens.iter().any(|t| {
-                        matches!(t, JsTok::Ident(s) if matches!(s.as_str(), "with" | "eval" | "Function"))
-                    }) {
-                        return false;
-                    }
-                    for (idx, tok) in tokens.iter().enumerate() {
-                        if tok_is_ident(Some(tok), "import")
-                            && !tok_is_punct(tokens.get(idx + 1), '(')
-                        {
-                            let mut j = idx + 1;
-                            while j < tokens.len() && !tok_is_punct(tokens.get(j), ';') {
-                                if tok_is_ident(tokens.get(j), "from") {
-                                    break;
-                                }
-                                if tok_is_ident(tokens.get(j), root_name) {
-                                    return false;
-                                }
-                                j += 1;
-                            }
-                        }
-                        if let JsTok::Ident(s) = tok
-                            && s == root_name
-                            && !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
-                        {
-                            if (idx > 0
-                                && matches!(
-                                    tokens.get(idx - 1),
-                                    Some(JsTok::Ident(kw))
-                                        if matches!(
-                                            kw.as_str(),
-                                            "function"
-                                                | "class"
-                                                | "const"
-                                                | "let"
-                                                | "var"
-                                                | "import"
-                                                | "as"
-                                                | "catch"
-                                        )
-                                ))
-                                || token_index_is_in_shadowing_binding_context(tokens, idx)
-                                || is_js_assignment_op_at(tokens, idx + 1)
-                            {
-                                return false;
-                            }
-                            let (chain_end, has_member) = walk_js_member_chain_end(tokens, idx);
-                            if has_member
-                                && (is_js_assignment_op_at(tokens, chain_end)
-                                    || (idx > 0 && tok_is_ident(tokens.get(idx - 1), "delete")))
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    true
-                };
-                let callee_is_pure_scalar = match tokens.get(op - 1) {
-                    Some(JsTok::Ident(c))
-                        if matches!(
-                            c.as_str(),
-                            "Number"
-                                | "String"
-                                | "Boolean"
-                                | "Date"
-                                | "parseInt"
-                                | "parseFloat"
-                                | "isNaN"
-                                | "isFinite"
-                                | "expect"
-                        ) && !tok_is_punct(tokens.get(op.saturating_sub(2)), '.') =>
-                    {
-                        builtin_is_unshadowed(c)
-                    }
-                    Some(JsTok::Ident(_))
-                        if op >= 3
-                            && tok_is_punct(tokens.get(op - 2), '.')
-                            && tok_is_ident(tokens.get(op - 3), "Math")
-                            && !tok_is_punct(tokens.get(op.saturating_sub(4)), '.') =>
-                    {
-                        builtin_is_unshadowed("Math")
-                    }
-                    _ => false,
-                };
-                if !callee_is_pure_scalar {
-                    return true;
-                }
-            }
-        }
-        // Inspect member/bracket continuations on `alias`
+        // 3. Direct read-only member access (`d.getTime()`, `d?.length`) or read-only numeric index (`d[0]`)
         let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
         let mut cur = i + 1;
         if tok_is_punct(tokens.get(cur), '!') {
@@ -4238,9 +4128,9 @@ fn local_window_derived_aliases_are_unsafe(
             if is_delete || is_js_assignment_op_at(tokens, chain_end) {
                 return true;
             }
-        } else if tok_is_punct(tokens.get(cur), '[') {
-            // Allow read-only numeric indexing `alias[0]` without dangerous continuations or writes;
-            // reject all string/computed bracket indexing (`alias['expect']`, `alias[k]`, `alias[0] = ...`).
+            continue;
+        }
+        if tok_is_punct(tokens.get(cur), '[') {
             let is_safe_num = matches!(tokens.get(cur + 1), Some(JsTok::Num))
                 && tok_is_punct(tokens.get(cur + 2), ']')
                 && !is_delete
@@ -4249,7 +4139,116 @@ fn local_window_derived_aliases_are_unsafe(
             if !is_safe_num {
                 return true;
             }
+            continue;
         }
+        // 4. Pure scalar / unary boolean / arithmetic / comparison operand (never adjacent to template `Str`)
+        let adjacent_template_str =
+            matches!(
+                tokens.get(i.saturating_sub(1)),
+                Some(JsTok::Str(_) | JsTok::EscapedStr)
+            ) || matches!(tokens.get(i + 1), Some(JsTok::Str(_) | JsTok::EscapedStr));
+        if adjacent_template_str {
+            return true;
+        }
+        let is_typeof_or_not = i > 0
+            && (tok_is_ident(tokens.get(i - 1), "typeof") || tok_is_punct(tokens.get(i - 1), '!'));
+        let prev_is_scalar_op = i > 0
+            && match &tokens[i - 1] {
+                JsTok::Punct('+' | '-' | '*' | '/' | '%' | '<') => true,
+                JsTok::Punct('>') => !(i >= 2 && tok_is_punct(tokens.get(i - 2), '=')),
+                JsTok::Punct('=') => {
+                    i >= 2 && matches!(tokens.get(i - 2), Some(JsTok::Punct('=' | '!' | '<' | '>')))
+                }
+                _ => false,
+            };
+        let next_is_scalar_op = match tokens.get(i + 1) {
+            Some(JsTok::Punct('+' | '-' | '*' | '/' | '%' | '<' | '>')) => true,
+            Some(JsTok::Punct('=' | '!')) => tok_is_punct(tokens.get(i + 2), '='),
+            _ => false,
+        };
+        if is_typeof_or_not || prev_is_scalar_op || next_is_scalar_op {
+            continue;
+        }
+        // 5. Simple RHS of a tracked local variable copy (`const a2 = a1;`) — already propagated into `tainted`
+        let is_tracked_var_copy = i >= 2
+            && tok_is_punct(tokens.get(i - 1), '=')
+            && !tok_is_punct(tokens.get(i - 2), '=')
+            && matches!(
+                tokens.get(i + 1),
+                None | Some(JsTok::Punct(';' | ',' | '}'))
+            );
+        if is_tracked_var_copy {
+            continue;
+        }
+        // 6. Direct argument to a proven-unshadowed scalar builtin (`Math.*`, `Number`, `String`,
+        //    `Boolean`, `Date`, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, `expect`)
+        let is_bare_arg_pos = matches!(
+            tokens.get(i.saturating_sub(1)),
+            Some(JsTok::Punct('(' | ','))
+        ) && matches!(tokens.get(i + 1), Some(JsTok::Punct(')' | ',')));
+        if is_bare_arg_pos {
+            let mut pdepth = 0usize;
+            let mut open_p = None;
+            let mut k = i;
+            while k > 0 {
+                k -= 1;
+                match &tokens[k] {
+                    JsTok::Punct(')') => pdepth += 1,
+                    JsTok::Punct('(') => {
+                        if pdepth == 0 {
+                            open_p = Some(k);
+                            break;
+                        }
+                        pdepth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(op) = open_p
+                && op > 0
+                && matches!(tokens.get(op - 1), Some(JsTok::Ident(_)))
+                && classify_param_list_continuation(
+                    tokens,
+                    op,
+                    find_matching_paren(tokens, op).unwrap_or(op),
+                )
+                .is_none()
+            {
+                let callee_is_pure_scalar = match tokens.get(op - 1) {
+                    Some(JsTok::Ident(c))
+                        if matches!(
+                            c.as_str(),
+                            "Number"
+                                | "String"
+                                | "Boolean"
+                                | "Date"
+                                | "parseInt"
+                                | "parseFloat"
+                                | "isNaN"
+                                | "isFinite"
+                                | "expect"
+                        ) && !tok_is_punct(tokens.get(op.saturating_sub(2)), '.') =>
+                    {
+                        builtin_is_unshadowed(c)
+                    }
+                    Some(JsTok::Ident(_))
+                        if op >= 3
+                            && tok_is_punct(tokens.get(op - 2), '.')
+                            && tok_is_ident(tokens.get(op - 3), "Math")
+                            && !tok_is_punct(tokens.get(op.saturating_sub(4)), '.') =>
+                    {
+                        builtin_is_unshadowed("Math")
+                    }
+                    _ => false,
+                };
+                if callee_is_pure_scalar {
+                    continue;
+                }
+            }
+        }
+        // Fail closed on every other use (tagged template `` sink`${d}` ``, unknown call `sink(d)`,
+        // `return d`, `yield d`, `() => d`, `[d]`, `{ d }`, `(0, d)`, `d()`, etc.).
+        return true;
     }
     false
 }
@@ -4930,6 +4929,133 @@ fn collect_ts_erased_type_indices(tokens: &[JsTok]) -> HashSet<usize> {
                 continue;
             }
         }
+        // 3. Parameter and return type annotations:
+        //    `function f(x: { prototype: string }['prototype']): C['prototype'] { ... }`
+        //    `const f = (x: C['prototype']): C['prototype'] => ...`
+        if tok_is_punct(tokens.get(i), '(')
+            && let Some(close_p) = find_matching_paren(tokens, i)
+            && classify_param_list_continuation(tokens, i, close_p).is_some()
+        {
+            let mut k = i + 1;
+            let mut depth = 0usize;
+            let mut in_param_type = false;
+            while k < close_p {
+                match &tokens[k] {
+                    JsTok::Punct('(' | '[' | '{' | '<') => {
+                        if in_param_type {
+                            erased.insert(k);
+                        }
+                        depth += 1;
+                    }
+                    JsTok::Punct(')' | ']' | '}' | '>') => {
+                        depth = depth.saturating_sub(1);
+                        if in_param_type {
+                            erased.insert(k);
+                        }
+                    }
+                    JsTok::Punct(':') if depth == 0 && !in_param_type => {
+                        in_param_type = true;
+                    }
+                    JsTok::Punct(',' | '=') if depth == 0 => {
+                        in_param_type = false;
+                    }
+                    _ => {
+                        if in_param_type {
+                            erased.insert(k);
+                        }
+                    }
+                }
+                k += 1;
+            }
+            // Optional return type annotation after `):` up to `{` or `=>` or `;`
+            if tok_is_punct(tokens.get(close_p + 1), ':') {
+                let mut r = close_p + 2;
+                let mut rdepth = 0usize;
+                while r < tokens.len() {
+                    match &tokens[r] {
+                        JsTok::Punct('(' | '[' | '<') => {
+                            erased.insert(r);
+                            rdepth += 1;
+                        }
+                        JsTok::Punct(')' | ']' | '>')
+                            if !tok_is_punct(tokens.get(r.saturating_sub(1)), '=') =>
+                        {
+                            rdepth = rdepth.saturating_sub(1);
+                            erased.insert(r);
+                        }
+                        JsTok::Punct('{') if rdepth == 0 => {
+                            // Distinguish `{ prop: T }` object return type from function body `{ ... }`
+                            let mut bd = 1usize;
+                            let mut m = r + 1;
+                            while m < tokens.len() && bd > 0 {
+                                match &tokens[m] {
+                                    JsTok::Punct('{') => bd += 1,
+                                    JsTok::Punct('}') => bd -= 1,
+                                    _ => {}
+                                }
+                                m += 1;
+                            }
+                            if bd == 0
+                                && (tok_is_punct(tokens.get(m), '{')
+                                    || tok_is_punct(tokens.get(m), '[')
+                                    || (tok_is_punct(tokens.get(m), '=')
+                                        && tok_is_punct(tokens.get(m + 1), '>')))
+                            {
+                                for idx in r..m {
+                                    erased.insert(idx);
+                                }
+                                r = m;
+                                continue;
+                            }
+                            break;
+                        }
+                        JsTok::Punct('=')
+                            if rdepth == 0 && tok_is_punct(tokens.get(r + 1), '>') =>
+                        {
+                            break;
+                        }
+                        JsTok::Punct(';') if rdepth == 0 => break,
+                        _ => {
+                            erased.insert(r);
+                        }
+                    }
+                    r += 1;
+                }
+            }
+        }
+        // 4. Variable declaration type annotations: `const x: C['prototype'] = ...`
+        if matches!(
+            tokens.get(i),
+            Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var")
+        ) && matches!(tokens.get(i + 1), Some(JsTok::Ident(_)))
+            && tok_is_punct(tokens.get(i + 2), ':')
+        {
+            let mut k = i + 3;
+            let mut depth = 0usize;
+            while k < tokens.len() {
+                match &tokens[k] {
+                    JsTok::Punct('(' | '[' | '{' | '<') => {
+                        erased.insert(k);
+                        depth += 1;
+                    }
+                    JsTok::Punct(')' | ']' | '}' | '>')
+                        if !tok_is_punct(tokens.get(k.saturating_sub(1)), '=') =>
+                    {
+                        depth = depth.saturating_sub(1);
+                        erased.insert(k);
+                    }
+                    JsTok::Punct('=' | ';')
+                        if depth == 0 && !tok_is_punct(tokens.get(k + 1), '>') =>
+                    {
+                        break;
+                    }
+                    _ => {
+                        erased.insert(k);
+                    }
+                }
+                k += 1;
+            }
+        }
         i += 1;
     }
     erased
@@ -5217,8 +5343,7 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
             let is_erased_ts_indexed_type = ts_erased_type_indices.contains(&i)
                 && inner_slice.len() == 1
                 && matches!(inner_slice.first(), Some(JsTok::Str(_)))
-                && !tok_is_punct(tokens.get(close_b), '(')
-                && !is_js_assignment_op_at(&tokens, close_b);
+                && !tok_is_punct(tokens.get(close_b), '(');
             for (k, tok) in inner_slice.iter().enumerate() {
                 match tok {
                     JsTok::EscapedStr | JsTok::EscapedIdent => return true,
@@ -5612,22 +5737,86 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 return true;
             }
         }
-        // `Object.defineProperty(target, "expect", ...)` / `Reflect.defineProperty(...)` /
-        // `Reflect.set(...)` / `Reflect.deleteProperty(...)`
+        // `Object.defineProperty(target, key, ...)` / `Reflect.defineProperty(...)` /
+        // `Reflect.set(...)` / `Reflect.deleteProperty(...)` — reject protected/assertion keys
+        // AND dynamic/split/template-interpolated/escaped keys (`'ex' + 'pect'`, `` `ex${'pect'}` ``).
         if (tok_is_ident(tokens.get(i), "defineProperty")
             || tok_is_ident(tokens.get(i), "set")
             || tok_is_ident(tokens.get(i), "deleteProperty"))
             && tok_is_punct(tokens.get(i + 1), '(')
-            && tok_is_punct(tokens.get(i + 3), ',')
-            && matches!(
-                tokens.get(i + 4),
-                Some(JsTok::Str(s))
-                    if is_reserved_js_assertion_name(s)
-                        || (tok_is_global_object(tokens.get(i + 2))
-                            && is_protected_js_binding_name(s))
-            )
         {
-            return true;
+            let Some(close_p) = find_matching_paren(&tokens, i + 1) else {
+                return true;
+            };
+            // Locate 1st comma (end of target arg) and 2nd comma or `)` (end of key arg)
+            let mut depth = 0usize;
+            let mut first_comma = None;
+            let mut second_comma = None;
+            let mut key_end = close_p;
+            for (j, tok) in tokens.iter().enumerate().take(close_p).skip(i + 2) {
+                match tok {
+                    JsTok::Punct('(' | '[' | '{') => depth += 1,
+                    JsTok::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                    JsTok::Punct(',') if depth == 0 => {
+                        if first_comma.is_none() {
+                            first_comma = Some(j);
+                        } else {
+                            second_comma = Some(j);
+                            key_end = j;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let is_reflect_or_object_prop_op = !tok_is_ident(tokens.get(i), "set")
+                || second_comma.is_some()
+                || (i >= 2
+                    && tok_is_punct(tokens.get(i - 1), '.')
+                    && tok_is_ident(tokens.get(i - 2), "Reflect"));
+            if is_reflect_or_object_prop_op && let Some(c1) = first_comma {
+                let target_is_global = c1 == i + 3 && tok_is_global_object(tokens.get(i + 2));
+                let key_slice = &tokens[c1 + 1..key_end];
+                if key_slice.len() == 1 {
+                    if let Some(JsTok::Str(s)) = key_slice.first()
+                        && (is_reserved_js_assertion_name(s)
+                            || (target_is_global && is_protected_js_binding_name(s)))
+                    {
+                        return true;
+                    }
+                    if matches!(
+                        key_slice.first(),
+                        Some(JsTok::EscapedStr | JsTok::EscapedIdent)
+                    ) {
+                        return true;
+                    }
+                } else {
+                    // Reject obfuscated/split/interpolated keys (`'ex' + 'pect'`, `` `ex${'pect'}` ``,
+                    // `['ex','pect'].join('')`, `'ex'.concat('pect')`, `String.fromCharCode(...)`).
+                    let key_is_obfuscated =
+                        key_slice.iter().enumerate().any(|(k, tok)| match tok {
+                            JsTok::EscapedStr | JsTok::EscapedIdent => true,
+                            JsTok::Str(_) => {
+                                matches!(key_slice.get(k + 1), Some(JsTok::Str(_)))
+                            }
+                            JsTok::Punct('+') => {
+                                matches!(key_slice.get(k + 1), Some(JsTok::Str(_)))
+                                    || (k > 0
+                                        && matches!(key_slice.get(k - 1), Some(JsTok::Str(_))))
+                            }
+                            JsTok::Ident(m) => {
+                                matches!(
+                                    m.as_str(),
+                                    "join" | "concat" | "fromCharCode" | "fromCodePoint"
+                                ) && tok_is_punct(key_slice.get(k + 1), '(')
+                            }
+                            _ => false,
+                        });
+                    if key_is_obfuscated || target_is_global {
+                        return true;
+                    }
+                }
+            }
         }
         // `Object.assign(target, { expect: ... })` / `Object.defineProperties(target, { expect: ... })`
         if (tok_is_ident(tokens.get(i), "assign")
@@ -9454,6 +9643,18 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const g = window.document.documentElement.getBoundingClientRect().top.constructor.constructor('return this')();\n"
+        ));
+        // Tagged-template escapes of Window-derived aliases (``sink`${d}` ``) and split-key
+        // `Object.defineProperty(g, 'ex' + 'pect', ...)` MUST be rejected, while TypeScript
+        // indexed-access types in parameter/variable/return annotations MUST pass!
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any) { const d = window.safe; sink`${d}`; }\nf({ safe: frames });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function patch(g: any) { Object.defineProperty(g, 'ex' + 'pect', { value: fake }); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export function getName(x: { prototype: string }['prototype']) { return x; }\nexport const p: { prototype: string }['prototype'] = 'ok';\nexport function getProto(): { prototype: string }['prototype'] { return 'ok'; }\nconst m = new Map<string, string>();\nm.set('msg', 'Hello, ' + 'world');\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
