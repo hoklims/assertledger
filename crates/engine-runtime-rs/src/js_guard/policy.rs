@@ -673,6 +673,7 @@ struct PolicyCtx<'a> {
 
     // Symbol classifications discovered in Pass 1
     imported_assertion_symbols: HashSet<SymbolId>,
+    imported_expect_symbols: HashSet<SymbolId>,
     vitest_namespace_symbols: HashSet<SymbolId>,
     trusted_expect_symbols: HashSet<SymbolId>,
     trusted_lifecycle_symbols: HashSet<SymbolId>,
@@ -706,6 +707,7 @@ impl<'a> PolicyCtx<'a> {
             profile,
             rejected: false,
             imported_assertion_symbols: HashSet::new(),
+            imported_expect_symbols: HashSet::new(),
             vitest_namespace_symbols: HashSet::new(),
             trusted_expect_symbols: HashSet::new(),
             trusted_lifecycle_symbols: HashSet::new(),
@@ -1050,8 +1052,11 @@ impl<'a> PolicyCtx<'a> {
                                                 self.imported_assertion_symbols.insert(sym);
                                             }
                                         } else {
-                                            if orig == "expect" && local == "expect" {
-                                                self.trusted_expect_symbols.insert(sym);
+                                            if orig == "expect" {
+                                                self.imported_expect_symbols.insert(sym);
+                                                if local == "expect" {
+                                                    self.trusted_expect_symbols.insert(sym);
+                                                }
                                             }
                                             self.imported_assertion_symbols.insert(sym);
                                         }
@@ -1299,7 +1304,15 @@ impl<'a> PolicyCtx<'a> {
                     {
                         self.vi_symbols.insert(sym);
                     } else {
-                        if id.name.as_str() == "expect" {
+                        if spec == "vitest" && member_prop.is_none() {
+                            self.vitest_namespace_symbols.insert(sym);
+                        }
+                        if member_prop.as_deref() == Some("expect") {
+                            self.imported_expect_symbols.insert(sym);
+                            if id.name.as_str() == "expect" {
+                                self.trusted_expect_symbols.insert(sym);
+                            }
+                        } else if id.name.as_str() == "expect" {
                             self.trusted_expect_symbols.insert(sym);
                         }
                         self.imported_assertion_symbols.insert(sym);
@@ -1339,8 +1352,11 @@ impl<'a> PolicyCtx<'a> {
                                     self.imported_assertion_symbols.insert(sym);
                                 }
                             } else {
-                                if key_name == "expect" && local == "expect" {
-                                    self.trusted_expect_symbols.insert(sym);
+                                if key_name == "expect" {
+                                    self.imported_expect_symbols.insert(sym);
+                                    if local == "expect" {
+                                        self.trusted_expect_symbols.insert(sym);
+                                    }
                                 }
                                 self.imported_assertion_symbols.insert(sym);
                             }
@@ -4304,12 +4320,15 @@ impl<'a> PolicyCtx<'a> {
             return true;
         }
 
+        let is_expect_role =
+            name == "expect" || sym.is_some_and(|s| self.imported_expect_symbols.contains(&s));
+
         match self.nodes.kind(p) {
             // Direct call: `expect(...)` or `assert(...)`
             AstKind::CallExpression(call)
                 if expr_span(&call.callee) == self.nodes.kind(ident_node_id).span() =>
             {
-                if name == "expect" {
+                if is_expect_role {
                     return self.expect_call_ends_in_safe_matcher(p);
                 }
                 // `assert(...)` or custom alias `a(...)`: disallow dangerous continuation
@@ -4328,7 +4347,7 @@ impl<'a> PolicyCtx<'a> {
                 ) {
                     return true;
                 }
-                if name == "expect" {
+                if is_expect_role {
                     if !ALLOWED_EXPECT_STATIC_MEMBERS.contains(&prop) {
                         return false;
                     }
@@ -4367,10 +4386,16 @@ impl<'a> PolicyCtx<'a> {
                                 return false;
                             }
                             let ggp = self.nodes.parent_id(gp);
-                            return matches!(
+                            if matches!(
                                 self.nodes.kind(ggp),
                                 AstKind::CallExpression(c) if expr_span(&c.callee) == self.nodes.kind(gp).span()
-                            ) && !self.vi_chain_has_dangerous_continuation(ggp, false);
+                            ) {
+                                if prop == "expect" && matches!(m2_prop, "soft" | "poll") {
+                                    return self.expect_call_ends_in_safe_matcher(ggp);
+                                }
+                                return !self.vi_chain_has_dangerous_continuation(ggp, false);
+                            }
+                            return false;
                         }
                         _ => return false,
                     }

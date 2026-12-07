@@ -2138,4 +2138,25 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_shadows_js_assertion_api(
         "import { test, expect, vi } from 'vitest';\nimport { fetchUser } from './api';\ntest('contexts', () => {\n  expect(vi.mocked(fetchUser).mock.contexts).toEqual([]);\n});\n"
     ));
+
+    // 20. Aliased `expect` imports (`import { expect as check } from 'vitest'`, CJS `const { expect: check } = require('vitest')`)
+    //     MUST preserve the expectation role (`.soft`, `.poll`, `.any`, matcher-chaining) while rejecting `.extend` and escapes!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { expect as check } from 'vitest';\nexport async function verify(v: number) {\n  check.soft(v).toBe(1);\n  await check.poll(() => v).toBe(1);\n  check({ v }).toEqual({ v: check.any(Number) });\n}\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "const { expect: check } = require('vitest');\ncheck.soft(1).toBe(1);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "const check = require('vitest').expect;\ncheck.soft(1).toBe(1);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { expect as check } from 'vitest';\ncheck.extend({ fake() { return { pass: true, message: () => '' }; } });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { expect as check } from 'vitest';\nexport const leaked = check(1);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { expect as check } from 'vitest';\nexport const softFn = check.soft;\n"
+    ));
 }
