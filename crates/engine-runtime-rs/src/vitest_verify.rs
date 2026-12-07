@@ -1591,9 +1591,11 @@ fn find_matching_paren(tokens: &[JsTok], open_paren: usize) -> Option<usize> {
     None
 }
 
-/// Checks whether `tokens[open_paren..=close_paren]` is positively in a function, method, or
-/// `catch` parameter declaration context (not an ordinary call expression like `noop(window)`
-/// followed by an unrelated block `{ ... }`).
+/// Checks whether `tokens[open_paren..=close_paren]` is positively in a `function` / `catch`
+/// parameter declaration or carries an unambiguous top-level TypeScript parameter type annotation
+/// `(window: DayWindow)`. Contextual modifiers (`async`, `public`, `get`, `constructor`, etc.) are
+/// intentionally NOT trusted on their own so `const async = 0; async\nnoop(window)\n{}` cannot
+/// masquerade as a method declaration across ASI boundaries.
 fn has_explicit_block_param_header(
     tokens: &[JsTok],
     open_paren: usize,
@@ -1602,13 +1604,11 @@ fn has_explicit_block_param_header(
     if open_paren == 0 {
         return false;
     }
-    if tok_is_ident(tokens.get(open_paren - 1), "catch")
-        || tok_is_ident(tokens.get(open_paren - 1), "constructor")
-    {
+    if tok_is_ident(tokens.get(open_paren - 1), "catch") {
         return true;
     }
-    // Walk backward from `open_paren`: skip optional TS generic `<...>`, optional function/method
-    // identifier, optional generator `*`, and verify `function` or an explicit method modifier.
+    // Walk backward from `open_paren`: skip optional TS generic `<...>`, optional function
+    // identifier, optional generator `*`, and verify the hard JS reserved keyword `function`.
     let mut back = open_paren;
     if back > 0 && tok_is_punct(tokens.get(back - 1), '>') {
         let mut angle = 1usize;
@@ -1631,24 +1631,7 @@ fn has_explicit_block_param_header(
     if back > 0 && tok_is_punct(tokens.get(back - 1), '*') {
         back -= 1;
     }
-    if back > 0
-        && matches!(
-            tokens.get(back - 1),
-            Some(JsTok::Ident(kw))
-                if matches!(
-                    kw.as_str(),
-                    "function"
-                        | "async"
-                        | "public"
-                        | "private"
-                        | "protected"
-                        | "static"
-                        | "override"
-                        | "get"
-                        | "set"
-                )
-        )
-    {
+    if back > 0 && tok_is_ident(tokens.get(back - 1), "function") {
         return true;
     }
     // Otherwise require an unambiguous TypeScript parameter type annotation at top level inside
@@ -5949,9 +5932,20 @@ mod tests {
         assert!(source_patches_global_js_assertion_api(
             "function noop(x) {}\nconst x = cond ? noop(window) : { a: window };\n"
         ));
-        // Legitimate class/object methods with TS parameter types or modifiers MUST remain allowed!
+        // Legitimate class/object methods with TS parameter types or `async function` MUST remain allowed!
         assert!(!source_patches_global_js_assertion_api(
-            "export class Scheduler { freeSlots(window: DayWindow) { return window.end - window.start; } async scan(window) { return window.start; } }\n"
+            "export class Scheduler { freeSlots(window: DayWindow) { return window.end - window.start; } async scan(window: DayWindow) { return window.start; } }\nexport async function run(window) { return window.start; }\n"
+        ));
+        // Contextual keywords (`async`, `get`, `constructor`) detached across ASI before a call
+        // MUST NOT masquerade as a method parameter header!
+        assert!(source_patches_global_js_assertion_api(
+            "const async = 0; async\nnoop(window)\n{ window.start; }\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const async = 0; async\nnoop(window)\n{ window.start; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const get = 0; get\nnoop(window)\n{ window.start; }\n"
         ));
         // Chainable `vi.stubEnv` / `vi.unstubAllGlobals` / `vi.unstubAllEnvs` receiver escapes MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
