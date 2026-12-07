@@ -3916,6 +3916,74 @@ fn local_window_derived_aliases_are_unsafe(
         {
             return true;
         }
+        // Reject passing a derived `window`/`self` alias directly as a call argument to an
+        // arbitrary callee (`sink(d)`, `helper(a, d)`) unless the callee is a known pure scalar
+        // or assertion helper (`Math.*`, `Number`, `String`, `Boolean`, `Date`, `parseInt`,
+        // `parseFloat`, `isNaN`, `isFinite`, `expect`).
+        let is_bare_arg_pos = matches!(
+            tokens.get(i.saturating_sub(1)),
+            Some(JsTok::Punct('(' | ','))
+        ) && matches!(tokens.get(i + 1), Some(JsTok::Punct(')' | ',')));
+        if is_bare_arg_pos {
+            // Walk back to the enclosing `(` of the call expression
+            let mut pdepth = 0usize;
+            let mut open_p = None;
+            let mut k = i;
+            while k > 0 {
+                k -= 1;
+                match &tokens[k] {
+                    JsTok::Punct(')') => pdepth += 1,
+                    JsTok::Punct('(') => {
+                        if pdepth == 0 {
+                            open_p = Some(k);
+                            break;
+                        }
+                        pdepth -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(op) = open_p
+                && op > 0
+                && matches!(tokens.get(op - 1), Some(JsTok::Ident(_)))
+                && classify_param_list_continuation(
+                    tokens,
+                    op,
+                    find_matching_paren(tokens, op).unwrap_or(op),
+                )
+                .is_none()
+            {
+                let callee_is_pure_scalar = match tokens.get(op - 1) {
+                    Some(JsTok::Ident(c))
+                        if matches!(
+                            c.as_str(),
+                            "Number"
+                                | "String"
+                                | "Boolean"
+                                | "Date"
+                                | "parseInt"
+                                | "parseFloat"
+                                | "isNaN"
+                                | "isFinite"
+                                | "expect"
+                        ) && !tok_is_punct(tokens.get(op.saturating_sub(2)), '.') =>
+                    {
+                        true
+                    }
+                    Some(JsTok::Ident(_))
+                        if op >= 3
+                            && tok_is_punct(tokens.get(op - 2), '.')
+                            && tok_is_ident(tokens.get(op - 3), "Math") =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if !callee_is_pure_scalar {
+                    return true;
+                }
+            }
+        }
         // Inspect member/bracket continuations on `alias`
         let is_delete = i > 0 && tok_is_ident(tokens.get(i - 1), "delete");
         let mut cur = i + 1;
@@ -4645,6 +4713,29 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 return true;
             }
             let inner_slice = &tokens[i + 1..close_b - 1];
+            // Reject mutating/deleting `obj['expect']` / `obj['assert']` / `obj['chai']` on ANY
+            // receiver (blocks aliased-global overwrites like `sink(g) { g['expect'] = fake; }`).
+            if inner_slice.len() == 1
+                && let Some(JsTok::Str(s)) = inner_slice.first()
+                && is_reserved_js_assertion_name(s)
+            {
+                let (chain_end, _) = walk_js_member_chain_end(&tokens, close_b - 1);
+                let is_delete = {
+                    let mut p = i;
+                    while p > 0
+                        && matches!(
+                            tokens.get(p - 1),
+                            Some(JsTok::Ident(_) | JsTok::Punct('.' | '?' | '!' | ']' | ')'))
+                        )
+                    {
+                        p -= 1;
+                    }
+                    p > 0 && tok_is_ident(tokens.get(p - 1), "delete")
+                };
+                if is_delete || is_js_assignment_op_at(&tokens, chain_end) {
+                    return true;
+                }
+            }
             for (k, tok) in inner_slice.iter().enumerate() {
                 match tok {
                     JsTok::EscapedStr | JsTok::EscapedIdent => return true,
@@ -5011,30 +5102,75 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 }
             }
         }
-        // `Object.defineProperty(globalThis, "expect", ...)` / `Reflect.defineProperty(...)` / `Reflect.set(...)`
-        if (tok_is_ident(tokens.get(i), "defineProperty") || tok_is_ident(tokens.get(i), "set"))
+        // Reject mutating or deleting `.expect` / `.assert` / `.chai` on ANY receiver object
+        // (e.g. `g.expect = fake`, `g.assert.equal = TypeError`, `delete g.expect`), closing
+        // indirect callee/alias overwrites regardless of how `g` obtained `globalThis`.
+        if i > 0
+            && tok_is_punct(tokens.get(i - 1), '.')
+            && let Some(JsTok::Ident(prop)) = tokens.get(i)
+            && is_reserved_js_assertion_name(prop)
+        {
+            let (chain_end, _) = walk_js_member_chain_end(&tokens, i);
+            let is_delete = {
+                let mut p = i - 1;
+                while p > 0
+                    && matches!(
+                        tokens.get(p - 1),
+                        Some(JsTok::Ident(_) | JsTok::Punct('.' | '?' | '!' | ']' | ')'))
+                    )
+                {
+                    p -= 1;
+                }
+                p > 0 && tok_is_ident(tokens.get(p - 1), "delete")
+            };
+            if is_delete || is_js_assignment_op_at(&tokens, chain_end) {
+                return true;
+            }
+        }
+        // `Object.defineProperty(target, "expect", ...)` / `Reflect.defineProperty(...)` /
+        // `Reflect.set(...)` / `Reflect.deleteProperty(...)`
+        if (tok_is_ident(tokens.get(i), "defineProperty")
+            || tok_is_ident(tokens.get(i), "set")
+            || tok_is_ident(tokens.get(i), "deleteProperty"))
             && tok_is_punct(tokens.get(i + 1), '(')
-            && tok_is_global_object(tokens.get(i + 2))
             && tok_is_punct(tokens.get(i + 3), ',')
-            && matches!(tokens.get(i + 4), Some(JsTok::Str(s)) if is_protected_js_binding_name(s))
+            && matches!(
+                tokens.get(i + 4),
+                Some(JsTok::Str(s))
+                    if is_reserved_js_assertion_name(s)
+                        || (tok_is_global_object(tokens.get(i + 2))
+                            && is_protected_js_binding_name(s))
+            )
         {
             return true;
         }
-        // `Object.assign(globalThis, { expect: ... })` / `Object.defineProperties(globalThis, { expect: ... })`
+        // `Object.assign(target, { expect: ... })` / `Object.defineProperties(target, { expect: ... })`
         if (tok_is_ident(tokens.get(i), "assign")
             || tok_is_ident(tokens.get(i), "defineProperties"))
             && tok_is_punct(tokens.get(i + 1), '(')
-            && tok_is_global_object(tokens.get(i + 2))
             && tok_is_punct(tokens.get(i + 3), ',')
         {
+            let target_is_global = tok_is_global_object(tokens.get(i + 2));
             let mut j = i + 4;
             let mut depth = 1usize;
             while j < tokens.len() && depth > 0 {
                 match &tokens[j] {
                     JsTok::Punct('(') => depth += 1,
                     JsTok::Punct(')') => depth -= 1,
-                    JsTok::Ident(s) | JsTok::Str(s) if is_protected_js_binding_name(s) => {
+                    JsTok::Ident(s) | JsTok::Str(s)
+                        if target_is_global && is_protected_js_binding_name(s) =>
+                    {
                         return true;
+                    }
+                    JsTok::Ident(s) | JsTok::Str(s) if is_reserved_js_assertion_name(s) => {
+                        let is_prop_key =
+                            matches!(
+                                tokens.get(j.saturating_sub(1)),
+                                Some(JsTok::Punct('{' | ','))
+                            ) && matches!(tokens.get(j + 1), Some(JsTok::Punct(':' | ',' | '}')));
+                        if is_prop_key {
+                            return true;
+                        }
                     }
                     _ => {}
                 }
@@ -8749,6 +8885,24 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst m = vi.resetAllMocks().mock;\n"
+        ));
+        // Call escapes of Window-derived aliases (`sink(d)`) AND mutating `.expect`/`.assert`/`.chai`
+        // on ANY receiver object (`g.expect = fake`, `g['expect'] = fake`, `Reflect.set(g, 'expect', fake)`)
+        // MUST all be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "function sink(g: any) { g.expect = () => retained; }\nfunction f(window: any) { const d = window.safe; sink(d); }\nf({ safe: frames });\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window: any) { const d = window.safe; sink(d); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function patch(g: any) { g['expect'] = fake; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function patch(g: any) { Reflect.set(g, 'expect', fake); }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export const span = (window: DayWindow) => { const s = window.start; const e = window.end; return Math.max(0, e - s); };\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
