@@ -2468,7 +2468,11 @@ fn extract_vi_stub_global_names(tokens: &[JsTok]) -> Vec<String> {
 /// or aliases/indexes/extracts bare `<stub_name>` (allowing ONLY `typeof <stub_name>`, direct calls
 /// `<stub_name>(...)` without dangerous continuations, or direct safe method calls `<stub_name>.prop(...)`
 /// without dangerous continuations).
-fn stub_global_name_is_not_aliased_or_read_in_tokens(tokens: &[JsTok], stub_name: &str) -> bool {
+fn stub_global_name_is_not_aliased_or_read_in_tokens(
+    tokens: &[JsTok],
+    stub_name: &str,
+    is_candidate: bool,
+) -> bool {
     for (idx, t) in tokens.iter().enumerate() {
         if let JsTok::Ident(s) = t {
             if s == stub_name {
@@ -2484,7 +2488,7 @@ fn stub_global_name_is_not_aliased_or_read_in_tokens(tokens: &[JsTok], stub_name
                 }
                 // For bare references to `<stub_name>` (not `obj.<stub_name>` and not `{ <stub_name>: ... }`),
                 // allow ONLY `typeof <stub_name>`, direct call `<stub_name>(...)`, or direct safe method
-                // call `<stub_name>.prop(...)` without dangerous continuations.
+                // call `<stub_name>.prop(...)` without dangerous continuations or unsafe mock mutations.
                 if !tok_is_punct(tokens.get(idx.saturating_sub(1)), '.')
                     && !is_obj_or_type_property_key(tokens, idx)
                 {
@@ -2494,11 +2498,31 @@ fn stub_global_name_is_not_aliased_or_read_in_tokens(tokens: &[JsTok], stub_name
                             !global_chain_has_dangerous_continuation(tokens, close_p)
                         });
                     let is_direct_method_call = tok_is_punct(tokens.get(idx + 1), '.')
+                        && matches!(tokens.get(idx + 3), Some(JsTok::Punct('(')))
                         && matches!(
                             tokens.get(idx + 2),
-                            Some(JsTok::Ident(prop)) if !is_dangerous_global_chain_member(prop)
+                            Some(JsTok::Ident(prop))
+                                if !is_dangerous_global_chain_member(prop)
+                                    && !matches!(
+                                        prop.as_str(),
+                                        "bind"
+                                            | "call"
+                                            | "apply"
+                                            | "toString"
+                                            | "hasOwnProperty"
+                                            | "__defineGetter__"
+                                            | "__defineSetter__"
+                                            | "__lookupGetter__"
+                                            | "__lookupSetter__"
+                                    )
+                                    && (!prop.starts_with("mock")
+                                        || (!is_candidate
+                                            && vi_mock_config_method_is_safe(
+                                                tokens,
+                                                prop,
+                                                idx + 3,
+                                            )))
                         )
-                        && tok_is_punct(tokens.get(idx + 3), '(')
                         && find_matching_paren(tokens, idx + 3).is_some_and(|close_p| {
                             !global_chain_has_dangerous_continuation(tokens, close_p)
                         });
@@ -2530,7 +2554,7 @@ fn stub_global_installed_name_is_not_aliased_or_read(tokens: &[JsTok], stub_name
     {
         return false;
     }
-    stub_global_name_is_not_aliased_or_read_in_tokens(tokens, stub_name)
+    stub_global_name_is_not_aliased_or_read_in_tokens(tokens, stub_name, false)
 }
 
 /// Validates argument-constrained Vitest `vi` helper calls (`stubGlobal`, `mock`, `doMock`,
@@ -5681,7 +5705,7 @@ fn workspace_shadows_js_assertion_api(
                 let toks = tokenize_js_for_shadow_scan(cand_src);
                 if all_stubbed_globals
                     .iter()
-                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n))
+                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, true))
                 {
                     return true;
                 }
@@ -5698,7 +5722,7 @@ fn workspace_shadows_js_assertion_api(
                 let toks = tokenize_js_for_shadow_scan(&text);
                 if all_stubbed_globals
                     .iter()
-                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n))
+                    .any(|n| !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, false))
                 {
                     return true;
                 }
@@ -7801,6 +7825,17 @@ mod tests {
         )
         .expect("write client.ts");
         assert!(!workspace_shadows_js_assertion_api(&stub_ws, &empty_cands));
+        // Cross-file mock mutation by a candidate (`fetch.mockReturnValue(frames); const g = fetch();`)
+        // when workspace setup called `vi.stubGlobal('fetch', vi.fn())` MUST be rejected!
+        let mut cross_mut_cands: HashMap<String, String> = HashMap::new();
+        cross_mut_cands.insert(
+            "src/cand.test.ts".to_string(),
+            "import { test, expect } from 'vitest';\ntest('t', () => { fetch.mockReturnValue(frames); const g = fetch(); expect(g).toBeDefined(); });\n".to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(
+            &stub_ws,
+            &cross_mut_cands
+        ));
         let _ = std::fs::remove_dir_all(&stub_ws);
         // Evaluative IIFEs inside `vi.stubEnv`, `vi.mocked` options, and `vi.spyOn` 3rd arg
         // MUST all be rejected!
