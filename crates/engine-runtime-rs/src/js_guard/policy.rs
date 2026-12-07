@@ -28,13 +28,9 @@ const ALLOWED_VI_CHAINABLE_METHODS: &[&str] = &[
     "useFakeTimers",
     "useRealTimers",
     "advanceTimersByTime",
-    "advanceTimersByTimeAsync",
     "advanceTimersToNextTimer",
-    "advanceTimersToNextTimerAsync",
     "runAllTimers",
-    "runAllTimersAsync",
     "runOnlyPendingTimers",
-    "runOnlyPendingTimersAsync",
     "setSystemTime",
     "clearAllTimers",
     "clearAllMocks",
@@ -42,10 +38,14 @@ const ALLOWED_VI_CHAINABLE_METHODS: &[&str] = &[
     "restoreAllMocks",
 ];
 
-/// Read-only Vitest helpers that return plain values (number / Date / Promise) rather than
-/// the `vi` namespace, so their return values may be asserted or stored while still
-/// rejecting dangerous continuations (e.g. `.constructor(...)`).
+/// Read-only / Promise-returning Vitest helpers whose return values may be awaited,
+/// asserted, or composed (e.g. `Promise.all([vi.runAllTimersAsync(), ...])`) while
+/// still rejecting dangerous continuations (e.g. `.constructor(...)`).
 const ALLOWED_VI_VALUE_METHODS: &[&str] = &[
+    "advanceTimersByTimeAsync",
+    "advanceTimersToNextTimerAsync",
+    "runAllTimersAsync",
+    "runOnlyPendingTimersAsync",
     "getMockedSystemTime",
     "getRealSystemTime",
     "getTimerCount",
@@ -879,6 +879,7 @@ impl<'a> PolicyCtx<'a> {
                 AstKind::BindingIdentifier(id) => Some(id.span),
                 AstKind::IdentifierName(id) => Some(id.span),
                 AstKind::LabelIdentifier(id) => Some(id.span),
+                AstKind::JSXIdentifier(id) => Some(id.span),
                 _ => None,
             };
             if let Some(sp) = span
@@ -2657,6 +2658,62 @@ impl<'a> PolicyCtx<'a> {
                     {
                         self.rejected = true;
                         return;
+                    }
+                }
+                AstKind::JSXMemberExpression(jm) => {
+                    // Apply dangerous-member and protected-receiver rules to JSX tag members
+                    // (blocks `(<probe.constructor />).type`, `<Object.getOwnPropertyDescriptor />`,
+                    // `<globalThis.expect />`, `<window.document.defaultView />`, etc.).
+                    let prop = jm.property.name.as_str();
+                    if is_dangerous_global_chain_member(prop)
+                        || is_dangerous_computed_key(prop)
+                        || (prop == "binding" && self.is_candidate)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    if let oxc_ast::ast::JSXMemberExpressionObject::IdentifierReference(root) =
+                        &jm.object
+                    {
+                        let rname = root.name.as_str();
+                        if is_protected_js_binding_name(rname)
+                            || (is_global_object_name(rname) && self.ref_symbol(root).is_none())
+                            || matches!(
+                                rname,
+                                "eval"
+                                    | "process"
+                                    | "vi"
+                                    | "Proxy"
+                                    | "AsyncFunction"
+                                    | "GeneratorFunction"
+                                    | "AsyncGeneratorFunction"
+                            )
+                        {
+                            self.rejected = true;
+                            return;
+                        }
+                    }
+                }
+                AstKind::JSXOpeningElement(el) => {
+                    if let oxc_ast::ast::JSXElementName::IdentifierReference(id) = &el.name {
+                        let name = id.name.as_str();
+                        if self.ref_symbol(id).is_none()
+                            && (is_protected_js_binding_name(name)
+                                || is_global_object_name(name)
+                                || matches!(
+                                    name,
+                                    "eval"
+                                        | "Proxy"
+                                        | "process"
+                                        | "vi"
+                                        | "AsyncFunction"
+                                        | "GeneratorFunction"
+                                        | "AsyncGeneratorFunction"
+                                ))
+                        {
+                            self.rejected = true;
+                            return;
+                        }
                     }
                 }
                 AstKind::ComputedMemberExpression(m) => {

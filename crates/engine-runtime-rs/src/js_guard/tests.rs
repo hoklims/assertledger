@@ -1963,4 +1963,25 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_shadows_js_assertion_api(
         "const af = AsyncFunction('return this');\n"
     ));
+
+    // 13. Async timer `vi` helpers return Promises and MUST be composable (`Promise.all`, `return`),
+    //     while dangerous JSX tag member names (`(<probe.constructor />).type`, `<Function />`) MUST be blocked!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect, vi } from 'vitest';\nconst flush = () => vi.runAllTimersAsync();\ntest('async timers', async () => {\n  await Promise.all([vi.advanceTimersByTimeAsync(100), flush()]);\n  expect(1).toBe(1);\n});\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nexport const drain = () => Promise.all([vi.runOnlyPendingTimersAsync(), vi.advanceTimersToNextTimerAsync()]);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const F = (<probe.constructor />).type;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const F = (<probe.constructor />).type;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const F = (<Function />).type;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const g = (<globalThis.expect />).type;\n"
+    ));
 }
