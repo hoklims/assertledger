@@ -2860,9 +2860,18 @@ fn apply_cargo_tree_output(
                 }
             }
         }
-        facts
-            .reachable_dep_linkable_crates
-            .insert(manifest_rel, dep_crates);
+        // Intersect `cargo tree`'s feature-scoped reachability with `cargo metadata`'s edge-kind-
+        // exact reachability: `metadata` already limits dev-dependencies strictly to each root
+        // (so a normal dependency `b`'s dev-dependency `util` never leaks into `a` in multi-root
+        // `--workspace` trees), while `cargo tree` drops optional dependencies enabled only by
+        // unselected workspace members.
+        if let Some(existing) = facts.reachable_dep_linkable_crates.get_mut(&manifest_rel) {
+            existing.retain(|c| dep_crates.contains(c));
+        } else {
+            facts
+                .reachable_dep_linkable_crates
+                .insert(manifest_rel, dep_crates);
+        }
         updated_any = true;
     }
     updated_any
@@ -5804,13 +5813,21 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "workspace-unified feature from sibling member must NOT block `-p a` when `cargo tree -p a` shows no active `util` dep"
         );
         // Conversely, when `cargo tree -p a --features util` includes `util`, collision MUST still reject!
+        let mut facts_unified_with_util = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(apply_cargo_metadata_json(
+            &mut facts_unified_with_util,
+            &dir,
+            &meta_reachable
+        ));
+        facts_unified_with_util.metadata_verified = true;
+        facts_unified_with_util.require_metadata = true;
         let tree_with_util = format!(
             "0a v0.1.0 ({}) || \n1util v0.1.0 ({}) || util\n",
             dir.join("a").display(),
             dir.join("util").display()
         );
         assert!(apply_cargo_tree_output(
-            &mut facts_unified,
+            &mut facts_unified_with_util,
             &dir,
             &tree_with_util
         ));
@@ -5821,9 +5838,76 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some("util::checks_a"),
                 Some(&dir),
                 Some("a"),
-                Some(&facts_unified),
+                Some(&facts_unified_with_util),
             ),
             "active `util` dependency in `cargo tree -p a --features util` MUST still reject ambiguous relative frame"
+        );
+
+        // Case 7: Multi-root `--workspace` tree with `a -> b` (normal) and `b -> util` (dev-only)
+        // MUST preserve metadata's dev-edge scoping so `b`'s dev-dep `util` does NOT collide with `a/tests/util.rs`!
+        let mut facts_multi = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_multi = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "util", "kind": ["test"] }]
+                },
+                {
+                    "id": "path+b",
+                    "name": "b",
+                    "manifest_path": dir.join("b").join("Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "b", "kind": ["lib"] }]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [{ "name": "util", "kind": ["lib"] }]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["path+b"],
+                        "deps": [{ "name": "b", "pkg": "path+b", "dep_kinds": [{ "kind": null, "target": null }] }]
+                    },
+                    {
+                        "id": "path+b",
+                        "dependencies": ["path+util"],
+                        "deps": [{ "name": "util", "pkg": "path+util", "dep_kinds": [{ "kind": "dev", "target": null }] }]
+                    },
+                    { "id": "path+util", "dependencies": [], "deps": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_multi,
+            &dir,
+            &meta_multi
+        ));
+        facts_multi.metadata_verified = true;
+        facts_multi.require_metadata = true;
+        let tree_multi = format!(
+            "0a v0.1.0 ({}) || \n1b v0.1.0 ({}) || b\n0b v0.1.0 ({}) || b\n1util v0.1.0 ({}) || util\n",
+            dir.join("a").display(),
+            dir.join("b").display(),
+            dir.join("b").display(),
+            dir.join("util").display()
+        );
+        assert!(apply_cargo_tree_output(&mut facts_multi, &dir, &tree_multi));
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_multi),
+            ),
+            "dependency `b`'s dev-dep `util` must NOT leak into `a` across multi-root `--workspace` tree"
         );
 
         // Case 5: `util` is ONLY a `[build-dependencies]` of `a` (dep_kinds = [{"kind": "build"}]) ->

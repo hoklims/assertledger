@@ -4101,7 +4101,24 @@ fn helper_assertion_call_chain_is_non_mutating(
         }
     }
     if root_name == Some("vi") {
-        let vi_root_idx = member_start.checked_sub(1);
+        let mut vi_root_idx = member_start.checked_sub(1);
+        // Step back across a global-object qualifier (`globalThis.vi.clearAllMocks()`,
+        // `window.vi.useFakeTimers()`, `globalThis?.vi.restoreAllMocks()`) so statement-context
+        // validation inspects the token preceding the complete receiver expression.
+        if let Some(r) = vi_root_idx {
+            if r >= 2
+                && tok_is_punct(tokens.get(r - 1), '.')
+                && tok_is_global_object(tokens.get(r - 2))
+            {
+                vi_root_idx = Some(r - 2);
+            } else if r >= 3
+                && tok_is_punct(tokens.get(r - 1), '.')
+                && tok_is_punct(tokens.get(r - 2), '?')
+                && tok_is_global_object(tokens.get(r - 3))
+            {
+                vi_root_idx = Some(r - 3);
+            }
+        }
         let is_fluent_vi_returner = |m: &str| {
             matches!(
                 m,
@@ -5110,7 +5127,6 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 };
                 if depth != 0
                     || !alias_is_locally_declared
-                    || is_js_assignment_op_at(&tokens, k)
                     || global_chain_has_dangerous_continuation(&tokens, k - 1)
                     || (has_str_or_escaped
                         && (k != i + 4
@@ -8938,6 +8954,18 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const g = window.location['pathname']['constructor']['constructor']('return this')();\n"
+        ));
+        // Harmless writes to locally shadowed DOM-alias containers (`parent[0] = 'b'`, `parent['x'] = 2`)
+        // AND global-qualified standalone `globalThis.vi.clearAllMocks();` MUST pass, while escaping
+        // `const v = globalThis.vi.clearAllMocks();` remains rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "const parent = ['a'];\nparent[0] = 'b';\nconst top = { x: 1 };\ntop['x'] = 2;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "globalThis.vi.clearAllMocks();\nwindow.vi.useFakeTimers();\nbeforeEach(() => globalThis.vi.restoreAllMocks());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const v = globalThis.vi.clearAllMocks();\n"
         ));
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
