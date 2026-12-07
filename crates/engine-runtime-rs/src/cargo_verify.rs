@@ -2347,6 +2347,7 @@ fn apply_cargo_metadata_json(
     // with `[lib] name = "other_util"`) does NOT falsely collide with `a/tests/util.rs`.
     let mut resolved_linkable_owners: HashMap<String, HashSet<String>> = HashMap::new();
     let mut pkg_id_to_linkable: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut proc_macro_pkg_ids: HashSet<String> = HashSet::new();
     let mut ws_manifest_to_pkg_id: HashMap<String, String> = HashMap::new();
     for pkg in packages {
         let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
@@ -2370,6 +2371,8 @@ fn apply_cargo_metadata_json(
         let Some(targets) = pkg.get("targets").and_then(Value::as_array) else {
             return false;
         };
+        let mut pkg_has_runtime_lib = false;
+        let mut pkg_has_proc_macro = false;
         for target in targets {
             let Some(tname) = target.get("name").and_then(Value::as_str) else {
                 continue;
@@ -2382,14 +2385,13 @@ fn apply_cargo_metadata_json(
                 .and_then(Value::as_array)
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
-            let is_linkable_crate = kinds.iter().any(|k| {
-                matches!(
-                    *k,
-                    "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
-                )
-            });
+            let is_runtime_linkable_crate = kinds
+                .iter()
+                .any(|k| matches!(*k, "lib" | "rlib" | "dylib" | "cdylib" | "staticlib"));
+            let is_proc_macro_target = kinds.contains(&"proc-macro");
             let is_candidate_target = kinds.iter().any(|k| matches!(*k, "bin" | "test"));
-            if is_linkable_crate {
+            if is_runtime_linkable_crate {
+                pkg_has_runtime_lib = true;
                 let norm = tname.replace('-', "_");
                 resolved_linkable_owners
                     .entry(norm.clone())
@@ -2403,6 +2405,14 @@ fn apply_cargo_metadata_json(
                     m.declared_crates.insert(norm.clone());
                     m.linkable_crates.insert(norm);
                 }
+            } else if is_proc_macro_target {
+                pkg_has_proc_macro = true;
+                // Proc-macro crates execute only at compile time (never linked into downstream
+                // test executables), so they are NOT registered as runtime collision owners,
+                // while still identifying their own crate name when tested directly.
+                if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
+                    m.declared_crates.insert(tname.replace('-', "_"));
+                }
             } else if is_workspace_manifest
                 && is_candidate_target
                 && let Some(m) = facts.manifests.get_mut(&owner_key)
@@ -2412,6 +2422,9 @@ fn apply_cargo_metadata_json(
                 // executables in sibling workspace members cannot be linked into this test.
                 m.declared_crates.insert(tname.replace('-', "_"));
             }
+        }
+        if pkg_has_proc_macro && !pkg_has_runtime_lib {
+            proc_macro_pkg_ids.insert(pkg_id.to_string());
         }
         if let Some(pkg_name) = pkg.get("name").and_then(Value::as_str)
             && !pkg_name.is_empty()
@@ -2491,6 +2504,9 @@ fn apply_cargo_metadata_json(
             while let Some(cur) = queue.pop_front() {
                 if let Some(neighbors) = adj_normal.get(cur) {
                     for &dep_id in neighbors {
+                        if proc_macro_pkg_ids.contains(dep_id) {
+                            continue;
+                        }
                         if visited.insert(dep_id) {
                             if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
                                 dep_crates.extend(crates.iter().cloned());
@@ -2503,6 +2519,9 @@ fn apply_cargo_metadata_json(
                     && let Some(dev_neighbors) = adj_dev.get(cur)
                 {
                     for &dep_id in dev_neighbors {
+                        if proc_macro_pkg_ids.contains(dep_id) {
+                            continue;
+                        }
                         if visited.insert(dep_id) {
                             if let Some(crates) = pkg_id_to_linkable.get(dep_id) {
                                 dep_crates.extend(crates.iter().cloned());
@@ -2655,7 +2674,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
             "tree".to_string(),
             "--offline".to_string(),
             "--edges".to_string(),
-            "no-build".to_string(),
+            "no-build,no-proc-macro".to_string(),
             "--prefix".to_string(),
             "depth".to_string(),
             "--format".to_string(),
@@ -2664,6 +2683,13 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         if let Some(triple) = resolve_effective_cargo_target_triple(cfg, cwd, env).await {
             tree_args.push("--target".to_string());
             tree_args.push(triple);
+        }
+        if let Some(pkg) = cfg.package {
+            if !is_safe_cargo_value(pkg) {
+                return;
+            }
+            tree_args.push("-p".to_string());
+            tree_args.push(pkg.to_string());
         }
         let mut tidx = 0usize;
         while tidx < cfg.extra_args.len() {
@@ -5893,6 +5919,78 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_build_only),
             ),
             "qualified trait impl frame `<u32 as util::Check>::check` MUST match local crate `util`"
+        );
+
+        // Case 6: Proc-macro dependency `util` (`kind: ["proc-macro"]`) and its compile-time-only
+        // descendant `pm_dep` (`kind: ["lib"]`) MUST be excluded from runtime test collisions!
+        let mut facts_pm = collect_pre_run_cargo_workspace_facts(&dir);
+        let meta_pm = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+a",
+                    "name": "a",
+                    "manifest_path": dir.join("a").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+util",
+                    "name": "util",
+                    "manifest_path": dir.join("util").join("Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "util", "kind": ["proc-macro"] }
+                    ]
+                },
+                {
+                    "id": "registry+pm_dep",
+                    "name": "pm_dep",
+                    "manifest_path": "/external/pm_dep/Cargo.toml",
+                    "targets": [
+                        { "name": "pm_dep", "kind": ["lib"] }
+                    ]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "path+a",
+                        "dependencies": ["path+util"],
+                        "deps": [
+                            { "name": "util", "pkg": "path+util", "dep_kinds": [{ "kind": null, "target": null }] }
+                        ]
+                    },
+                    {
+                        "id": "path+util",
+                        "dependencies": ["registry+pm_dep"],
+                        "deps": [
+                            { "name": "pm_dep", "pkg": "registry+pm_dep", "dep_kinds": [{ "kind": null, "target": null }] }
+                        ]
+                    },
+                    { "id": "registry+pm_dep", "dependencies": [], "deps": [] }
+                ]
+            }
+        });
+        assert!(apply_cargo_metadata_json(&mut facts_pm, &dir, &meta_pm));
+        facts_pm.metadata_verified = true;
+        facts_pm.require_metadata = true;
+        assert!(
+            !facts_pm
+                .reachable_dep_linkable_crates
+                .get(&normalize_ws_rel_key("a/Cargo.toml"))
+                .is_some_and(|s| s.contains("util") || s.contains("pm_dep")),
+            "proc-macro crate and its compile-time-only descendants must be excluded from runtime collisions"
+        );
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_pm),
+            ),
+            "proc-macro dependency `util` must NOT block runtime `a/tests/util.rs` attribution"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
