@@ -443,6 +443,10 @@ fn is_dangerous_computed_key(key: &str) -> bool {
                 | "unmock"
                 | "doUnmock"
                 | "getBuiltinModule"
+                | "getPrototypeOf"
+                | "setPrototypeOf"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
                 | "Error"
                 | "require"
                 | "extend"
@@ -637,6 +641,7 @@ struct PolicyCtx<'a> {
 
     // Symbol classifications discovered in Pass 1
     imported_assertion_symbols: HashSet<SymbolId>,
+    vitest_namespace_symbols: HashSet<SymbolId>,
     trusted_expect_symbols: HashSet<SymbolId>,
     trusted_lifecycle_symbols: HashSet<SymbolId>,
     vi_symbols: HashSet<SymbolId>,
@@ -669,6 +674,7 @@ impl<'a> PolicyCtx<'a> {
             profile,
             rejected: false,
             imported_assertion_symbols: HashSet::new(),
+            vitest_namespace_symbols: HashSet::new(),
             trusted_expect_symbols: HashSet::new(),
             trusted_lifecycle_symbols: HashSet::new(),
             vi_symbols: HashSet::new(),
@@ -828,6 +834,13 @@ impl<'a> PolicyCtx<'a> {
                 if member.property.name.as_str() == helper =>
             {
                 self.is_unresolved_global_object(&member.object)
+                    || matches!(
+                        unwrap_parens(&member.object),
+                        Expression::Identifier(id)
+                            if self
+                                .ref_symbol(id)
+                                .is_some_and(|sym| self.vitest_namespace_symbols.contains(&sym))
+                    )
             }
             _ => false,
         }
@@ -1023,6 +1036,9 @@ impl<'a> PolicyCtx<'a> {
                                     let local = ns.local.name.as_str();
                                     let sym = ns.local.symbol_id();
                                     if is_trusted_mod {
+                                        if spec == "vitest" {
+                                            self.vitest_namespace_symbols.insert(sym);
+                                        }
                                         self.imported_assertion_symbols.insert(sym);
                                     } else if self.is_candidate
                                         && is_protected_js_binding_name(local)
@@ -1921,10 +1937,24 @@ impl<'a> PolicyCtx<'a> {
                     if !is_first_arg {
                         return false;
                     }
-                    let is_trusted_hook = matches!(
-                        unwrap_parens(&call.callee),
-                        Expression::Identifier(id) if self.is_trusted_lifecycle_ident(id)
-                    );
+                    let is_trusted_hook = match unwrap_parens(&call.callee) {
+                        Expression::Identifier(id) => self.is_trusted_lifecycle_ident(id),
+                        Expression::StaticMemberExpression(m) => {
+                            self.profile
+                                .lifecycle_hook_names()
+                                .contains(&m.property.name.as_str())
+                                && matches!(
+                                    unwrap_parens(&m.object),
+                                    Expression::Identifier(id)
+                                        if self
+                                            .ref_symbol(id)
+                                            .is_some_and(|sym| {
+                                                self.vitest_namespace_symbols.contains(&sym)
+                                            })
+                                )
+                        }
+                        _ => false,
+                    };
                     return is_trusted_hook && self.call_is_unescaped_statement(parent_id);
                 }
                 _ => return false,
@@ -2027,15 +2057,11 @@ impl<'a> PolicyCtx<'a> {
         let Some(target) = call.arguments[0].as_expression() else {
             return false;
         };
-        // Target must be a plain identifier (never `window.document.defaultView` or global object).
-        let Expression::Identifier(target_id) = unwrap_ts_and_parens(target) else {
+        // Target must be a plain identifier or safe static dot-member chain (e.g. `api.fetchUser`),
+        // never a global object, protected binding, tainted DOM alias, or dangerous member.
+        let Some(target_spy_key) = self.safe_vi_mocked_target_key(target) else {
             return false;
         };
-        if is_global_object_name(target_id.name.as_str())
-            || is_protected_js_binding_name(target_id.name.as_str())
-        {
-            return false;
-        }
         // Optional 2nd arg (options) must be non-evaluative (e.g. `{ deep: true }` or `true`).
         if let Some(opt_arg) = call.arguments.get(1) {
             let Some(opt_expr) = opt_arg.as_expression() else {
@@ -2061,7 +2087,9 @@ impl<'a> PolicyCtx<'a> {
                     let gp_id = self.nodes.parent_id(parent_id);
                     if let AstKind::CallExpression(cfg_call) = self.nodes.kind(gp_id) {
                         // Block `.mockReturnThis()` / unsafe `.mockImplementation` on global spies!
-                        if self.global_spies.contains(target_id.name.as_str())
+                        if target_spy_key
+                            .as_deref()
+                            .is_some_and(|k| self.global_spies.contains(k))
                             && (prop == "mockReturnThis"
                                 || !self.mock_config_call_is_safe_for_global(prop, cfg_call))
                         {
@@ -2143,14 +2171,18 @@ impl<'a> PolicyCtx<'a> {
                     if is_dangerous_global_chain_member(prop) || prop == "extend" {
                         return false;
                     }
+                    // Check for terminal matcher invocation BEFORE advancing as a chain modifier
+                    // so dual-purpose Chai matchers like `.to.be.a('string')` / `.an('object')` work!
+                    let gp_id = self.nodes.parent_id(parent_id);
+                    if gp_id != parent_id
+                        && let AstKind::CallExpression(call) = self.nodes.kind(gp_id)
+                        && expr_span(&call.callee) == self.nodes.kind(parent_id).span()
+                    {
+                        return !self.vi_chain_has_dangerous_continuation(gp_id, false);
+                    }
                     if EXPECT_CHAIN_MODIFIERS.contains(&prop) {
                         cur = parent_id;
                         continue;
-                    }
-                    // Final matcher property must be invoked as a CallExpression and not escape into dangerous chain.
-                    let gp_id = self.nodes.parent_id(parent_id);
-                    if matches!(self.nodes.kind(gp_id), AstKind::CallExpression(_)) {
-                        return !self.vi_chain_has_dangerous_continuation(gp_id, false);
                     }
                     return false;
                 }
@@ -2913,8 +2945,14 @@ impl<'a> PolicyCtx<'a> {
                 return true;
             }
 
-            // `Object.defineProperty` / `Object.defineProperties`
-            if matches!(method, "defineProperty" | "defineProperties") {
+            // `Object.defineProperty` / `Object.defineProperties` / `Object.getOwnPropertyDescriptor(s)`
+            if matches!(
+                method,
+                "defineProperty"
+                    | "defineProperties"
+                    | "getOwnPropertyDescriptor"
+                    | "getOwnPropertyDescriptors"
+            ) {
                 if self.is_candidate {
                     return true;
                 }
@@ -2925,7 +2963,7 @@ impl<'a> PolicyCtx<'a> {
                 {
                     return true;
                 }
-                if method == "defineProperty" {
+                if matches!(method, "defineProperty" | "getOwnPropertyDescriptor") {
                     let Some(prop_arg) = call.arguments.get(1).and_then(|a| a.as_expression())
                     else {
                         return true;
@@ -2937,6 +2975,26 @@ impl<'a> PolicyCtx<'a> {
                 } else if self.call_args_mention_forged_error_or_protected(call) {
                     return true;
                 }
+            }
+
+            // Reflective extraction off protected built-ins/globals (`Object.values(Object)`,
+            // `Object.entries(globalThis)`, `Object.getOwnPropertyNames(Object)`, `Object.create(Object.prototype)`).
+            if matches!(
+                method,
+                "values"
+                    | "entries"
+                    | "keys"
+                    | "getOwnPropertyNames"
+                    | "getOwnPropertySymbols"
+                    | "create"
+            ) && matches!(obj, Expression::Identifier(id) if id.name.as_str() == "Object")
+                && call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|target| self.expr_touches_protected_or_global(target))
+            {
+                return true;
             }
 
             // `Object.assign(...)`
@@ -3136,6 +3194,39 @@ impl<'a> PolicyCtx<'a> {
                 && self.ident_is_aliased_value(node_id)
             {
                 return true;
+            }
+            // Reject aliasing/destructuring `Object` (`const O = Object`, `const { values } = Object`)
+            // in candidates: allow only `Object.<method>(...)`, `typeof Object`, `x instanceof Object`,
+            // and `expect.any(Object)`.
+            if name == "Object" && self.ref_symbol(id).is_none() {
+                let p = self.nodes.parent_id(node_id);
+                let allowed = match self.nodes.kind(p) {
+                    AstKind::StaticMemberExpression(m)
+                        if expr_span(&m.object) == self.nodes.kind(node_id).span() =>
+                    {
+                        true
+                    }
+                    AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
+                    AstKind::BinaryExpression(b)
+                        if b.operator == oxc_ast::ast::BinaryOperator::Instanceof
+                            && expr_span(&b.right) == self.nodes.kind(node_id).span() =>
+                    {
+                        true
+                    }
+                    AstKind::CallExpression(c) => matches!(
+                        unwrap_parens(&c.callee),
+                        Expression::StaticMemberExpression(m)
+                            if m.property.name.as_str() == "any"
+                                && matches!(
+                                    unwrap_parens(&m.object),
+                                    Expression::Identifier(e) if e.name.as_str() == "expect"
+                                )
+                    ),
+                    _ => false,
+                };
+                if !allowed {
+                    return true;
+                }
             }
             // Reject aliasing `process` (`const p = process`) in candidates.
             if name == "process"
@@ -3444,7 +3535,7 @@ impl<'a> PolicyCtx<'a> {
                 if self.is_in_erased_ts_context(ref_node) {
                     continue;
                 }
-                if !self.assertion_reference_is_safe(ref_node, name) {
+                if !self.assertion_reference_is_safe_with_sym(ref_node, name, Some(sym)) {
                     self.rejected = true;
                     return;
                 }
@@ -3509,7 +3600,55 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn safe_vi_mocked_target_key(&self, expr: &Expression<'_>) -> Option<Option<String>> {
+        let mut cur = unwrap_ts_and_parens(expr);
+        let mut stepped = false;
+        let mut steps = 0usize;
+        while steps < 8 {
+            steps += 1;
+            match cur {
+                Expression::Identifier(id) => {
+                    let name = id.name.as_str();
+                    if is_global_object_name(name)
+                        || is_protected_js_binding_name(name)
+                        || self.ref_symbol(id).is_some_and(|sym| {
+                            self.tainted_dom_symbols.contains(&sym)
+                                || self.imported_assertion_symbols.contains(&sym)
+                                || self.vi_symbols.contains(&sym)
+                        })
+                    {
+                        return None;
+                    }
+                    return Some(if stepped {
+                        None
+                    } else {
+                        Some(name.to_string())
+                    });
+                }
+                Expression::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    if is_dangerous_global_chain_member(prop) || is_dangerous_computed_key(prop) {
+                        return None;
+                    }
+                    stepped = true;
+                    cur = unwrap_ts_and_parens(&m.object);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn assertion_reference_is_safe(&self, ident_node_id: NodeId, name: &str) -> bool {
+        self.assertion_reference_is_safe_with_sym(ident_node_id, name, None)
+    }
+
+    fn assertion_reference_is_safe_with_sym(
+        &self,
+        ident_node_id: NodeId,
+        name: &str,
+        sym: Option<SymbolId>,
+    ) -> bool {
         let p = self.nodes.parent_id(ident_node_id);
         // Allow `typeof assert` / `typeof expect`
         if matches!(
@@ -3588,6 +3727,35 @@ impl<'a> PolicyCtx<'a> {
                             ) && !self.vi_chain_has_dangerous_continuation(ggp, false);
                         }
                         _ => return false,
+                    }
+                }
+                // Namespace-qualified Vitest runner helpers (`import * as vitest from 'vitest';
+                // vitest.test(...)`, `vitest.describe(...)`, `vitest.beforeEach(...)`, `vitest.vi.<safe>(...)`).
+                if sym.is_some_and(|s| self.vitest_namespace_symbols.contains(&s)) {
+                    if prop == self.profile.runner_helper_name() {
+                        let gp = self.nodes.parent_id(p);
+                        if gp != p
+                            && matches!(self.nodes.kind(gp), AstKind::StaticMemberExpression(_))
+                        {
+                            let ggp = self.nodes.parent_id(gp);
+                            if self.validated_vi_call_nodes.contains(&ggp) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    if self
+                        .profile
+                        .allowed_runner_non_assertion_exports()
+                        .contains(&prop)
+                    {
+                        let gp = self.nodes.parent_id(p);
+                        return gp != p
+                            && matches!(
+                                self.nodes.kind(gp),
+                                AstKind::CallExpression(c) if expr_span(&c.callee) == self.nodes.kind(p).span()
+                            )
+                            && !self.vi_chain_has_dangerous_continuation(gp, false);
                     }
                 }
                 // `assert.<ALLOWED_ASSERT_METHODS>(...)`
@@ -3990,6 +4158,8 @@ fn is_dangerous_destructure_key(key: &str) -> bool {
             | "getBuiltinModule"
             | "getPrototypeOf"
             | "setPrototypeOf"
+            | "getOwnPropertyDescriptor"
+            | "getOwnPropertyDescriptors"
             | "__defineGetter__"
             | "__defineSetter__"
             | "__lookupGetter__"

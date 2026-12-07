@@ -1784,4 +1784,77 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(!source_patches_global_js_assertion_api(
         "export const isFn = (x: unknown) => x instanceof Function && typeof eval === 'function';\n"
     ));
+
+    // 5. Callable Chai chain modifiers (`.to.be.a('string')`, `.an('object')`),
+    //    namespace-qualified Vitest helpers (`import * as vitest from 'vitest'; vitest.test(...)`),
+    //    and safe member-expression targets for `vi.mocked(api.fetchUser)` MUST pass,
+    //    while dangerous variants remain rejected.
+    assert!(!source_shadows_js_assertion_api(
+        "import { expect } from 'chai';\nexpect('hello').to.be.a('string');\nexpect({}).to.be.an('object');\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import * as vitest from 'vitest';\nvitest.describe('suite', () => {\n  vitest.beforeEach(() => vitest.vi.clearAllMocks());\n  vitest.test('works', () => {\n    vitest.expect(1).toBe(1);\n  });\n});\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import * as vitest from 'vitest';\nconst leak = vitest.expect;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import * as vitest from 'vitest';\nvitest.assert.equal = TypeError;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi, expect } from 'vitest';\nimport * as api from './api';\nvi.mocked(api.fetchUser).mockResolvedValue({ id: 1 });\nexpect(vi.mocked(api.fetchUser)).toHaveBeenCalled();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.mocked(window.document.defaultView).mockResolvedValue({ id: 1 });\n"
+    ));
+
+    // 6. Single-file components (`.vue` / `.svelte`) imported by tests: normal `<template>` +
+    //    `<script setup lang="ts">` MUST pass, while tampering inside `<script>` MUST be caught!
+    let sfc_ws =
+        std::env::temp_dir().join(format!("assertledger-vitest-sfc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sfc_ws);
+    std::fs::create_dir_all(sfc_ws.join("src")).expect("mkdir sfc src");
+    std::fs::write(
+        sfc_ws.join("src/Widget.vue"),
+        "<template><div class=\"box\">{{ label }}</div></template>\n<script setup lang=\"ts\">\nexport const label: string = 'hello';\n</script>\n<style scoped>.box { color: red; }</style>\n",
+    )
+    .expect("write Widget.vue");
+    let mut sfc_cands = HashMap::new();
+    sfc_cands.insert(
+        "tests/widget.test.ts".to_string(),
+        "import Widget from '../src/Widget.vue';\nimport { test, expect } from 'vitest';\ntest('ok', () => expect(Widget).toBeDefined());\n".to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(&sfc_ws, &sfc_cands));
+
+    std::fs::write(
+        sfc_ws.join("src/Widget.vue"),
+        "<template><div /></template>\n<script setup lang=\"ts\">\nimport { assert } from 'vitest';\nassert.equal = TypeError;\n</script>\n",
+    )
+    .expect("write tampered Widget.vue");
+    assert!(workspace_shadows_js_assertion_api(&sfc_ws, &sfc_cands));
+    let _ = std::fs::remove_dir_all(&sfc_ws);
+
+    // 7. Reflective recovery of protected built-ins (`Object.getOwnPropertyDescriptors(Object)`,
+    //    `Object.getOwnPropertyDescriptor(Object, ...)`, `Object.values(Object)`) MUST be blocked!
+    assert!(source_shadows_js_assertion_api(
+        "const gp = Object.getOwnPropertyDescriptors(Object)['getPrototypeOf'].value;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const d = Object.getOwnPropertyDescriptor(Object, 'getPrototypeOf');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const vals = Object.values(Object);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const { getOwnPropertyDescriptors } = Object;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const d = Object.getOwnPropertyDescriptors(Object);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const entries = Object.entries(Object);\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('ok', () => { const obj = { a: 1 }; expect(Object.keys(obj)).toEqual(['a']); expect(Object.values(obj)).toEqual([1]); });\n"
+    ));
 }

@@ -22,6 +22,104 @@ use super::policy::{
 
 const WORKSPACE_JS_SCAN_FILE_LIMIT: usize = 4096;
 
+fn is_sfc_component_file(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "vue" => Some("vue"),
+        "svelte" => Some("svelte"),
+        "astro" => Some("astro"),
+        _ => None,
+    }
+}
+
+/// Extracts executable `<script>` blocks (and `.astro` frontmatter) from single-file
+/// component formats (`.vue`, `.svelte`, `.astro`) so their JS/TS code is audited
+/// fail-closed without rejecting surrounding HTML/CSS template markup.
+/// Returns `Err(())` on malformed/unclosed `<script` tags so callers fail closed.
+fn extract_sfc_script_blocks(source: &str, kind: &str) -> Result<Vec<(String, &'static str)>, ()> {
+    let mut blocks: Vec<(String, &'static str)> = Vec::new();
+    let mut rest = source;
+
+    // Astro frontmatter: leading `---` ... `---` block (TypeScript)
+    if kind == "astro" {
+        let trimmed = rest.trim_start_matches('\u{feff}');
+        if let Some(after_open) = trimmed
+            .strip_prefix("---\r\n")
+            .or_else(|| trimmed.strip_prefix("---\n"))
+        {
+            if let Some(close_pos) = after_open
+                .find("\n---")
+                .or_else(|| after_open.find("\r\n---"))
+            {
+                let fm = &after_open[..close_pos];
+                blocks.push((fm.to_string(), "sfc_frontmatter.ts"));
+                let skip = if after_open[close_pos..].starts_with("\r\n---") {
+                    close_pos + 5
+                } else {
+                    close_pos + 4
+                };
+                rest = &after_open[skip..];
+            } else {
+                return Err(());
+            }
+        }
+    }
+
+    let bytes = rest.as_bytes();
+    let lower = rest.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < lower_bytes.len() {
+        let Some(rel) = lower[pos..].find("<script") else {
+            break;
+        };
+        let tag_start = pos + rel;
+        let after_kw = tag_start + "<script".len();
+        // Ensure `<script` is followed by whitespace, `>`, or `/` (not `<scriptfoo>`).
+        if let Some(&b) = bytes.get(after_kw)
+            && !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        {
+            pos = after_kw;
+            continue;
+        }
+        let Some(gt_rel) = lower[after_kw..].find('>') else {
+            return Err(());
+        };
+        let open_end = after_kw + gt_rel;
+        let open_attrs = &lower[after_kw..open_end];
+        if open_attrs.contains("src=") || open_attrs.contains("src ") {
+            // Fail closed on external `<script src="...">` inside SFCs.
+            return Err(());
+        }
+        if open_attrs.trim_end().ends_with('/') {
+            pos = open_end + 1;
+            continue;
+        }
+        let body_start = open_end + 1;
+        let Some(close_rel) = lower[body_start..].find("</script") else {
+            return Err(());
+        };
+        let body_end = body_start + close_rel;
+        let Some(close_gt_rel) = lower[body_end..].find('>') else {
+            return Err(());
+        };
+        let virtual_name = if open_attrs.contains("tsx") {
+            "sfc.tsx"
+        } else if open_attrs.contains("jsx") {
+            "sfc.jsx"
+        } else if open_attrs.contains("ts") {
+            "sfc.ts"
+        } else {
+            "sfc.js"
+        };
+        blocks.push((rest[body_start..body_end].to_string(), virtual_name));
+        pos = body_end + close_gt_rel + 1;
+    }
+
+    Ok(blocks)
+}
+
 fn shebang_kind(source: &str) -> Option<bool> {
     let first_line = source.lines().next()?;
     let rest = first_line.strip_prefix("#!")?;
@@ -99,6 +197,38 @@ fn candidate_imported_helpers_patch_assertions(
         let Ok(text) = std::fs::read_to_string(&target) else {
             return true;
         };
+        if let Some(sfc_kind) = is_sfc_component_file(&target) {
+            let Ok(blocks) = extract_sfc_script_blocks(&text, sfc_kind) else {
+                return true;
+            };
+            let mut combined_scripts = String::new();
+            for (script_src, virtual_name) in blocks {
+                let vpath = Path::new(virtual_name);
+                let summary = analyze_file(&script_src, Some(vpath), false, profile);
+                if summary.rejected {
+                    return true;
+                }
+                collected_stubbed_globals.extend(summary.stubbed_globals);
+                collected_global_spies.extend(summary.global_spies);
+                let Ok(next_specs) = extract_relative_module_specifiers(&script_src, Some(vpath))
+                else {
+                    return true;
+                };
+                if let Some(next_dir) = target.parent() {
+                    for next_spec in next_specs {
+                        queue.push_back((next_dir.to_path_buf(), next_spec));
+                    }
+                }
+                if !combined_scripts.is_empty() {
+                    combined_scripts.push('\n');
+                }
+                combined_scripts.push_str(&script_src);
+            }
+            if !combined_scripts.is_empty() {
+                audited_files.insert(target.clone(), combined_scripts);
+            }
+            continue;
+        }
         let summary = analyze_file(&text, Some(&target), false, profile);
         if summary.rejected {
             return true;
