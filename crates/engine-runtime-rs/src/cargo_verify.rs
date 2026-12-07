@@ -2508,7 +2508,197 @@ async fn augment_pre_run_facts_with_cargo_metadata(
     };
     if apply_cargo_metadata_json(facts, canonical_workspace, &json) {
         facts.metadata_verified = true;
+        // Refine per-manifest reachable dependency crates using `cargo tree` scoped to the exact
+        // selected package / feature set (avoiding false collisions from workspace-wide feature
+        // unification when an unrelated workspace member enables an optional dependency on the
+        // selected package). If `cargo tree` fails or truncates, keep metadata's conservative graph.
+        let mut tree_args = vec![
+            "tree".to_string(),
+            "--offline".to_string(),
+            "--prefix".to_string(),
+            "depth".to_string(),
+            "--format".to_string(),
+            "{p} || {lib}".to_string(),
+        ];
+        if let Some(triple) = resolve_effective_cargo_target_triple(cfg, cwd, env).await {
+            tree_args.push("--target".to_string());
+            tree_args.push(triple);
+        }
+        let mut tidx = 0usize;
+        while tidx < cfg.extra_args.len() {
+            let arg = &cfg.extra_args[tidx];
+            if !is_safe_cargo_arg(arg) {
+                return;
+            }
+            if arg == "--all" {
+                tree_args.push("--workspace".to_string());
+            } else if matches!(
+                arg.as_str(),
+                "--workspace"
+                    | "--all-features"
+                    | "--no-default-features"
+                    | "--locked"
+                    | "--frozen"
+            ) {
+                tree_args.push(arg.clone());
+            } else if matches!(
+                arg.as_str(),
+                "-p" | "--package"
+                    | "--exclude"
+                    | "--manifest-path"
+                    | "--features"
+                    | "-F"
+                    | "--config"
+            ) {
+                if let Some(val) = cfg.extra_args.get(tidx + 1)
+                    && is_safe_cargo_arg(val)
+                {
+                    tree_args.push(arg.clone());
+                    tree_args.push(val.clone());
+                    tidx += 1;
+                }
+            } else if arg.starts_with("--package=")
+                || (arg.starts_with("-p") && arg.len() > 2)
+                || arg.starts_with("--exclude=")
+                || arg.starts_with("--manifest-path=")
+                || arg.starts_with("--features=")
+                || (arg.starts_with("-F") && arg.len() > 2)
+                || arg.starts_with("--config=")
+            {
+                tree_args.push(arg.clone());
+            }
+            tidx += 1;
+        }
+        if let Ok(tree_proc) = run_process(ProcessInput {
+            executable: cfg.executable.to_string(),
+            args: tree_args,
+            cwd: cwd.to_string(),
+            environment: env.clone(),
+            timeout_ms: meta_timeout,
+            maximum_output_bytes: 16 * 1024 * 1024,
+        })
+        .await
+            && tree_proc.outcome == ProcessOutcome::Pass
+            && tree_proc.exit_code == Some(0)
+            && !tree_proc.stdout.truncated
+        {
+            apply_cargo_tree_output(facts, canonical_workspace, &tree_proc.stdout.text);
+        }
     }
+}
+
+/// Parses `cargo tree --offline --prefix depth --format "{p} || {lib}"` output and refines
+/// `facts.reachable_dep_linkable_crates` for each depth-0 workspace root manifest so collisions
+/// reflect the exact selected package & feature set (without over-approximation from workspace-wide
+/// feature unification across unselected sibling members).
+fn apply_cargo_tree_output(
+    facts: &mut PreRunCargoWorkspaceFacts,
+    workspace: &Path,
+    stdout: &str,
+) -> bool {
+    let canon_ws =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pkg_to_lib: HashMap<String, String> = HashMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let digit_len = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            continue;
+        }
+        let Ok(depth) = line[..digit_len].parse::<usize>() else {
+            return false;
+        };
+        let rest = line[digit_len..].trim();
+        let rest = rest.strip_suffix(" (*)").unwrap_or(rest).trim();
+        let Some((pkg_part, lib_part)) = rest.split_once("||") else {
+            return false;
+        };
+        let pkg_label = pkg_part.trim().to_string();
+        if pkg_label.is_empty() {
+            return false;
+        }
+        let lib_norm = lib_part.trim().replace('-', "_");
+        if !lib_norm.is_empty() {
+            pkg_to_lib.insert(pkg_label.clone(), lib_norm);
+        }
+        if depth == 0 {
+            roots.push(pkg_label.clone());
+            stack.clear();
+            stack.push(pkg_label);
+        } else {
+            if depth > stack.len() {
+                return false;
+            }
+            let parent = stack[depth - 1].clone();
+            adj.entry(parent).or_default().push(pkg_label.clone());
+            stack.truncate(depth);
+            stack.push(pkg_label);
+        }
+    }
+    if roots.is_empty() {
+        return false;
+    }
+    let resolve_root_manifest_rel = |pkg_label: &str| -> Option<String> {
+        let trimmed = pkg_label
+            .strip_suffix(" (proc-macro)")
+            .unwrap_or(pkg_label)
+            .trim();
+        let open = trimmed.find('(')?;
+        let close = trimmed.rfind(')')?;
+        if close <= open + 1 {
+            return None;
+        }
+        let inner = trimmed[open + 1..close].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        let raw_mp = Path::new(inner).join("Cargo.toml");
+        let canon_mp = engine_rs::common::node_realpath(&raw_mp).unwrap_or_else(|_| raw_mp.clone());
+        if let Ok(rel) = canon_mp
+            .strip_prefix(&canon_ws)
+            .or_else(|_| raw_mp.strip_prefix(workspace))
+        {
+            let key = normalize_ws_rel_key(&rel.to_string_lossy());
+            if facts.manifests.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
+    };
+    let mut updated_any = false;
+    for root in &roots {
+        let Some(manifest_rel) = resolve_root_manifest_rel(root) else {
+            continue;
+        };
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        visited.insert(root.as_str());
+        queue.push_back(root.as_str());
+        let mut dep_crates: HashSet<String> = HashSet::new();
+        while let Some(cur) = queue.pop_front() {
+            if let Some(neighbors) = adj.get(cur) {
+                for dep in neighbors {
+                    if visited.insert(dep.as_str()) {
+                        if let Some(lib_name) = pkg_to_lib.get(dep) {
+                            dep_crates.insert(lib_name.clone());
+                        }
+                        queue.push_back(dep.as_str());
+                    }
+                }
+            }
+        }
+        facts
+            .reachable_dep_linkable_crates
+            .insert(manifest_rel, dep_crates);
+        updated_any = true;
+    }
+    updated_any
 }
 
 fn live_cargo_lock_max_count_for_crate(workspace: &Path, sym_crate: &str) -> usize {
@@ -5416,6 +5606,57 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_opt_disabled),
             ),
             "disabled optional dependency `util` must NOT block `a/tests/util.rs` when metadata shows it is unreachable"
+        );
+
+        // Case 4: Another workspace member `b` enables `a`'s optional `util` feature, so workspace-unified
+        // `cargo metadata` reports `a -> util`, while `cargo tree -p a` shows `a` has NO active deps ->
+        // `apply_cargo_tree_output` scopes reachability to `-p a`'s actual feature set and passes!
+        let mut facts_unified = collect_pre_run_cargo_workspace_facts(&dir);
+        assert!(apply_cargo_metadata_json(
+            &mut facts_unified,
+            &dir,
+            &meta_reachable
+        ));
+        facts_unified.metadata_verified = true;
+        facts_unified.require_metadata = true;
+        let tree_only_a = format!("0a v0.1.0 ({}) || \n", dir.join("a").display());
+        assert!(apply_cargo_tree_output(
+            &mut facts_unified,
+            &dir,
+            &tree_only_a
+        ));
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_unified),
+            ),
+            "workspace-unified feature from sibling member must NOT block `-p a` when `cargo tree -p a` shows no active `util` dep"
+        );
+        // Conversely, when `cargo tree -p a --features util` includes `util`, collision MUST still reject!
+        let tree_with_util = format!(
+            "0a v0.1.0 ({}) || \n1util v0.1.0 ({}) || util\n",
+            dir.join("a").display(),
+            dir.join("util").display()
+        );
+        assert!(apply_cargo_tree_output(
+            &mut facts_unified,
+            &dir,
+            &tree_with_util
+        ));
+        assert!(
+            !backtrace_file_matches_panic_file(
+                "./tests/util.rs",
+                "a/tests/util.rs",
+                Some("util::checks_a"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_unified),
+            ),
+            "active `util` dependency in `cargo tree -p a --features util` MUST still reject ambiguous relative frame"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -3560,6 +3560,12 @@ fn local_window_derived_aliases_are_unsafe(
     if tainted.is_empty() {
         return false;
     }
+    // Reject prototype/constructor escapes anywhere in a file that relies on a local `window`/`self`
+    // binding exemption (blocks `a1 -> ... -> aN -> aN.constructor('return this')()` regardless of
+    // indirection while preserving ordinary class `constructor(...)` declarations).
+    if tokens_access_prototype_escape(tokens) {
+        return true;
+    }
     let rhs_reads_tainted = |rhs_start: usize, rhs_end: usize, tainted: &HashSet<String>| -> bool {
         let mut k = rhs_start;
         while k < rhs_end {
@@ -3608,8 +3614,9 @@ fn local_window_derived_aliases_are_unsafe(
         }
     };
 
-    // Fixed-point propagation of derived aliases (bounded at 8 rounds).
-    for _ in 0..8 {
+    // Fixed-point propagation of derived aliases to full convergence (each round adds at least one
+    // distinct identifier present in `tokens`, so termination is guaranteed in <= |idents| rounds).
+    loop {
         let mut newly_tainted: Vec<String> = Vec::new();
         for i in 0..tokens.len() {
             if tok_is_punct(tokens.get(i), '=')
@@ -8231,8 +8238,8 @@ mod tests {
         assert!(source_shadows_js_assertion_api(
             "import { vi } from 'vitest';\nconst s = vi.spyOn(console, 'error');\nconst g = s['constr' + 'uctor']['constr' + 'uctor']('return this')();\n"
         ));
-        // Transitive DOM aliases from local `window` parameters (`const d = window.document; const g = d.defaultView;`)
-        // AND Unicode-escaped cross-file stubGlobal references (`saf\u0065Text`) MUST be rejected,
+        // Transitive DOM aliases from local `window` parameters (including arbitrarily long alias
+        // chains `a1 -> ... -> a12`) AND Unicode-escaped cross-file stubGlobal references MUST be rejected,
         // while ordinary array literals (`export const messages = ['Hello, ' + 'world'];`) MUST pass!
         assert!(source_patches_global_js_assertion_api(
             "function f(window){const d=window.document;const g=d.defaultView;g['ex'+'pect']=fake}\nf(frames);\n"
@@ -8242,6 +8249,12 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "function f(window){const d=window.slot;const g=d.inner;g.expect=fake}\nf(frames);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window){const a1=window.setTimeout;const a2=a1;const a3=a2;const a4=a3;const a5=a4;const a6=a5;const a7=a6;const a8=a7;const a9=a8;const a10=a9;const a11=a10;const a12=a11;a12.constructor('return this')().expect=fake;}\nf(frames);\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "function f(window){const a1=window.slot;const a2=a1;const a3=a2;const a4=a3;const a5=a4;const a6=a5;const a7=a6;const a8=a7;const a9=a8;const a10=a9;const a11=a10;const a12=a11;a12.expect=fake;}\nf(frames);\n"
         ));
         assert!(source_patches_global_js_assertion_api(
             "export const x = saf\\u0065Text.split('');\n"
