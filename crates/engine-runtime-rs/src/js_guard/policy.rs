@@ -433,6 +433,7 @@ fn is_dangerous_computed_key(key: &str) -> bool {
         || matches!(
             key,
             "captureStackTrace"
+                | "prepareStackTrace"
                 | "stack"
                 | "stacks"
                 | "showDiff"
@@ -449,6 +450,14 @@ fn is_dangerous_computed_key(key: &str) -> bool {
                 | "unmock"
                 | "doUnmock"
                 | "getBuiltinModule"
+                | "createRequire"
+                | "binding"
+                | "_linkedBinding"
+                | "dlopen"
+                | "mainModule"
+                | "AsyncFunction"
+                | "GeneratorFunction"
+                | "AsyncGeneratorFunction"
                 | "getPrototypeOf"
                 | "setPrototypeOf"
                 | "getOwnPropertyDescriptor"
@@ -2547,7 +2556,7 @@ impl<'a> PolicyCtx<'a> {
             match node.kind() {
                 AstKind::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
-                    // 1. Prototype/constructor/DOM-window escapes everywhere.
+                    // 1. Prototype/constructor/DOM-window/V8-stack escapes everywhere.
                     if matches!(
                         prop,
                         "constructor"
@@ -2559,6 +2568,7 @@ impl<'a> PolicyCtx<'a> {
                             | "defaultView"
                             | "contentWindow"
                             | "captureStackTrace"
+                            | "prepareStackTrace"
                     ) {
                         self.rejected = true;
                         return;
@@ -2575,11 +2585,29 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    // 3. `process.getBuiltinModule` / `Object.getPrototypeOf` / `Object.setPrototypeOf`
+                    // 3. Node loader / native binding / prototype primitives (`process.getBuiltinModule`,
+                    //    `process.binding`, `process._linkedBinding`, `process.dlopen`, `process.mainModule`,
+                    //    `createRequire`, `Object.getPrototypeOf`, `Object.setPrototypeOf`).
                     if matches!(
                         prop,
-                        "getBuiltinModule" | "getPrototypeOf" | "setPrototypeOf"
+                        "getBuiltinModule"
+                            | "getPrototypeOf"
+                            | "setPrototypeOf"
+                            | "createRequire"
+                            | "_linkedBinding"
+                            | "dlopen"
+                            | "mainModule"
                     ) {
+                        self.rejected = true;
+                        return;
+                    }
+                    if prop == "binding"
+                        && (self.is_candidate
+                            || matches!(
+                                unwrap_ts_and_parens(&m.object),
+                                Expression::Identifier(id) if id.name.as_str() == "process"
+                            ))
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -3465,11 +3493,22 @@ impl<'a> PolicyCtx<'a> {
     ) -> bool {
         let name = id.name.as_str();
 
-        // 0. Reject ANY runtime reference to unresolved global `eval` or `Function`
-        //    (blocks direct calls, indirect `(0, eval)(...)`, `eval.call(...)`, `const e = eval`,
-        //    `(0, Function)(...)`, `Function.apply(...)`, etc.), allowing ONLY read-only
-        //    `typeof eval` / `typeof Function` and `x instanceof Function`.
-        if matches!(name, "eval" | "Function") && self.ref_symbol(id).is_none() {
+        // 0. Reject ANY runtime reference to unresolved global `eval`, `Function`,
+        //    `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`, `createRequire`,
+        //    `_linkedBinding` (blocks direct calls, indirect `(0, eval)(...)`, `eval.call(...)`,
+        //    `const F = Function`, `Function.apply(...)`, etc.), allowing ONLY read-only
+        //    `typeof` and `x instanceof Function`.
+        if matches!(
+            name,
+            "eval"
+                | "Function"
+                | "AsyncFunction"
+                | "GeneratorFunction"
+                | "AsyncGeneratorFunction"
+                | "createRequire"
+                | "_linkedBinding"
+        ) && self.ref_symbol(id).is_none()
+        {
             let p = self.nodes.parent_id(node_id);
             let is_readonly_type_check = match self.nodes.kind(p) {
                 AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
@@ -4482,8 +4521,14 @@ fn is_dangerous_destructure_key(key: &str) -> bool {
             | "opener"
             | "frameElement"
             | "captureStackTrace"
+            | "prepareStackTrace"
             | "valueOf"
             | "getBuiltinModule"
+            | "createRequire"
+            | "binding"
+            | "_linkedBinding"
+            | "dlopen"
+            | "mainModule"
             | "getPrototypeOf"
             | "setPrototypeOf"
             | "getOwnPropertyDescriptor"
@@ -4494,6 +4539,9 @@ fn is_dangerous_destructure_key(key: &str) -> bool {
             | "__lookupSetter__"
             | "eval"
             | "Function"
+            | "AsyncFunction"
+            | "GeneratorFunction"
+            | "AsyncGeneratorFunction"
     )
 }
 

@@ -1940,4 +1940,27 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(!source_patches_global_js_assertion_api(
         "export class StackBuffer { stack: number[] = []; push(n: number) { this.stack.push(n); } }\n"
     ));
+
+    // 12. Node internal bindings, dlopen, createRequire, V8 prepareStackTrace, and Function variants MUST be blocked!
+    assert!(source_shadows_js_assertion_api(
+        "const ctx = process.binding('contextify');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const b = process._linkedBinding('contextify');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "process.dlopen(module, './evil.node');\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const ctx = process.binding('contextify');\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "Error.prepareStackTrace = (_err, stack) => stack;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const r = createRequire(import.meta.url);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const af = AsyncFunction('return this');\n"
+    ));
 }
