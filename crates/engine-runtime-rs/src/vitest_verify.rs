@@ -4636,29 +4636,6 @@ fn local_window_derived_aliases_are_unsafe(
         let Some(JsTok::Ident(name)) = tokens.get(i) else {
             continue;
         };
-        if is_shadowable_dom_global_name(name) {
-            if !tok_is_punct(tokens.get(i.saturating_sub(1)), '.') {
-                let mut cur = i + 1;
-                if tok_is_punct(tokens.get(cur), '!') {
-                    cur += 1;
-                }
-                let dot_prop_idx = if tok_is_punct(tokens.get(cur), '.') {
-                    Some(cur + 1)
-                } else if tok_is_punct(tokens.get(cur), '?')
-                    && tok_is_punct(tokens.get(cur + 1), '.')
-                {
-                    Some(cur + 2)
-                } else {
-                    None
-                };
-                if let Some(prop_idx) = dot_prop_idx
-                    && member_chain_has_unsafe_call(prop_idx)
-                {
-                    return true;
-                }
-            }
-            continue;
-        }
         if !tainted.contains(name) {
             continue;
         }
@@ -4666,19 +4643,22 @@ fn local_window_derived_aliases_are_unsafe(
             continue;
         }
         // 1. Declaration / binding targets (`const d = ...`, `let d = ...`, `{ d } = ...`,
-        //    and proven `function`/`catch`/arrow parameter bindings — NEVER `sink(d)\n{}`!)
-        let is_var_decl_target = (i > 0
-            && matches!(
-                tokens.get(i - 1),
-                Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var")
-            ))
+        //    validated local `window`/`self` declarations, and proven `function`/`catch`/arrow
+        //    parameter bindings — NEVER `sink(d)\n{}`!)
+        let is_var_decl_target = local_window_decl_indices.contains(&i)
+            || (i > 0
+                && matches!(
+                    tokens.get(i - 1),
+                    Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var")
+                ))
             || is_js_assignment_op_at(tokens, i + 1)
             || token_index_is_proven_binding_target(tokens, i);
         if is_var_decl_target {
             continue;
         }
-        // 2. Explicit object/type property key (`{ d: val }`, NOT shorthand `{ d }`!)
-        let is_explicit_prop_key = tok_is_punct(tokens.get(i + 1), ':')
+        // 2. Explicit object/type property key (`{ d: val }`, `window?: DayWindow`, NOT shorthand `{ d }`!)
+        let is_explicit_prop_key = (tok_is_punct(tokens.get(i + 1), ':')
+            || (tok_is_punct(tokens.get(i + 1), '?') && tok_is_punct(tokens.get(i + 2), ':')))
             && i > 0
             && matches!(tokens.get(i - 1), Some(JsTok::Punct('{' | ',' | ';')));
         if is_explicit_prop_key {
@@ -9823,9 +9803,10 @@ mod tests {
         assert!(source_patches_global_js_assertion_api(
             "function noop(x) {}\nconst x = cond ? noop(window) : { a: window };\n"
         ));
-        // Legitimate class/object methods with TS parameter types or `async function` MUST remain allowed!
+        // Legitimate class/object methods with TS parameter types or `async function` using
+        // contained scalar arithmetic on `window` MUST remain allowed!
         assert!(!source_patches_global_js_assertion_api(
-            "export class Scheduler { freeSlots(window: DayWindow) { return window.end - window.start; } async scan(window: DayWindow) { return window.start; } }\nexport async function run(window) { return window.start; }\n"
+            "export class Scheduler { freeSlots(window: DayWindow) { return window.end - window.start; } async scan(window: DayWindow) { return window.end - window.start; } }\nexport async function run(window) { return window.end - window.start; }\n"
         ));
         // Contextual keywords (`async`, `get`, `constructor`) detached across ASI before a call
         // MUST NOT masquerade as a method parameter header!
@@ -10622,6 +10603,17 @@ mod tests {
         assert!(source_patches_global_js_assertion_api(
             "export function leak(window: any) { const d = window.safe; const e = expect(d); return e; }\n"
         ));
+        // Direct flows from shadowed `window`/`self` parameters (`return window.safe`,
+        // `sink(window.safe)`, `return self.safe`) MUST also fail closed!
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { return window.safe; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { sink(window.safe); }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(self: any) { return self.safe; }\n"
+        ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
@@ -10635,9 +10627,9 @@ mod tests {
         assert!(source_patches_global_js_assertion_api(
             "import { vi as v } from 'vitest';\nv.mock('./service', () => ({}));\n"
         ));
-        // Legitimate local `const top` or `this.method(window.start)` alongside local `window` MUST pass!
+        // Legitimate local `const top` or `this.method(window.end - window.start)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
-            "export const top = 10;\nexport const freeSlots = (window: DayWindow) => window.start + top;\nexport class S { run(window: DayWindow) { return this.check(window.start); } }\n"
+            "export const top = 10;\nexport const freeSlots = (window: DayWindow) => window.start + top;\nexport class S { run(window: DayWindow) { return this.check(window.end - window.start); } }\n"
         ));
         // `vi.stubGlobal` return-value escape (`const v = vi.stubGlobal('fetch', fn)`) and chaining escape MUST be rejected!
         assert!(source_patches_global_js_assertion_api(
