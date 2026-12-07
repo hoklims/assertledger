@@ -1227,7 +1227,6 @@ fn is_js_assignment_op_at(tokens: &[JsTok], idx: usize) -> bool {
 
 const ALLOWED_VI_SAFE_METHODS: &[&str] = &[
     "fn",
-    "mocked",
     "isFakeTimers",
     "isMockFunction",
     "useFakeTimers",
@@ -1404,6 +1403,49 @@ fn is_safe_vi_helper_call(
                     Some(None)
                 }
                 _ => None,
+            }
+        }
+        "mocked" => {
+            // `vi.mocked(fn[, options])` is a TypeScript identity helper returning its first
+            // argument at runtime. Allow ONLY a plain non-global, non-protected identifier or
+            // safe dot-property chain (blocking `vi.mocked(window.document.defaultView)`,
+            // `vi.mocked(globalThis)`, computed brackets, and `[...]` indexing on the return value).
+            let close_p = find_matching_paren(tokens, paren_idx)?;
+            if tok_is_punct(tokens.get(close_p + 1), '[') {
+                return None;
+            }
+            let Some(JsTok::Ident(root)) = tokens.get(paren_idx + 1) else {
+                return None;
+            };
+            if is_protected_js_global_stub_target(root) || root == "document" {
+                return None;
+            }
+            let mut cur = paren_idx + 2;
+            while cur < close_p && tok_is_punct(tokens.get(cur), '.') {
+                let Some(JsTok::Ident(prop)) = tokens.get(cur + 1) else {
+                    return None;
+                };
+                if is_protected_js_global_stub_target(prop)
+                    || matches!(
+                        prop.as_str(),
+                        "document"
+                            | "defaultView"
+                            | "contentWindow"
+                            | "ownerDocument"
+                            | "opener"
+                            | "constructor"
+                            | "__proto__"
+                            | "valueOf"
+                    )
+                {
+                    return None;
+                }
+                cur += 2;
+            }
+            if cur == close_p || tok_is_punct(tokens.get(cur), ',') {
+                Some(None)
+            } else {
+                None
             }
         }
         "stubEnv" => {
@@ -2756,10 +2798,40 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                             | "top"
                             | "parent"
                             | "valueOf"
+                            | "constructor"
+                            | "__proto__"
+                            | "defaultView"
+                            | "contentWindow"
+                            | "ownerDocument"
+                            | "opener"
                     ) || (is_protected_js_binding_name(prop)
                         && (is_delete || is_js_assignment_op_at(&tokens, prop_idx + 1)))
                     {
                         return true;
+                    } else {
+                        // Also reject prototype/DOM-window escapes or computed brackets anywhere
+                        // further along a `window.<a.b...>` / `globalThis.<a.b...>` chain
+                        // (e.g. `window.document.defaultView`, `window.a.constructor`, `window.document['defaultView']`).
+                        let (chain_end, _) = walk_js_member_chain_end(&tokens, prop_idx);
+                        if tokens[prop_idx + 1..chain_end].iter().any(|t| {
+                            matches!(t, JsTok::Punct('['))
+                                || matches!(
+                                    t,
+                                    JsTok::Ident(s)
+                                        if matches!(
+                                            s.as_str(),
+                                            "constructor"
+                                                | "__proto__"
+                                                | "defaultView"
+                                                | "contentWindow"
+                                                | "ownerDocument"
+                                                | "opener"
+                                                | "valueOf"
+                                        )
+                                )
+                        }) {
+                            return true;
+                        }
                     }
                 } else {
                     return true;
@@ -2772,6 +2844,12 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                                 s.as_str(),
                                 "vi" | "process"
                                     | "valueOf"
+                                    | "constructor"
+                                    | "__proto__"
+                                    | "defaultView"
+                                    | "contentWindow"
+                                    | "ownerDocument"
+                                    | "opener"
                                     | "globalThis"
                                     | "global"
                                     | "window"
@@ -6092,6 +6170,25 @@ mod tests {
         ));
         assert!(source_shadows_js_assertion_api(
             "const g = []['filter']['constr\\u0075ctor']('return this')();\n"
+        ));
+        // `vi.mocked(...)` identity escapes and `window.constructor.constructor(...)` escapes MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst original = vi.mocked(window.document.defaultView)['ex' + 'pect'];\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "import { vi } from 'vitest';\nconst original = vi.mocked(window.document.defaultView)['ex' + 'pect'];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst x = vi.mocked(fetch)['ex' + 'pect'];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const window = {};\nconst g = window.constructor.constructor('return this')();\ng.expect = fake;\n"
+        ));
+        assert!(source_shadows_js_assertion_api(
+            "const window = {};\nconst g = window.constructor.constructor('return this')();\ng.expect = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.document.defaultView;\n"
         ));
         // Legitimate local `const top` or `this.method(window.start)` alongside local `window` MUST pass!
         assert!(!source_patches_global_js_assertion_api(
