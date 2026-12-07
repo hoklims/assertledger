@@ -217,6 +217,23 @@ const EXPECT_CHAIN_MODIFIERS: &[&str] = &[
     "any", "all", "a", "an", "soft", "poll", "strict",
 ];
 
+const CHAI_TERMINAL_ASSERTION_GETTERS: &[&str] = &[
+    "ok",
+    "true",
+    "false",
+    "null",
+    "undefined",
+    "NaN",
+    "exist",
+    "empty",
+    "arguments",
+    "Arguments",
+    "extensible",
+    "sealed",
+    "frozen",
+    "finite",
+];
+
 const SAFE_PURE_STRING_OR_ARRAY_METHODS: &[&str] = &[
     "split",
     "match",
@@ -2231,12 +2248,12 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn vi_mocked_dot_mock_is_inside_trusted_expect(&self, dot_mock_node_id: NodeId) -> bool {
-        // Expect `.calls` (optionally `.length`), then directly arg 0 of trusted `expect(...)` with matcher!
+        // Expect `.calls` / `.results` / `.lastCall` (optionally `.length`), then directly arg 0 of trusted `expect(...)` with matcher!
         let p1 = self.nodes.parent_id(dot_mock_node_id);
         let AstKind::StaticMemberExpression(m1) = self.nodes.kind(p1) else {
             return false;
         };
-        if !matches!(m1.property.name.as_str(), "calls" | "results") {
+        if !matches!(m1.property.name.as_str(), "calls" | "results" | "lastCall") {
             return false;
         }
         let mut cur = p1;
@@ -2307,12 +2324,90 @@ impl<'a> PolicyCtx<'a> {
                         cur = parent_id;
                         continue;
                     }
+                    if CHAI_TERMINAL_ASSERTION_GETTERS.contains(&prop) {
+                        // Allow chaining further through Chai modifiers (e.g. `.to.exist.and.to.equal(1)`).
+                        if gp_id != parent_id
+                            && let AstKind::StaticMemberExpression(next_m) = self.nodes.kind(gp_id)
+                            && expr_span(unwrap_parens(&next_m.object)) == m.span
+                            && EXPECT_CHAIN_MODIFIERS.contains(&next_m.property.name.as_str())
+                        {
+                            cur = parent_id;
+                            continue;
+                        }
+                        // Otherwise the getter must terminate an unescaped assertion statement
+                        // (e.g. `expect(val).to.be.true;` or `test('ok', () => expect(val).to.be.empty)`).
+                        return self.chai_getter_is_unescaped(parent_id);
+                    }
                     return false;
                 }
                 _ => return false,
             }
         }
         false
+    }
+
+    fn chai_getter_is_unescaped(&self, getter_node_id: NodeId) -> bool {
+        let mut cur = getter_node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) | AstKind::AwaitExpression(_) => {
+                    cur = parent_id;
+                }
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Void => {
+                    cur = parent_id;
+                }
+                AstKind::ExpressionStatement(_) => return true,
+                AstKind::ArrowFunctionExpression(arrow) => {
+                    if arrow.body.as_expression().is_some() {
+                        return self.arrow_is_trusted_lifecycle_hook_arg(parent_id)
+                            || self.arrow_is_trusted_test_callback_arg(parent_id);
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn arrow_is_trusted_test_callback_arg(&self, arrow_node_id: NodeId) -> bool {
+        let mut cur = arrow_node_id;
+        loop {
+            let parent_id = self.nodes.parent_id(cur);
+            if parent_id == cur {
+                return false;
+            }
+            match self.nodes.kind(parent_id) {
+                AstKind::ParenthesizedExpression(_) => cur = parent_id,
+                AstKind::CallExpression(call) => {
+                    let is_arg = call
+                        .arguments
+                        .iter()
+                        .filter_map(|a| a.as_expression())
+                        .any(|e| expr_span(e) == self.nodes.kind(cur).span());
+                    if !is_arg {
+                        return false;
+                    }
+                    let is_test_call = match unwrap_parens(&call.callee) {
+                        Expression::Identifier(id) => {
+                            matches!(id.name.as_str(), "test" | "it")
+                        }
+                        Expression::StaticMemberExpression(m) => {
+                            matches!(
+                                m.property.name.as_str(),
+                                "test" | "it" | "only" | "skip" | "concurrent" | "sequential"
+                            )
+                        }
+                        _ => false,
+                    };
+                    return is_test_call && self.call_is_unescaped_statement(parent_id);
+                }
+                _ => return false,
+            }
+        }
     }
 
     fn validate_vi_spy_on_call(&mut self, node_id: NodeId, call: &CallExpression<'a>) -> bool {
@@ -2967,7 +3062,9 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::PropertyDefinition(pd) => {
-                    if !pd.declare
+                    let is_ambient = pd.declare
+                        || (self.is_in_ambient_declaration(node_id) && pd.value.is_none());
+                    if !is_ambient
                         && self.class_member_forges_error(
                             node_id,
                             &pd.key,
@@ -2980,25 +3077,32 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::AccessorProperty(ap) => {
-                    if self.class_member_forges_error(
-                        node_id,
-                        &ap.key,
-                        ap.computed,
-                        ap.value.as_ref(),
-                    ) {
+                    let is_ambient = self.is_in_ambient_declaration(node_id) && ap.value.is_none();
+                    if !is_ambient
+                        && self.class_member_forges_error(
+                            node_id,
+                            &ap.key,
+                            ap.computed,
+                            ap.value.as_ref(),
+                        )
+                    {
                         self.rejected = true;
                         return;
                     }
                 }
                 AstKind::MethodDefinition(md) => {
-                    if !matches!(md.kind, MethodDefinitionKind::Constructor)
+                    let is_ambient =
+                        self.is_in_ambient_declaration(node_id) && md.value.body.is_none();
+                    if !is_ambient
+                        && !matches!(md.kind, MethodDefinitionKind::Constructor)
                         && self.class_member_forges_error(node_id, &md.key, md.computed, None)
                     {
                         self.rejected = true;
                         return;
                     }
                     // Reject getters returning forged AssertionError strings (`get name() { return 'AssertionError'; }`).
-                    if matches!(md.kind, MethodDefinitionKind::Get)
+                    if !is_ambient
+                        && matches!(md.kind, MethodDefinitionKind::Get)
                         && self.function_returns_forged_assertion_str(&md.value)
                     {
                         self.rejected = true;
@@ -3008,6 +3112,19 @@ impl<'a> PolicyCtx<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn is_in_ambient_declaration(&self, node_id: NodeId) -> bool {
+        for kind in self.nodes.ancestor_kinds(node_id) {
+            match kind {
+                AstKind::Class(c) if c.declare => return true,
+                AstKind::TSNamespaceDeclaration(ns) if ns.declare => return true,
+                AstKind::TSExternalModuleDeclaration(m) if m.declare => return true,
+                AstKind::TSGlobalDeclaration(g) if g.declare => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     fn candidate_computed_key_is_safe(&self, expr: &Expression<'_>) -> bool {
@@ -4580,11 +4697,13 @@ impl<'a> PolicyCtx<'a> {
     }
 
     /// For a stubbed global `<name>` (or `globalThis.<name>`):
-    /// - ONLY allowed: `typeof <name>`, direct call `<name>(...)` without dangerous continuation
-    ///   (and in non-candidates, or in candidates without mock mutation!), or standalone trusted `expect(<name>).<matcher>(...)`.
-    /// - Rejects: `const box = globalThis.box`, `safeText.split('')`, `fetch.mockReturnValue(...)`,
-    ///   `const g = fetch.getMockName()`, `fn(fetch)`, etc.!
-    fn stubbed_global_expr_use_is_safe(&self, expr_node_id: NodeId, _is_candidate: bool) -> bool {
+    /// - ONLY allowed: `typeof <name>`, direct call `<name>(...)` without dangerous continuation,
+    ///   standalone trusted `expect(<name>).<matcher>(...)`, or (in non-candidate files only)
+    ///   discarded, argument-validated mock cleanup/config calls (`fetch.mockClear()`,
+    ///   `fetch.mockReset()`, `fetch.mockResolvedValue({ ok: true })`).
+    /// - Rejects: `const box = globalThis.box`, `safeText.split('')`, `const g = fetch.mockClear()`,
+    ///   `fetch.mockReturnThis()`, `const g = fetch.getMockName()`, `fn(fetch)`, and candidate mutations!
+    fn stubbed_global_expr_use_is_safe(&self, expr_node_id: NodeId, is_candidate: bool) -> bool {
         let mut cur = expr_node_id;
         loop {
             let p = self.nodes.parent_id(cur);
@@ -4594,6 +4713,21 @@ impl<'a> PolicyCtx<'a> {
             match self.nodes.kind(p) {
                 AstKind::ChainExpression(_) => cur = p,
                 AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => return true,
+                AstKind::StaticMemberExpression(m) if !is_candidate => {
+                    if expr_span(unwrap_parens(&m.object)) != self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    let prop = m.property.name.as_str();
+                    let gp = self.nodes.parent_id(p);
+                    if gp != p
+                        && let AstKind::CallExpression(cfg_call) = self.nodes.kind(gp)
+                        && expr_span(unwrap_parens(&cfg_call.callee)) == m.span
+                        && self.mock_config_call_is_safe_for_global(prop, cfg_call)
+                    {
+                        return self.call_is_unescaped_statement(gp);
+                    }
+                    return false;
+                }
                 AstKind::CallExpression(call) => {
                     // Direct call `<name>(...)` (e.g. `fetch(url)`)
                     if expr_span(&call.callee) == self.nodes.kind(cur).span() {

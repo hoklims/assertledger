@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{CallExpression, ChainElement, Expression};
+use oxc_ast::ast::{CallExpression, ChainElement, Expression, StaticMemberExpression};
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
 use oxc_span::Span;
@@ -21,6 +21,23 @@ const CHAIN_MODIFIERS: &[&str] = &[
     "not", "resolves", "rejects", "to", "be", "been", "is", "that", "which", "and", "has", "have",
     "with", "at", "of", "same", "but", "does", "still", "also", "deep", "nested", "own", "ordered",
     "any", "all", "a", "an", "soft", "poll", "strict",
+];
+
+const CHAI_TERMINAL_ASSERTION_GETTERS: &[&str] = &[
+    "ok",
+    "true",
+    "false",
+    "null",
+    "undefined",
+    "NaN",
+    "exist",
+    "empty",
+    "arguments",
+    "Arguments",
+    "extensible",
+    "sealed",
+    "frozen",
+    "finite",
 ];
 
 /// Independently verifies that the exact `(line, column)` throw site inside `source`
@@ -79,6 +96,22 @@ impl<'a> Visit<'a> for CallSiteFinder {
             return;
         }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        if self.matched {
+            return;
+        }
+        let prop_name = member.property.name.as_str();
+        if CHAI_TERMINAL_ASSERTION_GETTERS.contains(&prop_name)
+            && let Some(root_span) = resolve_assertion_receiver_root(&member.object, prop_name)
+            && (span_contains_offset(member.property.span, self.target)
+                || span_contains_offset(root_span, self.target))
+        {
+            self.matched = true;
+            return;
+        }
+        walk::walk_static_member_expression(self, member);
     }
 }
 

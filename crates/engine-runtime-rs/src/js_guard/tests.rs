@@ -2051,4 +2051,91 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     );
     assert!(workspace_shadows_js_assertion_api(&cts_ws, &cts_cands));
     let _ = std::fs::remove_dir_all(&cts_ws);
+
+    // 16. Safe discarded cleanup/config calls on stubbed workspace globals MUST work in non-candidate files,
+    //     while escapes, unsafe payloads, and candidate mutations stay rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', vi.fn());\nfetch.mockClear();\nfetch.mockReset();\nfetch.mockResolvedValue({ ok: true });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', vi.fn());\nconst g = fetch.mockClear();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', vi.fn());\nfetch.mockReturnThis();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', vi.fn());\nfetch.mockReturnValue(globalThis);\n"
+    ));
+    // Cross-file: candidate calling `fetch.mockClear()` on a workspace-stubbed global stays rejected.
+    let stub_ws = std::env::temp_dir().join(format!(
+        "assertledger-js-guard-stub-cleanup-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&stub_ws);
+    std::fs::create_dir_all(stub_ws.join("tests")).expect("mkdir stub tests");
+    std::fs::write(
+        stub_ws.join("tests/setup.ts"),
+        "import { vi } from 'vitest';\nvi.stubGlobal('fetch', vi.fn());\nfetch.mockClear();\n",
+    )
+    .expect("write setup.ts");
+    let mut stub_cands_ok = HashMap::new();
+    stub_cands_ok.insert(
+        "tests/ok.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\ntest('ok', async () => {\n  await fetch('/api');\n  expect(1).toBe(1);\n});\n".to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(
+        &stub_ws,
+        &stub_cands_ok
+    ));
+    let mut stub_cands_bad = HashMap::new();
+    stub_cands_bad.insert(
+        "tests/bad.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\ntest('bad', () => {\n  fetch.mockClear();\n  expect(1).toBe(1);\n});\n".to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(
+        &stub_ws,
+        &stub_cands_bad
+    ));
+    let _ = std::fs::remove_dir_all(&stub_ws);
+
+    // 17. Chai terminal property getters (`.to.be.true`, `.to.be.undefined`, `.to.be.empty`, `.to.exist.and...`)
+    //     MUST be allowed as unescaped assertions, while escapes/mutations stay rejected!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('chai getters', () => {\n  expect(true).to.be.true;\n  expect(undefined).to.be.undefined;\n  expect([]).to.be.empty;\n  expect(1).to.exist.and.to.equal(1);\n});\ntest('concise', () => expect(true).to.be.true);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { expect } from 'vitest';\nexport function check(v: unknown) { expect(v).to.be.ok; }\n"
+    ));
+    assert!(source_site_is_js_assertion_call(
+        "expect(true).to.be.true;\n",
+        1,
+        20
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { expect } from 'vitest';\nconst leaked = expect(true).to.be.true;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { expect } from 'vitest';\nexpect(true).to.be.true.constructor;\n"
+    ));
+
+    // 18. Ambient TypeScript `declare class` / `declare namespace` Error declarations MUST be skipped,
+    //     while runtime Error classes forging `stack` stay rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "export declare class NetworkError extends Error {\n  stack: string;\n  readonly name: string;\n}\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "declare namespace Net {\n  class TimeoutError extends Error {\n    stack: string;\n  }\n}\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export class NetworkError extends Error {\n  stack = 'AssertionError: forged';\n}\n"
+    ));
+
+    // 19. Read-only `vi.mocked(fn).mock.lastCall` MUST be allowed inside trusted `expect(...)`,
+    //     while `.mock.contexts` / `.mock.instances` stay rejected!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect, vi } from 'vitest';\nimport { fetchUser } from './api';\ntest('lastCall', () => {\n  expect(vi.mocked(fetchUser).mock.lastCall).toEqual(['id-1']);\n  expect(vi.mocked(fetchUser).mock.lastCall.length).toBe(1);\n});\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { test, expect, vi } from 'vitest';\nimport { fetchUser } from './api';\ntest('contexts', () => {\n  expect(vi.mocked(fetchUser).mock.contexts).toEqual([]);\n});\n"
+    ));
 }
