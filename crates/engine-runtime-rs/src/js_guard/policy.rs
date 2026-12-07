@@ -500,6 +500,32 @@ pub(crate) fn source_shadows_js_assertion_api(
     analyze_file(source, path, true, profile).rejected
 }
 
+/// Parses and audits a file ONLY if it parses as valid JS/TS (used for unrelated
+/// extensionless workspace files such as `.husky/pre-commit` or `NOTICE`).
+/// Returns `None` when the file is not valid JS/TS syntax.
+pub(crate) fn analyze_file_if_valid_js(
+    source: &str,
+    path: Option<&Path>,
+    profile: JsGuardProfile,
+) -> Option<FileGuardSummary> {
+    let allocator = Allocator::default();
+    let parsed = parse_js_ts(&allocator, source, path).ok()?;
+
+    let sem_ret = SemanticBuilder::new()
+        .with_build_nodes(true)
+        .build(&parsed.program);
+    let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
+
+    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, false, profile);
+    ctx.run();
+
+    Some(FileGuardSummary {
+        rejected: ctx.rejected,
+        stubbed_globals: ctx.stubbed_globals.into_iter().collect(),
+        global_spies: ctx.global_spies.into_iter().collect(),
+    })
+}
+
 /// Full single-file AST + semantic audit returning both verdict and installed stub/spy names.
 pub(crate) fn analyze_file(
     source: &str,
@@ -2853,10 +2879,25 @@ impl<'a> PolicyCtx<'a> {
                     return true;
                 };
                 if escaped
-                    || self.profile.is_trusted_assertion_module(&spec)
                     || self.profile.is_assertion_module_subpath_or_query(&spec)
                     || is_dangerous_js_loader_module(&spec)
                 {
+                    return true;
+                }
+                if self.profile.is_trusted_assertion_module(&spec) {
+                    if !self.is_candidate {
+                        let root_kind = if matches!(
+                            spec.as_str(),
+                            "node:assert" | "node:assert/strict" | "assert" | "assert/strict"
+                        ) {
+                            "assert"
+                        } else {
+                            "chai"
+                        };
+                        if self.assertion_reference_is_safe(call_node_id, root_kind) {
+                            return false;
+                        }
+                    }
                     return true;
                 }
             }
@@ -3063,6 +3104,27 @@ impl<'a> PolicyCtx<'a> {
     ) -> bool {
         let name = id.name.as_str();
 
+        // 0. Reject ANY runtime reference to unresolved global `eval` or `Function`
+        //    (blocks direct calls, indirect `(0, eval)(...)`, `eval.call(...)`, `const e = eval`,
+        //    `(0, Function)(...)`, `Function.apply(...)`, etc.), allowing ONLY read-only
+        //    `typeof eval` / `typeof Function` and `x instanceof Function`.
+        if matches!(name, "eval" | "Function") && self.ref_symbol(id).is_none() {
+            let p = self.nodes.parent_id(node_id);
+            let is_readonly_type_check = match self.nodes.kind(p) {
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
+                AstKind::BinaryExpression(b)
+                    if b.operator == oxc_ast::ast::BinaryOperator::Instanceof
+                        && expr_span(&b.right) == self.nodes.kind(node_id).span() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !is_readonly_type_check {
+                return true;
+            }
+        }
+
         // 1. Candidate-only bans on `Reflect`, `stacks`, `showDiff`, `ChaiAssertionError`.
         if self.is_candidate {
             if name == "Reflect" || matches!(name, "stacks" | "showDiff" | "ChaiAssertionError") {
@@ -3267,6 +3329,16 @@ impl<'a> PolicyCtx<'a> {
                             self.nodes.parent_kind(parent_id),
                             AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof
                         )
+                    {
+                        return true;
+                    }
+                    // Special case 2b: read-only global-qualified assertion calls in workspace files
+                    // (`globalThis.expect(v).toBe(e)`, `globalThis.assert.strictEqual(1, 1)`),
+                    // while still rejecting aliases, writes, and `expect.extend`.
+                    if !saw_member
+                        && !self.is_candidate
+                        && is_reserved_js_assertion_name(prop)
+                        && self.assertion_reference_is_safe(parent_id, prop)
                     {
                         return true;
                     }
@@ -3922,6 +3994,8 @@ fn is_dangerous_destructure_key(key: &str) -> bool {
             | "__defineSetter__"
             | "__lookupGetter__"
             | "__lookupSetter__"
+            | "eval"
+            | "Function"
     )
 }
 

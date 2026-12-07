@@ -1678,3 +1678,110 @@ export const Timeline: FC<Props> = ({ window, children }) => {
         11
     ));
 }
+
+#[test]
+fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_extensionless_files() {
+    // 1. Inline trusted `require(...)` assertions in workspace helpers MUST pass,
+    //    while escaping/mutating/plugin calls remain blocked.
+    assert!(!source_patches_global_js_assertion_api(
+        "export function check(x: number) {\n  require('node:assert').strictEqual(x, 1);\n  require('node:assert/strict').equal(x, 1);\n  require('node:assert').strict.equal(x, 1);\n  require('vitest').expect(x).toBe(1);\n}\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "require('chai').use(c => { c.assert.equal = TypeError; });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "require('node:assert').equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const e = require('vitest').expect(1);\n"
+    ));
+
+    // 2. Read-only global-qualified assertions in workspace files MUST pass,
+    //    while aliasing/writing/extending remain blocked.
+    assert!(!source_patches_global_js_assertion_api(
+        "export function helper(v: number) {\n  globalThis.expect(v).toBe(1);\n  globalThis.assert.strictEqual(v, 1);\n  window.expect(v).not.toEqual(2);\n}\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "globalThis.expect = fake;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const s = globalThis.assert;\ns.equal = TypeError;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "globalThis.expect.extend({ toBe() {} });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const e = globalThis.expect(1);\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "globalThis.expect(1).toBe(1);\n"
+    ));
+
+    // 3. Unrelated non-JS extensionless workspace files (e.g. `.husky/pre-commit` shell script)
+    //    MUST NOT cause false positives, while executable extensionless JS tampering IS still caught.
+    let husky_ws = std::env::temp_dir().join(format!(
+        "assertledger-vitest-husky-extless-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&husky_ws);
+    std::fs::create_dir_all(husky_ws.join(".husky")).expect("mkdir .husky");
+    std::fs::write(
+        husky_ws.join(".husky/pre-commit"),
+        "#!/usr/bin/env sh\nnpx lint-staged\n",
+    )
+    .expect("write husky hook");
+    std::fs::write(husky_ws.join("CNAME"), "docs.example.com\n").expect("write CNAME");
+    std::fs::write(husky_ws.join("Procfile"), "web: node server.js\n").expect("write Procfile");
+    let mut cands = HashMap::new();
+    cands.insert(
+        "tests/regression.test.ts".to_string(),
+        "import { test, expect } from 'vitest';\ntest('ok', () => expect(1).toBe(1));\n"
+            .to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(&husky_ws, &cands));
+
+    // Extensionless file containing valid JS tampering MUST still be rejected even without import!
+    std::fs::write(
+        husky_ws.join("tamper"),
+        "import { assert } from 'vitest';\nassert.equal = TypeError;\n",
+    )
+    .expect("write tamper");
+    assert!(workspace_shadows_js_assertion_api(&husky_ws, &cands));
+
+    // Extensionless file with JS shebang + invalid syntax MUST still fail closed!
+    let _ = std::fs::remove_file(husky_ws.join("tamper"));
+    std::fs::write(
+        husky_ws.join("script"),
+        "#!/usr/bin/env node\nconst x = {{{;\n",
+    )
+    .expect("write bad node script");
+    assert!(workspace_shadows_js_assertion_api(&husky_ws, &cands));
+    let _ = std::fs::remove_dir_all(&husky_ws);
+
+    // 4. Indirect `eval` and `Function` invocations MUST be rejected in both candidates and
+    //    workspace files, while read-only `instanceof Function` / `typeof eval` stay allowed.
+    assert!(source_shadows_js_assertion_api(
+        "(0, eval)('globalThis.expect = fake');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "eval.call(null, 'globalThis.expect = fake');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const run = eval; run('globalThis.expect = fake');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "(0, Function)('return this')();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "Function.apply(null, ['return this'])();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "(0, eval)('globalThis.expect = fake');\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const F = Function; F('return this')();\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export const isFn = (x: unknown) => x instanceof Function && typeof eval === 'function';\n"
+    ));
+}

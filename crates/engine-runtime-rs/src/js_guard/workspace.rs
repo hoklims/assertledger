@@ -16,10 +16,23 @@ use super::imports::{
     resolve_local_js_module,
 };
 use super::policy::{
-    analyze_file, source_leaks_global_spy_mock_state, source_violates_stubbed_globals,
+    analyze_file, analyze_file_if_valid_js, source_leaks_global_spy_mock_state,
+    source_violates_stubbed_globals,
 };
 
 const WORKSPACE_JS_SCAN_FILE_LIMIT: usize = 4096;
+
+fn shebang_kind(source: &str) -> Option<bool> {
+    let first_line = source.lines().next()?;
+    let rest = first_line.strip_prefix("#!")?;
+    let lower = rest.to_ascii_lowercase();
+    let is_js = lower.contains("node")
+        || lower.contains("bun")
+        || lower.contains("deno")
+        || lower.contains("tsx")
+        || lower.contains("ts-node");
+    Some(is_js)
+}
 
 /// Transitively audits every relative module imported by candidate files regardless of
 /// directory name (`dist/`, `coverage/`, etc.), skipping known non-executable static/binary
@@ -162,14 +175,17 @@ pub(crate) fn workspace_shadows_js_assertion_api(
             }
             if ft.is_dir() {
                 stack.push(path);
-            } else if ft.is_file()
-                && (is_executable_js_ts_file_name(&name_str)
-                    || (!name_str.contains('.')
-                        && !matches!(
-                            name_str.as_ref(),
-                            "LICENSE" | "Makefile" | "Dockerfile" | "README" | "CHANGELOG"
-                        )))
-            {
+            } else if ft.is_file() {
+                let is_js_ext = is_executable_js_ts_file_name(&name_str);
+                let is_extensionless = !is_js_ext
+                    && !name_str.contains('.')
+                    && !matches!(
+                        name_str.as_ref(),
+                        "LICENSE" | "Makefile" | "Dockerfile" | "README" | "CHANGELOG"
+                    );
+                if !is_js_ext && !is_extensionless {
+                    continue;
+                }
                 inspected += 1;
                 if inspected > WORKSPACE_JS_SCAN_FILE_LIMIT {
                     // Fail closed if workspace exceeds our scan budget.
@@ -180,7 +196,23 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                     continue;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    let summary = analyze_file(&text, Some(&path), false, profile);
+                    let summary = if is_js_ext {
+                        analyze_file(&text, Some(&path), false, profile)
+                    } else {
+                        match shebang_kind(&text) {
+                            // Non-JS shebang (e.g. `#!/bin/sh`, `#!/usr/bin/env bash`, `#!/usr/bin/env python3`): skip.
+                            Some(false) => continue,
+                            // Explicit JS/TS shebang (`#!/usr/bin/env node`): fail-closed full audit.
+                            Some(true) => analyze_file(&text, Some(&path), false, profile),
+                            // No shebang on unrelated extensionless file (e.g. `.husky/pre-commit` with `npx lint-staged`,
+                            // `CNAME`, `NOTICE`): audit if valid JS/TS, skip non-JS text files (candidate-imported
+                            // extensionless files are still audited fail-closed in step 2).
+                            None => match analyze_file_if_valid_js(&text, Some(&path), profile) {
+                                Some(s) => s,
+                                None => continue,
+                            },
+                        }
+                    };
                     if summary.rejected {
                         return true;
                     }
