@@ -12,8 +12,8 @@ use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, AssignmentOperator, AssignmentTarget, BindingPattern, CallExpression, ChainElement,
     Expression, FormalParameter, ImportDeclarationSpecifier, MethodDefinitionKind,
-    ObjectPropertyKind, PropertyKey, Statement, UnaryOperator, VariableDeclarationKind,
-    VariableDeclarator,
+    ObjectPropertyKind, PropertyKey, Statement, TSModuleReference, UnaryOperator,
+    VariableDeclarationKind, VariableDeclarator,
 };
 use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_span::GetSpan;
@@ -780,7 +780,6 @@ impl<'a> PolicyCtx<'a> {
                     | AstKind::TSTypeOperator(_)
                     | AstKind::TSInferType(_)
                     | AstKind::TSImportType(_)
-                    | AstKind::TSQualifiedName(_)
                     | AstKind::TSCallSignatureDeclaration(_)
                     | AstKind::TSConstructSignatureDeclaration(_)
                     | AstKind::TSMethodSignature(_)
@@ -789,6 +788,11 @@ impl<'a> PolicyCtx<'a> {
                     | AstKind::TSInterfaceHeritage(_)
                     | AstKind::TSClassImplements(_)
             ) {
+                return true;
+            }
+            if let AstKind::TSImportEqualsDeclaration(decl) = kind
+                && decl.import_kind.is_type()
+            {
                 return true;
             }
             if let AstKind::ImportDeclaration(decl) = kind
@@ -934,6 +938,14 @@ impl<'a> PolicyCtx<'a> {
                         return true;
                     }
                 }
+                AstKind::TSQualifiedName(qn) => {
+                    if matches!(
+                        qn.right.name.as_str(),
+                        "constructor" | "__proto__" | "getPrototypeOf" | "setPrototypeOf"
+                    ) {
+                        return true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1063,6 +1075,65 @@ impl<'a> PolicyCtx<'a> {
                                         return;
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                AstKind::TSImportEqualsDeclaration(decl) => {
+                    if decl.import_kind.is_type() {
+                        continue;
+                    }
+                    let local = decl.id.name.as_str();
+                    let sym = decl.id.symbol_id();
+                    match &decl.module_reference {
+                        TSModuleReference::ExternalModuleReference(ext) => {
+                            if span_has_backslash(self.source, ext.expression.span) {
+                                self.rejected = true;
+                                return;
+                            }
+                            let Some(spec) = ext.expression.value.as_str() else {
+                                self.rejected = true;
+                                return;
+                            };
+                            if is_dangerous_js_loader_module(spec)
+                                || self.profile.is_assertion_module_subpath_or_query(spec)
+                            {
+                                self.rejected = true;
+                                return;
+                            }
+                            if self.profile.is_trusted_assertion_module(spec) {
+                                // Never allow re-exporting trusted assertion modules (`export import assert = require('node:assert')`).
+                                if matches!(
+                                    self.nodes.parent_kind(node_id),
+                                    AstKind::ExportDeclaration(_)
+                                        | AstKind::ExportNamedDeclaration(_)
+                                ) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                                if spec == "vitest" {
+                                    if self.is_candidate && is_protected_js_binding_name(local) {
+                                        self.rejected = true;
+                                        return;
+                                    }
+                                    self.vitest_namespace_symbols.insert(sym);
+                                    self.imported_assertion_symbols.insert(sym);
+                                } else {
+                                    if local == "expect" {
+                                        self.trusted_expect_symbols.insert(sym);
+                                    }
+                                    self.imported_assertion_symbols.insert(sym);
+                                }
+                            } else if self.is_candidate && is_protected_js_binding_name(local) {
+                                self.rejected = true;
+                                return;
+                            }
+                        }
+                        TSModuleReference::IdentifierReference(_)
+                        | TSModuleReference::QualifiedName(_) => {
+                            if self.is_candidate && is_protected_js_binding_name(local) {
+                                self.rejected = true;
+                                return;
                             }
                         }
                     }
@@ -1744,8 +1815,12 @@ impl<'a> PolicyCtx<'a> {
             }
 
             // Fluent chaining is ONLY allowed between safe chainable methods (`vi.useFakeTimers().setSystemTime(0)`),
-            // NEVER into `.stubGlobal`, `.mock`, `.spyOn`, `.fn`, etc.
-            if is_fluent_vi && !ALLOWED_VI_CHAINABLE_METHODS.contains(&method) {
+            // or terminated by a value/Promise-returning helper (`vi.useFakeTimers().advanceTimersByTimeAsync(100)`,
+            // `vi.useFakeTimers().getTimerCount()`), NEVER into `.stubGlobal`, `.mock`, `.spyOn`, `.fn`, etc.
+            if is_fluent_vi
+                && !ALLOWED_VI_CHAINABLE_METHODS.contains(&method)
+                && !ALLOWED_VI_VALUE_METHODS.contains(&method)
+            {
                 self.rejected = true;
                 return;
             }
@@ -1895,14 +1970,23 @@ impl<'a> PolicyCtx<'a> {
                     cur = parent_id;
                 }
                 AstKind::StaticMemberExpression(m) => {
-                    if ALLOWED_VI_CHAINABLE_METHODS.contains(&m.property.name.as_str()) {
-                        let gp = self.nodes.parent_id(parent_id);
-                        if gp != parent_id
-                            && matches!(self.nodes.kind(gp), AstKind::CallExpression(_))
-                        {
-                            cur = gp;
-                            continue;
-                        }
+                    let prop = m.property.name.as_str();
+                    let gp = self.nodes.parent_id(parent_id);
+                    let is_direct_call = gp != parent_id
+                        && matches!(
+                            self.nodes.kind(gp),
+                            AstKind::CallExpression(call)
+                                if expr_span(unwrap_parens(&call.callee)) == m.span
+                        );
+                    if is_direct_call && ALLOWED_VI_CHAINABLE_METHODS.contains(&prop) {
+                        cur = gp;
+                        continue;
+                    }
+                    // A terminal value/Promise-returning helper (e.g. `vi.useFakeTimers().advanceTimersByTimeAsync(100)`
+                    // or `vi.useFakeTimers().getTimerCount()`) consumes the `vi` namespace without returning it;
+                    // its own continuation is validated by the `ALLOWED_VI_VALUE_METHODS` branch.
+                    if is_direct_call && ALLOWED_VI_VALUE_METHODS.contains(&prop) {
+                        return true;
                     }
                     return false;
                 }
@@ -2030,7 +2114,21 @@ impl<'a> PolicyCtx<'a> {
                                 | "mockName"
                                 | "mock"
                         );
-                    if !is_allowed_local_mock && is_dangerous_global_chain_member(prop) {
+                    if !is_allowed_local_mock
+                        && (is_dangerous_global_chain_member(prop)
+                            || matches!(
+                                prop,
+                                "stubGlobal"
+                                    | "stubEnv"
+                                    | "unstubAllGlobals"
+                                    | "unstubAllEnvs"
+                                    | "spyOn"
+                                    | "mock"
+                                    | "doMock"
+                                    | "unmock"
+                                    | "doUnmock"
+                            ))
+                    {
                         return true;
                     }
                     cur = parent_id;
@@ -2846,6 +2944,13 @@ impl<'a> PolicyCtx<'a> {
                 }
                 AstKind::IdentifierReference(id) => {
                     if self.identifier_reference_is_forbidden(node_id, id) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::TSQualifiedName(qn) => {
+                    // Only reached outside erased TS type contexts (e.g. runtime `import x = A.B`).
+                    if is_dangerous_computed_key(qn.right.name.as_str()) {
                         self.rejected = true;
                         return;
                     }

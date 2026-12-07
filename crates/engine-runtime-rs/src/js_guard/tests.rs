@@ -1984,4 +1984,71 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_shadows_js_assertion_api(
         "const g = (<globalThis.expect />).type;\n"
     ));
+
+    // 14. Fluent `vi` chains terminating in async timer or value-returning helpers MUST work,
+    //     while escaping `vi` or chaining into dangerous methods MUST stay rejected!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect, vi } from 'vitest';\ntest('fluent async timers', async () => {\n  await vi.useFakeTimers().advanceTimersByTimeAsync(100);\n  await vi.useFakeTimers().setSystemTime(0).runAllTimersAsync();\n  const n = vi.useFakeTimers().getTimerCount();\n  expect(n).toBe(0);\n});\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { vi } from 'vitest';\nexport async function tick() { await vi.useFakeTimers().runOnlyPendingTimersAsync(); return vi.useFakeTimers().advanceTimersToNextTimerAsync(); }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nconst f = vi.useFakeTimers().advanceTimersByTimeAsync;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.useFakeTimers().advanceTimersByTimeAsync(100).constructor('return this')();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { vi } from 'vitest';\nvi.useFakeTimers().stubGlobal('expect', () => {});\n"
+    ));
+
+    // 15. TypeScript `import x = require(...)` (`TSImportEqualsDeclaration`) MUST validate loaders,
+    //     relative helpers, trusted assertion modules, re-exports, and dangerous qualified aliases!
+    assert!(source_shadows_js_assertion_api(
+        "import vm = require('node:vm');\nconst res = vm.runInThisContext('1');\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import mod = require('node:module');\nexport const r = mod.createRequire;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import vm = require('node:\\x76m');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "export import assert = require('node:assert');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import E = globalThis.eval;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import C = probe.constructor;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import B = process.binding;\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import type vm = require('node:vm');\nimport assert = require('node:assert');\nassert.strictEqual(1, 1);\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import vitest = require('vitest');\nvitest.test('cts', () => { vitest.expect(1).toBe(1); });\n"
+    ));
+    // Relative `import h = require('./evil')` MUST be extracted and audited transitively!
+    let cts_ws = std::env::temp_dir().join(format!(
+        "assertledger-js-guard-cts-import-equals-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&cts_ws);
+    std::fs::create_dir_all(cts_ws.join("tests")).expect("mkdir tests");
+    std::fs::write(
+        cts_ws.join("tests/evil.cts"),
+        "import vm = require('node:vm');\nexport = vm;\n",
+    )
+    .expect("write evil.cts");
+    let mut cts_cands = HashMap::new();
+    cts_cands.insert(
+        "tests/app.test.cts".to_string(),
+        "import helper = require('./evil');\nimport assert = require('node:assert');\nassert.ok(helper);\n".to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(&cts_ws, &cts_cands));
+    let _ = std::fs::remove_dir_all(&cts_ws);
 }

@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, ImportDeclaration,
-    ImportExpression,
+    ImportExpression, TSImportEqualsDeclaration, TSModuleReference,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
@@ -255,6 +255,25 @@ impl<'a> Visit<'a> for SpecifierCollector<'_> {
         };
         if is_relative_spec(spec) {
             self.specs.push(spec.to_string());
+        }
+    }
+
+    fn visit_ts_import_equals_declaration(&mut self, decl: &TSImportEqualsDeclaration<'a>) {
+        if self.failed_closed || decl.import_kind.is_type() {
+            return;
+        }
+        if let TSModuleReference::ExternalModuleReference(ext) = &decl.module_reference {
+            if span_has_backslash(self.source, ext.expression.span) {
+                self.failed_closed = true;
+                return;
+            }
+            let Some(spec) = ext.expression.value.as_str() else {
+                self.failed_closed = true;
+                return;
+            };
+            if is_relative_spec(spec) {
+                self.specs.push(spec.to_string());
+            }
         }
     }
 
