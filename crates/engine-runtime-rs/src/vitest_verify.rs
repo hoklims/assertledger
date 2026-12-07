@@ -4282,6 +4282,86 @@ fn local_window_derived_aliases_are_unsafe(
         false
     };
 
+    // Helper: returns `Some(close_gt)` if `<` at `lt_idx` opens a TypeScript angle-bracket
+    // type assertion (`<any>d`, `<Record<string, any>>d`) or generic call type argument list
+    // (`fn<any>(d)`), so `<` / `>` in those constructs are NEVER mistaken for comparison ops.
+    let ts_angle_group_end = |lt_idx: usize, limit: usize| -> Option<usize> {
+        if !tok_is_punct(tokens.get(lt_idx), '<') {
+            return None;
+        }
+        let mut depth = 1usize;
+        let mut k = lt_idx + 1;
+        let mut close_gt = None;
+        while k < limit && depth > 0 {
+            match &tokens[k] {
+                JsTok::Punct('<') => depth += 1,
+                JsTok::Punct('>') if !tok_is_punct(tokens.get(k.saturating_sub(1)), '=') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_gt = Some(k);
+                        break;
+                    }
+                }
+                JsTok::Punct(';' | '{' | '}') => return None,
+                JsTok::Punct('&') if tok_is_punct(tokens.get(k + 1), '&') => return None,
+                JsTok::Punct('|') if tok_is_punct(tokens.get(k + 1), '|') => return None,
+                JsTok::Punct('=' | '!') if tok_is_punct(tokens.get(k + 1), '=') => return None,
+                _ => {}
+            }
+            k += 1;
+        }
+        let cg = close_gt?;
+        let starts_type_assertion = lt_idx == 0
+            || match tokens.get(lt_idx - 1) {
+                Some(JsTok::Punct(')' | ']')) | Some(JsTok::Num | JsTok::Str(_)) => false,
+                Some(JsTok::Punct(_)) => true,
+                Some(JsTok::Ident(kw)) => matches!(
+                    kw.as_str(),
+                    "return"
+                        | "yield"
+                        | "await"
+                        | "throw"
+                        | "export"
+                        | "default"
+                        | "case"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "in"
+                        | "of"
+                        | "new"
+                ),
+                _ => false,
+            };
+        let is_generic_call = tok_is_punct(tokens.get(cg + 1), '(')
+            || matches!(tokens.get(cg + 1), Some(JsTok::Str(_)));
+        (starts_type_assertion || is_generic_call).then_some(cg)
+    };
+    let gt_closes_ts_angle_assertion = |gt_idx: usize| -> bool {
+        if !tok_is_punct(tokens.get(gt_idx), '>')
+            || (gt_idx > 0 && tok_is_punct(tokens.get(gt_idx - 1), '='))
+        {
+            return false;
+        }
+        let mut depth = 1usize;
+        let mut k = gt_idx;
+        while k > 0 && depth > 0 {
+            k -= 1;
+            match &tokens[k] {
+                JsTok::Punct('>') if !tok_is_punct(tokens.get(k.saturating_sub(1)), '=') => {
+                    depth += 1;
+                }
+                JsTok::Punct('<') => depth -= 1,
+                JsTok::Punct(';' | '{' | '}') => return false,
+                JsTok::Punct('&') if tok_is_punct(tokens.get(k + 1), '&') => return false,
+                JsTok::Punct('|') if tok_is_punct(tokens.get(k + 1), '|') => return false,
+                JsTok::Punct('=' | '!') if tok_is_punct(tokens.get(k + 1), '=') => return false,
+                _ => {}
+            }
+        }
+        depth == 0 && ts_angle_group_end(k, gt_idx + 1) == Some(gt_idx)
+    };
+
     // Fixed-point propagation of derived aliases to full convergence (each round adds at least one
     // distinct identifier present in `tokens`, so termination is guaranteed in <= |idents| rounds).
     loop {
@@ -4382,13 +4462,25 @@ fn local_window_derived_aliases_are_unsafe(
                                 has_object_returning_op = true;
                                 break;
                             }
-                            JsTok::Punct('-' | '*' | '/' | '%' | '<') if md == 0 && m > i + 1 => {
+                            JsTok::Punct('<') if md == 0 => {
+                                if let Some(cg) = ts_angle_group_end(m, rhs_end) {
+                                    // Skip TS angle-bracket assertion `<any>d` or generic call
+                                    // `fn<any>(d)` without treating `<` / `>` as comparison ops.
+                                    m = cg + 1;
+                                    continue;
+                                }
+                                if m > i + 1 {
+                                    has_prim_op = true;
+                                }
+                            }
+                            JsTok::Punct('-' | '*' | '/' | '%') if md == 0 && m > i + 1 => {
                                 has_prim_op = true;
                             }
                             JsTok::Punct('>')
                                 if md == 0
                                     && m > i + 1
-                                    && !tok_is_punct(tokens.get(m - 1), '=') =>
+                                    && !tok_is_punct(tokens.get(m - 1), '=')
+                                    && !gt_closes_ts_angle_assertion(m) =>
                             {
                                 has_prim_op = true;
                             }
@@ -4852,14 +4944,19 @@ fn local_window_derived_aliases_are_unsafe(
         let prev_is_scalar_op = i > 0
             && match &tokens[i - 1] {
                 JsTok::Punct('+' | '-' | '*' | '/' | '%' | '<') => true,
-                JsTok::Punct('>') => !(i >= 2 && tok_is_punct(tokens.get(i - 2), '=')),
+                JsTok::Punct('>') => {
+                    !(i >= 2 && tok_is_punct(tokens.get(i - 2), '='))
+                        && !gt_closes_ts_angle_assertion(i - 1)
+                }
                 JsTok::Punct('=') => {
                     i >= 2 && matches!(tokens.get(i - 2), Some(JsTok::Punct('=' | '!' | '<' | '>')))
                 }
                 _ => false,
             };
         let next_is_scalar_op = match tokens.get(expr_end + 1) {
-            Some(JsTok::Punct('+' | '-' | '*' | '/' | '%' | '<' | '>')) => true,
+            Some(JsTok::Punct('+' | '-' | '*' | '/' | '%')) => true,
+            Some(JsTok::Punct('<')) => ts_angle_group_end(expr_end + 1, tokens.len()).is_none(),
+            Some(JsTok::Punct('>')) => !tok_is_punct(tokens.get(expr_end + 2), '('),
             Some(JsTok::Punct('=' | '!')) => tok_is_punct(tokens.get(expr_end + 2), '='),
             Some(JsTok::Punct('?')) => {
                 !tok_is_punct(tokens.get(expr_end + 2), '.')
@@ -10947,6 +11044,20 @@ mod tests {
         // AND generic type constraints (`export type Value<C extends Container['prototype']> = C;`) MUST pass!
         assert!(!source_patches_global_js_assertion_api(
             "import { vi, afterEach } from 'vitest';\nafterEach((): unknown => vi.clearAllMocks());\ntype Container = { prototype: string };\nexport type Value<C extends Container['prototype']> = C;\nexport function useVal<C extends Container['prototype']>(x: C): C { return x; }\n"
+        ));
+        // TypeScript angle-bracket type assertions (`const g = <any>d`, `return <any>d`) and
+        // generic calls (`const g = fn<any>(d)`, `d<any>()`) MUST preserve taint and fail closed!
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; const g = <any>d; return g; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; return <any>d; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; const g = fn<any>(d); return g; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any) { const d = window.safe; d<any>(); }\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
