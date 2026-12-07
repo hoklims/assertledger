@@ -4331,37 +4331,77 @@ fn local_window_derived_aliases_are_unsafe(
                     }
                     rhs_end += 1;
                 }
+                // Suppress taint ONLY when the ENTIRE top-level RHS evaluates to a primitive
+                // number/boolean via a top-level arithmetic or comparison operator with ZERO
+                // lower-precedence object-returning operators at depth 0 (`?`, `:`, `&&`, `||`,
+                // `??`, `,`, `=>`, or assignment `=`). This defeats `const x = d === null ? g : g`
+                // and `const x = d !== null && g`.
                 let rhs_is_primitive_math_or_cmp = {
                     let mut md = 0usize;
-                    let mut is_prim = false;
+                    let mut has_prim_op = false;
+                    let mut has_object_returning_op = false;
                     let mut m = i + 1;
                     while m < rhs_end {
                         match &tokens[m] {
                             JsTok::Punct('(' | '[' | '{') => md += 1,
                             JsTok::Punct(')' | ']' | '}') => md = md.saturating_sub(1),
-                            JsTok::Punct('-' | '*' | '/' | '%' | '<') if md == 0 && m > i + 1 => {
-                                is_prim = true;
+                            JsTok::Punct('?') if md == 0 => {
+                                // `?` (ternary) or `??` (nullish coalescing) can return an object;
+                                // only optional chaining `?.` is higher precedence.
+                                if !tok_is_punct(tokens.get(m + 1), '.') {
+                                    has_object_returning_op = true;
+                                    break;
+                                }
+                            }
+                            JsTok::Punct(':' | ',') if md == 0 => {
+                                has_object_returning_op = true;
                                 break;
+                            }
+                            JsTok::Punct('&')
+                                if md == 0 && tok_is_punct(tokens.get(m + 1), '&') =>
+                            {
+                                has_object_returning_op = true;
+                                break;
+                            }
+                            JsTok::Punct('|')
+                                if md == 0 && tok_is_punct(tokens.get(m + 1), '|') =>
+                            {
+                                has_object_returning_op = true;
+                                break;
+                            }
+                            JsTok::Punct('=')
+                                if md == 0
+                                    && (tok_is_punct(tokens.get(m + 1), '>')
+                                        || (!tok_is_punct(tokens.get(m + 1), '=')
+                                            && !(m > i + 1
+                                                && matches!(
+                                                    tokens.get(m - 1),
+                                                    Some(JsTok::Punct('=' | '!' | '<' | '>'))
+                                                )))) =>
+                            {
+                                has_object_returning_op = true;
+                                break;
+                            }
+                            JsTok::Punct('-' | '*' | '/' | '%' | '<') if md == 0 && m > i + 1 => {
+                                has_prim_op = true;
                             }
                             JsTok::Punct('>')
                                 if md == 0
                                     && m > i + 1
                                     && !tok_is_punct(tokens.get(m - 1), '=') =>
                             {
-                                is_prim = true;
-                                break;
+                                has_prim_op = true;
                             }
                             JsTok::Punct('=' | '!')
                                 if md == 0 && tok_is_punct(tokens.get(m + 1), '=') =>
                             {
-                                is_prim = true;
-                                break;
+                                has_prim_op = true;
                             }
                             _ => {}
                         }
                         m += 1;
                     }
-                    is_prim
+                    has_prim_op && !has_object_returning_op
                 };
                 if !rhs_is_primitive_math_or_cmp && rhs_reads_tainted(i + 1, rhs_end, &tainted) {
                     // Reject storing a tainted alias into an object/array property (`out.x = d`,
@@ -10674,6 +10714,20 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "export const g = window.frames?.[0];\n"
+        ));
+        // Comparison-containing ternaries / logical ops (`const x = d === null ? g : g`,
+        // `const x = d !== null && g`, `const x = d === null || g`) MUST propagate taint to `x`!
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any, g: any, k: string, fake: any) { const d = window.safe; const x = d === null ? g : g; x[k] = fake; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any, g: any, k: string, fake: any) { const d = window.safe; const x = d !== null && g; x[k] = fake; }\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export function leak(window: any, g: any, k: string, fake: any) { const d = window.safe; const x = d === null || g; x[k] = fake; }\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export function span(window: { start: number; end: number }) { const diff = window.end - window.start; return diff; }\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
