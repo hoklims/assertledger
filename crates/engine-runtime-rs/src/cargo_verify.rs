@@ -1911,9 +1911,18 @@ fn parse_cargo_manifest_info(
         };
         let rhs = rhs.trim();
 
-        // Package / target declarations (plus top-level dotted dependency tables)
-        if section.is_empty() && key_segs.len() >= 2 && is_dep_section_name(&key_segs[0]) {
-            info.dependency_crates.insert(key_segs[1].replace('-', "_"));
+        // Package / target declarations (plus root-level inline or dotted dependency/target/patch tables)
+        if section.is_empty()
+            && !key_segs.is_empty()
+            && (is_dep_section_name(&key_segs[0])
+                || matches!(
+                    key_segs[0].as_str(),
+                    "target" | "patch" | "replace" | "workspace"
+                ))
+        {
+            if key_segs.len() >= 2 && is_dep_section_name(&key_segs[0]) {
+                info.dependency_crates.insert(key_segs[1].replace('-', "_"));
+            }
             info.has_non_local_dep = true;
             continue;
         }
@@ -2123,6 +2132,7 @@ struct PreRunCargoWorkspaceFacts {
     cargo_lock_max_counts: HashMap<String, usize>,
     has_external_path_dep: bool,
     has_non_local_dep: bool,
+    require_metadata: bool,
     metadata_verified: bool,
     scan_truncated: bool,
 }
@@ -2280,10 +2290,11 @@ fn apply_cargo_metadata_json(
     true
 }
 
-/// Resolves exact rustc target names across the offline dependency graph via
-/// `cargo metadata --format-version 1 --offline` BEFORE executing tests whenever the workspace
-/// has non-local or external-path dependencies. If metadata resolution fails, `metadata_verified`
-/// remains `false` so relative-frame attribution fails closed.
+/// Unconditionally resolves exact rustc target names across the offline dependency graph via
+/// `cargo metadata --format-version 1 --offline` BEFORE executing tests so Cargo's own TOML
+/// parser and resolver (not any lightweight heuristic) is authoritative for crate-identity
+/// uniqueness. Sets `require_metadata = true` so relative-frame attribution fails closed whenever
+/// metadata resolution does not succeed.
 async fn augment_pre_run_facts_with_cargo_metadata(
     facts: &mut PreRunCargoWorkspaceFacts,
     cfg: &CargoVerifyConfig<'_>,
@@ -2292,7 +2303,8 @@ async fn augment_pre_run_facts_with_cargo_metadata(
     env: &IndexMap<String, String>,
     timeout_ms: u64,
 ) {
-    if facts.scan_truncated || (!facts.has_non_local_dep && !facts.has_external_path_dep) {
+    facts.require_metadata = true;
+    if facts.scan_truncated {
         return;
     }
     let mut args = vec![
@@ -2458,7 +2470,7 @@ fn backtrace_file_matches_panic_file(
 
     let relative_match_is_unambiguous = |manifest_path: &Path, pkg_rel_raw: &str| -> bool {
         if facts.scan_truncated
-            || ((facts.has_non_local_dep || facts.has_external_path_dep)
+            || ((facts.require_metadata || facts.has_non_local_dep || facts.has_external_path_dep)
                 && !facts.metadata_verified)
         {
             return false;
@@ -4116,6 +4128,25 @@ mod nested {
             Some(&cargo_ws),
             Some("core"),
             Some(&snapshot_before_delete),
+        ));
+        // Root-level inline `dependencies = { ... }` MUST also mark `has_non_local_dep` and fail closed!
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("write root-inline baseline");
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "dependencies = { dep-pkg = \"0.1.0\" }\n[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("write core Cargo.toml with root-level inline dependencies");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
         ));
         // Non-local dependency whose package name (`dep-pkg`) differs from its `[lib] name` (`avatar_core`):
         // 1. Without `cargo metadata` target resolution (`metadata_verified == false`) -> MUST fail closed!
