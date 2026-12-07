@@ -1156,9 +1156,9 @@ fn tok_is_protected_js_binding(tok: Option<&JsTok>) -> bool {
     matches!(tok, Some(JsTok::Ident(s)) if is_protected_js_binding_name(s))
 }
 
-/// Walks forward across a JS member-access chain starting at `start_idx` (e.g. `assert.strict.equal`
-/// or `assert["strict"]["equal"]`), returning the index of the first token AFTER the chain and
-/// whether at least one `.prop` or `[expr]` step was consumed.
+/// Walks forward across a JS member-access chain starting at `start_idx` (e.g. `assert.strict.equal`,
+/// `window?.document?.defaultView`, or `assert["strict"]?.["equal"]`), returning the index of the
+/// first token AFTER the chain and whether at least one member step was consumed.
 fn walk_js_member_chain_end(tokens: &[JsTok], start_idx: usize) -> (usize, bool) {
     let mut cur = start_idx + 1;
     let mut has_member = false;
@@ -1170,9 +1170,27 @@ fn walk_js_member_chain_end(tokens: &[JsTok], start_idx: usize) -> (usize, bool)
             cur += 2;
             continue;
         }
-        if tok_is_punct(tokens.get(cur), '[') {
+        if tok_is_punct(tokens.get(cur), '?')
+            && tok_is_punct(tokens.get(cur + 1), '.')
+            && matches!(tokens.get(cur + 2), Some(JsTok::Ident(_)))
+        {
+            has_member = true;
+            cur += 3;
+            continue;
+        }
+        let bracket_open = if tok_is_punct(tokens.get(cur), '[') {
+            Some(cur)
+        } else if tok_is_punct(tokens.get(cur), '?')
+            && tok_is_punct(tokens.get(cur + 1), '.')
+            && tok_is_punct(tokens.get(cur + 2), '[')
+        {
+            Some(cur + 2)
+        } else {
+            None
+        };
+        if let Some(open_idx) = bracket_open {
             let mut depth = 1usize;
-            let mut j = cur + 1;
+            let mut j = open_idx + 1;
             while j < tokens.len() && depth > 0 {
                 match &tokens[j] {
                     JsTok::Punct('[') => depth += 1,
@@ -1191,6 +1209,94 @@ fn walk_js_member_chain_end(tokens: &[JsTok], start_idx: usize) -> (usize, bool)
         break;
     }
     (cur, has_member)
+}
+
+fn is_dangerous_global_chain_member(name: &str) -> bool {
+    matches!(
+        name,
+        "globalThis"
+            | "global"
+            | "window"
+            | "self"
+            | "frames"
+            | "top"
+            | "parent"
+            | "valueOf"
+            | "constructor"
+            | "__proto__"
+            | "defaultView"
+            | "contentWindow"
+            | "ownerDocument"
+            | "opener"
+            | "expect"
+            | "assert"
+            | "chai"
+            | "vi"
+            | "process"
+    )
+}
+
+/// Checks every chained continuation after `start_idx` on a global-object access
+/// (`.prop`, `?.prop`, `[...]`, `?.[...]`, `(...)`, `?.(...)`, and TypeScript non-null `!`)
+/// and returns `true` if any step uses computed brackets, reaches a prototype/DOM-window/assertion
+/// escape property, or has malformed delimiters.
+fn global_chain_has_dangerous_continuation(tokens: &[JsTok], start_idx: usize) -> bool {
+    let mut cur = start_idx + 1;
+    while cur < tokens.len() {
+        // Step over TypeScript non-null assertions (e.g. `window.document!.defaultView`).
+        if tok_is_punct(tokens.get(cur), '!')
+            && (tok_is_punct(tokens.get(cur + 1), '.')
+                || tok_is_punct(tokens.get(cur + 1), '?')
+                || tok_is_punct(tokens.get(cur + 1), '[')
+                || tok_is_punct(tokens.get(cur + 1), '('))
+        {
+            cur += 1;
+            continue;
+        }
+        if tok_is_punct(tokens.get(cur), '.') {
+            match tokens.get(cur + 1) {
+                Some(JsTok::Ident(s)) => {
+                    if is_dangerous_global_chain_member(s) {
+                        return true;
+                    }
+                    cur += 2;
+                    continue;
+                }
+                _ => return true,
+            }
+        }
+        if tok_is_punct(tokens.get(cur), '?') && tok_is_punct(tokens.get(cur + 1), '.') {
+            match tokens.get(cur + 2) {
+                Some(JsTok::Ident(s)) => {
+                    if is_dangerous_global_chain_member(s) {
+                        return true;
+                    }
+                    cur += 3;
+                    continue;
+                }
+                Some(JsTok::Punct('(')) => {
+                    let Some(close) = find_matching_paren(tokens, cur + 2) else {
+                        return true;
+                    };
+                    cur = close + 1;
+                    continue;
+                }
+                _ => return true,
+            }
+        }
+        if tok_is_punct(tokens.get(cur), '[') {
+            return true;
+        }
+        if tok_is_punct(tokens.get(cur), '(') {
+            let Some(close) = find_matching_paren(tokens, cur) else {
+                return true;
+            };
+            cur = close + 1;
+            continue;
+        }
+        break;
+    }
+    false
 }
 
 fn tok_is_global_object(tok: Option<&JsTok>) -> bool {
@@ -2837,66 +2943,36 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                         }
                     } else if prop == "process" {
                         // Allow read-only `typeof globalThis.process` or `globalThis.process.<plainProp>`
-                        // (blocks aliasing `const p = globalThis.process;` and computed `globalThis.process[...]`).
+                        // (blocks aliasing `const p = globalThis.process;`, optional-bracket escapes, and
+                        // prototype/global continuations).
                         if is_delete {
                             return true;
                         }
-                        if !(is_typeof && !tok_is_punct(tokens.get(prop_idx + 1), '['))
-                            && !tok_is_punct(tokens.get(prop_idx + 1), '.')
+                        let has_member_dot = tok_is_punct(tokens.get(prop_idx + 1), '.')
+                            || (tok_is_punct(tokens.get(prop_idx + 1), '?')
+                                && tok_is_punct(tokens.get(prop_idx + 2), '.')
+                                && matches!(tokens.get(prop_idx + 3), Some(JsTok::Ident(_))));
+                        if !(is_typeof
+                            && !tok_is_punct(tokens.get(prop_idx + 1), '[')
+                            && !has_member_dot)
+                            && !has_member_dot
                         {
                             return true;
                         }
-                        let (chain_end, _) = walk_js_member_chain_end(&tokens, prop_idx);
-                        if tokens[prop_idx + 1..chain_end]
-                            .iter()
-                            .any(|t| matches!(t, JsTok::Punct('[')))
-                        {
+                        if global_chain_has_dangerous_continuation(&tokens, prop_idx) {
                             return true;
                         }
-                    } else if matches!(
-                        prop.as_str(),
-                        "globalThis"
-                            | "global"
-                            | "window"
-                            | "self"
-                            | "frames"
-                            | "top"
-                            | "parent"
-                            | "valueOf"
-                            | "constructor"
-                            | "__proto__"
-                            | "defaultView"
-                            | "contentWindow"
-                            | "ownerDocument"
-                            | "opener"
-                    ) || (is_protected_js_binding_name(prop)
-                        && (is_delete || is_js_assignment_op_at(&tokens, prop_idx + 1)))
+                    } else if is_dangerous_global_chain_member(prop)
+                        || (is_protected_js_binding_name(prop)
+                            && (is_delete || is_js_assignment_op_at(&tokens, prop_idx + 1)))
                     {
                         return true;
-                    } else {
-                        // Also reject prototype/DOM-window escapes or computed brackets anywhere
-                        // further along a `window.<a.b...>` / `globalThis.<a.b...>` chain
-                        // (e.g. `window.document.defaultView`, `window.a.constructor`, `window.document['defaultView']`).
-                        let (chain_end, _) = walk_js_member_chain_end(&tokens, prop_idx);
-                        if tokens[prop_idx + 1..chain_end].iter().any(|t| {
-                            matches!(t, JsTok::Punct('['))
-                                || matches!(
-                                    t,
-                                    JsTok::Ident(s)
-                                        if matches!(
-                                            s.as_str(),
-                                            "constructor"
-                                                | "__proto__"
-                                                | "defaultView"
-                                                | "contentWindow"
-                                                | "ownerDocument"
-                                                | "opener"
-                                                | "valueOf"
-                                        )
-                                )
-                        }) {
-                            return true;
-                        }
+                    } else if global_chain_has_dangerous_continuation(&tokens, prop_idx) {
+                        // Also reject prototype/DOM-window/assertion escapes or computed brackets
+                        // anywhere further along a `window.<a.b...>` / `window?.a?.b` / `globalThis.<a.b...>`
+                        // chain (e.g. `window?.document?.defaultView`, `window.a?.constructor`,
+                        // `window?.document?.['defaultView']`, `window.document!.defaultView`).
+                        return true;
                     }
                 } else {
                     return true;
@@ -2905,26 +2981,10 @@ fn source_patches_global_js_assertion_api(source: &str) -> bool {
                 match (tokens.get(i + 2), tokens.get(i + 3)) {
                     (Some(JsTok::Str(s)), Some(JsTok::Punct(']')))
                         if !is_protected_js_binding_name(s)
-                            && !matches!(
-                                s.as_str(),
-                                "vi" | "process"
-                                    | "valueOf"
-                                    | "constructor"
-                                    | "__proto__"
-                                    | "defaultView"
-                                    | "contentWindow"
-                                    | "ownerDocument"
-                                    | "opener"
-                                    | "globalThis"
-                                    | "global"
-                                    | "window"
-                                    | "self"
-                                    | "frames"
-                                    | "top"
-                                    | "parent"
-                            )
+                            && !is_dangerous_global_chain_member(s)
                             && !is_delete
-                            && !is_js_assignment_op_at(&tokens, i + 4) => {}
+                            && !is_js_assignment_op_at(&tokens, i + 4)
+                            && !global_chain_has_dangerous_continuation(&tokens, i + 3) => {}
                     _ => return true,
                 }
             } else if !is_typeof
@@ -6252,6 +6312,29 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "const g = window.document.defaultView;\n"
+        ));
+        // Optional-chaining, computed-bracket, call, and TS non-null continuations on global-object chains
+        // MUST all be validated across the full chain, while benign `window?.location?.href` remains allowed!
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window?.document?.defaultView;\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.document?.defaultView;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window?.document?.['defaultView'];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window['document']?.defaultView;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.document!.defaultView;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.open()?.defaultView;\n"
+        ));
+        assert!(!source_patches_global_js_assertion_api(
+            "export const url = window?.location?.href ?? '';\n"
         ));
         // `vi.mocked(f).constructor('return this')()` and delayed mutation `const window = []; window.push(frames);`
         // or `const window = {}; window.x = frames;` MUST be rejected!

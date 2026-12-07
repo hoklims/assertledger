@@ -1556,41 +1556,623 @@ fn extract_backtrace_symbol_crate(sym: &str) -> Option<&str> {
     }
 }
 
-/// Collects valid Rust crate/target identifiers (with `-` normalized to `_`) declared by
-/// `manifest_path` (`[package] name`, `[lib] name`, `[[bin]] name`, `[[test]] name`) plus the
-/// file-derived integration/bin target stem for `cand_path` when applicable.
-fn candidate_manifest_crate_names(manifest_path: &Path, cand_path: &str) -> HashSet<String> {
-    let mut names = HashSet::new();
-    if let Ok(text) = std::fs::read_to_string(manifest_path) {
-        let mut section = String::new();
-        for raw_line in text.lines() {
-            let line = raw_line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
             }
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line.to_string();
-                continue;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
             }
-            if matches!(
-                section.as_str(),
-                "[package]" | "[lib]" | "[[bin]]" | "[[test]]"
-            ) && let Some((k, v)) = line.split_once('=')
-                && k.trim() == "name"
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn split_toml_outside_quotes(input: &str, delim: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            c if c == delim && brace_depth == 0 && bracket_depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn split_once_toml_outside_quotes(input: &str, delim: char) -> Option<(&str, &str)> {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escape = false;
+    for (idx, ch) in input.char_indices() {
+        if in_double {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            c if c == delim => return Some((&input[..idx], &input[idx + c.len_utf8()..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix("'''").and_then(|r| r.strip_suffix("'''")) {
+        return Some(inner.to_string());
+    }
+    if let Some(inner) = s
+        .strip_prefix("\"\"\"")
+        .and_then(|r| r.strip_suffix("\"\"\""))
+    {
+        return Some(inner.to_string());
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        if !rest[end + 1..].trim().is_empty() {
+            return None;
+        }
+        return Some(rest[..end].to_string());
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let (_, esc) = chars.next()?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                }
+                '"' => {
+                    if !rest[idx + 1..].trim().is_empty() {
+                        return None;
+                    }
+                    return Some(out);
+                }
+                other => out.push(other),
+            }
+        }
+    }
+    None
+}
+
+fn normalize_toml_key_segment(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with('"') || s.starts_with('\'') {
+        let parsed = parse_toml_string_literal(s)?;
+        if parsed.is_empty() {
+            None
+        } else {
+            Some(parsed)
+        }
+    } else if s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_toml_key_path(raw: &str) -> Option<Vec<String>> {
+    let parts = split_toml_outside_quotes(raw.trim(), '.');
+    if parts.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        out.push(normalize_toml_key_segment(part)?);
+    }
+    Some(out)
+}
+
+fn parse_toml_header(line: &str) -> Option<(bool, Vec<String>)> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
+        let inner = &trimmed[2..trimmed.len() - 2];
+        return Some((true, parse_toml_key_path(inner)?));
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        return Some((false, parse_toml_key_path(inner)?));
+    }
+    None
+}
+
+fn parse_toml_inline_table_string(inline_table: &str, wanted_key: &str) -> Option<String> {
+    let s = inline_table.trim();
+    let inner = s.strip_prefix('{')?.strip_suffix('}')?;
+    for entry in split_toml_outside_quotes(inner, ',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = split_once_toml_outside_quotes(entry, '=') else {
+            continue;
+        };
+        if let Some(segs) = parse_toml_key_path(k)
+            && segs.len() == 1
+            && segs[0] == wanted_key
+        {
+            return parse_toml_string_literal(v);
+        }
+    }
+    None
+}
+
+fn lexical_dep_path_stays_in_workspace(
+    workspace: &Path,
+    manifest_dir: &Path,
+    dep_path: &str,
+) -> bool {
+    let cleaned = dep_path.trim().replace('\\', "/");
+    if cleaned.is_empty() || cleaned.starts_with('/') || Path::new(&cleaned).is_absolute() {
+        return false;
+    }
+    let Ok(base_rel) = manifest_dir.strip_prefix(workspace) else {
+        return false;
+    };
+    let mut depth: isize = 0;
+    for comp in base_rel.components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+#[derive(Debug, Default, Clone)]
+struct ParsedCargoManifestInfo {
+    package_name: Option<String>,
+    declared_crates: HashSet<String>,
+    dependency_crates: HashSet<String>,
+    has_external_path_dep: bool,
+}
+
+fn is_dep_section_name(s: &str) -> bool {
+    matches!(
+        s,
+        "dependencies" | "dev-dependencies" | "build-dependencies"
+    )
+}
+
+/// Parses a `Cargo.toml` manifest handling quoted/spaced TOML table headers (`[ package ]`,
+/// `["package"]`, `[[test]]`, `[target.'...'.dependencies]`, etc.) to extract declared crate/target
+/// identities, declared dependency crate names (including renamed `package = "..."`), and whether
+/// any `path` dependency escapes `workspace`.
+fn parse_cargo_manifest_info(
+    workspace: &Path,
+    manifest_path: &Path,
+) -> Option<ParsedCargoManifestInfo> {
+    let meta = std::fs::symlink_metadata(manifest_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let manifest_dir = manifest_path.parent().unwrap_or(workspace);
+    let mut info = ParsedCargoManifestInfo::default();
+    let mut section_is_array = false;
+    let mut section: Vec<String> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let Some((is_arr, segs)) = parse_toml_header(line) else {
+                // Malformed table header: stop crediting subsequent keys to the prior table.
+                section_is_array = false;
+                section.clear();
+                section.push("<invalid>".to_string());
+                continue;
+            };
+            section_is_array = is_arr;
+            section = segs;
+            // Table-form dependency entry, e.g. `[dependencies.foo]` or `[target.'...'.dependencies.foo]`.
+            if !section_is_array {
+                if section.len() == 2 && is_dep_section_name(&section[0]) {
+                    info.dependency_crates.insert(section[1].replace('-', "_"));
+                } else if section.len() == 4
+                    && section[0] == "target"
+                    && is_dep_section_name(&section[2])
+                {
+                    info.dependency_crates.insert(section[3].replace('-', "_"));
+                }
+            }
+            continue;
+        }
+        let Some((lhs, rhs)) = split_once_toml_outside_quotes(line, '=') else {
+            continue;
+        };
+        let Some(key_segs) = parse_toml_key_path(lhs) else {
+            continue;
+        };
+        let rhs = rhs.trim();
+
+        // Package / target declarations
+        if section.is_empty() && key_segs.len() == 2 {
+            if key_segs[0] == "package" && key_segs[1] == "name" {
+                if let Some(val) = parse_toml_string_literal(rhs)
+                    && !val.is_empty()
+                {
+                    let norm = val.replace('-', "_");
+                    info.package_name = Some(norm.clone());
+                    info.declared_crates.insert(norm);
+                }
+            } else if key_segs[0] == "lib"
+                && key_segs[1] == "name"
+                && let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
             {
-                let val = v.trim().trim_matches('"').trim_matches('\'');
-                if !val.is_empty() {
-                    names.insert(val.replace('-', "_"));
+                info.declared_crates.insert(val.replace('-', "_"));
+            }
+            continue;
+        }
+        if !section_is_array && section.len() == 1 && section[0] == "package" {
+            if key_segs.len() == 1
+                && key_segs[0] == "name"
+                && let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
+            {
+                let norm = val.replace('-', "_");
+                info.package_name = Some(norm.clone());
+                info.declared_crates.insert(norm);
+            }
+            continue;
+        }
+        if ((!section_is_array && section.len() == 1 && section[0] == "lib")
+            || (section_is_array
+                && section.len() == 1
+                && matches!(section[0].as_str(), "bin" | "test")))
+            && key_segs.len() == 1
+            && key_segs[0] == "name"
+        {
+            if let Some(val) = parse_toml_string_literal(rhs)
+                && !val.is_empty()
+            {
+                info.declared_crates.insert(val.replace('-', "_"));
+            }
+            continue;
+        }
+
+        // Direct dependency tables: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
+        // `[target.<cfg>.dependencies]`, etc.
+        let in_dep_table = !section_is_array
+            && ((section.len() == 1 && is_dep_section_name(&section[0]))
+                || (section.len() == 3
+                    && section[0] == "target"
+                    && is_dep_section_name(&section[2])));
+        if in_dep_table && !key_segs.is_empty() {
+            info.dependency_crates.insert(key_segs[0].replace('-', "_"));
+            if key_segs.len() == 1 && rhs.starts_with('{') {
+                if let Some(pkg) = parse_toml_inline_table_string(rhs, "package")
+                    && !pkg.is_empty()
+                {
+                    info.dependency_crates.insert(pkg.replace('-', "_"));
+                }
+                if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path")
+                    && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+                {
+                    info.has_external_path_dep = true;
+                }
+            } else if key_segs.len() == 2 && key_segs[1] == "package" {
+                if let Some(pkg) = parse_toml_string_literal(rhs)
+                    && !pkg.is_empty()
+                {
+                    info.dependency_crates.insert(pkg.replace('-', "_"));
+                }
+            } else if key_segs.len() == 2
+                && key_segs[1] == "path"
+                && let Some(dep_p) = parse_toml_string_literal(rhs)
+                && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+            {
+                info.has_external_path_dep = true;
+            }
+            continue;
+        }
+
+        // Subtable dependency entries: `[dependencies.<dep>]`, `[target.<cfg>.dependencies.<dep>]`
+        let in_dep_subtable = !section_is_array
+            && ((section.len() == 2 && is_dep_section_name(&section[0]))
+                || (section.len() == 4
+                    && section[0] == "target"
+                    && is_dep_section_name(&section[2])));
+        if in_dep_subtable && key_segs.len() == 1 {
+            if key_segs[0] == "package" {
+                if let Some(pkg) = parse_toml_string_literal(rhs)
+                    && !pkg.is_empty()
+                {
+                    info.dependency_crates.insert(pkg.replace('-', "_"));
+                }
+            } else if key_segs[0] == "path"
+                && let Some(dep_p) = parse_toml_string_literal(rhs)
+                && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+            {
+                info.has_external_path_dep = true;
+            }
+            continue;
+        }
+
+        // `[workspace.dependencies]` external path check
+        let in_ws_dep_table = !section_is_array
+            && section.len() >= 2
+            && section[0] == "workspace"
+            && section[1] == "dependencies";
+        if in_ws_dep_table {
+            if section.len() == 2 && key_segs.len() == 1 && rhs.starts_with('{') {
+                if let Some(dep_p) = parse_toml_inline_table_string(rhs, "path")
+                    && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+                {
+                    info.has_external_path_dep = true;
+                }
+            } else if ((section.len() == 2 && key_segs.len() == 2 && key_segs[1] == "path")
+                || (section.len() == 3 && key_segs.len() == 1 && key_segs[0] == "path"))
+                && let Some(dep_p) = parse_toml_string_literal(rhs)
+                && !lexical_dep_path_stays_in_workspace(workspace, manifest_dir, &dep_p)
+            {
+                info.has_external_path_dep = true;
+            }
+        }
+    }
+    Some(info)
+}
+
+fn parse_cargo_lock_package_counts(lock_path: &Path) -> Option<HashMap<String, usize>> {
+    let meta = std::fs::symlink_metadata(lock_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let text = std::fs::read_to_string(lock_path).ok()?;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut in_package = false;
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = matches!(
+                parse_toml_header(line),
+                Some((true, segs)) if segs.len() == 1 && segs[0] == "package"
+            );
+            continue;
+        }
+        if in_package
+            && let Some((lhs, rhs)) = split_once_toml_outside_quotes(line, '=')
+            && let Some(segs) = parse_toml_key_path(lhs)
+            && segs.len() == 1
+            && segs[0] == "name"
+            && let Some(val) = parse_toml_string_literal(rhs)
+            && !val.is_empty()
+        {
+            *counts.entry(val.replace('-', "_")).or_insert(0) += 1;
+        }
+    }
+    Some(counts)
+}
+
+fn normalize_ws_rel_key(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    let s = s.trim_start_matches("./").to_string();
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
+/// Snapshot of workspace `.rs` files, `Cargo.toml` crate/dependency identities, and `Cargo.lock`
+/// package counts collected BEFORE running `cargo test` so hostile candidate code cannot defeat
+/// relative-frame disambiguation by deleting colliding source files or lockfiles at runtime.
+#[derive(Debug, Default, Clone)]
+struct PreRunCargoWorkspaceFacts {
+    pre_existing_rs_rel_paths: HashSet<String>,
+    manifests: HashMap<String, ParsedCargoManifestInfo>,
+    crate_name_owners: HashMap<String, HashSet<String>>,
+    cargo_lock_max_counts: HashMap<String, usize>,
+    has_external_path_dep: bool,
+    scan_truncated: bool,
+}
+
+fn collect_pre_run_cargo_workspace_facts(workspace: &Path) -> PreRunCargoWorkspaceFacts {
+    let mut facts = PreRunCargoWorkspaceFacts::default();
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            inspected += 1;
+            if inspected > 16_384 {
+                facts.scan_truncated = true;
+                return facts;
+            }
+            let Ok(rel) = path.strip_prefix(workspace) else {
+                continue;
+            };
+            let rel_key = normalize_ws_rel_key(&rel.to_string_lossy());
+            if name_str.ends_with(".rs") {
+                facts.pre_existing_rs_rel_paths.insert(rel_key);
+            } else if name_str == "Cargo.toml" {
+                let Some(info) = parse_cargo_manifest_info(workspace, &path) else {
+                    facts.scan_truncated = true;
+                    continue;
+                };
+                if info.has_external_path_dep {
+                    facts.has_external_path_dep = true;
+                }
+                for crate_name in &info.declared_crates {
+                    facts
+                        .crate_name_owners
+                        .entry(crate_name.clone())
+                        .or_default()
+                        .insert(rel_key.clone());
+                }
+                facts.manifests.insert(rel_key, info);
+            } else if name_str == "Cargo.lock"
+                && let Some(counts) = parse_cargo_lock_package_counts(&path)
+            {
+                for (crate_name, count) in counts {
+                    let slot = facts.cargo_lock_max_counts.entry(crate_name).or_insert(0);
+                    *slot = (*slot).max(count);
                 }
             }
         }
     }
-    if let Some((CargoTargetKind::Integration(stem) | CargoTargetKind::Bin(stem), _)) =
-        target_and_file_module_prefix(cand_path)
-    {
-        names.insert(stem.replace('-', "_"));
+    facts
+}
+
+fn live_cargo_lock_max_count_for_crate(workspace: &Path, sym_crate: &str) -> usize {
+    let mut max_count = 0usize;
+    let mut stack = vec![workspace.to_path_buf()];
+    let mut inspected = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(name_str.as_ref(), "target" | ".git" | "node_modules") {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if ft.is_file() && name_str == "Cargo.lock" {
+                inspected += 1;
+                if inspected > 256 {
+                    return usize::MAX;
+                }
+                if let Some(counts) = parse_cargo_lock_package_counts(&path)
+                    && let Some(&count) = counts.get(sym_crate)
+                {
+                    max_count = max_count.max(count);
+                }
+            }
+        }
     }
-    names
+    max_count
 }
 
 /// Verifies that backtrace frame location `at_file` (with frame symbol `sym`) resolves to the exact
@@ -1599,29 +2181,24 @@ fn candidate_manifest_crate_names(manifest_path: &Path, cand_path: &str) -> Hash
 ///
 /// Exact repository-relative and workspace-absolute matches are unambiguous. Any manifest-relative
 /// or package-relative fallback (`./src/...` stripped from `core/src/...`) additionally requires:
-/// 1. No colliding file at `<workspace>/<relative_path>` (rejecting root-vs-child path ambiguity
-///    under `--remap-path-prefix=<workspace>=.`), and
-/// 2. The backtrace frame's leading crate symbol matches a crate/target declared by the candidate's
-///    own `Cargo.toml` (preventing a dependency frame such as `root::fail` or `dep::fail` from
-///    ever being credited to the candidate package).
+/// 1. No colliding file at `<workspace>/<relative_path>` EITHER before execution (pre-run snapshot,
+///    defeating post-compile runtime deletion) OR on live disk,
+/// 2. The candidate's own `Cargo.toml` was parsed into a non-empty set of declared crate/target
+///    identities (fail-closed on unparseable manifests), and
+/// 3. The backtrace frame's leading crate symbol matches a crate/target declared by the candidate's
+///    own `Cargo.toml` AND is globally unique across workspace manifests, the candidate's declared
+///    dependencies, and any `Cargo.lock` entries (preventing a dependency frame sharing the same
+///    crate name from ever being credited to the candidate package).
 fn backtrace_file_matches_panic_file(
     at_file: &str,
     cand_path: &str,
     sym: Option<&str>,
     workspace: Option<&Path>,
     manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
-    let norm = |p: &str| {
-        let s = p.replace('\\', "/");
-        let s = s.trim_start_matches("./").to_string();
-        if cfg!(windows) {
-            s.to_ascii_lowercase()
-        } else {
-            s
-        }
-    };
-    let at_norm = norm(at_file);
-    let cand_norm = norm(cand_path);
+    let at_norm = normalize_ws_rel_key(at_file);
+    let cand_norm = normalize_ws_rel_key(cand_path);
     if at_norm == cand_norm {
         return true;
     }
@@ -1639,35 +2216,87 @@ fn backtrace_file_matches_panic_file(
         }
     }
 
-    let relative_match_is_unambiguous = |manifest_path: &Path, pkg_rel_raw: &str| -> bool {
-        if let Some(ws) = workspace {
-            // Reject ambiguous relative paths when `<workspace>/<pkg_rel_raw>` ALSO exists on disk
-            // (e.g. both `<ws>/src/lib.rs` and `<ws>/core/src/lib.rs` exist under `--remap-path-prefix`).
-            if std::fs::symlink_metadata(ws.join(pkg_rel_raw)).is_ok() {
-                return false;
-            }
+    let Some(ws) = workspace else {
+        return false;
+    };
+    let Some(sym_str) = sym else {
+        return false;
+    };
+    let Some(sym_crate) = extract_backtrace_symbol_crate(sym_str) else {
+        return false;
+    };
+    let owned_facts;
+    let facts = match pre_run_facts {
+        Some(f) => f,
+        None => {
+            owned_facts = collect_pre_run_cargo_workspace_facts(ws);
+            &owned_facts
         }
-        if let Some(sym_str) = sym {
-            let expected_crates = candidate_manifest_crate_names(manifest_path, cand_path);
-            if !expected_crates.is_empty() {
-                let Some(sym_crate) = extract_backtrace_symbol_crate(sym_str) else {
-                    return false;
-                };
-                if !expected_crates.contains(sym_crate) {
-                    return false;
-                }
-            }
-        }
-        true
     };
 
-    if let Some(d_raw) = manifest_dir
-        && let Some(ws) = workspace
-    {
+    let relative_match_is_unambiguous = |manifest_path: &Path, pkg_rel_raw: &str| -> bool {
+        if facts.scan_truncated || facts.has_external_path_dep {
+            return false;
+        }
+        // Reject ambiguous relative paths when `<workspace>/<pkg_rel_raw>` existed BEFORE execution
+        // (defeating post-compile runtime file deletion) OR exists on live disk.
+        if facts
+            .pre_existing_rs_rel_paths
+            .contains(&normalize_ws_rel_key(pkg_rel_raw))
+            || std::fs::symlink_metadata(ws.join(pkg_rel_raw)).is_ok()
+        {
+            return false;
+        }
+        let Ok(manifest_rel_path) = manifest_path.strip_prefix(ws) else {
+            return false;
+        };
+        let manifest_rel = normalize_ws_rel_key(&manifest_rel_path.to_string_lossy());
+        let Some(manifest_info) = facts.manifests.get(&manifest_rel) else {
+            return false;
+        };
+        // Fail closed if the candidate's own manifest could not yield any declared crate identity.
+        if manifest_info.declared_crates.is_empty() {
+            return false;
+        }
+        let mut expected_crates = manifest_info.declared_crates.clone();
+        if let Some((CargoTargetKind::Integration(stem) | CargoTargetKind::Bin(stem), _)) =
+            target_and_file_module_prefix(cand_path)
+        {
+            expected_crates.insert(stem.replace('-', "_"));
+        }
+        if !expected_crates.contains(sym_crate) {
+            return false;
+        }
+        // Reject non-unique crate identities: no OTHER manifest in the workspace may declare `sym_crate`.
+        if let Some(owners) = facts.crate_name_owners.get(sym_crate)
+            && owners.iter().any(|owner| owner != &manifest_rel)
+        {
+            return false;
+        }
+        // Reject when the candidate's own manifest declares a dependency (or renamed `package`) matching `sym_crate`.
+        if manifest_info.dependency_crates.contains(sym_crate) {
+            return false;
+        }
+        // Reject when any `Cargo.lock` (pre-run OR post-run) contains a colliding package named `sym_crate`.
+        let max_allowed_lock = if manifest_info.package_name.as_deref() == Some(sym_crate) {
+            1
+        } else {
+            0
+        };
+        let pre_lock = facts
+            .cargo_lock_max_counts
+            .get(sym_crate)
+            .copied()
+            .unwrap_or(0);
+        let live_lock = live_cargo_lock_max_count_for_crate(ws, sym_crate);
+        pre_lock.max(live_lock) <= max_allowed_lock
+    };
+
+    if let Some(d_raw) = manifest_dir {
         let d_clean = d_raw.replace('\\', "/");
         let d_clean = d_clean.trim_matches('/');
         if !d_clean.is_empty() {
-            let d_prefix = format!("{}/", norm(d_clean));
+            let d_prefix = format!("{}/", normalize_ws_rel_key(d_clean));
             let cand_rel_norm = cand_path.replace('\\', "/");
             let cand_rel_norm = cand_rel_norm.trim_start_matches("./");
             if let Some(manifest_rel_cand) = cand_norm.strip_prefix(&d_prefix)
@@ -1686,36 +2315,33 @@ fn backtrace_file_matches_panic_file(
             }
         }
     }
-    if let Some(ws) = workspace {
-        // In Cargo workspaces, canonical candidate paths are workspace-relative (e.g. `z/src/lib.rs`)
-        // while backtrace frames often report paths relative to the executing package root
-        // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
-        // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
-        let cand_rel = cand_path.replace('\\', "/");
-        let cand_rel = cand_rel.trim_start_matches("./");
-        let full_cand = ws.join(cand_rel);
-        let mut cur = full_cand.parent();
-        while let Some(dir) = cur {
-            if !dir.starts_with(ws) || dir == ws {
-                break;
-            }
-            let manifest = dir.join("Cargo.toml");
-            if std::fs::symlink_metadata(&manifest)
-                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-            {
-                if let Ok(pkg_rel) = full_cand.strip_prefix(dir) {
-                    let pkg_rel_str = pkg_rel.to_string_lossy().replace('\\', "/");
-                    let pkg_rel_norm = norm(&pkg_rel_str);
-                    if at_norm == pkg_rel_norm
-                        && relative_match_is_unambiguous(&manifest, &pkg_rel_str)
-                    {
-                        return true;
-                    }
-                }
-                break;
-            }
-            cur = dir.parent();
+    // In Cargo workspaces, canonical candidate paths are workspace-relative (e.g. `z/src/lib.rs`)
+    // while backtrace frames often report paths relative to the executing package root
+    // (e.g. `./src/lib.rs`). Walk upward from the candidate file to its nearest member
+    // `Cargo.toml` within `workspace` (without following symlinks) and check package-relative match.
+    let cand_rel = cand_path.replace('\\', "/");
+    let cand_rel = cand_rel.trim_start_matches("./");
+    let full_cand = ws.join(cand_rel);
+    let mut cur = full_cand.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(ws) || dir == ws {
+            break;
         }
+        let manifest = dir.join("Cargo.toml");
+        if std::fs::symlink_metadata(&manifest)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            if let Ok(pkg_rel) = full_cand.strip_prefix(dir) {
+                let pkg_rel_str = pkg_rel.to_string_lossy().replace('\\', "/");
+                let pkg_rel_norm = normalize_ws_rel_key(&pkg_rel_str);
+                if at_norm == pkg_rel_norm && relative_match_is_unambiguous(&manifest, &pkg_rel_str)
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
     }
     false
 }
@@ -1727,6 +2353,7 @@ fn backtrace_file_matches_panic_file(
 ///   among the panicking runtime frames before the first user frame.
 /// - Requires the VERY FIRST non-panic-runtime frame to report exact `(file, line)` matching the
 ///   panic header's `(panic_file, line_num)`.
+#[allow(clippy::too_many_arguments)]
 fn verify_rust_panic_backtrace(
     lines: &[&str],
     header_idx: usize,
@@ -1735,6 +2362,7 @@ fn verify_rust_panic_backtrace(
     macro_kind: RustAssertionMacroKind,
     workspace: Option<&Path>,
     manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
     let after_header = &lines[header_idx + 1..];
     let bt_indices: Vec<usize> = after_header
@@ -1790,11 +2418,13 @@ fn verify_rust_panic_backtrace(
                 Some(sym),
                 workspace,
                 manifest_dir,
+                pre_run_facts,
             );
     }
     false
 }
 
+#[cfg(test)]
 fn is_rust_assertion_failure_block(
     test_name: &str,
     block: &str,
@@ -1802,6 +2432,26 @@ fn is_rust_assertion_failure_block(
     macro_shadowed: bool,
     workspace: Option<&Path>,
     manifest_dir: Option<&str>,
+) -> bool {
+    is_rust_assertion_failure_block_with_facts(
+        test_name,
+        block,
+        cand_sources,
+        macro_shadowed,
+        workspace,
+        manifest_dir,
+        None,
+    )
+}
+
+fn is_rust_assertion_failure_block_with_facts(
+    test_name: &str,
+    block: &str,
+    cand_sources: &[(String, String)],
+    macro_shadowed: bool,
+    workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
     if macro_shadowed {
         return false;
@@ -1836,6 +2486,7 @@ fn is_rust_assertion_failure_block(
         macro_kind,
         workspace,
         manifest_dir,
+        pre_run_facts,
     ) {
         return false;
     }
@@ -2252,6 +2903,11 @@ pub async fn execute_cargo_test_observation(
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
     let manifest_dir = extract_manifest_dir_from_extra_args(cfg.extra_args, &canonical_workspace);
+    let pre_run_facts = if has_candidate {
+        Some(collect_pre_run_cargo_workspace_facts(&canonical_workspace))
+    } else {
+        None
+    };
 
     #[derive(Default)]
     struct CandidateTargetGroup {
@@ -2688,13 +3344,14 @@ pub async fn execute_cargo_test_observation(
                     candidate_tests_discovered += 1;
                     candidate_failure_count += 1;
                     if let Some(block) = cand_parsed.failure_blocks.get(name)
-                        && is_rust_assertion_failure_block(
+                        && is_rust_assertion_failure_block_with_facts(
                             name,
                             block,
                             &target_sources,
                             macro_shadowed,
                             Some(&canonical_workspace),
                             manifest_dir.as_deref(),
+                            pre_run_facts.as_ref(),
                         )
                     {
                         candidate_owned_failures += 1;
@@ -3022,12 +3679,14 @@ mod nested {
             Some("z::smoke"),
             Some(&cargo_ws),
             None,
+            None,
         ));
         assert!(!backtrace_file_matches_panic_file(
             "./src/other.rs",
             "z/src/lib.rs",
             Some("z::smoke"),
             Some(&cargo_ws),
+            None,
             None,
         ));
         // A different crate symbol (`root::fail`) MUST NOT match `z/src/lib.rs` via relative fallback!
@@ -3037,6 +3696,7 @@ mod nested {
             Some("root::fail"),
             Some(&cargo_ws),
             Some("z"),
+            None,
         ));
         // `--manifest-path core/Cargo.toml` subdirectory attribution: libtest reports `src\...`
         // relative to `core/` while candidate path is `core/src/...` and Windows backtraces emit
@@ -3145,6 +3805,81 @@ mod nested {
             false,
             Some(&cargo_ws),
             Some("core"),
+        ));
+        // Spaced/quoted TOML table headers (`[ package ]`, `["package"]`) MUST parse crate names
+        // cleanly, AND an unparseable manifest MUST fail closed rather than skipping crate validation!
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[ \"package\" ]\nname = \"avatar_core\"\n",
+        )
+        .expect("write quoted package header");
+        assert!(is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: foreign_dep::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "# unparseable / no package name\n",
+        )
+        .expect("write unparseable manifest");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Non-unique crate identity: if candidate crate shares its name (`root`) with another
+        // manifest or dependency, relative-frame fallback MUST fail closed!
+        std::fs::write(cargo_ws.join("Cargo.toml"), "[package]\nname = \"root\"\n")
+            .expect("write root Cargo.toml");
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"root\"\n[dependencies]\nroot = { path = \"..\" }\n",
+        )
+        .expect("write colliding core Cargo.toml");
+        assert!(!is_rust_assertion_failure_block(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: root::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+        ));
+        // Pre-run snapshot MUST still reject a colliding `<ws>/src/__assertledger_inline_cand_avatar.rs`
+        // even if a hostile candidate deletes that root file during test execution!
+        let _ = std::fs::remove_file(cargo_ws.join("Cargo.toml"));
+        std::fs::write(
+            cargo_ws.join("core/Cargo.toml"),
+            "[package]\nname = \"avatar_core\"\n",
+        )
+        .expect("restore unique core Cargo.toml");
+        let colliding_root_file = cargo_ws.join("src/__assertledger_inline_cand_avatar.rs");
+        std::fs::write(&colliding_root_file, "pub fn decoy() {}\n")
+            .expect("write colliding root file");
+        let snapshot_before_delete = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        std::fs::remove_file(&colliding_root_file).expect("simulate runtime deletion");
+        assert!(!is_rust_assertion_failure_block_with_facts(
+            "avatar::cand::check",
+            "thread 'avatar::cand::check' panicked at src/__assertledger_inline_cand_avatar.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: avatar_core::avatar::cand::check\n             at ./src/__assertledger_inline_cand_avatar.rs:3\n",
+            &subdir_cands,
+            false,
+            Some(&cargo_ws),
+            Some("core"),
+            Some(&snapshot_before_delete),
         ));
         let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
