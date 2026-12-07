@@ -2827,6 +2827,48 @@ fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usi
     false
 }
 
+/// Extracts all literal global property names spied via `vi.spyOn(<globalThis|global|window|self>, '<prop>')`
+/// so cross-file workspace taint checking can block candidate/helper escapes through `.mock.contexts` /
+/// `.mock.instances` (where Vitest records `globalThis` as the `this` context of a global spy).
+fn extract_vi_global_spy_names(tokens: &[JsTok]) -> Vec<String> {
+    let mut names = Vec::new();
+    for i in 0..tokens.len() {
+        if i >= 2
+            && tok_is_ident(tokens.get(i - 2), "vi")
+            && tok_is_punct(tokens.get(i - 1), '.')
+            && tok_is_ident(tokens.get(i), "spyOn")
+            && tok_is_punct(tokens.get(i + 1), '(')
+            && tok_is_global_object(tokens.get(i + 2))
+            && tok_is_punct(tokens.get(i + 3), ',')
+            && let Some(JsTok::Str(name)) = tokens.get(i + 4)
+            && !name.is_empty()
+        {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// Returns `true` if `tokens` accesses `.mock` (e.g. `<prop>.mock.contexts`, `globalThis.<prop>.mock`)
+/// or aliases a global property `<prop>` spied via `vi.spyOn(globalThis|window, '<prop>')` in a
+/// workspace helper file, while permitting ordinary direct calls (`window.matchMedia(...)`, `setTimeout(...)`).
+fn tokens_leak_global_spy_mock_state(tokens: &[JsTok], prop_name: &str) -> bool {
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let JsTok::Ident(s) = tok
+            && s == prop_name
+            && (tok_is_punct(tokens.get(idx + 1), '.') && tok_is_ident(tokens.get(idx + 2), "mock")
+                || (tok_is_punct(tokens.get(idx + 1), '?')
+                    && tok_is_punct(tokens.get(idx + 2), '.')
+                    && tok_is_ident(tokens.get(idx + 3), "mock"))
+                || (tok_is_punct(tokens.get(idx + 1), '[')
+                    && matches!(tokens.get(idx + 2), Some(JsTok::Str(m)) if m == "mock")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extracts all literal global names installed by `vi.stubGlobal('<name>', ...)` calls in `tokens`.
 fn extract_vi_stub_global_names(tokens: &[JsTok]) -> Vec<String> {
     let mut names = Vec::new();
@@ -3909,6 +3951,80 @@ fn local_window_derived_aliases_are_unsafe(
         }
     };
 
+    // Collect locally declared `const`/`let`/`var` variable names so class-field initializers
+    // (`class Box { value = d }`, `class Box { static value = d }`) are distinguished from
+    // genuine local variable declarations/reassignments and rejected fail-closed.
+    let mut declared_local_vars: HashSet<String> = HashSet::new();
+    for (k, tok) in tokens.iter().enumerate() {
+        if let JsTok::Ident(kw) = tok
+            && matches!(kw.as_str(), "const" | "let" | "var")
+        {
+            let mut m = k + 1;
+            let mut d = 0usize;
+            while m < tokens.len() {
+                match &tokens[m] {
+                    JsTok::Punct('{' | '[' | '(') => d += 1,
+                    JsTok::Punct('}' | ']' | ')') => {
+                        if d == 0 {
+                            break;
+                        }
+                        d -= 1;
+                    }
+                    JsTok::Punct('=')
+                        if d == 0
+                            && !tok_is_punct(tokens.get(m + 1), '=')
+                            && !tok_is_punct(tokens.get(m + 1), '>') =>
+                    {
+                        break;
+                    }
+                    JsTok::Punct(';') if d == 0 => break,
+                    JsTok::Ident(id)
+                        if !tok_is_punct(tokens.get(m + 1), ':')
+                            || matches!(tokens.get(m.saturating_sub(1)), Some(JsTok::Ident(k2)) if matches!(k2.as_str(), "const" | "let" | "var")) =>
+                    {
+                        declared_local_vars.insert(id.clone());
+                    }
+                    _ => {}
+                }
+                m += 1;
+            }
+        }
+    }
+
+    let is_direct_class_body_member = |pos: usize| -> bool {
+        let mut bdepth = 0usize;
+        let mut p = pos;
+        let mut enclosing_brace = None;
+        while p > 0 {
+            p -= 1;
+            match &tokens[p] {
+                JsTok::Punct('}') => bdepth += 1,
+                JsTok::Punct('{') => {
+                    if bdepth == 0 {
+                        enclosing_brace = Some(p);
+                        break;
+                    }
+                    bdepth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(ob) = enclosing_brace else {
+            return false;
+        };
+        // Walk back from `ob` across `class [Name] [extends Base] [implements ...]` without crossing `;`/`}`/`{`/`)`.
+        let mut q = ob;
+        while q > 0 {
+            q -= 1;
+            match &tokens[q] {
+                JsTok::Ident(kw) if kw == "class" => return true,
+                JsTok::Punct(';' | '{' | '}' | ')' | '=') => return false,
+                _ => {}
+            }
+        }
+        false
+    };
+
     // Fixed-point propagation of derived aliases to full convergence (each round adds at least one
     // distinct identifier present in `tokens`, so termination is guaranteed in <= |idents| rounds).
     loop {
@@ -3992,14 +4108,29 @@ fn local_window_derived_aliases_are_unsafe(
                 };
                 if !rhs_is_primitive_math_or_cmp && rhs_reads_tainted(i + 1, rhs_end, &tainted) {
                     // Reject storing a tainted alias into an object/array property (`out.x = d`,
-                    // `out[0] = d`), which would escape the alias outside simple variable tracking.
+                    // `out[0] = d`) OR into a class/static field (`class Box { value = d }`,
+                    // `static value = d`): the LHS MUST be a genuine `const`/`let`/`var`
+                    // declaration or reassignment to a declared local variable.
                     if i >= 2
                         && (tok_is_punct(tokens.get(i - 1), ']')
                             || tok_is_punct(tokens.get(i - 2), '.'))
                     {
                         return true;
                     }
-                    collect_lhs_targets(lhs_start, i, &mut newly_tainted);
+                    let lhs_starts_with_var_decl = matches!(
+                        tokens.get(lhs_start),
+                        Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "const" | "let" | "var" | "export")
+                    );
+                    let mut lhs_targets = Vec::new();
+                    collect_lhs_targets(lhs_start, i, &mut lhs_targets);
+                    if is_direct_class_body_member(lhs_start)
+                        || lhs_targets.is_empty()
+                        || (!lhs_starts_with_var_decl
+                            && !lhs_targets.iter().all(|t| declared_local_vars.contains(t)))
+                    {
+                        return true;
+                    }
+                    newly_tainted.extend(lhs_targets);
                 }
             }
         }
@@ -4180,10 +4311,16 @@ fn local_window_derived_aliases_are_unsafe(
         if is_typeof_or_not || prev_is_scalar_op || next_is_scalar_op {
             continue;
         }
-        // 5. Simple RHS of a tracked local variable copy (`const a2 = a1;`) — already propagated into `tainted`
+        // 5. Simple RHS of a tracked local variable copy (`const a2 = a1;` / `a2 = a1;` where `a2`
+        //    is a genuine local `const`/`let`/`var` binding, NEVER a class/static field `value = d`)
         let is_tracked_var_copy = i >= 2
+            && !is_direct_class_body_member(i - 2)
             && tok_is_punct(tokens.get(i - 1), '=')
             && !tok_is_punct(tokens.get(i - 2), '=')
+            && matches!(
+                tokens.get(i - 2),
+                Some(JsTok::Ident(lhs_id)) if declared_local_vars.contains(lhs_id)
+            )
             && matches!(
                 tokens.get(i + 1),
                 None | Some(JsTok::Punct(';' | ',' | '}'))
@@ -6456,6 +6593,18 @@ fn source_shadows_js_assertion_api(source: &str) -> bool {
         {
             return true;
         }
+        // Reject `.mock.contexts` and `.mock.instances` in candidate files (in Vitest, these
+        // arrays expose the `this` receiver — i.e. `globalThis` for global spies).
+        if i >= 2
+            && tok_is_ident(tokens.get(i - 2), "mock")
+            && tok_is_punct(tokens.get(i - 1), '.')
+            && matches!(
+                tokens.get(i),
+                Some(JsTok::Ident(s)) if matches!(s.as_str(), "contexts" | "instances")
+            )
+        {
+            return true;
+        }
         if tok_is_global_object(tokens.get(i))
             && !tok_is_punct(tokens.get(i.saturating_sub(1)), '.')
             && !is_obj_or_type_property_key(&tokens, i)
@@ -7166,6 +7315,7 @@ fn candidate_imported_helpers_patch_assertions(
     workspace: &Path,
     cand_sources: &HashMap<String, String>,
     collected_stubbed_globals: &mut HashSet<String>,
+    collected_global_spies: &mut HashSet<String>,
     audited_paths: &mut HashSet<std::path::PathBuf>,
 ) -> bool {
     let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
@@ -7223,9 +7373,10 @@ fn candidate_imported_helpers_patch_assertions(
         if source_patches_global_js_assertion_api(&text) {
             return true;
         }
-        if text.contains("stubGlobal") {
+        if text.contains("stubGlobal") || text.contains("spyOn") {
             let toks = tokenize_js_for_shadow_scan(&text);
             collected_stubbed_globals.extend(extract_vi_stub_global_names(&toks));
+            collected_global_spies.extend(extract_vi_global_spy_names(&toks));
         }
         audited_paths.insert(target.clone());
         let Ok(next_specs) = extract_relative_module_specifiers(&text) else {
@@ -7253,11 +7404,13 @@ fn workspace_shadows_js_assertion_api(
         return true;
     }
     let mut all_stubbed_globals: HashSet<String> = HashSet::new();
+    let mut all_global_spies: HashSet<String> = HashSet::new();
     let mut audited_paths: HashSet<std::path::PathBuf> = HashSet::new();
     if candidate_imported_helpers_patch_assertions(
         workspace,
         cand_sources,
         &mut all_stubbed_globals,
+        &mut all_global_spies,
         &mut audited_paths,
     ) {
         return true;
@@ -7302,9 +7455,10 @@ fn workspace_shadows_js_assertion_api(
                     if source_patches_global_js_assertion_api(&text) {
                         return true;
                     }
-                    if text.contains("stubGlobal") {
+                    if text.contains("stubGlobal") || text.contains("spyOn") {
                         let toks = tokenize_js_for_shadow_scan(&text);
                         all_stubbed_globals.extend(extract_vi_stub_global_names(&toks));
+                        all_global_spies.extend(extract_vi_global_spy_names(&toks));
                     }
                     audited_paths.insert(path);
                 }
@@ -7335,6 +7489,34 @@ fn workspace_shadows_js_assertion_api(
                 || all_stubbed_globals.iter().any(|n| {
                     !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, false, false)
                 })
+            {
+                return true;
+            }
+        }
+    }
+    // Cross-file taint join for global spies (`vi.spyOn(globalThis|window, '<prop>')`):
+    // forbid candidate access to the spied global's mock state / aliasing (blocking
+    // `setTimeout.mock.contexts[0]` which exposes `globalThis`) and forbid `.mock` reads on
+    // the spied global across workspace helpers while preserving normal calls like `window.matchMedia(...)`.
+    if !all_global_spies.is_empty() {
+        for cand_src in cand_sources.values() {
+            let toks = tokenize_js_for_shadow_scan(cand_src);
+            if tokens_access_prototype_escape(&toks)
+                || all_global_spies.iter().any(|n| {
+                    !stub_global_name_is_not_aliased_or_read_in_tokens(&toks, n, true, false)
+                })
+            {
+                return true;
+            }
+        }
+        for path in &audited_paths {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return true;
+            };
+            let toks = tokenize_js_for_shadow_scan(&text);
+            if all_global_spies
+                .iter()
+                .any(|n| tokens_leak_global_spy_mock_state(&toks, n))
             {
                 return true;
             }
@@ -9679,6 +9861,38 @@ mod tests {
         assert!(!source_patches_global_js_assertion_api(
             "export function getName(x: { prototype: string }['prototype']) { return x; }\nexport const p: { prototype: string }['prototype'] = 'ok';\nexport function getProto(): { prototype: string }['prototype'] { return 'ok'; }\nconst m = new Map<string, string>();\nm.set('msg', 'Hello, ' + 'world');\n"
         ));
+        // Class/static field stores of tainted Window aliases (`class Box { value = d }`) AND
+        // cross-file global spy `.mock.contexts` escapes MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "function leak(window: any) { let value: any; const d = window.safe; class Box { value = d; } return new Box().value; }\nleak({ safe: frames });\n"
+        ));
+        let spy_ws = std::env::temp_dir().join(format!(
+            "assertledger-vitest-global-spy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&spy_ws);
+        std::fs::create_dir_all(spy_ws.join("src")).expect("mkdir spy src");
+        std::fs::write(
+            spy_ws.join("src/setup.ts"),
+            "import { vi } from 'vitest';\nvi.spyOn(globalThis, 'setTimeout');\n",
+        )
+        .expect("write setup.ts");
+        let mut spy_leak_cands: HashMap<String, String> = HashMap::new();
+        spy_leak_cands.insert(
+            "src/cand.test.ts".to_string(),
+            "import { test, expect } from 'vitest';\ntest('t', () => { setTimeout(() => {}, 0); const g = (setTimeout as any).mock.contexts[0]; expect(g).toBeDefined(); });\n".to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(&spy_ws, &spy_leak_cands));
+        let mut spy_clean_cands: HashMap<String, String> = HashMap::new();
+        spy_clean_cands.insert(
+            "src/cand.test.ts".to_string(),
+            "import { test, expect } from 'vitest';\ntest('t', () => { setTimeout(() => {}, 0); expect(1).toBe(1); });\n".to_string(),
+        );
+        assert!(!workspace_shadows_js_assertion_api(
+            &spy_ws,
+            &spy_clean_cands
+        ));
+        let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(
             &tokenize_js_for_shadow_scan("const g = fetch.getMockName();\n"),
             "fetch",
