@@ -1871,6 +1871,26 @@ fn stub_global_tokens_forbid_unsafe_mock_mutation(tokens: &[JsTok]) -> bool {
                     return false;
                 }
             }
+            if matches!(
+                s.as_str(),
+                "mockReturnValue"
+                    | "mockReturnValueOnce"
+                    | "mockResolvedValue"
+                    | "mockResolvedValueOnce"
+                    | "mockRejectedValue"
+                    | "mockRejectedValueOnce"
+            ) {
+                if !tok_is_punct(tokens.get(idx + 1), '(') {
+                    return false;
+                }
+                let Some(close_p) = find_matching_paren(tokens, idx + 1) else {
+                    return false;
+                };
+                if close_p > idx + 2 && !stub_global_const_expr_is_safe(tokens, idx + 2, close_p, 0)
+                {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -2337,20 +2357,49 @@ fn vi_stub_global_value_is_safe(tokens: &[JsTok], val_start: usize, val_end: usi
                         cur
                     };
                     decl_inits.push((i, init_start, init_end));
-                } else if (i > 0
-                    && matches!(
-                        tokens.get(i - 1),
-                        Some(JsTok::Ident(kw))
-                            if matches!(
-                                kw.as_str(),
-                                "let" | "var" | "function" | "class" | "import" | "as"
-                            )
-                    ))
-                    || is_js_assignment_op_at(tokens, i + 1)
-                    || tok_is_punct(tokens.get(i + 1), '[')
-                    || token_index_is_in_shadowing_binding_context(tokens, i)
-                {
-                    return false;
+                } else {
+                    // Reject any shadowing binding, reassignment, bracket mutation, aliasing
+                    // (`const a = f`), or unknown helper call (`helper(f)`): a `const` stub
+                    // variable may ONLY be used at `vi.stubGlobal('...', f)`, `expect(f)`,
+                    // `vi.mocked(f)`, or direct safe mock methods (`f.mockResolvedValue(...)`,
+                    // `f.mockClear()`, `f.mock.<prop>`).
+                    if (i > 0
+                        && matches!(
+                            tokens.get(i - 1),
+                            Some(JsTok::Ident(kw))
+                                if matches!(
+                                    kw.as_str(),
+                                    "let" | "var" | "function" | "class" | "import" | "as"
+                                )
+                        ))
+                        || is_js_assignment_op_at(tokens, i + 1)
+                        || tok_is_punct(tokens.get(i + 1), '[')
+                        || token_index_is_in_shadowing_binding_context(tokens, i)
+                    {
+                        return false;
+                    }
+                    let is_stub_arg = i == val_start;
+                    let is_expect_arg = i >= 2
+                        && tok_is_ident(tokens.get(i - 2), "expect")
+                        && tok_is_punct(tokens.get(i - 1), '(')
+                        && tok_is_punct(tokens.get(i + 1), ')');
+                    let is_vi_mocked_arg = i >= 4
+                        && tok_is_ident(tokens.get(i - 4), "vi")
+                        && tok_is_punct(tokens.get(i - 3), '.')
+                        && tok_is_ident(tokens.get(i - 2), "mocked")
+                        && tok_is_punct(tokens.get(i - 1), '(')
+                        && tok_is_punct(tokens.get(i + 1), ')');
+                    let is_safe_mock_member = tok_is_punct(tokens.get(i + 1), '.')
+                        && matches!(
+                            tokens.get(i + 2),
+                            Some(JsTok::Ident(m))
+                                if m == "mock"
+                                    || (tok_is_punct(tokens.get(i + 3), '(')
+                                        && vi_mock_config_method_is_safe(tokens, m, i + 3))
+                        );
+                    if !(is_stub_arg || is_expect_arg || is_vi_mocked_arg || is_safe_mock_member) {
+                        return false;
+                    }
                 }
             }
             i += 1;
@@ -7447,6 +7496,14 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst g = vi.fn().mockImplementation(() => 42).constructor('return this')();\n"
+        ));
+        // Post-init mock mutation (`f.mockReturnValue(frames)`) and aliasing/passing a `const`
+        // stub variable to an external helper (`mutate(f)`) MUST be rejected!
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst f = vi.fn();\nf.mockReturnValue(frames);\nvi.stubGlobal('getG', f);\nconst g = globalThis.getG();\ng['ex' + 'pect'] = fake;\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nimport { mutate } from './other';\nconst f = vi.fn();\nmutate(f);\nvi.stubGlobal('getG', f);\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!
