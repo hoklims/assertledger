@@ -1268,6 +1268,7 @@ fn global_chain_has_dangerous_continuation_inner(
         is_dangerous_global_chain_member(s)
     };
     let mut cur = start_idx + 1;
+    let mut last_prop: Option<&str> = None;
     while cur < tokens.len() {
         // Step over TypeScript non-null assertions (e.g. `window.document!.defaultView`).
         if tok_is_punct(tokens.get(cur), '!')
@@ -1285,6 +1286,7 @@ fn global_chain_has_dangerous_continuation_inner(
                     if is_dangerous(s) {
                         return true;
                     }
+                    last_prop = Some(s.as_str());
                     cur += 2;
                     continue;
                 }
@@ -1297,6 +1299,7 @@ fn global_chain_has_dangerous_continuation_inner(
                     if is_dangerous(s) {
                         return true;
                     }
+                    last_prop = Some(s.as_str());
                     cur += 3;
                     continue;
                 }
@@ -1311,6 +1314,30 @@ fn global_chain_has_dangerous_continuation_inner(
             }
         }
         if tok_is_punct(tokens.get(cur), '[') {
+            // Allow harmless numeric indexing (e.g. `window.location.pathname.split('/')[0]`)
+            // ONLY directly after pure string/array methods that cannot return a DOM Window/Element,
+            // while still continuing to validate any chained property after `]`.
+            if matches!(tokens.get(cur + 1), Some(JsTok::Num))
+                && tok_is_punct(tokens.get(cur + 2), ']')
+                && matches!(
+                    last_prop,
+                    Some(
+                        "split"
+                            | "match"
+                            | "slice"
+                            | "exec"
+                            | "entries"
+                            | "keys"
+                            | "values"
+                            | "toString"
+                            | "trim"
+                    )
+                )
+            {
+                last_prop = None;
+                cur += 3;
+                continue;
+            }
             return true;
         }
         if tok_is_punct(tokens.get(cur), '(') {
@@ -7580,6 +7607,17 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "import { vi } from 'vitest';\nconst g = vi.fn().mockReturnThis().constructor('return this')();\n"
+        ));
+        // Harmless numeric indexing after pure string/array methods on `window.location` MUST pass,
+        // while `.constructor` continuations or DOM-collection indexing (`querySelectorAll(...)[0]`) stay blocked!
+        assert!(!source_patches_global_js_assertion_api(
+            "export const first = window.location.pathname.split('/')[0];\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const g = window.location.pathname.split('/')[0].constructor.constructor('return this')();\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "const f = window.document.querySelectorAll('iframe')[0];\n"
         ));
         // Escapes via `vi.mocked(f).mock.calls.constructor...` and `vi.spyOn(...)` result capture
         // or `.constructor(...)` MUST be rejected!

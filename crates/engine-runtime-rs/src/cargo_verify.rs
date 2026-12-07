@@ -1866,6 +1866,7 @@ fn parse_cargo_manifest_info(
     let text = std::fs::read_to_string(manifest_path).ok()?;
     let manifest_dir = manifest_path.parent().unwrap_or(workspace);
     let mut info = ParsedCargoManifestInfo::default();
+    let mut explicit_lib_name: Option<String> = None;
     let mut section_is_array = false;
     let mut section: Vec<String> = Vec::new();
     let mut declared_dep_slots: HashSet<String> = HashSet::new();
@@ -1934,8 +1935,7 @@ fn parse_cargo_manifest_info(
                 {
                     let norm = val.replace('-', "_");
                     info.package_name = Some(norm.clone());
-                    info.declared_crates.insert(norm.clone());
-                    info.linkable_crates.insert(norm);
+                    info.declared_crates.insert(norm);
                 }
             } else if key_segs[0] == "lib"
                 && key_segs[1] == "name"
@@ -1944,7 +1944,7 @@ fn parse_cargo_manifest_info(
             {
                 let norm = val.replace('-', "_");
                 info.declared_crates.insert(norm.clone());
-                info.linkable_crates.insert(norm);
+                explicit_lib_name = Some(norm);
             }
             continue;
         }
@@ -1956,8 +1956,7 @@ fn parse_cargo_manifest_info(
             {
                 let norm = val.replace('-', "_");
                 info.package_name = Some(norm.clone());
-                info.declared_crates.insert(norm.clone());
-                info.linkable_crates.insert(norm);
+                info.declared_crates.insert(norm);
             }
             continue;
         }
@@ -1972,7 +1971,7 @@ fn parse_cargo_manifest_info(
             {
                 let norm = val.replace('-', "_");
                 info.declared_crates.insert(norm.clone());
-                info.linkable_crates.insert(norm);
+                explicit_lib_name = Some(norm);
             }
             continue;
         }
@@ -2088,6 +2087,11 @@ fn parse_cargo_manifest_info(
                 info.has_external_path_dep = true;
             }
         }
+    }
+    if let Some(lib_name) = explicit_lib_name {
+        info.linkable_crates.insert(lib_name);
+    } else if let Some(pkg_name) = &info.package_name {
+        info.linkable_crates.insert(pkg_name.clone());
     }
     if declared_dep_slots
         .iter()
@@ -2243,6 +2247,10 @@ fn apply_cargo_metadata_json(
     };
     let canon_ws =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    // Rebuild `crate_name_owners` purely from Cargo's authoritative resolved linkable targets
+    // so a sibling package whose `[lib] name` overrides its package name (e.g. package `util`
+    // with `[lib] name = "other_util"`) does NOT falsely collide with `a/tests/util.rs`.
+    let mut resolved_linkable_owners: HashMap<String, HashSet<String>> = HashMap::new();
     for pkg in packages {
         let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
             return false;
@@ -2262,7 +2270,6 @@ fn apply_cargo_metadata_json(
         let Some(targets) = pkg.get("targets").and_then(Value::as_array) else {
             return false;
         };
-        let mut has_linkable_target = false;
         for target in targets {
             let Some(tname) = target.get("name").and_then(Value::as_str) else {
                 continue;
@@ -2283,10 +2290,8 @@ fn apply_cargo_metadata_json(
             });
             let is_candidate_target = kinds.iter().any(|k| matches!(*k, "bin" | "test"));
             if is_linkable_crate {
-                has_linkable_target = true;
                 let norm = tname.replace('-', "_");
-                facts
-                    .crate_name_owners
+                resolved_linkable_owners
                     .entry(norm.clone())
                     .or_default()
                     .insert(owner_key.clone());
@@ -2306,21 +2311,14 @@ fn apply_cargo_metadata_json(
         }
         if let Some(pkg_name) = pkg.get("name").and_then(Value::as_str)
             && !pkg_name.is_empty()
+            && is_workspace_manifest
+            && let Some(m) = facts.manifests.get_mut(&owner_key)
         {
-            let norm = pkg_name.replace('-', "_");
-            if has_linkable_target {
-                facts
-                    .crate_name_owners
-                    .entry(norm.clone())
-                    .or_default()
-                    .insert(owner_key.clone());
-            }
-            if is_workspace_manifest && let Some(m) = facts.manifests.get_mut(&owner_key) {
-                m.package_name.get_or_insert_with(|| norm.clone());
-                m.declared_crates.insert(norm);
-            }
+            m.package_name
+                .get_or_insert_with(|| pkg_name.replace('-', "_"));
         }
     }
+    facts.crate_name_owners = resolved_linkable_owners;
     true
 }
 
@@ -2600,6 +2598,12 @@ fn backtrace_file_matches_panic_file(
         // Reject when the candidate's own manifest declares a dependency (or renamed `package`) matching `sym_crate`.
         if manifest_info.dependency_crates.contains(sym_crate) {
             return false;
+        }
+        // When `cargo metadata` has verified the complete set of resolved linkable rustc targets,
+        // `crate_name_owners` above is authoritative (handling `[lib] name` overrides cleanly).
+        // Fall back to `Cargo.lock` package-name counts only when metadata was not run.
+        if facts.metadata_verified {
+            return true;
         }
         // Reject when any `Cargo.lock` (pre-run OR post-run) contains a colliding package named `sym_crate`.
         let max_allowed_lock = if manifest_info.package_name.as_deref() == Some(sym_crate) {
@@ -4371,6 +4375,60 @@ mod nested {
             Some(&cargo_ws),
             None,
             Some(&facts_sibling_tests),
+        ));
+        // Sibling package named `util` with `[lib] name = "other_util"` MUST NOT falsely collide
+        // with `a/tests/util.rs` (`util::candidate`) because its resolved library target is `other_util`!
+        std::fs::create_dir_all(cargo_ws.join("util/src")).expect("create util/src");
+        std::fs::write(
+            cargo_ws.join("util/Cargo.toml"),
+            "[package]\nname = \"util\"\n[lib]\nname = \"other_util\"\n",
+        )
+        .expect("write util/Cargo.toml");
+        std::fs::write(
+            cargo_ws.join("Cargo.lock"),
+            "[[package]]\nname = \"pkg_a\"\n[[package]]\nname = \"util\"\n",
+        )
+        .expect("write Cargo.lock");
+        let mut facts_renamed_lib = collect_pre_run_cargo_workspace_facts(&cargo_ws);
+        let renamed_meta = serde_json::json!({
+            "packages": [
+                {
+                    "id": "path+file:///ws/a#0.1.0",
+                    "name": "pkg_a",
+                    "manifest_path": cargo_ws.join("a/Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "pkg_a", "kind": ["lib"] },
+                        { "name": "util", "kind": ["test"] }
+                    ]
+                },
+                {
+                    "id": "path+file:///ws/util#0.1.0",
+                    "name": "util",
+                    "manifest_path": cargo_ws.join("util/Cargo.toml").to_string_lossy(),
+                    "targets": [
+                        { "name": "other_util", "kind": ["lib"] }
+                    ]
+                }
+            ]
+        });
+        assert!(apply_cargo_metadata_json(
+            &mut facts_renamed_lib,
+            &cargo_ws,
+            &renamed_meta
+        ));
+        facts_renamed_lib.metadata_verified = true;
+        let a_util_cands = vec![(
+            "a/tests/util.rs".to_string(),
+            "#[test]\nfn candidate() {\n    assert_eq!(1, 2);\n}\n".to_string(),
+        )];
+        assert!(is_rust_assertion_failure_block_with_facts(
+            "candidate",
+            "thread 'candidate' panicked at a/tests/util.rs:3:5:\nassertion `left == right` failed\nstack backtrace:\n   0: core::panicking::assert_failed\n   1: util::candidate\n             at ./tests/util.rs:3\n",
+            &a_util_cands,
+            false,
+            Some(&cargo_ws),
+            None,
+            Some(&facts_renamed_lib),
         ));
         let _ = std::fs::remove_dir_all(&cargo_ws);
         // Raw (`r#type`, `mod r#match`) and Unicode (`vérifie`) Rust test identifiers MUST be preserved verbatim!
