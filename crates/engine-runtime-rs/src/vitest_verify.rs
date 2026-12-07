@@ -1624,6 +1624,30 @@ fn global_chain_has_dangerous_continuation_inner(
                         cur += 5;
                         continue;
                     }
+                    // Also allow harmless optional numeric indexing (e.g.
+                    // `window.location.pathname.match(/[a-z]+/)?.[0]`) directly after pure
+                    // string/array methods that cannot return a DOM Window/Element.
+                    if matches!(tokens.get(cur + 3), Some(JsTok::Num))
+                        && tok_is_punct(tokens.get(cur + 4), ']')
+                        && matches!(
+                            last_prop,
+                            Some(
+                                "split"
+                                    | "match"
+                                    | "slice"
+                                    | "exec"
+                                    | "entries"
+                                    | "keys"
+                                    | "values"
+                                    | "toString"
+                                    | "trim"
+                            )
+                        )
+                    {
+                        last_prop = None;
+                        cur += 5;
+                        continue;
+                    }
                     return true;
                 }
                 _ => return true,
@@ -1774,20 +1798,42 @@ fn vi_call_result_is_unescaped_statement(
     vi_root_idx: usize,
     paren_idx: usize,
 ) -> bool {
-    let Some(close_paren) = find_matching_paren(tokens, paren_idx) else {
+    let Some(mut close_paren) = find_matching_paren(tokens, paren_idx) else {
         return false;
     };
-    // Step back across a leading `await` (`beforeEach(async () => { await vi.resetAllMocks(); })`)
-    // so standalone awaited cleanup statements pass while `const v = await vi.resetAllMocks()` and
-    // `return await vi.resetAllMocks()` remain rejected.
-    let root_idx = if vi_root_idx > 0
-        && tok_is_ident(tokens.get(vi_root_idx - 1), "await")
-        && !tok_is_punct(tokens.get(vi_root_idx.saturating_sub(2)), '.')
-    {
-        vi_root_idx - 1
-    } else {
-        vi_root_idx
-    };
+    // Unwrap balanced grouping parentheses (`(vi.clearAllMocks())`, `((vi.clearAllMocks()))`)
+    // and leading `await` (`await vi.resetAllMocks()`, `await (vi.resetAllMocks())`) while never
+    // unwrapping call arguments (`sink(vi.clearAllMocks())`) or assignments (`const v = (vi.clearAllMocks())`).
+    let mut root_idx = vi_root_idx;
+    loop {
+        if root_idx > 0
+            && tok_is_ident(tokens.get(root_idx - 1), "await")
+            && !tok_is_punct(tokens.get(root_idx.saturating_sub(2)), '.')
+        {
+            root_idx -= 1;
+            continue;
+        }
+        if root_idx > 0
+            && tok_is_punct(tokens.get(root_idx - 1), '(')
+            && tok_is_punct(tokens.get(close_paren + 1), ')')
+        {
+            let is_grouping_paren = root_idx == 1
+                || matches!(
+                    tokens.get(root_idx - 2),
+                    Some(JsTok::Punct(';' | '{' | '}' | '('))
+                )
+                || matches!(
+                    tokens.get(root_idx - 2),
+                    Some(JsTok::Ident(kw)) if matches!(kw.as_str(), "void" | "await")
+                );
+            if is_grouping_paren {
+                root_idx -= 1;
+                close_paren += 1;
+                continue;
+            }
+        }
+        break;
+    }
     // Explicitly discarded `void vi.<method>(...)` or `void await vi.<method>(...)`
     // always evaluates to `undefined`, so the returned `vi` receiver cannot escape as long as no
     // property/call continuation is chained onto the call itself.
@@ -10613,6 +10659,21 @@ mod tests {
         ));
         assert!(source_patches_global_js_assertion_api(
             "export function leak(self: any) { return self.safe; }\n"
+        ));
+        // Grouping parens around discarded cleanup calls (`(vi.clearAllMocks());`) and optional
+        // numeric indexing after pure string/regex methods (`match(...)?.[0]`) MUST pass, while
+        // escaped parenthesized calls and `window.frames?.[0]` MUST remain rejected!
+        assert!(!source_patches_global_js_assertion_api(
+            "import { vi, afterEach } from 'vitest';\nafterEach(() => { (vi.clearAllMocks()); });\nexport const section = window.location.pathname.match(/[a-z]+/)?.[0] ?? '';\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\nconst v = (vi.clearAllMocks());\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "import { vi } from 'vitest';\n(vi.clearAllMocks()).stubGlobal('expect', () => {});\n"
+        ));
+        assert!(source_patches_global_js_assertion_api(
+            "export const g = window.frames?.[0];\n"
         ));
         let _ = std::fs::remove_dir_all(&spy_ws);
         assert!(!stub_global_name_is_not_aliased_or_read_in_tokens(

@@ -1849,10 +1849,59 @@ fn rust_source_defines_trait_impl(
             toks.push(RTok::Ident(src[start..i].to_string()));
             continue;
         }
-        if matches!(b, b'{' | b'}' | b';' | b'(' | b')' | b'<' | b'>') {
+        if matches!(b, b'{' | b'}' | b';' | b'(' | b')' | b'<' | b'>' | b'=') {
             toks.push(RTok::Punct(b as char));
         }
         i += 1;
+    }
+
+    // Resolve local import/type aliases (`use external::Check as Verify;`, `type MyLocal = Local;`)
+    // to fixed point so `impl Verify for MyLocal { fn check(...) }` matches the demangled names.
+    let mut trait_names: HashSet<&str> = HashSet::from([trait_leaf]);
+    let mut self_names: HashSet<&str> = HashSet::from([self_leaf]);
+    loop {
+        let mut added = false;
+        for idx in 0..toks.len() {
+            // `... Orig as Alias ...` inside `use` statements
+            if idx > 0
+                && idx + 1 < toks.len()
+                && matches!(&toks[idx], RTok::Ident(kw) if kw == "as")
+                && let (RTok::Ident(orig), RTok::Ident(alias)) = (&toks[idx - 1], &toks[idx + 1])
+            {
+                if trait_names.contains(orig.as_str()) && trait_names.insert(alias.as_str()) {
+                    added = true;
+                }
+                if self_names.contains(orig.as_str()) && self_names.insert(alias.as_str()) {
+                    added = true;
+                }
+            }
+            // `type Alias = ... Orig ...;`
+            if matches!(&toks[idx], RTok::Ident(kw) if kw == "type")
+                && let Some(RTok::Ident(alias)) = toks.get(idx + 1)
+            {
+                let mut k = idx + 2;
+                let mut saw_eq = false;
+                while k < toks.len() && !matches!(&toks[k], RTok::Punct(';' | '{' | '}')) {
+                    if matches!(&toks[k], RTok::Punct('=')) {
+                        saw_eq = true;
+                    } else if saw_eq && let RTok::Ident(rhs_id) = &toks[k] {
+                        if self_names.contains(rhs_id.as_str()) && self_names.insert(alias.as_str())
+                        {
+                            added = true;
+                        }
+                        if trait_names.contains(rhs_id.as_str())
+                            && trait_names.insert(alias.as_str())
+                        {
+                            added = true;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
     }
 
     for idx in 0..toks.len() {
@@ -1874,10 +1923,10 @@ fn rust_source_defines_trait_impl(
                 RTok::Ident(s) if s == "for" && !saw_for => {
                     saw_for = true;
                 }
-                RTok::Ident(s) if !saw_for && s == trait_leaf => {
+                RTok::Ident(s) if !saw_for && trait_names.contains(s.as_str()) => {
                     saw_trait = true;
                 }
-                RTok::Ident(s) if saw_for && s == self_leaf => {
+                RTok::Ident(s) if saw_for && self_names.contains(s.as_str()) => {
                     saw_self = true;
                 }
                 _ => {}
@@ -6624,6 +6673,23 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_trait),
             ),
             "local impl of external trait `<a::Local as external::Check>::check` MUST match `a/src/lib.rs`"
+        );
+        // Aliased trait import (`use external::Check as Verify; impl Verify for Local`) MUST also match!
+        std::fs::write(
+            dir.join("a/src/lib.rs"),
+            "use external::Check as Verify;\npub struct Local;\nimpl Verify for Local {\n    fn check(&self) {\n        assert_eq!(1, 2);\n    }\n}\n",
+        )
+        .unwrap();
+        assert!(
+            backtrace_file_matches_panic_file(
+                "./src/lib.rs",
+                "a/src/lib.rs",
+                Some("<a::Local as external::Check>::check"),
+                Some(&dir),
+                Some("a"),
+                Some(&facts_trait),
+            ),
+            "aliased local impl (`use external::Check as Verify; impl Verify for Local`) MUST match `a/src/lib.rs`"
         );
         assert!(
             !backtrace_file_matches_panic_file(
