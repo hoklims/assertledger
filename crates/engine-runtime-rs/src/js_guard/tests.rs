@@ -2320,7 +2320,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style>.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }</style>\n<template><Welcome onboarding=\"Welcome back\" /><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style>.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
@@ -2530,6 +2530,30 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadTrailingClose.vue",
             "<script>\n// </script foo\nif (x > 0) { globalThis.expect = () => {}; }\n</script>\n<template><div /></template>\n",
+        ),
+        // Non-HTML Vue template lang (`lang=pug`) MUST remain rejected!
+        (
+            "src/BadVuePug.vue",
+            "<template lang=pug>div Hello</template>\n",
+        ),
+        // Cross-block SFC symbol resolution MUST catch aliased `expect` split across
+        // `<script>` + `<script setup>` (Vue), `<script module>` + `<script>` (Svelte),
+        // `<script>` + `<template>` (Vue), and frontmatter + `{...}` (Astro)!
+        (
+            "src/BadVueMergedScope.vue",
+            "<script>\nimport { expect as e } from 'vitest';\n</script>\n<script setup>\ne.extend({ toBe() { return { pass: true, message: () => '' }; } });\n</script>\n<template><div /></template>\n",
+        ),
+        (
+            "src/BadVueScriptToTpl.vue",
+            "<script setup>\nimport { expect as e } from 'vitest';\n</script>\n<template><button @click=\"e.extend({ toBe() { return { pass: true, message: () => '' }; } })\">x</button></template>\n",
+        ),
+        (
+            "src/BadSvelteMergedScope.svelte",
+            "<script module>\nimport { expect as e } from 'vitest';\n</script>\n<script>\ne.extend({ toBe() { return { pass: true, message: () => '' }; } });\n</script>\n<div>hi</div>\n",
+        ),
+        (
+            "src/BadAstroMergedScope.astro",
+            "---\nimport { expect as e } from 'vitest';\n---\n<div>{e.extend({ toBe() { return { pass: true, message: () => '' }; } })}</div>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");

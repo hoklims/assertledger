@@ -8,6 +8,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use oxc_allocator::Allocator;
+use oxc_ast::ast::{ExportDefaultDeclarationKind, Statement};
+use oxc_span::GetSpan;
+
 use super::JsGuardProfile;
 use super::imports::{
     extract_relative_module_specifiers, is_executable_js_ts_file_name,
@@ -15,6 +19,7 @@ use super::imports::{
     path_escapes_or_traverses_symlink, raw_spec_escapes_or_traverses_symlink,
     resolve_local_js_module,
 };
+use super::parse::parse_js_ts;
 use super::policy::{
     analyze_file, analyze_file_if_valid_js, source_leaks_global_spy_mock_state,
     source_violates_stubbed_globals,
@@ -43,6 +48,9 @@ fn extract_sfc_executable_blocks(
     kind: &str,
 ) -> Result<Vec<(String, &'static str)>, ()> {
     let mut blocks: Vec<(String, &'static str)> = Vec::new();
+    let mut module_scripts: Vec<(String, &'static str)> = Vec::new();
+    let mut setup_scripts: Vec<(String, &'static str)> = Vec::new();
+    let mut template_blocks: Vec<(String, &'static str)> = Vec::new();
     let mut rest = source;
 
     // Astro frontmatter: leading `---` ... `---` block (TypeScript), including empty `---\n---`.
@@ -64,6 +72,7 @@ fn extract_sfc_executable_blocks(
             {
                 let fm = &after_open[..close_pos];
                 blocks.push((fm.to_string(), "sfc_frontmatter.ts"));
+                setup_scripts.push((fm.to_string(), "sfc_frontmatter.ts"));
                 let skip = if after_open[close_pos..].starts_with("\r\n---") {
                     close_pos + 5
                 } else {
@@ -180,11 +189,17 @@ fn extract_sfc_executable_blocks(
                     true,
                     true,
                     SfcTagMode::Plain,
-                    &mut blocks,
+                    &mut template_blocks,
                 )?;
             } else {
-                extract_tag_directive_attrs(raw_open_attrs, false, true, tag_mode, &mut blocks)?;
-                extract_brace_tag_attr_exprs(raw_open_attrs, kind, &mut blocks)?;
+                extract_tag_directive_attrs(
+                    raw_open_attrs,
+                    false,
+                    true,
+                    tag_mode,
+                    &mut template_blocks,
+                )?;
+                extract_brace_tag_attr_exprs(raw_open_attrs, kind, &mut template_blocks)?;
             }
             if open_attrs.trim_end().ends_with('/') {
                 pos = tag_end + 1;
@@ -203,9 +218,30 @@ fn extract_sfc_executable_blocks(
                 } else {
                     "sfc.js"
                 };
-                blocks.push((rest[body_start..body_end].to_string(), virtual_name));
+                let script_body = rest[body_start..body_end].to_string();
+                blocks.push((script_body.clone(), virtual_name));
+                match kind {
+                    "vue" => {
+                        if html_attrs_has_name(open_attrs, "setup") {
+                            setup_scripts.push((script_body, virtual_name));
+                        } else {
+                            module_scripts.push((script_body, virtual_name));
+                        }
+                    }
+                    "svelte" => {
+                        let is_module = html_attrs_has_name(open_attrs, "module")
+                            || html_attr_value(open_attrs, "context")
+                                .is_some_and(|v| v.trim().eq_ignore_ascii_case("module"));
+                        if is_module {
+                            module_scripts.push((script_body, virtual_name));
+                        } else {
+                            setup_scripts.push((script_body, virtual_name));
+                        }
+                    }
+                    _ => {}
+                }
             } else if is_style && kind == "vue" {
-                extract_vue_style_v_bind_blocks(&rest[body_start..body_end], &mut blocks)?;
+                extract_vue_style_v_bind_blocks(&rest[body_start..body_end], &mut template_blocks)?;
             }
             pos = close_gt + 1;
             continue;
@@ -218,12 +254,180 @@ fn extract_sfc_executable_blocks(
 
     // 2. Extract executable template expressions and directive/event attributes.
     match kind {
-        "vue" => extract_vue_template_blocks(&markup, &mut blocks)?,
-        "svelte" | "astro" => extract_brace_template_blocks(&markup, kind, &mut blocks)?,
+        "vue" => extract_vue_template_blocks(&markup, &mut template_blocks)?,
+        "svelte" | "astro" => extract_brace_template_blocks(&markup, kind, &mut template_blocks)?,
         _ => return Err(()),
     }
 
+    blocks.extend(template_blocks.iter().cloned());
+
+    // 3. Build a merged lexical-scope view across `<script>` + `<script setup>` / `<script module>`
+    //    + template expressions so cross-block symbol resolution (e.g. `import { expect as e }` in
+    //    Vue `<script>` followed by `e.extend(...)` in `<script setup>` or `<template>`) is audited.
+    if let Some(merged) = build_merged_sfc_scope(&module_scripts, &setup_scripts, &template_blocks)?
+    {
+        blocks.push(merged);
+    }
+
     Ok(blocks)
+}
+
+fn split_sfc_script_for_merge(
+    src: &str,
+    vname: &'static str,
+    hoisted_imports: &mut Vec<String>,
+    seen_imports: &mut HashSet<String>,
+    body_stmts: &mut Vec<String>,
+) -> Result<(), ()> {
+    let allocator = Allocator::default();
+    let parsed = parse_js_ts(&allocator, src, Some(Path::new(vname)))?;
+    for stmt in &parsed.program.body {
+        match stmt {
+            Statement::ImportDeclaration(imp) => {
+                let s = imp.span;
+                let text = src[s.start as usize..s.end as usize].trim().to_string();
+                if seen_imports.insert(text.clone()) {
+                    hoisted_imports.push(text);
+                }
+            }
+            Statement::TSImportEqualsDeclaration(imp) => {
+                let s = imp.span;
+                let text = src[s.start as usize..s.end as usize].trim().to_string();
+                if seen_imports.insert(text.clone()) {
+                    hoisted_imports.push(text);
+                }
+            }
+            Statement::ExportDeclaration(exp) => {
+                let s = exp.declaration.span();
+                let text = src[s.start as usize..s.end as usize].trim().to_string();
+                if exp.declaration.declare() {
+                    if seen_imports.insert(text.clone()) {
+                        hoisted_imports.push(text);
+                    }
+                } else {
+                    body_stmts.push(text);
+                }
+            }
+            Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_) => {}
+            Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    let text = src[f.span.start as usize..f.span.end as usize].trim();
+                    if f.id.is_some() {
+                        body_stmts.push(text.to_string());
+                    } else {
+                        body_stmts.push(format!("void ({text});"));
+                    }
+                }
+                ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    let text = src[c.span.start as usize..c.span.end as usize].trim();
+                    if c.id.is_some() {
+                        body_stmts.push(text.to_string());
+                    } else {
+                        body_stmts.push(format!("void ({text});"));
+                    }
+                }
+                ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
+                    body_stmts.push(
+                        src[iface.span.start as usize..iface.span.end as usize]
+                            .trim()
+                            .to_string(),
+                    );
+                }
+                other => {
+                    let s = other.span();
+                    let text = src[s.start as usize..s.end as usize].trim();
+                    body_stmts.push(format!("void ({text});"));
+                }
+            },
+            other => {
+                let s = other.span();
+                let text = src[s.start as usize..s.end as usize].trim().to_string();
+                if other.is_declaration() && text.starts_with("declare ") {
+                    if seen_imports.insert(text.clone()) {
+                        hoisted_imports.push(text);
+                    }
+                } else {
+                    body_stmts.push(text);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_merged_sfc_scope(
+    module_scripts: &[(String, &'static str)],
+    setup_scripts: &[(String, &'static str)],
+    template_blocks: &[(String, &'static str)],
+) -> Result<Option<(String, &'static str)>, ()> {
+    let total_scripts = module_scripts.len() + setup_scripts.len();
+    // Need at least one script block AND at least one other scope-sharing block (second script or template expr).
+    if total_scripts == 0 || (total_scripts == 1 && template_blocks.is_empty()) {
+        return Ok(None);
+    }
+
+    let mut hoisted_imports: Vec<String> = Vec::new();
+    let mut seen_imports: HashSet<String> = HashSet::new();
+    let mut module_body: Vec<String> = Vec::new();
+    let mut setup_body: Vec<String> = Vec::new();
+    let mut uses_jsx = false;
+
+    for (src, vname) in module_scripts {
+        if *vname == "sfc.tsx" || *vname == "sfc.jsx" {
+            uses_jsx = true;
+        }
+        split_sfc_script_for_merge(
+            src,
+            vname,
+            &mut hoisted_imports,
+            &mut seen_imports,
+            &mut module_body,
+        )?;
+    }
+    for (src, vname) in setup_scripts {
+        if *vname == "sfc.tsx" || *vname == "sfc.jsx" {
+            uses_jsx = true;
+        }
+        split_sfc_script_for_merge(
+            src,
+            vname,
+            &mut hoisted_imports,
+            &mut seen_imports,
+            &mut setup_body,
+        )?;
+    }
+
+    let mut merged = String::new();
+    for imp in &hoisted_imports {
+        merged.push_str(imp);
+        merged.push('\n');
+    }
+    for stmt in &module_body {
+        merged.push_str(stmt);
+        merged.push_str("\n;\n");
+    }
+    if !setup_body.is_empty() || !template_blocks.is_empty() {
+        merged.push_str("void (async () => {\n");
+        for stmt in &setup_body {
+            merged.push_str(stmt);
+            merged.push_str("\n;\n");
+        }
+        for (tpl_src, _) in template_blocks {
+            merged.push_str("{\n");
+            merged.push_str(tpl_src);
+            merged.push_str("\n}\n");
+        }
+        merged.push_str("});\n");
+    }
+
+    let vname = if uses_jsx {
+        "sfc_merged.tsx"
+    } else {
+        "sfc_merged.ts"
+    };
+    Ok(Some((merged, vname)))
 }
 
 /// HTML5 ASCII whitespace (U+0009 TAB, U+000A LF, U+000C FF, U+000D CR, U+0020 SPACE).
@@ -452,12 +656,14 @@ fn extract_vue_template_blocks(
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let bytes = markup.as_bytes();
+    let lower_markup = markup.to_ascii_lowercase();
     let mut i = 0usize;
+    let mut template_depth: usize = 0;
     let mut v_pre_stack: Vec<String> = Vec::new();
 
     while i < bytes.len() {
-        // Mustache interpolation `{{ expr }}` (ignored inside `v-pre` subtrees)
-        if v_pre_stack.is_empty() && bytes[i..].starts_with(b"{{") {
+        // Mustache interpolation `{{ expr }}` (only inside top-level `<template>` and outside `v-pre`)
+        if template_depth > 0 && v_pre_stack.is_empty() && bytes[i..].starts_with(b"{{") {
             let start = i + 2;
             let end = find_vue_mustache_end(markup, start)?;
             let expr = decode_html_attr_entities(markup[start..end].trim());
@@ -471,12 +677,18 @@ fn extract_vue_template_blocks(
         // Closing HTML/Vue tag `</tag>`
         if bytes[i..].starts_with(b"</") {
             let tag_end = find_html_tag_end(markup, i + 2)?;
+            let close_name = markup[i + 2..tag_end]
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if close_name == "template" && template_depth > 0 {
+                template_depth -= 1;
+                if template_depth == 0 {
+                    v_pre_stack.clear();
+                }
+            }
             if !v_pre_stack.is_empty() {
-                let close_name = markup[i + 2..tag_end]
-                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
                 // HTML5/Vue auto-closing: pop down to and including the matching ancestor tag
                 // so unclosed inner elements like `<div v-pre><span></div>` never keep `v-pre` active!
                 if let Some(match_pos) = v_pre_stack.iter().rposition(|t| t == &close_name) {
@@ -503,19 +715,36 @@ fn extract_vue_template_blocks(
             let lower_attrs = attrs.to_ascii_lowercase();
             let self_closing = tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
 
-            if tag_name.eq_ignore_ascii_case("template") {
-                if html_attrs_has_name(&lower_attrs, "src") {
-                    return Err(());
-                }
-                if let Some(lang_idx) = lower_attrs.find("lang") {
-                    let after_lang = lower_attrs[lang_idx + 4..].trim_start();
-                    if let Some(eq_rest) = after_lang.strip_prefix('=') {
-                        let val = eq_rest.trim_start();
-                        if !val.starts_with("\"html\"") && !val.starts_with("'html'") {
-                            return Err(());
-                        }
+            if template_depth == 0 {
+                if tag_name.eq_ignore_ascii_case("template") {
+                    if html_attrs_has_name(&lower_attrs, "src") {
+                        return Err(());
                     }
+                    if let Some(lang) = html_attr_value(&lower_attrs, "lang")
+                        && !lang.trim().eq_ignore_ascii_case("html")
+                    {
+                        return Err(());
+                    }
+                    if !self_closing {
+                        template_depth = 1;
+                    }
+                    i = tag_end + 1;
+                    continue;
                 }
+                // Non-`<template>` top-level Vue SFC custom blocks (e.g. `<docs>`, `<i18n>`) are
+                // not compiled as Vue templates — skip their raw body to the matching closing tag.
+                if self_closing {
+                    i = tag_end + 1;
+                } else {
+                    let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                    let (_, close_gt) = find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
+                    i = close_gt + 1;
+                }
+                continue;
+            }
+
+            if tag_name.eq_ignore_ascii_case("template") && !self_closing {
+                template_depth += 1;
             }
 
             let enters_v_pre =
