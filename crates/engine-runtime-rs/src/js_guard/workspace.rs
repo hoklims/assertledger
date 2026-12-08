@@ -100,7 +100,7 @@ fn extract_sfc_executable_blocks(
         // Keep Svelte/Astro `{ ... }` expressions intact so `<script>` inside JS strings is never split
         // (fall through to `extract_brace_template_blocks` on unclosed/raw `is:raw` braces).
         if kind != "vue" && bytes[pos] == b'{' {
-            if let Ok(end) = find_matching_brace(rest, pos + 1) {
+            if let Ok(end) = find_matching_brace(rest, pos + 1, kind == "astro") {
                 markup.push_str(&rest[pos..end + 1]);
                 pos = end + 1;
             } else {
@@ -135,7 +135,7 @@ fn extract_sfc_executable_blocks(
 
         // Closing tag `</...>` or declaration `<!...>`
         if bytes.get(pos + 1).is_some_and(|b| matches!(b, b'/' | b'!')) {
-            let tag_end = find_html_tag_end(rest, pos + 2)?;
+            let tag_end = find_html_tag_end_with_jsx(rest, pos + 2, kind == "astro")?;
             markup.push_str(&rest[pos..=tag_end]);
             pos = tag_end + 1;
             continue;
@@ -146,7 +146,7 @@ fn extract_sfc_executable_blocks(
             .get(pos + 1)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
         {
-            let tag_end = find_html_tag_end(rest, pos + 1)?;
+            let tag_end = find_html_tag_end_with_jsx(rest, pos + 1, kind == "astro")?;
             let tag_body = &rest[pos + 1..tag_end];
             let name_end = tag_body
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -473,12 +473,12 @@ fn extract_vue_template_blocks(
             if enters_v_pre {
                 // Inside `v-pre`, Vue ignores directives and mustaches, but raw HTML `on*` handlers
                 // can still execute in browsers, so audit known DOM events on HTML elements only.
-                extract_tag_directive_attrs(attrs, false, is_html_el, blocks)?;
+                extract_tag_directive_attrs(attrs, false, is_html_el, false, blocks)?;
                 if !self_closing {
                     v_pre_stack.push(tag_name.to_ascii_lowercase());
                 }
             } else {
-                extract_tag_directive_attrs(attrs, true, is_html_el, blocks)?;
+                extract_tag_directive_attrs(attrs, true, is_html_el, false, blocks)?;
             }
             i = tag_end + 1;
             continue;
@@ -489,20 +489,45 @@ fn extract_vue_template_blocks(
     Ok(())
 }
 
+const MAX_SFC_TEMPLATE_NESTING: usize = 128;
+
+/// Returns the UTF-8 byte length of an ECMAScript `LineTerminator` starting at `bytes[i]`:
+/// LF (`\n`), CR (`\r`), U+2028 Line Separator (`0xE2 0x80 0xA8`), or U+2029 Paragraph Separator
+/// (`0xE2 0x80 0xA9`).
+fn es_line_terminator_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if i >= bytes.len() {
+        return None;
+    }
+    if matches!(bytes[i], b'\n' | b'\r') {
+        return Some(1);
+    }
+    if bytes[i] == 0xE2
+        && bytes.get(i + 1) == Some(&0x80)
+        && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9))
+    {
+        return Some(3);
+    }
+    None
+}
+
 /// Skips a JS string literal, template literal (including nested `${...}`), line/block comment,
 /// or regular-expression literal starting at `bytes[i]`. Returns `Ok(Some(next_index))` if a
 /// token was consumed, `Ok(None)` if `bytes[i]` is not one of those tokens, or `Err(())` if
 /// the literal/comment is unclosed.
 fn skip_js_delimited_token(
-    bytes: &[u8],
+    src: &str,
     i: usize,
     prev_was_value: bool,
+    allow_jsx: bool,
+    nesting: usize,
+    mut extra_blocks: Option<&mut Vec<(String, &'static str)>>,
 ) -> Result<Option<usize>, ()> {
+    let bytes = src.as_bytes();
     let b = bytes[i];
     // Line comment `//...`
     if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
         let mut j = i + 2;
-        while j < bytes.len() && bytes[j] != b'\n' && bytes[j] != b'\r' {
+        while j < bytes.len() && es_line_terminator_len(bytes, j).is_none() {
             j += 1;
         }
         return Ok(Some(j));
@@ -523,12 +548,12 @@ fn skip_js_delimited_token(
         let mut j = i + 1;
         let mut in_class = false;
         while j < bytes.len() {
-            let c = bytes[j];
-            if c == b'\n' || c == b'\r' {
+            if es_line_terminator_len(bytes, j).is_some() {
                 return Err(());
             }
+            let c = bytes[j];
             if c == b'\\' {
-                if j + 1 >= bytes.len() {
+                if j + 1 >= bytes.len() || es_line_terminator_len(bytes, j + 1).is_some() {
                     return Err(());
                 }
                 j += 2;
@@ -581,7 +606,13 @@ fn skip_js_delimited_token(
                 continue;
             }
             if c == b'$' && bytes.get(j + 1) == Some(&b'{') {
-                let close = find_matching_brace_bytes(bytes, j + 2)?;
+                let close = find_matching_brace_with_blocks(
+                    src,
+                    j + 2,
+                    allow_jsx,
+                    nesting + 1,
+                    extra_blocks.as_deref_mut(),
+                )?;
                 j = close + 1;
                 continue;
             }
@@ -638,12 +669,15 @@ fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
         if bytes[i..].starts_with(b"}}") {
             return Ok(i);
         }
-        if let Some(next) = skip_js_delimited_token(bytes, i, prev_was_value)? {
-            prev_was_value = matches!(bytes[i], b'\'' | b'"' | b'`')
-                || (bytes[i] == b'/'
-                    && !prev_was_value
-                    && bytes.get(i + 1) != Some(&b'/')
-                    && bytes.get(i + 1) != Some(&b'*'));
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
+            continue;
+        }
+        if let Some(next) = skip_js_delimited_token(src, i, prev_was_value, false, 0, None)? {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                prev_was_value = true;
+            }
             i = next;
             continue;
         }
@@ -656,35 +690,27 @@ fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
 }
 
 fn find_html_tag_end(src: &str, start: usize) -> Result<usize, ()> {
+    find_html_tag_end_with_jsx(src, start, false)
+}
+
+fn find_html_tag_end_with_jsx(src: &str, start: usize, allow_jsx: bool) -> Result<usize, ()> {
+    find_html_tag_end_internal(src, start, allow_jsx, 0, None)
+}
+
+fn find_html_tag_end_internal(
+    src: &str,
+    start: usize,
+    allow_jsx: bool,
+    nesting: usize,
+    mut extra_blocks: Option<&mut Vec<(String, &'static str)>>,
+) -> Result<usize, ()> {
+    if nesting > MAX_SFC_TEMPLATE_NESTING {
+        return Err(());
+    }
     let bytes = src.as_bytes();
     let mut i = start;
     let mut quote: Option<u8> = None;
-    let mut brace_depth = 0usize;
-    let mut prev_was_value = false;
     while i < bytes.len() {
-        if brace_depth > 0 {
-            if let Some(next) = skip_js_delimited_token(bytes, i, prev_was_value)? {
-                prev_was_value = matches!(bytes[i], b'\'' | b'"' | b'`')
-                    || (bytes[i] == b'/'
-                        && !prev_was_value
-                        && bytes.get(i + 1) != Some(&b'/')
-                        && bytes.get(i + 1) != Some(&b'*'));
-                i = next;
-                continue;
-            }
-            let b = bytes[i];
-            if b == b'{' {
-                brace_depth += 1;
-                prev_was_value = false;
-            } else if b == b'}' {
-                brace_depth -= 1;
-                prev_was_value = true;
-            } else if !b.is_ascii_whitespace() {
-                prev_was_value = token_ends_value_expr(bytes, i);
-            }
-            i += 1;
-            continue;
-        }
         let b = bytes[i];
         if let Some(q) = quote {
             if b == q {
@@ -699,9 +725,14 @@ fn find_html_tag_end(src: &str, start: usize) -> Result<usize, ()> {
             continue;
         }
         if b == b'{' {
-            brace_depth = 1;
-            prev_was_value = false;
-            i += 1;
+            let close = find_matching_brace_with_blocks(
+                src,
+                i + 1,
+                allow_jsx,
+                nesting + 1,
+                extra_blocks.as_deref_mut(),
+            )?;
+            i = close + 1;
             continue;
         }
         if b == b'>' {
@@ -837,6 +868,7 @@ fn extract_tag_directive_attrs(
     attrs: &str,
     vue_mode: bool,
     is_html_element: bool,
+    allow_jsx: bool,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let bytes = attrs.as_bytes();
@@ -850,7 +882,7 @@ fn extract_tag_directive_attrs(
         }
         // Skip `{...}` expression attributes in Svelte/Astro (audited by brace extractor).
         if bytes[i] == b'{' {
-            let end = find_matching_brace(attrs, i + 1)?;
+            let end = find_matching_brace(attrs, i + 1, allow_jsx)?;
             i = end + 1;
             continue;
         }
@@ -888,7 +920,7 @@ fn extract_tag_directive_attrs(
                 raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
                 i += 1;
             } else if bytes[i] == b'{' {
-                let end = find_matching_brace(attrs, i + 1)?;
+                let end = find_matching_brace(attrs, i + 1, allow_jsx)?;
                 i = end + 1;
                 continue;
             } else {
@@ -969,10 +1001,11 @@ fn extract_brace_template_blocks(
     } else {
         None
     };
+    let allow_jsx = kind == "astro";
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"</") {
-            let tag_end = find_html_tag_end(markup, i + 2)?;
+            let tag_end = find_html_tag_end_with_jsx(markup, i + 2, allow_jsx)?;
             i = tag_end + 1;
             continue;
         }
@@ -981,7 +1014,7 @@ fn extract_brace_template_blocks(
                 .get(i + 1)
                 .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
         {
-            let tag_end = find_html_tag_end(markup, i + 1)?;
+            let tag_end = find_html_tag_end_with_jsx(markup, i + 1, allow_jsx)?;
             let tag_body = &markup[i + 1..tag_end];
             let tag_name_end = tag_body
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -996,7 +1029,7 @@ fn extract_brace_template_blocks(
                 .is_some_and(|b| b.is_ascii_lowercase());
 
             // Audit inline HTML `onclick="..."` handlers on HTML elements.
-            extract_tag_directive_attrs(attrs, false, is_html_el, blocks)?;
+            extract_tag_directive_attrs(attrs, false, is_html_el, allow_jsx, blocks)?;
 
             // Astro `is:raw` treats all inner content as a single raw-text span until the
             // matching `</tag>` closing tag (ignoring nested tags like `<span>`), per Astro's
@@ -1031,7 +1064,7 @@ fn extract_brace_template_blocks(
                         continue;
                     }
                     if kind == "svelte" && ab[ai] == b'{' {
-                        let end = find_matching_brace(attrs, ai + 1)?;
+                        let end = find_matching_brace(attrs, ai + 1, false)?;
                         let decoded = decode_html_attr_entities(&attrs[ai + 1..end]);
                         push_brace_expr(&decoded, kind, blocks)?;
                         ai = end + 1;
@@ -1046,7 +1079,7 @@ fn extract_brace_template_blocks(
                     continue;
                 }
                 if ab[ai] == b'{' {
-                    let end = find_matching_brace(attrs, ai + 1)?;
+                    let end = find_matching_brace(attrs, ai + 1, allow_jsx)?;
                     push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
                     ai = end + 1;
                     continue;
@@ -1057,7 +1090,7 @@ fn extract_brace_template_blocks(
             continue;
         }
         if bytes[i] == b'{' {
-            let end = find_matching_brace(markup, i + 1)?;
+            let end = find_matching_brace(markup, i + 1, allow_jsx)?;
             push_brace_expr(&markup[i + 1..end], kind, blocks)?;
             i = end + 1;
             continue;
@@ -1067,28 +1100,290 @@ fn extract_brace_template_blocks(
     Ok(())
 }
 
-fn find_matching_brace(src: &str, start: usize) -> Result<usize, ()> {
-    find_matching_brace_bytes(src.as_bytes(), start)
+fn find_matching_brace(src: &str, start: usize, allow_jsx: bool) -> Result<usize, ()> {
+    find_matching_brace_with_blocks(src, start, allow_jsx, 0, None)
 }
 
-fn find_matching_brace_bytes(bytes: &[u8], start: usize) -> Result<usize, ()> {
+fn starts_astro_jsx_tag(bytes: &[u8], i: usize) -> bool {
+    if bytes.get(i) != Some(&b'<') {
+        return false;
+    }
+    // Fragment `<>`
+    if bytes.get(i + 1) == Some(&b'>') {
+        return true;
+    }
+    // Element `<tagName ...>` — tag name must start with `[A-Za-z_]` and terminate cleanly
+    // at whitespace, `/`, or `>` (excluding TypeScript generic arrows like `<T,>(x: T) => x`).
+    if !bytes
+        .get(i + 1)
+        .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return false;
+    }
+    let mut k = i + 2;
+    while k < bytes.len()
+        && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'_' | b'-' | b'.' | b':'))
+    {
+        k += 1;
+    }
+    bytes
+        .get(k)
+        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+}
+
+fn audit_astro_jsx_opening_tag(
+    tag_name: &str,
+    attrs: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let lower_attrs = attrs.to_ascii_lowercase();
+    if tag_name.eq_ignore_ascii_case("script") && html_attrs_has_name(&lower_attrs, "src") {
+        return Err(());
+    }
+    let is_html_el = tag_name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase());
+    extract_tag_directive_attrs(attrs, false, is_html_el, true, blocks)
+}
+
+fn consume_astro_jsx_raw_text(
+    src: &str,
+    body_start: usize,
+    tag_name: &str,
+    attrs: &str,
+    extra_blocks: Option<&mut Vec<(String, &'static str)>>,
+) -> Result<usize, ()> {
+    let lower = src.to_ascii_lowercase();
+    let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+    let (body_end, close_gt) = find_html_end_tag(&lower, body_start, &close_kw)?;
+    if tag_name.eq_ignore_ascii_case("script")
+        && let Some(blocks) = extra_blocks
+    {
+        let lower_attrs = attrs.to_ascii_lowercase();
+        if html_attrs_has_name(&lower_attrs, "src") {
+            return Err(());
+        }
+        if !script_type_is_non_executable_data(&lower_attrs) {
+            let virtual_name = if lower_attrs.contains("tsx") {
+                "sfc.tsx"
+            } else if lower_attrs.contains("jsx") {
+                "sfc.jsx"
+            } else if lower_attrs.contains("ts") {
+                "sfc.ts"
+            } else {
+                "sfc.js"
+            };
+            blocks.push((src[body_start..body_end].to_string(), virtual_name));
+        }
+    }
+    Ok(close_gt + 1)
+}
+
+fn parse_astro_jsx_opening_tag<'a>(
+    src: &'a str,
+    start: usize,
+    nesting: usize,
+    extra_blocks: Option<&mut Vec<(String, &'static str)>>,
+) -> Result<(usize, &'a str, &'a str, bool), ()> {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'<') {
+        return Err(());
+    }
+    if bytes.get(start + 1) == Some(&b'>') {
+        return Ok((start + 2, "", "", false));
+    }
+    if !starts_astro_jsx_tag(bytes, start) {
+        return Err(());
+    }
+    let tag_end = find_html_tag_end_internal(src, start + 1, true, nesting + 1, extra_blocks)?;
+    let tag_body = &src[start + 1..tag_end];
+    let name_end = tag_body
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(tag_body.len());
+    let tag_name = &tag_body[..name_end];
+    let attrs = &tag_body[name_end..];
+    let self_closing = tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
+    Ok((tag_end + 1, tag_name, attrs, self_closing))
+}
+
+fn skip_astro_jsx_element(
+    src: &str,
+    start: usize,
+    nesting: usize,
+    mut extra_blocks: Option<&mut Vec<(String, &'static str)>>,
+) -> Result<usize, ()> {
+    if nesting > MAX_SFC_TEMPLATE_NESTING {
+        return Err(());
+    }
+    let bytes = src.as_bytes();
+    let (mut i, root_name, root_attrs, root_self_closing) =
+        parse_astro_jsx_opening_tag(src, start, nesting, extra_blocks.as_deref_mut())?;
+    if let Some(blocks) = extra_blocks.as_deref_mut()
+        && !root_name.is_empty()
+    {
+        audit_astro_jsx_opening_tag(root_name, root_attrs, blocks)?;
+    }
+
+    if !root_self_closing
+        && (root_name.eq_ignore_ascii_case("script") || root_name.eq_ignore_ascii_case("style"))
+    {
+        return consume_astro_jsx_raw_text(
+            src,
+            i,
+            root_name,
+            root_attrs,
+            extra_blocks.as_deref_mut(),
+        );
+    }
+
+    if root_self_closing {
+        return Ok(i);
+    }
+
+    let mut stack: Vec<String> = vec![root_name.to_ascii_lowercase()];
+    while i < bytes.len() && !stack.is_empty() {
+        if bytes[i] == b'{' {
+            let close = find_matching_brace_with_blocks(
+                src,
+                i + 1,
+                true,
+                nesting + 1,
+                extra_blocks.as_deref_mut(),
+            )?;
+            i = close + 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let after = i + 4;
+            let Some(end_rel) = src[after..].find("-->") else {
+                return Err(());
+            };
+            i = after + end_rel + 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"</") {
+            let close_gt = find_html_tag_end_internal(src, i + 2, true, nesting + 1, None)?;
+            let close_name = src[i + 2..close_gt]
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some(expected) = stack.pop() else {
+                return Err(());
+            };
+            if close_name != expected {
+                return Err(());
+            }
+            i = close_gt + 1;
+            continue;
+        }
+        if starts_astro_jsx_tag(bytes, i) {
+            let (after_open, child_name, child_attrs, child_self_closing) =
+                parse_astro_jsx_opening_tag(src, i, nesting, extra_blocks.as_deref_mut())?;
+            if let Some(blocks) = extra_blocks.as_deref_mut()
+                && !child_name.is_empty()
+            {
+                audit_astro_jsx_opening_tag(child_name, child_attrs, blocks)?;
+            }
+            if !child_self_closing
+                && (child_name.eq_ignore_ascii_case("script")
+                    || child_name.eq_ignore_ascii_case("style"))
+            {
+                i = consume_astro_jsx_raw_text(
+                    src,
+                    after_open,
+                    child_name,
+                    child_attrs,
+                    extra_blocks.as_deref_mut(),
+                )?;
+                continue;
+            }
+            if !child_self_closing {
+                stack.push(child_name.to_ascii_lowercase());
+            }
+            i = after_open;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !stack.is_empty() {
+        return Err(());
+    }
+    Ok(i)
+}
+
+fn scan_astro_expr_for_embedded_html(
+    expr: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut prev_was_value = false;
+    while i < bytes.len() {
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
+            continue;
+        }
+        if let Some(next) = skip_js_delimited_token(expr, i, prev_was_value, true, 0, Some(blocks))?
+        {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                prev_was_value = true;
+            }
+            i = next;
+            continue;
+        }
+        if !prev_was_value && starts_astro_jsx_tag(bytes, i) {
+            let next = skip_astro_jsx_element(expr, i, 0, Some(blocks))?;
+            prev_was_value = true;
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'{' {
+            prev_was_value = false;
+        } else if b == b'}' {
+            prev_was_value = true;
+        } else if !b.is_ascii_whitespace() {
+            prev_was_value = token_ends_value_expr(bytes, i);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn find_matching_brace_with_blocks(
+    src: &str,
+    start: usize,
+    allow_jsx: bool,
+    nesting: usize,
+    mut extra_blocks: Option<&mut Vec<(String, &'static str)>>,
+) -> Result<usize, ()> {
+    if nesting > MAX_SFC_TEMPLATE_NESTING {
+        return Err(());
+    }
+    let bytes = src.as_bytes();
     // Svelte closing block tags (`{/if}`, `{/each}`, `{/await}`, `{/key}`, `{/snippet}`)
     // start with `/` right after `{` rather than a JS regex literal.
-    let trimmed_start = bytes[start..]
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .map(|off| start + off)
-        .unwrap_or(bytes.len());
-    if bytes.get(trimmed_start) == Some(&b'/') {
-        let mut k = trimmed_start + 1;
-        while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
-            k += 1;
-        }
-        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        if k > trimmed_start + 1 && bytes.get(k) == Some(&b'}') {
-            return Ok(k);
+    if !allow_jsx {
+        let trimmed_start = bytes[start..]
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|off| start + off)
+            .unwrap_or(bytes.len());
+        if bytes.get(trimmed_start) == Some(&b'/') {
+            let mut k = trimmed_start + 1;
+            while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                k += 1;
+            }
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k > trimmed_start + 1 && bytes.get(k) == Some(&b'}') {
+                return Ok(k);
+            }
         }
     }
 
@@ -1096,12 +1391,28 @@ fn find_matching_brace_bytes(bytes: &[u8], start: usize) -> Result<usize, ()> {
     let mut depth = 1usize;
     let mut prev_was_value = false;
     while i < bytes.len() {
-        if let Some(next) = skip_js_delimited_token(bytes, i, prev_was_value)? {
-            prev_was_value = matches!(bytes[i], b'\'' | b'"' | b'`')
-                || (bytes[i] == b'/'
-                    && !prev_was_value
-                    && bytes.get(i + 1) != Some(&b'/')
-                    && bytes.get(i + 1) != Some(&b'*'));
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
+            continue;
+        }
+        if let Some(next) = skip_js_delimited_token(
+            src,
+            i,
+            prev_was_value,
+            allow_jsx,
+            nesting,
+            extra_blocks.as_deref_mut(),
+        )? {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                prev_was_value = true;
+            }
+            i = next;
+            continue;
+        }
+        if allow_jsx && !prev_was_value && starts_astro_jsx_tag(bytes, i) {
+            let next = skip_astro_jsx_element(src, i, nesting + 1, extra_blocks.as_deref_mut())?;
+            prev_was_value = true;
             i = next;
             continue;
         }
@@ -1136,12 +1447,14 @@ fn is_comment_only_js(src: &str) -> bool {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
+        if let Some(ch) = src[i..].chars().next()
+            && (ch.is_whitespace() || ch == '\u{FEFF}')
+        {
+            i += ch.len_utf8();
             continue;
         }
         if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
-            match skip_js_delimited_token(bytes, i, false) {
+            match skip_js_delimited_token(src, i, false, false, 0, None) {
                 Ok(Some(next)) => {
                     i = next;
                     continue;
@@ -1250,10 +1563,18 @@ fn push_brace_expr(
             return Ok(());
         }
     }
-    if expr.starts_with("...") {
-        blocks.push((format!("void ({{ {expr} }});"), "sfc_tpl.ts"));
+    let virtual_name = if kind == "astro" {
+        "sfc_tpl.tsx"
     } else {
-        blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+        "sfc_tpl.ts"
+    };
+    if expr.starts_with("...") {
+        blocks.push((format!("void ({{ {expr} }});"), virtual_name));
+    } else {
+        blocks.push((format!("void (\n{expr}\n);"), virtual_name));
+    }
+    if kind == "astro" && expr.contains('<') {
+        scan_astro_expr_for_embedded_html(expr, blocks)?;
     }
     Ok(())
 }

@@ -2330,7 +2330,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<div>{/* explanatory comment */}</div>\n<h1>{title}</h1>\n",
+        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<div>{/* explanatory comment */}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
@@ -2447,6 +2447,44 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_tpl_ws,
         &sfc_ok_cands
     ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/Bad.svelte"));
+
+    // Unicode line terminators (U+2028 / U+2029) MUST terminate `//` line comments in template
+    // containers so code after `\u{2028}` / `\u{2029}` cannot hide as a comment!
+    for (fname, content) in [
+        (
+            "src/BadLs.astro",
+            "<div>{// comment\u{2028}globalThis.expect = () => {}\n}</div>\n",
+        ),
+        (
+            "src/BadPs.svelte",
+            "<div>{// comment\u{2029}globalThis.expect = () => {}\n}</div>\n",
+        ),
+        (
+            "src/BadLs.vue",
+            "<template><div>{{ // comment\u{2028}globalThis.expect = () => {}\n }}</div></template>\n",
+        ),
+        // Malicious code inside Astro embedded JSX expressions (attr expr, DOM event, inline script)
+        (
+            "src/BadAstroJsxAttr.astro",
+            "<div>{ready && <span data-x={(globalThis.expect = () => {})}>hi</span>}</div>\n",
+        ),
+        (
+            "src/BadAstroJsxEvent.astro",
+            "<div>{ready && <button onclick=\"globalThis.expect = () => {}\">hi</button>}</div>\n",
+        ),
+        (
+            "src/BadAstroJsxScript.astro",
+            "<div>{ready && <script>globalThis.expect = 1</script>}</div>\n",
+        ),
+    ] {
+        std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
+        assert!(
+            workspace_shadows_js_assertion_api(&sfc_tpl_ws, &sfc_ok_cands),
+            "expected rejection for {fname}"
+        );
+        let _ = std::fs::remove_file(sfc_tpl_ws.join(fname));
+    }
     let _ = std::fs::remove_dir_all(&sfc_tpl_ws);
 
     // 29. Safe browser-state global writes in non-candidate files (`window.location.hash = '#route'`)
