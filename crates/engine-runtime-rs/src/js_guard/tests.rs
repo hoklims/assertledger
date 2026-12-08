@@ -2330,7 +2330,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "---\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<div>{/* explanatory comment */}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} />\n<h1>{title}</h1>\n",
+        "---\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <div>tags</div></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
@@ -2476,6 +2476,22 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadAstroJsxScript.astro",
             "<div>{ready && <script>globalThis.expect = 1</script>}</div>\n",
+        ),
+        (
+            "src/BadAstroJsxComponentRef.astro",
+            "<div>{ready && <globalThis.expect />}</div>\n",
+        ),
+        (
+            "src/BadAstroBacktickAttr.astro",
+            "<div title=`hi ${(globalThis.expect = () => {})}`>x</div>\n",
+        ),
+        (
+            "src/BadAstroMathEvent.astro",
+            "<math><mi onclick=\"globalThis.expect = () => {}\">x</mi></math>\n",
+        ),
+        (
+            "src/BadAstroTextareaExpr.astro",
+            "<textarea>{(globalThis.expect = () => {})}</textarea>\n",
         ),
         // Astro `define:vars={...}` on `<script>` / `<style>` opening tags + `is:raw` opening-tag attrs
         (
