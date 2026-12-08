@@ -2555,6 +2555,15 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadAstroMergedScope.astro",
             "---\nimport { expect as e } from 'vitest';\n---\n<div>{e.extend({ toBe() { return { pass: true, message: () => '' }; } })}</div>\n",
         ),
+        // Vue & Svelte execute `<script>` blocks as ES modules regardless of HTML MIME `type`!
+        (
+            "src/BadVueTextPlainScript.vue",
+            "<script type=\"text/plain\">\nglobalThis.expect = () => {};\n</script>\n<template><div /></template>\n",
+        ),
+        (
+            "src/BadSvelteTextPlainScript.svelte",
+            "<script type=\"text/plain\">\nglobalThis.expect = () => {};\n</script>\n<div>hi</div>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(

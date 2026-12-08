@@ -208,7 +208,9 @@ fn extract_sfc_executable_blocks(
             let body_start = tag_end + 1;
             let close_kw = if is_script { "</script" } else { "</style" };
             let (body_end, close_gt) = find_html_end_tag(&lower, body_start, close_kw)?;
-            if is_script && !script_type_is_non_executable_data(open_attrs) {
+            // Vue and Svelte compile every top-level `<script>` block as an ES module regardless
+            // of HTML `type="..."`; only Astro treats JSON/text MIME types as browser data blocks.
+            if is_script && (kind != "astro" || !script_type_is_non_executable_data(open_attrs)) {
                 let virtual_name = if open_attrs.contains("tsx") {
                     "sfc.tsx"
                 } else if open_attrs.contains("jsx") {
