@@ -2328,6 +2328,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "<script lang=\"ts\">let n = 0;</script>\n<p>{value.replace(/}/g, '')}</p>\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
     )
     .expect("write Good.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/Good.astro"),
+        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<h1>{title}</h1>\n",
+    )
+    .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
     sfc_ok_cands.insert(
         "tests/good.test.ts".to_string(),
@@ -2337,6 +2342,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_tpl_ws,
         &sfc_ok_cands
     ));
+
+    // Vue `.prop="expr"` shorthand MUST be audited!
+    std::fs::write(
+        sfc_tpl_ws.join("src/DotProp.vue"),
+        "<template><div .title=\"(globalThis.expect = () => {})\" /></template>\n",
+    )
+    .expect("write DotProp.vue");
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/DotProp.vue"));
 
     // Form-feed `<script\x0c>` MUST be extracted and audited as executable script!
     std::fs::write(

@@ -45,14 +45,20 @@ fn extract_sfc_executable_blocks(
     let mut blocks: Vec<(String, &'static str)> = Vec::new();
     let mut rest = source;
 
-    // Astro frontmatter: leading `---` ... `---` block (TypeScript)
+    // Astro frontmatter: leading `---` ... `---` block (TypeScript), including empty `---\n---`.
     if kind == "astro" {
         let trimmed = rest.trim_start_matches('\u{feff}');
         if let Some(after_open) = trimmed
             .strip_prefix("---\r\n")
             .or_else(|| trimmed.strip_prefix("---\n"))
         {
-            if let Some(close_pos) = after_open
+            if let Some(after_empty) = after_open
+                .strip_prefix("---\r\n")
+                .or_else(|| after_open.strip_prefix("---\n"))
+                .or_else(|| (after_open.trim_end() == "---").then_some(""))
+            {
+                rest = after_empty;
+            } else if let Some(close_pos) = after_open
                 .find("\n---")
                 .or_else(|| after_open.find("\r\n---"))
             {
@@ -122,7 +128,9 @@ fn extract_sfc_executable_blocks(
         } else {
             "sfc.js"
         };
-        blocks.push((rest[body_start..body_end].to_string(), virtual_name));
+        if !script_type_is_non_executable_data(open_attrs) {
+            blocks.push((rest[body_start..body_end].to_string(), virtual_name));
+        }
         pos = body_end + close_gt_rel + 1;
     }
 
@@ -246,6 +254,71 @@ fn decode_html_attr_entities(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn script_type_is_non_executable_data(lower_attrs: &str) -> bool {
+    if lower_attrs.contains('{') {
+        return false;
+    }
+    let Some(raw_type) = html_attr_value(lower_attrs, "type") else {
+        return false;
+    };
+    let mime = raw_type.split(';').next().unwrap_or("").trim();
+    matches!(
+        mime,
+        "application/ld+json" | "application/json" | "text/plain"
+    )
+}
+
+fn html_attr_value<'a>(lower_attrs: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = lower_attrs.as_bytes();
+    let nb = name.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/';
+        if at_boundary && bytes[i..].starts_with(nb) {
+            let mut j = i + nb.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                if bytes[j] == b'"' || bytes[j] == b'\'' {
+                    let q = bytes[j];
+                    let vstart = j + 1;
+                    let vend = lower_attrs[vstart..].find(q as char)? + vstart;
+                    return Some(&lower_attrs[vstart..vend]);
+                }
+                let vstart = j;
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'/' {
+                    j += 1;
+                }
+                return Some(&lower_attrs[vstart..j]);
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn html_attrs_has_name(lower_attrs: &str, name: &str) -> bool {
@@ -716,7 +789,10 @@ fn extract_tag_directive_attrs(
             } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") || is_dom_event
             {
                 blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
-            } else if attr_name.starts_with(':') || lower_name.starts_with("v-") {
+            } else if attr_name.starts_with(':')
+                || attr_name.starts_with('.')
+                || lower_name.starts_with("v-")
+            {
                 blocks.push((format!("void (\n{trimmed}\n);"), "sfc_tpl.ts"));
             }
         } else if is_dom_event {
