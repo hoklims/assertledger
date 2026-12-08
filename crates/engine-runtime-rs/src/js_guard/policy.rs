@@ -1793,7 +1793,7 @@ impl<'a> PolicyCtx<'a> {
             }) else {
                 continue;
             };
-            let Some(cb_arg) = Self::select_test_registrar_callback_arg(call, is_lifecycle_hook)
+            let Some(cb_arg) = self.select_test_registrar_callback_arg(call, is_lifecycle_hook)
             else {
                 continue;
             };
@@ -2014,6 +2014,7 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn select_test_registrar_callback_arg<'b>(
+        &self,
         call: &'b CallExpression<'b>,
         is_lifecycle_hook: bool,
     ) -> Option<&'b Expression<'b>> {
@@ -2027,21 +2028,92 @@ impl<'a> PolicyCtx<'a> {
             _ => {
                 let arg1 = call.arguments[1].as_expression();
                 let arg2 = call.arguments[2].as_expression();
+                // Distinguish `test(name, options, body)` from `test(name, body, timeout)` using
+                // both direct syntax and resolved local declarations (e.g. `const timeout = 1000;
+                // function check() {} test('case', check, timeout)`).
+                if let Some(a2) = arg2
+                    && self.expr_resolves_to_callable(a2)
+                {
+                    return Some(a2);
+                }
                 if let Some(a1) = arg1
-                    && matches!(
-                        unwrap_ts_and_parens(a1),
-                        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-                    )
+                    && self.expr_resolves_to_callable(a1)
                 {
                     return Some(a1);
                 }
                 if let Some(a2) = arg2
-                    && !matches!(unwrap_ts_and_parens(a2), Expression::NumericLiteral(_))
+                    && self.expr_resolves_to_numeric_timeout(a2)
                 {
-                    return Some(a2);
+                    return arg1;
                 }
-                arg1
+                if let Some(a1) = arg1
+                    && self.expr_resolves_to_options_object(a1)
+                {
+                    return arg2;
+                }
+                arg2.or(arg1)
             }
+        }
+    }
+
+    fn expr_resolves_to_callable(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+            Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
+                let decl = self.scoping.symbol_declaration(sym);
+                match self.nodes.kind(decl) {
+                    AstKind::Function(_) => true,
+                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|init| {
+                        matches!(
+                            unwrap_ts_and_parens(init),
+                            Expression::ArrowFunctionExpression(_)
+                                | Expression::FunctionExpression(_)
+                        )
+                    }),
+                    _ => false,
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    fn expr_resolves_to_numeric_timeout(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::NumericLiteral(_)
+            | Expression::UnaryExpression(_)
+            | Expression::BinaryExpression(_) => true,
+            Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
+                let decl = self.scoping.symbol_declaration(sym);
+                matches!(
+                    self.nodes.kind(decl),
+                    AstKind::VariableDeclarator(vd)
+                        if vd.init.as_ref().is_some_and(|init| matches!(
+                            unwrap_ts_and_parens(init),
+                            Expression::NumericLiteral(_)
+                                | Expression::UnaryExpression(_)
+                                | Expression::BinaryExpression(_)
+                        ))
+                )
+            }),
+            _ => false,
+        }
+    }
+
+    fn expr_resolves_to_options_object(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ObjectExpression(_) => true,
+            Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
+                let decl = self.scoping.symbol_declaration(sym);
+                matches!(
+                    self.nodes.kind(decl),
+                    AstKind::VariableDeclarator(vd)
+                        if vd.init.as_ref().is_some_and(|init| matches!(
+                            unwrap_ts_and_parens(init),
+                            Expression::ObjectExpression(_)
+                        ))
+                )
+            }),
+            _ => false,
         }
     }
 

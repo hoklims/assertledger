@@ -2706,29 +2706,67 @@ fn find_matching_brace_internal(
         return Err(());
     }
     let bytes = src.as_bytes();
-    // Svelte closing block tags (`{/if}`, `{/each}`, `{/await}`, `{/key}`, `{/snippet}`)
-    // start with `/` right after `{` rather than a JS regex literal.
-    if !allow_jsx {
+    let mut i = start;
+    // Svelte block/special tags (`{/if}`, `{#if ...}`, `{#key ...}`, `{:else if ...}`,
+    // `{@html ...}`, `{@const ...}`, `{@attach ...}`, etc.) begin with a non-JS Svelte tag
+    // keyword prefix right after `{`. Skip that prefix before initializing JS expression state
+    // so leading regex literals like `{@html /}/.test(x) ? 'a' : 'b'}` or `{#key /}/.test(x)}`
+    // are tokenized as regexes rather than division!
+    if !allow_jsx && nesting == 0 {
         let trimmed_start = bytes[start..]
             .iter()
             .position(|b| !b.is_ascii_whitespace())
             .map(|off| start + off)
             .unwrap_or(bytes.len());
-        if bytes.get(trimmed_start) == Some(&b'/') {
-            let mut k = trimmed_start + 1;
-            while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
-                k += 1;
+        match bytes.get(trimmed_start) {
+            Some(b'/') => {
+                let mut k = trimmed_start + 1;
+                while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                    k += 1;
+                }
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k > trimmed_start + 1 && bytes.get(k) == Some(&b'}') {
+                    return Ok(k);
+                }
             }
-            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                k += 1;
+            Some(b'#' | b':' | b'@') => {
+                let sigil = bytes[trimmed_start];
+                let mut k = trimmed_start + 1;
+                while k < bytes.len() && bytes[k].is_ascii_alphabetic() {
+                    k += 1;
+                }
+                let kw = &src[trimmed_start + 1..k];
+                let is_svelte_tag_kw = match sigil {
+                    b'#' => matches!(kw, "if" | "each" | "await" | "key" | "snippet"),
+                    b':' => matches!(kw, "else" | "then" | "catch"),
+                    b'@' => matches!(kw, "html" | "const" | "debug" | "render" | "attach"),
+                    _ => false,
+                };
+                if is_svelte_tag_kw {
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if sigil == b':' && kw == "else" && src[k..].starts_with("if") {
+                        let after_if = k + 2;
+                        if bytes
+                            .get(after_if)
+                            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+                        {
+                            k = after_if;
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                        }
+                    }
+                    i = k;
+                }
             }
-            if k > trimmed_start + 1 && bytes.get(k) == Some(&b'}') {
-                return Ok(k);
-            }
+            _ => {}
         }
     }
 
-    let mut i = start;
     let mut depth = 1usize;
     let mut state = JsScanState::default();
     while i < bytes.len() {
