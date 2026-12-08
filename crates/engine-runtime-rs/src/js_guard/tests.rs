@@ -2320,12 +2320,12 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style>.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }</style>\n<template><Welcome onboarding=\"Welcome back\" /><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
+        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style>.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }</style>\n<template><Welcome onboarding=\"Welcome back\" /><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}'>hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}'>hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
@@ -2499,6 +2499,21 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadSvelteQuotedSameQuote.svelte",
             "<p title=\"{format(\"a>b\")} {(globalThis.expect = () => {})}\">hi</p>\n",
+        ),
+        // Svelte 5.29+ `@attach` with malicious expression MUST be audited and rejected!
+        (
+            "src/BadSvelteAttach.svelte",
+            "<div {@attach () => { globalThis.expect = () => {}; }}>boom</div>\n",
+        ),
+        // Non-HTML whitespace `</script\x0b>` or trailing text `</script foo>` inside a JS comment
+        // MUST NOT terminate `<script>` prematurely!
+        (
+            "src/BadVtClose.vue",
+            "<script>\n// </script\x0b>\nglobalThis.expect = () => {};\n</script>\n<template><div /></template>\n",
+        ),
+        (
+            "src/BadTrailingClose.vue",
+            "<script>\n// </script foo\nif (x > 0) { globalThis.expect = () => {}; }\n</script>\n<template><div /></template>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");

@@ -226,9 +226,16 @@ fn extract_sfc_executable_blocks(
     Ok(blocks)
 }
 
+/// HTML5 ASCII whitespace (U+0009 TAB, U+000A LF, U+000C FF, U+000D CR, U+0020 SPACE).
+/// Explicitly excludes U+000B (vertical tab), which HTML5/Vue/Svelte do NOT treat as tag whitespace.
+fn is_html_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0C)
+}
+
 /// Finds a real HTML5 end tag (e.g. `</script>` / `</script >` / `</script\f>`) starting at
-/// `from`, enforcing tag-name boundary delimiters so substrings like `</scriptx>` inside comments
-/// or strings never terminate the raw-text element prematurely.
+/// `from`, enforcing HTML5 tag-name boundary delimiters and whitespace-only padding before `>`
+/// so substrings like `</scriptx>`, `</script\x0b>`, or `</script foo\n if (x > 0)` inside
+/// comments or strings never terminate the raw-text element prematurely.
 fn find_html_end_tag(lower: &str, from: usize, close_kw: &str) -> Result<(usize, usize), ()> {
     let bytes = lower.as_bytes();
     let mut scan = from;
@@ -237,18 +244,15 @@ fn find_html_end_tag(lower: &str, from: usize, close_kw: &str) -> Result<(usize,
             return Err(());
         };
         let end_start = scan + rel;
-        let after_kw = end_start + close_kw.len();
-        if let Some(&b) = bytes.get(after_kw)
-            && !b.is_ascii_whitespace()
-            && !matches!(b, b'>' | b'/')
-        {
-            scan = after_kw;
+        let mut after_kw = end_start + close_kw.len();
+        while after_kw < bytes.len() && is_html_whitespace(bytes[after_kw]) {
+            after_kw += 1;
+        }
+        if bytes.get(after_kw) != Some(&b'>') {
+            scan = end_start + close_kw.len();
             continue;
         }
-        let Some(gt_rel) = lower[after_kw..].find('>') else {
-            return Err(());
-        };
-        return Ok((end_start, after_kw + gt_rel));
+        return Ok((end_start, after_kw));
     }
     Err(())
 }
@@ -797,6 +801,20 @@ fn step_js_expr_token(src: &str, i: usize, prev_was_value: &mut bool) -> usize {
     }
     if matches!(ch, ')' | ']') {
         *prev_was_value = true;
+        return i + 1;
+    }
+    if ch == '!' {
+        if src[i..].starts_with("!==") {
+            *prev_was_value = false;
+            return i + 3;
+        }
+        if src[i..].starts_with("!=") {
+            *prev_was_value = false;
+            return i + 2;
+        }
+        // Single `!`: preserves `*prev_was_value` so TypeScript postfix non-null assertions
+        // (`total! / 2`, `arr[0]! / 2`, `total!! / 2`) keep `true` while prefix logical NOT
+        // (`!/foo/.test(x)`) keeps `false`.
         return i + 1;
     }
     if src[i..].starts_with("++") || src[i..].starts_with("--") {
@@ -1728,7 +1746,7 @@ fn push_brace_expr(
             blocks.push((format!("void (\n{cond}\n);"), "sfc_tpl.ts"));
             return Ok(());
         }
-        for kw in ["#if", "#key", "@html", "@debug", "@render"] {
+        for kw in ["#if", "#key", "@html", "@debug", "@render", "@attach"] {
             if let Some(rest) = strip_svelte_keyword(expr, kw) {
                 blocks.push((format!("void (\n{rest}\n);"), "sfc_tpl.ts"));
                 return Ok(());
