@@ -158,8 +158,18 @@ fn extract_sfc_executable_blocks(
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
                 .unwrap_or(tag_body.len());
             let tag_name = &tag_body[..name_end];
-            let is_script = tag_name.eq_ignore_ascii_case("script");
-            let is_style = tag_name.eq_ignore_ascii_case("style");
+            // Capitalized `<Script>` / `<Style>` are component tags (not native HTML raw-text
+            // `<script>` / `<style>` elements) in Astro, Svelte, and inside Vue `<template>`.
+            let is_script = if kind == "vue" && vue_template_depth == 0 {
+                tag_name.eq_ignore_ascii_case("script")
+            } else {
+                tag_name == "script"
+            };
+            let is_style = if kind == "vue" && vue_template_depth == 0 {
+                tag_name.eq_ignore_ascii_case("style")
+            } else {
+                tag_name == "style"
+            };
 
             if !is_script && !is_style {
                 let self_closing = tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
@@ -2014,7 +2024,7 @@ fn consume_astro_jsx_raw_text(
     let lower = src.to_ascii_lowercase();
     let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
     let (body_end, close_gt) = find_html_end_tag(&lower, body_start, &close_kw)?;
-    if tag_name.eq_ignore_ascii_case("script")
+    if tag_name == "script"
         && let Some(blocks) = extra_blocks
     {
         let lower_attrs = attrs.to_ascii_lowercase();
@@ -2077,8 +2087,8 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
     if root_name == "plaintext" {
         return Ok(bytes.len());
     }
-    if root_name.eq_ignore_ascii_case("script")
-        || root_name.eq_ignore_ascii_case("style")
+    if root_name == "script"
+        || root_name == "style"
         || is_astro_raw_no_expr_tag(root_name)
         || html_attrs_has_name_mode(&lower_root_attrs, "is:raw", SfcTagMode::Astro)
     {
@@ -2134,8 +2144,8 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
                 if child_name == "plaintext" {
                     return Ok(bytes.len());
                 }
-                if child_name.eq_ignore_ascii_case("script")
-                    || child_name.eq_ignore_ascii_case("style")
+                if child_name == "script"
+                    || child_name == "style"
                     || is_astro_raw_no_expr_tag(child_name)
                     || html_attrs_has_name_mode(&lower_child_attrs, "is:raw", SfcTagMode::Astro)
                 {
@@ -2191,9 +2201,7 @@ fn lower_astro_jsx_attrs(
     nesting: usize,
 ) -> Result<(), ()> {
     let lower_attrs = attrs.to_ascii_lowercase();
-    if tag_name.eq_ignore_ascii_case("script")
-        && html_attrs_has_name_mode(&lower_attrs, "src", SfcTagMode::Astro)
-    {
+    if tag_name == "script" && html_attrs_has_name_mode(&lower_attrs, "src", SfcTagMode::Astro) {
         return Err(());
     }
     let is_html_el = tag_name
@@ -2344,8 +2352,8 @@ fn lower_astro_jsx_element(
     if root_name == "plaintext" {
         return Ok((bytes.len(), format_parts(parts)));
     }
-    if root_name.eq_ignore_ascii_case("script")
-        || root_name.eq_ignore_ascii_case("style")
+    if root_name == "script"
+        || root_name == "style"
         || is_astro_raw_no_expr_tag(root_name)
         || html_attrs_has_name_mode(&lower_root_attrs, "is:raw", SfcTagMode::Astro)
     {
@@ -2439,8 +2447,8 @@ fn lower_astro_jsx_element(
                 if child_name == "plaintext" {
                     return Ok((bytes.len(), format_parts(parts)));
                 }
-                if child_name.eq_ignore_ascii_case("script")
-                    || child_name.eq_ignore_ascii_case("style")
+                if child_name == "script"
+                    || child_name == "style"
                     || is_astro_raw_no_expr_tag(child_name)
                     || html_attrs_has_name_mode(&lower_child_attrs, "is:raw", SfcTagMode::Astro)
                 {
