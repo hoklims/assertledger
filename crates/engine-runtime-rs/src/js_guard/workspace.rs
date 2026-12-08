@@ -81,6 +81,11 @@ fn extract_sfc_executable_blocks(
     //    inside quoted tag attributes (`title="<script>...</script>"`) or mustache/brace expressions.
     let bytes = rest.as_bytes();
     let lower = rest.to_ascii_lowercase();
+    let tag_mode = match kind {
+        "astro" => SfcTagMode::Astro,
+        "svelte" => SfcTagMode::Svelte,
+        _ => SfcTagMode::Plain,
+    };
     let mut pos = 0usize;
     let mut markup = String::with_capacity(rest.len());
 
@@ -135,7 +140,7 @@ fn extract_sfc_executable_blocks(
 
         // Closing tag `</...>` or declaration `<!...>`
         if bytes.get(pos + 1).is_some_and(|b| matches!(b, b'/' | b'!')) {
-            let tag_end = find_html_tag_end_with_jsx(rest, pos + 2, kind == "astro")?;
+            let tag_end = find_html_tag_end_mode(rest, pos + 2, tag_mode)?;
             markup.push_str(&rest[pos..=tag_end]);
             pos = tag_end + 1;
             continue;
@@ -146,7 +151,7 @@ fn extract_sfc_executable_blocks(
             .get(pos + 1)
             .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
         {
-            let tag_end = find_html_tag_end_with_jsx(rest, pos + 1, kind == "astro")?;
+            let tag_end = find_html_tag_end_mode(rest, pos + 1, tag_mode)?;
             let tag_body = &rest[pos + 1..tag_end];
             let name_end = tag_body
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -163,22 +168,22 @@ fn extract_sfc_executable_blocks(
 
             let raw_open_attrs = &rest[pos + 1 + name_end..tag_end];
             let open_attrs = &lower[pos + 1 + name_end..tag_end];
-            if html_attrs_has_name(open_attrs, "src") {
+            if html_attrs_has_name_mode(open_attrs, "src", tag_mode) {
                 return Err(());
             }
             // Audit opening-tag expressions/directives (e.g. Astro `<script define:vars={...}>`
             // and `<style define:vars={...}>`, Svelte `{...}` attrs, Vue directives, DOM events)
             // BEFORE stripping the `<script>` / `<style>` tag.
             if kind == "vue" {
-                extract_tag_directive_attrs(raw_open_attrs, true, true, false, &mut blocks)?;
-            } else {
                 extract_tag_directive_attrs(
                     raw_open_attrs,
-                    false,
                     true,
-                    kind == "astro",
+                    true,
+                    SfcTagMode::Plain,
                     &mut blocks,
                 )?;
+            } else {
+                extract_tag_directive_attrs(raw_open_attrs, false, true, tag_mode, &mut blocks)?;
                 extract_brace_tag_attr_exprs(raw_open_attrs, kind, &mut blocks)?;
             }
             if open_attrs.trim_end().ends_with('/') {
@@ -357,13 +362,26 @@ fn html_attr_value<'a>(lower_attrs: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn html_attrs_has_name(lower_attrs: &str, name: &str) -> bool {
+    html_attrs_has_name_mode(lower_attrs, name, SfcTagMode::Plain)
+}
+
+fn html_attrs_has_name_mode(lower_attrs: &str, name: &str, mode: SfcTagMode) -> bool {
     let bytes = lower_attrs.as_bytes();
     let nb = name.as_bytes();
+    let allow_jsx = mode == SfcTagMode::Astro;
+    let svelte_quoted = mode == SfcTagMode::Svelte;
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
+            if svelte_quoted
+                && b == b'{'
+                && let Ok(end) = find_matching_brace(lower_attrs, i + 1, false)
+            {
+                i = end + 1;
+                continue;
+            }
             if b == q {
                 quote = None;
             }
@@ -373,6 +391,13 @@ fn html_attrs_has_name(lower_attrs: &str, name: &str) -> bool {
         if b == b'"' || b == b'\'' {
             quote = Some(b);
             i += 1;
+            continue;
+        }
+        if mode != SfcTagMode::Plain
+            && b == b'{'
+            && let Ok(end) = find_matching_brace(lower_attrs, i + 1, allow_jsx)
+        {
+            i = end + 1;
             continue;
         }
         let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'/';
@@ -491,12 +516,12 @@ fn extract_vue_template_blocks(
             if enters_v_pre {
                 // Inside `v-pre`, Vue ignores directives and mustaches, but raw HTML `on*` handlers
                 // can still execute in browsers, so audit known DOM events on HTML elements only.
-                extract_tag_directive_attrs(attrs, false, is_html_el, false, blocks)?;
+                extract_tag_directive_attrs(attrs, false, is_html_el, SfcTagMode::Plain, blocks)?;
                 if !self_closing {
                     v_pre_stack.push(tag_name.to_ascii_lowercase());
                 }
             } else {
-                extract_tag_directive_attrs(attrs, true, is_html_el, false, blocks)?;
+                extract_tag_directive_attrs(attrs, true, is_html_el, SfcTagMode::Plain, blocks)?;
             }
             i = tag_end + 1;
             continue;
@@ -847,30 +872,47 @@ fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
     Err(())
 }
 
-fn find_html_tag_end(src: &str, start: usize) -> Result<usize, ()> {
-    find_html_tag_end_with_jsx(src, start, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SfcTagMode {
+    Plain,
+    Astro,
+    Svelte,
 }
 
-fn find_html_tag_end_with_jsx(src: &str, start: usize, allow_jsx: bool) -> Result<usize, ()> {
-    find_html_tag_end_internal(src, start, allow_jsx, 0, None)
+fn find_html_tag_end(src: &str, start: usize) -> Result<usize, ()> {
+    find_html_tag_end_mode(src, start, SfcTagMode::Plain)
+}
+
+fn find_html_tag_end_mode(src: &str, start: usize, mode: SfcTagMode) -> Result<usize, ()> {
+    find_html_tag_end_internal(src, start, mode, 0, None)
 }
 
 fn find_html_tag_end_internal(
     src: &str,
     start: usize,
-    allow_jsx: bool,
+    mode: SfcTagMode,
     nesting: usize,
     mut extra_blocks: Option<&mut Vec<(String, &'static str)>>,
 ) -> Result<usize, ()> {
     if nesting > MAX_SFC_TEMPLATE_NESTING {
         return Err(());
     }
+    let allow_jsx = mode == SfcTagMode::Astro;
+    let svelte_quoted_braces = mode == SfcTagMode::Svelte;
     let bytes = src.as_bytes();
     let mut i = start;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
+            // Svelte allows `{...}` JS interpolations inside quoted HTML attribute values,
+            // including JS strings that reuse the surrounding quote character (e.g.
+            // `<p title="{format("a>b")}">`). Skip the full `{...}` before checking `q` or `>`.
+            if svelte_quoted_braces && b == b'{' {
+                let close = find_matching_brace_with_blocks(src, i + 1, false, nesting + 1, None)?;
+                i = close + 1;
+                continue;
+            }
             if b == q {
                 quote = None;
             }
@@ -1026,9 +1068,11 @@ fn extract_tag_directive_attrs(
     attrs: &str,
     vue_mode: bool,
     is_html_element: bool,
-    allow_jsx: bool,
+    tag_mode: SfcTagMode,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
+    let allow_jsx = tag_mode == SfcTagMode::Astro;
+    let svelte_quoted_braces = tag_mode == SfcTagMode::Svelte;
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1070,6 +1114,11 @@ fn extract_tag_directive_attrs(
                 i += 1;
                 let vstart = i;
                 while i < bytes.len() && bytes[i] != q {
+                    if svelte_quoted_braces && bytes[i] == b'{' {
+                        let end = find_matching_brace(attrs, i + 1, false)?;
+                        i = end + 1;
+                        continue;
+                    }
                     i += 1;
                 }
                 if i >= bytes.len() {
@@ -1207,10 +1256,15 @@ fn extract_brace_template_blocks(
         None
     };
     let allow_jsx = kind == "astro";
+    let tag_mode = if kind == "astro" {
+        SfcTagMode::Astro
+    } else {
+        SfcTagMode::Svelte
+    };
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"</") {
-            let tag_end = find_html_tag_end_with_jsx(markup, i + 2, allow_jsx)?;
+            let tag_end = find_html_tag_end_mode(markup, i + 2, tag_mode)?;
             i = tag_end + 1;
             continue;
         }
@@ -1219,7 +1273,7 @@ fn extract_brace_template_blocks(
                 .get(i + 1)
                 .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
         {
-            let tag_end = find_html_tag_end_with_jsx(markup, i + 1, allow_jsx)?;
+            let tag_end = find_html_tag_end_mode(markup, i + 1, tag_mode)?;
             let tag_body = &markup[i + 1..tag_end];
             let tag_name_end = tag_body
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -1235,13 +1289,13 @@ fn extract_brace_template_blocks(
 
             // Audit inline HTML `onclick="..."` handlers and `{...}` attribute expressions on the
             // opening tag itself (including on Astro `is:raw` elements, where only children are raw).
-            extract_tag_directive_attrs(attrs, false, is_html_el, allow_jsx, blocks)?;
+            extract_tag_directive_attrs(attrs, false, is_html_el, tag_mode, blocks)?;
             extract_brace_tag_attr_exprs(attrs, kind, blocks)?;
 
             // Astro `is:raw` treats all inner content as a single raw-text span until the
             // matching `</tag>` closing tag (ignoring nested tags like `<span>`), per Astro's
             // compiler-rs syntax spec.
-            if kind == "astro" && html_attrs_has_name(&lower_attrs, "is:raw") {
+            if kind == "astro" && html_attrs_has_name_mode(&lower_attrs, "is:raw", tag_mode) {
                 if self_closing {
                     i = tag_end + 1;
                 } else {
@@ -1307,14 +1361,16 @@ fn audit_astro_jsx_opening_tag(
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let lower_attrs = attrs.to_ascii_lowercase();
-    if tag_name.eq_ignore_ascii_case("script") && html_attrs_has_name(&lower_attrs, "src") {
+    if tag_name.eq_ignore_ascii_case("script")
+        && html_attrs_has_name_mode(&lower_attrs, "src", SfcTagMode::Astro)
+    {
         return Err(());
     }
     let is_html_el = tag_name
         .bytes()
         .next()
         .is_some_and(|b| b.is_ascii_lowercase());
-    extract_tag_directive_attrs(attrs, false, is_html_el, true, blocks)
+    extract_tag_directive_attrs(attrs, false, is_html_el, SfcTagMode::Astro, blocks)
 }
 
 fn consume_astro_jsx_raw_text(
@@ -1366,7 +1422,8 @@ fn parse_astro_jsx_opening_tag<'a>(
     if !starts_astro_jsx_tag(bytes, start) {
         return Err(());
     }
-    let tag_end = find_html_tag_end_internal(src, start + 1, true, nesting + 1, extra_blocks)?;
+    let tag_end =
+        find_html_tag_end_internal(src, start + 1, SfcTagMode::Astro, nesting + 1, extra_blocks)?;
     let tag_body = &src[start + 1..tag_end];
     let name_end = tag_body
         .find(|c: char| c.is_ascii_whitespace() || c == '/')
@@ -1433,7 +1490,8 @@ fn skip_astro_jsx_element(
             continue;
         }
         if bytes[i..].starts_with(b"</") {
-            let close_gt = find_html_tag_end_internal(src, i + 2, true, nesting + 1, None)?;
+            let close_gt =
+                find_html_tag_end_internal(src, i + 2, SfcTagMode::Astro, nesting + 1, None)?;
             let close_name = src[i + 2..close_gt]
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()

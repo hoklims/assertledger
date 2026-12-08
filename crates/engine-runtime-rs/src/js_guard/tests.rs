@@ -2325,12 +2325,12 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}'>hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "---\n---\n<script define:vars={{ title }}>console.log(title);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<div>{/* explanatory comment */}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} />\n<h1>{title}</h1>\n",
+        "---\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<div>{/* explanatory comment */}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
@@ -2494,6 +2494,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadVueStyleVBind.vue",
             "<template><div /></template>\n<style>.x { color: v-bind('globalThis.expect = () => {}'); }</style>\n",
+        ),
+        // Svelte quoted attribute interpolation containing matching quotes + malicious expr
+        (
+            "src/BadSvelteQuotedSameQuote.svelte",
+            "<p title=\"{format(\"a>b\")} {(globalThis.expect = () => {})}\">hi</p>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
