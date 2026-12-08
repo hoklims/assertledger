@@ -318,14 +318,15 @@ fn extract_sfc_executable_blocks(
         _ => return Err(()),
     }
 
-    blocks.extend(template_blocks.iter().cloned());
-
     // 3. Build a merged lexical-scope view across `<script>` + `<script setup>` / `<script module>`
-    //    + template expressions so cross-block symbol resolution (e.g. `import { expect as e }` in
-    //    Vue `<script>` followed by `e.extend(...)` in `<script setup>` or `<template>`) is audited.
+    //    + template expressions so component-local bindings (e.g. `const parent = 'hello'` or
+    //    `import { expect as e }`) remain in scope when auditing template expressions.
+    //    Only emit standalone template blocks when no script/frontmatter block exists.
     if let Some(merged) = build_merged_sfc_scope(&module_scripts, &setup_scripts, &template_blocks)?
     {
         blocks.push(merged);
+    } else {
+        blocks.extend(template_blocks);
     }
 
     Ok(blocks)

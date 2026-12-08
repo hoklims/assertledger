@@ -1918,8 +1918,9 @@ impl<'a> PolicyCtx<'a> {
         let mut cur = unwrap_ts_and_parens(callee);
         let mut saw_each = false;
         let mut saw_for = false;
-        let mut saw_extend = false;
-        let mut saw_curried_call = false;
+        let mut saw_non_registration = false;
+        let mut required_curried_calls = 0usize;
+        let mut curried_calls = 0usize;
         for _ in 0..8 {
             match cur {
                 Expression::Identifier(id) => {
@@ -1928,11 +1929,7 @@ impl<'a> PolicyCtx<'a> {
                         Some(sym) => runner_symbols.contains(&sym),
                         None => is_vitest_test_registrar_name(id.name.as_str()),
                     };
-                    if !is_reg || saw_extend {
-                        return None;
-                    }
-                    if saw_for && !saw_curried_call {
-                        // Inner `test.for(table)` binds the table, not a test callback.
+                    if !is_reg || saw_non_registration || curried_calls < required_curried_calls {
                         return None;
                     }
                     let is_lifecycle = resolved
@@ -1958,7 +1955,7 @@ impl<'a> PolicyCtx<'a> {
                             .is_some_and(|s| self.vitest_namespace_symbols.contains(&s))
                         && is_vitest_test_registrar_name(prop)
                     {
-                        if saw_extend || (saw_for && !saw_curried_call) {
+                        if saw_non_registration || curried_calls < required_curried_calls {
                             return None;
                         }
                         let is_lifecycle = self.profile.lifecycle_hook_names().contains(&prop);
@@ -1973,16 +1970,23 @@ impl<'a> PolicyCtx<'a> {
                     }
                     match prop {
                         "each" => saw_each = true,
-                        "for" => saw_for = true,
-                        "extend" => saw_extend = true,
+                        "for" => {
+                            saw_for = true;
+                            required_curried_calls += 1;
+                        }
+                        "skipIf" | "runIf" => {
+                            required_curried_calls += 1;
+                        }
+                        "extend" | "scoped" => saw_non_registration = true,
                         _ => {}
                     }
                     cur = unwrap_ts_and_parens(&m.object);
                 }
                 Expression::CallExpression(inner) => {
-                    // Handles curried `test.each([...])('name', (row) => ...)` and
-                    // `test.for([...])('name', (row, ctx) => ...)`.
-                    saw_curried_call = true;
+                    // Handles curried builders such as `test.skipIf(cond)('name', fn)`,
+                    // `test.runIf(cond)('name', fn)`, `test.each([...])('name', fn)`,
+                    // and `test.for([...])('name', (row, ctx) => ...)`.
+                    curried_calls += 1;
                     cur = unwrap_ts_and_parens(&inner.callee);
                 }
                 _ => return None,
@@ -2002,7 +2006,7 @@ impl<'a> PolicyCtx<'a> {
         let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee) else {
             return false;
         };
-        if m.property.name.as_str() != "extend" {
+        if !matches!(m.property.name.as_str(), "extend" | "skipIf" | "runIf") {
             return false;
         }
         self.callee_test_registrar_kind(&m.object, runner_symbols)
