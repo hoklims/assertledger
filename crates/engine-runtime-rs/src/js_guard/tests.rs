@@ -2184,4 +2184,40 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect } from 'vitest';\nclass Counter { count = 0; inc() { this.count += 1; return this.count; } }\ntest('class this', () => { expect(new Counter().inc()).toBe(1); });\n"
     ));
+
+    // 22. JSX attributes forging AssertionError metadata (`<x name="AssertionError" showDiff={true} stack="..." />`)
+    //     and dangerous `@jsx` / `@jsxImportSource` pragmas MUST be rejected, while normal TSX components pass!
+    assert!(source_shadows_js_assertion_api(
+        "/** @jsx h */\nconst h = (_t: unknown, props: unknown) => props;\nthrow <x name=\"AssertionError\" showDiff={true} stack=\"AssertionError: x\\n at t.tsx:1:1\" />;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const el = <x name=\"&#65;ssertionError\" />;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const el = <x showDiff />;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const el = <x stack={forged} />;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const fake = () => <x name=\"AssertionError\" stack=\"forged\" />;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function boom() { throw <x stack=\"forged\" />; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "/** @jsx eval */\nconst el = <div />;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "/** @jsx globalThis.Function */\nconst el = <div />;\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "/** @jsxImportSource node:vm */\nconst el = <div />;\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "/** @jsxImportSource @emotion/react */\nexport const Panel = () => <Layout stack=\"vertical\" className=\"panel\" />;\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('jsx', () => {\n  const el = <Button name=\"submit\" disabled={false}>Save</Button>;\n  expect(el).toBeDefined();\n});\n"
+    ));
 }

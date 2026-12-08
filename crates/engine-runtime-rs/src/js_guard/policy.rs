@@ -732,6 +732,12 @@ impl<'a> PolicyCtx<'a> {
             return;
         }
 
+        // Check JSX compiler pragmas (`@jsx`, `@jsxFrag`, `@jsxImportSource`) in comments.
+        if self.has_dangerous_jsx_pragma() {
+            self.rejected = true;
+            return;
+        }
+
         // Pass 2: Compute fixpoint taint closure for shadowed DOM parameter symbols (`window`/`self`/...).
         self.compute_dom_taint_closure();
         if self.rejected {
@@ -2948,6 +2954,10 @@ impl<'a> PolicyCtx<'a> {
                             return;
                         }
                     }
+                    if self.jsx_opening_element_forges_error(node_id, el) {
+                        self.rejected = true;
+                        return;
+                    }
                 }
                 AstKind::ComputedMemberExpression(m) => {
                     if self.is_candidate {
@@ -3474,6 +3484,152 @@ impl<'a> PolicyCtx<'a> {
             {
                 return true;
             }
+        }
+        false
+    }
+
+    fn jsx_opening_element_forges_error(
+        &self,
+        opening_node_id: NodeId,
+        el: &oxc_ast::ast::JSXOpeningElement<'_>,
+    ) -> bool {
+        let mut has_stack = false;
+        let mut has_error_sibling = false;
+
+        for attr_item in &el.attributes {
+            let oxc_ast::ast::JSXAttributeItem::Attribute(attr) = attr_item else {
+                continue;
+            };
+            let key = match &attr.name {
+                oxc_ast::ast::JSXAttributeName::Identifier(id) => id.name.as_str(),
+                oxc_ast::ast::JSXAttributeName::NamespacedName(ns) => {
+                    if matches!(
+                        ns.namespace.name.as_str(),
+                        "__proto__" | "constructor" | "prototype"
+                    ) {
+                        return true;
+                    }
+                    ns.name.name.as_str()
+                }
+            };
+            if matches!(
+                key,
+                "stacks" | "showDiff" | "__proto__" | "constructor" | "prototype"
+            ) {
+                return true;
+            }
+            if key == "stack" {
+                has_stack = true;
+            }
+            if matches!(
+                key,
+                "name" | "code" | "message" | "actual" | "expected" | "operator"
+            ) {
+                has_error_sibling = true;
+            }
+
+            if let Some(val) = &attr.value {
+                match val {
+                    oxc_ast::ast::JSXAttributeValue::StringLiteral(s) => {
+                        let Some(raw) = s.value.as_str() else {
+                            return true;
+                        };
+                        let decoded = decode_jsx_numeric_entities(raw);
+                        if matches!(
+                            decoded.as_str(),
+                            "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                        ) {
+                            return true;
+                        }
+                    }
+                    oxc_ast::ast::JSXAttributeValue::ExpressionContainer(ec) => {
+                        if let Some(expr) = ec.expression.as_expression()
+                            && let Some((s, _)) = static_string_literal(expr, self.source)
+                            && matches!(
+                                s.as_str(),
+                                "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
+                            )
+                        {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if has_stack {
+            if self.is_candidate || has_error_sibling {
+                return true;
+            }
+            let jsx_el_id = self.nodes.parent_id(opening_node_id);
+            if jsx_el_id != opening_node_id
+                && matches!(
+                    self.nodes.parent_kind(jsx_el_id),
+                    AstKind::ThrowStatement(_)
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_dangerous_jsx_pragma(&self) -> bool {
+        let mut rest = self.source;
+        while let Some(idx) = rest.find("@jsx") {
+            let after = &rest[idx + 4..];
+            let (tag, tail) = if let Some(t) = after.strip_prefix("ImportSource") {
+                ("jsxImportSource", t)
+            } else if let Some(t) = after.strip_prefix("Frag") {
+                ("jsxFrag", t)
+            } else if let Some(t) = after.strip_prefix("Runtime") {
+                ("jsxRuntime", t)
+            } else {
+                ("jsx", after)
+            };
+            // Only treat as pragma when followed by whitespace (not an identifier like `@jsxHelper`).
+            if let Some(first_ch) = tail.chars().next()
+                && first_ch.is_ascii_whitespace()
+            {
+                let arg = tail
+                    .trim_start()
+                    .split(|c: char| c.is_ascii_whitespace() || c == '*' || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if !arg.is_empty() {
+                    if tag == "jsxImportSource" {
+                        if is_dangerous_js_loader_module(arg)
+                            || self.profile.is_trusted_assertion_module(arg)
+                            || self.profile.is_assertion_module_subpath_or_query(arg)
+                        {
+                            return true;
+                        }
+                    } else if tag == "jsx" || tag == "jsxFrag" {
+                        for seg in arg.split('.') {
+                            if is_protected_js_binding_name(seg)
+                                || is_global_object_name(seg)
+                                || is_dangerous_global_chain_member(seg)
+                                || is_dangerous_computed_key(seg)
+                                || matches!(
+                                    seg,
+                                    "eval"
+                                        | "Function"
+                                        | "AsyncFunction"
+                                        | "GeneratorFunction"
+                                        | "AsyncGeneratorFunction"
+                                        | "process"
+                                        | "vi"
+                                        | "Proxy"
+                                )
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            rest = after;
         }
         false
     }
@@ -4866,6 +5022,38 @@ impl<'a> PolicyCtx<'a> {
             }
         }
     }
+}
+
+fn decode_jsx_numeric_entities(input: &str) -> String {
+    if !input.contains("&#") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';') {
+            let num_str = &after[..semi];
+            let parsed = if let Some(hex) = num_str
+                .strip_prefix('x')
+                .or_else(|| num_str.strip_prefix('X'))
+            {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                num_str.parse::<u32>().ok()
+            };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_dangerous_destructure_key(key: &str) -> bool {
