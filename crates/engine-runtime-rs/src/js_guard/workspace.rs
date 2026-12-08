@@ -5,6 +5,7 @@
 //! in the workspace (up to `WORKSPACE_JS_SCAN_FILE_LIMIT = 4096`), failing closed on
 //! symlinks, workspace escapes, parse failures, and cross-file `stubGlobal` / `spyOn` leaks.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -51,40 +52,20 @@ fn extract_sfc_executable_blocks(
     let mut module_scripts: Vec<(String, &'static str)> = Vec::new();
     let mut setup_scripts: Vec<(String, &'static str)> = Vec::new();
     let mut template_blocks: Vec<(String, &'static str)> = Vec::new();
-    let mut rest = source;
-
-    // Astro frontmatter: leading `---` ... `---` block (TypeScript), including leading
-    // whitespace/blank lines and empty `---\n---` (per Astro `SYNTAX_SPEC.md` §2).
-    if kind == "astro" {
-        let trimmed = rest.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
-        if let Some(after_open) = trimmed
-            .strip_prefix("---\r\n")
-            .or_else(|| trimmed.strip_prefix("---\n"))
-        {
-            if let Some(after_empty) = after_open
-                .strip_prefix("---\r\n")
-                .or_else(|| after_open.strip_prefix("---\n"))
-                .or_else(|| (after_open.trim_end() == "---").then_some(""))
-            {
-                rest = after_empty;
-            } else if let Some(close_pos) = after_open
-                .find("\n---")
-                .or_else(|| after_open.find("\r\n---"))
-            {
-                let fm = &after_open[..close_pos];
-                blocks.push((fm.to_string(), "sfc_frontmatter.ts"));
-                setup_scripts.push((fm.to_string(), "sfc_frontmatter.ts"));
-                let skip = if after_open[close_pos..].starts_with("\r\n---") {
-                    close_pos + 5
-                } else {
-                    close_pos + 4
-                };
-                rest = &after_open[skip..];
-            } else {
-                return Err(());
+    let rest_cow: Cow<'_, str> = if kind == "astro" {
+        if let Some((fm, remaining)) = extract_astro_frontmatter(source)? {
+            if !fm.trim().is_empty() {
+                blocks.push((fm.clone(), "sfc_frontmatter.ts"));
+                setup_scripts.push((fm, "sfc_frontmatter.ts"));
             }
+            remaining
+        } else {
+            Cow::Borrowed(source)
         }
-    }
+    } else {
+        Cow::Borrowed(source)
+    };
+    let rest: &str = &rest_cow;
 
     // 1. Single-pass token-aware top-level scan: skips HTML comments `<!--...-->`, extracts
     //    real `<script>` elements, and strips real `<style>` elements without ever matching
@@ -1238,6 +1219,98 @@ fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
     let mut state = JsScanState::default();
     while i < bytes.len() {
         if bytes[i..].starts_with(b"}}") {
+            return Ok(i);
+        }
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
+            continue;
+        }
+        if let Some(next) = skip_js_delimited_token(src, i, state.prev_was_value, false, 0)? {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                state.on_value();
+            }
+            i = next;
+            continue;
+        }
+        i = step_js_expr_token(src, i, &mut state);
+    }
+    Err(())
+}
+
+/// Extracts an Astro component script (frontmatter) bounded by `---` ... `---` per Astro's
+/// `SYNTAX_SPEC.md` §2 and `withastro/compiler`'s tokenizer:
+/// - Opening and closing fences may share a line with code (`--- const x = 1; ---`).
+/// - Leading whitespace, BOM, plain text, HTML comments `<!-- ... -->`, and markup declarations
+///   (`<!DOCTYPE ...>`) may precede the opening fence; seeing an HTML start/end tag before `---`
+///   disables frontmatter for the file.
+/// - Closing `---` scanning skips JS strings, template literals, comments, and regex literals.
+/// - Fails closed (`Err(())`) on unclosed frontmatter, unclosed leading comment/tag/brace, or
+///   unclosed JS string/comment/regex inside frontmatter.
+fn extract_astro_frontmatter(source: &str) -> Result<Option<(String, Cow<'_, str>)>, ()> {
+    let bytes = source.as_bytes();
+    let mut i = if source.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let mut leading_markup = String::new();
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"---") {
+            let fm_start = i + 3;
+            let fm_end = find_astro_frontmatter_end(source, fm_start)?;
+            let fm = source[fm_start..fm_end].to_string();
+            let after_close = &source[fm_end + 3..];
+            let remaining = if leading_markup.is_empty() {
+                Cow::Borrowed(after_close)
+            } else {
+                leading_markup.push_str(after_close);
+                Cow::Owned(leading_markup)
+            };
+            return Ok(Some((fm, remaining)));
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let after = i + 4;
+            let Some(end_rel) = source[after..].find("-->") else {
+                return Err(());
+            };
+            i = after + end_rel + 3;
+            continue;
+        }
+        if bytes[i] == b'<' && bytes.get(i + 1).is_some_and(|b| matches!(b, b'!' | b'?')) {
+            let tag_end = find_html_tag_end_mode(source, i + 2, SfcTagMode::Astro)?;
+            leading_markup.push_str(&source[i..=tag_end]);
+            i = tag_end + 1;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'>' | b'_'))
+        {
+            return Ok(None);
+        }
+        if bytes[i] == b'{' {
+            let end = find_matching_brace(source, i + 1, true)?;
+            leading_markup.push_str(&source[i..=end]);
+            i = end + 1;
+            continue;
+        }
+        let ch = source[i..].chars().next().ok_or(())?;
+        if !leading_markup.is_empty() || !ch.is_whitespace() {
+            leading_markup.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    Ok(None)
+}
+
+fn find_astro_frontmatter_end(src: &str, start: usize) -> Result<usize, ()> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut state = JsScanState::default();
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"---") {
             return Ok(i);
         }
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {

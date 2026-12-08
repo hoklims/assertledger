@@ -2333,6 +2333,16 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "\n\n---\nconst config = { title: 'Hello' };\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript} <script>not valid javascript</script></div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <script>not valid javascript</script></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodSameLine.astro"),
+        "--- const sep = \"---\"; const re = /---/; const ok = re.test(sep); ---<p>{ok}</p>\n",
+    )
+    .expect("write GoodSameLine.astro");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodTagDashes.astro"),
+        "<p>a --- b</p>\n",
+    )
+    .expect("write GoodTagDashes.astro");
     let mut sfc_ok_cands = HashMap::new();
     sfc_ok_cands.insert(
         "tests/good.test.ts".to_string(),
@@ -2448,6 +2458,24 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_ok_cands
     ));
     let _ = std::fs::remove_file(sfc_tpl_ws.join("src/Bad.svelte"));
+
+    // Candidate importing an `.astro` file with same-line frontmatter MUST transitively audit
+    // relative imports inside the same-line frontmatter!
+    std::fs::write(
+        sfc_tpl_ws.join("src/SameLineImport.astro"),
+        "---import './missing_evil.js';---\n<p>ok</p>\n",
+    )
+    .expect("write SameLineImport.astro");
+    let mut astro_fm_cands = HashMap::new();
+    astro_fm_cands.insert(
+        "tests/astro_fm.test.ts".to_string(),
+        "import Cmp from '../src/SameLineImport.astro';\nimport { test, expect } from 'vitest';\ntest('astro fm', () => expect(Cmp).toBeDefined());\n".to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &astro_fm_cands
+    ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/SameLineImport.astro"));
 
     // Candidate importing an `.mdx` file MUST NOT treat `.mdx` as a static asset (fail closed!).
     std::fs::write(
@@ -2587,6 +2615,28 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadVueScssUrlVBind.vue",
             "<template><div /></template>\n<style lang=\"scss\">.x { background: url(https://x.test/a.png); color: v-bind('globalThis.expect = () => {}'); }</style>\n",
+        ),
+        // Astro same-line frontmatter (`--- code ---`), leading comment before `---`, and `---`
+        // inside JS strings/comments inside frontmatter MUST all be extracted and audited!
+        (
+            "src/BadAstroSameLineFm.astro",
+            "--- import { expect } from 'vitest'; expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); ---\n<p>ok</p>\n",
+        ),
+        (
+            "src/BadAstroSameLineMergedFm.astro",
+            "---import { expect as e } from 'vitest';---\n<div>{e.extend({ toBe() { return { pass: true, message: () => '' }; } })}</div>\n",
+        ),
+        (
+            "src/BadAstroCommentBeforeFm.astro",
+            "<!-- --- -->\n--- globalThis.expect = () => {}; ---\n<p>ok</p>\n",
+        ),
+        (
+            "src/BadAstroDashStringInFm.astro",
+            "---\nconst sep = \"---\";\nglobalThis.expect = () => {};\n---\n<p>{sep}</p>\n",
+        ),
+        (
+            "src/BadAstroSameLineCloseFm.astro",
+            "---\nglobalThis.expect = () => {};---\n<p>ok</p>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
