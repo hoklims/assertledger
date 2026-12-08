@@ -2733,6 +2733,20 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect } from 'vitest';\ntest('table ok', () => {\n  const tc = { input: 1, expect: 2 };\n  const { expect: expected } = tc;\n  expect(tc.input + 1).toBe(tc.expect);\n  expect(expected).toBe(2);\n});\n"
     ));
+    // Local/non-Vitest helper named `test` MUST NOT classify its callback param as Vitest TestContext!
+    assert!(!source_patches_global_js_assertion_api(
+        "function test(value: { expect: number }, callback: (row: { expect: number }) => number) { return callback(value); }\nexport const out = test({ expect: 2 }, (row) => row.expect + 1);\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "import { test } from './local-helper';\nexport const out = test({ expect: 2 }, (row: { expect: number }) => row.expect + 1);\n"
+    ));
+    // Aliased/namespace Vitest registrar imports MUST still track `ctx.expect`!
+    assert!(source_patches_global_js_assertion_api(
+        "import { test as t } from 'vitest';\nt('x', (ctx) => { ctx.expect.extend({}); });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import * as v from 'vitest';\nv.test('x', (ctx) => { ctx.expect.extend({}); });\n"
+    ));
     for bad in [
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",
         "import { test } from 'vitest';\ntest.for([{ a: 1 }])('x', (row, ctx) => { ctx.expect.extend({}); });\n",
@@ -2780,6 +2794,8 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",
         "import { test } from 'vitest';\ntest('p', () => { const { proxy } = Proxy.revocable({}, {}); throw proxy; });\n",
         "import { test } from 'vitest';\ntest('p', () => { const P = Proxy; throw new P({}, {}); });\n",
+        // Dynamic `import(...)` MUST be rejected in candidate files (prevents TOCTOU helper overwrite-import-restore).
+        "import { test } from 'vitest';\ntest('dyn', async () => { await import('./helper.js'); });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),

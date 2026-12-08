@@ -95,6 +95,13 @@ enum TestRegistrarKind {
     EachTableOnly,
 }
 
+fn is_vitest_test_registrar_name(name: &str) -> bool {
+    matches!(
+        name,
+        "test" | "it" | "beforeEach" | "afterEach" | "beforeAll" | "afterAll" | "bench"
+    )
+}
+
 const ALLOWED_ASSERT_METHODS: &[&str] = &[
     // Node `node:assert` / `node:assert/strict`
     "ok",
@@ -790,6 +797,7 @@ struct PolicyCtx<'a> {
     vitest_namespace_symbols: HashSet<SymbolId>,
     trusted_expect_symbols: HashSet<SymbolId>,
     trusted_lifecycle_symbols: HashSet<SymbolId>,
+    trusted_test_registrar_symbols: HashSet<SymbolId>,
     test_context_symbols: HashSet<SymbolId>,
     expect_alias_symbols: HashSet<SymbolId>,
     vi_symbols: HashSet<SymbolId>,
@@ -828,6 +836,7 @@ impl<'a> PolicyCtx<'a> {
             vitest_namespace_symbols: HashSet::new(),
             trusted_expect_symbols: HashSet::new(),
             trusted_lifecycle_symbols: HashSet::new(),
+            trusted_test_registrar_symbols: HashSet::new(),
             test_context_symbols: HashSet::new(),
             expect_alias_symbols: HashSet::new(),
             vi_symbols: HashSet::new(),
@@ -1171,6 +1180,9 @@ impl<'a> PolicyCtx<'a> {
                                             if self.profile.lifecycle_hook_names().contains(&orig) {
                                                 self.trusted_lifecycle_symbols.insert(sym);
                                             }
+                                            if is_vitest_test_registrar_name(orig) {
+                                                self.trusted_test_registrar_symbols.insert(sym);
+                                            }
                                         } else if spec == "vitest"
                                             && orig == self.profile.runner_helper_name()
                                         {
@@ -1337,6 +1349,13 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::ImportExpression(imp) => {
+                    if self.is_candidate {
+                        // Reject all dynamic `import(...)` in candidate files to preserve legacy
+                        // fail-closed parity and prevent TOCTOU helper overwrite-import-restore
+                        // bypasses during trusted-local Vitest execution.
+                        self.rejected = true;
+                        return;
+                    }
                     match static_string_literal(&imp.source, self.source) {
                         Some((spec, false)) => {
                             if self.profile.is_trusted_assertion_module(&spec)
@@ -1449,6 +1468,9 @@ impl<'a> PolicyCtx<'a> {
                             if self.profile.lifecycle_hook_names().contains(&mp) {
                                 self.trusted_lifecycle_symbols.insert(sym);
                             }
+                            if is_vitest_test_registrar_name(mp) {
+                                self.trusted_test_registrar_symbols.insert(sym);
+                            }
                         } else if spec == "vitest" && mp == helper_name {
                             if local == helper_name {
                                 self.vi_symbols.insert(sym);
@@ -1512,6 +1534,9 @@ impl<'a> PolicyCtx<'a> {
                                     .contains(&key_name.as_str())
                                 {
                                     self.trusted_lifecycle_symbols.insert(sym);
+                                }
+                                if is_vitest_test_registrar_name(&key_name) {
+                                    self.trusted_test_registrar_symbols.insert(sym);
                                 }
                             } else if spec == "vitest" && key_name == helper_name {
                                 if local == helper_name {
@@ -1722,18 +1747,25 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn collect_context_expect_symbols(&mut self) {
-        // 1. Discover custom test runners created via `const myTest = test.extend(...)` / `it.extend(...)`.
-        let mut runner_symbols: HashSet<SymbolId> = HashSet::new();
-        for node in self.nodes.iter() {
-            if let AstKind::VariableDeclarator(vd) = node.kind()
-                && let Some(init) = &vd.init
-                && self
-                    .callee_test_registrar_kind(init, &runner_symbols)
-                    .is_some()
-                && let BindingPattern::BindingIdentifier(id) = &vd.id
-                && let Some(sym) = id.symbol_id.get()
-            {
-                runner_symbols.insert(sym);
+        // 1. Seed with trusted Vitest registrar imports and discover custom test runners created
+        //    via `const myTest = test.extend(...)` / `it.extend(...)`.
+        let mut runner_symbols: HashSet<SymbolId> = self.trusted_test_registrar_symbols.clone();
+        loop {
+            let mut changed = false;
+            for node in self.nodes.iter() {
+                if let AstKind::VariableDeclarator(vd) = node.kind()
+                    && let Some(init) = &vd.init
+                    && self
+                        .callee_test_registrar_kind(init, &runner_symbols)
+                        .is_some()
+                    && let BindingPattern::BindingIdentifier(id) = &vd.id
+                    && let Some(sym) = id.symbol_id.get()
+                {
+                    changed |= runner_symbols.insert(sym);
+                }
+            }
+            if !changed {
+                break;
             }
         }
 
@@ -1886,18 +1918,10 @@ impl<'a> PolicyCtx<'a> {
         for _ in 0..8 {
             match cur {
                 Expression::Identifier(id) => {
-                    let is_reg = matches!(
-                        id.name.as_str(),
-                        "test"
-                            | "it"
-                            | "beforeEach"
-                            | "afterEach"
-                            | "beforeAll"
-                            | "afterAll"
-                            | "bench"
-                    ) || self
-                        .ref_symbol(id)
-                        .is_some_and(|s| runner_symbols.contains(&s));
+                    let is_reg = match self.ref_symbol(id) {
+                        Some(sym) => runner_symbols.contains(&sym),
+                        None => is_vitest_test_registrar_name(id.name.as_str()),
+                    };
                     if !is_reg {
                         return None;
                     }
@@ -1910,7 +1934,22 @@ impl<'a> PolicyCtx<'a> {
                     });
                 }
                 Expression::StaticMemberExpression(m) => {
-                    match m.property.name.as_str() {
+                    let prop = m.property.name.as_str();
+                    if let Expression::Identifier(ns_id) = unwrap_ts_and_parens(&m.object)
+                        && self
+                            .ref_symbol(ns_id)
+                            .is_some_and(|s| self.vitest_namespace_symbols.contains(&s))
+                        && is_vitest_test_registrar_name(prop)
+                    {
+                        return Some(if saw_each {
+                            TestRegistrarKind::EachTableOnly
+                        } else if saw_for {
+                            TestRegistrarKind::ForContextParam1
+                        } else {
+                            TestRegistrarKind::DirectContextParam0
+                        });
+                    }
+                    match prop {
                         "each" => saw_each = true,
                         "for" => saw_for = true,
                         _ => {}
