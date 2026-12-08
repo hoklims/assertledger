@@ -96,6 +96,7 @@ fn extract_sfc_executable_blocks(
         _ => SfcTagMode::Plain,
     };
     let mut pos = 0usize;
+    let mut vue_template_depth = 0usize;
     let mut markup = String::with_capacity(rest.len());
 
     while pos < bytes.len() {
@@ -150,6 +151,15 @@ fn extract_sfc_executable_blocks(
         // Closing tag `</...>` or declaration `<!...>`
         if bytes.get(pos + 1).is_some_and(|b| matches!(b, b'/' | b'!')) {
             let tag_end = find_html_tag_end_mode(rest, pos + 2, tag_mode)?;
+            if kind == "vue" && bytes.get(pos + 1) == Some(&b'/') {
+                let close_name = rest[pos + 2..tag_end]
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                if close_name.eq_ignore_ascii_case("template") {
+                    vue_template_depth = vue_template_depth.saturating_sub(1);
+                }
+            }
             markup.push_str(&rest[pos..=tag_end]);
             pos = tag_end + 1;
             continue;
@@ -170,6 +180,27 @@ fn extract_sfc_executable_blocks(
             let is_style = tag_name.eq_ignore_ascii_case("style");
 
             if !is_script && !is_style {
+                if kind == "vue" {
+                    let self_closing =
+                        tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
+                    if tag_name.eq_ignore_ascii_case("template") {
+                        if !self_closing {
+                            vue_template_depth += 1;
+                        }
+                    } else if vue_template_depth == 0 {
+                        // Top-level Vue SFC custom block (e.g. `<docs>`, `<i18n>`): skip its raw
+                        // body in Pass 1 so literal `<script>` examples inside translations/docs
+                        // are never extracted as executable scripts.
+                        if self_closing {
+                            pos = tag_end + 1;
+                        } else {
+                            let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                            let (_, close_gt) = find_html_end_tag(&lower, tag_end + 1, &close_kw)?;
+                            pos = close_gt + 1;
+                        }
+                        continue;
+                    }
+                }
                 markup.push_str(&rest[pos..=tag_end]);
                 pos = tag_end + 1;
                 continue;
