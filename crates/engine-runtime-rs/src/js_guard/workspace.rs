@@ -2577,8 +2577,9 @@ fn push_brace_expr(
     Ok(())
 }
 
-/// Splits `input` on the first top-level occurrence (outside quotes, parens, brackets, braces)
-/// of `keyword` surrounded by ASCII whitespace.
+/// Splits `input` on the first top-level occurrence (outside strings, template literals,
+/// comments, regex literals, parens, brackets, and braces) of `keyword` surrounded by ASCII
+/// whitespace.
 fn split_top_level_keyword<'a>(input: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
     let bytes = input.as_bytes();
     let kw = keyword.as_bytes();
@@ -2586,31 +2587,53 @@ fn split_top_level_keyword<'a>(input: &'a str, keyword: &str) -> Option<(&'a str
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
-    let mut quote: Option<u8> = None;
+    let mut prev_was_value = false;
 
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
             continue;
         }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quote = Some(b);
+        if let Ok(Some(next)) = skip_js_delimited_token(input, i, prev_was_value, false, 0) {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                prev_was_value = true;
             }
-            b'(' => paren += 1,
-            b')' => paren = paren.saturating_sub(1),
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        match b {
+            b'(' => {
+                paren += 1;
+                prev_was_value = false;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                prev_was_value = true;
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                prev_was_value = false;
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                prev_was_value = true;
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                prev_was_value = false;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                prev_was_value = true;
+                i += 1;
+            }
             _ if paren == 0
                 && bracket == 0
                 && brace == 0
@@ -2623,15 +2646,16 @@ fn split_top_level_keyword<'a>(input: &'a str, keyword: &str) -> Option<(&'a str
             {
                 return Some((&input[..i], &input[i + kw.len()..]));
             }
-            _ => {}
+            _ => {
+                i = step_js_expr_token(input, i, &mut prev_was_value);
+            }
         }
-        i += 1;
     }
     None
 }
 
 /// Given `s` ending with `')'`, returns the byte index of its matching opening `'('`,
-/// properly tracking nested parentheses and string literals.
+/// properly tracking nested parentheses, strings, template literals, comments, and regex literals.
 fn find_matching_open_paren(s: &str) -> Result<usize, ()> {
     let bytes = s.as_bytes();
     if !bytes.ends_with(b")") {
@@ -2639,35 +2663,49 @@ fn find_matching_open_paren(s: &str) -> Result<usize, ()> {
     }
     let mut stack: Vec<usize> = Vec::new();
     let mut i = 0usize;
-    let mut quote: Option<u8> = None;
+    let mut prev_was_value = false;
     let mut matched_open: Option<usize> = None;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
             continue;
         }
-        match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
-            b'(' => stack.push(i),
+        if let Some(next) = skip_js_delimited_token(s, i, prev_was_value, false, 0)? {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                prev_was_value = true;
+            }
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                stack.push(i);
+                prev_was_value = false;
+                i += 1;
+            }
             b')' => {
                 let open = stack.pop().ok_or(())?;
                 if i + 1 == bytes.len() {
                     matched_open = Some(open);
                 }
+                prev_was_value = true;
+                i += 1;
             }
-            _ => {}
+            b'{' => {
+                prev_was_value = false;
+                i += 1;
+            }
+            b'}' => {
+                prev_was_value = true;
+                i += 1;
+            }
+            _ => {
+                i = step_js_expr_token(s, i, &mut prev_was_value);
+            }
         }
-        i += 1;
     }
-    if quote.is_some() || !stack.is_empty() {
+    if !stack.is_empty() {
         return Err(());
     }
     matched_open.ok_or(())
