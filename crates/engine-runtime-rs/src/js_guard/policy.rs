@@ -402,7 +402,7 @@ pub(crate) fn is_global_object_name(name: &str) -> bool {
 }
 
 pub(crate) fn is_shadowable_dom_global_name(name: &str) -> bool {
-    matches!(name, "window" | "self" | "frames" | "top" | "parent")
+    matches!(name, "window" | "self")
 }
 
 pub(crate) fn is_protected_js_global_stub_target(name: &str) -> bool {
@@ -3434,9 +3434,11 @@ impl<'a> PolicyCtx<'a> {
     fn member_chain_writes_protected_or_prototype(
         &self,
         root_obj: &Expression<'_>,
-        _final_prop: Option<&str>,
+        final_prop: Option<&str>,
     ) -> bool {
         let mut cur = unwrap_ts_and_parens(root_obj);
+        let mut saw_computed = false;
+        let mut intermediate_props: Vec<&str> = Vec::new();
         loop {
             match cur {
                 Expression::Identifier(id) => {
@@ -3445,7 +3447,28 @@ impl<'a> PolicyCtx<'a> {
                         return true;
                     }
                     if is_global_object_name(name) && self.ref_symbol(id).is_none() {
-                        return true;
+                        if self.is_candidate || saw_computed {
+                            return true;
+                        }
+                        let Some(fp) = final_prop else {
+                            return true;
+                        };
+                        if is_protected_js_global_stub_target(fp)
+                            || is_dangerous_computed_key(fp)
+                            || is_dangerous_global_chain_member(fp)
+                            || self.stubbed_globals.contains(fp)
+                        {
+                            return true;
+                        }
+                        if intermediate_props.iter().any(|p| {
+                            is_protected_js_global_stub_target(p)
+                                || is_dangerous_computed_key(p)
+                                || is_dangerous_global_chain_member(p)
+                                || self.stubbed_globals.contains(*p)
+                        }) {
+                            return true;
+                        }
+                        return false;
                     }
                     if let Some(sym) = self.ref_symbol(id)
                         && (self.imported_assertion_symbols.contains(&sym)
@@ -3458,12 +3481,15 @@ impl<'a> PolicyCtx<'a> {
                     return false;
                 }
                 Expression::StaticMemberExpression(m) => {
-                    if m.property.name.as_str() == "prototype" {
+                    let prop = m.property.name.as_str();
+                    if prop == "prototype" {
                         return true;
                     }
+                    intermediate_props.push(prop);
                     cur = unwrap_ts_and_parens(&m.object);
                 }
                 Expression::ComputedMemberExpression(m) => {
+                    saw_computed = true;
                     cur = unwrap_ts_and_parens(&m.object);
                 }
                 _ => return false,
@@ -4174,15 +4200,21 @@ impl<'a> PolicyCtx<'a> {
                     {
                         true
                     }
-                    AstKind::CallExpression(c) => matches!(
-                        unwrap_parens(&c.callee),
-                        Expression::StaticMemberExpression(m)
-                            if m.property.name.as_str() == "any"
-                                && matches!(
-                                    unwrap_parens(&m.object),
-                                    Expression::Identifier(e) if e.name.as_str() == "expect"
-                                )
-                    ),
+                    AstKind::CallExpression(c) => {
+                        expr_span(unwrap_parens(&c.callee)) == self.nodes.kind(node_id).span()
+                            || matches!(
+                                unwrap_parens(&c.callee),
+                                Expression::StaticMemberExpression(m)
+                                    if m.property.name.as_str() == "any"
+                                        && matches!(
+                                            unwrap_parens(&m.object),
+                                            Expression::Identifier(e) if e.name.as_str() == "expect"
+                                        )
+                            )
+                    }
+                    AstKind::NewExpression(ne) => {
+                        expr_span(unwrap_parens(&ne.callee)) == self.nodes.kind(node_id).span()
+                    }
                     _ => false,
                 };
                 if !allowed {
@@ -4514,8 +4546,11 @@ impl<'a> PolicyCtx<'a> {
                         // assigning bare `g = window` is forbidden (`saw_member == false`).
                         return saw_member;
                     }
-                    // Writing to a global member (`window.x = ...`) is forbidden!
-                    return false;
+                    // Delegate non-candidate static-member writes (e.g. `window.location.hash = '#route'`)
+                    // to `assignment_is_forbidden`, while rejecting bare `window = ...` and all candidate writes.
+                    return !self.is_candidate
+                        && saw_member
+                        && !self.assignment_is_forbidden(&a.left, &a.right, a.operator);
                 }
                 AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
                     return false;

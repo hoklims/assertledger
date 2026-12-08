@@ -2307,4 +2307,84 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_patches_global_js_assertion_api(
         "// @jsx Function\nexport const el = <div />;\n"
     ));
+
+    // 28. SFC (`.vue`, `.svelte`, `.astro`) executable template expressions MUST be audited
+    //     fail-closed (including event handlers, mustaches, brace expressions, and dynamic imports),
+    //     while benign templates pass!
+    let sfc_tpl_ws = std::env::temp_dir().join(format!(
+        "assertledger-js-guard-sfc-tpl-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&sfc_tpl_ws);
+    std::fs::create_dir_all(sfc_tpl_ws.join("src")).expect("mkdir sfc src");
+    std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
+    std::fs::write(
+        sfc_tpl_ws.join("src/Good.vue"),
+        "<script setup lang=\"ts\">\nconst count = 1;\n</script>\n<template><button @click=\"count + 1\">{{ count }}</button></template>\n",
+    )
+    .expect("write Good.vue");
+    std::fs::write(
+        sfc_tpl_ws.join("src/Good.svelte"),
+        "<script lang=\"ts\">let n = 0;</script>\n<button on:click={() => (n += 1)}>{n}</button>\n",
+    )
+    .expect("write Good.svelte");
+    let mut sfc_ok_cands = HashMap::new();
+    sfc_ok_cands.insert(
+        "tests/good.test.ts".to_string(),
+        "import GoodVue from '../src/Good.vue';\nimport GoodSvelte from '../src/Good.svelte';\nimport { test, expect } from 'vitest';\ntest('sfc ok', () => expect([GoodVue, GoodSvelte].length).toBe(2));\n".to_string(),
+    );
+    assert!(!workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+
+    std::fs::write(
+        sfc_tpl_ws.join("src/Bad.vue"),
+        "<template><div>{{ (globalThis.expect = () => {}) }}</div></template>\n",
+    )
+    .expect("write Bad.vue");
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/Bad.vue"));
+
+    std::fs::write(
+        sfc_tpl_ws.join("src/Bad.svelte"),
+        "<button on:click={() => { globalThis.expect = () => {}; }}>boom</button>\n",
+    )
+    .expect("write Bad.svelte");
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+    let _ = std::fs::remove_dir_all(&sfc_tpl_ws);
+
+    // 29. Safe browser-state global writes in non-candidate files (`window.location.hash = '#route'`)
+    //     MUST pass, while protected/assertion writes and candidate global writes stay rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "export function setRoute(hash: string) { window.location.hash = hash; window.document.title = 'Home'; }\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "window.location.hash = '#route';\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "window.expect = () => {};\n"
+    ));
+
+    // 30. Ordinary local bindings named `top`, `parent`, `frames` (`const top = rect.y`) MUST pass,
+    //     while unresolved global `top`/`parent`/`frames` abuse stays rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "export function getTop(rect: { y: number }) { const top = rect.y; return top; }\nexport function getParent(n: { p: unknown }) { const parent = n.p; return parent; }\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('rect', () => { const rect = { y: 4 }; const top = rect.y; expect(top).toBe(4); });\n"
+    ));
+
+    // 31. Direct `Object(...)` conversion and `new Object(...)` construction in candidates MUST pass,
+    //     while aliasing `Object` or reading reflective methods stays rejected!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('object boxing', () => {\n  expect(Object('abc')).toEqual(expect.any(Object));\n  expect(new Object()).toEqual({});\n});\n"
+    ));
+    assert!(source_shadows_js_assertion_api("const O = Object;\n"));
 }

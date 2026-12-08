@@ -32,11 +32,16 @@ fn is_sfc_component_file(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Extracts executable `<script>` blocks (and `.astro` frontmatter) from single-file
-/// component formats (`.vue`, `.svelte`, `.astro`) so their JS/TS code is audited
-/// fail-closed without rejecting surrounding HTML/CSS template markup.
-/// Returns `Err(())` on malformed/unclosed `<script` tags so callers fail closed.
-fn extract_sfc_script_blocks(source: &str, kind: &str) -> Result<Vec<(String, &'static str)>, ()> {
+/// Extracts all executable JS/TS code from single-file component formats (`.vue`, `.svelte`,
+/// `.astro`): `<script>` blocks, `.astro` frontmatter, AND executable template expressions /
+/// directive & event-handler attributes.
+///
+/// Fails closed (`Err(())`) on malformed/unclosed `<script>`, `<style>`, `<!--`, `{{`, `{`,
+/// external `<script src=...>`, `<style src=...>`, or non-HTML `<template lang=...>`.
+fn extract_sfc_executable_blocks(
+    source: &str,
+    kind: &str,
+) -> Result<Vec<(String, &'static str)>, ()> {
     let mut blocks: Vec<(String, &'static str)> = Vec::new();
     let mut rest = source;
 
@@ -65,31 +70,34 @@ fn extract_sfc_script_blocks(source: &str, kind: &str) -> Result<Vec<(String, &'
         }
     }
 
+    // 1. Extract `<script>` blocks while collecting the remaining non-script markup.
     let bytes = rest.as_bytes();
     let lower = rest.to_ascii_lowercase();
     let lower_bytes = lower.as_bytes();
     let mut pos = 0usize;
+    let mut markup = String::with_capacity(rest.len());
 
     while pos < lower_bytes.len() {
         let Some(rel) = lower[pos..].find("<script") else {
+            markup.push_str(&rest[pos..]);
             break;
         };
         let tag_start = pos + rel;
         let after_kw = tag_start + "<script".len();
-        // Ensure `<script` is followed by whitespace, `>`, or `/` (not `<scriptfoo>`).
         if let Some(&b) = bytes.get(after_kw)
             && !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
         {
+            markup.push_str(&rest[pos..after_kw]);
             pos = after_kw;
             continue;
         }
+        markup.push_str(&rest[pos..tag_start]);
         let Some(gt_rel) = lower[after_kw..].find('>') else {
             return Err(());
         };
         let open_end = after_kw + gt_rel;
         let open_attrs = &lower[after_kw..open_end];
         if open_attrs.contains("src=") || open_attrs.contains("src ") {
-            // Fail closed on external `<script src="...">` inside SFCs.
             return Err(());
         }
         if open_attrs.trim_end().ends_with('/') {
@@ -117,7 +125,527 @@ fn extract_sfc_script_blocks(source: &str, kind: &str) -> Result<Vec<(String, &'
         pos = body_end + close_gt_rel + 1;
     }
 
+    // 2. Strip `<style>...</style>` and HTML comments `<!--...-->` fail-closed.
+    let no_styles = strip_sfc_style_blocks(&markup)?;
+    let clean_markup = strip_html_comments(&no_styles)?;
+
+    // 3. Extract executable template expressions and directive/event attributes.
+    match kind {
+        "vue" => extract_vue_template_blocks(&clean_markup, &mut blocks)?,
+        "svelte" | "astro" => extract_brace_template_blocks(&clean_markup, kind, &mut blocks)?,
+        _ => return Err(()),
+    }
+
     Ok(blocks)
+}
+
+fn strip_sfc_style_blocks(input: &str) -> Result<String, ()> {
+    let lower = input.to_ascii_lowercase();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel) = lower[pos..].find("<style") else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+        let tag_start = pos + rel;
+        let after_kw = tag_start + "<style".len();
+        if let Some(&b) = bytes.get(after_kw)
+            && !matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+        {
+            out.push_str(&input[pos..after_kw]);
+            pos = after_kw;
+            continue;
+        }
+        out.push_str(&input[pos..tag_start]);
+        let Some(gt_rel) = lower[after_kw..].find('>') else {
+            return Err(());
+        };
+        let open_end = after_kw + gt_rel;
+        let open_attrs = &lower[after_kw..open_end];
+        if open_attrs.contains("src=") || open_attrs.contains("src ") {
+            return Err(());
+        }
+        if open_attrs.trim_end().ends_with('/') {
+            pos = open_end + 1;
+            continue;
+        }
+        let body_start = open_end + 1;
+        let Some(close_rel) = lower[body_start..].find("</style") else {
+            return Err(());
+        };
+        let body_end = body_start + close_rel;
+        let Some(close_gt_rel) = lower[body_end..].find('>') else {
+            return Err(());
+        };
+        pos = body_end + close_gt_rel + 1;
+    }
+    Ok(out)
+}
+
+fn strip_html_comments(input: &str) -> Result<String, ()> {
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let Some(rel) = input[pos..].find("<!--") else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+        let start = pos + rel;
+        out.push_str(&input[pos..start]);
+        let after = start + 4;
+        let Some(end_rel) = input[after..].find("-->") else {
+            return Err(());
+        };
+        pos = after + end_rel + 3;
+    }
+    Ok(out)
+}
+
+fn decode_html_attr_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded_char = match ent {
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                _ if ent.starts_with('#') => {
+                    let num = &ent[1..];
+                    let parsed = if let Some(hex) =
+                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                    {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num.parse::<u32>().ok()
+                    };
+                    parsed.and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_vue_template_blocks(
+    markup: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let bytes = markup.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Mustache interpolation `{{ expr }}`
+        if bytes[i..].starts_with(b"{{") {
+            let start = i + 2;
+            let end = find_vue_mustache_end(markup, start)?;
+            let expr = decode_html_attr_entities(markup[start..end].trim());
+            if !expr.is_empty() {
+                blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+            }
+            i = end + 2;
+            continue;
+        }
+
+        // Opening HTML/Vue tag `<tag ...>`
+        if bytes[i] == b'<'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let tag_end = find_html_tag_end(markup, i + 1)?;
+            let tag_body = &markup[i + 1..tag_end];
+            let tag_name_end = tag_body
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(tag_body.len());
+            let tag_name = &tag_body[..tag_name_end];
+            let attrs = &tag_body[tag_name_end..];
+
+            if tag_name.eq_ignore_ascii_case("template") {
+                let lower_attrs = attrs.to_ascii_lowercase();
+                if lower_attrs.contains("src=") || lower_attrs.contains("src ") {
+                    return Err(());
+                }
+                if let Some(lang_idx) = lower_attrs.find("lang=") {
+                    let after_lang = lower_attrs[lang_idx + 5..].trim_start();
+                    if !after_lang.starts_with("\"html\"") && !after_lang.starts_with("'html'") {
+                        return Err(());
+                    }
+                }
+            }
+
+            extract_tag_directive_attrs(attrs, true, blocks)?;
+            i = tag_end + 1;
+            continue;
+        }
+
+        i += 1;
+    }
+    Ok(())
+}
+
+fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"}}") {
+            return Ok(i);
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+fn find_html_tag_end(src: &str, start: usize) -> Result<usize, ()> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && brace_depth > 0 {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'`' && brace_depth > 0 {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if b == b'>' && brace_depth == 0 {
+            return Ok(i);
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+fn extract_tag_directive_attrs(
+    attrs: &str,
+    vue_mode: bool,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip `{...}` expression attributes in Svelte/Astro (audited by brace extractor).
+        if bytes[i] == b'{' {
+            let end = find_matching_brace(attrs, i + 1)?;
+            i = end + 1;
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut raw_val: Option<String> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return Err(());
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err(());
+                }
+                raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
+                i += 1;
+            } else if bytes[i] == b'{' {
+                let end = find_matching_brace(attrs, i + 1)?;
+                i = end + 1;
+                continue;
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                    i += 1;
+                }
+                raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
+            }
+        }
+
+        let Some(val) = raw_val else {
+            continue;
+        };
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let lower_name = attr_name.to_ascii_lowercase();
+        let is_dom_event = lower_name.starts_with("on") && lower_name.len() > 2;
+        if vue_mode {
+            // Dynamic directive argument (e.g. `:[expr]="val"` or `@[expr]="val"`): audit the bracket expr too!
+            if let Some(lb) = attr_name.find('[')
+                && let Some(rb) = attr_name[lb + 1..].find(']')
+            {
+                let dyn_arg = attr_name[lb + 1..lb + 1 + rb].trim();
+                if !dyn_arg.is_empty() {
+                    blocks.push((format!("void (\n{dyn_arg}\n);"), "sfc_tpl.ts"));
+                }
+            }
+            if lower_name == "v-for" {
+                let rhs = trimmed
+                    .split_once(" in ")
+                    .or_else(|| trimmed.split_once(" of "))
+                    .map(|(_, r)| r.trim())
+                    .ok_or(())?;
+                blocks.push((format!("void (\n{rhs}\n);"), "sfc_tpl.ts"));
+            } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") || is_dom_event
+            {
+                blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
+            } else if attr_name.starts_with(':')
+                || attr_name.starts_with('#')
+                || lower_name.starts_with("v-")
+            {
+                blocks.push((format!("void (\n{trimmed}\n);"), "sfc_tpl.ts"));
+            }
+        } else if is_dom_event {
+            blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
+        }
+    }
+    Ok(())
+}
+
+fn extract_brace_template_blocks(
+    markup: &str,
+    kind: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let bytes = markup.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        {
+            let tag_end = find_html_tag_end(markup, i + 1)?;
+            let tag_body = &markup[i + 1..tag_end];
+            let tag_name_end = tag_body
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(tag_body.len());
+            let attrs = &tag_body[tag_name_end..];
+            // Audit inline `onclick="..."` string handlers AND any `{...}` inside tag attributes.
+            extract_tag_directive_attrs(attrs, false, blocks)?;
+            let mut ai = 0usize;
+            let ab = attrs.as_bytes();
+            let mut q: Option<u8> = None;
+            while ai < ab.len() {
+                if let Some(quote) = q {
+                    if ab[ai] == quote {
+                        q = None;
+                    }
+                    ai += 1;
+                    continue;
+                }
+                if ab[ai] == b'"' || ab[ai] == b'\'' {
+                    q = Some(ab[ai]);
+                    ai += 1;
+                    continue;
+                }
+                if ab[ai] == b'{' {
+                    let end = find_matching_brace(attrs, ai + 1)?;
+                    push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
+                    ai = end + 1;
+                    continue;
+                }
+                ai += 1;
+            }
+            i = tag_end + 1;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let end = find_matching_brace(markup, i + 1)?;
+            push_brace_expr(&markup[i + 1..end], kind, blocks)?;
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn find_matching_brace(src: &str, start: usize) -> Result<usize, ()> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Ok(i);
+            }
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+fn push_brace_expr(
+    raw: &str,
+    kind: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let expr = raw.trim();
+    if expr.is_empty() {
+        return Ok(());
+    }
+    if kind == "svelte" {
+        if matches!(
+            expr,
+            "/if" | "/each" | "/await" | "/key" | "/snippet" | ":else" | ":then" | ":catch"
+        ) {
+            return Ok(());
+        }
+        for prefix in [
+            "#if ",
+            ":else if ",
+            "#key ",
+            "#await ",
+            "@html ",
+            "@debug ",
+            "@render ",
+        ] {
+            if let Some(rest) = expr.strip_prefix(prefix) {
+                blocks.push((format!("void (\n{rest}\n);"), "sfc_tpl.ts"));
+                return Ok(());
+            }
+        }
+        if let Some(rest) = expr.strip_prefix("@const ") {
+            blocks.push((format!("const {rest};"), "sfc_tpl.ts"));
+            return Ok(());
+        }
+        if let Some(rest) = expr.strip_prefix("#each ") {
+            let (collection, tail) = rest.split_once(" as ").ok_or(())?;
+            blocks.push((format!("void (\n{}\n);", collection.trim()), "sfc_tpl.ts"));
+            if let Some(lp) = tail.rfind('(')
+                && tail.trim_end().ends_with(')')
+            {
+                let key_expr = &tail[lp + 1..tail.trim_end().len() - 1];
+                blocks.push((format!("void (\n{key_expr}\n);"), "sfc_tpl.ts"));
+            }
+            return Ok(());
+        }
+        if let Some(binding) = expr
+            .strip_prefix(":then ")
+            .or_else(|| expr.strip_prefix(":catch "))
+        {
+            blocks.push((format!("(({binding}) => {{}})(undefined);"), "sfc_tpl.ts"));
+            return Ok(());
+        }
+        if let Some(sig) = expr.strip_prefix("#snippet ") {
+            blocks.push((format!("function {sig} {{}}"), "sfc_tpl.ts"));
+            return Ok(());
+        }
+    }
+    if expr.starts_with("...") {
+        blocks.push((format!("void ({{ {expr} }});"), "sfc_tpl.ts"));
+    } else {
+        blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+    }
+    Ok(())
 }
 
 fn shebang_kind(source: &str) -> Option<bool> {
@@ -198,7 +726,7 @@ fn candidate_imported_helpers_patch_assertions(
             return true;
         };
         if let Some(sfc_kind) = is_sfc_component_file(&target) {
-            let Ok(blocks) = extract_sfc_script_blocks(&text, sfc_kind) else {
+            let Ok(blocks) = extract_sfc_executable_blocks(&text, sfc_kind) else {
                 return true;
             };
             let mut combined_scripts = String::new();
@@ -307,13 +835,19 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                 stack.push(path);
             } else if ft.is_file() {
                 let is_js_ext = is_executable_js_ts_file_name(&name_str);
+                let sfc_kind = if !is_js_ext {
+                    is_sfc_component_file(&path)
+                } else {
+                    None
+                };
                 let is_extensionless = !is_js_ext
+                    && sfc_kind.is_none()
                     && !name_str.contains('.')
                     && !matches!(
                         name_str.as_ref(),
                         "LICENSE" | "Makefile" | "Dockerfile" | "README" | "CHANGELOG"
                     );
-                if !is_js_ext && !is_extensionless {
+                if !is_js_ext && sfc_kind.is_none() && !is_extensionless {
                     continue;
                 }
                 inspected += 1;
@@ -326,6 +860,29 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                     continue;
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
+                    if let Some(kind) = sfc_kind {
+                        let Ok(blocks) = extract_sfc_executable_blocks(&text, kind) else {
+                            return true;
+                        };
+                        let mut combined = String::new();
+                        for (blk_src, vname) in blocks {
+                            let summary =
+                                analyze_file(&blk_src, Some(Path::new(vname)), false, profile);
+                            if summary.rejected {
+                                return true;
+                            }
+                            all_stubbed_globals.extend(summary.stubbed_globals);
+                            all_global_spies.extend(summary.global_spies);
+                            if !combined.is_empty() {
+                                combined.push('\n');
+                            }
+                            combined.push_str(&blk_src);
+                        }
+                        if !combined.is_empty() {
+                            audited_files.insert(norm, combined);
+                        }
+                        continue;
+                    }
                     let summary = if is_js_ext {
                         analyze_file(&text, Some(&path), false, profile)
                     } else {
