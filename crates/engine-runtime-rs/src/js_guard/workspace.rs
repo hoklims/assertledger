@@ -76,20 +76,44 @@ fn extract_sfc_executable_blocks(
         }
     }
 
-    // 1. Extract `<script>` blocks while collecting the remaining non-script markup.
+    // 1. Single-pass top-level scan: skip HTML comments `<!--...-->`, extract `<script>` blocks,
+    //    and strip `<style>` blocks with HTML5 tag-name boundaries and quote-aware open tags.
     let bytes = rest.as_bytes();
     let lower = rest.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
     let mut pos = 0usize;
     let mut markup = String::with_capacity(rest.len());
 
-    while pos < lower_bytes.len() {
-        let Some(rel) = lower[pos..].find("<script") else {
+    while pos < bytes.len() {
+        let next_comment = lower[pos..].find("<!--").map(|o| pos + o);
+        let next_script = lower[pos..].find("<script").map(|o| pos + o);
+        let next_style = lower[pos..].find("<style").map(|o| pos + o);
+
+        let earliest = [next_comment, next_script, next_style]
+            .into_iter()
+            .flatten()
+            .min();
+        let Some(tag_start) = earliest else {
             markup.push_str(&rest[pos..]);
             break;
         };
-        let tag_start = pos + rel;
-        let after_kw = tag_start + "<script".len();
+
+        if Some(tag_start) == next_comment {
+            markup.push_str(&rest[pos..tag_start]);
+            let after = tag_start + 4;
+            let Some(end_rel) = rest[after..].find("-->") else {
+                return Err(());
+            };
+            pos = after + end_rel + 3;
+            continue;
+        }
+
+        let is_script = Some(tag_start) == next_script;
+        let kw_len = if is_script {
+            "<script".len()
+        } else {
+            "<style".len()
+        };
+        let after_kw = tag_start + kw_len;
         if let Some(&b) = bytes.get(after_kw)
             && !b.is_ascii_whitespace()
             && !matches!(b, b'>' | b'/')
@@ -99,10 +123,7 @@ fn extract_sfc_executable_blocks(
             continue;
         }
         markup.push_str(&rest[pos..tag_start]);
-        let Some(gt_rel) = lower[after_kw..].find('>') else {
-            return Err(());
-        };
-        let open_end = after_kw + gt_rel;
+        let open_end = find_html_tag_end(rest, after_kw)?;
         let open_attrs = &lower[after_kw..open_end];
         if html_attrs_has_name(open_attrs, "src") {
             return Err(());
@@ -112,105 +133,58 @@ fn extract_sfc_executable_blocks(
             continue;
         }
         let body_start = open_end + 1;
-        let Some(close_rel) = lower[body_start..].find("</script") else {
-            return Err(());
-        };
-        let body_end = body_start + close_rel;
-        let Some(close_gt_rel) = lower[body_end..].find('>') else {
-            return Err(());
-        };
-        let virtual_name = if open_attrs.contains("tsx") {
-            "sfc.tsx"
-        } else if open_attrs.contains("jsx") {
-            "sfc.jsx"
-        } else if open_attrs.contains("ts") {
-            "sfc.ts"
-        } else {
-            "sfc.js"
-        };
-        if !script_type_is_non_executable_data(open_attrs) {
+        let close_kw = if is_script { "</script" } else { "</style" };
+        let (body_end, close_gt) = find_html_end_tag(&lower, body_start, close_kw)?;
+        if is_script && !script_type_is_non_executable_data(open_attrs) {
+            let virtual_name = if open_attrs.contains("tsx") {
+                "sfc.tsx"
+            } else if open_attrs.contains("jsx") {
+                "sfc.jsx"
+            } else if open_attrs.contains("ts") {
+                "sfc.ts"
+            } else {
+                "sfc.js"
+            };
             blocks.push((rest[body_start..body_end].to_string(), virtual_name));
         }
-        pos = body_end + close_gt_rel + 1;
+        pos = close_gt + 1;
     }
 
-    // 2. Strip `<style>...</style>` and HTML comments `<!--...-->` fail-closed.
-    let no_styles = strip_sfc_style_blocks(&markup)?;
-    let clean_markup = strip_html_comments(&no_styles)?;
-
-    // 3. Extract executable template expressions and directive/event attributes.
+    // 2. Extract executable template expressions and directive/event attributes.
     match kind {
-        "vue" => extract_vue_template_blocks(&clean_markup, &mut blocks)?,
-        "svelte" | "astro" => extract_brace_template_blocks(&clean_markup, kind, &mut blocks)?,
+        "vue" => extract_vue_template_blocks(&markup, &mut blocks)?,
+        "svelte" | "astro" => extract_brace_template_blocks(&markup, kind, &mut blocks)?,
         _ => return Err(()),
     }
 
     Ok(blocks)
 }
 
-fn strip_sfc_style_blocks(input: &str) -> Result<String, ()> {
-    let lower = input.to_ascii_lowercase();
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel) = lower[pos..].find("<style") else {
-            out.push_str(&input[pos..]);
-            break;
+/// Finds a real HTML5 end tag (e.g. `</script>` / `</script >` / `</script\f>`) starting at
+/// `from`, enforcing tag-name boundary delimiters so substrings like `</scriptx>` inside comments
+/// or strings never terminate the raw-text element prematurely.
+fn find_html_end_tag(lower: &str, from: usize, close_kw: &str) -> Result<(usize, usize), ()> {
+    let bytes = lower.as_bytes();
+    let mut scan = from;
+    while scan < bytes.len() {
+        let Some(rel) = lower[scan..].find(close_kw) else {
+            return Err(());
         };
-        let tag_start = pos + rel;
-        let after_kw = tag_start + "<style".len();
+        let end_start = scan + rel;
+        let after_kw = end_start + close_kw.len();
         if let Some(&b) = bytes.get(after_kw)
             && !b.is_ascii_whitespace()
             && !matches!(b, b'>' | b'/')
         {
-            out.push_str(&input[pos..after_kw]);
-            pos = after_kw;
+            scan = after_kw;
             continue;
         }
-        out.push_str(&input[pos..tag_start]);
         let Some(gt_rel) = lower[after_kw..].find('>') else {
             return Err(());
         };
-        let open_end = after_kw + gt_rel;
-        let open_attrs = &lower[after_kw..open_end];
-        if html_attrs_has_name(open_attrs, "src") {
-            return Err(());
-        }
-        if open_attrs.trim_end().ends_with('/') {
-            pos = open_end + 1;
-            continue;
-        }
-        let body_start = open_end + 1;
-        let Some(close_rel) = lower[body_start..].find("</style") else {
-            return Err(());
-        };
-        let body_end = body_start + close_rel;
-        let Some(close_gt_rel) = lower[body_end..].find('>') else {
-            return Err(());
-        };
-        pos = body_end + close_gt_rel + 1;
+        return Ok((end_start, after_kw + gt_rel));
     }
-    Ok(out)
-}
-
-fn strip_html_comments(input: &str) -> Result<String, ()> {
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(rel) = input[pos..].find("<!--") else {
-            out.push_str(&input[pos..]);
-            break;
-        };
-        let start = pos + rel;
-        out.push_str(&input[pos..start]);
-        let after = start + 4;
-        let Some(end_rel) = input[after..].find("-->") else {
-            return Err(());
-        };
-        pos = after + end_rel + 3;
-    }
-    Ok(out)
+    Err(())
 }
 
 fn decode_html_attr_entities(input: &str) -> String {
@@ -737,8 +711,9 @@ fn extract_tag_directive_attrs(
                 i = end + 1;
                 continue;
             } else {
+                // HTML5 unquoted attribute values run until ASCII whitespace (preserving `/` division operators).
                 let vstart = i;
-                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
                 raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
@@ -929,7 +904,15 @@ fn push_brace_expr(
     if kind == "svelte" {
         if matches!(
             expr,
-            "/if" | "/each" | "/await" | "/key" | "/snippet" | ":else" | ":then" | ":catch"
+            "/if"
+                | "/each"
+                | "/await"
+                | "/key"
+                | "/snippet"
+                | ":else"
+                | ":then"
+                | ":catch"
+                | "@debug"
         ) {
             return Ok(());
         }
