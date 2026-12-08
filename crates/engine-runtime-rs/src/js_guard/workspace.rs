@@ -1240,8 +1240,9 @@ fn extract_brace_tag_attr_exprs(
             }
             if kind == "svelte" && ab[ai] == b'{' {
                 let end = find_matching_brace(attrs, ai + 1, false)?;
-                let decoded = decode_html_attr_entities(&attrs[ai + 1..end]);
-                push_brace_expr(&decoded, kind, blocks)?;
+                // Svelte decodes HTML entities only in attribute text chunks, never inside `{...}`
+                // JS expression chunks (e.g. `title="{label === '&apos;' ? 'yes' : 'no'}"`).
+                push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
                 ai = end + 1;
                 continue;
             }
