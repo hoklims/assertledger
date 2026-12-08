@@ -522,11 +522,39 @@ fn decode_html_attr_entities(input: &str) -> String {
         if let Some(semi) = after.find(';') {
             let ent = &after[..semi];
             let decoded_char = match ent {
-                "quot" => Some('"'),
+                "quot" | "QUOT" => Some('"'),
                 "apos" => Some('\''),
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
+                "amp" | "AMP" => Some('&'),
+                "lt" | "LT" => Some('<'),
+                "gt" | "GT" => Some('>'),
+                "Tab" => Some('\t'),
+                "NewLine" => Some('\n'),
+                "excl" => Some('!'),
+                "num" => Some('#'),
+                "dollar" => Some('$'),
+                "percnt" => Some('%'),
+                "lpar" => Some('('),
+                "rpar" => Some(')'),
+                "ast" => Some('*'),
+                "plus" => Some('+'),
+                "comma" => Some(','),
+                "period" => Some('.'),
+                "sol" => Some('/'),
+                "colon" => Some(':'),
+                "semi" => Some(';'),
+                "equals" => Some('='),
+                "quest" => Some('?'),
+                "commat" => Some('@'),
+                "lsqb" | "lbrack" => Some('['),
+                "bsol" => Some('\\'),
+                "rsqb" | "rbrack" => Some(']'),
+                "Hat" => Some('^'),
+                "lowbar" => Some('_'),
+                "grave" => Some('`'),
+                "lcub" | "lbrace" => Some('{'),
+                "verbar" | "vert" | "VerticalLine" => Some('|'),
+                "rcub" | "rbrace" => Some('}'),
+                "nbsp" => Some('\u{00A0}'),
                 _ if ent.starts_with('#') => {
                     let num = &ent[1..];
                     let parsed = if let Some(hex) =
@@ -1213,29 +1241,11 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
     i + ch.len_utf8()
 }
 
+/// Matches Vue's compiler-core tokenizer (`State.Interpolation`): the interpolation ends at the
+/// first literal `}}` in raw markup, and HTML entities are decoded *after* slicing (so encoded
+/// expressions like `{{ &quot;don't&quot; }}` are never mis-tokenized as unclosed JS strings).
 fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
-    let bytes = src.as_bytes();
-    let mut i = start;
-    let mut state = JsScanState::default();
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"}}") {
-            return Ok(i);
-        }
-        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
-            i += lt_len;
-            continue;
-        }
-        if let Some(next) = skip_js_delimited_token(src, i, state.prev_was_value, false, 0)? {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
-            i = next;
-            continue;
-        }
-        i = step_js_expr_token(src, i, &mut state);
-    }
-    Err(())
+    src[start..].find("}}").map(|rel| start + rel).ok_or(())
 }
 
 /// Extracts an Astro component script (frontmatter) bounded by `---` ... `---` per Astro's

@@ -2320,7 +2320,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
@@ -2618,6 +2618,10 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         ),
         // Astro same-line frontmatter (`--- code ---`), leading comment before `---`, and `---`
         // inside JS strings/comments inside frontmatter MUST all be extracted and audited!
+        (
+            "src/BadVueEntityObfuscated.vue",
+            "<template><p>{{ globalThis&period;expect &equals; &lpar;&rpar; &equals;&gt; &lbrace;&rbrace; }}</p></template>\n",
+        ),
         (
             "src/BadAstroSameLineFm.astro",
             "--- import { expect } from 'vitest'; expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); ---\n<p>ok</p>\n",
