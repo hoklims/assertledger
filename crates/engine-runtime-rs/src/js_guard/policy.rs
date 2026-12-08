@@ -1755,9 +1755,10 @@ impl<'a> PolicyCtx<'a> {
             for node in self.nodes.iter() {
                 if let AstKind::VariableDeclarator(vd) = node.kind()
                     && let Some(init) = &vd.init
-                    && self
-                        .callee_test_registrar_kind(init, &runner_symbols)
-                        .is_some()
+                    && (self.expr_is_test_runner_extension(init, &runner_symbols)
+                        || self
+                            .callee_test_registrar_kind(init, &runner_symbols)
+                            .is_some())
                     && let BindingPattern::BindingIdentifier(id) = &vd.id
                     && let Some(sym) = id.symbol_id.get()
                 {
@@ -1770,15 +1771,18 @@ impl<'a> PolicyCtx<'a> {
         }
 
         // 2. Collect Vitest `TestContext` callback parameters from `test`/`it`/lifecycle calls
-        //    (inline arrow/function callbacks AND named local functions passed as callbacks).
+        //    (inline arrow/function callbacks, local named functions, AND wrapper/factory calls
+        //    such as `test('x', wrap(ctx => ...))` or `test('x', makeCb())`).
         //    Distinguish `test('...', (ctx) => ...)` (param 0), `test.for([...])('...', (row, ctx) => ...)`
         //    (param 1), and `test.each([...])('...', (row) => ...)` (table values only — no context param).
         let mut callback_fn_syms: HashMap<SymbolId, usize> = HashMap::new();
+        let mut factory_call_syms: HashMap<SymbolId, usize> = HashMap::new();
         for node in self.nodes.iter() {
             let AstKind::CallExpression(call) = node.kind() else {
                 continue;
             };
-            let Some(reg_kind) = self.callee_test_registrar_kind(&call.callee, &runner_symbols)
+            let Some((reg_kind, is_lifecycle_hook)) =
+                self.callee_test_registrar_kind(&call.callee, &runner_symbols)
             else {
                 continue;
             };
@@ -1789,68 +1793,67 @@ impl<'a> PolicyCtx<'a> {
             }) else {
                 continue;
             };
-            for arg in &call.arguments {
-                let Some(arg_expr) = arg.as_expression() else {
-                    continue;
-                };
-                match unwrap_ts_and_parens(arg_expr) {
-                    Expression::ArrowFunctionExpression(arrow) => {
-                        self.register_test_callback_context_param(
-                            &arrow.params.items,
-                            ctx_param_idx,
-                        );
-                    }
-                    Expression::FunctionExpression(func) => {
-                        self.register_test_callback_context_param(
-                            &func.params.items,
-                            ctx_param_idx,
-                        );
-                    }
-                    Expression::Identifier(id) => {
-                        if let Some(sym) = self.ref_symbol(id) {
-                            callback_fn_syms.insert(sym, ctx_param_idx);
-                        }
-                    }
-                    _ => {}
-                }
+            let Some(cb_arg) = Self::select_test_registrar_callback_arg(call, is_lifecycle_hook)
+            else {
+                continue;
+            };
+            if Self::is_obviously_non_callback_arg(cb_arg) {
+                continue;
+            }
+            let resolved = self.register_callback_expr_for_context(
+                cb_arg,
+                ctx_param_idx,
+                &mut callback_fn_syms,
+                &mut factory_call_syms,
+                0,
+            );
+            if self.is_candidate && !resolved {
+                self.rejected = true;
+                return;
             }
         }
 
-        if !callback_fn_syms.is_empty() {
-            for node in self.nodes.iter() {
-                match node.kind() {
-                    AstKind::Function(f) => {
-                        if let Some(id) = &f.id
-                            && let Some(sym) = id.symbol_id.get()
-                            && let Some(&ctx_idx) = callback_fn_syms.get(&sym)
-                        {
-                            self.register_test_callback_context_param(&f.params.items, ctx_idx);
-                        }
-                    }
-                    AstKind::VariableDeclarator(vd) => {
-                        if let BindingPattern::BindingIdentifier(id) = &vd.id
-                            && let Some(sym) = id.symbol_id.get()
-                            && let Some(&ctx_idx) = callback_fn_syms.get(&sym)
-                            && let Some(init) = &vd.init
-                        {
-                            match unwrap_ts_and_parens(init) {
-                                Expression::ArrowFunctionExpression(arrow) => {
-                                    self.register_test_callback_context_param(
-                                        &arrow.params.items,
-                                        ctx_idx,
-                                    );
-                                }
-                                Expression::FunctionExpression(func) => {
-                                    self.register_test_callback_context_param(
-                                        &func.params.items,
-                                        ctx_idx,
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
+        // Fixed-point resolution over named callback symbols and local factory/wrapper callees.
+        let mut processed_cb_syms: HashSet<SymbolId> = HashSet::new();
+        let mut processed_factory_syms: HashSet<SymbolId> = HashSet::new();
+        for _ in 0..8 {
+            let pending_cbs: Vec<(SymbolId, usize)> = callback_fn_syms
+                .iter()
+                .filter(|(s, _)| !processed_cb_syms.contains(*s))
+                .map(|(&s, &idx)| (s, idx))
+                .collect();
+            let pending_factories: Vec<(SymbolId, usize)> = factory_call_syms
+                .iter()
+                .filter(|(s, _)| !processed_factory_syms.contains(*s))
+                .map(|(&s, &idx)| (s, idx))
+                .collect();
+            if pending_cbs.is_empty() && pending_factories.is_empty() {
+                break;
+            }
+            for (sym, ctx_idx) in pending_cbs {
+                processed_cb_syms.insert(sym);
+                let resolved = self.resolve_named_callback_symbol(
+                    sym,
+                    ctx_idx,
+                    &mut callback_fn_syms,
+                    &mut factory_call_syms,
+                );
+                if self.is_candidate && !resolved {
+                    self.rejected = true;
+                    return;
+                }
+            }
+            for (sym, ctx_idx) in pending_factories {
+                processed_factory_syms.insert(sym);
+                let resolved = self.resolve_factory_callback_symbol(
+                    sym,
+                    ctx_idx,
+                    &mut callback_fn_syms,
+                    &mut factory_call_syms,
+                );
+                if self.is_candidate && !resolved {
+                    self.rejected = true;
+                    return;
                 }
             }
         }
@@ -1911,27 +1914,41 @@ impl<'a> PolicyCtx<'a> {
         &self,
         callee: &Expression<'_>,
         runner_symbols: &HashSet<SymbolId>,
-    ) -> Option<TestRegistrarKind> {
+    ) -> Option<(TestRegistrarKind, bool)> {
         let mut cur = unwrap_ts_and_parens(callee);
         let mut saw_each = false;
         let mut saw_for = false;
+        let mut saw_extend = false;
+        let mut saw_curried_call = false;
         for _ in 0..8 {
             match cur {
                 Expression::Identifier(id) => {
-                    let is_reg = match self.ref_symbol(id) {
+                    let resolved = self.ref_symbol(id);
+                    let is_reg = match resolved {
                         Some(sym) => runner_symbols.contains(&sym),
                         None => is_vitest_test_registrar_name(id.name.as_str()),
                     };
-                    if !is_reg {
+                    if !is_reg || saw_extend {
                         return None;
                     }
-                    return Some(if saw_each {
+                    if saw_for && !saw_curried_call {
+                        // Inner `test.for(table)` binds the table, not a test callback.
+                        return None;
+                    }
+                    let is_lifecycle = resolved
+                        .is_some_and(|s| self.trusted_lifecycle_symbols.contains(&s))
+                        || self
+                            .profile
+                            .lifecycle_hook_names()
+                            .contains(&id.name.as_str());
+                    let kind = if saw_each {
                         TestRegistrarKind::EachTableOnly
                     } else if saw_for {
                         TestRegistrarKind::ForContextParam1
                     } else {
                         TestRegistrarKind::DirectContextParam0
-                    });
+                    };
+                    return Some((kind, is_lifecycle));
                 }
                 Expression::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
@@ -1941,17 +1958,23 @@ impl<'a> PolicyCtx<'a> {
                             .is_some_and(|s| self.vitest_namespace_symbols.contains(&s))
                         && is_vitest_test_registrar_name(prop)
                     {
-                        return Some(if saw_each {
+                        if saw_extend || (saw_for && !saw_curried_call) {
+                            return None;
+                        }
+                        let is_lifecycle = self.profile.lifecycle_hook_names().contains(&prop);
+                        let kind = if saw_each {
                             TestRegistrarKind::EachTableOnly
                         } else if saw_for {
                             TestRegistrarKind::ForContextParam1
                         } else {
                             TestRegistrarKind::DirectContextParam0
-                        });
+                        };
+                        return Some((kind, is_lifecycle));
                     }
                     match prop {
                         "each" => saw_each = true,
                         "for" => saw_for = true,
+                        "extend" => saw_extend = true,
                         _ => {}
                     }
                     cur = unwrap_ts_and_parens(&m.object);
@@ -1959,12 +1982,476 @@ impl<'a> PolicyCtx<'a> {
                 Expression::CallExpression(inner) => {
                     // Handles curried `test.each([...])('name', (row) => ...)` and
                     // `test.for([...])('name', (row, ctx) => ...)`.
+                    saw_curried_call = true;
                     cur = unwrap_ts_and_parens(&inner.callee);
                 }
                 _ => return None,
             }
         }
         None
+    }
+
+    fn expr_is_test_runner_extension(
+        &self,
+        expr: &Expression<'_>,
+        runner_symbols: &HashSet<SymbolId>,
+    ) -> bool {
+        let Expression::CallExpression(call) = unwrap_ts_and_parens(expr) else {
+            return false;
+        };
+        let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee) else {
+            return false;
+        };
+        if m.property.name.as_str() != "extend" {
+            return false;
+        }
+        self.callee_test_registrar_kind(&m.object, runner_symbols)
+            .is_some()
+    }
+
+    fn select_test_registrar_callback_arg<'b>(
+        call: &'b CallExpression<'b>,
+        is_lifecycle_hook: bool,
+    ) -> Option<&'b Expression<'b>> {
+        if is_lifecycle_hook {
+            return call.arguments.first().and_then(|a| a.as_expression());
+        }
+        match call.arguments.len() {
+            0 => None,
+            1 => call.arguments[0].as_expression(),
+            2 => call.arguments[1].as_expression(),
+            _ => {
+                let arg1 = call.arguments[1].as_expression();
+                let arg2 = call.arguments[2].as_expression();
+                if let Some(a1) = arg1
+                    && matches!(
+                        unwrap_ts_and_parens(a1),
+                        Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                    )
+                {
+                    return Some(a1);
+                }
+                if let Some(a2) = arg2
+                    && !matches!(unwrap_ts_and_parens(a2), Expression::NumericLiteral(_))
+                {
+                    return Some(a2);
+                }
+                arg1
+            }
+        }
+    }
+
+    fn is_obviously_non_callback_arg(expr: &Expression<'_>) -> bool {
+        matches!(
+            unwrap_ts_and_parens(expr),
+            Expression::StringLiteral(_)
+                | Expression::TemplateLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+                | Expression::ObjectExpression(_)
+                | Expression::ArrayExpression(_)
+        )
+    }
+
+    fn symbol_has_local_fn_or_var_decl(&self, sym: SymbolId) -> bool {
+        let decl_node = self.scoping.symbol_declaration(sym);
+        matches!(
+            self.nodes.kind(decl_node),
+            AstKind::Function(_) | AstKind::VariableDeclarator(_)
+        )
+    }
+
+    fn register_callback_expr_for_context(
+        &mut self,
+        expr: &Expression<'_>,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashMap<SymbolId, usize>,
+        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(arrow) => {
+                self.register_test_callback_context_param(&arrow.params.items, ctx_param_idx);
+                true
+            }
+            Expression::FunctionExpression(func) => {
+                self.register_test_callback_context_param(&func.params.items, ctx_param_idx);
+                true
+            }
+            Expression::Identifier(id) => {
+                let Some(sym) = self.ref_symbol(id) else {
+                    return false;
+                };
+                callback_fn_syms.insert(sym, ctx_param_idx);
+                self.symbol_has_local_fn_or_var_decl(sym)
+            }
+            Expression::ConditionalExpression(cond) => {
+                let a = self.register_callback_expr_for_context(
+                    &cond.consequent,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth + 1,
+                );
+                let b = self.register_callback_expr_for_context(
+                    &cond.alternate,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth + 1,
+                );
+                a && b
+            }
+            Expression::LogicalExpression(log) => {
+                let a = self.register_callback_expr_for_context(
+                    &log.left,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth + 1,
+                );
+                let b = self.register_callback_expr_for_context(
+                    &log.right,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth + 1,
+                );
+                a && b
+            }
+            Expression::SequenceExpression(seq) => seq.expressions.last().is_some_and(|last| {
+                self.register_callback_expr_for_context(
+                    last,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth + 1,
+                )
+            }),
+            Expression::CallExpression(wrapper_call) => {
+                // Propagate context tracking into any callback passed into a wrapper call
+                // (e.g. `test('x', wrap(ctx => id(ctx.expect).extend(...)))`), AND resolve
+                // returned callbacks from local wrapper/factory functions.
+                for warg in &wrapper_call.arguments {
+                    if let Some(we) = warg.as_expression()
+                        && !Self::is_obviously_non_callback_arg(we)
+                    {
+                        let _ = self.register_callback_expr_for_context(
+                            we,
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            depth + 1,
+                        );
+                    }
+                }
+                match unwrap_ts_and_parens(&wrapper_call.callee) {
+                    Expression::Identifier(callee_id) => {
+                        if let Some(sym) = self.ref_symbol(callee_id)
+                            && self.symbol_has_local_fn_or_var_decl(sym)
+                        {
+                            factory_call_syms.insert(sym, ctx_param_idx);
+                            return true;
+                        }
+                        false
+                    }
+                    Expression::ArrowFunctionExpression(arrow) => self
+                        .register_returned_callbacks_from_arrow(
+                            arrow,
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            depth + 1,
+                        ),
+                    Expression::FunctionExpression(func) => self
+                        .register_returned_callbacks_from_fn_body(
+                            func.body.as_deref(),
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            depth + 1,
+                        ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_named_callback_symbol(
+        &mut self,
+        sym: SymbolId,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashMap<SymbolId, usize>,
+        factory_call_syms: &mut HashMap<SymbolId, usize>,
+    ) -> bool {
+        let decl_node = self.scoping.symbol_declaration(sym);
+        match self.nodes.kind(decl_node) {
+            AstKind::Function(f) => {
+                self.register_test_callback_context_param(&f.params.items, ctx_param_idx);
+                true
+            }
+            AstKind::VariableDeclarator(vd) => {
+                let Some(init) = &vd.init else {
+                    return false;
+                };
+                self.register_callback_expr_for_context(
+                    init,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    1,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_factory_callback_symbol(
+        &mut self,
+        sym: SymbolId,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashMap<SymbolId, usize>,
+        factory_call_syms: &mut HashMap<SymbolId, usize>,
+    ) -> bool {
+        let decl_node = self.scoping.symbol_declaration(sym);
+        match self.nodes.kind(decl_node) {
+            AstKind::Function(f) => self.register_returned_callbacks_from_fn_body(
+                f.body.as_deref(),
+                ctx_param_idx,
+                callback_fn_syms,
+                factory_call_syms,
+                1,
+            ),
+            AstKind::VariableDeclarator(vd) => {
+                let Some(init) = &vd.init else {
+                    return false;
+                };
+                match unwrap_ts_and_parens(init) {
+                    Expression::ArrowFunctionExpression(arrow) => self
+                        .register_returned_callbacks_from_arrow(
+                            arrow,
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            1,
+                        ),
+                    Expression::FunctionExpression(func) => self
+                        .register_returned_callbacks_from_fn_body(
+                            func.body.as_deref(),
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            1,
+                        ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn register_returned_callbacks_from_arrow(
+        &mut self,
+        arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashMap<SymbolId, usize>,
+        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        depth: usize,
+    ) -> bool {
+        if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+            return self.register_returned_callbacks_from_fn_body(
+                Some(body),
+                ctx_param_idx,
+                callback_fn_syms,
+                factory_call_syms,
+                depth,
+            );
+        }
+        let Some(expr) = arrow.body.as_expression() else {
+            return false;
+        };
+        // If the wrapper directly returns one of its own parameters (e.g. `const wrap = fn => fn`),
+        // we already propagated context into the wrapper's call arguments!
+        if let Expression::Identifier(id) = unwrap_ts_and_parens(expr)
+            && self.ref_symbol(id).is_some_and(|s| {
+                arrow.params.items.iter().any(|p| {
+                    matches!(&p.pattern, BindingPattern::BindingIdentifier(pi) if pi.symbol_id.get() == Some(s))
+                })
+            })
+        {
+            return true;
+        }
+        self.register_callback_expr_for_context(
+            expr,
+            ctx_param_idx,
+            callback_fn_syms,
+            factory_call_syms,
+            depth + 1,
+        )
+    }
+
+    fn register_returned_callbacks_from_fn_body(
+        &mut self,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashMap<SymbolId, usize>,
+        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        depth: usize,
+    ) -> bool {
+        let Some(body) = body else {
+            return false;
+        };
+        let mut saw_return = false;
+        let mut all_resolved = true;
+        for stmt in &body.statements {
+            self.visit_stmt_for_returned_callbacks(
+                stmt,
+                ctx_param_idx,
+                callback_fn_syms,
+                factory_call_syms,
+                depth,
+                &mut saw_return,
+                &mut all_resolved,
+            );
+        }
+        saw_return && all_resolved
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_stmt_for_returned_callbacks(
+        &mut self,
+        stmt: &Statement<'_>,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashMap<SymbolId, usize>,
+        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        depth: usize,
+        saw_return: &mut bool,
+        all_resolved: &mut bool,
+    ) {
+        match stmt {
+            Statement::ReturnStatement(ret) => {
+                *saw_return = true;
+                let Some(arg) = &ret.argument else {
+                    *all_resolved = false;
+                    return;
+                };
+                if !self.register_callback_expr_for_context(
+                    arg,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth + 1,
+                ) {
+                    *all_resolved = false;
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.visit_stmt_for_returned_callbacks(
+                        s,
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth,
+                        saw_return,
+                        all_resolved,
+                    );
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &ifs.consequent,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+                if let Some(alt) = &ifs.alternate {
+                    self.visit_stmt_for_returned_callbacks(
+                        alt,
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth,
+                        saw_return,
+                        all_resolved,
+                    );
+                }
+            }
+            Statement::TryStatement(ts) => {
+                for s in &ts.block.body {
+                    self.visit_stmt_for_returned_callbacks(
+                        s,
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth,
+                        saw_return,
+                        all_resolved,
+                    );
+                }
+                if let Some(h) = &ts.handler {
+                    for s in &h.body.body {
+                        self.visit_stmt_for_returned_callbacks(
+                            s,
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            depth,
+                            saw_return,
+                            all_resolved,
+                        );
+                    }
+                }
+                if let Some(f) = &ts.finalizer {
+                    for s in &f.body {
+                        self.visit_stmt_for_returned_callbacks(
+                            s,
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            depth,
+                            saw_return,
+                            all_resolved,
+                        );
+                    }
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    for s in &c.consequent {
+                        self.visit_stmt_for_returned_callbacks(
+                            s,
+                            ctx_param_idx,
+                            callback_fn_syms,
+                            factory_call_syms,
+                            depth,
+                            saw_return,
+                            all_resolved,
+                        );
+                    }
+                }
+            }
+            Statement::LabeledStatement(ls) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &ls.body,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            _ => {}
+        }
     }
 
     fn register_test_callback_context_param(

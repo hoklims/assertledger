@@ -2330,7 +2330,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "\n\n---\nconst config = { title: 'Hello' };\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<script type=\"importmap\">{\"imports\":{\"lib\":\"/lib.js\"}}</script>\n<script type=\"speculationrules\">{\"prefetch\":[{\"urls\":[\"/next\"]}]}</script>\n<div is:raw>{not valid javascript} <script>not valid javascript</script></div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <script>not valid javascript</script></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<Script src=\"/analytics.js\">plain text</Script>\n<Style>plain text</Style>\n<p>{ready && <Script src=\"/x\">{title}</Script>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
+        "\n\n---\nconst config = { title: 'Hello' };\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<script type=application/json>{\"imports\":{\"lib\":\"/lib.js\"}}</script>\n<script type=\"importmap\">{\"imports\":{\"lib\":\"/lib.js\"}}</script>\n<script type=\"speculationrules\">{\"prefetch\":[{\"urls\":[\"/next\"]}]}</script>\n<div is:raw>{not valid javascript} <script>not valid javascript</script></div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <script>not valid javascript</script></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<Script src=\"/analytics.js\">plain text</Script>\n<Style>plain text</Style>\n<p>{ready && <Script src=\"/x\">{title}</Script>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     std::fs::write(
@@ -2750,6 +2750,29 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(source_patches_global_js_assertion_api(
         "import * as v from 'vitest';\nv.test('x', (ctx) => { ctx.expect.extend({}); });\n"
+    ));
+    // Higher-order callback wrappers (`test('x', wrap(ctx => id(ctx.expect).extend(...)))` and
+    // factory helpers `test('x', makeCb())`) MUST propagate context tracking and reject opaque
+    // wrappers in candidate mode, while benign local wrappers pass!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
+    ));
+    for bad_wrapped in [
+        "import { test } from 'vitest';\nconst id = (x: any) => x;\nconst wrap = (fn: any) => fn;\ntest('x', wrap((ctx: any) => id(ctx.expect).extend({})));\n",
+        "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction makeCb() { return (ctx: any) => id(ctx.expect).extend({}); }\ntest('x', makeCb());\n",
+        "import { test } from 'vitest';\nconst id = (x: any) => x;\nconst wrap = (fn: any) => fn;\nconst cb = wrap((ctx: any) => id(ctx.expect).extend({}));\ntest('x', cb);\n",
+    ] {
+        assert!(
+            source_shadows_js_assertion_api(bad_wrapped),
+            "expected candidate rejection for wrapped ctx callback: {bad_wrapped}"
+        );
+        assert!(
+            source_patches_global_js_assertion_api(bad_wrapped),
+            "expected workspace rejection for wrapped ctx callback: {bad_wrapped}"
+        );
+    }
+    assert!(source_shadows_js_assertion_api(
+        "import { test } from 'vitest';\nimport { opaqueWrap } from './helper';\ntest('x', opaqueWrap());\n"
     ));
     for bad in [
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",

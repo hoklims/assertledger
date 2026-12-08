@@ -648,12 +648,29 @@ fn html_attr_value<'a>(lower_attrs: &'a str, name: &str) -> Option<&'a str> {
                     let vend = lower_attrs[vstart..].find(q as char)? + vstart;
                     return Some(&lower_attrs[vstart..vend]);
                 }
+                // HTML5 unquoted attribute values run until ASCII whitespace (preserving `/` in
+                // MIME types such as `<script type=application/json>`).
                 let vstart = j;
-                while j < bytes.len() && !bytes[j].is_ascii_whitespace() && bytes[j] != b'/' {
+                while j < bytes.len() && !bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 return Some(&lower_attrs[vstart..j]);
             }
+        }
+        if b == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                quote = Some(bytes[i]);
+                i += 1;
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            continue;
         }
         i += 1;
     }
@@ -716,6 +733,33 @@ fn html_attrs_has_name_mode(lower_attrs: &str, name: &str, mode: SfcTagMode) -> 
             {
                 return true;
             }
+        }
+        if b == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                quote = Some(bytes[i]);
+                i += 1;
+            } else if i < bytes.len()
+                && mode != SfcTagMode::Plain
+                && bytes[i] == b'{'
+                && let Ok(end) = find_matching_brace(lower_attrs, i + 1, allow_jsx)
+            {
+                i = end + 1;
+            } else if i < bytes.len()
+                && allow_jsx
+                && bytes[i] == b'`'
+                && let Ok(Some(end)) = skip_js_delimited_token(lower_attrs, i, false, true, 0)
+            {
+                i = end;
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+            continue;
         }
         i += 1;
     }
