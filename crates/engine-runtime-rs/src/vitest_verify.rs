@@ -54,10 +54,27 @@ try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } c
 "#;
 
 const VITEST_META_REPORTER_SOURCE: &str = r#"import { writeFileSync } from "node:fs";
+import { types as utilTypes } from "node:util";
 const outPath = process.env.ASSERTLEDGER_VITEST_META_FILE;
+
+function hasProxyInChain(obj) {
+  let cur = obj;
+  let hops = 0;
+  while (cur && (typeof cur === "object" || typeof cur === "function") && hops < 32) {
+    if (utilTypes.isProxy(cur)) return true;
+    try {
+      cur = Object.getPrototypeOf(cur);
+    } catch {
+      return true;
+    }
+    hops++;
+  }
+  return false;
+}
 
 function isStructuredAssertionError(err) {
   if (!err || typeof err !== "object") return false;
+  if (hasProxyInChain(err)) return false;
   if (err.name !== "AssertionError" && err.name !== "ChaiAssertionError") return false;
   if (err.code === "ERR_ASSERTION") return true;
   if (typeof err.showDiff === "boolean") return true;
@@ -152,9 +169,12 @@ function extractUserFrameFromV8Stack(err) {
 }
 
 function topUserFrameFromStacks(err) {
+  if (!err || typeof err !== "object" || hasProxyInChain(err)) return null;
   if (typeof err?.stack !== "string" || err.stack.length === 0) return null;
+  if (err.stacks !== undefined && hasProxyInChain(err.stacks)) return null;
   const stacks = Array.isArray(err?.stacks) ? err.stacks : [];
   for (const frame of stacks) {
+    if (hasProxyInChain(frame)) return null;
     const file = typeof frame?.file === "string" ? frame.file : "";
     if (!file) continue;
     if (file.startsWith("node:") || file.includes("node_modules/") || file.includes("node_modules\\")) {

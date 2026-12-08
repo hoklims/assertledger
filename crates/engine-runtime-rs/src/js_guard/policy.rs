@@ -513,6 +513,22 @@ fn is_dangerous_global_chain_member(name: &str) -> bool {
     )
 }
 
+/// Returns `true` iff `export_name` is an allowlisted assertion export of trusted module `spec`.
+/// Explicitly rejects plugin installers and internal mutators (e.g. `chai.use`, `chai.Assertion`,
+/// `chai.config`, `@vitest/expect`'s `GLOBAL_EXPECT` / `JestExtend`, etc.).
+fn is_allowed_trusted_assertion_export(spec: &str, export_name: &str) -> bool {
+    match spec {
+        "vitest" => matches!(export_name, "expect" | "assert" | "chai"),
+        "@vitest/expect" => export_name == "expect",
+        "chai" => matches!(export_name, "expect" | "assert"),
+        "node:assert" | "node:assert/strict" | "assert" | "assert/strict" => {
+            matches!(export_name, "default" | "strict")
+                || ALLOWED_ASSERT_METHODS.contains(&export_name)
+        }
+        _ => false,
+    }
+}
+
 fn is_dangerous_computed_key(key: &str) -> bool {
     is_dangerous_global_chain_member(key)
         || matches!(
@@ -1168,7 +1184,7 @@ impl<'a> PolicyCtx<'a> {
                                                 }
                                                 self.imported_assertion_symbols.insert(sym);
                                             }
-                                        } else {
+                                        } else if is_allowed_trusted_assertion_export(spec, orig) {
                                             if orig == "expect" {
                                                 self.imported_expect_symbols.insert(sym);
                                                 if local == "expect" {
@@ -1176,6 +1192,9 @@ impl<'a> PolicyCtx<'a> {
                                                 }
                                             }
                                             self.imported_assertion_symbols.insert(sym);
+                                        } else {
+                                            self.rejected = true;
+                                            return;
                                         }
                                     } else if self.is_candidate
                                         && is_protected_js_binding_name(local)
@@ -1414,28 +1433,60 @@ impl<'a> PolicyCtx<'a> {
             let helper_name = self.profile.runner_helper_name();
             match &decl.id {
                 BindingPattern::BindingIdentifier(id) => {
+                    let local = id.name.as_str();
                     let sym = id.symbol_id();
-                    if spec == "vitest"
-                        && member_prop.as_deref() == Some(helper_name)
-                        && id.name.as_str() == helper_name
-                    {
-                        self.vi_symbols.insert(sym);
-                    } else {
-                        if spec == "vitest" && member_prop.is_none() {
-                            self.vitest_namespace_symbols.insert(sym);
-                        }
-                        if member_prop.as_deref() == Some("expect") {
-                            self.imported_expect_symbols.insert(sym);
-                            if id.name.as_str() == "expect" {
-                                self.trusted_expect_symbols.insert(sym);
+                    if let Some(mp) = member_prop.as_deref() {
+                        if spec == "vitest"
+                            && self
+                                .profile
+                                .allowed_runner_non_assertion_exports()
+                                .contains(&mp)
+                        {
+                            if is_protected_js_binding_name(local) {
+                                self.rejected = true;
+                                return;
                             }
-                        } else if id.name.as_str() == "expect" {
+                            if self.profile.lifecycle_hook_names().contains(&mp) {
+                                self.trusted_lifecycle_symbols.insert(sym);
+                            }
+                        } else if spec == "vitest" && mp == helper_name {
+                            if local == helper_name {
+                                self.vi_symbols.insert(sym);
+                            } else {
+                                if is_protected_js_binding_name(local) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                                self.imported_assertion_symbols.insert(sym);
+                            }
+                        } else if is_allowed_trusted_assertion_export(&spec, mp) {
+                            if mp == "expect" {
+                                self.imported_expect_symbols.insert(sym);
+                                if local == "expect" {
+                                    self.trusted_expect_symbols.insert(sym);
+                                }
+                            }
+                            self.imported_assertion_symbols.insert(sym);
+                        } else {
+                            self.rejected = true;
+                            return;
+                        }
+                    } else {
+                        if spec == "vitest" {
+                            self.vitest_namespace_symbols.insert(sym);
+                        } else if local == "expect" {
                             self.trusted_expect_symbols.insert(sym);
                         }
                         self.imported_assertion_symbols.insert(sym);
                     }
                 }
                 BindingPattern::ObjectPattern(obj) => {
+                    if let Some(mp) = member_prop.as_deref()
+                        && !matches!(mp, "default" | "strict" | "chai")
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     for prop in &obj.properties {
                         let Some(key_name) = static_property_key_name(&prop.key, self.source)
                         else {
@@ -1466,9 +1517,13 @@ impl<'a> PolicyCtx<'a> {
                                 if local == helper_name {
                                     self.vi_symbols.insert(sym);
                                 } else {
+                                    if is_protected_js_binding_name(local) {
+                                        self.rejected = true;
+                                        return;
+                                    }
                                     self.imported_assertion_symbols.insert(sym);
                                 }
-                            } else {
+                            } else if is_allowed_trusted_assertion_export(&spec, &key_name) {
                                 if key_name == "expect" {
                                     self.imported_expect_symbols.insert(sym);
                                     if local == "expect" {
@@ -1476,6 +1531,9 @@ impl<'a> PolicyCtx<'a> {
                                     }
                                 }
                                 self.imported_assertion_symbols.insert(sym);
+                            } else {
+                                self.rejected = true;
+                                return;
                             }
                         } else {
                             self.rejected = true;
@@ -4591,10 +4649,20 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
-        // 1. Candidate-only bans on `Reflect`, `stacks`, `showDiff`, `ChaiAssertionError`.
+        // 1. Candidate-only bans on `Reflect`, `Proxy` (except `typeof Proxy`), `stacks`,
+        //    `showDiff`, `ChaiAssertionError`.
         if self.is_candidate {
             if name == "Reflect" || matches!(name, "stacks" | "showDiff" | "ChaiAssertionError") {
                 return true;
+            }
+            if name == "Proxy" && self.ref_symbol(id).is_none() {
+                let p = self.nodes.parent_id(node_id);
+                if !matches!(
+                    self.nodes.kind(p),
+                    AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof
+                ) {
+                    return true;
+                }
             }
             // Reject aliasing `Error` (`const E = Error`) in candidates.
             if name == "Error"

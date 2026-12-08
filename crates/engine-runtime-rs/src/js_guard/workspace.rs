@@ -591,7 +591,11 @@ fn script_type_is_non_executable_data(lower_attrs: &str) -> bool {
     let mime = raw_type.split(';').next().unwrap_or("").trim();
     matches!(
         mime,
-        "application/ld+json" | "application/json" | "text/plain"
+        "application/ld+json"
+            | "application/json"
+            | "text/plain"
+            | "importmap"
+            | "speculationrules"
     )
 }
 
@@ -1754,8 +1758,18 @@ fn extract_tag_directive_attrs(
                 || lower_name.starts_with("v-slot:")
             {
                 blocks.push((format!("(({trimmed}) => {{}})(undefined);"), "sfc_tpl.ts"));
-            } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") || is_dom_event
-            {
+            } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") {
+                // Vue `v-on` accepts both expressions (including anonymous `function () { ... }`)
+                // and inline statements (`a = 1; b = 2`). Prefer expression context when valid so
+                // anonymous function expressions are not misparsed as nameless declarations.
+                let expr_block = format!("void (\n{trimmed}\n);");
+                let allocator = Allocator::default();
+                if parse_js_ts(&allocator, &expr_block, Some(Path::new("sfc_tpl.ts"))).is_ok() {
+                    blocks.push((expr_block, "sfc_tpl.ts"));
+                } else {
+                    blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
+                }
+            } else if is_dom_event {
                 blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
             } else if attr_name.starts_with(':')
                 || attr_name.starts_with('.')

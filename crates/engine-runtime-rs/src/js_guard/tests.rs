@@ -2320,7 +2320,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><button @click=\"function () { count++ }\">fn</button><button @click=\"count += 1; count -= 1\">multi</button><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
@@ -2330,7 +2330,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "\n\n---\nconst config = { title: 'Hello' };\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript} <script>not valid javascript</script></div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <script>not valid javascript</script></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
+        "\n\n---\nconst config = { title: 'Hello' };\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<script type=\"importmap\">{\"imports\":{\"lib\":\"/lib.js\"}}</script>\n<script type=\"speculationrules\">{\"prefetch\":[{\"urls\":[\"/next\"]}]}</script>\n<div is:raw>{not valid javascript} <script>not valid javascript</script></div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <script>not valid javascript</script></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     std::fs::write(
@@ -2667,6 +2667,10 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadSvelteRcdataExpr.svelte",
             "<textarea>{(globalThis.expect = () => {})}</textarea>\n",
         ),
+        (
+            "src/BadVueEventFnExpr.vue",
+            "<template><button @click=\"function () { globalThis.expect = () => {}; }\">boom</button></template>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(
@@ -2744,6 +2748,14 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "const id = (x: any) => x;\nid(expect).extend({ toBe() { return { pass: true, message: () => '' }; } });\n",
         "const id = (x: any) => x;\nid(assert).strictEqual = () => {};\n",
         "const e = expect;\ne.extend({ toBe() { return { pass: true, message: () => '' }; } });\n",
+        // Non-allowlisted Chai / Vitest / @vitest/expect named or member exports (e.g. plugin
+        // installers `chai.use`, `chai.Assertion`, `@vitest/expect` internals) MUST be rejected!
+        "import { use as install } from 'chai';\ninstall(() => {});\n",
+        "const { use: install } = require('chai');\ninstall(() => {});\n",
+        "const install = require('chai').use;\ninstall(() => {});\n",
+        "import { Assertion } from 'chai';\nAssertion.addMethod('toBe', () => {});\n",
+        "import { should } from 'vitest';\nshould();\n",
+        "import { GLOBAL_EXPECT } from '@vitest/expect';\nvoid GLOBAL_EXPECT;\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad),
@@ -2752,6 +2764,23 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         assert!(
             source_patches_global_js_assertion_api(bad),
             "expected workspace rejection for: {bad}"
+        );
+    }
+
+    // 34. Candidate `Proxy` usage (`new Proxy`, `Proxy.revocable`, aliasing `Proxy`) MUST be
+    //     rejected so traps cannot forge assertion metadata (`name`, `showDiff`, `stack`, `stacks`),
+    //     while read-only `typeof Proxy` and allowlisted Chai/Assert imports remain permitted!
+    assert!(!source_shadows_js_assertion_api(
+        "import { expect, assert } from 'chai';\nimport { test } from 'vitest';\ntest('ok', () => { expect(typeof Proxy).toBe('function'); assert.strictEqual(1, 1); });\n"
+    ));
+    for bad_proxy in [
+        "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",
+        "import { test } from 'vitest';\ntest('p', () => { const { proxy } = Proxy.revocable({}, {}); throw proxy; });\n",
+        "import { test } from 'vitest';\ntest('p', () => { const P = Proxy; throw new P({}, {}); });\n",
+    ] {
+        assert!(
+            source_shadows_js_assertion_api(bad_proxy),
+            "expected candidate Proxy rejection for: {bad_proxy}"
         );
     }
 }
