@@ -466,19 +466,30 @@ fn extract_tag_directive_attrs(
                 }
             }
             if lower_name == "v-for" {
-                let rhs = trimmed
-                    .split_once(" in ")
-                    .or_else(|| trimmed.split_once(" of "))
-                    .map(|(_, r)| r.trim())
+                let (lhs, rhs) = split_top_level_keyword(trimmed, "in")
+                    .or_else(|| split_top_level_keyword(trimmed, "of"))
                     .ok_or(())?;
-                blocks.push((format!("void (\n{rhs}\n);"), "sfc_tpl.ts"));
+                let lhs_trim = lhs.trim();
+                let lhs_params = lhs_trim
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(lhs_trim);
+                if !lhs_params.is_empty() {
+                    blocks.push((
+                        format!("(({lhs_params}) => {{}})(undefined);"),
+                        "sfc_tpl.ts",
+                    ));
+                }
+                blocks.push((format!("void (\n{}\n);", rhs.trim()), "sfc_tpl.ts"));
+            } else if attr_name.starts_with('#')
+                || lower_name == "v-slot"
+                || lower_name.starts_with("v-slot:")
+            {
+                blocks.push((format!("(({trimmed}) => {{}})(undefined);"), "sfc_tpl.ts"));
             } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") || is_dom_event
             {
                 blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
-            } else if attr_name.starts_with(':')
-                || attr_name.starts_with('#')
-                || lower_name.starts_with("v-")
-            {
+            } else if attr_name.starts_with(':') || lower_name.starts_with("v-") {
                 blocks.push((format!("void (\n{trimmed}\n);"), "sfc_tpl.ts"));
             }
         } else if is_dom_event {
@@ -603,7 +614,6 @@ fn push_brace_expr(
             "#if ",
             ":else if ",
             "#key ",
-            "#await ",
             "@html ",
             "@debug ",
             "@render ",
@@ -613,18 +623,51 @@ fn push_brace_expr(
                 return Ok(());
             }
         }
+        if let Some(rest) = expr.strip_prefix("#await ") {
+            if let Some((promise_expr, binding)) = split_top_level_keyword(rest, "then")
+                .or_else(|| split_top_level_keyword(rest, "catch"))
+            {
+                blocks.push((format!("void (\n{}\n);", promise_expr.trim()), "sfc_tpl.ts"));
+                let b = binding.trim();
+                if !b.is_empty() {
+                    blocks.push((format!("(({b}) => {{}})(undefined);"), "sfc_tpl.ts"));
+                }
+            } else {
+                blocks.push((format!("void (\n{rest}\n);"), "sfc_tpl.ts"));
+            }
+            return Ok(());
+        }
         if let Some(rest) = expr.strip_prefix("@const ") {
             blocks.push((format!("const {rest};"), "sfc_tpl.ts"));
             return Ok(());
         }
         if let Some(rest) = expr.strip_prefix("#each ") {
-            let (collection, tail) = rest.split_once(" as ").ok_or(())?;
-            blocks.push((format!("void (\n{}\n);", collection.trim()), "sfc_tpl.ts"));
-            if let Some(lp) = tail.rfind('(')
-                && tail.trim_end().ends_with(')')
-            {
-                let key_expr = &tail[lp + 1..tail.trim_end().len() - 1];
-                blocks.push((format!("void (\n{key_expr}\n);"), "sfc_tpl.ts"));
+            if let Some((collection, tail)) = split_top_level_keyword(rest, "as") {
+                blocks.push((format!("void (\n{}\n);", collection.trim()), "sfc_tpl.ts"));
+                let tail_trim = tail.trim();
+                let (binding_part, key_part) = if tail_trim.ends_with(')') {
+                    let open_idx = find_matching_open_paren(tail_trim)?;
+                    (
+                        tail_trim[..open_idx].trim(),
+                        Some(tail_trim[open_idx + 1..tail_trim.len() - 1].trim()),
+                    )
+                } else {
+                    (tail_trim, None)
+                };
+                if !binding_part.is_empty() {
+                    blocks.push((
+                        format!("(({binding_part}) => {{}})(undefined);"),
+                        "sfc_tpl.ts",
+                    ));
+                }
+                if let Some(key_expr) = key_part
+                    && !key_expr.is_empty()
+                {
+                    blocks.push((format!("void (\n{key_expr}\n);"), "sfc_tpl.ts"));
+                }
+            } else {
+                // Svelte 5 `{#each items}` without an `as` binding.
+                blocks.push((format!("void (\n{rest}\n);"), "sfc_tpl.ts"));
             }
             return Ok(());
         }
@@ -646,6 +689,102 @@ fn push_brace_expr(
         blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
     }
     Ok(())
+}
+
+/// Splits `input` on the first top-level occurrence (outside quotes, parens, brackets, braces)
+/// of `keyword` surrounded by ASCII whitespace.
+fn split_top_level_keyword<'a>(input: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
+    let bytes = input.as_bytes();
+    let kw = keyword.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => {
+                quote = Some(b);
+            }
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ if paren == 0
+                && bracket == 0
+                && brace == 0
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && bytes[i..].starts_with(kw)
+                && bytes
+                    .get(i + kw.len())
+                    .is_some_and(|n| n.is_ascii_whitespace()) =>
+            {
+                return Some((&input[..i], &input[i + kw.len()..]));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Given `s` ending with `')'`, returns the byte index of its matching opening `'('`,
+/// properly tracking nested parentheses and string literals.
+fn find_matching_open_paren(s: &str) -> Result<usize, ()> {
+    let bytes = s.as_bytes();
+    if !bytes.ends_with(b")") {
+        return Err(());
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut matched_open: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' => stack.push(i),
+            b')' => {
+                let open = stack.pop().ok_or(())?;
+                if i + 1 == bytes.len() {
+                    matched_open = Some(open);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if quote.is_some() || !stack.is_empty() {
+        return Err(());
+    }
+    matched_open.ok_or(())
 }
 
 fn shebang_kind(source: &str) -> Option<bool> {

@@ -2320,12 +2320,12 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<script setup lang=\"ts\">\nconst count = 1;\n</script>\n<template><button @click=\"count + 1\">{{ count }}</button></template>\n",
+        "<script setup lang=\"ts\">\nconst count = 1;\n</script>\n<template><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n<button on:click={() => (n += 1)}>{n}</button>\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
     )
     .expect("write Good.svelte");
     let mut sfc_ok_cands = HashMap::new();
