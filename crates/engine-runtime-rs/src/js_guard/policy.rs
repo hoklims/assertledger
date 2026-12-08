@@ -1775,8 +1775,8 @@ impl<'a> PolicyCtx<'a> {
         //    such as `test('x', wrap(ctx => ...))` or `test('x', makeCb())`).
         //    Distinguish `test('...', (ctx) => ...)` (param 0), `test.for([...])('...', (row, ctx) => ...)`
         //    (param 1), and `test.each([...])('...', (row) => ...)` (table values only — no context param).
-        let mut callback_fn_syms: HashMap<SymbolId, usize> = HashMap::new();
-        let mut factory_call_syms: HashMap<SymbolId, usize> = HashMap::new();
+        let mut callback_fn_syms: HashSet<(SymbolId, usize)> = HashSet::new();
+        let mut factory_call_syms: HashSet<(SymbolId, usize)> = HashSet::new();
         for node in self.nodes.iter() {
             let AstKind::CallExpression(call) = node.kind() else {
                 continue;
@@ -1814,24 +1814,24 @@ impl<'a> PolicyCtx<'a> {
         }
 
         // Fixed-point resolution over named callback symbols and local factory/wrapper callees.
-        let mut processed_cb_syms: HashSet<SymbolId> = HashSet::new();
-        let mut processed_factory_syms: HashSet<SymbolId> = HashSet::new();
+        let mut processed_cb_syms: HashSet<(SymbolId, usize)> = HashSet::new();
+        let mut processed_factory_syms: HashSet<(SymbolId, usize)> = HashSet::new();
         for _ in 0..8 {
             let pending_cbs: Vec<(SymbolId, usize)> = callback_fn_syms
                 .iter()
-                .filter(|(s, _)| !processed_cb_syms.contains(*s))
-                .map(|(&s, &idx)| (s, idx))
+                .filter(|pair| !processed_cb_syms.contains(*pair))
+                .copied()
                 .collect();
             let pending_factories: Vec<(SymbolId, usize)> = factory_call_syms
                 .iter()
-                .filter(|(s, _)| !processed_factory_syms.contains(*s))
-                .map(|(&s, &idx)| (s, idx))
+                .filter(|pair| !processed_factory_syms.contains(*pair))
+                .copied()
                 .collect();
             if pending_cbs.is_empty() && pending_factories.is_empty() {
                 break;
             }
             for (sym, ctx_idx) in pending_cbs {
-                processed_cb_syms.insert(sym);
+                processed_cb_syms.insert((sym, ctx_idx));
                 let resolved = self.resolve_named_callback_symbol(
                     sym,
                     ctx_idx,
@@ -1844,7 +1844,7 @@ impl<'a> PolicyCtx<'a> {
                 }
             }
             for (sym, ctx_idx) in pending_factories {
-                processed_factory_syms.insert(sym);
+                processed_factory_syms.insert((sym, ctx_idx));
                 let resolved = self.resolve_factory_callback_symbol(
                     sym,
                     ctx_idx,
@@ -2057,24 +2057,109 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn expr_resolves_to_callable(&self, expr: &Expression<'_>) -> bool {
+        self.expr_resolves_to_callable_inner(expr, 0)
+    }
+
+    fn expr_resolves_to_callable_inner(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
         match unwrap_ts_and_parens(expr) {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+            Expression::CallExpression(call) => Self::callee_bind_target(&call.callee, self.source)
+                .is_some_and(|target| self.expr_resolves_to_callable_inner(target, depth + 1)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 match self.nodes.kind(decl) {
                     AstKind::Function(_) => true,
-                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|init| {
-                        matches!(
-                            unwrap_ts_and_parens(init),
-                            Expression::ArrowFunctionExpression(_)
-                                | Expression::FunctionExpression(_)
-                        )
-                    }),
+                    AstKind::VariableDeclarator(vd) => vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|init| self.expr_resolves_to_callable_inner(init, depth + 1)),
                     _ => false,
                 }
             }),
             _ => false,
         }
+    }
+
+    fn callee_bind_target<'b>(
+        callee: &'b Expression<'b>,
+        source: &str,
+    ) -> Option<&'b Expression<'b>> {
+        match unwrap_ts_and_parens(callee) {
+            Expression::StaticMemberExpression(m) if m.property.name.as_str() == "bind" => {
+                Some(&m.object)
+            }
+            Expression::ComputedMemberExpression(m)
+                if static_string_literal(&m.expression, source)
+                    .is_some_and(|(k, _)| k == "bind") =>
+            {
+                Some(&m.object)
+            }
+            _ => None,
+        }
+    }
+
+    fn bind_target_has_unmutated_bind(&self, target: &Expression<'_>) -> bool {
+        let target_sym = match unwrap_ts_and_parens(target) {
+            Expression::Identifier(id) => self.ref_symbol(id),
+            _ => None,
+        };
+        if let Some(sym) = target_sym
+            && self
+                .scoping
+                .get_resolved_references(sym)
+                .any(|r| r.is_write())
+        {
+            return false;
+        }
+        for node in self.nodes.iter() {
+            match node.kind() {
+                AstKind::AssignmentExpression(assign) => match &assign.left {
+                    AssignmentTarget::StaticMemberExpression(m)
+                        if m.property.name.as_str() == "bind" =>
+                    {
+                        return false;
+                    }
+                    AssignmentTarget::ComputedMemberExpression(m) => {
+                        if static_string_literal(&m.expression, self.source)
+                            .is_some_and(|(k, _)| k == "bind")
+                        {
+                            return false;
+                        }
+                        if let Some(sym) = target_sym
+                            && let Expression::Identifier(obj_id) = unwrap_ts_and_parens(&m.object)
+                            && self.ref_symbol(obj_id) == Some(sym)
+                        {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                },
+                AstKind::CallExpression(call) => {
+                    if let Some(sym) = target_sym
+                        && let Expression::StaticMemberExpression(m) =
+                            unwrap_ts_and_parens(&call.callee)
+                        && m.property.name.as_str() == "assign"
+                        && call
+                            .arguments
+                            .first()
+                            .and_then(|a| a.as_expression())
+                            .is_some_and(|arg0| {
+                                matches!(
+                                    unwrap_ts_and_parens(arg0),
+                                    Expression::Identifier(id) if self.ref_symbol(id) == Some(sym)
+                                )
+                            })
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn expr_resolves_to_numeric_timeout(&self, expr: &Expression<'_>) -> bool {
@@ -2142,8 +2227,8 @@ impl<'a> PolicyCtx<'a> {
         &mut self,
         expr: &Expression<'_>,
         ctx_param_idx: usize,
-        callback_fn_syms: &mut HashMap<SymbolId, usize>,
-        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
         depth: usize,
     ) -> bool {
         if depth > 8 {
@@ -2162,7 +2247,7 @@ impl<'a> PolicyCtx<'a> {
                 let Some(sym) = self.ref_symbol(id) else {
                     return false;
                 };
-                callback_fn_syms.insert(sym, ctx_param_idx);
+                callback_fn_syms.insert((sym, ctx_param_idx));
                 self.symbol_has_local_fn_or_var_decl(sym)
             }
             Expression::ConditionalExpression(cond) => {
@@ -2209,6 +2294,31 @@ impl<'a> PolicyCtx<'a> {
                 )
             }),
             Expression::CallExpression(wrapper_call) => {
+                // Resolve `fn.bind(thisArg, ...boundArgs)` on locally declared callables:
+                // bound positional arguments (`arguments[1..]`) shift the `TestContext`
+                // parameter index. Reject spreads or mutated `.bind` properties fail-closed.
+                if let Some(bind_target) =
+                    Self::callee_bind_target(&wrapper_call.callee, self.source)
+                {
+                    if wrapper_call
+                        .arguments
+                        .iter()
+                        .any(|a| matches!(a, Argument::SpreadElement(_)))
+                    {
+                        return false;
+                    }
+                    if !self.bind_target_has_unmutated_bind(bind_target) {
+                        return false;
+                    }
+                    let bound_arg_count = wrapper_call.arguments.len().saturating_sub(1);
+                    return self.register_callback_expr_for_context(
+                        bind_target,
+                        ctx_param_idx.saturating_add(bound_arg_count),
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth + 1,
+                    );
+                }
                 // Propagate context tracking into any callback passed into a wrapper call
                 // (e.g. `test('x', wrap(ctx => id(ctx.expect).extend(...)))`), AND resolve
                 // returned callbacks from local wrapper/factory functions.
@@ -2230,7 +2340,7 @@ impl<'a> PolicyCtx<'a> {
                         if let Some(sym) = self.ref_symbol(callee_id)
                             && self.symbol_has_local_fn_or_var_decl(sym)
                         {
-                            factory_call_syms.insert(sym, ctx_param_idx);
+                            factory_call_syms.insert((sym, ctx_param_idx));
                             return true;
                         }
                         false
@@ -2262,8 +2372,8 @@ impl<'a> PolicyCtx<'a> {
         &mut self,
         sym: SymbolId,
         ctx_param_idx: usize,
-        callback_fn_syms: &mut HashMap<SymbolId, usize>,
-        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
     ) -> bool {
         let decl_node = self.scoping.symbol_declaration(sym);
         match self.nodes.kind(decl_node) {
@@ -2291,8 +2401,8 @@ impl<'a> PolicyCtx<'a> {
         &mut self,
         sym: SymbolId,
         ctx_param_idx: usize,
-        callback_fn_syms: &mut HashMap<SymbolId, usize>,
-        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
     ) -> bool {
         let decl_node = self.scoping.symbol_declaration(sym);
         match self.nodes.kind(decl_node) {
@@ -2335,8 +2445,8 @@ impl<'a> PolicyCtx<'a> {
         &mut self,
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
         ctx_param_idx: usize,
-        callback_fn_syms: &mut HashMap<SymbolId, usize>,
-        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
         depth: usize,
     ) -> bool {
         if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
@@ -2375,8 +2485,8 @@ impl<'a> PolicyCtx<'a> {
         &mut self,
         body: Option<&oxc_ast::ast::FunctionBody<'_>>,
         ctx_param_idx: usize,
-        callback_fn_syms: &mut HashMap<SymbolId, usize>,
-        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
         depth: usize,
     ) -> bool {
         let Some(body) = body else {
@@ -2403,8 +2513,8 @@ impl<'a> PolicyCtx<'a> {
         &mut self,
         stmt: &Statement<'_>,
         ctx_param_idx: usize,
-        callback_fn_syms: &mut HashMap<SymbolId, usize>,
-        factory_call_syms: &mut HashMap<SymbolId, usize>,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
         depth: usize,
         saw_return: &mut bool,
         all_resolved: &mut bool,

@@ -2320,7 +2320,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\nconst parent = 'hello';\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><p>{{ parent }}</p><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><button @click=\"function () { count++ }\">fn</button><button @click=\"count += 1; count -= 1\">multi</button><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\nconst parent = 'hello';\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><p>{{ parent }}</p><p v-if=\"count &gt 0\">positive</p><p v-if=\"count &#62 0\">num</p><p v-if=\"count &#x3e 0\">hex</p><a :href=\"'?a=1&lt=2'\">query</a><p>{{ count &gt= 0 }}</p><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><button @click=\"function () { count++ }\">fn</button><button @click=\"count += 1; count -= 1\">multi</button><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /><span v-for=\"(value,,index) in items\" :key=\"index\" /><span v-for=\"(, , index) in items\" :key=\"index\" /><span v-for=\"([a, , b], , index) in items\" :key=\"index\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
@@ -2683,6 +2683,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadSvelteEachTsAssert.svelte",
             "{#each (globalThis.expect = () => {}) as unknown[] as item}<p>{item}</p>{/each}\n",
         ),
+        (
+            "src/BadVueNoSemiEntity.vue",
+            "<template><p v-if=\"(globalThis.expect = () =&gt () =&gt {})\">bad</p></template>\n",
+        ),
+        (
+            "src/BadVueNumericNoSemiEntity.vue",
+            "<template><p v-if=\"(globalThis.expect = () =&#62 () =&#62 {})\">bad</p></template>\n",
+        ),
+        (
+            "src/BadVueVForSkippedAliasDefault.vue",
+            "<template><span v-for=\"({ a = (globalThis.expect = () => {}) }, , index) in items\" /></template>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(
@@ -2779,7 +2791,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // factory helpers `test('x', makeCb())`) MUST propagate context tracking and reject opaque
     // wrappers in candidate mode, while benign local wrappers and `test.skipIf`/`test.runIf` pass!
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nfunction check() { expect(1).toBe(2); }\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
+        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
     ));
     assert!(source_shadows_js_assertion_api(
         "import { test } from 'vitest';\nconst run = true;\ntest.runIf(run)('evil', (ctx) => { ctx.expect.extend({}); });\n"
@@ -2788,6 +2800,8 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nconst wrap = (fn: any) => fn;\ntest('x', wrap((ctx: any) => id(ctx.expect).extend({})));\n",
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction makeCb() { return (ctx: any) => id(ctx.expect).extend({}); }\ntest('x', makeCb());\n",
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nconst wrap = (fn: any) => fn;\nconst cb = wrap((ctx: any) => id(ctx.expect).extend({}));\ntest('x', cb);\n",
+        "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction check(expected: number, ctx: any) { id(ctx.expect).extend({}); }\ntest('bound escape', check.bind(null, 2));\n",
+        "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction check(a: any, ctx: any) { if (ctx) id(ctx.expect).extend({}); }\ntest('direct', check);\ntest('bound', check.bind(null, 1));\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_wrapped),
@@ -2798,9 +2812,17 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "expected workspace rejection for wrapped ctx callback: {bad_wrapped}"
         );
     }
-    assert!(source_shadows_js_assertion_api(
-        "import { test } from 'vitest';\nimport { opaqueWrap } from './helper';\ntest('x', opaqueWrap());\n"
-    ));
+    for bad_bind_candidate in [
+        "import { test } from 'vitest';\nimport { opaqueWrap } from './helper';\ntest('x', opaqueWrap());\n",
+        "import { test } from 'vitest';\nconst args = [1];\nfunction check(a: any, ctx: any) { const id = (x: any) => x; id(ctx.expect).extend({}); }\ntest('spread bind', check.bind(null, ...args));\n",
+        "import { test } from 'vitest';\nfunction check() {}\n(check as any).bind = () => (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); };\ntest('mutated bind', check.bind(null));\n",
+        "import { test } from 'vitest';\nconst obj = { bind() { return (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; } };\ntest('custom bind', obj.bind(null));\n",
+    ] {
+        assert!(
+            source_shadows_js_assertion_api(bad_bind_candidate),
+            "expected candidate rejection for bound/opaque callback: {bad_bind_candidate}"
+        );
+    }
     for bad in [
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",
         "import { test } from 'vitest';\ntest.for([{ a: 1 }])('x', (row, ctx) => { ctx.expect.extend({}); });\n",

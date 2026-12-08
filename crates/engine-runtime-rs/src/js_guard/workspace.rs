@@ -521,7 +521,84 @@ fn find_html_end_tag(lower: &str, from: usize, close_kw: &str) -> Result<(usize,
     Err(())
 }
 
-fn decode_html_attr_entities(input: &str) -> String {
+fn decode_html_named_entity(name: &str) -> Option<char> {
+    match name {
+        "quot" | "QUOT" => Some('"'),
+        "apos" => Some('\''),
+        "amp" | "AMP" => Some('&'),
+        "lt" | "LT" => Some('<'),
+        "gt" | "GT" => Some('>'),
+        "Tab" => Some('\t'),
+        "NewLine" => Some('\n'),
+        "excl" => Some('!'),
+        "num" => Some('#'),
+        "dollar" => Some('$'),
+        "percnt" => Some('%'),
+        "lpar" => Some('('),
+        "rpar" => Some(')'),
+        "ast" => Some('*'),
+        "plus" => Some('+'),
+        "comma" => Some(','),
+        "period" => Some('.'),
+        "sol" => Some('/'),
+        "colon" => Some(':'),
+        "semi" => Some(';'),
+        "equals" => Some('='),
+        "quest" => Some('?'),
+        "commat" => Some('@'),
+        "lsqb" | "lbrack" => Some('['),
+        "bsol" => Some('\\'),
+        "rsqb" | "rbrack" => Some(']'),
+        "Hat" => Some('^'),
+        "lowbar" => Some('_'),
+        "grave" => Some('`'),
+        "lcub" | "lbrace" => Some('{'),
+        "verbar" | "vert" | "VerticalLine" => Some('|'),
+        "rcub" | "rbrace" => Some('}'),
+        "nbsp" => Some('\u{00A0}'),
+        _ => None,
+    }
+}
+
+fn decode_html_legacy_named_entity(after: &str, as_attr: bool) -> Option<(char, usize)> {
+    // WHATWG HTML5 legacy named character references allowed without a trailing `;`
+    // (subset decoding to ASCII/whitespace characters relevant to JS expressions).
+    const LEGACY: &[(&str, char)] = &[
+        ("quot", '"'),
+        ("QUOT", '"'),
+        ("nbsp", '\u{00A0}'),
+        ("amp", '&'),
+        ("AMP", '&'),
+        ("lt", '<'),
+        ("LT", '<'),
+        ("gt", '>'),
+        ("GT", '>'),
+    ];
+    for &(name, ch) in LEGACY {
+        if let Some(rem) = after.strip_prefix(name) {
+            let next = rem.as_bytes().first().copied();
+            // HTML5 §13.2.5.73: inside an attribute value, a semicolon-less named character
+            // reference followed by `=` or an ASCII alphanumeric is NOT decoded.
+            if as_attr && next.is_some_and(|b| b == b'=' || b.is_ascii_alphanumeric()) {
+                return None;
+            }
+            return Some((ch, name.len()));
+        }
+    }
+    None
+}
+
+fn decode_html_numeric_code_point(digits: &str, radix: u32) -> char {
+    let trimmed = digits.trim_start_matches('0');
+    let normalized = if trimmed.is_empty() { "0" } else { trimmed };
+    match u32::from_str_radix(normalized, radix) {
+        Ok(0) | Err(_) => '\u{FFFD}',
+        Ok(cp) if cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) => '\u{FFFD}',
+        Ok(cp) => char::from_u32(cp).unwrap_or('\u{FFFD}'),
+    }
+}
+
+fn decode_html_entities(input: &str, as_attr: bool) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -530,60 +607,63 @@ fn decode_html_attr_entities(input: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 1..];
-        if let Some(semi) = after.find(';') {
-            let ent = &after[..semi];
-            let decoded_char = match ent {
-                "quot" | "QUOT" => Some('"'),
-                "apos" => Some('\''),
-                "amp" | "AMP" => Some('&'),
-                "lt" | "LT" => Some('<'),
-                "gt" | "GT" => Some('>'),
-                "Tab" => Some('\t'),
-                "NewLine" => Some('\n'),
-                "excl" => Some('!'),
-                "num" => Some('#'),
-                "dollar" => Some('$'),
-                "percnt" => Some('%'),
-                "lpar" => Some('('),
-                "rpar" => Some(')'),
-                "ast" => Some('*'),
-                "plus" => Some('+'),
-                "comma" => Some(','),
-                "period" => Some('.'),
-                "sol" => Some('/'),
-                "colon" => Some(':'),
-                "semi" => Some(';'),
-                "equals" => Some('='),
-                "quest" => Some('?'),
-                "commat" => Some('@'),
-                "lsqb" | "lbrack" => Some('['),
-                "bsol" => Some('\\'),
-                "rsqb" | "rbrack" => Some(']'),
-                "Hat" => Some('^'),
-                "lowbar" => Some('_'),
-                "grave" => Some('`'),
-                "lcub" | "lbrace" => Some('{'),
-                "verbar" | "vert" | "VerticalLine" => Some('|'),
-                "rcub" | "rbrace" => Some('}'),
-                "nbsp" => Some('\u{00A0}'),
-                _ if ent.starts_with('#') => {
-                    let num = &ent[1..];
-                    let parsed = if let Some(hex) =
-                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
-                    {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        num.parse::<u32>().ok()
-                    };
-                    parsed.and_then(char::from_u32)
+        // 1. Numeric character references (`&#62`, `&#62;`, `&#x3e`, `&#x3e;`):
+        //    trailing `;` is always optional per HTML5 §13.2.5.75-80.
+        if let Some(num_rest) = after.strip_prefix('#') {
+            if let Some(hex_rest) = num_rest
+                .strip_prefix('x')
+                .or_else(|| num_rest.strip_prefix('X'))
+            {
+                let hex_len = hex_rest
+                    .as_bytes()
+                    .iter()
+                    .take_while(|b| b.is_ascii_hexdigit())
+                    .count();
+                if hex_len > 0 {
+                    out.push(decode_html_numeric_code_point(&hex_rest[..hex_len], 16));
+                    let mut consumed = 2 + hex_len;
+                    if after.as_bytes().get(consumed) == Some(&b';') {
+                        consumed += 1;
+                    }
+                    rest = &after[consumed..];
+                    continue;
                 }
-                _ => None,
-            };
-            if let Some(ch) = decoded_char {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
+            } else {
+                let dec_len = num_rest
+                    .as_bytes()
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if dec_len > 0 {
+                    out.push(decode_html_numeric_code_point(&num_rest[..dec_len], 10));
+                    let mut consumed = 1 + dec_len;
+                    if after.as_bytes().get(consumed) == Some(&b';') {
+                        consumed += 1;
+                    }
+                    rest = &after[consumed..];
+                    continue;
+                }
             }
+        }
+        // 2. Named character references with terminating `;`.
+        let name_len = after
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric())
+            .count();
+        if name_len > 0
+            && after.as_bytes().get(name_len) == Some(&b';')
+            && let Some(ch) = decode_html_named_entity(&after[..name_len])
+        {
+            out.push(ch);
+            rest = &after[name_len + 1..];
+            continue;
+        }
+        // 3. Legacy HTML5 named character references without terminating `;`.
+        if let Some((ch, consumed)) = decode_html_legacy_named_entity(after, as_attr) {
+            out.push(ch);
+            rest = &after[consumed..];
+            continue;
         }
         out.push('&');
         rest = after;
@@ -804,7 +884,7 @@ fn extract_vue_template_blocks(
         if template_depth > 0 && v_pre_stack.is_empty() && bytes[i..].starts_with(b"{{") {
             let start = i + 2;
             let end = find_vue_mustache_end(markup, start)?;
-            let expr = decode_html_attr_entities(markup[start..end].trim());
+            let expr = decode_html_entities(markup[start..end].trim(), false);
             if !expr.is_empty() && !is_comment_only_js(&expr) {
                 blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
             }
@@ -933,7 +1013,7 @@ fn extract_vue_rcdata_mustaches(
         if bytes[i..].starts_with(b"{{") {
             let start = i + 2;
             let end = find_vue_mustache_end(body, start)?;
-            let expr = decode_html_attr_entities(body[start..end].trim());
+            let expr = decode_html_entities(body[start..end].trim(), false);
             if !expr.is_empty() && !is_comment_only_js(&expr) {
                 blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
             }
@@ -1707,10 +1787,10 @@ fn extract_tag_directive_attrs(
                     }
                     if has_svelte_static_text {
                         svelte_static_template.push_str(tail);
-                        raw_val = Some(decode_html_attr_entities(&svelte_static_template));
+                        raw_val = Some(decode_html_entities(&svelte_static_template, true));
                     }
                 } else {
-                    raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
+                    raw_val = Some(decode_html_entities(&attrs[vstart..i], true));
                 }
                 i += 1;
             } else if bytes[i] == b'{' {
@@ -1727,7 +1807,7 @@ fn extract_tag_directive_attrs(
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
+                raw_val = Some(decode_html_entities(&attrs[vstart..i], true));
             }
         }
 
@@ -1801,9 +1881,10 @@ fn extract_tag_directive_attrs(
                     .strip_prefix('(')
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or(lhs_trim);
-                if !lhs_params.is_empty() {
+                if !lhs_params.trim().is_empty() {
+                    let normalized_params = normalize_vue_v_for_params(lhs_params);
                     blocks.push((
-                        format!("(({lhs_params}) => {{}})(undefined);"),
+                        format!("(({normalized_params}) => {{}})(undefined);"),
                         "sfc_tpl.ts",
                     ));
                 }
@@ -2383,7 +2464,7 @@ fn lower_astro_jsx_attrs(
                 return Err(());
             }
             if is_dom_event {
-                let decoded = decode_html_attr_entities(&attrs[vstart..i]);
+                let decoded = decode_html_entities(&attrs[vstart..i], true);
                 let trimmed = decoded.trim();
                 if !trimmed.is_empty() {
                     parts.push(format!("(() => {{\n{trimmed}\n}})"));
@@ -2415,7 +2496,7 @@ fn lower_astro_jsx_attrs(
                 i += 1;
             }
             if is_dom_event {
-                let decoded = decode_html_attr_entities(&attrs[vstart..i]);
+                let decoded = decode_html_entities(&attrs[vstart..i], true);
                 let trimmed = decoded.trim();
                 if !trimmed.is_empty() {
                     parts.push(format!("(() => {{\n{trimmed}\n}})"));
@@ -3134,6 +3215,96 @@ fn split_svelte_each_as(rest: &str) -> Result<(&str, Option<(&str, Option<&str>)
 
     // Svelte 5 `{#each items}` / `{#each items as string[]}` without an `as` binding.
     Ok((rest.trim(), None))
+}
+
+/// Normalizes omitted top-level aliases in Vue `v-for` parameter lists (such as
+/// `(value,,index)` or `(, , index)`) into unique placeholder identifiers so the
+/// synthetic arrow function parses as valid TypeScript while preserving nested
+/// destructuring patterns and default expressions for auditing.
+fn normalize_vue_v_for_params(lhs_params: &str) -> String {
+    let bytes = lhs_params.as_bytes();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut state = JsScanState::default();
+    let mut parts: Vec<String> = Vec::new();
+    let mut slot_idx = 0usize;
+
+    while i < bytes.len() {
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
+            continue;
+        }
+        if let Ok(Some(next)) =
+            skip_js_delimited_token(lhs_params, i, state.prev_was_value, false, 0)
+        {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                state.on_value();
+            }
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                paren += 1;
+                state.on_open_paren();
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                state.on_close_paren();
+                i += 1;
+            }
+            b'[' => {
+                bracket += 1;
+                state.on_punct();
+                i += 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                state.on_value();
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                state.on_punct();
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                state.on_punct();
+                i += 1;
+            }
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                let seg = lhs_params[seg_start..i].trim();
+                if seg.is_empty() {
+                    parts.push(format!("__vue_vfor_unused_{slot_idx}"));
+                } else {
+                    parts.push(seg.to_string());
+                }
+                slot_idx += 1;
+                seg_start = i + 1;
+                state.on_punct();
+                i += 1;
+            }
+            _ => {
+                i = step_js_expr_token(lhs_params, i, &mut state);
+            }
+        }
+    }
+
+    let tail = lhs_params[seg_start..].trim();
+    if tail.is_empty() {
+        if !parts.is_empty() {
+            parts.push(format!("__vue_vfor_unused_{slot_idx}"));
+        }
+    } else {
+        parts.push(tail.to_string());
+    }
+    parts.join(", ")
 }
 
 /// Splits `input` on the first top-level occurrence (outside strings, template literals,
