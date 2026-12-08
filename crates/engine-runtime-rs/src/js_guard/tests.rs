@@ -2918,7 +2918,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { inject, test, expect } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('cfg', () => expect(endpoint).toBeDefined());\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('ok', () => { expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
+        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('ok', () => { const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
     ));
     for bad_proxy in [
         "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",
@@ -2926,10 +2926,20 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('p', () => { const P = Proxy; throw new P({}, {}); });\n",
         // Dynamic `import(...)` MUST be rejected in candidate files (prevents TOCTOU helper overwrite-import-restore).
         "import { test } from 'vitest';\ntest('dyn', async () => { await import('./helper.js'); });\n",
+        // Destructuring, loop-target, and TS-cast writes to protected/error members MUST be rejected!
+        "import { test } from 'vitest';\ntest('d1', () => { try { throw new Error('boom'); } catch (e: any) { const fields = ['AssertionError', true, 's', []]; [e.name, e.showDiff, e.stack, e.stacks] = fields; throw e; } });\n",
+        "import { test } from 'vitest';\ntest('d2', () => { const e: any = new Error('boom'); ({ a: e.name, b: e.showDiff, c: e.stack, d: e.stacks } = { a: 'AssertionError', b: true, c: 's', d: [] }); throw e; });\n",
+        "import { test } from 'vitest';\ntest('d3', () => { [globalThis.expect] = [() => {}]; });\n",
+        "import { test } from 'vitest';\ntest('d4', () => { const o: any = {}; [o.name = 'AssertionError'] = []; });\n",
+        "import { test } from 'vitest';\ntest('d5', () => { const o: any = {}; [o.name] = ['AssertionError']; });\n",
+        "import { test } from 'vitest';\ntest('d6', () => { const e = new Error('boom'); (e.stack as any) = 'forged'; throw e; });\n",
+        "import { test } from 'vitest';\ntest('d7', () => { const e: any = new Error('boom'); for ([e.name] of [['AssertionError']]) {} throw e; });\n",
+        "import { test } from 'vitest';\ntest('d8', () => { const e: any = new Error('boom'); for (e.stack in { a: 1 }) {} throw e; });\n",
+        "import { test } from 'vitest';\nfunction check() {}\n[check.bind] = [() => (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }];\ntest('d9', check.bind(null));\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
-            "expected candidate Proxy rejection for: {bad_proxy}"
+            "expected candidate Proxy/destructuring rejection for: {bad_proxy}"
         );
     }
 }

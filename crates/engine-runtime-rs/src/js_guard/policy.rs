@@ -2115,27 +2115,25 @@ impl<'a> PolicyCtx<'a> {
         }
         for node in self.nodes.iter() {
             match node.kind() {
-                AstKind::AssignmentExpression(assign) => match &assign.left {
-                    AssignmentTarget::StaticMemberExpression(m)
-                        if m.property.name.as_str() == "bind" =>
+                AstKind::AssignmentExpression(assign) => {
+                    if self.assignment_target_mutates_bind(&assign.left, target_sym) {
+                        return false;
+                    }
+                }
+                AstKind::ForInStatement(fi) => {
+                    if let Some(at) = fi.left.as_assignment_target()
+                        && self.assignment_target_mutates_bind(at, target_sym)
                     {
                         return false;
                     }
-                    AssignmentTarget::ComputedMemberExpression(m) => {
-                        if static_string_literal(&m.expression, self.source)
-                            .is_some_and(|(k, _)| k == "bind")
-                        {
-                            return false;
-                        }
-                        if let Some(sym) = target_sym
-                            && let Expression::Identifier(obj_id) = unwrap_ts_and_parens(&m.object)
-                            && self.ref_symbol(obj_id) == Some(sym)
-                        {
-                            return false;
-                        }
+                }
+                AstKind::ForOfStatement(fo) => {
+                    if let Some(at) = fo.left.as_assignment_target()
+                        && self.assignment_target_mutates_bind(at, target_sym)
+                    {
+                        return false;
                     }
-                    _ => {}
-                },
+                }
                 AstKind::CallExpression(call) => {
                     if let Some(sym) = target_sym
                         && let Expression::StaticMemberExpression(m) =
@@ -2159,6 +2157,101 @@ impl<'a> PolicyCtx<'a> {
             }
         }
         true
+    }
+
+    fn expr_target_mutates_bind(
+        &self,
+        expr: &Expression<'_>,
+        target_sym: Option<SymbolId>,
+    ) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::StaticMemberExpression(m) => m.property.name.as_str() == "bind",
+            Expression::ComputedMemberExpression(m) => {
+                if static_string_literal(&m.expression, self.source)
+                    .is_some_and(|(k, _)| k == "bind")
+                {
+                    return true;
+                }
+                if let Some(sym) = target_sym
+                    && let Expression::Identifier(obj_id) = unwrap_ts_and_parens(&m.object)
+                    && self.ref_symbol(obj_id) == Some(sym)
+                {
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn assignment_target_mutates_bind(
+        &self,
+        target: &AssignmentTarget<'_>,
+        target_sym: Option<SymbolId>,
+    ) -> bool {
+        match target {
+            AssignmentTarget::StaticMemberExpression(m) => m.property.name.as_str() == "bind",
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                if static_string_literal(&m.expression, self.source)
+                    .is_some_and(|(k, _)| k == "bind")
+                {
+                    return true;
+                }
+                if let Some(sym) = target_sym
+                    && let Expression::Identifier(obj_id) = unwrap_ts_and_parens(&m.object)
+                    && self.ref_symbol(obj_id) == Some(sym)
+                {
+                    return true;
+                }
+                false
+            }
+            AssignmentTarget::TSAsExpression(ts) => {
+                self.expr_target_mutates_bind(&ts.expression, target_sym)
+            }
+            AssignmentTarget::TSSatisfiesExpression(ts) => {
+                self.expr_target_mutates_bind(&ts.expression, target_sym)
+            }
+            AssignmentTarget::TSNonNullExpression(ts) => {
+                self.expr_target_mutates_bind(&ts.expression, target_sym)
+            }
+            AssignmentTarget::TSTypeAssertion(ts) => {
+                self.expr_target_mutates_bind(&ts.expression, target_sym)
+            }
+            AssignmentTarget::ArrayAssignmentTarget(arr) => {
+                arr.elements.iter().flatten().any(|el| {
+                    let inner = match el {
+                        oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                            d,
+                        ) => Some(&d.binding),
+                        other => other.as_assignment_target(),
+                    };
+                    inner.is_some_and(|at| self.assignment_target_mutates_bind(at, target_sym))
+                }) || arr
+                    .rest
+                    .as_ref()
+                    .is_some_and(|r| self.assignment_target_mutates_bind(&r.target, target_sym))
+            }
+            AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                obj.properties.iter().any(|prop| match prop {
+                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                        let inner = match &p.binding {
+                            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                                d,
+                            ) => Some(&d.binding),
+                            other => other.as_assignment_target(),
+                        };
+                        inner.is_some_and(|at| self.assignment_target_mutates_bind(at, target_sym))
+                    }
+                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
+                        _,
+                    ) => false,
+                }) || obj
+                    .rest
+                    .as_ref()
+                    .is_some_and(|r| self.assignment_target_mutates_bind(&r.target, target_sym))
+            }
+            _ => false,
+        }
     }
 
     fn expr_resolves_to_numeric_timeout(&self, expr: &Expression<'_>) -> bool {
@@ -4266,6 +4359,29 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                 }
+                AstKind::ForInStatement(fi) => {
+                    if let Some(at) = fi.left.as_assignment_target()
+                        && self.assignment_target_is_forbidden(at, false)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ForOfStatement(fo) => {
+                    if let Some(at) = fo.left.as_assignment_target() {
+                        let rhs_forged = self.expr_contains_forged_assertion_str(&fo.right, 0);
+                        if self.assignment_target_is_forbidden(at, rhs_forged) {
+                            self.rejected = true;
+                            return;
+                        }
+                    }
+                }
+                AstKind::UpdateExpression(up) => {
+                    if self.simple_assignment_target_is_forbidden(&up.argument, false) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
                 AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
                     if self.delete_is_forbidden(&u.argument) {
                         self.rejected = true;
@@ -4538,87 +4654,237 @@ impl<'a> PolicyCtx<'a> {
         })
     }
 
+    fn expr_contains_forged_assertion_str(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        if matches!(
+            static_string_literal(expr, self.source),
+            Some((ref s, _)) if matches!(s.as_str(), "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION")
+        ) {
+            return true;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrayExpression(arr) => arr.elements.iter().any(|el| {
+                el.as_expression()
+                    .is_some_and(|e| self.expr_contains_forged_assertion_str(e, depth + 1))
+            }),
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                    self.expr_contains_forged_assertion_str(&op.value, depth + 1)
+                }
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                    self.expr_contains_forged_assertion_str(&sp.argument, depth + 1)
+                }
+            }),
+            Expression::ConditionalExpression(cond) => {
+                self.expr_contains_forged_assertion_str(&cond.consequent, depth + 1)
+                    || self.expr_contains_forged_assertion_str(&cond.alternate, depth + 1)
+            }
+            Expression::LogicalExpression(log) => {
+                self.expr_contains_forged_assertion_str(&log.left, depth + 1)
+                    || self.expr_contains_forged_assertion_str(&log.right, depth + 1)
+            }
+            Expression::SequenceExpression(seq) => seq
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_contains_forged_assertion_str(last, depth + 1)),
+            _ => false,
+        }
+    }
+
+    fn static_member_write_is_forbidden(
+        &self,
+        m: &oxc_ast::ast::StaticMemberExpression<'_>,
+        rhs_is_forged_assertion_str: bool,
+    ) -> bool {
+        let prop = m.property.name.as_str();
+        if rhs_is_forged_assertion_str
+            || matches!(
+                prop,
+                "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+            )
+        {
+            return true;
+        }
+        self.member_chain_writes_protected_or_prototype(&m.object, Some(prop))
+    }
+
+    fn computed_member_write_is_forbidden(
+        &self,
+        m: &oxc_ast::ast::ComputedMemberExpression<'_>,
+        rhs_is_forged_assertion_str: bool,
+    ) -> bool {
+        if rhs_is_forged_assertion_str {
+            return true;
+        }
+        if let Some((k, _)) = static_string_literal(&m.expression, self.source)
+            && matches!(
+                k.as_str(),
+                "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+            )
+        {
+            return true;
+        }
+        self.member_chain_writes_protected_or_prototype(&m.object, None)
+    }
+
+    fn ident_write_is_forbidden(&self, id: &oxc_ast::ast::IdentifierReference<'_>) -> bool {
+        let name = id.name.as_str();
+        if self.is_candidate && is_protected_js_binding_name(name) {
+            return true;
+        }
+        if is_reserved_js_assertion_name(name) && self.ref_symbol(id).is_none() {
+            return true;
+        }
+        if let Some(sym) = self.ref_symbol(id)
+            && (self.imported_assertion_symbols.contains(&sym) || self.vi_symbols.contains(&sym))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn expr_write_target_is_forbidden(
+        &self,
+        expr: &Expression<'_>,
+        rhs_is_forged_assertion_str: bool,
+    ) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::StaticMemberExpression(m) => {
+                self.static_member_write_is_forbidden(m, rhs_is_forged_assertion_str)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.computed_member_write_is_forbidden(m, rhs_is_forged_assertion_str)
+            }
+            Expression::Identifier(id) => self.ident_write_is_forbidden(id),
+            _ => false,
+        }
+    }
+
+    fn simple_assignment_target_is_forbidden(
+        &self,
+        target: &oxc_ast::ast::SimpleAssignmentTarget<'_>,
+        rhs_is_forged_assertion_str: bool,
+    ) -> bool {
+        match target {
+            oxc_ast::ast::SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                self.static_member_write_is_forbidden(m, rhs_is_forged_assertion_str)
+            }
+            oxc_ast::ast::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                self.computed_member_write_is_forbidden(m, rhs_is_forged_assertion_str)
+            }
+            oxc_ast::ast::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => {
+                self.ident_write_is_forbidden(id)
+            }
+            oxc_ast::ast::SimpleAssignmentTarget::TSAsExpression(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            oxc_ast::ast::SimpleAssignmentTarget::TSSatisfiesExpression(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            oxc_ast::ast::SimpleAssignmentTarget::TSNonNullExpression(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            oxc_ast::ast::SimpleAssignmentTarget::TSTypeAssertion(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            _ => false,
+        }
+    }
+
+    fn maybe_default_assignment_target_is_forbidden(
+        &self,
+        target: &oxc_ast::ast::AssignmentTargetMaybeDefault<'_>,
+        rhs_is_forged_assertion_str: bool,
+    ) -> bool {
+        match target {
+            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                let init_forged = self.expr_contains_forged_assertion_str(&d.init, 0);
+                self.assignment_target_is_forbidden(
+                    &d.binding,
+                    rhs_is_forged_assertion_str || init_forged,
+                )
+            }
+            other => other.as_assignment_target().is_some_and(|at| {
+                self.assignment_target_is_forbidden(at, rhs_is_forged_assertion_str)
+            }),
+        }
+    }
+
+    fn assignment_target_is_forbidden(
+        &self,
+        left: &AssignmentTarget<'_>,
+        rhs_is_forged_assertion_str: bool,
+    ) -> bool {
+        match left {
+            AssignmentTarget::StaticMemberExpression(m) => {
+                self.static_member_write_is_forbidden(m, rhs_is_forged_assertion_str)
+            }
+            AssignmentTarget::ComputedMemberExpression(m) => {
+                self.computed_member_write_is_forbidden(m, rhs_is_forged_assertion_str)
+            }
+            AssignmentTarget::AssignmentTargetIdentifier(id) => self.ident_write_is_forbidden(id),
+            AssignmentTarget::TSAsExpression(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            AssignmentTarget::TSSatisfiesExpression(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            AssignmentTarget::TSNonNullExpression(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            AssignmentTarget::TSTypeAssertion(ts) => {
+                self.expr_write_target_is_forbidden(&ts.expression, rhs_is_forged_assertion_str)
+            }
+            AssignmentTarget::ObjectAssignmentTarget(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
+                            p,
+                        ) => {
+                            if self.ident_write_is_forbidden(&p.binding) {
+                                return true;
+                            }
+                        }
+                        oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(
+                            p,
+                        ) => {
+                            if self.maybe_default_assignment_target_is_forbidden(
+                                &p.binding,
+                                rhs_is_forged_assertion_str,
+                            ) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                obj.rest.as_ref().is_some_and(|r| {
+                    self.assignment_target_is_forbidden(&r.target, rhs_is_forged_assertion_str)
+                })
+            }
+            AssignmentTarget::ArrayAssignmentTarget(arr) => {
+                arr.elements.iter().flatten().any(|el| {
+                    self.maybe_default_assignment_target_is_forbidden(
+                        el,
+                        rhs_is_forged_assertion_str,
+                    )
+                }) || arr.rest.as_ref().is_some_and(|r| {
+                    self.assignment_target_is_forbidden(&r.target, rhs_is_forged_assertion_str)
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn assignment_is_forbidden(
         &self,
         left: &AssignmentTarget<'_>,
         right: &Expression<'_>,
         _op: AssignmentOperator,
     ) -> bool {
-        // 1. Writing `AssertionError` / `ChaiAssertionError` / `ERR_ASSERTION` to any member property.
-        let rhs_is_forged_assertion_str = matches!(
-            static_string_literal(right, self.source),
-            Some((ref s, _)) if matches!(s.as_str(), "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION")
-        );
-
-        match left {
-            AssignmentTarget::StaticMemberExpression(m) => {
-                let prop = m.property.name.as_str();
-                if rhs_is_forged_assertion_str
-                    || matches!(
-                        prop,
-                        "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
-                    )
-                {
-                    return true;
-                }
-                if self.member_chain_writes_protected_or_prototype(&m.object, Some(prop)) {
-                    return true;
-                }
-            }
-            AssignmentTarget::ComputedMemberExpression(m) => {
-                if rhs_is_forged_assertion_str {
-                    return true;
-                }
-                if let Some((k, _)) = static_string_literal(&m.expression, self.source)
-                    && matches!(
-                        k.as_str(),
-                        "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
-                    )
-                {
-                    return true;
-                }
-                if self.member_chain_writes_protected_or_prototype(&m.object, None) {
-                    return true;
-                }
-            }
-            AssignmentTarget::AssignmentTargetIdentifier(id) => {
-                let name = id.name.as_str();
-                if self.is_candidate && is_protected_js_binding_name(name) {
-                    return true;
-                }
-                if is_reserved_js_assertion_name(name) && self.ref_symbol(id).is_none() {
-                    return true;
-                }
-                if let Some(sym) = self.ref_symbol(id)
-                    && (self.imported_assertion_symbols.contains(&sym)
-                        || self.vi_symbols.contains(&sym))
-                {
-                    return true;
-                }
-            }
-            AssignmentTarget::ObjectAssignmentTarget(_)
-            | AssignmentTarget::ArrayAssignmentTarget(_) => {
-                // Destructuring assignment targeting protected/imported assertion bindings.
-                let mut bad = false;
-                visit_assignment_target_idents(left, &mut |id| {
-                    let name = id.name.as_str();
-                    if (self.is_candidate && is_protected_js_binding_name(name))
-                        || (is_reserved_js_assertion_name(name) && self.ref_symbol(id).is_none())
-                        || self.ref_symbol(id).is_some_and(|sym| {
-                            self.imported_assertion_symbols.contains(&sym)
-                                || self.vi_symbols.contains(&sym)
-                        })
-                    {
-                        bad = true;
-                    }
-                });
-                if bad {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        false
+        let rhs_is_forged_assertion_str = self.expr_contains_forged_assertion_str(right, 0);
+        self.assignment_target_is_forbidden(left, rhs_is_forged_assertion_str)
     }
 
     fn delete_is_forbidden(&self, arg: &Expression<'_>) -> bool {
@@ -6679,55 +6945,6 @@ fn collect_binding_symbols(pat: &BindingPattern<'_>, f: &mut impl FnMut(SymbolId
         }
         BindingPattern::AssignmentPattern(ap) => {
             collect_binding_symbols(&ap.left, f);
-        }
-    }
-}
-
-fn visit_assignment_target_idents<'a>(
-    target: &AssignmentTarget<'a>,
-    f: &mut impl FnMut(&oxc_ast::ast::IdentifierReference<'a>),
-) {
-    match target {
-        AssignmentTarget::AssignmentTargetIdentifier(id) => f(id),
-        AssignmentTarget::ObjectAssignmentTarget(obj) => {
-            for prop in &obj.properties {
-                match prop {
-                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
-                        p,
-                    ) => f(&p.binding),
-                    oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
-                        visit_maybe_default_target(&p.binding, f);
-                    }
-                }
-            }
-            if let Some(rest) = &obj.rest {
-                visit_assignment_target_idents(&rest.target, f);
-            }
-        }
-        AssignmentTarget::ArrayAssignmentTarget(arr) => {
-            for el in arr.elements.iter().flatten() {
-                visit_maybe_default_target(el, f);
-            }
-            if let Some(rest) = &arr.rest {
-                visit_assignment_target_idents(&rest.target, f);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn visit_maybe_default_target<'a>(
-    target: &oxc_ast::ast::AssignmentTargetMaybeDefault<'a>,
-    f: &mut impl FnMut(&oxc_ast::ast::IdentifierReference<'a>),
-) {
-    match target {
-        oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
-            visit_assignment_target_idents(&d.binding, f);
-        }
-        other => {
-            if let Some(at) = other.as_assignment_target() {
-                visit_assignment_target_idents(at, f);
-            }
         }
     }
 }
