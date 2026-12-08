@@ -2769,9 +2769,12 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
 
     // 34. Candidate `Proxy` usage (`new Proxy`, `Proxy.revocable`, aliasing `Proxy`) MUST be
     //     rejected so traps cannot forge assertion metadata (`name`, `showDiff`, `stack`, `stacks`),
-    //     while read-only `typeof Proxy` and allowlisted Chai/Assert imports remain permitted!
+    //     while read-only `typeof Proxy`, `inject`, and allowlisted Chai/Assert imports remain permitted!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { inject, test, expect } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('cfg', () => expect(endpoint).toBeDefined());\n"
+    ));
     assert!(!source_shadows_js_assertion_api(
-        "import { expect, assert } from 'chai';\nimport { test } from 'vitest';\ntest('ok', () => { expect(typeof Proxy).toBe('function'); assert.strictEqual(1, 1); });\n"
+        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('ok', () => { expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
     ));
     for bad_proxy in [
         "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",

@@ -63,6 +63,7 @@ impl JsGuardProfile {
                 "afterAll",
                 "onTestFailed",
                 "onTestFinished",
+                "inject",
                 "expectTypeOf",
                 "assertType",
                 "Mock",
