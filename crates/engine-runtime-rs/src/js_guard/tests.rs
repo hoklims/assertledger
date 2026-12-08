@@ -2256,4 +2256,55 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_patches_global_js_assertion_api(
         "Object.assign(err, { name: 'AssertionError' });\n"
     ));
+
+    // 25. Unresolved `require` / `module` confinement: `require.cache`, `require.main`,
+    //     `module.require`, `module.children`, and `mod.require(...)` MUST be rejected,
+    //     while `module.exports = ...` and workspace `require.resolve(...)` stay allowed!
+    assert!(source_shadows_js_assertion_api(
+        "const entries = Object.values(require.cache);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const cache = require.cache;\n"
+    ));
+    assert!(source_shadows_js_assertion_api("const r = require;\n"));
+    assert!(source_shadows_js_assertion_api(
+        "const vm = module.require('node:vm');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const c = module.children[0];\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const vm = cachedMod.require('node:vm');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const p = require.resolve('./foo');\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "const p = require.resolve('./foo');\nmodule.exports = { p };\n"
+    ));
+
+    // 26. Additional Chai language-chain modifiers (`.include.all.keys(...)`, `.lengthOf.above(...)`)
+    //     MUST be accepted in both policy and call-site verification!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('chai chains', () => {\n  expect({ a: 1, b: 2 }).to.include.all.keys('a');\n  expect([1, 2, 3]).to.have.lengthOf.above(2);\n  expect([1, 2]).to.contain.members([1]);\n});\n"
+    ));
+    assert!(source_site_is_js_assertion_call(
+        "expect({ a: 1, b: 2 }).to.include.all.keys('a');\n",
+        1,
+        39
+    ));
+    assert!(source_site_is_js_assertion_call(
+        "expect([1, 2, 3]).to.have.lengthOf.above(2);\n",
+        1,
+        36
+    ));
+
+    // 27. Inert strings containing `@jsx eval` MUST NOT trigger JSX pragma rejection
+    //     (only actual parser-recognized comments do)!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const fixture = '/** @jsx eval */';\nexport const tpl = `// @jsxImportSource node:vm`;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "// @jsx Function\nexport const el = <div />;\n"
+    ));
 }

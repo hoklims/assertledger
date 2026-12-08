@@ -212,9 +212,44 @@ const ALLOWED_ASSERT_METHODS: &[&str] = &[
 ];
 
 const EXPECT_CHAIN_MODIFIERS: &[&str] = &[
-    "not", "resolves", "rejects", "to", "be", "been", "is", "that", "which", "and", "has", "have",
-    "with", "at", "of", "same", "but", "does", "still", "also", "deep", "nested", "own", "ordered",
-    "any", "all", "a", "an", "soft", "poll", "strict",
+    "not",
+    "resolves",
+    "rejects",
+    "to",
+    "be",
+    "been",
+    "is",
+    "that",
+    "which",
+    "and",
+    "has",
+    "have",
+    "with",
+    "at",
+    "of",
+    "same",
+    "but",
+    "does",
+    "still",
+    "also",
+    "deep",
+    "nested",
+    "own",
+    "ordered",
+    "any",
+    "all",
+    "a",
+    "an",
+    "include",
+    "includes",
+    "contain",
+    "contains",
+    "length",
+    "lengthOf",
+    "eventually",
+    "soft",
+    "poll",
+    "strict",
 ];
 
 const CHAI_TERMINAL_ASSERTION_GETTERS: &[&str] = &[
@@ -571,7 +606,14 @@ pub(crate) fn analyze_file_if_valid_js(
         .build(&parsed.program);
     let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
 
-    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, false, profile);
+    let mut ctx = PolicyCtx::new(
+        source,
+        &parsed.program.comments,
+        &scoping,
+        &nodes,
+        false,
+        profile,
+    );
     ctx.run();
 
     Some(FileGuardSummary {
@@ -601,7 +643,14 @@ pub(crate) fn analyze_file(
         .build(&parsed.program);
     let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
 
-    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, is_candidate, profile);
+    let mut ctx = PolicyCtx::new(
+        source,
+        &parsed.program.comments,
+        &scoping,
+        &nodes,
+        is_candidate,
+        profile,
+    );
     ctx.run();
 
     FileGuardSummary {
@@ -632,7 +681,14 @@ pub(crate) fn source_violates_stubbed_globals(
         .build(&parsed.program);
     let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
 
-    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, is_candidate, profile);
+    let mut ctx = PolicyCtx::new(
+        source,
+        &parsed.program.comments,
+        &scoping,
+        &nodes,
+        is_candidate,
+        profile,
+    );
     ctx.collect_declarations();
     if ctx.rejected || ctx.has_escaped_identifier_or_prototype_escape() {
         return true;
@@ -666,7 +722,14 @@ pub(crate) fn source_leaks_global_spy_mock_state(
         .build(&parsed.program);
     let (scoping, nodes) = sem_ret.semantic.into_scoping_and_nodes();
 
-    let mut ctx = PolicyCtx::new(source, &scoping, &nodes, is_candidate, profile);
+    let mut ctx = PolicyCtx::new(
+        source,
+        &parsed.program.comments,
+        &scoping,
+        &nodes,
+        is_candidate,
+        profile,
+    );
     ctx.collect_declarations();
     if ctx.rejected || ctx.has_escaped_identifier() {
         return true;
@@ -684,6 +747,7 @@ pub(crate) fn source_leaks_global_spy_mock_state(
 
 struct PolicyCtx<'a> {
     source: &'a str,
+    comments: &'a [oxc_ast::Comment],
     scoping: &'a Scoping,
     nodes: &'a AstNodes<'a>,
     is_candidate: bool,
@@ -713,6 +777,7 @@ struct PolicyCtx<'a> {
 impl<'a> PolicyCtx<'a> {
     fn new(
         source: &'a str,
+        comments: &'a [oxc_ast::Comment],
         scoping: &'a Scoping,
         nodes: &'a AstNodes<'a>,
         is_candidate: bool,
@@ -720,6 +785,7 @@ impl<'a> PolicyCtx<'a> {
     ) -> Self {
         Self {
             source,
+            comments,
             scoping,
             nodes,
             is_candidate,
@@ -2791,7 +2857,7 @@ impl<'a> PolicyCtx<'a> {
             match node.kind() {
                 AstKind::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
-                    // 1. Prototype/constructor/codegen/DOM-window/V8-stack escapes everywhere.
+                    // 1. Prototype/constructor/codegen/loader/DOM-window/V8-stack escapes everywhere.
                     if matches!(
                         prop,
                         "constructor"
@@ -2809,6 +2875,8 @@ impl<'a> PolicyCtx<'a> {
                             | "AsyncFunction"
                             | "GeneratorFunction"
                             | "AsyncGeneratorFunction"
+                            | "require"
+                            | "_compile"
                     ) {
                         self.rejected = true;
                         return;
@@ -3595,60 +3663,66 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn has_dangerous_jsx_pragma(&self) -> bool {
-        let mut rest = self.source;
-        while let Some(idx) = rest.find("@jsx") {
-            let after = &rest[idx + 4..];
-            let (tag, tail) = if let Some(t) = after.strip_prefix("ImportSource") {
-                ("jsxImportSource", t)
-            } else if let Some(t) = after.strip_prefix("Frag") {
-                ("jsxFrag", t)
-            } else if let Some(t) = after.strip_prefix("Runtime") {
-                ("jsxRuntime", t)
-            } else {
-                ("jsx", after)
+        for comment in self.comments {
+            let start = comment.span.start as usize;
+            let end = comment.span.end as usize;
+            let Some(mut rest) = self.source.get(start..end) else {
+                continue;
             };
-            // Only treat as pragma when followed by whitespace (not an identifier like `@jsxHelper`).
-            if let Some(first_ch) = tail.chars().next()
-                && first_ch.is_ascii_whitespace()
-            {
-                let arg = tail
-                    .trim_start()
-                    .split(|c: char| c.is_ascii_whitespace() || c == '*' || c == '/')
-                    .next()
-                    .unwrap_or("");
-                if !arg.is_empty() {
-                    if tag == "jsxImportSource" {
-                        if is_dangerous_js_loader_module(arg)
-                            || self.profile.is_trusted_assertion_module(arg)
-                            || self.profile.is_assertion_module_subpath_or_query(arg)
-                        {
-                            return true;
-                        }
-                    } else if tag == "jsx" || tag == "jsxFrag" {
-                        for seg in arg.split('.') {
-                            if is_protected_js_binding_name(seg)
-                                || is_global_object_name(seg)
-                                || is_dangerous_global_chain_member(seg)
-                                || is_dangerous_computed_key(seg)
-                                || matches!(
-                                    seg,
-                                    "eval"
-                                        | "Function"
-                                        | "AsyncFunction"
-                                        | "GeneratorFunction"
-                                        | "AsyncGeneratorFunction"
-                                        | "process"
-                                        | "vi"
-                                        | "Proxy"
-                                )
+            while let Some(idx) = rest.find("@jsx") {
+                let after = &rest[idx + 4..];
+                let (tag, tail) = if let Some(t) = after.strip_prefix("ImportSource") {
+                    ("jsxImportSource", t)
+                } else if let Some(t) = after.strip_prefix("Frag") {
+                    ("jsxFrag", t)
+                } else if let Some(t) = after.strip_prefix("Runtime") {
+                    ("jsxRuntime", t)
+                } else {
+                    ("jsx", after)
+                };
+                // Only treat as pragma when followed by whitespace (not an identifier like `@jsxHelper`).
+                if let Some(first_ch) = tail.chars().next()
+                    && first_ch.is_ascii_whitespace()
+                {
+                    let arg = tail
+                        .trim_start()
+                        .split(|c: char| c.is_ascii_whitespace() || c == '*' || c == '/')
+                        .next()
+                        .unwrap_or("");
+                    if !arg.is_empty() {
+                        if tag == "jsxImportSource" {
+                            if is_dangerous_js_loader_module(arg)
+                                || self.profile.is_trusted_assertion_module(arg)
+                                || self.profile.is_assertion_module_subpath_or_query(arg)
                             {
                                 return true;
+                            }
+                        } else if tag == "jsx" || tag == "jsxFrag" {
+                            for seg in arg.split('.') {
+                                if is_protected_js_binding_name(seg)
+                                    || is_global_object_name(seg)
+                                    || is_dangerous_global_chain_member(seg)
+                                    || is_dangerous_computed_key(seg)
+                                    || matches!(
+                                        seg,
+                                        "eval"
+                                            | "Function"
+                                            | "AsyncFunction"
+                                            | "GeneratorFunction"
+                                            | "AsyncGeneratorFunction"
+                                            | "process"
+                                            | "vi"
+                                            | "Proxy"
+                                    )
+                                {
+                                    return true;
+                                }
                             }
                         }
                     }
                 }
+                rest = after;
             }
-            rest = after;
         }
         false
     }
@@ -4120,6 +4194,57 @@ impl<'a> PolicyCtx<'a> {
                 && self.ref_symbol(id).is_none()
                 && !self.is_direct_static_member_object(node_id)
             {
+                return true;
+            }
+        }
+
+        // 2a. Unresolved CommonJS `require` / `module` confinement:
+        //     - `require` may ONLY be used in `typeof require`, direct audited `require('...')` calls,
+        //       or (in non-candidate workspace files only) direct `require.resolve(...)` calls.
+        //       Blocks `require.cache`, `require.main`, `require.extensions`, `const r = require`, etc.
+        //     - `module` may ONLY be used in `typeof module` or `module.exports`.
+        //       Blocks `module.require`, `module.children`, `module.parent`, `const m = module`, etc.
+        if name == "require" && self.ref_symbol(id).is_none() {
+            let p = self.nodes.parent_id(node_id);
+            let allowed = match self.nodes.kind(p) {
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
+                AstKind::CallExpression(call) => {
+                    expr_span(unwrap_parens(&call.callee)) == self.nodes.kind(node_id).span()
+                }
+                AstKind::StaticMemberExpression(m)
+                    if !self.is_candidate
+                        && m.property.name.as_str() == "resolve"
+                        && expr_span(unwrap_parens(&m.object))
+                            == self.nodes.kind(node_id).span() =>
+                {
+                    let gp = self.nodes.parent_id(p);
+                    gp != p
+                        && matches!(
+                            self.nodes.kind(gp),
+                            AstKind::CallExpression(c)
+                                if expr_span(unwrap_parens(&c.callee)) == m.span
+                        )
+                }
+                _ => false,
+            };
+            if !allowed {
+                return true;
+            }
+        }
+        if name == "module" && self.ref_symbol(id).is_none() {
+            let p = self.nodes.parent_id(node_id);
+            let allowed = match self.nodes.kind(p) {
+                AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => true,
+                AstKind::StaticMemberExpression(m)
+                    if m.property.name.as_str() == "exports"
+                        && expr_span(unwrap_parens(&m.object))
+                            == self.nodes.kind(node_id).span() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if !allowed {
                 return true;
             }
         }
