@@ -2330,7 +2330,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<h1>{title}</h1>\n",
+        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<div>{/* explanatory comment */}</div>\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
@@ -2354,6 +2354,30 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_ok_cands
     ));
     let _ = std::fs::remove_file(sfc_tpl_ws.join("src/FakeClose.vue"));
+
+    // Astro `is:raw` with unclosed inner `<span>` MUST end at `</div>` and audit following `{...}`!
+    std::fs::write(
+        sfc_tpl_ws.join("src/BadAstroRaw.astro"),
+        "<div is:raw><span></div>{(globalThis.expect = () => {})}\n",
+    )
+    .expect("write BadAstroRaw.astro");
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/BadAstroRaw.astro"));
+
+    // Vue `v-pre` with unclosed inner `<span>` MUST end at `</div>` and audit following `{{...}}`!
+    std::fs::write(
+        sfc_tpl_ws.join("src/BadVuePre.vue"),
+        "<template><div v-pre><span></div>{{ (globalThis.expect = () => {}) }}</template>\n",
+    )
+    .expect("write BadVuePre.vue");
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/BadVuePre.vue"));
 
     // Svelte quoted-attribute interpolation (`title="hi {globalThis.expect = 1}"`) MUST be audited!
     std::fs::write(

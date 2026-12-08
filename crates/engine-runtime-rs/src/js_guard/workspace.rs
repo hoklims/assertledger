@@ -399,15 +399,15 @@ fn extract_vue_template_blocks(
 ) -> Result<(), ()> {
     let bytes = markup.as_bytes();
     let mut i = 0usize;
-    let mut v_pre_depth = 0usize;
+    let mut v_pre_stack: Vec<String> = Vec::new();
 
     while i < bytes.len() {
         // Mustache interpolation `{{ expr }}` (ignored inside `v-pre` subtrees)
-        if v_pre_depth == 0 && bytes[i..].starts_with(b"{{") {
+        if v_pre_stack.is_empty() && bytes[i..].starts_with(b"{{") {
             let start = i + 2;
             let end = find_vue_mustache_end(markup, start)?;
             let expr = decode_html_attr_entities(markup[start..end].trim());
-            if !expr.is_empty() {
+            if !expr.is_empty() && !is_comment_only_js(&expr) {
                 blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
             }
             i = end + 2;
@@ -417,7 +417,18 @@ fn extract_vue_template_blocks(
         // Closing HTML/Vue tag `</tag>`
         if bytes[i..].starts_with(b"</") {
             let tag_end = find_html_tag_end(markup, i + 2)?;
-            v_pre_depth = v_pre_depth.saturating_sub(1);
+            if !v_pre_stack.is_empty() {
+                let close_name = markup[i + 2..tag_end]
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                // HTML5/Vue auto-closing: pop down to and including the matching ancestor tag
+                // so unclosed inner elements like `<div v-pre><span></div>` never keep `v-pre` active!
+                if let Some(match_pos) = v_pre_stack.iter().rposition(|t| t == &close_name) {
+                    v_pre_stack.truncate(match_pos);
+                }
+            }
             i = tag_end + 1;
             continue;
         }
@@ -453,7 +464,8 @@ fn extract_vue_template_blocks(
                 }
             }
 
-            let enters_v_pre = v_pre_depth > 0 || html_attrs_has_name(&lower_attrs, "v-pre");
+            let enters_v_pre =
+                !v_pre_stack.is_empty() || html_attrs_has_name(&lower_attrs, "v-pre");
             let is_html_el = tag_name
                 .bytes()
                 .next()
@@ -463,7 +475,7 @@ fn extract_vue_template_blocks(
                 // can still execute in browsers, so audit known DOM events on HTML elements only.
                 extract_tag_directive_attrs(attrs, false, is_html_el, blocks)?;
                 if !self_closing {
-                    v_pre_depth += 1;
+                    v_pre_stack.push(tag_name.to_ascii_lowercase());
                 }
             } else {
                 extract_tag_directive_attrs(attrs, true, is_html_el, blocks)?;
@@ -952,12 +964,15 @@ fn extract_brace_template_blocks(
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let bytes = markup.as_bytes();
+    let lower_markup = if kind == "astro" {
+        Some(markup.to_ascii_lowercase())
+    } else {
+        None
+    };
     let mut i = 0usize;
-    let mut astro_raw_depth = 0usize;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"</") {
             let tag_end = find_html_tag_end(markup, i + 2)?;
-            astro_raw_depth = astro_raw_depth.saturating_sub(1);
             i = tag_end + 1;
             continue;
         }
@@ -979,17 +994,25 @@ fn extract_brace_template_blocks(
                 .bytes()
                 .next()
                 .is_some_and(|b| b.is_ascii_lowercase());
-            let enters_astro_raw = astro_raw_depth > 0
-                || (kind == "astro" && html_attrs_has_name(&lower_attrs, "is:raw"));
 
             // Audit inline HTML `onclick="..."` handlers on HTML elements.
             extract_tag_directive_attrs(attrs, false, is_html_el, blocks)?;
 
-            if enters_astro_raw {
-                if !self_closing {
-                    astro_raw_depth += 1;
+            // Astro `is:raw` treats all inner content as a single raw-text span until the
+            // matching `</tag>` closing tag (ignoring nested tags like `<span>`), per Astro's
+            // compiler-rs syntax spec.
+            if kind == "astro" && html_attrs_has_name(&lower_attrs, "is:raw") {
+                if self_closing {
+                    i = tag_end + 1;
+                } else {
+                    let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                    let (_, close_gt) = find_html_end_tag(
+                        lower_markup.as_deref().unwrap_or(""),
+                        tag_end + 1,
+                        &close_kw,
+                    )?;
+                    i = close_gt + 1;
                 }
-                i = tag_end + 1;
                 continue;
             }
 
@@ -1033,7 +1056,7 @@ fn extract_brace_template_blocks(
             i = tag_end + 1;
             continue;
         }
-        if astro_raw_depth == 0 && bytes[i] == b'{' {
+        if bytes[i] == b'{' {
             let end = find_matching_brace(markup, i + 1)?;
             push_brace_expr(&markup[i + 1..end], kind, blocks)?;
             i = end + 1;
@@ -1109,13 +1132,35 @@ fn strip_svelte_keyword<'a>(expr: &'a str, kw: &str) -> Option<&'a str> {
     }
 }
 
+fn is_comment_only_js(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+            match skip_js_delimited_token(bytes, i, false) {
+                Ok(Some(next)) => {
+                    i = next;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        return false;
+    }
+    true
+}
+
 fn push_brace_expr(
     raw: &str,
     kind: &str,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let expr = raw.trim();
-    if expr.is_empty() {
+    if expr.is_empty() || is_comment_only_js(expr) {
         return Ok(());
     }
     if kind == "svelte" {
