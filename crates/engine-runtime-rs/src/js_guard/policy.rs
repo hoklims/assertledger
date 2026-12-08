@@ -4735,11 +4735,10 @@ impl<'a> PolicyCtx<'a> {
             return true;
         }
 
-        // 3. Unresolved global `expect` / `assert` / `chai` usage in candidates:
-        //    must follow strict assertion-call-only usage (no aliasing `const s = assert.strict`,
-        //    no `assert.valueOf()`, no `mutate(assert)`).
-        if self.is_candidate
-            && is_reserved_js_assertion_name(name)
+        // 3. Unresolved global `expect` / `assert` / `chai` usage (in BOTH candidates and
+        //    workspace helpers): must follow strict assertion-call-only usage (no aliasing
+        //    `const s = assert.strict`, no `assert.valueOf()`, no `id(expect).extend(...)`).
+        if is_reserved_js_assertion_name(name)
             && self.ref_symbol(id).is_none()
             && !self.assertion_reference_is_safe(node_id, name)
         {

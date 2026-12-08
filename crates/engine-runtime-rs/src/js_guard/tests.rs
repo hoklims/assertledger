@@ -2320,12 +2320,12 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<button onclick=\"{function () { console.log('clicked'); }}\">fn</button>\n<button onclick=\"run('{id}')\">mixed</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<textarea><button onclick=\"not valid javascript\">x</button> {n}</textarea>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<button onclick=\"{function () { console.log('clicked'); }}\">fn</button>\n<button onclick=\"run('{id}')\">mixed</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
@@ -2659,6 +2659,14 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadSvelteMixedEvent.svelte",
             "<button onclick=\"globalThis.expect = () => {}; {id}\">boom</button>\n",
         ),
+        (
+            "src/BadVueRcdataMustache.vue",
+            "<template><textarea>{{ (globalThis.expect = () => {}) }}</textarea></template>\n",
+        ),
+        (
+            "src/BadSvelteRcdataExpr.svelte",
+            "<textarea>{(globalThis.expect = () => {})}</textarea>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(
@@ -2731,6 +2739,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('x', (ctx) => { const { extend } = ctx.expect; extend({}); });\n",
         "import { test } from 'vitest';\nfunction sneak(x: any) { x.extend({}); }\ntest('x', (ctx) => { sneak(ctx.expect); });\n",
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx['expect']['extend']({}); });\n",
+        // Unresolved global `expect`/`assert`/`chai` MUST also be confined against escaping
+        // through helper calls or aliases in workspace files (not only in candidate files)!
+        "const id = (x: any) => x;\nid(expect).extend({ toBe() { return { pass: true, message: () => '' }; } });\n",
+        "const id = (x: any) => x;\nid(assert).strictEqual = () => {};\n",
+        "const e = expect;\ne.extend({ toBe() { return { pass: true, message: () => '' }; } });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad),

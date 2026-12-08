@@ -832,20 +832,55 @@ fn extract_vue_template_blocks(
                 .bytes()
                 .next()
                 .is_some_and(|b| b.is_ascii_lowercase());
+            let is_rcdata = !self_closing && is_astro_rcdata_expr_tag(tag_name);
             if enters_v_pre {
                 // Inside `v-pre`, Vue ignores directives and mustaches, but raw HTML `on*` handlers
                 // can still execute in browsers, so audit known DOM events on HTML elements only.
                 extract_tag_directive_attrs(attrs, false, is_html_el, SfcTagMode::Plain, blocks)?;
-                if !self_closing {
+                if !self_closing && !is_rcdata {
                     v_pre_stack.push(tag_name.to_ascii_lowercase());
                 }
             } else {
                 extract_tag_directive_attrs(attrs, true, is_html_el, SfcTagMode::Plain, blocks)?;
             }
+            if is_rcdata {
+                // Vue HTML5 RCDATA (`<textarea>`, `<title>`): treat embedded tags as literal text
+                // while still auditing mustache interpolations (unless inside `v-pre`).
+                let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                let (body_end, close_gt) =
+                    find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
+                if !enters_v_pre {
+                    extract_vue_rcdata_mustaches(&markup[tag_end + 1..body_end], blocks)?;
+                }
+                i = close_gt + 1;
+                continue;
+            }
             i = tag_end + 1;
             continue;
         }
 
+        i += 1;
+    }
+    Ok(())
+}
+
+fn extract_vue_rcdata_mustaches(
+    body: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"{{") {
+            let start = i + 2;
+            let end = find_vue_mustache_end(body, start)?;
+            let expr = decode_html_attr_entities(body[start..end].trim());
+            if !expr.is_empty() && !is_comment_only_js(&expr) {
+                blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+            }
+            i = end + 2;
+            continue;
+        }
         i += 1;
     }
     Ok(())
@@ -1800,16 +1835,18 @@ fn is_astro_rcdata_expr_tag(tag_name: &str) -> bool {
     matches!(tag_name, "title" | "textarea")
 }
 
-fn extract_astro_rcdata_brace_exprs(
+fn extract_rcdata_brace_exprs(
     body: &str,
+    kind: &str,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
+    let allow_jsx = kind == "astro";
     let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'{' {
-            let end = find_matching_brace(body, i + 1, true)?;
-            push_brace_expr(&body[i + 1..end], "astro", blocks)?;
+            let end = find_matching_brace(body, i + 1, allow_jsx)?;
+            push_brace_expr(&body[i + 1..end], kind, blocks)?;
             i = end + 1;
             continue;
         }
@@ -1824,11 +1861,7 @@ fn extract_brace_template_blocks(
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let bytes = markup.as_bytes();
-    let lower_markup = if kind == "astro" {
-        Some(markup.to_ascii_lowercase())
-    } else {
-        None
-    };
+    let lower_markup = markup.to_ascii_lowercase();
     let allow_jsx = kind == "astro";
     let tag_mode = if kind == "astro" {
         SfcTagMode::Astro
@@ -1889,11 +1922,8 @@ fn extract_brace_template_blocks(
                         i = tag_end + 1;
                     } else {
                         let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
-                        let (_, close_gt) = find_html_end_tag(
-                            lower_markup.as_deref().unwrap_or(""),
-                            tag_end + 1,
-                            &close_kw,
-                        )?;
+                        let (_, close_gt) =
+                            find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
                         i = close_gt + 1;
                     }
                     continue;
@@ -1903,19 +1933,16 @@ fn extract_brace_template_blocks(
                     i = tag_end + 1;
                     continue;
                 }
-                if is_astro_rcdata_expr_tag(tag_name) && !self_closing {
-                    let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
-                    let (body_end, close_gt) = find_html_end_tag(
-                        lower_markup.as_deref().unwrap_or(""),
-                        tag_end + 1,
-                        &close_kw,
-                    )?;
-                    if math_depth == 0 {
-                        extract_astro_rcdata_brace_exprs(&markup[tag_end + 1..body_end], blocks)?;
-                    }
-                    i = close_gt + 1;
-                    continue;
+            }
+            if is_astro_rcdata_expr_tag(tag_name) && !self_closing {
+                let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                let (body_end, close_gt) =
+                    find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
+                if math_depth == 0 {
+                    extract_rcdata_brace_exprs(&markup[tag_end + 1..body_end], kind, blocks)?;
                 }
+                i = close_gt + 1;
+                continue;
             }
 
             i = tag_end + 1;
