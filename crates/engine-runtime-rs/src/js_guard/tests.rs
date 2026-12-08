@@ -2320,12 +2320,12 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style>.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<style>.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
@@ -2563,6 +2563,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadSvelteTextPlainScript.svelte",
             "<script type=\"text/plain\">\nglobalThis.expect = () => {};\n</script>\n<div>hi</div>\n",
+        ),
+        // Vue dynamic directive argument with nested brackets MUST audit the full outer bracket expr!
+        (
+            "src/BadVueDynArg.vue",
+            "<template><div :[keys[(globalThis.expect=1)]]=ok /></template>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
