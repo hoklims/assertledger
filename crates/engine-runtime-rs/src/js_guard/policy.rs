@@ -88,6 +88,13 @@ fn is_expect_mutator_member(prop: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestRegistrarKind {
+    DirectContextParam0,
+    ForContextParam1,
+    EachTableOnly,
+}
+
 const ALLOWED_ASSERT_METHODS: &[&str] = &[
     // Node `node:assert` / `node:assert/strict`
     "ok",
@@ -1662,7 +1669,9 @@ impl<'a> PolicyCtx<'a> {
         for node in self.nodes.iter() {
             if let AstKind::VariableDeclarator(vd) = node.kind()
                 && let Some(init) = &vd.init
-                && self.callee_is_test_registrar(init, &runner_symbols)
+                && self
+                    .callee_test_registrar_kind(init, &runner_symbols)
+                    .is_some()
                 && let BindingPattern::BindingIdentifier(id) = &vd.id
                 && let Some(sym) = id.symbol_id.get()
             {
@@ -1672,28 +1681,44 @@ impl<'a> PolicyCtx<'a> {
 
         // 2. Collect Vitest `TestContext` callback parameters from `test`/`it`/lifecycle calls
         //    (inline arrow/function callbacks AND named local functions passed as callbacks).
-        let mut callback_fn_syms: HashSet<SymbolId> = HashSet::new();
+        //    Distinguish `test('...', (ctx) => ...)` (param 0), `test.for([...])('...', (row, ctx) => ...)`
+        //    (param 1), and `test.each([...])('...', (row) => ...)` (table values only — no context param).
+        let mut callback_fn_syms: HashMap<SymbolId, usize> = HashMap::new();
         for node in self.nodes.iter() {
             let AstKind::CallExpression(call) = node.kind() else {
                 continue;
             };
-            if !self.callee_is_test_registrar(&call.callee, &runner_symbols) {
+            let Some(reg_kind) = self.callee_test_registrar_kind(&call.callee, &runner_symbols)
+            else {
                 continue;
-            }
+            };
+            let Some(ctx_param_idx) = (match reg_kind {
+                TestRegistrarKind::DirectContextParam0 => Some(0usize),
+                TestRegistrarKind::ForContextParam1 => Some(1usize),
+                TestRegistrarKind::EachTableOnly => None,
+            }) else {
+                continue;
+            };
             for arg in &call.arguments {
                 let Some(arg_expr) = arg.as_expression() else {
                     continue;
                 };
                 match unwrap_ts_and_parens(arg_expr) {
                     Expression::ArrowFunctionExpression(arrow) => {
-                        self.register_test_callback_params(&arrow.params.items);
+                        self.register_test_callback_context_param(
+                            &arrow.params.items,
+                            ctx_param_idx,
+                        );
                     }
                     Expression::FunctionExpression(func) => {
-                        self.register_test_callback_params(&func.params.items);
+                        self.register_test_callback_context_param(
+                            &func.params.items,
+                            ctx_param_idx,
+                        );
                     }
                     Expression::Identifier(id) => {
                         if let Some(sym) = self.ref_symbol(id) {
-                            callback_fn_syms.insert(sym);
+                            callback_fn_syms.insert(sym, ctx_param_idx);
                         }
                     }
                     _ => {}
@@ -1707,23 +1732,29 @@ impl<'a> PolicyCtx<'a> {
                     AstKind::Function(f) => {
                         if let Some(id) = &f.id
                             && let Some(sym) = id.symbol_id.get()
-                            && callback_fn_syms.contains(&sym)
+                            && let Some(&ctx_idx) = callback_fn_syms.get(&sym)
                         {
-                            self.register_test_callback_params(&f.params.items);
+                            self.register_test_callback_context_param(&f.params.items, ctx_idx);
                         }
                     }
                     AstKind::VariableDeclarator(vd) => {
                         if let BindingPattern::BindingIdentifier(id) = &vd.id
                             && let Some(sym) = id.symbol_id.get()
-                            && callback_fn_syms.contains(&sym)
+                            && let Some(&ctx_idx) = callback_fn_syms.get(&sym)
                             && let Some(init) = &vd.init
                         {
                             match unwrap_ts_and_parens(init) {
                                 Expression::ArrowFunctionExpression(arrow) => {
-                                    self.register_test_callback_params(&arrow.params.items);
+                                    self.register_test_callback_context_param(
+                                        &arrow.params.items,
+                                        ctx_idx,
+                                    );
                                 }
                                 Expression::FunctionExpression(func) => {
-                                    self.register_test_callback_params(&func.params.items);
+                                    self.register_test_callback_context_param(
+                                        &func.params.items,
+                                        ctx_idx,
+                                    );
                                 }
                                 _ => {}
                             }
@@ -1786,16 +1817,18 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
-    fn callee_is_test_registrar(
+    fn callee_test_registrar_kind(
         &self,
         callee: &Expression<'_>,
         runner_symbols: &HashSet<SymbolId>,
-    ) -> bool {
+    ) -> Option<TestRegistrarKind> {
         let mut cur = unwrap_ts_and_parens(callee);
+        let mut saw_each = false;
+        let mut saw_for = false;
         for _ in 0..8 {
             match cur {
                 Expression::Identifier(id) => {
-                    return matches!(
+                    let is_reg = matches!(
                         id.name.as_str(),
                         "test"
                             | "it"
@@ -1807,22 +1840,42 @@ impl<'a> PolicyCtx<'a> {
                     ) || self
                         .ref_symbol(id)
                         .is_some_and(|s| runner_symbols.contains(&s));
+                    if !is_reg {
+                        return None;
+                    }
+                    return Some(if saw_each {
+                        TestRegistrarKind::EachTableOnly
+                    } else if saw_for {
+                        TestRegistrarKind::ForContextParam1
+                    } else {
+                        TestRegistrarKind::DirectContextParam0
+                    });
                 }
                 Expression::StaticMemberExpression(m) => {
+                    match m.property.name.as_str() {
+                        "each" => saw_each = true,
+                        "for" => saw_for = true,
+                        _ => {}
+                    }
                     cur = unwrap_ts_and_parens(&m.object);
                 }
                 Expression::CallExpression(inner) => {
-                    // Handles curried `test.each([...])('name', (row, ctx) => ...)` and `test.for([...])(...)`
+                    // Handles curried `test.each([...])('name', (row) => ...)` and
+                    // `test.for([...])('name', (row, ctx) => ...)`.
                     cur = unwrap_ts_and_parens(&inner.callee);
                 }
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
 
-    fn register_test_callback_params(&mut self, params: &[FormalParameter<'_>]) {
-        for param in params {
+    fn register_test_callback_context_param(
+        &mut self,
+        params: &[FormalParameter<'_>],
+        ctx_param_idx: usize,
+    ) {
+        if let Some(param) = params.get(ctx_param_idx) {
             self.propagate_test_context_pattern(&param.pattern);
         }
     }

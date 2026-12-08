@@ -53,9 +53,10 @@ fn extract_sfc_executable_blocks(
     let mut template_blocks: Vec<(String, &'static str)> = Vec::new();
     let mut rest = source;
 
-    // Astro frontmatter: leading `---` ... `---` block (TypeScript), including empty `---\n---`.
+    // Astro frontmatter: leading `---` ... `---` block (TypeScript), including leading
+    // whitespace/blank lines and empty `---\n---` (per Astro `SYNTAX_SPEC.md` §2).
     if kind == "astro" {
-        let trimmed = rest.trim_start_matches('\u{feff}');
+        let trimmed = rest.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
         if let Some(after_open) = trimmed
             .strip_prefix("---\r\n")
             .or_else(|| trimmed.strip_prefix("---\n"))
@@ -180,9 +181,8 @@ fn extract_sfc_executable_blocks(
             let is_style = tag_name.eq_ignore_ascii_case("style");
 
             if !is_script && !is_style {
+                let self_closing = tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
                 if kind == "vue" {
-                    let self_closing =
-                        tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
                     if tag_name.eq_ignore_ascii_case("template") {
                         if !self_closing {
                             vue_template_depth += 1;
@@ -198,6 +198,32 @@ fn extract_sfc_executable_blocks(
                             let (_, close_gt) = find_html_end_tag(&lower, tag_end + 1, &close_kw)?;
                             pos = close_gt + 1;
                         }
+                        continue;
+                    }
+                }
+                // Preserve HTML5 RCDATA (`<textarea>`, `<title>`) and Astro raw/no-expr bodies
+                // (`is:raw`, `<iframe>`, `<noembed>`, `<noframes>`, `<xmp>`, `<plaintext>`)
+                // intact during Pass 1 so literal `<script>` text inside them is never extracted
+                // as an executable script, while Pass 2 still audits their opening-tag attributes
+                // and (for `<textarea>`/`<title>`) any `{...}` / `{{...}}` template expressions.
+                if !self_closing {
+                    if kind == "astro" && tag_name == "plaintext" {
+                        markup.push_str(&rest[pos..]);
+                        break;
+                    }
+                    let preserve_verbatim = is_astro_rcdata_expr_tag(tag_name)
+                        || (kind == "astro"
+                            && (is_astro_raw_no_expr_tag(tag_name)
+                                || html_attrs_has_name_mode(
+                                    &lower[pos + 1 + name_end..tag_end],
+                                    "is:raw",
+                                    tag_mode,
+                                )));
+                    if preserve_verbatim {
+                        let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                        let (_, close_gt) = find_html_end_tag(&lower, tag_end + 1, &close_kw)?;
+                        markup.push_str(&rest[pos..=close_gt]);
+                        pos = close_gt + 1;
                         continue;
                     }
                 }

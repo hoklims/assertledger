@@ -56,7 +56,6 @@ pub(crate) fn is_known_non_executable_asset_file_name(name: &str) -> bool {
                 | "toml"
                 | "txt"
                 | "md"
-                | "mdx"
                 | "html"
                 | "htm"
                 | "xml"

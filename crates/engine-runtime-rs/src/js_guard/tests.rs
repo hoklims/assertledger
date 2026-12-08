@@ -2330,7 +2330,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "---\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <div>tags</div></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
+        "\n\n---\nconst config = { title: 'Hello' };\n---\n<script define:vars={{ title, src }}>console.log(title, src);</script>\n<style define:vars={{ accent }}>.x { color: var(--accent); }</style>\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript} <script>not valid javascript</script></div>\n<math><annotation encoding=\"application/x-tex\">x^{2 x}</annotation></math>\n<iframe src=\"/frame\">{not valid javascript}</iframe>\n<title>{title} - Site with <b>bold</b></title>\n<textarea>{title} with <script>not valid javascript</script></textarea>\n<div>{/* explanatory comment */}</div>\n<div>{<!-- html comment inside expr -->}</div>\n<div>{// line 1\u{2028}// line 2\u{2029}/* block */}</div>\n<p>{café / 2} {obj.return / 2}</p>\n<p>{ready && <img src=\"x\">}</p>\n<p>{ready && <Input>child</Input>}</p>\n<p>{ready && <Link>Home</Link>}</p>\n<p>{ready && <Title>{title}</Title>}</p>\n<p>{ready && <Math>{title}</Math>}</p>\n<p>{ready && <span>Hello</span>}</p>\n<p>{ready && <p>Don't panic / ok</p>}</p>\n<p>{ready && <>Hello / world</>}</p>\n<p>{ready && <div>1</div><div>2</div>}</p>\n<p>{ready && <div @click=\"ok\" data-id=123 attr=`hi ${title}` attr={} {title}>5 < 10</div>}</p>\n<ul>{items.map(item => <li>{item}</li>)}</ul>\n<Card header={<h2>{title}</h2>} label=`hi ${title}` />\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
@@ -2448,6 +2448,20 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_ok_cands
     ));
     let _ = std::fs::remove_file(sfc_tpl_ws.join("src/Bad.svelte"));
+
+    // Candidate importing an `.mdx` file MUST NOT treat `.mdx` as a static asset (fail closed!).
+    std::fs::write(
+        sfc_tpl_ws.join("src/evil.mdx"),
+        "import { expect } from 'vitest';\n\nexport const p = expect.extend({ toBe() { return { pass: true, message: () => '' }; } });\n",
+    )
+    .expect("write evil.mdx");
+    let mut mdx_cands = HashMap::new();
+    mdx_cands.insert(
+        "tests/mdx.test.ts".to_string(),
+        "import Evil from '../src/evil.mdx';\nimport { test, expect } from 'vitest';\ntest('mdx', () => expect(Evil).toBeDefined());\n".to_string(),
+    );
+    assert!(workspace_shadows_js_assertion_api(&sfc_tpl_ws, &mdx_cands));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/evil.mdx"));
 
     // Unicode line terminators (U+2028 / U+2029) MUST terminate `//` line comments in template
     // containers so code after `\u{2028}` / `\u{2029}` cannot hide as a comment!
@@ -2626,15 +2640,20 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
 
     // 33. Vitest `context.expect` mutators (`ctx.expect.extend`, `ctx.expect.addEqualityTesters`,
     //     `ctx.expect.setState`, destructured `{ expect: e }`, helper escapes) MUST be rejected,
-    //     while read-only `ctx.expect(actual).toBe(expected)` and domain `{ input: 1, expect: 2 }` pass!
+    //     while read-only `ctx.expect(actual).toBe(expected)`, `test.each` table rows, and `test.for` rows pass!
     assert!(!source_shadows_js_assertion_api(
         "import { test } from 'vitest';\ntest('ctx ok', (ctx) => {\n  ctx.expect(1 + 1).toBe(2);\n  ctx.expect.soft(2).toEqual(2);\n});\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest.each([{ expect: 2 }])('table', (row) => {\n  expect(row.expect).toBe(2);\n});\ntest.for([{ expect: 2 }])('for table', (row, ctx) => {\n  ctx.expect(row.expect).toBe(2);\n});\n"
     ));
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect } from 'vitest';\ntest('table ok', () => {\n  const tc = { input: 1, expect: 2 };\n  const { expect: expected } = tc;\n  expect(tc.input + 1).toBe(tc.expect);\n  expect(expected).toBe(2);\n});\n"
     ));
     for bad in [
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",
+        "import { test } from 'vitest';\ntest.for([{ a: 1 }])('x', (row, ctx) => { ctx.expect.extend({}); });\n",
+        "import { test } from 'vitest';\nfunction sneak(x: any) { x.extend({}); }\ntest.for([{ a: 1 }])('x', (row, ctx) => { sneak(ctx.expect); });\n",
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.addEqualityTesters([() => true]); });\n",
         "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.setState({ assertionCalls: 1 }); });\n",
         "import { test } from 'vitest';\ntest('x', ({ expect: e }) => { e.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",
