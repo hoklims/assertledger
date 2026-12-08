@@ -806,6 +806,9 @@ struct PolicyCtx<'a> {
     validated_spy_global_nodes: HashSet<NodeId>,
     validated_stub_const_symbols: HashMap<SymbolId, NodeId>,
     error_local_symbols: HashSet<SymbolId>,
+    error_subclass_symbols: HashSet<SymbolId>,
+    error_subclass_spans: Vec<oxc_span::Span>,
+    opaque_object_symbols: HashSet<SymbolId>,
     safe_literal_dom_symbols: HashSet<SymbolId>,
     tainted_dom_symbols: HashSet<SymbolId>,
     aliased_reflect: bool,
@@ -845,6 +848,9 @@ impl<'a> PolicyCtx<'a> {
             validated_spy_global_nodes: HashSet::new(),
             validated_stub_const_symbols: HashMap::new(),
             error_local_symbols: HashSet::new(),
+            error_subclass_symbols: HashSet::new(),
+            error_subclass_spans: Vec::new(),
+            opaque_object_symbols: HashSet::new(),
             safe_literal_dom_symbols: HashSet::new(),
             tainted_dom_symbols: HashSet::new(),
             aliased_reflect: false,
@@ -859,6 +865,11 @@ impl<'a> PolicyCtx<'a> {
         if self.rejected {
             return;
         }
+
+        // Pass 1a: Collect `Error` subclasses (`class E extends Error`), transitive error-local
+        // aliases/helper params, and candidate deserialized/opaque object locals so `Object.assign(this, JSON.parse(...))`
+        // and `throw JSON.parse(...)` cannot forge assertion metadata.
+        self.collect_error_subclasses_and_opaque_objects();
 
         // Pass 1b: Collect Vitest `TestContext` callback parameters (`test('...', (ctx) => ...)`)
         // and any symbols aliased/destructured from `*.expect` so `ctx.expect.extend(...)` and
@@ -2602,14 +2613,17 @@ impl<'a> PolicyCtx<'a> {
                             factory_call_syms,
                             depth + 1,
                         ),
-                    Expression::FunctionExpression(func) => self
-                        .register_returned_callbacks_from_fn_body(
+                    Expression::FunctionExpression(func) => {
+                        let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                        self.register_returned_callbacks_from_fn_body(
                             func.body.as_deref(),
+                            Some(&forwarded),
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
                             depth + 1,
-                        ),
+                        )
+                    }
                     _ => false,
                 }
             }
@@ -2646,6 +2660,36 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn collect_unmodified_param_symbols(
+        &self,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+    ) -> HashSet<SymbolId> {
+        let mut out = HashSet::new();
+        for p in &params.items {
+            collect_binding_symbols(&p.pattern, &mut |sym, _| {
+                if !self
+                    .scoping
+                    .get_resolved_references(sym)
+                    .any(|r| r.is_write())
+                {
+                    out.insert(sym);
+                }
+            });
+        }
+        if let Some(rest) = &params.rest {
+            collect_binding_symbols(&rest.rest.argument, &mut |sym, _| {
+                if !self
+                    .scoping
+                    .get_resolved_references(sym)
+                    .any(|r| r.is_write())
+                {
+                    out.insert(sym);
+                }
+            });
+        }
+        out
+    }
+
     fn resolve_factory_callback_symbol(
         &mut self,
         sym: SymbolId,
@@ -2655,13 +2699,17 @@ impl<'a> PolicyCtx<'a> {
     ) -> bool {
         let decl_node = self.scoping.symbol_declaration(sym);
         match self.nodes.kind(decl_node) {
-            AstKind::Function(f) => self.register_returned_callbacks_from_fn_body(
-                f.body.as_deref(),
-                ctx_param_idx,
-                callback_fn_syms,
-                factory_call_syms,
-                1,
-            ),
+            AstKind::Function(f) => {
+                let forwarded = self.collect_unmodified_param_symbols(&f.params);
+                self.register_returned_callbacks_from_fn_body(
+                    f.body.as_deref(),
+                    Some(&forwarded),
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    1,
+                )
+            }
             AstKind::VariableDeclarator(vd) => {
                 let Some(init) = &vd.init else {
                     return false;
@@ -2675,14 +2723,17 @@ impl<'a> PolicyCtx<'a> {
                             factory_call_syms,
                             1,
                         ),
-                    Expression::FunctionExpression(func) => self
-                        .register_returned_callbacks_from_fn_body(
+                    Expression::FunctionExpression(func) => {
+                        let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                        self.register_returned_callbacks_from_fn_body(
                             func.body.as_deref(),
+                            Some(&forwarded),
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
                             1,
-                        ),
+                        )
+                    }
                     _ => false,
                 }
             }
@@ -2698,9 +2749,11 @@ impl<'a> PolicyCtx<'a> {
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
         depth: usize,
     ) -> bool {
+        let forwarded = self.collect_unmodified_param_symbols(&arrow.params);
         if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
             return self.register_returned_callbacks_from_fn_body(
                 Some(body),
+                Some(&forwarded),
                 ctx_param_idx,
                 callback_fn_syms,
                 factory_call_syms,
@@ -2710,14 +2763,10 @@ impl<'a> PolicyCtx<'a> {
         let Some(expr) = arrow.body.as_expression() else {
             return false;
         };
-        // If the wrapper directly returns one of its own parameters (e.g. `const wrap = fn => fn`),
-        // we already propagated context into the wrapper's call arguments!
+        // If the wrapper directly returns one of its own unmodified parameters
+        // (e.g. `const wrap = fn => fn`), we already propagated context into the wrapper's call arguments!
         if let Expression::Identifier(id) = unwrap_ts_and_parens(expr)
-            && self.ref_symbol(id).is_some_and(|s| {
-                arrow.params.items.iter().any(|p| {
-                    matches!(&p.pattern, BindingPattern::BindingIdentifier(pi) if pi.symbol_id.get() == Some(s))
-                })
-            })
+            && self.ref_symbol(id).is_some_and(|s| forwarded.contains(&s))
         {
             return true;
         }
@@ -2733,6 +2782,7 @@ impl<'a> PolicyCtx<'a> {
     fn register_returned_callbacks_from_fn_body(
         &mut self,
         body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        forwarded_params: Option<&HashSet<SymbolId>>,
         ctx_param_idx: usize,
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
@@ -2746,6 +2796,7 @@ impl<'a> PolicyCtx<'a> {
         for stmt in &body.statements {
             self.visit_stmt_for_returned_callbacks(
                 stmt,
+                forwarded_params,
                 ctx_param_idx,
                 callback_fn_syms,
                 factory_call_syms,
@@ -2761,6 +2812,7 @@ impl<'a> PolicyCtx<'a> {
     fn visit_stmt_for_returned_callbacks(
         &mut self,
         stmt: &Statement<'_>,
+        forwarded_params: Option<&HashSet<SymbolId>>,
         ctx_param_idx: usize,
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
@@ -2775,6 +2827,12 @@ impl<'a> PolicyCtx<'a> {
                     *all_resolved = false;
                     return;
                 };
+                if let Some(fps) = forwarded_params
+                    && let Expression::Identifier(id) = unwrap_ts_and_parens(arg)
+                    && self.ref_symbol(id).is_some_and(|s| fps.contains(&s))
+                {
+                    return;
+                }
                 if !self.register_callback_expr_for_context(
                     arg,
                     ctx_param_idx,
@@ -2789,6 +2847,7 @@ impl<'a> PolicyCtx<'a> {
                 for s in &b.body {
                     self.visit_stmt_for_returned_callbacks(
                         s,
+                        forwarded_params,
                         ctx_param_idx,
                         callback_fn_syms,
                         factory_call_syms,
@@ -2801,6 +2860,7 @@ impl<'a> PolicyCtx<'a> {
             Statement::IfStatement(ifs) => {
                 self.visit_stmt_for_returned_callbacks(
                     &ifs.consequent,
+                    forwarded_params,
                     ctx_param_idx,
                     callback_fn_syms,
                     factory_call_syms,
@@ -2811,6 +2871,7 @@ impl<'a> PolicyCtx<'a> {
                 if let Some(alt) = &ifs.alternate {
                     self.visit_stmt_for_returned_callbacks(
                         alt,
+                        forwarded_params,
                         ctx_param_idx,
                         callback_fn_syms,
                         factory_call_syms,
@@ -2824,6 +2885,7 @@ impl<'a> PolicyCtx<'a> {
                 for s in &ts.block.body {
                     self.visit_stmt_for_returned_callbacks(
                         s,
+                        forwarded_params,
                         ctx_param_idx,
                         callback_fn_syms,
                         factory_call_syms,
@@ -2836,6 +2898,7 @@ impl<'a> PolicyCtx<'a> {
                     for s in &h.body.body {
                         self.visit_stmt_for_returned_callbacks(
                             s,
+                            forwarded_params,
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
@@ -2849,6 +2912,7 @@ impl<'a> PolicyCtx<'a> {
                     for s in &f.body {
                         self.visit_stmt_for_returned_callbacks(
                             s,
+                            forwarded_params,
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
@@ -2864,6 +2928,7 @@ impl<'a> PolicyCtx<'a> {
                     for s in &c.consequent {
                         self.visit_stmt_for_returned_callbacks(
                             s,
+                            forwarded_params,
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
@@ -2877,6 +2942,7 @@ impl<'a> PolicyCtx<'a> {
             Statement::LabeledStatement(ls) => {
                 self.visit_stmt_for_returned_callbacks(
                     &ls.body,
+                    forwarded_params,
                     ctx_param_idx,
                     callback_fn_syms,
                     factory_call_syms,
@@ -4653,6 +4719,13 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                 }
+                AstKind::ThrowStatement(ts) => {
+                    if self.is_candidate && self.expr_is_opaque_deserialized_object(&ts.argument, 0)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
                 AstKind::IdentifierReference(id) => {
                     if self.identifier_reference_is_forbidden(node_id, id) {
                         self.rejected = true;
@@ -5041,6 +5114,17 @@ impl<'a> PolicyCtx<'a> {
         _op: AssignmentOperator,
     ) -> bool {
         let rhs_is_forged_assertion_str = self.expr_contains_forged_assertion_str(right, 0);
+        // Allow idiomatic `this.name = 'MyAppError'` inside an `Error` subclass when the RHS is
+        // a plain, non-forged static string literal.
+        if !rhs_is_forged_assertion_str
+            && let AssignmentTarget::StaticMemberExpression(m) = left
+            && m.property.name.as_str() == "name"
+            && let Expression::ThisExpression(te) = unwrap_ts_and_parens(&m.object)
+            && self.span_is_inside_error_subclass(te.span)
+            && matches!(static_string_literal(right, self.source), Some((_, false)))
+        {
+            return false;
+        }
         self.assignment_target_is_forbidden(left, rhs_is_forged_assertion_str)
     }
 
@@ -5108,6 +5192,24 @@ impl<'a> PolicyCtx<'a> {
                         return true;
                     }
                     return false;
+                }
+                Expression::ThisExpression(te) if self.span_is_inside_error_subclass(te.span) => {
+                    let Some(fp) = final_prop else {
+                        return true;
+                    };
+                    return matches!(
+                        fp,
+                        "stack"
+                            | "stacks"
+                            | "showDiff"
+                            | "code"
+                            | "actual"
+                            | "expected"
+                            | "operator"
+                            | "expect"
+                            | "assert"
+                            | "chai"
+                    ) || (self.is_candidate && fp == "name");
                 }
                 Expression::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
@@ -5573,7 +5675,10 @@ impl<'a> PolicyCtx<'a> {
                     if self.expr_touches_protected_or_global(target) {
                         return true;
                     }
-                    if self.is_candidate && self.expr_is_error_instance_or_local(target) {
+                    if self.expr_is_error_instance_or_local(target)
+                        && (self.is_candidate
+                            || !self.object_assign_sources_are_strictly_safe_literals(call))
+                    {
                         return true;
                     }
                 }
@@ -5696,12 +5801,295 @@ impl<'a> PolicyCtx<'a> {
         false
     }
 
+    fn span_is_inside_error_subclass(&self, span: oxc_span::Span) -> bool {
+        self.error_subclass_spans
+            .iter()
+            .any(|s| span.start >= s.start && span.end <= s.end)
+    }
+
+    fn collect_error_subclasses_and_opaque_objects(&mut self) {
+        // 1. Fixed-point collect all `class ... extends Error` (directly or transitively).
+        for _ in 0..8 {
+            let mut changed = false;
+            for (nid, node) in self.nodes.iter_enumerated() {
+                let AstKind::Class(cls) = node.kind() else {
+                    continue;
+                };
+                let Some(heritage) = &cls.heritage else {
+                    continue;
+                };
+                let extends_error = match unwrap_ts_and_parens(&heritage.expression) {
+                    Expression::Identifier(id) => {
+                        is_error_ctor_name(id.name.as_str())
+                            || self
+                                .ref_symbol(id)
+                                .is_some_and(|s| self.error_subclass_symbols.contains(&s))
+                    }
+                    Expression::StaticMemberExpression(m) => {
+                        is_error_ctor_name(m.property.name.as_str())
+                    }
+                    _ => false,
+                };
+                if !extends_error {
+                    continue;
+                }
+                if !self.error_subclass_spans.contains(&cls.span) {
+                    self.error_subclass_spans.push(cls.span);
+                    changed = true;
+                }
+                if let Some(cid) = &cls.id
+                    && let Some(sym) = cid.symbol_id.get()
+                {
+                    changed |= self.error_subclass_symbols.insert(sym);
+                }
+                if let AstKind::VariableDeclarator(vd) = self.nodes.parent_kind(nid)
+                    && let BindingPattern::BindingIdentifier(bid) = &vd.id
+                    && let Some(sym) = bid.symbol_id.get()
+                {
+                    changed |= self.error_subclass_symbols.insert(sym);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 2. Fixed-point propagate `error_local_symbols` across `new ErrorSubclass()`,
+        //    `const self = this` inside an Error subclass, aliases, and local helper params
+        //    called with an error instance/local/`this`.
+        for _ in 0..8 {
+            let mut changed = false;
+            for node in self.nodes.iter() {
+                match node.kind() {
+                    AstKind::VariableDeclarator(vd) => {
+                        let Some(init) = &vd.init else {
+                            continue;
+                        };
+                        if self.expr_is_error_instance_or_local(init)
+                            && let BindingPattern::BindingIdentifier(bid) = &vd.id
+                            && let Some(sym) = bid.symbol_id.get()
+                        {
+                            changed |= self.error_local_symbols.insert(sym);
+                        }
+                    }
+                    AstKind::AssignmentExpression(assign) => {
+                        if self.expr_is_error_instance_or_local(&assign.right)
+                            && let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) =
+                                &assign.left
+                            && let Some(sym) = self.ref_symbol(lhs_id)
+                        {
+                            changed |= self.error_local_symbols.insert(sym);
+                        }
+                    }
+                    AstKind::CallExpression(call) => {
+                        let Expression::Identifier(callee_id) = unwrap_ts_and_parens(&call.callee)
+                        else {
+                            continue;
+                        };
+                        let Some(callee_sym) = self.ref_symbol(callee_id) else {
+                            continue;
+                        };
+                        let decl_node = self.scoping.symbol_declaration(callee_sym);
+                        let params_opt: Option<&[FormalParameter<'_>]> =
+                            match self.nodes.kind(decl_node) {
+                                AstKind::Function(f) => Some(&f.params.items),
+                                AstKind::VariableDeclarator(vd) => {
+                                    vd.init.as_ref().and_then(|init| {
+                                        match unwrap_ts_and_parens(init) {
+                                            Expression::ArrowFunctionExpression(a) => {
+                                                Some(a.params.items.as_slice())
+                                            }
+                                            Expression::FunctionExpression(f) => {
+                                                Some(f.params.items.as_slice())
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
+                        let Some(params) = params_opt else {
+                            continue;
+                        };
+                        for (idx, arg) in call.arguments.iter().enumerate() {
+                            let Some(arg_expr) = arg.as_expression() else {
+                                continue;
+                            };
+                            if self.expr_is_error_instance_or_local(arg_expr)
+                                && let Some(param) = params.get(idx)
+                            {
+                                collect_binding_symbols(&param.pattern, &mut |psym, _| {
+                                    changed |= self.error_local_symbols.insert(psym);
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // 3. In candidates, track opaque/deserialized objects (`JSON.parse(...)`,
+        //    `Object.fromEntries(...)`, `structuredClone(...)`, `Object.assign(...)`, and
+        //    objects mutated via `Object.assign` from non-literal sources) so they cannot
+        //    be thrown to synthesize structured assertion metadata.
+        if self.is_candidate {
+            for _ in 0..8 {
+                let mut changed = false;
+                for node in self.nodes.iter() {
+                    match node.kind() {
+                        AstKind::VariableDeclarator(vd) => {
+                            let Some(init) = &vd.init else {
+                                continue;
+                            };
+                            if self.expr_is_opaque_deserialized_object(init, 0)
+                                && let BindingPattern::BindingIdentifier(bid) = &vd.id
+                                && let Some(sym) = bid.symbol_id.get()
+                            {
+                                changed |= self.opaque_object_symbols.insert(sym);
+                            }
+                        }
+                        AstKind::AssignmentExpression(assign) => {
+                            if self.expr_is_opaque_deserialized_object(&assign.right, 0)
+                                && let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) =
+                                    &assign.left
+                                && let Some(sym) = self.ref_symbol(lhs_id)
+                            {
+                                changed |= self.opaque_object_symbols.insert(sym);
+                            }
+                        }
+                        AstKind::CallExpression(call) => {
+                            if let Expression::StaticMemberExpression(m) =
+                                unwrap_ts_and_parens(&call.callee)
+                                && m.property.name.as_str() == "assign"
+                                && matches!(
+                                    unwrap_ts_and_parens(&m.object),
+                                    Expression::Identifier(id) if id.name.as_str() == "Object"
+                                )
+                                && !self.object_assign_sources_are_strictly_safe_literals(call)
+                                && let Some(arg0) =
+                                    call.arguments.first().and_then(|a| a.as_expression())
+                                && let Expression::Identifier(tid) = unwrap_ts_and_parens(arg0)
+                                && let Some(sym) = self.ref_symbol(tid)
+                            {
+                                changed |= self.opaque_object_symbols.insert(sym);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn object_assign_sources_are_strictly_safe_literals(&self, call: &CallExpression<'_>) -> bool {
+        for arg in call.arguments.iter().skip(1) {
+            let Some(expr) = arg.as_expression() else {
+                return false;
+            };
+            let Expression::ObjectExpression(obj) = unwrap_ts_and_parens(expr) else {
+                return false;
+            };
+            for prop in &obj.properties {
+                match prop {
+                    oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => return false,
+                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
+                        if p.computed {
+                            return false;
+                        }
+                        let Some(key) = static_property_key_name(&p.key, self.source) else {
+                            return false;
+                        };
+                        if matches!(
+                            key.as_str(),
+                            "name"
+                                | "code"
+                                | "stack"
+                                | "stacks"
+                                | "showDiff"
+                                | "actual"
+                                | "expected"
+                                | "operator"
+                                | "expect"
+                                | "assert"
+                                | "chai"
+                                | "__proto__"
+                                | "constructor"
+                                | "prototype"
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn expr_is_opaque_deserialized_object(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|s| self.opaque_object_symbols.contains(&s)),
+            Expression::CallExpression(call) => match unwrap_ts_and_parens(&call.callee) {
+                Expression::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    match unwrap_ts_and_parens(&m.object) {
+                        Expression::Identifier(id) if id.name.as_str() == "JSON" => prop == "parse",
+                        Expression::Identifier(id) if id.name.as_str() == "Object" => {
+                            prop == "fromEntries"
+                                || (prop == "assign"
+                                    && !self.object_assign_sources_are_strictly_safe_literals(call))
+                        }
+                        _ => false,
+                    }
+                }
+                Expression::Identifier(id) => id.name.as_str() == "structuredClone",
+                _ => false,
+            },
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                    self.expr_is_opaque_deserialized_object(&sp.argument, depth + 1)
+                }
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_) => false,
+            }),
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_opaque_deserialized_object(&c.consequent, depth + 1)
+                    || self.expr_is_opaque_deserialized_object(&c.alternate, depth + 1)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_is_opaque_deserialized_object(&l.left, depth + 1)
+                    || self.expr_is_opaque_deserialized_object(&l.right, depth + 1)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_is_opaque_deserialized_object(last, depth + 1)),
+            _ => false,
+        }
+    }
+
     fn expr_is_error_instance_or_local(&self, expr: &Expression<'_>) -> bool {
         match unwrap_ts_and_parens(expr) {
-            Expression::NewExpression(ne) => matches!(
-                unwrap_ts_and_parens(&ne.callee),
-                Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
-            ),
+            Expression::ThisExpression(te) => self.span_is_inside_error_subclass(te.span),
+            Expression::NewExpression(ne) => match unwrap_ts_and_parens(&ne.callee) {
+                Expression::Identifier(id) => {
+                    is_error_ctor_name(id.name.as_str())
+                        || self
+                            .ref_symbol(id)
+                            .is_some_and(|s| self.error_subclass_symbols.contains(&s))
+                }
+                _ => false,
+            },
             Expression::CallExpression(ce) => matches!(
                 unwrap_ts_and_parens(&ce.callee),
                 Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
@@ -5709,6 +6097,18 @@ impl<'a> PolicyCtx<'a> {
             Expression::Identifier(id) => self
                 .ref_symbol(id)
                 .is_some_and(|sym| self.error_local_symbols.contains(&sym)),
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_error_instance_or_local(&c.consequent)
+                    || self.expr_is_error_instance_or_local(&c.alternate)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_is_error_instance_or_local(&l.left)
+                    || self.expr_is_error_instance_or_local(&l.right)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_is_error_instance_or_local(last)),
             _ => false,
         }
     }

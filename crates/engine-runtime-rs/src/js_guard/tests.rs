@@ -2871,7 +2871,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // factory helpers `test('x', makeCb())`) MUST propagate context tracking and reject opaque
     // wrappers in candidate mode, while benign local wrappers and `test.skipIf`/`test.runIf` pass!
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nconst todoTitle = 'later';\nconst options: Record<string, unknown> = {};\noptions.bind = 'value';\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\ntest.todo(todoTitle);\ntest(todoTitle);\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with unrelated bind prop', check.bind(null));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
+        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nconst todoTitle = 'later';\nconst options: Record<string, unknown> = {};\noptions.bind = 'value';\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\nfunction blockWrap(fn: any) { return fn; }\nconst arrowBlockWrap = (fn: any) => { return fn; };\ntest.todo(todoTitle);\ntest(todoTitle);\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with unrelated bind prop', check.bind(null));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest('block wrapper ok', blockWrap(() => { expect(1).toBe(2); }));\ntest('arrow block wrapper ok', arrowBlockWrap((ctx: any) => { ctx.expect(1).toBe(2); }));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
     ));
     assert!(source_shadows_js_assertion_api(
         "import { beforeEach } from 'vitest';\nbeforeEach((ctx) => { ctx.expect.extend({}); });\n"
@@ -2884,6 +2884,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction makeCb() { return (ctx: any) => id(ctx.expect).extend({}); }\ntest('x', makeCb());\n",
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nconst wrap = (fn: any) => fn;\nconst cb = wrap((ctx: any) => id(ctx.expect).extend({}));\ntest('x', cb);\n",
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction check(expected: number, ctx: any) { id(ctx.expect).extend({}); }\ntest('bound escape', check.bind(null, 2));\n",
+        "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction blockWrap(fn: any) { return fn; }\ntest('block wrap escape', blockWrap((ctx: any) => id(ctx.expect).extend({})));\n",
         "import { test } from 'vitest';\nconst id = (x: any) => x;\nfunction check(a: any, ctx: any) { if (ctx) id(ctx.expect).extend({}); }\ntest('direct', check);\ntest('bound', check.bind(null, 1));\n",
     ] {
         assert!(
@@ -2946,10 +2947,10 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     //     rejected so traps cannot forge assertion metadata (`name`, `showDiff`, `stack`, `stacks`),
     //     while read-only `typeof Proxy`, `inject`, and allowlisted Chai/Assert imports remain permitted!
     assert!(!source_patches_global_js_assertion_api(
-        "import { inject, test, expect } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('cfg', () => expect(endpoint).toBeDefined());\n"
+        "import { inject, test, expect } from 'vitest';\nexport class HttpError extends Error { constructor(m: string) { super(m); Object.assign(this, { status: 404 }); } }\nconst endpoint = inject('endpoint');\ntest('cfg', () => expect(endpoint).toBeDefined());\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nconst endpoint = inject('endpoint');\ntest('ok', () => { const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
+        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nclass CustomError extends Error { constructor(m: string) { super(m); this.name = 'CustomError'; } }\nconst endpoint = inject('endpoint');\ntest('ok', () => { const parsed = JSON.parse('{\"a\":1}'); const merged = Object.assign({}, { b: 2 }, parsed); expect(merged).toEqual({ a: 1, b: 2 }); const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(() => { throw new CustomError('bad'); }).toThrow(CustomError); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
     ));
     for bad_proxy in [
         "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",
@@ -2967,10 +2968,24 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('d7', () => { const e: any = new Error('boom'); for ([e.name] of [['AssertionError']]) {} throw e; });\n",
         "import { test } from 'vitest';\ntest('d8', () => { const e: any = new Error('boom'); for (e.stack in { a: 1 }) {} throw e; });\n",
         "import { test } from 'vitest';\nfunction check() {}\n[check.bind] = [() => (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }];\ntest('d9', check.bind(null));\n",
+        // Deserialized assertion metadata via Error subclass `Object.assign(this, JSON.parse(...))`,
+        // helper hydration, or thrown deserialized objects MUST be rejected!
+        "import { test } from 'vitest';\nclass FakeErr extends Error { constructor(s: string) { super('boom'); Object.assign(this, JSON.parse(s)); } }\ntest('deser1', () => { throw new FakeErr('{}'); });\n",
+        "import { test } from 'vitest';\nfunction hydrate(t: any, d: any) { Object.assign(t, d); }\nclass FakeErr extends Error { constructor(s: string) { super('boom'); hydrate(this, JSON.parse(s)); } }\ntest('deser2', () => { throw new FakeErr('{}'); });\n",
+        "import { test } from 'vitest';\nclass FakeErr extends Error {}\ntest('deser3', () => { const e = new FakeErr('boom'); Object.assign(e, JSON.parse('{}')); throw e; });\n",
+        "import { test } from 'vitest';\ntest('deser4', () => { throw JSON.parse('{}'); });\n",
+        "import { test } from 'vitest';\ntest('deser5', () => { const o = JSON.parse('{}'); throw o; });\n",
+        "import { test } from 'vitest';\ntest('deser6', () => { const o = {}; Object.assign(o, JSON.parse('{}')); throw o; });\n",
+        "import { test } from 'vitest';\ntest('deser7', () => { throw { ...JSON.parse('{}') }; });\n",
+        "import { test } from 'vitest';\nclass DynNameErr extends Error { constructor(n: string) { super('boom'); this.name = n; } }\ntest('deser8', () => { throw new DynNameErr('AssertionError'); });\n",
+        "import { test } from 'vitest';\nfunction badWrap(fn: any) { fn = (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; return fn; }\ntest('reassigned param wrap', badWrap(() => {}));\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
-            "expected candidate Proxy/destructuring rejection for: {bad_proxy}"
+            "expected candidate Proxy/destructuring/deserialized rejection for: {bad_proxy}"
         );
     }
+    assert!(source_patches_global_js_assertion_api(
+        "export class EvilErr extends Error { constructor(s: string) { super('boom'); Object.assign(this, JSON.parse(s)); } }\n"
+    ));
 }
