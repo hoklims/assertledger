@@ -2766,7 +2766,7 @@ impl<'a> PolicyCtx<'a> {
             match node.kind() {
                 AstKind::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
-                    // 1. Prototype/constructor/DOM-window/V8-stack escapes everywhere.
+                    // 1. Prototype/constructor/codegen/DOM-window/V8-stack escapes everywhere.
                     if matches!(
                         prop,
                         "constructor"
@@ -2779,7 +2779,26 @@ impl<'a> PolicyCtx<'a> {
                             | "contentWindow"
                             | "captureStackTrace"
                             | "prepareStackTrace"
+                            | "eval"
+                            | "Function"
+                            | "AsyncFunction"
+                            | "GeneratorFunction"
+                            | "AsyncGeneratorFunction"
                     ) {
+                        self.rejected = true;
+                        return;
+                    }
+                    // 1b. Reject dangerous/global property reads on `this` outside strict ES6 class bodies
+                    //     (e.g. sloppy CommonJS `(function(){ return this.process })()`, `this.globalThis`, `this.Object`).
+                    if matches!(
+                        unwrap_ts_and_parens(&m.object),
+                        Expression::ThisExpression(_)
+                    ) && !self.is_inside_class_body(node_id)
+                        && (is_protected_js_binding_name(prop)
+                            || is_global_object_name(prop)
+                            || is_dangerous_global_chain_member(prop)
+                            || is_dangerous_computed_key(prop))
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -2816,6 +2835,11 @@ impl<'a> PolicyCtx<'a> {
                             || matches!(
                                 unwrap_ts_and_parens(&m.object),
                                 Expression::Identifier(id) if id.name.as_str() == "process"
+                            )
+                            || matches!(
+                                unwrap_ts_and_parens(&m.object),
+                                Expression::StaticMemberExpression(inner)
+                                    if inner.property.name.as_str() == "process"
                             ))
                     {
                         self.rejected = true;
@@ -3077,6 +3101,14 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                 }
+                AstKind::ThisExpression(_) => {
+                    // In candidates, reject `this` outside strict ES6 class bodies so sloppy CommonJS
+                    // cannot recover the global object via `(function () { return this; })()`.
+                    if self.is_candidate && !self.is_inside_class_body(node_id) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
                 AstKind::PropertyDefinition(pd) => {
                     let is_ambient = pd.declare
                         || (self.is_in_ambient_declaration(node_id) && pd.value.is_none());
@@ -3128,6 +3160,12 @@ impl<'a> PolicyCtx<'a> {
                 _ => {}
             }
         }
+    }
+
+    fn is_inside_class_body(&self, node_id: NodeId) -> bool {
+        self.nodes
+            .ancestor_kinds(node_id)
+            .any(|k| matches!(k, AstKind::ClassBody(_)))
     }
 
     fn is_in_ambient_declaration(&self, node_id: NodeId) -> bool {

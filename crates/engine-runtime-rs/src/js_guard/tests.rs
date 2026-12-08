@@ -2159,4 +2159,29 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_patches_global_js_assertion_api(
         "import { expect as check } from 'vitest';\nexport const softFn = check.soft;\n"
     ));
+
+    // 21. Codegen properties (`.Function`, `.eval`, `.AsyncFunction`) and sloppy-mode `this`
+    //     global recovery (`(function () { return this.Function; })()`, `(function () { return this; })()`)
+    //     MUST be rejected, while strict ES6 class `this` usage remains allowed!
+    assert!(source_shadows_js_assertion_api(
+        "const F = (function () { return this.Function; })();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const F = (function () { return this.Function; })();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const g = (function () { return this; })();\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const e = (function () { return this.eval; })();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const p = (function () { return this.process; })();\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const b = globalObj.process.binding('contextify');\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\nclass Counter { count = 0; inc() { this.count += 1; return this.count; } }\ntest('class this', () => { expect(new Counter().inc()).toBe(1); });\n"
+    ));
 }
