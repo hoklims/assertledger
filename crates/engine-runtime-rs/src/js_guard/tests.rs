@@ -2320,17 +2320,17 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<template><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
+        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<template><Welcome onboarding=\"Welcome back\" /><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
     )
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<p>{value.replace(/}/g, '')}</p>\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n{#if\nready}<p>{value.replace(/}/g, '')}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (getKey(item, idx))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.astro"),
-        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<h1>{title}</h1>\n",
+        "---\n---\n<script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script>\n<div is:raw>{not valid javascript}</div>\n<h1>{title}</h1>\n",
     )
     .expect("write Good.astro");
     let mut sfc_ok_cands = HashMap::new();
@@ -2354,6 +2354,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_ok_cands
     ));
     let _ = std::fs::remove_file(sfc_tpl_ws.join("src/FakeClose.vue"));
+
+    // Svelte quoted-attribute interpolation (`title="hi {globalThis.expect = 1}"`) MUST be audited!
+    std::fs::write(
+        sfc_tpl_ws.join("src/BadQuotedAttr.svelte"),
+        "<div title=\"hello {(globalThis.expect = () => {})}\">x</div>\n",
+    )
+    .expect("write BadQuotedAttr.svelte");
+    assert!(workspace_shadows_js_assertion_api(
+        &sfc_tpl_ws,
+        &sfc_ok_cands
+    ));
+    let _ = std::fs::remove_file(sfc_tpl_ws.join("src/BadQuotedAttr.svelte"));
 
     // Unquoted Vue binding with division `/` MUST NOT truncate before the malicious RHS!
     std::fs::write(
@@ -2440,4 +2452,16 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test, expect } from 'vitest';\ntest('object boxing', () => {\n  expect(Object('abc')).toEqual(expect.any(Object));\n  expect(new Object()).toEqual({});\n});\n"
     ));
     assert!(source_shadows_js_assertion_api("const O = Object;\n"));
+
+    // 32. Read-only `expect.any(Function)` MUST be allowed in both workspace and candidate tests,
+    //     while invoking or aliasing `Function` remains strictly rejected!
+    assert!(!source_patches_global_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); });\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const f = Function('return 1');\n"
+    ));
 }

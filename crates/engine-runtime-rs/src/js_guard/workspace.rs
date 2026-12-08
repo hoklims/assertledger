@@ -97,11 +97,16 @@ fn extract_sfc_executable_blocks(
             }
             continue;
         }
-        // Keep Svelte/Astro `{ ... }` expressions intact so `<script>` inside JS strings is never split.
+        // Keep Svelte/Astro `{ ... }` expressions intact so `<script>` inside JS strings is never split
+        // (fall through to `extract_brace_template_blocks` on unclosed/raw `is:raw` braces).
         if kind != "vue" && bytes[pos] == b'{' {
-            let end = find_matching_brace(rest, pos + 1)?;
-            markup.push_str(&rest[pos..end + 1]);
-            pos = end + 1;
+            if let Ok(end) = find_matching_brace(rest, pos + 1) {
+                markup.push_str(&rest[pos..end + 1]);
+                pos = end + 1;
+            } else {
+                markup.push('{');
+                pos += 1;
+            }
             continue;
         }
         if bytes[pos] != b'<' {
@@ -449,15 +454,19 @@ fn extract_vue_template_blocks(
             }
 
             let enters_v_pre = v_pre_depth > 0 || html_attrs_has_name(&lower_attrs, "v-pre");
+            let is_html_el = tag_name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase());
             if enters_v_pre {
-                // Inside `v-pre`, Vue ignores directives and mustaches, but raw DOM `on*` handlers
-                // can still execute in browsers, so audit raw DOM events only.
-                extract_tag_directive_attrs(attrs, false, blocks)?;
+                // Inside `v-pre`, Vue ignores directives and mustaches, but raw HTML `on*` handlers
+                // can still execute in browsers, so audit known DOM events on HTML elements only.
+                extract_tag_directive_attrs(attrs, false, is_html_el, blocks)?;
                 if !self_closing {
                     v_pre_depth += 1;
                 }
             } else {
-                extract_tag_directive_attrs(attrs, true, blocks)?;
+                extract_tag_directive_attrs(attrs, true, is_html_el, blocks)?;
             }
             i = tag_end + 1;
             continue;
@@ -691,9 +700,131 @@ fn find_html_tag_end(src: &str, start: usize) -> Result<usize, ()> {
     Err(())
 }
 
+fn is_known_html_event_handler_attr(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "onabort"
+            | "onafterprint"
+            | "onanimationcancel"
+            | "onanimationend"
+            | "onanimationiteration"
+            | "onanimationstart"
+            | "onauxclick"
+            | "onbeforeinput"
+            | "onbeforematch"
+            | "onbeforeprint"
+            | "onbeforetoggle"
+            | "onbeforeunload"
+            | "onblur"
+            | "oncancel"
+            | "oncanplay"
+            | "oncanplaythrough"
+            | "onchange"
+            | "onclick"
+            | "onclose"
+            | "oncompositionend"
+            | "oncompositionstart"
+            | "oncompositionupdate"
+            | "oncontextlost"
+            | "oncontextmenu"
+            | "oncontextrestored"
+            | "oncopy"
+            | "oncuechange"
+            | "oncut"
+            | "ondblclick"
+            | "ondrag"
+            | "ondragend"
+            | "ondragenter"
+            | "ondragleave"
+            | "ondragover"
+            | "ondragstart"
+            | "ondrop"
+            | "ondurationchange"
+            | "onemptied"
+            | "onended"
+            | "onerror"
+            | "onfocus"
+            | "onfocusin"
+            | "onfocusout"
+            | "onformdata"
+            | "ongotpointercapture"
+            | "onhashchange"
+            | "oninput"
+            | "oninvalid"
+            | "onkeydown"
+            | "onkeypress"
+            | "onkeyup"
+            | "onlanguagechange"
+            | "onload"
+            | "onloadeddata"
+            | "onloadedmetadata"
+            | "onloadstart"
+            | "onlostpointercapture"
+            | "onmessage"
+            | "onmessageerror"
+            | "onmousedown"
+            | "onmouseenter"
+            | "onmouseleave"
+            | "onmousemove"
+            | "onmouseout"
+            | "onmouseover"
+            | "onmouseup"
+            | "onoffline"
+            | "ononline"
+            | "onpagehide"
+            | "onpageshow"
+            | "onpaste"
+            | "onpause"
+            | "onplay"
+            | "onplaying"
+            | "onpointercancel"
+            | "onpointerdown"
+            | "onpointerenter"
+            | "onpointerleave"
+            | "onpointermove"
+            | "onpointerout"
+            | "onpointerover"
+            | "onpointerup"
+            | "onpopstate"
+            | "onprogress"
+            | "onratechange"
+            | "onrejectionhandled"
+            | "onreset"
+            | "onresize"
+            | "onscroll"
+            | "onscrollend"
+            | "onsearch"
+            | "onsecuritypolicyviolation"
+            | "onseeked"
+            | "onseeking"
+            | "onselect"
+            | "onslotchange"
+            | "onstalled"
+            | "onstorage"
+            | "onsubmit"
+            | "onsuspend"
+            | "ontimeupdate"
+            | "ontoggle"
+            | "ontouchcancel"
+            | "ontouchend"
+            | "ontouchmove"
+            | "ontouchstart"
+            | "ontransitioncancel"
+            | "ontransitionend"
+            | "ontransitionrun"
+            | "ontransitionstart"
+            | "onunhandledrejection"
+            | "onunload"
+            | "onvolumechange"
+            | "onwaiting"
+            | "onwheel"
+    )
+}
+
 fn extract_tag_directive_attrs(
     attrs: &str,
     vue_mode: bool,
+    is_html_element: bool,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let bytes = attrs.as_bytes();
@@ -767,7 +898,7 @@ fn extract_tag_directive_attrs(
         }
 
         let lower_name = attr_name.to_ascii_lowercase();
-        let is_dom_event = lower_name.starts_with("on") && lower_name.len() > 2;
+        let is_dom_event = is_html_element && is_known_html_event_handler_attr(&lower_name);
         if vue_mode {
             // Dynamic directive argument (e.g. `:[expr]="val"` or `@[expr]="val"`): audit the bracket expr too!
             if let Some(lb) = attr_name.find('[')
@@ -822,7 +953,14 @@ fn extract_brace_template_blocks(
 ) -> Result<(), ()> {
     let bytes = markup.as_bytes();
     let mut i = 0usize;
+    let mut astro_raw_depth = 0usize;
     while i < bytes.len() {
+        if bytes[i..].starts_with(b"</") {
+            let tag_end = find_html_tag_end(markup, i + 2)?;
+            astro_raw_depth = astro_raw_depth.saturating_sub(1);
+            i = tag_end + 1;
+            continue;
+        }
         if bytes[i] == b'<'
             && bytes
                 .get(i + 1)
@@ -833,9 +971,32 @@ fn extract_brace_template_blocks(
             let tag_name_end = tag_body
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
                 .unwrap_or(tag_body.len());
+            let tag_name = &tag_body[..tag_name_end];
             let attrs = &tag_body[tag_name_end..];
-            // Audit inline `onclick="..."` string handlers AND any `{...}` inside tag attributes.
-            extract_tag_directive_attrs(attrs, false, blocks)?;
+            let lower_attrs = attrs.to_ascii_lowercase();
+            let self_closing = tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
+            let is_html_el = tag_name
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase());
+            let enters_astro_raw = astro_raw_depth > 0
+                || (kind == "astro" && html_attrs_has_name(&lower_attrs, "is:raw"));
+
+            // Audit inline HTML `onclick="..."` handlers on HTML elements.
+            extract_tag_directive_attrs(attrs, false, is_html_el, blocks)?;
+
+            if enters_astro_raw {
+                if !self_closing {
+                    astro_raw_depth += 1;
+                }
+                i = tag_end + 1;
+                continue;
+            }
+
+            // Audit `{...}` expressions inside tag attributes:
+            // - Svelte evaluates `{expr}` BOTH unquoted (`on:click={fn}`) AND inside quoted attribute
+            //   values (`title="hello {expr}"`).
+            // - Astro evaluates `{expr}` ONLY outside quoted HTML attribute values (`title={expr}`).
             let mut ai = 0usize;
             let ab = attrs.as_bytes();
             let mut q: Option<u8> = None;
@@ -843,6 +1004,15 @@ fn extract_brace_template_blocks(
                 if let Some(quote) = q {
                     if ab[ai] == quote {
                         q = None;
+                        ai += 1;
+                        continue;
+                    }
+                    if kind == "svelte" && ab[ai] == b'{' {
+                        let end = find_matching_brace(attrs, ai + 1)?;
+                        let decoded = decode_html_attr_entities(&attrs[ai + 1..end]);
+                        push_brace_expr(&decoded, kind, blocks)?;
+                        ai = end + 1;
+                        continue;
                     }
                     ai += 1;
                     continue;
@@ -863,7 +1033,7 @@ fn extract_brace_template_blocks(
             i = tag_end + 1;
             continue;
         }
-        if bytes[i] == b'{' {
+        if astro_raw_depth == 0 && bytes[i] == b'{' {
             let end = find_matching_brace(markup, i + 1)?;
             push_brace_expr(&markup[i + 1..end], kind, blocks)?;
             i = end + 1;
@@ -930,6 +1100,15 @@ fn find_matching_brace_bytes(bytes: &[u8], start: usize) -> Result<usize, ()> {
     Err(())
 }
 
+fn strip_svelte_keyword<'a>(expr: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = expr.strip_prefix(kw)?;
+    if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
 fn push_brace_expr(
     raw: &str,
     kind: &str,
@@ -954,20 +1133,20 @@ fn push_brace_expr(
         ) {
             return Ok(());
         }
-        for prefix in [
-            "#if ",
-            ":else if ",
-            "#key ",
-            "@html ",
-            "@debug ",
-            "@render ",
-        ] {
-            if let Some(rest) = expr.strip_prefix(prefix) {
+        // `:else if <expr>` with arbitrary ASCII whitespace between `:else`, `if`, and `<expr>`
+        if let Some(after_else) = strip_svelte_keyword(expr, ":else")
+            && let Some(cond) = strip_svelte_keyword(after_else, "if")
+        {
+            blocks.push((format!("void (\n{cond}\n);"), "sfc_tpl.ts"));
+            return Ok(());
+        }
+        for kw in ["#if", "#key", "@html", "@debug", "@render"] {
+            if let Some(rest) = strip_svelte_keyword(expr, kw) {
                 blocks.push((format!("void (\n{rest}\n);"), "sfc_tpl.ts"));
                 return Ok(());
             }
         }
-        if let Some(rest) = expr.strip_prefix("#await ") {
+        if let Some(rest) = strip_svelte_keyword(expr, "#await") {
             if let Some((promise_expr, binding)) = split_top_level_keyword(rest, "then")
                 .or_else(|| split_top_level_keyword(rest, "catch"))
             {
@@ -981,11 +1160,11 @@ fn push_brace_expr(
             }
             return Ok(());
         }
-        if let Some(rest) = expr.strip_prefix("@const ") {
+        if let Some(rest) = strip_svelte_keyword(expr, "@const") {
             blocks.push((format!("const {rest};"), "sfc_tpl.ts"));
             return Ok(());
         }
-        if let Some(rest) = expr.strip_prefix("#each ") {
+        if let Some(rest) = strip_svelte_keyword(expr, "#each") {
             if let Some((collection, tail)) = split_top_level_keyword(rest, "as") {
                 blocks.push((format!("void (\n{}\n);", collection.trim()), "sfc_tpl.ts"));
                 let tail_trim = tail.trim();
@@ -1015,14 +1194,13 @@ fn push_brace_expr(
             }
             return Ok(());
         }
-        if let Some(binding) = expr
-            .strip_prefix(":then ")
-            .or_else(|| expr.strip_prefix(":catch "))
+        if let Some(binding) =
+            strip_svelte_keyword(expr, ":then").or_else(|| strip_svelte_keyword(expr, ":catch"))
         {
             blocks.push((format!("(({binding}) => {{}})(undefined);"), "sfc_tpl.ts"));
             return Ok(());
         }
-        if let Some(sig) = expr.strip_prefix("#snippet ") {
+        if let Some(sig) = strip_svelte_keyword(expr, "#snippet") {
             blocks.push((format!("function {sig} {{}}"), "sfc_tpl.ts"));
             return Ok(());
         }

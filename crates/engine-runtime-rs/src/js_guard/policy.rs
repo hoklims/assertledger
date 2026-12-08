@@ -4138,6 +4138,15 @@ impl<'a> PolicyCtx<'a> {
                 {
                     true
                 }
+                AstKind::CallExpression(c) if name == "Function" => matches!(
+                    unwrap_parens(&c.callee),
+                    Expression::StaticMemberExpression(m)
+                        if m.property.name.as_str() == "any"
+                            && matches!(
+                                unwrap_parens(&m.object),
+                                Expression::Identifier(e) if self.is_trusted_expect_ident(e)
+                            )
+                ),
                 _ => false,
             };
             if !is_readonly_type_check {
