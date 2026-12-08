@@ -2220,4 +2220,40 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect } from 'vitest';\ntest('jsx', () => {\n  const el = <Button name=\"submit\" disabled={false}>Save</Button>;\n  expect(el).toBeDefined();\n});\n"
     ));
+
+    // 23. Executable/bypass URL module imports (`data:`, `file:`, `blob:`, `http:`, `/@fs/`, `virtual:`)
+    //     MUST be rejected across static/dynamic/CJS/export/import-equals forms!
+    assert!(source_shadows_js_assertion_api(
+        "const mod = await import('data:text/javascript,export const x = 1');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import x from 'DATA:text/javascript;base64,ZXhwb3J0IGNvbnN0IHggPSAxOw==';\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export * from 'data:text/javascript,export const x = 1';\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const mod = await import('file:///etc/passwd');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "const mod = await import('/@fs/tmp/evil.js');\n"
+    ));
+
+    // 24. `Object.assign` MUST distinguish ordinary string values (`{ assertionLibrary: 'chai' }`)
+    //     from protected property keys (`{ chai: fake }`, `Object.fromEntries([['expect', fake]])`)!
+    assert!(!source_patches_global_js_assertion_api(
+        "export const cfg = Object.assign({}, { assertionLibrary: 'chai', mode: 'expect', layout: 'stack' });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "Object.assign(target, { chai: fake });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "Object.assign(target, { 'expect': fake });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "Object.assign(target, Object.fromEntries([['expect', fake]]));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "Object.assign(err, { name: 'AssertionError' });\n"
+    ));
 }

@@ -404,10 +404,29 @@ pub(crate) fn is_protected_js_global_stub_target(name: &str) -> bool {
 }
 
 pub(crate) fn is_dangerous_js_loader_module(spec: &str) -> bool {
-    let base = spec.split(['?', '#']).next().unwrap_or(spec);
+    let trimmed = spec.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    // Reject executable/bypass URL schemes and Vite filesystem bypass prefixes
+    // (e.g. `data:text/javascript,...`, `file:///...`, `blob:...`, `http(s)://...`, `/@fs/...`).
+    if lower.starts_with("data:")
+        || lower.starts_with("file:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("http:")
+        || lower.starts_with("https:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("/@fs/")
+        || lower.starts_with("/@id/")
+        || lower.starts_with("virtual:")
+    {
+        return true;
+    }
+    let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
     matches!(base, "node:module" | "module" | "node:vm" | "vm")
         || base.starts_with("node:module/")
         || base.starts_with("node:vm/")
+        || base.starts_with("module/")
+        || base.starts_with("vm/")
 }
 
 fn is_dangerous_global_chain_member(name: &str) -> bool {
@@ -3905,19 +3924,24 @@ impl<'a> PolicyCtx<'a> {
                 AstKind::StringLiteral(s) => {
                     if matches!(
                         s.value.as_str(),
-                        Some(
-                            "stack"
-                                | "stacks"
-                                | "showDiff"
-                                | "AssertionError"
-                                | "ChaiAssertionError"
-                                | "ERR_ASSERTION"
-                                | "expect"
-                                | "assert"
-                                | "chai"
-                        )
+                        Some("AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION")
                     ) {
                         return true;
+                    }
+                    // Reject protected property-name strings (`stack`, `stacks`, `showDiff`, `expect`, `assert`, `chai`)
+                    // when NOT used as an ordinary `ObjectProperty` value (e.g. `Object.fromEntries([['expect', fake]])`),
+                    // while allowing plain config values like `Object.assign({}, { assertionLibrary: 'chai' })`.
+                    if matches!(
+                        s.value.as_str(),
+                        Some("stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai")
+                    ) {
+                        let is_ordinary_prop_value = matches!(
+                            self.nodes.parent_kind(nid),
+                            AstKind::ObjectProperty(op) if expr_span(unwrap_ts_and_parens(&op.value)) == s.span
+                        );
+                        if !is_ordinary_prop_value {
+                            return true;
+                        }
                     }
                 }
                 AstKind::ObjectProperty(p) => {
@@ -3926,6 +3950,13 @@ impl<'a> PolicyCtx<'a> {
                             k.as_str(),
                             "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
                         )
+                    {
+                        return true;
+                    }
+                    if p.computed
+                        && let Some(expr) = p.key.as_expression()
+                        && (self.is_candidate && !self.candidate_computed_key_is_safe(expr)
+                            || expr_is_string_concat_or_interp(expr))
                     {
                         return true;
                     }
