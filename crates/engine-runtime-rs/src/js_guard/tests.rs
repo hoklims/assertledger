@@ -2320,7 +2320,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<template><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
+        "<!-- <script>this is an example</script> -->\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\n</script>\n<template><div title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /></template>\n",
     )
     .expect("write Good.vue");
     std::fs::write(

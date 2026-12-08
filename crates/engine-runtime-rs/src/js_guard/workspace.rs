@@ -76,30 +76,51 @@ fn extract_sfc_executable_blocks(
         }
     }
 
-    // 1. Single-pass top-level scan: skip HTML comments `<!--...-->`, extract `<script>` blocks,
-    //    and strip `<style>` blocks with HTML5 tag-name boundaries and quote-aware open tags.
+    // 1. Single-pass token-aware top-level scan: skips HTML comments `<!--...-->`, extracts
+    //    real `<script>` elements, and strips real `<style>` elements without ever matching
+    //    inside quoted tag attributes (`title="<script>...</script>"`) or mustache/brace expressions.
     let bytes = rest.as_bytes();
     let lower = rest.to_ascii_lowercase();
     let mut pos = 0usize;
     let mut markup = String::with_capacity(rest.len());
 
     while pos < bytes.len() {
-        let next_comment = lower[pos..].find("<!--").map(|o| pos + o);
-        let next_script = lower[pos..].find("<script").map(|o| pos + o);
-        let next_style = lower[pos..].find("<style").map(|o| pos + o);
+        // Keep Vue `{{ ... }}` mustaches intact so `<script>` inside JS strings is never split
+        // (fall through to `extract_vue_template_blocks` on unclosed/raw `v-pre` mustaches).
+        if kind == "vue" && bytes[pos..].starts_with(b"{{") {
+            if let Ok(end) = find_vue_mustache_end(rest, pos + 2) {
+                markup.push_str(&rest[pos..end + 2]);
+                pos = end + 2;
+            } else {
+                markup.push_str("{{");
+                pos += 2;
+            }
+            continue;
+        }
+        // Keep Svelte/Astro `{ ... }` expressions intact so `<script>` inside JS strings is never split.
+        if kind != "vue" && bytes[pos] == b'{' {
+            let end = find_matching_brace(rest, pos + 1)?;
+            markup.push_str(&rest[pos..end + 1]);
+            pos = end + 1;
+            continue;
+        }
+        if bytes[pos] != b'<' {
+            let start = pos;
+            pos += 1;
+            while pos < bytes.len()
+                && bytes[pos] != b'<'
+                && !(kind == "vue" && bytes[pos..].starts_with(b"{{"))
+                && !(kind != "vue" && bytes[pos] == b'{')
+            {
+                pos += 1;
+            }
+            markup.push_str(&rest[start..pos]);
+            continue;
+        }
 
-        let earliest = [next_comment, next_script, next_style]
-            .into_iter()
-            .flatten()
-            .min();
-        let Some(tag_start) = earliest else {
-            markup.push_str(&rest[pos..]);
-            break;
-        };
-
-        if Some(tag_start) == next_comment {
-            markup.push_str(&rest[pos..tag_start]);
-            let after = tag_start + 4;
+        // HTML comment `<!-- ... -->`
+        if bytes[pos..].starts_with(b"<!--") {
+            let after = pos + 4;
             let Some(end_rel) = rest[after..].find("-->") else {
                 return Err(());
             };
@@ -107,47 +128,64 @@ fn extract_sfc_executable_blocks(
             continue;
         }
 
-        let is_script = Some(tag_start) == next_script;
-        let kw_len = if is_script {
-            "<script".len()
-        } else {
-            "<style".len()
-        };
-        let after_kw = tag_start + kw_len;
-        if let Some(&b) = bytes.get(after_kw)
-            && !b.is_ascii_whitespace()
-            && !matches!(b, b'>' | b'/')
+        // Closing tag `</...>` or declaration `<!...>`
+        if bytes.get(pos + 1).is_some_and(|b| matches!(b, b'/' | b'!')) {
+            let tag_end = find_html_tag_end(rest, pos + 2)?;
+            markup.push_str(&rest[pos..=tag_end]);
+            pos = tag_end + 1;
+            continue;
+        }
+
+        // Opening tag `<tagName ...>`
+        if bytes
+            .get(pos + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
         {
-            markup.push_str(&rest[pos..after_kw]);
-            pos = after_kw;
+            let tag_end = find_html_tag_end(rest, pos + 1)?;
+            let tag_body = &rest[pos + 1..tag_end];
+            let name_end = tag_body
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(tag_body.len());
+            let tag_name = &tag_body[..name_end];
+            let is_script = tag_name.eq_ignore_ascii_case("script");
+            let is_style = tag_name.eq_ignore_ascii_case("style");
+
+            if !is_script && !is_style {
+                markup.push_str(&rest[pos..=tag_end]);
+                pos = tag_end + 1;
+                continue;
+            }
+
+            let open_attrs = &lower[pos + 1 + name_end..tag_end];
+            if html_attrs_has_name(open_attrs, "src") {
+                return Err(());
+            }
+            if open_attrs.trim_end().ends_with('/') {
+                pos = tag_end + 1;
+                continue;
+            }
+            let body_start = tag_end + 1;
+            let close_kw = if is_script { "</script" } else { "</style" };
+            let (body_end, close_gt) = find_html_end_tag(&lower, body_start, close_kw)?;
+            if is_script && !script_type_is_non_executable_data(open_attrs) {
+                let virtual_name = if open_attrs.contains("tsx") {
+                    "sfc.tsx"
+                } else if open_attrs.contains("jsx") {
+                    "sfc.jsx"
+                } else if open_attrs.contains("ts") {
+                    "sfc.ts"
+                } else {
+                    "sfc.js"
+                };
+                blocks.push((rest[body_start..body_end].to_string(), virtual_name));
+            }
+            pos = close_gt + 1;
             continue;
         }
-        markup.push_str(&rest[pos..tag_start]);
-        let open_end = find_html_tag_end(rest, after_kw)?;
-        let open_attrs = &lower[after_kw..open_end];
-        if html_attrs_has_name(open_attrs, "src") {
-            return Err(());
-        }
-        if open_attrs.trim_end().ends_with('/') {
-            pos = open_end + 1;
-            continue;
-        }
-        let body_start = open_end + 1;
-        let close_kw = if is_script { "</script" } else { "</style" };
-        let (body_end, close_gt) = find_html_end_tag(&lower, body_start, close_kw)?;
-        if is_script && !script_type_is_non_executable_data(open_attrs) {
-            let virtual_name = if open_attrs.contains("tsx") {
-                "sfc.tsx"
-            } else if open_attrs.contains("jsx") {
-                "sfc.jsx"
-            } else if open_attrs.contains("ts") {
-                "sfc.ts"
-            } else {
-                "sfc.js"
-            };
-            blocks.push((rest[body_start..body_end].to_string(), virtual_name));
-        }
-        pos = close_gt + 1;
+
+        // Stray literal `<` in text
+        markup.push('<');
+        pos += 1;
     }
 
     // 2. Extract executable template expressions and directive/event attributes.
