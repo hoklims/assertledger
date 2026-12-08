@@ -5163,15 +5163,17 @@ impl<'a> PolicyCtx<'a> {
                 {
                     true
                 }
-                AstKind::CallExpression(c) if name == "Function" => matches!(
-                    unwrap_parens(&c.callee),
-                    Expression::StaticMemberExpression(m)
-                        if m.property.name.as_str() == "any"
-                            && matches!(
-                                unwrap_parens(&m.object),
-                                Expression::Identifier(e) if self.is_trusted_expect_ident(e)
-                            )
-                ),
+                AstKind::CallExpression(c) if name == "Function" => {
+                    matches!(
+                        unwrap_parens(&c.callee),
+                        Expression::StaticMemberExpression(m)
+                            if m.property.name.as_str() == "any"
+                                && matches!(
+                                    unwrap_parens(&m.object),
+                                    Expression::Identifier(e) if self.is_trusted_expect_ident(e)
+                                )
+                    ) && self.expect_any_call_is_confined(p)
+                }
                 _ => false,
             };
             if !is_readonly_type_check {
@@ -5246,15 +5248,15 @@ impl<'a> PolicyCtx<'a> {
                     }
                     AstKind::CallExpression(c) => {
                         expr_span(unwrap_parens(&c.callee)) == self.nodes.kind(node_id).span()
-                            || matches!(
+                            || (matches!(
                                 unwrap_parens(&c.callee),
                                 Expression::StaticMemberExpression(m)
                                     if m.property.name.as_str() == "any"
                                         && matches!(
                                             unwrap_parens(&m.object),
-                                            Expression::Identifier(e) if e.name.as_str() == "expect"
+                                            Expression::Identifier(e) if self.is_trusted_expect_ident(e)
                                         )
-                            )
+                            ) && self.expect_any_call_is_confined(p))
                     }
                     AstKind::NewExpression(ne) => {
                         expr_span(unwrap_parens(&ne.callee)) == self.nodes.kind(node_id).span()
@@ -5353,6 +5355,101 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
+        false
+    }
+
+    /// Confines asymmetric matcher calls like `expect.any(Function)` / `expect.any(Object)`
+    /// (which expose the passed constructor on `.sample` at runtime) so they can ONLY appear
+    /// inside arguments to trusted `expect(...)` matcher invocations (optionally wrapped in plain
+    /// object/array literals or `expect.objectContaining(...)` / `expect.arrayContaining(...)`).
+    fn expect_any_call_is_confined(&self, call_node_id: NodeId) -> bool {
+        let mut cur = call_node_id;
+        for _ in 0..16 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::ObjectProperty(_)
+                | AstKind::ObjectExpression(_)
+                | AstKind::ArrayExpression(_) => {
+                    cur = p;
+                }
+                AstKind::CallExpression(call) => {
+                    if expr_span(unwrap_parens(&call.callee)) == self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    if let Expression::StaticMemberExpression(m) = unwrap_parens(&call.callee) {
+                        if matches!(
+                            m.property.name.as_str(),
+                            "objectContaining" | "arrayContaining"
+                        ) && self.expr_is_trusted_expect_or_not(&m.object)
+                        {
+                            cur = p;
+                            continue;
+                        }
+                        if self.expr_is_expect_matcher_receiver(&m.object) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn expr_is_trusted_expect_or_not(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_parens(expr) {
+            Expression::Identifier(e) => self.is_trusted_expect_ident(e),
+            Expression::StaticMemberExpression(m) if m.property.name.as_str() == "not" => {
+                matches!(
+                    unwrap_parens(&m.object),
+                    Expression::Identifier(e) if self.is_trusted_expect_ident(e)
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_is_expect_matcher_receiver(&self, expr: &Expression<'_>) -> bool {
+        let mut cur = unwrap_parens(expr);
+        for _ in 0..8 {
+            match cur {
+                Expression::StaticMemberExpression(m)
+                    if EXPECT_CHAIN_MODIFIERS.contains(&m.property.name.as_str()) =>
+                {
+                    cur = unwrap_parens(&m.object);
+                }
+                Expression::CallExpression(c) => {
+                    return match unwrap_parens(&c.callee) {
+                        Expression::Identifier(e) => self.is_trusted_expect_ident(e),
+                        Expression::StaticMemberExpression(m) => {
+                            let prop = m.property.name.as_str();
+                            if matches!(prop, "soft" | "poll") {
+                                matches!(
+                                    unwrap_parens(&m.object),
+                                    Expression::Identifier(e) if self.is_trusted_expect_ident(e)
+                                )
+                            } else if prop == "expect" {
+                                self.expr_is_test_context(&m.object)
+                                    || self.is_unresolved_global_object(&m.object)
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                }
+                _ => return false,
+            }
+        }
         false
     }
 

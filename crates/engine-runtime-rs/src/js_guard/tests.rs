@@ -2713,16 +2713,32 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(source_shadows_js_assertion_api("const O = Object;\n"));
 
-    // 32. Read-only `expect.any(Function)` MUST be allowed in both workspace and candidate tests,
-    //     while invoking or aliasing `Function` remains strictly rejected!
+    // 32. Read-only `expect.any(Function)` MUST be allowed ONLY when confined inside `expect(...)`
+    //     matcher arguments, while `.sample(...)`, aliasing, or passing to helpers MUST be rejected!
     assert!(!source_patches_global_js_assertion_api(
-        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); });\n"
+        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) })); });\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); });\n"
+        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) })); });\n"
     ));
-    assert!(source_patches_global_js_assertion_api(
-        "const f = Function('return 1');\n"
+    for bad_any in [
+        "const f = Function('return 1');\n",
+        "expect.any(Function).sample('expect.extend({})')();\n",
+        "const m = expect.any(Function);\nm.sample('return 1')();\n",
+        "const { sample } = expect.any(Function);\nsample('return 1')();\n",
+        "expect.objectContaining({ f: expect.any(Function) }).sample.f.sample('return 1')();\n",
+    ] {
+        assert!(
+            source_shadows_js_assertion_api(bad_any),
+            "expected candidate rejection for: {bad_any}"
+        );
+        assert!(
+            source_patches_global_js_assertion_api(bad_any),
+            "expected workspace rejection for: {bad_any}"
+        );
+    }
+    assert!(source_shadows_js_assertion_api(
+        "expect.any(Object).sample.defineProperty(globalThis, 'x', { value: 1 });\n"
     ));
 
     // 33. Vitest `context.expect` mutators (`ctx.expect.extend`, `ctx.expect.addEqualityTesters`,
