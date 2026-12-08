@@ -960,6 +960,114 @@ fn is_html_void_tag(tag_name: &str) -> bool {
     )
 }
 
+struct VueScopeFrame {
+    tag_name: String,
+    params: Vec<String>,
+    stmts: Vec<String>,
+}
+
+fn wrap_scoped_stmts(params: &[String], stmts: Vec<String>) -> Option<String> {
+    if params.is_empty() && stmts.is_empty() {
+        return None;
+    }
+    let mut body = stmts.join("\n");
+    for p in params.iter().rev() {
+        body = format!("(({p}) => {{\n{body}\n}})(undefined);");
+    }
+    Some(body)
+}
+
+fn vue_emit_stmt(
+    scope_stack: &mut [VueScopeFrame],
+    blocks: &mut Vec<(String, &'static str)>,
+    stmt: String,
+) {
+    if let Some(top) = scope_stack.last_mut() {
+        top.stmts.push(stmt);
+    } else {
+        blocks.push((stmt, "sfc_tpl.ts"));
+    }
+}
+
+fn vue_pop_and_finalize_frame(
+    scope_stack: &mut Vec<VueScopeFrame>,
+    blocks: &mut Vec<(String, &'static str)>,
+) {
+    let Some(frame) = scope_stack.pop() else {
+        return;
+    };
+    if let Some(wrapped) = wrap_scoped_stmts(&frame.params, frame.stmts) {
+        vue_emit_stmt(scope_stack, blocks, wrapped);
+    }
+}
+
+fn vue_flush_all_scopes(
+    scope_stack: &mut Vec<VueScopeFrame>,
+    blocks: &mut Vec<(String, &'static str)>,
+) {
+    while !scope_stack.is_empty() {
+        vue_pop_and_finalize_frame(scope_stack, blocks);
+    }
+}
+
+fn vue_auto_close_optional_on_open(
+    scope_stack: &mut Vec<VueScopeFrame>,
+    next_open_lower: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) {
+    while let Some(top) = scope_stack.last() {
+        let should_close = match top.tag_name.as_str() {
+            "p" => matches!(
+                next_open_lower,
+                "address"
+                    | "article"
+                    | "aside"
+                    | "blockquote"
+                    | "details"
+                    | "div"
+                    | "dl"
+                    | "fieldset"
+                    | "figcaption"
+                    | "figure"
+                    | "footer"
+                    | "form"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "header"
+                    | "hgroup"
+                    | "hr"
+                    | "main"
+                    | "menu"
+                    | "nav"
+                    | "ol"
+                    | "p"
+                    | "pre"
+                    | "search"
+                    | "section"
+                    | "table"
+                    | "ul"
+            ),
+            "li" => next_open_lower == "li",
+            "dt" | "dd" => matches!(next_open_lower, "dt" | "dd"),
+            "rt" | "rp" => matches!(next_open_lower, "rt" | "rp"),
+            "option" => matches!(next_open_lower, "option" | "optgroup"),
+            "optgroup" => next_open_lower == "optgroup",
+            "tr" => next_open_lower == "tr",
+            "td" | "th" => matches!(next_open_lower, "td" | "th"),
+            "thead" | "tbody" | "tfoot" => matches!(next_open_lower, "tbody" | "tfoot"),
+            _ => false,
+        };
+        if !should_close {
+            break;
+        }
+        vue_pop_and_finalize_frame(scope_stack, blocks);
+    }
+}
+
 fn extract_vue_template_blocks(
     markup: &str,
     blocks: &mut Vec<(String, &'static str)>,
@@ -969,6 +1077,7 @@ fn extract_vue_template_blocks(
     let mut i = 0usize;
     let mut template_depth: usize = 0;
     let mut v_pre_stack: Vec<String> = Vec::new();
+    let mut scope_stack: Vec<VueScopeFrame> = Vec::new();
 
     while i < bytes.len() {
         // Mustache interpolation `{{ expr }}` (only inside top-level `<template>` and outside `v-pre`)
@@ -977,7 +1086,7 @@ fn extract_vue_template_blocks(
             let end = find_vue_mustache_end(markup, start)?;
             let expr = decode_html_entities(markup[start..end].trim(), false);
             if !expr.is_empty() && !is_comment_only_js(&expr) {
-                blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+                vue_emit_stmt(&mut scope_stack, blocks, format!("void (\n{expr}\n);"));
             }
             i = end + 2;
             continue;
@@ -995,6 +1104,19 @@ fn extract_vue_template_blocks(
                 template_depth -= 1;
                 if template_depth == 0 {
                     v_pre_stack.clear();
+                    vue_flush_all_scopes(&mut scope_stack, blocks);
+                } else if let Some(match_pos) =
+                    scope_stack.iter().rposition(|f| f.tag_name == close_name)
+                {
+                    while scope_stack.len() > match_pos {
+                        vue_pop_and_finalize_frame(&mut scope_stack, blocks);
+                    }
+                }
+            } else if let Some(match_pos) =
+                scope_stack.iter().rposition(|f| f.tag_name == close_name)
+            {
+                while scope_stack.len() > match_pos {
+                    vue_pop_and_finalize_frame(&mut scope_stack, blocks);
                 }
             }
             if !v_pre_stack.is_empty() {
@@ -1020,6 +1142,7 @@ fn extract_vue_template_blocks(
                 .find(|c: char| c.is_ascii_whitespace() || c == '/')
                 .unwrap_or(tag_body.len());
             let tag_name = &tag_body[..tag_name_end];
+            let lower_tag = tag_name.to_ascii_lowercase();
             let attrs = &tag_body[tag_name_end..];
             let lower_attrs = attrs.to_ascii_lowercase();
             let self_closing = tag_body.trim_end().ends_with('/') || is_html_void_tag(tag_name);
@@ -1045,7 +1168,7 @@ fn extract_vue_template_blocks(
                 if self_closing {
                     i = tag_end + 1;
                 } else {
-                    let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                    let close_kw = format!("</{lower_tag}");
                     let (_, close_gt) = find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
                     i = close_gt + 1;
                 }
@@ -1055,6 +1178,9 @@ fn extract_vue_template_blocks(
             if tag_name.eq_ignore_ascii_case("template") && !self_closing {
                 template_depth += 1;
             }
+            if !scope_stack.is_empty() {
+                vue_auto_close_optional_on_open(&mut scope_stack, &lower_tag, blocks);
+            }
 
             let enters_v_pre =
                 !v_pre_stack.is_empty() || html_attrs_has_name(&lower_attrs, "v-pre");
@@ -1063,27 +1189,70 @@ fn extract_vue_template_blocks(
                 .next()
                 .is_some_and(|b| b.is_ascii_lowercase());
             let is_rcdata = !self_closing && is_astro_rcdata_expr_tag(tag_name);
-            if enters_v_pre {
+            let extracted = if enters_v_pre {
                 // Inside `v-pre`, Vue ignores directives and mustaches, but raw HTML `on*` handlers
                 // can still execute in browsers, so audit known DOM events on HTML elements only.
-                extract_tag_directive_attrs(attrs, false, is_html_el, SfcTagMode::Plain, blocks)?;
                 if !self_closing && !is_rcdata {
-                    v_pre_stack.push(tag_name.to_ascii_lowercase());
+                    v_pre_stack.push(lower_tag.clone());
                 }
+                extract_tag_directive_attrs_scoped(attrs, false, is_html_el, SfcTagMode::Plain)?
             } else {
-                extract_tag_directive_attrs(attrs, true, is_html_el, SfcTagMode::Plain, blocks)?;
+                extract_tag_directive_attrs_scoped(attrs, true, is_html_el, SfcTagMode::Plain)?
+            };
+
+            for stmt in extracted.outer_stmts {
+                vue_emit_stmt(&mut scope_stack, blocks, stmt);
             }
             if is_rcdata {
                 // Vue HTML5 RCDATA (`<textarea>`, `<title>`): treat embedded tags as literal text
                 // while still auditing mustache interpolations (unless inside `v-pre`).
-                let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
+                let close_kw = format!("</{lower_tag}");
                 let (body_end, close_gt) =
                     find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
+                let mut inner_stmts = extracted.inner_stmts;
                 if !enters_v_pre {
-                    extract_vue_rcdata_mustaches(&markup[tag_end + 1..body_end], blocks)?;
+                    extract_vue_rcdata_mustaches_into(
+                        &markup[tag_end + 1..body_end],
+                        &mut inner_stmts,
+                    )?;
+                }
+                if !extracted.scope_params.is_empty() {
+                    if let Some(wrapped) = wrap_scoped_stmts(&extracted.scope_params, inner_stmts) {
+                        vue_emit_stmt(&mut scope_stack, blocks, wrapped);
+                    }
+                } else {
+                    for stmt in inner_stmts {
+                        vue_emit_stmt(&mut scope_stack, blocks, stmt);
+                    }
                 }
                 i = close_gt + 1;
                 continue;
+            }
+            if !extracted.scope_params.is_empty() {
+                if self_closing {
+                    if let Some(wrapped) =
+                        wrap_scoped_stmts(&extracted.scope_params, extracted.inner_stmts)
+                    {
+                        vue_emit_stmt(&mut scope_stack, blocks, wrapped);
+                    }
+                } else {
+                    scope_stack.push(VueScopeFrame {
+                        tag_name: lower_tag,
+                        params: extracted.scope_params,
+                        stmts: extracted.inner_stmts,
+                    });
+                }
+            } else {
+                for stmt in extracted.inner_stmts {
+                    vue_emit_stmt(&mut scope_stack, blocks, stmt);
+                }
+                if !self_closing && !scope_stack.is_empty() {
+                    scope_stack.push(VueScopeFrame {
+                        tag_name: lower_tag,
+                        params: Vec::new(),
+                        stmts: Vec::new(),
+                    });
+                }
             }
             i = tag_end + 1;
             continue;
@@ -1091,13 +1260,11 @@ fn extract_vue_template_blocks(
 
         i += 1;
     }
+    vue_flush_all_scopes(&mut scope_stack, blocks);
     Ok(())
 }
 
-fn extract_vue_rcdata_mustaches(
-    body: &str,
-    blocks: &mut Vec<(String, &'static str)>,
-) -> Result<(), ()> {
+fn extract_vue_rcdata_mustaches_into(body: &str, out: &mut Vec<String>) -> Result<(), ()> {
     let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1106,7 +1273,7 @@ fn extract_vue_rcdata_mustaches(
             let end = find_vue_mustache_end(body, start)?;
             let expr = decode_html_entities(body[start..end].trim(), false);
             if !expr.is_empty() && !is_comment_only_js(&expr) {
-                blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+                out.push(format!("void (\n{expr}\n);"));
             }
             i = end + 2;
             continue;
@@ -1796,6 +1963,13 @@ fn is_known_html_event_handler_attr(lower_name: &str) -> bool {
     )
 }
 
+#[derive(Default)]
+struct ExtractedTagDirectiveAttrs {
+    outer_stmts: Vec<String>,
+    scope_params: Vec<String>,
+    inner_stmts: Vec<String>,
+}
+
 fn extract_tag_directive_attrs(
     attrs: &str,
     vue_mode: bool,
@@ -1803,6 +1977,29 @@ fn extract_tag_directive_attrs(
     tag_mode: SfcTagMode,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
+    let extracted = extract_tag_directive_attrs_scoped(attrs, vue_mode, is_html_element, tag_mode)?;
+    for stmt in extracted.outer_stmts {
+        blocks.push((stmt, "sfc_tpl.ts"));
+    }
+    if !extracted.scope_params.is_empty() {
+        if let Some(wrapped) = wrap_scoped_stmts(&extracted.scope_params, extracted.inner_stmts) {
+            blocks.push((wrapped, "sfc_tpl.ts"));
+        }
+    } else {
+        for stmt in extracted.inner_stmts {
+            blocks.push((stmt, "sfc_tpl.ts"));
+        }
+    }
+    Ok(())
+}
+
+fn extract_tag_directive_attrs_scoped(
+    attrs: &str,
+    vue_mode: bool,
+    is_html_element: bool,
+    tag_mode: SfcTagMode,
+) -> Result<ExtractedTagDirectiveAttrs, ()> {
+    let mut out = ExtractedTagDirectiveAttrs::default();
     let allow_jsx = tag_mode == SfcTagMode::Astro;
     let svelte_quoted_braces = tag_mode == SfcTagMode::Svelte;
     let allow_brace_exprs = tag_mode != SfcTagMode::Plain;
@@ -1951,7 +2148,7 @@ fn extract_tag_directive_attrs(
             };
             let dyn_arg = attr_name[lb + 1..rb].trim();
             if !dyn_arg.is_empty() {
-                blocks.push((format!("void (\n{dyn_arg}\n);"), "sfc_tpl.ts"));
+                out.inner_stmts.push(format!("void (\n{dyn_arg}\n);"));
             }
         }
 
@@ -1975,18 +2172,15 @@ fn extract_tag_directive_attrs(
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or(lhs_trim);
                 if !lhs_params.trim().is_empty() {
-                    let normalized_params = normalize_vue_v_for_params(lhs_params);
-                    blocks.push((
-                        format!("(({normalized_params}) => {{}})(undefined);"),
-                        "sfc_tpl.ts",
-                    ));
+                    out.scope_params
+                        .push(normalize_vue_v_for_params(lhs_params));
                 }
-                blocks.push((format!("void (\n{}\n);", rhs.trim()), "sfc_tpl.ts"));
+                out.outer_stmts.push(format!("void (\n{}\n);", rhs.trim()));
             } else if attr_name.starts_with('#')
                 || lower_name == "v-slot"
                 || lower_name.starts_with("v-slot:")
             {
-                blocks.push((format!("(({trimmed}) => {{}})(undefined);"), "sfc_tpl.ts"));
+                out.scope_params.push(trimmed.to_string());
             } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") {
                 // Vue `v-on` accepts both expressions (including anonymous `function () { ... }`)
                 // and inline statements (`a = 1; b = 2`). Prefer expression context when valid so
@@ -1994,23 +2188,26 @@ fn extract_tag_directive_attrs(
                 let expr_block = format!("void (\n{trimmed}\n);");
                 let allocator = Allocator::default();
                 if parse_js_ts(&allocator, &expr_block, Some(Path::new("sfc_tpl.ts"))).is_ok() {
-                    blocks.push((expr_block, "sfc_tpl.ts"));
+                    out.inner_stmts.push(expr_block);
                 } else {
-                    blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
+                    out.inner_stmts
+                        .push(format!("(() => {{\n{trimmed}\n}})();"));
                 }
             } else if is_dom_event {
-                blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
+                out.inner_stmts
+                    .push(format!("(() => {{\n{trimmed}\n}})();"));
             } else if attr_name.starts_with(':')
                 || attr_name.starts_with('.')
                 || lower_name.starts_with("v-")
             {
-                blocks.push((format!("void (\n{trimmed}\n);"), "sfc_tpl.ts"));
+                out.inner_stmts.push(format!("void (\n{trimmed}\n);"));
             }
         } else if is_dom_event {
-            blocks.push((format!("(() => {{\n{trimmed}\n}})();"), "sfc_tpl.ts"));
+            out.inner_stmts
+                .push(format!("(() => {{\n{trimmed}\n}})();"));
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn extract_brace_tag_attr_exprs(
@@ -2098,6 +2295,61 @@ fn extract_rcdata_brace_exprs(
     Ok(())
 }
 
+struct SvelteScopeFrame {
+    kind: &'static str,
+    params: Option<String>,
+    snippet_sig: Option<String>,
+    stmts: Vec<String>,
+}
+
+fn svelte_emit_stmt(
+    scope_stack: &mut [SvelteScopeFrame],
+    blocks: &mut Vec<(String, &'static str)>,
+    stmt: String,
+) {
+    if let Some(top) = scope_stack.last_mut() {
+        top.stmts.push(stmt);
+    } else {
+        blocks.push((stmt, "sfc_tpl.ts"));
+    }
+}
+
+fn svelte_finalize_branch(
+    params: Option<&str>,
+    snippet_sig: Option<&str>,
+    stmts: Vec<String>,
+) -> Option<String> {
+    if let Some(sig) = snippet_sig {
+        let body = stmts.join("\n");
+        return Some(format!("function {sig} {{\n{body}\n}}"));
+    }
+    if let Some(p) = params {
+        let body = stmts.join("\n");
+        return Some(format!("(({p}) => {{\n{body}\n}})(undefined);"));
+    }
+    if stmts.is_empty() {
+        None
+    } else {
+        Some(format!("{{\n{}\n}}", stmts.join("\n")))
+    }
+}
+
+fn svelte_pop_and_finalize_frame(
+    scope_stack: &mut Vec<SvelteScopeFrame>,
+    blocks: &mut Vec<(String, &'static str)>,
+) {
+    let Some(frame) = scope_stack.pop() else {
+        return;
+    };
+    if let Some(stmt) = svelte_finalize_branch(
+        frame.params.as_deref(),
+        frame.snippet_sig.as_deref(),
+        frame.stmts,
+    ) {
+        svelte_emit_stmt(scope_stack, blocks, stmt);
+    }
+}
+
 fn extract_brace_template_blocks(
     markup: &str,
     kind: &str,
@@ -2112,6 +2364,7 @@ fn extract_brace_template_blocks(
         SfcTagMode::Svelte
     };
     let mut math_depth: usize = 0;
+    let mut svelte_scope_stack: Vec<SvelteScopeFrame> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i..].starts_with(b"</") {
@@ -2149,9 +2402,20 @@ fn extract_brace_template_blocks(
 
             // Audit inline HTML `onclick="..."` handlers on HTML elements (even inside `<math>`),
             // and `{...}` / backtick attribute expressions when expression parsing is active.
-            extract_tag_directive_attrs(attrs, false, is_html_el, tag_mode, blocks)?;
-            if math_depth == 0 {
-                extract_brace_tag_attr_exprs(attrs, kind, blocks)?;
+            if kind == "svelte" && !svelte_scope_stack.is_empty() {
+                let mut attr_blocks: Vec<(String, &'static str)> = Vec::new();
+                extract_tag_directive_attrs(attrs, false, is_html_el, tag_mode, &mut attr_blocks)?;
+                if math_depth == 0 {
+                    extract_brace_tag_attr_exprs(attrs, kind, &mut attr_blocks)?;
+                }
+                for (stmt, _) in attr_blocks {
+                    svelte_emit_stmt(&mut svelte_scope_stack, blocks, stmt);
+                }
+            } else {
+                extract_tag_directive_attrs(attrs, false, is_html_el, tag_mode, blocks)?;
+                if math_depth == 0 {
+                    extract_brace_tag_attr_exprs(attrs, kind, blocks)?;
+                }
             }
 
             if kind == "astro" {
@@ -2182,7 +2446,19 @@ fn extract_brace_template_blocks(
                 let (body_end, close_gt) =
                     find_html_end_tag(&lower_markup, tag_end + 1, &close_kw)?;
                 if math_depth == 0 {
-                    extract_rcdata_brace_exprs(&markup[tag_end + 1..body_end], kind, blocks)?;
+                    if kind == "svelte" && !svelte_scope_stack.is_empty() {
+                        let mut rc_blocks: Vec<(String, &'static str)> = Vec::new();
+                        extract_rcdata_brace_exprs(
+                            &markup[tag_end + 1..body_end],
+                            kind,
+                            &mut rc_blocks,
+                        )?;
+                        for (stmt, _) in rc_blocks {
+                            svelte_emit_stmt(&mut svelte_scope_stack, blocks, stmt);
+                        }
+                    } else {
+                        extract_rcdata_brace_exprs(&markup[tag_end + 1..body_end], kind, blocks)?;
+                    }
                 }
                 i = close_gt + 1;
                 continue;
@@ -2193,11 +2469,22 @@ fn extract_brace_template_blocks(
         }
         if bytes[i] == b'{' && math_depth == 0 {
             let end = find_matching_brace(markup, i + 1, allow_jsx)?;
-            push_brace_expr(&markup[i + 1..end], kind, blocks)?;
+            if kind == "svelte" {
+                push_svelte_scoped_brace_expr(
+                    &markup[i + 1..end],
+                    &mut svelte_scope_stack,
+                    blocks,
+                )?;
+            } else {
+                push_brace_expr(&markup[i + 1..end], kind, blocks)?;
+            }
             i = end + 1;
             continue;
         }
         i += 1;
+    }
+    while !svelte_scope_stack.is_empty() {
+        svelte_pop_and_finalize_frame(&mut svelte_scope_stack, blocks);
     }
     Ok(())
 }
@@ -3110,6 +3397,198 @@ fn is_comment_only_js(src: &str) -> bool {
         return false;
     }
     true
+}
+
+fn push_svelte_scoped_brace_expr(
+    raw: &str,
+    scope_stack: &mut Vec<SvelteScopeFrame>,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let expr = raw.trim();
+    if expr.is_empty() || is_comment_only_js(expr) {
+        return Ok(());
+    }
+    if expr == "@debug" {
+        return Ok(());
+    }
+    if let Some(close_kind) = match expr {
+        "/if" => Some("if"),
+        "/each" => Some("each"),
+        "/await" => Some("await"),
+        "/key" => Some("key"),
+        "/snippet" => Some("snippet"),
+        _ => None,
+    } {
+        if let Some(match_pos) = scope_stack.iter().rposition(|f| f.kind == close_kind) {
+            while scope_stack.len() > match_pos {
+                svelte_pop_and_finalize_frame(scope_stack, blocks);
+            }
+        }
+        return Ok(());
+    }
+    if expr == ":else" {
+        if let Some(top) = scope_stack.last_mut()
+            && matches!(top.kind, "if" | "each")
+        {
+            let prev_params = top.params.take();
+            let prev_stmts = std::mem::take(&mut top.stmts);
+            if let Some(stmt) = svelte_finalize_branch(prev_params.as_deref(), None, prev_stmts) {
+                let len = scope_stack.len();
+                svelte_emit_stmt(&mut scope_stack[..len - 1], blocks, stmt);
+            }
+        }
+        return Ok(());
+    }
+    if let Some(after_else) = strip_svelte_keyword(expr, ":else")
+        && let Some(cond) = strip_svelte_keyword(after_else, "if")
+    {
+        if let Some(top) = scope_stack.last_mut()
+            && top.kind == "if"
+        {
+            let prev_stmts = std::mem::take(&mut top.stmts);
+            let len = scope_stack.len();
+            if let Some(stmt) = svelte_finalize_branch(None, None, prev_stmts) {
+                svelte_emit_stmt(&mut scope_stack[..len - 1], blocks, stmt);
+            }
+            svelte_emit_stmt(
+                &mut scope_stack[..len - 1],
+                blocks,
+                format!("void (\n{cond}\n);"),
+            );
+        } else {
+            svelte_emit_stmt(scope_stack, blocks, format!("void (\n{cond}\n);"));
+        }
+        return Ok(());
+    }
+    if expr == ":then" || expr == ":catch" {
+        if let Some(top) = scope_stack.last_mut()
+            && top.kind == "await"
+        {
+            let prev_params = top.params.take();
+            let prev_stmts = std::mem::take(&mut top.stmts);
+            let len = scope_stack.len();
+            if let Some(stmt) = svelte_finalize_branch(prev_params.as_deref(), None, prev_stmts) {
+                svelte_emit_stmt(&mut scope_stack[..len - 1], blocks, stmt);
+            }
+        }
+        return Ok(());
+    }
+    if let Some(binding) =
+        strip_svelte_keyword(expr, ":then").or_else(|| strip_svelte_keyword(expr, ":catch"))
+    {
+        if let Some(top) = scope_stack.last_mut()
+            && top.kind == "await"
+        {
+            let prev_params = top.params.take();
+            let prev_stmts = std::mem::take(&mut top.stmts);
+            let len = scope_stack.len();
+            if let Some(stmt) = svelte_finalize_branch(prev_params.as_deref(), None, prev_stmts) {
+                svelte_emit_stmt(&mut scope_stack[..len - 1], blocks, stmt);
+            }
+            scope_stack.last_mut().unwrap().params = Some(binding.to_string());
+        } else {
+            svelte_emit_stmt(
+                scope_stack,
+                blocks,
+                format!("(({binding}) => {{}})(undefined);"),
+            );
+        }
+        return Ok(());
+    }
+    if let Some(rest) = strip_svelte_keyword(expr, "#if") {
+        svelte_emit_stmt(scope_stack, blocks, format!("void (\n{rest}\n);"));
+        scope_stack.push(SvelteScopeFrame {
+            kind: "if",
+            params: None,
+            snippet_sig: None,
+            stmts: Vec::new(),
+        });
+        return Ok(());
+    }
+    if let Some(rest) = strip_svelte_keyword(expr, "#key") {
+        svelte_emit_stmt(scope_stack, blocks, format!("void (\n{rest}\n);"));
+        scope_stack.push(SvelteScopeFrame {
+            kind: "key",
+            params: None,
+            snippet_sig: None,
+            stmts: Vec::new(),
+        });
+        return Ok(());
+    }
+    for kw in ["@html", "@debug", "@render", "@attach"] {
+        if let Some(rest) = strip_svelte_keyword(expr, kw) {
+            svelte_emit_stmt(scope_stack, blocks, format!("void (\n{rest}\n);"));
+            return Ok(());
+        }
+    }
+    if let Some(rest) = strip_svelte_keyword(expr, "@const") {
+        svelte_emit_stmt(scope_stack, blocks, format!("const {rest};"));
+        return Ok(());
+    }
+    if let Some(rest) = strip_svelte_keyword(expr, "#await") {
+        if let Some((promise_expr, binding)) =
+            split_top_level_keyword(rest, "then").or_else(|| split_top_level_keyword(rest, "catch"))
+        {
+            svelte_emit_stmt(
+                scope_stack,
+                blocks,
+                format!("void (\n{}\n);", promise_expr.trim()),
+            );
+            let b = binding.trim();
+            scope_stack.push(SvelteScopeFrame {
+                kind: "await",
+                params: (!b.is_empty()).then(|| b.to_string()),
+                snippet_sig: None,
+                stmts: Vec::new(),
+            });
+        } else {
+            svelte_emit_stmt(scope_stack, blocks, format!("void (\n{rest}\n);"));
+            scope_stack.push(SvelteScopeFrame {
+                kind: "await",
+                params: None,
+                snippet_sig: None,
+                stmts: Vec::new(),
+            });
+        }
+        return Ok(());
+    }
+    if let Some(rest) = strip_svelte_keyword(expr, "#each") {
+        let (collection, binding_and_key) = split_svelte_each_as(rest)?;
+        svelte_emit_stmt(scope_stack, blocks, format!("void (\n{collection}\n);"));
+        let mut init_stmts = Vec::new();
+        let params = if let Some((binding_part, key_part)) = binding_and_key {
+            if let Some(key_expr) = key_part
+                && !key_expr.is_empty()
+            {
+                init_stmts.push(format!("void (\n{key_expr}\n);"));
+            }
+            (!binding_part.is_empty()).then(|| binding_part.to_string())
+        } else {
+            None
+        };
+        scope_stack.push(SvelteScopeFrame {
+            kind: "each",
+            params,
+            snippet_sig: None,
+            stmts: init_stmts,
+        });
+        return Ok(());
+    }
+    if let Some(sig) = strip_svelte_keyword(expr, "#snippet") {
+        scope_stack.push(SvelteScopeFrame {
+            kind: "snippet",
+            params: None,
+            snippet_sig: Some(sig.to_string()),
+            stmts: Vec::new(),
+        });
+        return Ok(());
+    }
+    if expr.starts_with("...") {
+        svelte_emit_stmt(scope_stack, blocks, format!("void ({{ {expr} }});"));
+    } else {
+        svelte_emit_stmt(scope_stack, blocks, format!("void (\n{expr}\n);"));
+    }
+    Ok(())
 }
 
 fn push_brace_expr(

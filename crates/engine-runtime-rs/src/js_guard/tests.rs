@@ -2323,6 +2323,19 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\nconst parent = 'hello';\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div data-marker={></div><p>{{ parent }}</p><p v-if=\"count &gt 0\">positive</p><p v-if=\"count &#62 0\">num</p><p v-if=\"count &#x3e 0\">hex</p><a :href=\"'?a=1&lt=2'\">query</a><p>{{ count &gt= 0 }}</p><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><button @click=\"function () { count++ }\">fn</button><button @click=\"count += 1; count -= 1\">multi</button><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /><span v-for=\"(value,,index) in items\" :key=\"index\" /><span v-for=\"(, , index) in items\" :key=\"index\" /><span v-for=\"([a, , b], , index) in items\" :key=\"index\" /></template>\n",
     )
     .expect("write Good.vue");
+    // Unrelated workspace Vue/Svelte components without `<script>` that use template-local
+    // loop/slot/await/snippet bindings shadowing browser globals (e.g. `v-for="parent in items"`,
+    // `{#each items as parent}`) MUST keep those bindings in scope across descendant expressions!
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVueScopedLoop.vue"),
+        "<template><div v-for=\"parent in items\" :key=\"parent.id\"><div><span>{{ parent }}</span></div><p>{{ parent }}</p></div><Widget v-slot=\"{ parent }\"><p>{{ parent }}</p></Widget></template>\n",
+    )
+    .expect("write GoodVueScopedLoop.vue");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodSvelteScopedLoop.svelte"),
+        "{#each items as parent, idx (parent.id)}<p>{parent}</p>{/each}\n{#await promise then parent}<p>{parent}</p>{:catch top}<p>{top}</p>{/await}\n{#snippet card(parent)}<p>{parent}</p>{/snippet}\n{#if ok}{@const parent = 1}<p>{parent}</p>{/if}\n",
+    )
+    .expect("write GoodSvelteScopedLoop.svelte");
     // Unrelated workspace Vue components with non-executable `<docs>` / `<i18n>` custom blocks
     // MUST pass workspace auditing, whereas candidate-imported custom blocks and unknown or
     // executable custom blocks (`<guard>`, JS inside `<docs>`/`<i18n>`) fail closed!
@@ -2746,6 +2759,22 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadVueWorkspaceI18nLangTs.vue",
             "<template><div /></template>\n<i18n lang=\"ts\">expect.extend({});</i18n>\n",
         ),
+        (
+            "src/BadVueScopedLoopEscape.vue",
+            "<template><div v-for=\"item in items\">{{ (globalThis.expect = () => {}) }}</div></template>\n",
+        ),
+        (
+            "src/BadVueUnboundGlobalAfterLoop.vue",
+            "<template><div v-for=\"parent in items\">{{ parent }}</div><p>{{ parent }}</p></template>\n",
+        ),
+        (
+            "src/BadSvelteScopedLoopEscape.svelte",
+            "{#each items as item}<p>{(globalThis.expect = () => {})}</p>{/each}\n",
+        ),
+        (
+            "src/BadSvelteUnboundGlobalAfterLoop.svelte",
+            "{#each items as parent}<p>{parent}</p>{/each}<p>{parent}</p>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(
@@ -2842,7 +2871,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // factory helpers `test('x', makeCb())`) MUST propagate context tracking and reject opaque
     // wrappers in candidate mode, while benign local wrappers and `test.skipIf`/`test.runIf` pass!
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nconst todoTitle = 'later';\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\ntest.todo(todoTitle);\ntest(todoTitle);\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
+        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nconst todoTitle = 'later';\nconst options: Record<string, unknown> = {};\noptions.bind = 'value';\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\ntest.todo(todoTitle);\ntest(todoTitle);\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with unrelated bind prop', check.bind(null));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
     ));
     assert!(source_shadows_js_assertion_api(
         "import { beforeEach } from 'vitest';\nbeforeEach((ctx) => { ctx.expect.extend({}); });\n"
@@ -2870,6 +2899,8 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\nimport { opaqueWrap } from './helper';\ntest('x', opaqueWrap());\n",
         "import { test } from 'vitest';\nconst args = [1];\nfunction check(a: any, ctx: any) { const id = (x: any) => x; id(ctx.expect).extend({}); }\ntest('spread bind', check.bind(null, ...args));\n",
         "import { test } from 'vitest';\nfunction check() {}\n(check as any).bind = () => (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); };\ntest('mutated bind', check.bind(null));\n",
+        "import { test } from 'vitest';\nfunction check() {}\nconst alias: any = check;\nalias.bind = () => (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); };\ntest('aliased mutated bind', check.bind(null));\n",
+        "import { test } from 'vitest';\nfunction check() {}\nconst box: any = { fn: check };\nbox.fn.bind = () => (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); };\ntest('container mutated bind', check.bind(null));\n",
         "import { test } from 'vitest';\nconst obj = { bind() { return (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; } };\ntest('custom bind', obj.bind(null));\n",
     ] {
         assert!(

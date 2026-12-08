@@ -2105,48 +2105,150 @@ impl<'a> PolicyCtx<'a> {
             Expression::Identifier(id) => self.ref_symbol(id),
             _ => None,
         };
-        if let Some(sym) = target_sym
-            && self
-                .scoping
-                .get_resolved_references(sym)
-                .any(|r| r.is_write())
+        let Some(sym) = target_sym else {
+            return true;
+        };
+        if self
+            .scoping
+            .get_resolved_references(sym)
+            .any(|r| r.is_write())
         {
             return false;
         }
+        // Build the transitive alias set for `sym` (e.g. `const alias = check;` or `const f = check;`)
+        // so unrelated `.bind` assignments on other objects (like `options.bind = 'value'`) do not
+        // reject `check.bind(null)`, while `check.bind = ...` and `alias.bind = ...` are rejected.
+        let mut alias_syms: HashSet<SymbolId> = HashSet::new();
+        alias_syms.insert(sym);
+        for _ in 0..8 {
+            let mut changed = false;
+            for node in self.nodes.iter() {
+                match node.kind() {
+                    AstKind::VariableDeclarator(vd) => {
+                        let Some(init) = &vd.init else {
+                            continue;
+                        };
+                        let BindingPattern::BindingIdentifier(lhs_id) = &vd.id else {
+                            continue;
+                        };
+                        let Some(lhs_sym) = lhs_id.symbol_id.get() else {
+                            continue;
+                        };
+                        if let Expression::Identifier(rhs_id) = unwrap_ts_and_parens(init)
+                            && let Some(rhs_sym) = self.ref_symbol(rhs_id)
+                        {
+                            if alias_syms.contains(&rhs_sym) {
+                                changed |= alias_syms.insert(lhs_sym);
+                            } else if alias_syms.contains(&lhs_sym) {
+                                changed |= alias_syms.insert(rhs_sym);
+                            }
+                        }
+                    }
+                    AstKind::AssignmentExpression(assign) => {
+                        if let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) = &assign.left
+                            && let Some(lhs_sym) = self.ref_symbol(lhs_id)
+                            && let Expression::Identifier(rhs_id) =
+                                unwrap_ts_and_parens(&assign.right)
+                            && let Some(rhs_sym) = self.ref_symbol(rhs_id)
+                        {
+                            if alias_syms.contains(&rhs_sym) {
+                                changed |= alias_syms.insert(lhs_sym);
+                            } else if alias_syms.contains(&lhs_sym) {
+                                changed |= alias_syms.insert(rhs_sym);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Detect whether any alias of `sym` escapes into a container/helper (e.g. `const box = { fn: check }`),
+        // in which case a non-identifier `.bind` assignment like `box.fn.bind = evil` must fail closed.
+        let mut escaped_to_container = false;
+        for &a_sym in &alias_syms {
+            for reference in self.scoping.get_resolved_references(a_sym) {
+                let ref_node_id = reference.node_id();
+                let parent_id = self.nodes.parent_id(ref_node_id);
+                let is_safe_use = match self.nodes.kind(parent_id) {
+                    AstKind::StaticMemberExpression(m) => m.property.name.as_str() == "bind",
+                    AstKind::ComputedMemberExpression(m) => {
+                        static_string_literal(&m.expression, self.source)
+                            .is_some_and(|(k, _)| k == "bind")
+                    }
+                    AstKind::CallExpression(call) => {
+                        matches!(
+                            unwrap_ts_and_parens(&call.callee),
+                            Expression::Identifier(cid) if self.ref_symbol(cid) == Some(a_sym)
+                        )
+                    }
+                    AstKind::VariableDeclarator(vd) => {
+                        matches!(
+                            &vd.id,
+                            BindingPattern::BindingIdentifier(bid)
+                                if bid.symbol_id.get().is_some_and(|s| alias_syms.contains(&s))
+                        )
+                    }
+                    _ => false,
+                };
+                if !is_safe_use {
+                    escaped_to_container = true;
+                    break;
+                }
+            }
+            if escaped_to_container {
+                break;
+            }
+        }
+
         for node in self.nodes.iter() {
             match node.kind() {
                 AstKind::AssignmentExpression(assign) => {
-                    if self.assignment_target_mutates_bind(&assign.left, target_sym) {
+                    if self.assignment_target_mutates_bind(
+                        &assign.left,
+                        &alias_syms,
+                        escaped_to_container,
+                    ) {
                         return false;
                     }
                 }
                 AstKind::ForInStatement(fi) => {
                     if let Some(at) = fi.left.as_assignment_target()
-                        && self.assignment_target_mutates_bind(at, target_sym)
+                        && self.assignment_target_mutates_bind(
+                            at,
+                            &alias_syms,
+                            escaped_to_container,
+                        )
                     {
                         return false;
                     }
                 }
                 AstKind::ForOfStatement(fo) => {
                     if let Some(at) = fo.left.as_assignment_target()
-                        && self.assignment_target_mutates_bind(at, target_sym)
+                        && self.assignment_target_mutates_bind(
+                            at,
+                            &alias_syms,
+                            escaped_to_container,
+                        )
                     {
                         return false;
                     }
                 }
                 AstKind::CallExpression(call) => {
-                    if let Some(sym) = target_sym
-                        && let Expression::StaticMemberExpression(m) =
-                            unwrap_ts_and_parens(&call.callee)
+                    if let Expression::StaticMemberExpression(m) =
+                        unwrap_ts_and_parens(&call.callee)
                         && m.property.name.as_str() == "assign"
                         && call
                             .arguments
                             .first()
                             .and_then(|a| a.as_expression())
                             .is_some_and(|arg0| {
-                                matches!(
-                                    unwrap_ts_and_parens(arg0),
-                                    Expression::Identifier(id) if self.ref_symbol(id) == Some(sym)
+                                self.receiver_may_alias_bind_target(
+                                    arg0,
+                                    &alias_syms,
+                                    escaped_to_container,
                                 )
                             })
                     {
@@ -2159,26 +2261,67 @@ impl<'a> PolicyCtx<'a> {
         true
     }
 
+    fn receiver_may_alias_bind_target(
+        &self,
+        receiver: &Expression<'_>,
+        alias_syms: &HashSet<SymbolId>,
+        escaped_to_container: bool,
+    ) -> bool {
+        match unwrap_ts_and_parens(receiver) {
+            Expression::Identifier(id) => {
+                self.ref_symbol(id).is_some_and(|s| alias_syms.contains(&s))
+            }
+            Expression::ConditionalExpression(c) => {
+                self.receiver_may_alias_bind_target(&c.consequent, alias_syms, escaped_to_container)
+                    || self.receiver_may_alias_bind_target(
+                        &c.alternate,
+                        alias_syms,
+                        escaped_to_container,
+                    )
+            }
+            Expression::LogicalExpression(l) => {
+                self.receiver_may_alias_bind_target(&l.left, alias_syms, escaped_to_container)
+                    || self.receiver_may_alias_bind_target(
+                        &l.right,
+                        alias_syms,
+                        escaped_to_container,
+                    )
+            }
+            Expression::SequenceExpression(s) => s.expressions.last().is_some_and(|last| {
+                self.receiver_may_alias_bind_target(last, alias_syms, escaped_to_container)
+            }),
+            _ => escaped_to_container,
+        }
+    }
+
     fn expr_target_mutates_bind(
         &self,
         expr: &Expression<'_>,
-        target_sym: Option<SymbolId>,
+        alias_syms: &HashSet<SymbolId>,
+        escaped_to_container: bool,
     ) -> bool {
         match unwrap_ts_and_parens(expr) {
-            Expression::StaticMemberExpression(m) => m.property.name.as_str() == "bind",
+            Expression::StaticMemberExpression(m) => {
+                m.property.name.as_str() == "bind"
+                    && self.receiver_may_alias_bind_target(
+                        &m.object,
+                        alias_syms,
+                        escaped_to_container,
+                    )
+            }
             Expression::ComputedMemberExpression(m) => {
-                if static_string_literal(&m.expression, self.source)
-                    .is_some_and(|(k, _)| k == "bind")
-                {
-                    return true;
+                let receiver_matches = self.receiver_may_alias_bind_target(
+                    &m.object,
+                    alias_syms,
+                    escaped_to_container,
+                );
+                if !receiver_matches {
+                    return false;
                 }
-                if let Some(sym) = target_sym
-                    && let Expression::Identifier(obj_id) = unwrap_ts_and_parens(&m.object)
-                    && self.ref_symbol(obj_id) == Some(sym)
-                {
-                    return true;
+                if let Some((k, _)) = static_string_literal(&m.expression, self.source) {
+                    return k == "bind";
                 }
-                false
+                true
             }
             _ => false,
         }
@@ -2187,35 +2330,43 @@ impl<'a> PolicyCtx<'a> {
     fn assignment_target_mutates_bind(
         &self,
         target: &AssignmentTarget<'_>,
-        target_sym: Option<SymbolId>,
+        alias_syms: &HashSet<SymbolId>,
+        escaped_to_container: bool,
     ) -> bool {
         match target {
-            AssignmentTarget::StaticMemberExpression(m) => m.property.name.as_str() == "bind",
+            AssignmentTarget::StaticMemberExpression(m) => {
+                m.property.name.as_str() == "bind"
+                    && self.receiver_may_alias_bind_target(
+                        &m.object,
+                        alias_syms,
+                        escaped_to_container,
+                    )
+            }
             AssignmentTarget::ComputedMemberExpression(m) => {
-                if static_string_literal(&m.expression, self.source)
-                    .is_some_and(|(k, _)| k == "bind")
-                {
-                    return true;
+                let receiver_matches = self.receiver_may_alias_bind_target(
+                    &m.object,
+                    alias_syms,
+                    escaped_to_container,
+                );
+                if !receiver_matches {
+                    return false;
                 }
-                if let Some(sym) = target_sym
-                    && let Expression::Identifier(obj_id) = unwrap_ts_and_parens(&m.object)
-                    && self.ref_symbol(obj_id) == Some(sym)
-                {
-                    return true;
+                if let Some((k, _)) = static_string_literal(&m.expression, self.source) {
+                    return k == "bind";
                 }
-                false
+                true
             }
             AssignmentTarget::TSAsExpression(ts) => {
-                self.expr_target_mutates_bind(&ts.expression, target_sym)
+                self.expr_target_mutates_bind(&ts.expression, alias_syms, escaped_to_container)
             }
             AssignmentTarget::TSSatisfiesExpression(ts) => {
-                self.expr_target_mutates_bind(&ts.expression, target_sym)
+                self.expr_target_mutates_bind(&ts.expression, alias_syms, escaped_to_container)
             }
             AssignmentTarget::TSNonNullExpression(ts) => {
-                self.expr_target_mutates_bind(&ts.expression, target_sym)
+                self.expr_target_mutates_bind(&ts.expression, alias_syms, escaped_to_container)
             }
             AssignmentTarget::TSTypeAssertion(ts) => {
-                self.expr_target_mutates_bind(&ts.expression, target_sym)
+                self.expr_target_mutates_bind(&ts.expression, alias_syms, escaped_to_container)
             }
             AssignmentTarget::ArrayAssignmentTarget(arr) => {
                 arr.elements.iter().flatten().any(|el| {
@@ -2225,11 +2376,12 @@ impl<'a> PolicyCtx<'a> {
                         ) => Some(&d.binding),
                         other => other.as_assignment_target(),
                     };
-                    inner.is_some_and(|at| self.assignment_target_mutates_bind(at, target_sym))
-                }) || arr
-                    .rest
-                    .as_ref()
-                    .is_some_and(|r| self.assignment_target_mutates_bind(&r.target, target_sym))
+                    inner.is_some_and(|at| {
+                        self.assignment_target_mutates_bind(at, alias_syms, escaped_to_container)
+                    })
+                }) || arr.rest.as_ref().is_some_and(|r| {
+                    self.assignment_target_mutates_bind(&r.target, alias_syms, escaped_to_container)
+                })
             }
             AssignmentTarget::ObjectAssignmentTarget(obj) => {
                 obj.properties.iter().any(|prop| match prop {
@@ -2240,15 +2392,20 @@ impl<'a> PolicyCtx<'a> {
                             ) => Some(&d.binding),
                             other => other.as_assignment_target(),
                         };
-                        inner.is_some_and(|at| self.assignment_target_mutates_bind(at, target_sym))
+                        inner.is_some_and(|at| {
+                            self.assignment_target_mutates_bind(
+                                at,
+                                alias_syms,
+                                escaped_to_container,
+                            )
+                        })
                     }
                     oxc_ast::ast::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(
                         _,
                     ) => false,
-                }) || obj
-                    .rest
-                    .as_ref()
-                    .is_some_and(|r| self.assignment_target_mutates_bind(&r.target, target_sym))
+                }) || obj.rest.as_ref().is_some_and(|r| {
+                    self.assignment_target_mutates_bind(&r.target, alias_syms, escaped_to_container)
+                })
             }
             _ => false,
         }
