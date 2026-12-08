@@ -1579,10 +1579,22 @@ fn extract_tag_directive_attrs(
                 let q = bytes[i];
                 i += 1;
                 let vstart = i;
+                let mut saw_svelte_brace = false;
+                let mut svelte_static_template = String::new();
+                let mut has_svelte_static_text = false;
+                let mut chunk_start = i;
                 while i < bytes.len() && bytes[i] != q {
                     if svelte_quoted_braces && bytes[i] == b'{' {
+                        let before = &attrs[chunk_start..i];
+                        if !before.trim().is_empty() {
+                            has_svelte_static_text = true;
+                        }
+                        svelte_static_template.push_str(before);
+                        svelte_static_template.push('0');
+                        saw_svelte_brace = true;
                         let end = find_matching_brace(attrs, i + 1, false)?;
                         i = end + 1;
+                        chunk_start = i;
                         continue;
                     }
                     i += 1;
@@ -1590,7 +1602,22 @@ fn extract_tag_directive_attrs(
                 if i >= bytes.len() {
                     return Err(());
                 }
-                raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
+                if saw_svelte_brace {
+                    // Svelte `{...}` chunks inside quoted attributes are already audited as JS
+                    // expressions by `extract_brace_tag_attr_exprs`. Skip wrapping pure `{expr}`
+                    // bindings (e.g. `onclick="{function () { ... }}"`) as HTML handler statements,
+                    // while still auditing any surrounding static handler code.
+                    let tail = &attrs[chunk_start..i];
+                    if !tail.trim().is_empty() {
+                        has_svelte_static_text = true;
+                    }
+                    if has_svelte_static_text {
+                        svelte_static_template.push_str(tail);
+                        raw_val = Some(decode_html_attr_entities(&svelte_static_template));
+                    }
+                } else {
+                    raw_val = Some(decode_html_attr_entities(&attrs[vstart..i]));
+                }
                 i += 1;
             } else if bytes[i] == b'{' {
                 let end = find_matching_brace(attrs, i + 1, allow_jsx)?;
@@ -2985,13 +3012,15 @@ fn shebang_kind(source: &str) -> Option<bool> {
 /// directory name (`dist/`, `coverage/`, etc.), skipping known non-executable static/binary
 /// assets (`.png`, `.css`, `.svg`, `.json`), handling circular imports cleanly, and failing
 /// closed on symlinks, workspace escapes, or computed dynamic imports.
+type AuditedWorkspaceEntries = HashMap<PathBuf, Vec<(String, Option<&'static str>)>>;
+
 fn candidate_imported_helpers_patch_assertions(
     workspace: &Path,
     cand_sources: &HashMap<String, String>,
     profile: JsGuardProfile,
     collected_stubbed_globals: &mut HashSet<String>,
     collected_global_spies: &mut HashSet<String>,
-    audited_files: &mut HashMap<PathBuf, String>,
+    audited_files: &mut AuditedWorkspaceEntries,
 ) -> bool {
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut queue: VecDeque<(PathBuf, String)> = VecDeque::new();
@@ -3050,7 +3079,8 @@ fn candidate_imported_helpers_patch_assertions(
             let Ok(blocks) = extract_sfc_executable_blocks(&text, sfc_kind) else {
                 return true;
             };
-            let mut combined_scripts = String::new();
+            let mut audited_blocks: Vec<(String, Option<&'static str>)> =
+                Vec::with_capacity(blocks.len());
             for (script_src, virtual_name) in blocks {
                 let vpath = Path::new(virtual_name);
                 let summary = analyze_file(&script_src, Some(vpath), false, profile);
@@ -3068,13 +3098,10 @@ fn candidate_imported_helpers_patch_assertions(
                         queue.push_back((next_dir.to_path_buf(), next_spec));
                     }
                 }
-                if !combined_scripts.is_empty() {
-                    combined_scripts.push('\n');
-                }
-                combined_scripts.push_str(&script_src);
+                audited_blocks.push((script_src, Some(virtual_name)));
             }
-            if !combined_scripts.is_empty() {
-                audited_files.insert(target.clone(), combined_scripts);
+            if !audited_blocks.is_empty() {
+                audited_files.insert(target.clone(), audited_blocks);
             }
             continue;
         }
@@ -3088,7 +3115,7 @@ fn candidate_imported_helpers_patch_assertions(
         let Ok(next_specs) = extract_relative_module_specifiers(&text, Some(&target)) else {
             return true;
         };
-        audited_files.insert(target.clone(), text);
+        audited_files.insert(target.clone(), vec![(text, None)]);
         if let Some(next_dir) = target.parent() {
             for next_spec in next_specs {
                 queue.push_back((next_dir.to_path_buf(), next_spec));
@@ -3108,7 +3135,7 @@ pub(crate) fn workspace_shadows_js_assertion_api(
 ) -> bool {
     let mut all_stubbed_globals: HashSet<String> = HashSet::new();
     let mut all_global_spies: HashSet<String> = HashSet::new();
-    let mut audited_files: HashMap<PathBuf, String> = HashMap::new();
+    let mut audited_files: AuditedWorkspaceEntries = HashMap::new();
 
     // 1. Audit candidate files in strict candidate mode.
     for (rel, src) in cand_sources {
@@ -3185,7 +3212,8 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                         let Ok(blocks) = extract_sfc_executable_blocks(&text, kind) else {
                             return true;
                         };
-                        let mut combined = String::new();
+                        let mut audited_blocks: Vec<(String, Option<&'static str>)> =
+                            Vec::with_capacity(blocks.len());
                         for (blk_src, vname) in blocks {
                             let summary =
                                 analyze_file(&blk_src, Some(Path::new(vname)), false, profile);
@@ -3194,13 +3222,10 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                             }
                             all_stubbed_globals.extend(summary.stubbed_globals);
                             all_global_spies.extend(summary.global_spies);
-                            if !combined.is_empty() {
-                                combined.push('\n');
-                            }
-                            combined.push_str(&blk_src);
+                            audited_blocks.push((blk_src, Some(vname)));
                         }
-                        if !combined.is_empty() {
-                            audited_files.insert(norm, combined);
+                        if !audited_blocks.is_empty() {
+                            audited_files.insert(norm, audited_blocks);
                         }
                         continue;
                     }
@@ -3226,7 +3251,7 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                     }
                     all_stubbed_globals.extend(summary.stubbed_globals);
                     all_global_spies.extend(summary.global_spies);
-                    audited_files.insert(norm, text);
+                    audited_files.insert(norm, vec![(text, None)]);
                 }
             }
         }
@@ -3245,15 +3270,18 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                 return true;
             }
         }
-        for (path, text) in &audited_files {
-            if source_violates_stubbed_globals(
-                text,
-                Some(path),
-                &all_stubbed_globals,
-                false,
-                profile,
-            ) {
-                return true;
+        for (path, entries) in &audited_files {
+            for (text, vname) in entries {
+                let parse_path = vname.map(Path::new).unwrap_or(path.as_path());
+                if source_violates_stubbed_globals(
+                    text,
+                    Some(parse_path),
+                    &all_stubbed_globals,
+                    false,
+                    profile,
+                ) {
+                    return true;
+                }
             }
         }
     }
@@ -3271,15 +3299,18 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                 return true;
             }
         }
-        for (path, text) in &audited_files {
-            if source_leaks_global_spy_mock_state(
-                text,
-                Some(path),
-                &all_global_spies,
-                false,
-                profile,
-            ) {
-                return true;
+        for (path, entries) in &audited_files {
+            for (text, vname) in entries {
+                let parse_path = vname.map(Path::new).unwrap_or(path.as_path());
+                if source_leaks_global_spy_mock_state(
+                    text,
+                    Some(parse_path),
+                    &all_global_spies,
+                    false,
+                    profile,
+                ) {
+                    return true;
+                }
             }
         }
     }

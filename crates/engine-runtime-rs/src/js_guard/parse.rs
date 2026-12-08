@@ -4,7 +4,7 @@ use std::path::Path;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Program};
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_span::{GetSpan, SourceType, Span};
 
 pub(crate) struct ParsedJs<'a> {
@@ -38,8 +38,18 @@ pub(crate) fn parse_js_ts<'a>(
         }
     }
 
+    // Astro component frontmatter permits top-level `return` (e.g. `return Astro.redirect(...)`)
+    // alongside TypeScript syntax and ESM imports (`SYNTAX_SPEC.md` §2.1).
+    let allow_top_level_return = path == Some(Path::new("sfc_frontmatter.ts"));
+    let options = ParseOptions {
+        allow_return_outside_function: allow_top_level_return,
+        ..ParseOptions::default()
+    };
+
     for st in candidates {
-        let ret = Parser::new(allocator, source, st).parse();
+        let ret = Parser::new(allocator, source, st)
+            .with_options(options)
+            .parse();
         if !ret.fatal_error && ret.diagnostics.is_empty() {
             return Ok(ParsedJs {
                 program: ret.program,

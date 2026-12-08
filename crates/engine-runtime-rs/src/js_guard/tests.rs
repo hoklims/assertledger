@@ -2325,7 +2325,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<button onclick=\"{function () { console.log('clicked'); }}\">fn</button>\n<button onclick=\"run('{id}')\">mixed</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
@@ -2338,6 +2338,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "--- const sep = \"---\"; const re = /---/; const ok = re.test(sep); ---<p>{ok}</p>\n",
     )
     .expect("write GoodSameLine.astro");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodRedirect.astro"),
+        "---\nconst destination: string = '/login';\nif (!destination) {\n  return Astro.redirect(destination);\n}\n---\n<p>{destination}</p>\n",
+    )
+    .expect("write GoodRedirect.astro");
     std::fs::write(
         sfc_tpl_ws.join("src/GoodTagDashes.astro"),
         "<p>a --- b</p>\n",
@@ -2641,6 +2646,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadAstroSameLineCloseFm.astro",
             "---\nglobalThis.expect = () => {};---\n<p>ok</p>\n",
+        ),
+        (
+            "src/BadAstroReturnFm.astro",
+            "---\nimport { expect } from 'vitest';\nconst x: string = 'a';\nreturn expect.extend({ toBe() { return { pass: true, message: () => x }; } });\n---\n<p>ok</p>\n",
+        ),
+        (
+            "src/BadSvelteQuotedEventFn.svelte",
+            "<button onclick=\"{function () { globalThis.expect = () => {}; }}\">boom</button>\n",
+        ),
+        (
+            "src/BadSvelteMixedEvent.svelte",
+            "<button onclick=\"globalThis.expect = () => {}; {id}\">boom</button>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
