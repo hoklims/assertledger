@@ -2118,6 +2118,74 @@ fn parse_astro_jsx_opening_tag(
     Ok((tag_end + 1, tag_name, attrs, self_closing))
 }
 
+fn is_html_optional_end_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "li" | "dt"
+            | "dd"
+            | "p"
+            | "option"
+            | "optgroup"
+            | "tr"
+            | "td"
+            | "th"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "colgroup"
+            | "rt"
+            | "rp"
+            | "head"
+            | "body"
+            | "html"
+    )
+}
+
+fn auto_close_html_optional_on_open(stack: &mut Vec<String>, child_lower: &str) {
+    while let Some(top) = stack.last().map(String::as_str) {
+        let should_pop = match child_lower {
+            "li" => top == "li",
+            "dt" | "dd" => matches!(top, "dt" | "dd"),
+            "option" => top == "option",
+            "optgroup" => matches!(top, "option" | "optgroup"),
+            "td" | "th" => matches!(top, "td" | "th"),
+            "tr" => matches!(top, "td" | "th" | "tr"),
+            "thead" | "tbody" | "tfoot" => {
+                matches!(
+                    top,
+                    "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "colgroup"
+                )
+            }
+            "rt" | "rp" => matches!(top, "rt" | "rp"),
+            "p" | "address" | "article" | "aside" | "blockquote" | "details" | "dialog" | "div"
+            | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2"
+            | "h3" | "h4" | "h5" | "h6" | "header" | "hgroup" | "hr" | "main" | "menu" | "nav"
+            | "ol" | "pre" | "search" | "section" | "table" | "ul" => top == "p",
+            _ => false,
+        };
+        if should_pop {
+            stack.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+fn pop_astro_close_tag(stack: &mut Vec<String>, close_name: &str) -> Result<(), ()> {
+    let Some(match_pos) = stack.iter().rposition(|t| t == close_name) else {
+        return Err(());
+    };
+    if stack[match_pos + 1..]
+        .iter()
+        .all(|t| is_html_optional_end_tag(t))
+    {
+        stack.truncate(match_pos);
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
 fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usize, ()> {
     if nesting > MAX_SFC_TEMPLATE_NESTING {
         return Err(());
@@ -2169,12 +2237,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
                 .next()
                 .unwrap_or("");
             let close_name = close_raw.to_ascii_lowercase();
-            let Some(expected) = stack.pop() else {
-                return Err(());
-            };
-            if close_name != expected {
-                return Err(());
-            }
+            pop_astro_close_tag(&mut stack, &close_name)?;
             if close_raw == "math" {
                 math_depth = math_depth.saturating_sub(1);
             }
@@ -2184,6 +2247,8 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
         if starts_astro_jsx_tag(bytes, i) {
             let (after_open, child_name, child_attrs, child_self_closing) =
                 parse_astro_jsx_opening_tag(src, i, nesting)?;
+            let child_lower = child_name.to_ascii_lowercase();
+            auto_close_html_optional_on_open(&mut stack, &child_lower);
             if !child_self_closing {
                 let lower_child_attrs = child_attrs.to_ascii_lowercase();
                 if child_name == "plaintext" {
@@ -2199,7 +2264,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
                 }
                 if is_astro_rcdata_expr_tag(child_name) {
                     let lower = src.to_ascii_lowercase();
-                    let close_kw = format!("</{}", child_name.to_ascii_lowercase());
+                    let close_kw = format!("</{child_lower}");
                     let (_, close_gt) = find_html_end_tag(&lower, after_open, &close_kw)?;
                     i = close_gt + 1;
                     continue;
@@ -2207,7 +2272,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
                 if child_name == "math" {
                     math_depth += 1;
                 }
-                stack.push(child_name.to_ascii_lowercase());
+                stack.push(child_lower);
             }
             i = after_open;
             continue;
@@ -2459,12 +2524,7 @@ fn lower_astro_jsx_element(
                 .next()
                 .unwrap_or("");
             let close_name = close_raw.to_ascii_lowercase();
-            let Some(expected) = stack.pop() else {
-                return Err(());
-            };
-            if close_name != expected {
-                return Err(());
-            }
+            pop_astro_close_tag(&mut stack, &close_name)?;
             if close_raw == "math" {
                 math_depth = math_depth.saturating_sub(1);
             }
@@ -2474,6 +2534,8 @@ fn lower_astro_jsx_element(
         if starts_astro_jsx_tag(bytes, i) {
             let (after_open, child_name, child_attrs, child_self_closing) =
                 parse_astro_jsx_opening_tag(src, i, nesting)?;
+            let child_lower = child_name.to_ascii_lowercase();
+            auto_close_html_optional_on_open(&mut stack, &child_lower);
             if math_depth == 0 && is_astro_component_js_ref(child_name) {
                 parts.push(child_name.to_string());
             }
@@ -2508,7 +2570,7 @@ fn lower_astro_jsx_element(
                 }
                 if is_astro_rcdata_expr_tag(child_name) {
                     let lower = src.to_ascii_lowercase();
-                    let close_kw = format!("</{}", child_name.to_ascii_lowercase());
+                    let close_kw = format!("</{child_lower}");
                     let (body_end, close_gt) = find_html_end_tag(&lower, after_open, &close_kw)?;
                     if math_depth == 0 {
                         let body = &src[after_open..body_end];
@@ -2536,7 +2598,7 @@ fn lower_astro_jsx_element(
                 if child_name == "math" {
                     math_depth += 1;
                 }
-                stack.push(child_name.to_ascii_lowercase());
+                stack.push(child_lower);
             }
             i = after_open;
             continue;
@@ -2932,18 +2994,9 @@ fn push_brace_expr(
             return Ok(());
         }
         if let Some(rest) = strip_svelte_keyword(expr, "#each") {
-            if let Some((collection, tail)) = split_top_level_keyword(rest, "as") {
-                blocks.push((format!("void (\n{}\n);", collection.trim()), "sfc_tpl.ts"));
-                let tail_trim = tail.trim();
-                let (binding_part, key_part) = if tail_trim.ends_with(')') {
-                    let open_idx = find_matching_open_paren(tail_trim)?;
-                    (
-                        tail_trim[..open_idx].trim(),
-                        Some(tail_trim[open_idx + 1..tail_trim.len() - 1].trim()),
-                    )
-                } else {
-                    (tail_trim, None)
-                };
+            let (collection, binding_and_key) = split_svelte_each_as(rest)?;
+            blocks.push((format!("void (\n{collection}\n);"), "sfc_tpl.ts"));
+            if let Some((binding_part, key_part)) = binding_and_key {
                 if !binding_part.is_empty() {
                     blocks.push((
                         format!("(({binding_part}) => {{}})(undefined);"),
@@ -2955,9 +3008,6 @@ fn push_brace_expr(
                 {
                     blocks.push((format!("void (\n{key_expr}\n);"), "sfc_tpl.ts"));
                 }
-            } else {
-                // Svelte 5 `{#each items}` without an `as` binding.
-                blocks.push((format!("void (\n{rest}\n);"), "sfc_tpl.ts"));
             }
             return Ok(());
         }
@@ -2994,6 +3044,96 @@ fn push_brace_expr(
         blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
     }
     Ok(())
+}
+
+/// Splits a Svelte `{#each ...}` header into `(collection_expr, Option<(binding, Option<key>)>)`,
+/// distinguishing TypeScript `as` type assertions (`{#each items as string[] as item}` or
+/// Svelte 5 `{#each items as string[]}`) from the `#each` binding delimiter using Oxc.
+#[allow(clippy::type_complexity)]
+fn split_svelte_each_as(rest: &str) -> Result<(&str, Option<(&str, Option<&str>)>), ()> {
+    let mut positions: Vec<usize> = Vec::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut state = JsScanState::default();
+    while i < bytes.len() {
+        if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            i += lt_len;
+            continue;
+        }
+        if let Ok(Some(next)) = skip_js_delimited_token(rest, i, state.prev_was_value, false, 0) {
+            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
+            if !is_comment {
+                state.on_value();
+            }
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+        if paren == 0 && bracket == 0 && brace == 0 && rest[i..].starts_with("as") {
+            let before_ok = i > 0 && bytes[i - 1].is_ascii_whitespace();
+            let after_idx = i + 2;
+            let after_ok = after_idx < bytes.len() && bytes[after_idx].is_ascii_whitespace();
+            if before_ok && after_ok {
+                positions.push(i);
+            }
+        }
+        i = step_js_expr_token(rest, i, &mut state);
+    }
+
+    for pos in positions.into_iter().rev() {
+        let collection = rest[..pos].trim();
+        let tail_trim = rest[pos + 2..].trim();
+        if collection.is_empty() || tail_trim.is_empty() {
+            continue;
+        }
+        let (binding_part, key_part) = if tail_trim.ends_with(')') {
+            let Ok(open_idx) = find_matching_open_paren(tail_trim) else {
+                continue;
+            };
+            (
+                tail_trim[..open_idx].trim(),
+                Some(tail_trim[open_idx + 1..tail_trim.len() - 1].trim()),
+            )
+        } else {
+            (tail_trim, None)
+        };
+        if binding_part.is_empty() {
+            continue;
+        }
+        let col_code = format!("void (\n{collection}\n);");
+        let bind_code = format!("(({binding_part}) => {{}})(undefined);");
+        let a1 = Allocator::default();
+        let a2 = Allocator::default();
+        if parse_js_ts(&a1, &col_code, Some(Path::new("sfc_tpl.ts"))).is_ok()
+            && parse_js_ts(&a2, &bind_code, Some(Path::new("sfc_tpl.ts"))).is_ok()
+        {
+            if let Some(key_expr) = key_part
+                && !key_expr.is_empty()
+            {
+                let key_code = format!("void (\n{key_expr}\n);");
+                let a3 = Allocator::default();
+                if parse_js_ts(&a3, &key_code, Some(Path::new("sfc_tpl.ts"))).is_err() {
+                    continue;
+                }
+            }
+            return Ok((collection, Some((binding_part, key_part))));
+        }
+    }
+
+    // Svelte 5 `{#each items}` / `{#each items as string[]}` without an `as` binding.
+    Ok((rest.trim(), None))
 }
 
 /// Splits `input` on the first top-level occurrence (outside strings, template literals,
