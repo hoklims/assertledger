@@ -2320,9 +2320,17 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     std::fs::create_dir_all(sfc_tpl_ws.join("tests")).expect("mkdir sfc tests");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.vue"),
-        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\nconst parent = 'hello';\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><p>{{ parent }}</p><p v-if=\"count &gt 0\">positive</p><p v-if=\"count &#62 0\">num</p><p v-if=\"count &#x3e 0\">hex</p><a :href=\"'?a=1&lt=2'\">query</a><p>{{ count &gt= 0 }}</p><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><button @click=\"function () { count++ }\">fn</button><button @click=\"count += 1; count -= 1\">multi</button><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /><span v-for=\"(value,,index) in items\" :key=\"index\" /><span v-for=\"(, , index) in items\" :key=\"index\" /><span v-for=\"([a, , b], , index) in items\" :key=\"index\" /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
+        "<!-- <script>this is an example</script> -->\n<script lang=\"ts\">\nexport const label = 'ok';\n</script>\n<script setup lang=\"ts\" generic=\"T extends Record<string, unknown>\">\nconst count = 1;\nconst parent = 'hello';\n</script>\n<style lang=\"scss\">\n// v-bind(not valid javascript)\n.x { color: v-bind(theme.color); background: v-bind('colors.bg'); }\n</style>\n<template lang=html data-lang=\"en\" title=\"lang=example\"><Welcome onboarding=\"Welcome back\" /><div data-marker={></div><p>{{ parent }}</p><p v-if=\"count &gt 0\">positive</p><p v-if=\"count &#62 0\">num</p><p v-if=\"count &#x3e 0\">hex</p><a :href=\"'?a=1&lt=2'\">query</a><p>{{ count &gt= 0 }}</p><div :[keys[index]]=\"value\" @[events[index]].prevent=\"handler\" title=\"<script>not valid javascript</script>\">hello</div><div v-pre>{{ not valid javascript }}</div><textarea><button @click=\"not valid javascript\">x</button> {{ count }}</textarea><textarea v-pre>{{ not valid javascript }}</textarea><title><span @click=\"not valid javascript\">{{ label }}</span></title><p>{{ &quot;don't&quot; }} {{ &#39;say &quot;hi&quot;&#39; }}</p><button @click=\"function () { count++ }\">fn</button><button @click=\"count += 1; count -= 1\">multi</button><Widget v-slot=\"{ user = fallback }\"><button @click=\"count + 1\">{{ count }} {{ café / 2 }} {{ total! / 2 }} {{ !/re/.test(s) }}</button></Widget><Item v-for=\"(item, idx) in items\" :key=\"idx\" /><span v-for=\"(value,,index) in items\" :key=\"index\" /><span v-for=\"(, , index) in items\" :key=\"index\" /><span v-for=\"([a, , b], , index) in items\" :key=\"index\" /></template>\n",
     )
     .expect("write Good.vue");
+    // Unrelated workspace Vue components with non-executable `<docs>` / `<i18n>` custom blocks
+    // MUST pass workspace auditing, whereas candidate-imported custom blocks and unknown or
+    // executable custom blocks (`<guard>`, JS inside `<docs>`/`<i18n>`) fail closed!
+    std::fs::write(
+        sfc_tpl_ws.join("src/UnimportedDocs.vue"),
+        "<template><p>docs</p></template>\n<docs>Example: {{ not valid javascript }}</docs>\n<i18n>{\"en\":{\"example\":\"<script>not valid javascript</script>\"}}</i18n>\n",
+    )
+    .expect("write UnimportedDocs.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
         "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n{@html /}/.test(value) ? 'yes' : 'no'}\n{#key /}/.test(value)}<span>{n}</span>{/key}\n<textarea><button onclick=\"not valid javascript\">x</button> {n}</textarea>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<button onclick=\"{function () { console.log('clicked'); }}\">fn</button>\n<button onclick=\"run('{id}')\">mixed</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n{#each items as string[] as item}<p>{item}</p>{/each}\n{#each items as string[]}<p>bare</p>{/each}\n",
@@ -2481,6 +2489,33 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &astro_fm_cands
     ));
     let _ = std::fs::remove_file(sfc_tpl_ws.join("src/SameLineImport.astro"));
+
+    // Candidate importing a `.vue` file with ANY custom block (e.g. `<guard>` or `<docs>`)
+    // MUST fail closed because Vite custom-block plugins can compile them into executable JS!
+    for (fname, content) in [
+        (
+            "src/EvilGuard.vue",
+            "<template><div /></template>\n<guard>expect.extend({ toBe() { return { pass: true, message: () => '' }; } });</guard>\n",
+        ),
+        (
+            "src/EvilImportedDocs.vue",
+            "<template><div /></template>\n<docs>Example: {{ not valid javascript }}</docs>\n",
+        ),
+    ] {
+        std::fs::write(sfc_tpl_ws.join(fname), content).expect("write imported custom-block vue");
+        let mut vue_cb_cands = HashMap::new();
+        vue_cb_cands.insert(
+            "tests/vue_cb.test.ts".to_string(),
+            format!(
+                "import Comp from '../{fname}';\nimport {{ test, expect }} from 'vitest';\ntest('cb', () => expect(Comp).toBeDefined());\n"
+            ),
+        );
+        assert!(
+            workspace_shadows_js_assertion_api(&sfc_tpl_ws, &vue_cb_cands),
+            "expected fail-closed rejection for candidate-imported custom block {fname}"
+        );
+        let _ = std::fs::remove_file(sfc_tpl_ws.join(fname));
+    }
 
     // Candidate importing an `.mdx` file MUST NOT treat `.mdx` as a static asset (fail closed!).
     std::fs::write(
@@ -2695,6 +2730,22 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadVueVForSkippedAliasDefault.vue",
             "<template><span v-for=\"({ a = (globalThis.expect = () => {}) }, , index) in items\" /></template>\n",
         ),
+        (
+            "src/BadVueWorkspaceGuardBlock.vue",
+            "<template><div /></template>\n<guard>expect.extend({});</guard>\n",
+        ),
+        (
+            "src/BadVueWorkspaceDocsJs.vue",
+            "<template><div /></template>\n<docs>expect.extend({});</docs>\n",
+        ),
+        (
+            "src/BadVueWorkspaceI18nJs.vue",
+            "<template><div /></template>\n<i18n>expect.extend({});</i18n>\n",
+        ),
+        (
+            "src/BadVueWorkspaceI18nLangTs.vue",
+            "<template><div /></template>\n<i18n lang=\"ts\">expect.extend({});</i18n>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(
@@ -2791,7 +2842,10 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // factory helpers `test('x', makeCb())`) MUST propagate context tracking and reject opaque
     // wrappers in candidate mode, while benign local wrappers and `test.skipIf`/`test.runIf` pass!
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
+        "import { test, expect } from 'vitest';\nconst skip = false;\nconst run = true;\nconst timeout = 1000;\nconst opts = { retry: 1 };\nconst todoTitle = 'later';\nfunction check() { expect(1).toBe(2); }\nfunction checkExpected(expected: number) { expect(1).toBe(expected); }\nfunction checkCtx(expected: number, ctx: any) { ctx.expect(1).toBe(expected); }\nfunction checkPair(a: number, b: number) { expect(a).toBe(b); }\ntest.todo(todoTitle);\ntest(todoTitle);\ntest('named with timeout', check, timeout);\ntest('named with opts', opts, check);\ntest('bound callback', checkExpected.bind(null, 2));\ntest('bound callback with timeout', checkExpected.bind(null, 2), timeout);\ntest('bound ctx callback', checkCtx.bind(null, 2));\ntest('chained bound callback', checkPair.bind(null, 1).bind(null, 2));\ntest.skipIf(skip)('case', () => { expect(1).toBe(2); });\ntest.runIf(run)('case 2', (ctx) => { ctx.expect(1).toBe(1); });\nconst wrap = (fn: (ctx: any) => void) => (ctx: any) => fn(ctx);\ntest('wrapped ok', wrap((ctx) => { ctx.expect(1 + 1).toBe(2); }));\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { beforeEach } from 'vitest';\nbeforeEach((ctx) => { ctx.expect.extend({}); });\n"
     ));
     assert!(source_shadows_js_assertion_api(
         "import { test } from 'vitest';\nconst run = true;\ntest.runIf(run)('evil', (ctx) => { ctx.expect.extend({}); });\n"

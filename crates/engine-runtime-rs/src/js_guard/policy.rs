@@ -2022,8 +2022,7 @@ impl<'a> PolicyCtx<'a> {
             return call.arguments.first().and_then(|a| a.as_expression());
         }
         match call.arguments.len() {
-            0 => None,
-            1 => call.arguments[0].as_expression(),
+            0 | 1 => None,
             2 => call.arguments[1].as_expression(),
             _ => {
                 let arg1 = call.arguments[1].as_expression();

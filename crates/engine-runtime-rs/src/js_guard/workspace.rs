@@ -47,6 +47,7 @@ fn is_sfc_component_file(path: &Path) -> Option<&'static str> {
 fn extract_sfc_executable_blocks(
     source: &str,
     kind: &str,
+    reject_vue_custom_blocks: bool,
 ) -> Result<Vec<(String, &'static str)>, ()> {
     let mut blocks: Vec<(String, &'static str)> = Vec::new();
     let mut module_scripts: Vec<(String, &'static str)> = Vec::new();
@@ -179,15 +180,105 @@ fn extract_sfc_executable_blocks(
                             vue_template_depth += 1;
                         }
                     } else if vue_template_depth == 0 {
-                        // Top-level Vue SFC custom block (e.g. `<docs>`, `<i18n>`): skip its raw
-                        // body in Pass 1 so literal `<script>` examples inside translations/docs
-                        // are never extracted as executable scripts.
-                        if self_closing {
+                        // Top-level Vue SFC custom block (e.g. `<guard>`, `<route>`, `<docs>`,
+                        // `<i18n>`): Vue emits custom blocks as plugin-transformed imports
+                        // (`?vue&type=<tag>`). Candidate-imported `.vue` files fail closed on ALL
+                        // custom blocks; unrelated workspace `.vue` files fail closed on unknown
+                        // tags / `src=`, audit JS/TS custom blocks, and allow only validated
+                        // non-executable `<docs>`/`<i18n>` blocks.
+                        if reject_vue_custom_blocks {
+                            return Err(());
+                        }
+                        let open_attrs = &lower[pos + 1 + name_end..tag_end];
+                        if html_attrs_has_name_mode(open_attrs, "src", SfcTagMode::Plain) {
+                            return Err(());
+                        }
+                        let body = if self_closing {
                             pos = tag_end + 1;
+                            ""
                         } else {
                             let close_kw = format!("</{}", tag_name.to_ascii_lowercase());
-                            let (_, close_gt) = find_html_end_tag(&lower, tag_end + 1, &close_kw)?;
+                            let (body_end, close_gt) =
+                                find_html_end_tag(&lower, tag_end + 1, &close_kw)?;
+                            let b = &rest[tag_end + 1..body_end];
                             pos = close_gt + 1;
+                            b
+                        };
+                        let lang = html_attr_value(open_attrs, "lang")
+                            .map(|s| s.trim().to_ascii_lowercase());
+                        let is_js_ts_lang = matches!(
+                            lang.as_deref(),
+                            Some("js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
+                        );
+                        if is_js_ts_lang {
+                            let vname = match lang.as_deref() {
+                                Some("tsx") => "sfc_custom.tsx",
+                                Some("jsx") => "sfc_custom.jsx",
+                                Some("js" | "mjs" | "cjs") => "sfc_custom.js",
+                                _ => "sfc_custom.ts",
+                            };
+                            if !body.trim().is_empty() {
+                                blocks.push((body.to_string(), vname));
+                            }
+                            continue;
+                        }
+                        let lower_tag = tag_name.to_ascii_lowercase();
+                        match lower_tag.as_str() {
+                            "i18n" => {
+                                let trimmed_body = body.trim();
+                                match lang.as_deref() {
+                                    None | Some("json") => {
+                                        if !trimmed_body.is_empty()
+                                            && serde_json::from_str::<serde_json::Value>(
+                                                trimmed_body,
+                                            )
+                                            .is_err()
+                                        {
+                                            return Err(());
+                                        }
+                                    }
+                                    Some("yaml" | "yml" | "json5" | "toml") => {
+                                        if !trimmed_body.is_empty() {
+                                            let allocator = Allocator::default();
+                                            if parse_js_ts(
+                                                &allocator,
+                                                trimmed_body,
+                                                Some(Path::new("sfc_custom.ts")),
+                                            )
+                                            .is_ok()
+                                            {
+                                                blocks.push((
+                                                    trimmed_body.to_string(),
+                                                    "sfc_custom.ts",
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    _ => return Err(()),
+                                }
+                            }
+                            "docs" => {
+                                let trimmed_body = body.trim();
+                                if !matches!(
+                                    lang.as_deref(),
+                                    None | Some("md" | "markdown" | "txt" | "text" | "html")
+                                ) {
+                                    return Err(());
+                                }
+                                if !trimmed_body.is_empty() {
+                                    let allocator = Allocator::default();
+                                    if parse_js_ts(
+                                        &allocator,
+                                        trimmed_body,
+                                        Some(Path::new("sfc_custom.ts")),
+                                    )
+                                    .is_ok()
+                                    {
+                                        blocks.push((trimmed_body.to_string(), "sfc_custom.ts"));
+                                    }
+                                }
+                            }
+                            _ => return Err(()),
                         }
                         continue;
                     }
@@ -1540,6 +1631,7 @@ fn find_html_tag_end_internal(
     }
     let allow_jsx = mode == SfcTagMode::Astro;
     let svelte_quoted_braces = mode == SfcTagMode::Svelte;
+    let allow_brace_exprs = mode != SfcTagMode::Plain;
     let bytes = src.as_bytes();
     let mut i = start;
     let mut quote: Option<u8> = None;
@@ -1570,7 +1662,7 @@ fn find_html_tag_end_internal(
             i = next;
             continue;
         }
-        if b == b'{' {
+        if allow_brace_exprs && b == b'{' {
             let close = find_matching_brace_internal(src, i + 1, allow_jsx, nesting + 1)?;
             i = close + 1;
             continue;
@@ -1713,6 +1805,7 @@ fn extract_tag_directive_attrs(
 ) -> Result<(), ()> {
     let allow_jsx = tag_mode == SfcTagMode::Astro;
     let svelte_quoted_braces = tag_mode == SfcTagMode::Svelte;
+    let allow_brace_exprs = tag_mode != SfcTagMode::Plain;
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1723,7 +1816,7 @@ fn extract_tag_directive_attrs(
             break;
         }
         // Skip `{...}` expression attributes in Svelte/Astro (audited by brace extractor).
-        if bytes[i] == b'{' {
+        if allow_brace_exprs && bytes[i] == b'{' {
             let end = find_matching_brace(attrs, i + 1, allow_jsx)?;
             i = end + 1;
             continue;
@@ -1793,7 +1886,7 @@ fn extract_tag_directive_attrs(
                     raw_val = Some(decode_html_entities(&attrs[vstart..i], true));
                 }
                 i += 1;
-            } else if bytes[i] == b'{' {
+            } else if allow_brace_exprs && bytes[i] == b'{' {
                 let end = find_matching_brace(attrs, i + 1, allow_jsx)?;
                 i = end + 1;
                 continue;
@@ -3519,7 +3612,7 @@ fn candidate_imported_helpers_patch_assertions(
             return true;
         };
         if let Some(sfc_kind) = is_sfc_component_file(&target) {
-            let Ok(blocks) = extract_sfc_executable_blocks(&text, sfc_kind) else {
+            let Ok(blocks) = extract_sfc_executable_blocks(&text, sfc_kind, true) else {
                 return true;
             };
             let mut audited_blocks: Vec<(String, Option<&'static str>)> =
@@ -3652,7 +3745,7 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if let Some(kind) = sfc_kind {
-                        let Ok(blocks) = extract_sfc_executable_blocks(&text, kind) else {
+                        let Ok(blocks) = extract_sfc_executable_blocks(&text, kind, false) else {
                             return true;
                         };
                         let mut audited_blocks: Vec<(String, Option<&'static str>)> =
