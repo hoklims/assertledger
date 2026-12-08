@@ -81,6 +81,13 @@ const ALLOWED_EXPECT_STATIC_MEMBERS: &[&str] = &[
     "closeTo",
 ];
 
+fn is_expect_mutator_member(prop: &str) -> bool {
+    matches!(
+        prop,
+        "extend" | "addEqualityTesters" | "addSnapshotSerializer" | "setState"
+    )
+}
+
 const ALLOWED_ASSERT_METHODS: &[&str] = &[
     // Node `node:assert` / `node:assert/strict`
     "ok",
@@ -760,6 +767,8 @@ struct PolicyCtx<'a> {
     vitest_namespace_symbols: HashSet<SymbolId>,
     trusted_expect_symbols: HashSet<SymbolId>,
     trusted_lifecycle_symbols: HashSet<SymbolId>,
+    test_context_symbols: HashSet<SymbolId>,
+    expect_alias_symbols: HashSet<SymbolId>,
     vi_symbols: HashSet<SymbolId>,
     trusted_require_call_nodes: HashSet<NodeId>,
     validated_vi_call_nodes: HashSet<NodeId>,
@@ -796,6 +805,8 @@ impl<'a> PolicyCtx<'a> {
             vitest_namespace_symbols: HashSet::new(),
             trusted_expect_symbols: HashSet::new(),
             trusted_lifecycle_symbols: HashSet::new(),
+            test_context_symbols: HashSet::new(),
+            expect_alias_symbols: HashSet::new(),
             vi_symbols: HashSet::new(),
             trusted_require_call_nodes: HashSet::new(),
             validated_vi_call_nodes: HashSet::new(),
@@ -813,6 +824,14 @@ impl<'a> PolicyCtx<'a> {
     fn run(&mut self) {
         // Pass 1: Collect imports/requires, error locals, Reflect aliasing, local DOM shadow symbols.
         self.collect_declarations();
+        if self.rejected {
+            return;
+        }
+
+        // Pass 1b: Collect Vitest `TestContext` callback parameters (`test('...', (ctx) => ...)`)
+        // and any symbols aliased/destructured from `*.expect` so `ctx.expect.extend(...)` and
+        // indirect context-expect mutator escapes are rejected fail-closed.
+        self.collect_context_expect_symbols();
         if self.rejected {
             return;
         }
@@ -1635,6 +1654,316 @@ impl<'a> PolicyCtx<'a> {
             // `const window = new Date()`): fail closed!
             self.rejected = true;
         }
+    }
+
+    fn collect_context_expect_symbols(&mut self) {
+        // 1. Discover custom test runners created via `const myTest = test.extend(...)` / `it.extend(...)`.
+        let mut runner_symbols: HashSet<SymbolId> = HashSet::new();
+        for node in self.nodes.iter() {
+            if let AstKind::VariableDeclarator(vd) = node.kind()
+                && let Some(init) = &vd.init
+                && self.callee_is_test_registrar(init, &runner_symbols)
+                && let BindingPattern::BindingIdentifier(id) = &vd.id
+                && let Some(sym) = id.symbol_id.get()
+            {
+                runner_symbols.insert(sym);
+            }
+        }
+
+        // 2. Collect Vitest `TestContext` callback parameters from `test`/`it`/lifecycle calls
+        //    (inline arrow/function callbacks AND named local functions passed as callbacks).
+        let mut callback_fn_syms: HashSet<SymbolId> = HashSet::new();
+        for node in self.nodes.iter() {
+            let AstKind::CallExpression(call) = node.kind() else {
+                continue;
+            };
+            if !self.callee_is_test_registrar(&call.callee, &runner_symbols) {
+                continue;
+            }
+            for arg in &call.arguments {
+                let Some(arg_expr) = arg.as_expression() else {
+                    continue;
+                };
+                match unwrap_ts_and_parens(arg_expr) {
+                    Expression::ArrowFunctionExpression(arrow) => {
+                        self.register_test_callback_params(&arrow.params.items);
+                    }
+                    Expression::FunctionExpression(func) => {
+                        self.register_test_callback_params(&func.params.items);
+                    }
+                    Expression::Identifier(id) => {
+                        if let Some(sym) = self.ref_symbol(id) {
+                            callback_fn_syms.insert(sym);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !callback_fn_syms.is_empty() {
+            for node in self.nodes.iter() {
+                match node.kind() {
+                    AstKind::Function(f) => {
+                        if let Some(id) = &f.id
+                            && let Some(sym) = id.symbol_id.get()
+                            && callback_fn_syms.contains(&sym)
+                        {
+                            self.register_test_callback_params(&f.params.items);
+                        }
+                    }
+                    AstKind::VariableDeclarator(vd) => {
+                        if let BindingPattern::BindingIdentifier(id) = &vd.id
+                            && let Some(sym) = id.symbol_id.get()
+                            && callback_fn_syms.contains(&sym)
+                            && let Some(init) = &vd.init
+                        {
+                            match unwrap_ts_and_parens(init) {
+                                Expression::ArrowFunctionExpression(arrow) => {
+                                    self.register_test_callback_params(&arrow.params.items);
+                                }
+                                Expression::FunctionExpression(func) => {
+                                    self.register_test_callback_params(&func.params.items);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Collect any `{ expect: alias }` / `{ ['expect']: alias }` destructured bindings anywhere
+        //    so helper functions like `function h({ expect: e }) { e.extend(...); }` are caught.
+        for node in self.nodes.iter() {
+            if let AstKind::BindingProperty(bp) = node.kind()
+                && self.binding_property_static_key(bp).as_deref() == Some("expect")
+            {
+                collect_binding_symbols(&bp.value, &mut |sym, _| {
+                    self.expect_alias_symbols.insert(sym);
+                });
+            }
+        }
+
+        // 4. Fixed-point propagation across `const`/`let`/assignments for `test_context_symbols`
+        //    and `expect_alias_symbols` (e.g. `const c = ctx; const { expect: e } = c; const f = e;`).
+        for _ in 0..8 {
+            let mut changed = false;
+            for node in self.nodes.iter() {
+                match node.kind() {
+                    AstKind::VariableDeclarator(vd) => {
+                        let Some(init) = &vd.init else {
+                            continue;
+                        };
+                        if self.expr_is_test_context(init) {
+                            changed |= self.propagate_test_context_pattern(&vd.id);
+                        } else if self.expr_is_expect_like(init) {
+                            collect_binding_symbols(&vd.id, &mut |sym, _| {
+                                if self.expect_alias_symbols.insert(sym) {
+                                    changed = true;
+                                }
+                            });
+                        }
+                    }
+                    AstKind::AssignmentExpression(assign) => {
+                        if let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) = &assign.left
+                            && let Some(sym) = self.ref_symbol(lhs_id)
+                        {
+                            if self.expr_is_test_context(&assign.right) {
+                                changed |= self.test_context_symbols.insert(sym);
+                            } else if self.expr_is_expect_like(&assign.right) {
+                                changed |= self.expect_alias_symbols.insert(sym);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn callee_is_test_registrar(
+        &self,
+        callee: &Expression<'_>,
+        runner_symbols: &HashSet<SymbolId>,
+    ) -> bool {
+        let mut cur = unwrap_ts_and_parens(callee);
+        for _ in 0..8 {
+            match cur {
+                Expression::Identifier(id) => {
+                    return matches!(
+                        id.name.as_str(),
+                        "test"
+                            | "it"
+                            | "beforeEach"
+                            | "afterEach"
+                            | "beforeAll"
+                            | "afterAll"
+                            | "bench"
+                    ) || self
+                        .ref_symbol(id)
+                        .is_some_and(|s| runner_symbols.contains(&s));
+                }
+                Expression::StaticMemberExpression(m) => {
+                    cur = unwrap_ts_and_parens(&m.object);
+                }
+                Expression::CallExpression(inner) => {
+                    // Handles curried `test.each([...])('name', (row, ctx) => ...)` and `test.for([...])(...)`
+                    cur = unwrap_ts_and_parens(&inner.callee);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn register_test_callback_params(&mut self, params: &[FormalParameter<'_>]) {
+        for param in params {
+            self.propagate_test_context_pattern(&param.pattern);
+        }
+    }
+
+    fn propagate_test_context_pattern(&mut self, pat: &BindingPattern<'_>) -> bool {
+        let mut changed = false;
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                if let Some(sym) = id.symbol_id.get()
+                    && self.test_context_symbols.insert(sym)
+                {
+                    changed = true;
+                }
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                for prop in &obj.properties {
+                    if self.binding_property_static_key(prop).as_deref() == Some("expect") {
+                        collect_binding_symbols(&prop.value, &mut |sym, _| {
+                            if self.imported_expect_symbols.insert(sym) {
+                                changed = true;
+                            }
+                            if self.imported_assertion_symbols.insert(sym) {
+                                changed = true;
+                            }
+                            if self.expect_alias_symbols.insert(sym) {
+                                changed = true;
+                            }
+                        });
+                    }
+                }
+                if let Some(rest) = &obj.rest {
+                    collect_binding_symbols(&rest.argument, &mut |sym, _| {
+                        if self.test_context_symbols.insert(sym) {
+                            changed = true;
+                        }
+                    });
+                }
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                changed |= self.propagate_test_context_pattern(&ap.left);
+            }
+            BindingPattern::ArrayPattern(_) => {}
+        }
+        changed
+    }
+
+    fn expr_is_test_context(&self, expr: &Expression<'_>) -> bool {
+        matches!(
+            unwrap_ts_and_parens(expr),
+            Expression::Identifier(id)
+                if self.ref_symbol(id).is_some_and(|s| self.test_context_symbols.contains(&s))
+        )
+    }
+
+    fn expr_is_expect_like(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => {
+                id.name.as_str() == "expect"
+                    || self.ref_symbol(id).is_some_and(|s| {
+                        self.imported_expect_symbols.contains(&s)
+                            || self.expect_alias_symbols.contains(&s)
+                    })
+            }
+            Expression::StaticMemberExpression(m) => m.property.name.as_str() == "expect",
+            Expression::ComputedMemberExpression(m) => {
+                static_string_literal(&m.expression, self.source)
+                    .is_some_and(|(k, _)| k == "expect")
+            }
+            _ => false,
+        }
+    }
+
+    fn binding_property_static_key(
+        &self,
+        bp: &oxc_ast::ast::BindingProperty<'_>,
+    ) -> Option<String> {
+        if bp.computed {
+            bp.key
+                .as_expression()
+                .and_then(|e| static_string_literal(e, self.source))
+                .map(|(k, _)| k)
+        } else {
+            static_property_key_name(&bp.key, self.source)
+        }
+    }
+
+    fn assign_target_property_static_key(
+        &self,
+        ap: &oxc_ast::ast::AssignmentTargetPropertyProperty<'_>,
+    ) -> Option<String> {
+        if ap.computed {
+            ap.name
+                .as_expression()
+                .and_then(|e| static_string_literal(e, self.source))
+                .map(|(k, _)| k)
+        } else {
+            static_property_key_name(&ap.name, self.source)
+        }
+    }
+
+    fn destructure_parent_is_expect_like(&self, prop_node_id: NodeId) -> bool {
+        let mut cur = self.nodes.parent_id(prop_node_id);
+        for _ in 0..4 {
+            match self.nodes.kind(cur) {
+                AstKind::ObjectPattern(_) | AstKind::AssignmentPattern(_) => {
+                    let parent = self.nodes.parent_id(cur);
+                    if parent == cur {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    return vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|init| self.expr_is_expect_like(init));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn assign_destructure_parent_is_expect_like(&self, prop_node_id: NodeId) -> bool {
+        let mut cur = self.nodes.parent_id(prop_node_id);
+        for _ in 0..4 {
+            match self.nodes.kind(cur) {
+                AstKind::ObjectAssignmentTarget(_) => {
+                    let parent = self.nodes.parent_id(cur);
+                    if parent == cur {
+                        return false;
+                    }
+                    cur = parent;
+                }
+                AstKind::AssignmentExpression(assign) => {
+                    return self.expr_is_expect_like(&assign.right);
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Returns `true` ONLY when `expr` is provably a pure non-global literal value
@@ -2975,12 +3304,19 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    // 4. `expect.extend` everywhere.
-                    if prop == "extend"
-                        && matches!(
-                            unwrap_ts_and_parens(&m.object),
-                            Expression::Identifier(id) if id.name.as_str() == "expect"
-                        )
+                    // 4. `expect` mutators (`extend`, `addEqualityTesters`, `addSnapshotSerializer`,
+                    //    `setState`) on `expect`, imported/aliased `expect`, or ANY `*.expect` /
+                    //    `*['expect']` receiver (blocking `ctx.expect.extend(...)` etc.) everywhere.
+                    if is_expect_mutator_member(prop) && self.expr_is_expect_like(&m.object) {
+                        self.rejected = true;
+                        return;
+                    }
+                    // 4b. On Vitest `TestContext` parameters (`ctx.expect`), enforce the exact same
+                    //     read-only call / allowed-static-member contract as top-level `expect`
+                    //     (blocking `ctx.expect.extend`, `sneak(ctx.expect)`, `const e = ctx.expect`).
+                    if prop == "expect"
+                        && self.expr_is_test_context(&m.object)
+                        && !self.assertion_reference_is_safe_with_sym(node_id, "expect", None)
                     {
                         self.rejected = true;
                         return;
@@ -3077,6 +3413,30 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    // Block computed access on `expect` / `*.expect` / `expect`-aliases for mutators
+                    // (e.g. `ctx.expect['extend']`, `ctx['expect']`, `e['addEqualityTesters']`).
+                    if self.expr_is_test_context(&m.object) {
+                        if let Some((key, _)) = static_string_literal(&m.expression, self.source) {
+                            if key == "expect" {
+                                self.rejected = true;
+                                return;
+                            }
+                        } else if self.is_candidate {
+                            self.rejected = true;
+                            return;
+                        }
+                    }
+                    if self.expr_is_expect_like(&m.object) {
+                        if let Some((key, _)) = static_string_literal(&m.expression, self.source) {
+                            if is_expect_mutator_member(&key) {
+                                self.rejected = true;
+                                return;
+                            }
+                        } else if self.is_candidate {
+                            self.rejected = true;
+                            return;
+                        }
+                    }
                 }
                 AstKind::AssignmentExpression(assign) => {
                     if self.assignment_is_forbidden(&assign.left, &assign.right, assign.operator) {
@@ -3129,6 +3489,23 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    // Reject destructuring `expect` mutators (`const { extend } = ctx.expect` /
+                    // `const { ['extend']: f } = e`) from any expect-like source.
+                    if let Some(key) = self.binding_property_static_key(bp)
+                        && is_expect_mutator_member(&key)
+                        && self.destructure_parent_is_expect_like(node_id)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::AssignmentTargetPropertyIdentifier(ap) => {
+                    if is_expect_mutator_member(ap.binding.name.as_str())
+                        && self.assign_destructure_parent_is_expect_like(node_id)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                 }
                 AstKind::AssignmentTargetPropertyProperty(ap) => {
                     if ap.computed {
@@ -3150,6 +3527,13 @@ impl<'a> PolicyCtx<'a> {
                         }
                     } else if let Some(key) = static_property_key_name(&ap.name, self.source)
                         && is_dangerous_destructure_key(&key)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    if let Some(key) = self.assign_target_property_static_key(ap)
+                        && is_expect_mutator_member(&key)
+                        && self.assign_destructure_parent_is_expect_like(node_id)
                     {
                         self.rejected = true;
                         return;

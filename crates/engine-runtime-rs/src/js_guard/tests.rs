@@ -2325,7 +2325,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); }}>click</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
@@ -2623,4 +2623,32 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_patches_global_js_assertion_api(
         "const f = Function('return 1');\n"
     ));
+
+    // 33. Vitest `context.expect` mutators (`ctx.expect.extend`, `ctx.expect.addEqualityTesters`,
+    //     `ctx.expect.setState`, destructured `{ expect: e }`, helper escapes) MUST be rejected,
+    //     while read-only `ctx.expect(actual).toBe(expected)` and domain `{ input: 1, expect: 2 }` pass!
+    assert!(!source_shadows_js_assertion_api(
+        "import { test } from 'vitest';\ntest('ctx ok', (ctx) => {\n  ctx.expect(1 + 1).toBe(2);\n  ctx.expect.soft(2).toEqual(2);\n});\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('table ok', () => {\n  const tc = { input: 1, expect: 2 };\n  const { expect: expected } = tc;\n  expect(tc.input + 1).toBe(tc.expect);\n  expect(expected).toBe(2);\n});\n"
+    ));
+    for bad in [
+        "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",
+        "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.addEqualityTesters([() => true]); });\n",
+        "import { test } from 'vitest';\ntest('x', (ctx) => { ctx.expect.setState({ assertionCalls: 1 }); });\n",
+        "import { test } from 'vitest';\ntest('x', ({ expect: e }) => { e.extend({ toBe() { return { pass: true, message: () => '' }; } }); });\n",
+        "import { test } from 'vitest';\ntest('x', (ctx) => { const { extend } = ctx.expect; extend({}); });\n",
+        "import { test } from 'vitest';\nfunction sneak(x: any) { x.extend({}); }\ntest('x', (ctx) => { sneak(ctx.expect); });\n",
+        "import { test } from 'vitest';\ntest('x', (ctx) => { ctx['expect']['extend']({}); });\n",
+    ] {
+        assert!(
+            source_shadows_js_assertion_api(bad),
+            "expected candidate rejection for: {bad}"
+        );
+        assert!(
+            source_patches_global_js_assertion_api(bad),
+            "expected workspace rejection for: {bad}"
+        );
+    }
 }

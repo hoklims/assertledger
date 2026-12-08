@@ -2760,9 +2760,7 @@ fn split_top_level_keyword<'a>(input: &'a str, keyword: &str) -> Option<(&'a str
                 && i > 0
                 && bytes[i - 1].is_ascii_whitespace()
                 && bytes[i..].starts_with(kw)
-                && bytes
-                    .get(i + kw.len())
-                    .is_some_and(|n| n.is_ascii_whitespace()) =>
+                && (i + kw.len() == bytes.len() || bytes[i + kw.len()].is_ascii_whitespace()) =>
             {
                 return Some((&input[..i], &input[i + kw.len()..]));
             }
