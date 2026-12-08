@@ -243,7 +243,16 @@ fn extract_sfc_executable_blocks(
                     _ => {}
                 }
             } else if is_style && kind == "vue" {
-                extract_vue_style_v_bind_blocks(&rest[body_start..body_end], &mut template_blocks)?;
+                let style_lang = html_attr_value(open_attrs, "lang").unwrap_or("").trim();
+                let allow_line_comments = matches!(
+                    style_lang,
+                    "scss" | "sass" | "less" | "stylus" | "styl" | "postcss"
+                );
+                extract_vue_style_v_bind_blocks(
+                    &rest[body_start..body_end],
+                    allow_line_comments,
+                    &mut template_blocks,
+                )?;
             }
             pos = close_gt + 1;
             continue;
@@ -633,9 +642,11 @@ fn html_attrs_has_name_mode(lower_attrs: &str, name: &str, mode: SfcTagMode) -> 
     false
 }
 
+/// Native HTML void elements (lowercase only, so capitalized framework components like
+/// `<Input>child</Input>` or `<Link>Home</Link>` are never misclassified as void tags).
 fn is_html_void_tag(tag_name: &str) -> bool {
     matches!(
-        tag_name.to_ascii_lowercase().as_str(),
+        tag_name,
         "area"
             | "base"
             | "br"
@@ -905,9 +916,11 @@ fn skip_js_delimited_token(
 }
 
 /// Extracts JS expressions from Vue `<style>` CSS `v-bind(...)` bindings while skipping CSS
-/// `/* ... */` comments and quoted strings.
+/// `/* ... */` comments, preprocessor `// ...` line comments (for SCSS/Sass/Less/Stylus/PostCSS),
+/// and quoted strings.
 fn extract_vue_style_v_bind_blocks(
     css: &str,
+    allow_line_comments: bool,
     blocks: &mut Vec<(String, &'static str)>,
 ) -> Result<(), ()> {
     let bytes = css.as_bytes();
@@ -920,6 +933,18 @@ fn extract_vue_style_v_bind_blocks(
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // Preprocessor line comment `// ...` (avoid matching `https://` in unquoted `url(...)`)
+        if allow_line_comments
+            && bytes[i] == b'/'
+            && bytes.get(i + 1) == Some(&b'/')
+            && !(i > 0 && bytes[i - 1] == b':')
+        {
+            i += 2;
+            while i < bytes.len() && es_line_terminator_len(bytes, i).is_none() {
+                i += 1;
+            }
             continue;
         }
         // CSS string literal `'...'` or `"..."`
@@ -1597,19 +1622,15 @@ fn extract_brace_tag_attr_exprs(
     Ok(())
 }
 
-/// Astro elements that treat their inner content as a single raw text span with expression
-/// parsing disabled (`SYNTAX_SPEC.md` §3.2). `<math>` is tracked separately with nesting so
-/// descendant DOM event attributes remain audited while `{...}` is ignored, and `<plaintext>`
-/// consumes the remainder of the document.
+/// Native HTML elements in Astro that treat their inner content as a single raw text span with
+/// expression parsing disabled (`SYNTAX_SPEC.md` §3.2). Lowercase only so capitalized Astro
+/// components like `<Iframe>` or `<Title>` are treated as normal components.
 fn is_astro_raw_no_expr_tag(tag_name: &str) -> bool {
-    matches!(
-        tag_name.to_ascii_lowercase().as_str(),
-        "iframe" | "noembed" | "noframes" | "xmp"
-    )
+    matches!(tag_name, "iframe" | "noembed" | "noframes" | "xmp")
 }
 
 fn is_astro_rcdata_expr_tag(tag_name: &str) -> bool {
-    tag_name.eq_ignore_ascii_case("title") || tag_name.eq_ignore_ascii_case("textarea")
+    matches!(tag_name, "title" | "textarea")
 }
 
 fn extract_astro_rcdata_brace_exprs(
@@ -1657,7 +1678,7 @@ fn extract_brace_template_blocks(
                     .split(|c: char| c.is_ascii_whitespace() || c == '/')
                     .next()
                     .unwrap_or("");
-                if close_name.eq_ignore_ascii_case("math") {
+                if close_name == "math" {
                     math_depth = math_depth.saturating_sub(1);
                 }
             }
@@ -1691,7 +1712,7 @@ fn extract_brace_template_blocks(
             }
 
             if kind == "astro" {
-                if tag_name.eq_ignore_ascii_case("plaintext") && !self_closing {
+                if tag_name == "plaintext" && !self_closing {
                     break;
                 }
                 if html_attrs_has_name_mode(&lower_attrs, "is:raw", tag_mode)
@@ -1710,7 +1731,7 @@ fn extract_brace_template_blocks(
                     }
                     continue;
                 }
-                if tag_name.eq_ignore_ascii_case("math") && !self_closing {
+                if tag_name == "math" && !self_closing {
                     math_depth += 1;
                     i = tag_end + 1;
                     continue;
@@ -1845,7 +1866,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
         return Ok(i);
     }
     let lower_root_attrs = root_attrs.to_ascii_lowercase();
-    if root_name.eq_ignore_ascii_case("plaintext") {
+    if root_name == "plaintext" {
         return Ok(bytes.len());
     }
     if root_name.eq_ignore_ascii_case("script")
@@ -1863,7 +1884,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
     }
 
     let mut stack: Vec<String> = vec![root_name.to_ascii_lowercase()];
-    let mut math_depth: usize = usize::from(root_name.eq_ignore_ascii_case("math"));
+    let mut math_depth: usize = usize::from(root_name == "math");
     while i < bytes.len() && !stack.is_empty() {
         if bytes[i] == b'{' && math_depth == 0 {
             let close = find_matching_brace_internal(src, i + 1, true, nesting + 1)?;
@@ -1880,18 +1901,18 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
         }
         if bytes[i..].starts_with(b"</") {
             let close_gt = find_html_tag_end_internal(src, i + 2, SfcTagMode::Astro, nesting + 1)?;
-            let close_name = src[i + 2..close_gt]
+            let close_raw = src[i + 2..close_gt]
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
+            let close_name = close_raw.to_ascii_lowercase();
             let Some(expected) = stack.pop() else {
                 return Err(());
             };
             if close_name != expected {
                 return Err(());
             }
-            if close_name == "math" {
+            if close_raw == "math" {
                 math_depth = math_depth.saturating_sub(1);
             }
             i = close_gt + 1;
@@ -1902,7 +1923,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
                 parse_astro_jsx_opening_tag(src, i, nesting)?;
             if !child_self_closing {
                 let lower_child_attrs = child_attrs.to_ascii_lowercase();
-                if child_name.eq_ignore_ascii_case("plaintext") {
+                if child_name == "plaintext" {
                     return Ok(bytes.len());
                 }
                 if child_name.eq_ignore_ascii_case("script")
@@ -1920,7 +1941,7 @@ fn skip_astro_jsx_element(src: &str, start: usize, nesting: usize) -> Result<usi
                     i = close_gt + 1;
                     continue;
                 }
-                if child_name.eq_ignore_ascii_case("math") {
+                if child_name == "math" {
                     math_depth += 1;
                 }
                 stack.push(child_name.to_ascii_lowercase());
@@ -2112,7 +2133,7 @@ fn lower_astro_jsx_element(
     }
 
     let lower_root_attrs = root_attrs.to_ascii_lowercase();
-    if root_name.eq_ignore_ascii_case("plaintext") {
+    if root_name == "plaintext" {
         return Ok((bytes.len(), format_parts(parts)));
     }
     if root_name.eq_ignore_ascii_case("script")
@@ -2148,7 +2169,7 @@ fn lower_astro_jsx_element(
     }
 
     let mut stack: Vec<String> = vec![root_name.to_ascii_lowercase()];
-    let mut math_depth: usize = usize::from(root_name.eq_ignore_ascii_case("math"));
+    let mut math_depth: usize = usize::from(root_name == "math");
     while i < bytes.len() && !stack.is_empty() {
         if bytes[i] == b'{' && math_depth == 0 {
             let close = find_matching_brace_internal(src, i + 1, true, nesting + 1)?;
@@ -2172,18 +2193,18 @@ fn lower_astro_jsx_element(
         }
         if bytes[i..].starts_with(b"</") {
             let close_gt = find_html_tag_end_internal(src, i + 2, SfcTagMode::Astro, nesting + 1)?;
-            let close_name = src[i + 2..close_gt]
+            let close_raw = src[i + 2..close_gt]
                 .split(|c: char| c.is_ascii_whitespace() || c == '/')
                 .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .unwrap_or("");
+            let close_name = close_raw.to_ascii_lowercase();
             let Some(expected) = stack.pop() else {
                 return Err(());
             };
             if close_name != expected {
                 return Err(());
             }
-            if close_name == "math" {
+            if close_raw == "math" {
                 math_depth = math_depth.saturating_sub(1);
             }
             i = close_gt + 1;
@@ -2207,7 +2228,7 @@ fn lower_astro_jsx_element(
             }
             if !child_self_closing {
                 let lower_child_attrs = child_attrs.to_ascii_lowercase();
-                if child_name.eq_ignore_ascii_case("plaintext") {
+                if child_name == "plaintext" {
                     return Ok((bytes.len(), format_parts(parts)));
                 }
                 if child_name.eq_ignore_ascii_case("script")
@@ -2251,7 +2272,7 @@ fn lower_astro_jsx_element(
                     i = close_gt + 1;
                     continue;
                 }
-                if child_name.eq_ignore_ascii_case("math") {
+                if child_name == "math" {
                     math_depth += 1;
                 }
                 stack.push(child_name.to_ascii_lowercase());
