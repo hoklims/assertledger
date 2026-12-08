@@ -161,9 +161,25 @@ fn extract_sfc_executable_blocks(
                 continue;
             }
 
+            let raw_open_attrs = &rest[pos + 1 + name_end..tag_end];
             let open_attrs = &lower[pos + 1 + name_end..tag_end];
             if html_attrs_has_name(open_attrs, "src") {
                 return Err(());
+            }
+            // Audit opening-tag expressions/directives (e.g. Astro `<script define:vars={...}>`
+            // and `<style define:vars={...}>`, Svelte `{...}` attrs, Vue directives, DOM events)
+            // BEFORE stripping the `<script>` / `<style>` tag.
+            if kind == "vue" {
+                extract_tag_directive_attrs(raw_open_attrs, true, true, false, &mut blocks)?;
+            } else {
+                extract_tag_directive_attrs(
+                    raw_open_attrs,
+                    false,
+                    true,
+                    kind == "astro",
+                    &mut blocks,
+                )?;
+                extract_brace_tag_attr_exprs(raw_open_attrs, kind, &mut blocks)?;
             }
             if open_attrs.trim_end().ends_with('/') {
                 pos = tag_end + 1;
@@ -183,6 +199,8 @@ fn extract_sfc_executable_blocks(
                     "sfc.js"
                 };
                 blocks.push((rest[body_start..body_end].to_string(), virtual_name));
+            } else if is_style && kind == "vue" {
+                extract_vue_style_v_bind_blocks(&rest[body_start..body_end], &mut blocks)?;
             }
             pos = close_gt + 1;
             continue;
@@ -626,39 +644,182 @@ fn skip_js_delimited_token(
     Ok(None)
 }
 
-fn token_ends_value_expr(bytes: &[u8], pos: usize) -> bool {
-    let b = bytes[pos];
-    if matches!(b, b')' | b']') {
-        return true;
-    }
-    if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
-        // Check whether the identifier ending at `pos` is a keyword after which `/` starts a regex.
-        let mut start = pos;
-        while start > 0
-            && (bytes[start - 1].is_ascii_alphanumeric()
-                || bytes[start - 1] == b'_'
-                || bytes[start - 1] == b'$')
-        {
-            start -= 1;
+/// Extracts JS expressions from Vue `<style>` CSS `v-bind(...)` bindings while skipping CSS
+/// `/* ... */` comments and quoted strings.
+fn extract_vue_style_v_bind_blocks(
+    css: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // CSS block comment `/* ... */`
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
         }
-        let word = &bytes[start..=pos];
-        return !matches!(
-            word,
-            b"return"
-                | b"typeof"
-                | b"void"
-                | b"delete"
-                | b"throw"
-                | b"new"
-                | b"in"
-                | b"of"
-                | b"instanceof"
-                | b"case"
-                | b"yield"
-                | b"await"
-        );
+        // CSS string literal `'...'` or `"..."`
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let at_boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
+        if at_boundary
+            && bytes[i..]
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"v-bind("))
+        {
+            let arg_start = i + "v-bind(".len();
+            let mut j = arg_start;
+            let mut depth = 1usize;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() && depth > 0 {
+                let c = bytes[j];
+                if let Some(q) = quote {
+                    if c == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if c == q {
+                        quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return Err(());
+            }
+            let raw_arg = css[arg_start..j].trim();
+            let expr = if raw_arg.len() >= 2
+                && ((raw_arg.starts_with('\'') && raw_arg.ends_with('\''))
+                    || (raw_arg.starts_with('"') && raw_arg.ends_with('"')))
+            {
+                raw_arg[1..raw_arg.len() - 1].trim()
+            } else {
+                raw_arg
+            };
+            if !expr.is_empty() && !is_comment_only_js(expr) {
+                blocks.push((format!("void (\n{expr}\n);"), "sfc_tpl.ts"));
+            }
+            i = j + 1;
+            continue;
+        }
+        i += 1;
     }
-    false
+    Ok(())
+}
+
+fn is_js_ident_continue(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$' | '\u{200C}' | '\u{200D}')
+}
+
+fn consume_js_unicode_escape(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(i) != Some(&b'\\') || bytes.get(i + 1) != Some(&b'u') {
+        return None;
+    }
+    if bytes.get(i + 2) == Some(&b'{') {
+        let mut j = i + 3;
+        while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+            j += 1;
+        }
+        if j > i + 3 && bytes.get(j) == Some(&b'}') {
+            return Some(j + 1);
+        }
+        return None;
+    }
+    if i + 6 <= bytes.len() && bytes[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit) {
+        return Some(i + 6);
+    }
+    None
+}
+
+fn step_js_expr_token(src: &str, i: usize, prev_was_value: &mut bool) -> usize {
+    let Some(ch) = src[i..].chars().next() else {
+        return i + 1;
+    };
+    if ch.is_whitespace() || ch == '\u{FEFF}' {
+        return i + ch.len_utf8();
+    }
+    if matches!(ch, ')' | ']') {
+        *prev_was_value = true;
+        return i + 1;
+    }
+    if src[i..].starts_with("++") || src[i..].starts_with("--") {
+        *prev_was_value = true;
+        return i + 2;
+    }
+    if is_js_ident_continue(ch) || consume_js_unicode_escape(src, i).is_some() {
+        let mut end = if let Some(esc_end) = consume_js_unicode_escape(src, i) {
+            esc_end
+        } else {
+            i + ch.len_utf8()
+        };
+        while end < src.len() {
+            if let Some(esc_end) = consume_js_unicode_escape(src, end) {
+                end = esc_end;
+                continue;
+            }
+            if let Some(next_ch) = src[end..].chars().next()
+                && is_js_ident_continue(next_ch)
+            {
+                end += next_ch.len_utf8();
+                continue;
+            }
+            break;
+        }
+        let word = &src[i..end];
+        let trimmed_before = src[..i].trim_end();
+        let preceded_by_dot = trimmed_before.ends_with('.') && !trimmed_before.ends_with("..");
+        *prev_was_value = preceded_by_dot
+            || !matches!(
+                word,
+                "return"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "throw"
+                    | "new"
+                    | "in"
+                    | "of"
+                    | "instanceof"
+                    | "case"
+                    | "yield"
+                    | "await"
+            );
+        return end;
+    }
+    *prev_was_value = false;
+    i + ch.len_utf8()
 }
 
 fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
@@ -681,10 +842,7 @@ fn find_vue_mustache_end(src: &str, start: usize) -> Result<usize, ()> {
             i = next;
             continue;
         }
-        if !bytes[i].is_ascii_whitespace() {
-            prev_was_value = token_ends_value_expr(bytes, i);
-        }
-        i += 1;
+        i = step_js_expr_token(src, i, &mut prev_was_value);
     }
     Err(())
 }
@@ -990,6 +1148,53 @@ fn extract_tag_directive_attrs(
     Ok(())
 }
 
+fn extract_brace_tag_attr_exprs(
+    attrs: &str,
+    kind: &str,
+    blocks: &mut Vec<(String, &'static str)>,
+) -> Result<(), ()> {
+    // Audit `{...}` expressions inside tag attributes:
+    // - Svelte evaluates `{expr}` BOTH unquoted (`on:click={fn}`) AND inside quoted attribute
+    //   values (`title="hello {expr}"`).
+    // - Astro evaluates `{expr}` ONLY outside quoted HTML attribute values (`title={expr}`,
+    //   `define:vars={{ ... }}`, `{...spread}`).
+    let allow_jsx = kind == "astro";
+    let mut ai = 0usize;
+    let ab = attrs.as_bytes();
+    let mut q: Option<u8> = None;
+    while ai < ab.len() {
+        if let Some(quote) = q {
+            if ab[ai] == quote {
+                q = None;
+                ai += 1;
+                continue;
+            }
+            if kind == "svelte" && ab[ai] == b'{' {
+                let end = find_matching_brace(attrs, ai + 1, false)?;
+                let decoded = decode_html_attr_entities(&attrs[ai + 1..end]);
+                push_brace_expr(&decoded, kind, blocks)?;
+                ai = end + 1;
+                continue;
+            }
+            ai += 1;
+            continue;
+        }
+        if ab[ai] == b'"' || ab[ai] == b'\'' {
+            q = Some(ab[ai]);
+            ai += 1;
+            continue;
+        }
+        if ab[ai] == b'{' {
+            let end = find_matching_brace(attrs, ai + 1, allow_jsx)?;
+            push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
+            ai = end + 1;
+            continue;
+        }
+        ai += 1;
+    }
+    Ok(())
+}
+
 fn extract_brace_template_blocks(
     markup: &str,
     kind: &str,
@@ -1028,8 +1233,10 @@ fn extract_brace_template_blocks(
                 .next()
                 .is_some_and(|b| b.is_ascii_lowercase());
 
-            // Audit inline HTML `onclick="..."` handlers on HTML elements.
+            // Audit inline HTML `onclick="..."` handlers and `{...}` attribute expressions on the
+            // opening tag itself (including on Astro `is:raw` elements, where only children are raw).
             extract_tag_directive_attrs(attrs, false, is_html_el, allow_jsx, blocks)?;
+            extract_brace_tag_attr_exprs(attrs, kind, blocks)?;
 
             // Astro `is:raw` treats all inner content as a single raw-text span until the
             // matching `</tag>` closing tag (ignoring nested tags like `<span>`), per Astro's
@@ -1049,43 +1256,6 @@ fn extract_brace_template_blocks(
                 continue;
             }
 
-            // Audit `{...}` expressions inside tag attributes:
-            // - Svelte evaluates `{expr}` BOTH unquoted (`on:click={fn}`) AND inside quoted attribute
-            //   values (`title="hello {expr}"`).
-            // - Astro evaluates `{expr}` ONLY outside quoted HTML attribute values (`title={expr}`).
-            let mut ai = 0usize;
-            let ab = attrs.as_bytes();
-            let mut q: Option<u8> = None;
-            while ai < ab.len() {
-                if let Some(quote) = q {
-                    if ab[ai] == quote {
-                        q = None;
-                        ai += 1;
-                        continue;
-                    }
-                    if kind == "svelte" && ab[ai] == b'{' {
-                        let end = find_matching_brace(attrs, ai + 1, false)?;
-                        let decoded = decode_html_attr_entities(&attrs[ai + 1..end]);
-                        push_brace_expr(&decoded, kind, blocks)?;
-                        ai = end + 1;
-                        continue;
-                    }
-                    ai += 1;
-                    continue;
-                }
-                if ab[ai] == b'"' || ab[ai] == b'\'' {
-                    q = Some(ab[ai]);
-                    ai += 1;
-                    continue;
-                }
-                if ab[ai] == b'{' {
-                    let end = find_matching_brace(attrs, ai + 1, allow_jsx)?;
-                    push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
-                    ai = end + 1;
-                    continue;
-                }
-                ai += 1;
-            }
             i = tag_end + 1;
             continue;
         }
@@ -1344,12 +1514,13 @@ fn scan_astro_expr_for_embedded_html(
         let b = bytes[i];
         if b == b'{' {
             prev_was_value = false;
+            i += 1;
         } else if b == b'}' {
             prev_was_value = true;
-        } else if !b.is_ascii_whitespace() {
-            prev_was_value = token_ends_value_expr(bytes, i);
+            i += 1;
+        } else {
+            i = step_js_expr_token(expr, i, &mut prev_was_value);
         }
-        i += 1;
     }
     Ok(())
 }
@@ -1420,16 +1591,17 @@ fn find_matching_brace_with_blocks(
         if b == b'{' {
             depth += 1;
             prev_was_value = false;
+            i += 1;
         } else if b == b'}' {
             depth -= 1;
             if depth == 0 {
                 return Ok(i);
             }
             prev_was_value = true;
-        } else if !b.is_ascii_whitespace() {
-            prev_was_value = token_ends_value_expr(bytes, i);
+            i += 1;
+        } else {
+            i = step_js_expr_token(src, i, &mut prev_was_value);
         }
-        i += 1;
     }
     Err(())
 }
