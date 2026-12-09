@@ -463,9 +463,20 @@ pub(crate) fn is_shadowable_dom_global_name(name: &str) -> bool {
     matches!(name, "window" | "self")
 }
 
+fn is_internal_runner_state_name(name: &str) -> bool {
+    name.starts_with("__vitest_")
+        || name.starts_with("__jest_")
+        || name.starts_with("__chai_")
+        || name.starts_with("__expect_")
+        || name.starts_with("__VITEST_")
+        || name.starts_with("__JEST_")
+        || matches!(name, "JEST_STATE_SYMBOL" | "GLOBAL_EXPECT")
+}
+
 pub(crate) fn is_protected_js_global_stub_target(name: &str) -> bool {
     is_protected_js_binding_name(name)
         || is_vitest_test_registrar_name(name)
+        || is_internal_runner_state_name(name)
         || matches!(name, "describe" | "suite")
         || matches!(
             name,
@@ -525,38 +536,41 @@ pub(crate) fn is_dangerous_js_loader_module(spec: &str) -> bool {
 }
 
 fn is_dangerous_global_chain_member(name: &str) -> bool {
-    matches!(
-        name,
-        "globalThis"
-            | "global"
-            | "window"
-            | "self"
-            | "frames"
-            | "top"
-            | "parent"
-            | "valueOf"
-            | "constructor"
-            | "__proto__"
-            | "prototype"
-            | "defaultView"
-            | "contentWindow"
-            | "ownerDocument"
-            | "opener"
-            | "frameElement"
-            | "expect"
-            | "assert"
-            | "chai"
-            | "vi"
-            | "process"
-            | "Object"
-            | "Function"
-            | "Reflect"
-            | "Proxy"
-            | "eval"
-            | "mockReturnThis"
-            | "mockImplementation"
-            | "mockImplementationOnce"
-    )
+    is_internal_runner_state_name(name)
+        || is_vitest_test_registrar_name(name)
+        || matches!(name, "describe" | "suite")
+        || matches!(
+            name,
+            "globalThis"
+                | "global"
+                | "window"
+                | "self"
+                | "frames"
+                | "top"
+                | "parent"
+                | "valueOf"
+                | "constructor"
+                | "__proto__"
+                | "prototype"
+                | "defaultView"
+                | "contentWindow"
+                | "ownerDocument"
+                | "opener"
+                | "frameElement"
+                | "expect"
+                | "assert"
+                | "chai"
+                | "vi"
+                | "process"
+                | "Object"
+                | "Function"
+                | "Reflect"
+                | "Proxy"
+                | "eval"
+                | "mockReturnThis"
+                | "mockImplementation"
+                | "mockImplementationOnce"
+        )
 }
 
 /// Returns `true` iff `export_name` is an allowlisted assertion export of trusted module `spec`.
@@ -5158,27 +5172,29 @@ impl<'a> PolicyCtx<'a> {
             match node.kind() {
                 AstKind::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
-                    // 1. Prototype/constructor/codegen/loader/DOM-window/V8-stack escapes everywhere.
-                    if matches!(
-                        prop,
-                        "constructor"
-                            | "__proto__"
-                            | "__defineGetter__"
-                            | "__defineSetter__"
-                            | "__lookupGetter__"
-                            | "__lookupSetter__"
-                            | "defaultView"
-                            | "contentWindow"
-                            | "captureStackTrace"
-                            | "prepareStackTrace"
-                            | "eval"
-                            | "Function"
-                            | "AsyncFunction"
-                            | "GeneratorFunction"
-                            | "AsyncGeneratorFunction"
-                            | "require"
-                            | "_compile"
-                    ) {
+                    // 1. Prototype/constructor/codegen/loader/DOM-window/V8-stack/runner-state escapes everywhere.
+                    if is_internal_runner_state_name(prop)
+                        || matches!(
+                            prop,
+                            "constructor"
+                                | "__proto__"
+                                | "__defineGetter__"
+                                | "__defineSetter__"
+                                | "__lookupGetter__"
+                                | "__lookupSetter__"
+                                | "defaultView"
+                                | "contentWindow"
+                                | "captureStackTrace"
+                                | "prepareStackTrace"
+                                | "eval"
+                                | "Function"
+                                | "AsyncFunction"
+                                | "GeneratorFunction"
+                                | "AsyncGeneratorFunction"
+                                | "require"
+                                | "_compile"
+                        )
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -5667,6 +5683,10 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::IdentifierReference(id) => {
+                    if is_internal_runner_state_name(id.name.as_str()) {
+                        self.rejected = true;
+                        return;
+                    }
                     if self.uses_asymmetric_protected_ctor {
                         if matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
                             || self
@@ -8889,39 +8909,40 @@ fn decode_jsx_numeric_entities(input: &str) -> String {
 }
 
 fn is_dangerous_destructure_key(key: &str) -> bool {
-    matches!(
-        key,
-        "constructor"
-            | "__proto__"
-            | "prototype"
-            | "defaultView"
-            | "contentWindow"
-            | "ownerDocument"
-            | "opener"
-            | "frameElement"
-            | "captureStackTrace"
-            | "prepareStackTrace"
-            | "valueOf"
-            | "getBuiltinModule"
-            | "createRequire"
-            | "binding"
-            | "_linkedBinding"
-            | "dlopen"
-            | "mainModule"
-            | "getPrototypeOf"
-            | "setPrototypeOf"
-            | "getOwnPropertyDescriptor"
-            | "getOwnPropertyDescriptors"
-            | "__defineGetter__"
-            | "__defineSetter__"
-            | "__lookupGetter__"
-            | "__lookupSetter__"
-            | "eval"
-            | "Function"
-            | "AsyncFunction"
-            | "GeneratorFunction"
-            | "AsyncGeneratorFunction"
-    )
+    is_internal_runner_state_name(key)
+        || matches!(
+            key,
+            "constructor"
+                | "__proto__"
+                | "prototype"
+                | "defaultView"
+                | "contentWindow"
+                | "ownerDocument"
+                | "opener"
+                | "frameElement"
+                | "captureStackTrace"
+                | "prepareStackTrace"
+                | "valueOf"
+                | "getBuiltinModule"
+                | "createRequire"
+                | "binding"
+                | "_linkedBinding"
+                | "dlopen"
+                | "mainModule"
+                | "getPrototypeOf"
+                | "setPrototypeOf"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+                | "eval"
+                | "Function"
+                | "AsyncFunction"
+                | "GeneratorFunction"
+                | "AsyncGeneratorFunction"
+        )
 }
 
 fn static_property_key_name(key: &PropertyKey<'_>, source: &str) -> Option<String> {
