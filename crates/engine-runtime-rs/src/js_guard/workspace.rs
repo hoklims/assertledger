@@ -465,7 +465,12 @@ fn split_sfc_script_for_merge(
     let allocator = Allocator::default();
     let parsed = parse_js_ts(&allocator, src, Some(Path::new(vname)))?;
     for stmt in &parsed.program.body {
-        if omit_svelte_uninit_props && svelte_uninit_export_let_prop_names(stmt).is_some() {
+        if omit_svelte_uninit_props
+            && let Some((_, remaining_stmt)) = split_svelte_export_let_props(stmt, src)
+        {
+            if let Some(rem) = remaining_stmt {
+                body_stmts.push(rem);
+            }
             continue;
         }
         match stmt {
@@ -1206,9 +1211,15 @@ fn collect_assignment_target_ident_names(target: &AssignmentTarget<'_>, out: &mu
     }
 }
 
-/// If `stmt` is a Svelte 4 uninitialized prop declaration (`export let parent;` or
-/// `export let parent: string, top: number;`), returns the declared prop identifier names.
-fn svelte_uninit_export_let_prop_names(stmt: &Statement<'_>) -> Option<Vec<String>> {
+/// Partitions a Svelte 4 `export let ...` prop declaration per declarator into:
+/// - uninitialized safe identifier prop names (e.g. `window` in `export let window, count = 0;`)
+/// - an optional rewritten `let ...;` statement preserving any initialized/other sibling declarators.
+///
+/// Returns `None` if `stmt` has no uninitialized safe prop declarators.
+fn split_svelte_export_let_props(
+    stmt: &Statement<'_>,
+    src: &str,
+) -> Option<(Vec<String>, Option<String>)> {
     let Statement::ExportDeclaration(exp) = stmt else {
         return None;
     };
@@ -1218,33 +1229,52 @@ fn svelte_uninit_export_let_prop_names(stmt: &Statement<'_>) -> Option<Vec<Strin
     if vd.kind != VariableDeclarationKind::Let || vd.declarations.is_empty() {
         return None;
     }
-    let mut names = Vec::new();
+    let mut uninit_names = Vec::new();
+    let mut remaining_decls: Vec<&str> = Vec::new();
     for d in &vd.declarations {
-        if d.init.is_some() {
-            return None;
+        if d.init.is_none()
+            && let BindingPattern::BindingIdentifier(id) = &d.id
+            && is_safe_vue_template_param_ident(id.name.as_str())
+        {
+            uninit_names.push(id.name.as_str().to_string());
+        } else {
+            let s = d.span();
+            remaining_decls.push(src[s.start as usize..s.end as usize].trim());
         }
-        let BindingPattern::BindingIdentifier(id) = &d.id else {
-            return None;
-        };
-        let name = id.name.as_str();
-        if !is_safe_vue_template_param_ident(name) {
-            return None;
-        }
-        names.push(name.to_string());
     }
-    Some(names)
+    if uninit_names.is_empty() {
+        return None;
+    }
+    let remaining_stmt = if remaining_decls.is_empty() {
+        None
+    } else {
+        Some(format!("let {};", remaining_decls.join(", ")))
+    };
+    Some((uninit_names, remaining_stmt))
 }
 
 fn collect_svelte_implicit_instance_params(
     program: &oxc_ast::ast::Program<'_>,
+    src: &str,
     outer_lexicals: &HashSet<String>,
 ) -> Vec<String> {
     let mut lexicals = outer_lexicals.clone();
     let mut raw_names: Vec<String> = Vec::new();
 
     for stmt in &program.body {
-        if let Some(prop_names) = svelte_uninit_export_let_prop_names(stmt) {
+        if let Some((prop_names, _)) = split_svelte_export_let_props(stmt, src) {
             raw_names.extend(prop_names);
+            if let Statement::ExportDeclaration(exp) = stmt
+                && let Declaration::VariableDeclaration(vd) = &exp.declaration
+            {
+                for d in &vd.declarations {
+                    if d.init.is_some()
+                        || !matches!(&d.id, BindingPattern::BindingIdentifier(id) if is_safe_vue_template_param_ident(id.name.as_str()))
+                    {
+                        collect_binding_pattern_names(&d.id, &mut lexicals);
+                    }
+                }
+            }
             continue;
         }
         match stmt {
@@ -1322,14 +1352,17 @@ fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> 
     let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) else {
         return src.to_string();
     };
-    let params = collect_svelte_implicit_instance_params(&parsed.program, &HashSet::new());
+    let params = collect_svelte_implicit_instance_params(&parsed.program, src, &HashSet::new());
     if params.is_empty() {
         return src.to_string();
     }
     let mut top_level: Vec<&str> = Vec::new();
-    let mut body: Vec<&str> = Vec::new();
+    let mut body: Vec<String> = Vec::new();
     for stmt in &parsed.program.body {
-        if svelte_uninit_export_let_prop_names(stmt).is_some() {
+        if let Some((_, remaining_stmt)) = split_svelte_export_let_props(stmt, src) {
+            if let Some(rem) = remaining_stmt {
+                body.push(rem);
+            }
             continue;
         }
         match stmt {
@@ -1343,7 +1376,7 @@ fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> 
                 if exp.declaration.declare() {
                     top_level.push(text);
                 } else {
-                    body.push(text);
+                    body.push(text.to_string());
                 }
             }
             Statement::ExportNamedDeclaration(_) => {
@@ -1356,7 +1389,7 @@ fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> 
             }
             Statement::ExportDefaultDeclaration(exp) => {
                 let s = exp.declaration.span();
-                body.push(src[s.start as usize..s.end as usize].trim());
+                body.push(src[s.start as usize..s.end as usize].trim().to_string());
             }
             other => {
                 let s = other.span();
@@ -1364,7 +1397,7 @@ fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> 
                 if other.is_declaration() && text.starts_with("declare ") {
                     top_level.push(text);
                 } else {
-                    body.push(text);
+                    body.push(text.to_string());
                 }
             }
         }
@@ -1377,7 +1410,7 @@ fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> 
     out.push_str("((");
     out.push_str(&params.join(", "));
     out.push_str(") => {\n");
-    for s in body {
+    for s in &body {
         out.push_str(s);
         out.push_str("\n;\n");
     }
@@ -1449,6 +1482,7 @@ fn build_merged_sfc_scope(
             if let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) {
                 for p in collect_svelte_implicit_instance_params(
                     &parsed.program,
+                    src,
                     &module_lexicals.lexical_bindings,
                 ) {
                     if seen.insert(p.clone()) {

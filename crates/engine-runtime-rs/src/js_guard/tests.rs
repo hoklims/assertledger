@@ -2358,7 +2358,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write GoodSvelteReactive.svelte");
     std::fs::write(
         sfc_tpl_ws.join("src/GoodSvelteExportMethod.svelte"),
-        "<script>\nexport let label;\nlet parent = 1;\nexport function read() { return parent; }\n</script>\n<p>{label}</p>\n",
+        "<script>\nexport let window, count = 0;\nexport let label;\nlet parent = 1;\nexport function read() { return parent; }\n</script>\n<p>{label} {count} {window}</p>\n",
     )
     .expect("write GoodSvelteExportMethod.svelte");
     // Unrelated workspace Vue components with non-executable `<docs>` / `<i18n>` custom blocks
