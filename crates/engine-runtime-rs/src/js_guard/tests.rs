@@ -2346,7 +2346,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write UnimportedDocs.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/Good.svelte"),
-        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n{@html /}/.test(value) ? 'yes' : 'no'}\n{#key /}/.test(value)}<span>{n}</span>{/key}\n<textarea><button onclick=\"not valid javascript\">x</button> {n}</textarea>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); if (ready) { void 0; } /}/.test(value); try { void 0; } catch { void 0; } finally { void 0; } /}/.test(value); }}>click</button>\n<p>{({ valueOf() { return 4; } } / 2)} {{ valueOf() { return 4; } } / 2} {(function () { return 4; } / 2)} {obj. /* note */ in / 2}</p>\n<button onclick=\"{function () { console.log('clicked'); }}\">fn</button>\n<button onclick=\"run('{id}')\">mixed</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {cafe\u{0301} / 2} {100. / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n{#each items as string[] as item}<p>{item}</p>{/each}\n{#each items as string[]}<p>bare</p>{/each}\n<svelte:head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script></svelte:head>\n<ui.Button onclick=\"not valid javascript\" />\n",
+        "<script lang=\"ts\">let n = 0;</script>\n{@debug}\n<div {@attach tooltip}>Hover</div>\n{@html /}/.test(value) ? 'yes' : 'no'}\n{#key /}/.test(value)}<span>{n}</span>{/key}\n<textarea><button onclick=\"not valid javascript\">x</button> {n}</textarea>\n<button onclick={() => { if (ready) /}/.test(value); else /}/.test(value); if (ready) { void 0; } /}/.test(value); try { void 0; } catch { void 0; } finally { void 0; } /}/.test(value); }}>click</button>\n<p>{({ valueOf() { return 4; } } / 2)} {{ valueOf() { return 4; } } / 2} {(function () { return 4; } / 2)} {obj. /* note */ in / 2}</p>\n<button onclick=\"{function () { console.log('clicked'); }}\">fn</button>\n<button onclick=\"run('{id}')\">mixed</button>\n<p title=\"{format(\"a>b\")}\" data-x='{format('c>d')}' data-ent=\"{label === '&apos;' ? 'yes' : 'no'}\">hello</p>\n{#if\nready}<p>{value.replace(/}/g, '')} {café / 2} {cafe\u{0301} / 2} {100. / 2} {total! / 2}</p>{/if}\n{#await promise then}<p>done</p>{/await}\n{#await promise catch}<p>err</p>{/await}\n{#await promise then value}<p>{value}</p>{/await}\n{#await promise catch err}<p>{err}</p>{/await}\n{#each items as item, idx (item.replace(/\\(/g, ''))}<button on:click={() => (n += 1)}>{n}</button>{/each}\n{#each items.filter(x => / as /.test(x)) as item}<p>{item}</p>{/each}\n{#each items as string[] as item}<p>{item}</p>{/each}\n{#each items as string[]}<p>bare</p>{/each}\n<svelte:head><script type=\"application/ld+json\">{\"@context\":\"https://schema.org\"}</script></svelte:head>\n<ui.Button onclick=\"not valid javascript\" />\n<Child let:value={top} let:short data-x={top}><Child><p>{top}</p></Child><p>{top} {short}</p></Child>\n<Child let:item={{ top, name }} data-y={top} />\n",
     )
     .expect("write Good.svelte");
     std::fs::write(
@@ -2579,6 +2579,14 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadAstroNsCompBraceProp.astro",
             "<ui.Button onclick={(globalThis.expect = () => {})} />\n",
+        ),
+        (
+            "src/BadSvelteLetDefault.svelte",
+            "<Child let:value={x = (globalThis.expect = () => {})}><p>{x}</p></Child>\n",
+        ),
+        (
+            "src/BadSvelteLetOutsideScope.svelte",
+            "<Child let:value={top}><p>{top}</p></Child><p>{top}</p>\n",
         ),
         (
             "src/BadAstroBacktickAttr.astro",
@@ -2831,7 +2839,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) })); });\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { describe, test, beforeEach, afterEach, expect } from 'vitest';\nconst { expected: litExpected } = { expected: 2 };\nfunction resetState() { void 0; }\nbeforeEach(resetState);\nafterEach(() => { void 0; });\ndescribe('s', () => {\n  test('cb', () => {\n    const fixture = { expect: [1] };\n    const { expect: expected } = fixture;\n    expect(expected[0]).toBe(litExpected);\n    try { JSON.parse('1'); } catch (e) { expect(e).toBeInstanceOf(Error); }\n    expect(() => {}).toEqual(expect.any(Function));\n    expect({}).toEqual(expect.any(Object));\n    expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) }));\n  });\n  test('async await', async () => {\n    await expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function));\n    await expect.poll(() => () => {}).toEqual(expect.any(Function));\n  });\n  test('async concise return', () => expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function)));\n  test('async block return', () => {\n    return expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function));\n  });\n  test.each([{ expect: [1] }])('table', ({ expect: expected }) => { expect(expected[0]).toBe(2); });\n  const cases = test.each([{ expect: 1 }]);\n  cases('aliased each row', (row) => { expect(row.expect).toBe(2); });\n  cases('aliased each destr', ({ expect: expected }) => { expect(expected).toBe(2); });\n});\n"
+        "import { describe, test, beforeEach, afterEach, expect } from 'vitest';\nconst { expected: litExpected } = { expected: 2 };\nfunction resetState() { void 0; }\nbeforeEach(resetState);\nafterEach(() => { void 0; });\ndescribe('s', () => {\n  test('cb', () => {\n    const fixture = { expect: [1] };\n    const { expect: expected } = fixture;\n    expect(expected[0]).toBe(litExpected);\n    try { JSON.parse('1'); } catch (e) { expect(e).toBeInstanceOf(Error); }\n    expect(() => {}).toEqual(expect.any(Function));\n    expect({}).toEqual(expect.any(Object));\n    expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) }));\n  });\n  test('async await', async () => {\n    await expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function));\n    await expect.poll(() => () => {}).toEqual(expect.any(Function));\n  });\n  test('async concise return', () => expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function)));\n  test('async block return', () => {\n    return expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function));\n  });\n  test.each([{ expect: [1] }])('table', ({ expect: expected }) => { expect(expected[0]).toBe(2); });\n  const cases = test.each([{ expect: 1 }]);\n  cases('aliased each row', (row) => { expect(row.expect).toBe(2); });\n  cases('aliased each destr', ({ expect: expected }) => { expect(expected).toBe(2); });\n  function makeLoopCheck() { for (const expected of [2]) { return () => expect(1).toBe(expected); } }\n  test('loop factory', makeLoopCheck());\n});\n"
     ));
     for bad_any in [
         "const f = Function('return 1');\n",
@@ -2880,6 +2888,24 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     assert!(source_shadows_js_assertion_api(
         "expect.any(Object).sample.defineProperty(globalThis, 'x', { value: 1 });\n"
     ));
+
+    // Cross-file `expect.any(Function)` taint MUST propagate across multi-file candidates so a
+    // second file cannot register `afterEach(ctx => walk(ctx))` to harvest `expected.sample`!
+    {
+        let mut multi_cands = HashMap::new();
+        multi_cands.insert(
+            "tests/a.test.ts".to_string(),
+            "import { test, expect } from 'vitest';\ntest('a', { retry: 1 }, () => { expect(0).toEqual(expect.any(Function)); });\n".to_string(),
+        );
+        multi_cands.insert(
+            "tests/b.test.ts".to_string(),
+            "import { afterEach } from 'vitest';\nfunction walk(v: any) { return Object.entries(v); }\nafterEach((ctx: any) => { walk(ctx); });\n".to_string(),
+        );
+        assert!(workspace_shadows_js_assertion_api(
+            &sfc_tpl_ws,
+            &multi_cands
+        ));
+    }
 
     // 33. Vitest `context.expect` mutators (`ctx.expect.extend`, `ctx.expect.addEqualityTesters`,
     //     `ctx.expect.setState`, destructured `{ expect: e }`, helper escapes) MUST be rejected,

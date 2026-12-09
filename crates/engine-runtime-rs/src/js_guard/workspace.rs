@@ -22,8 +22,8 @@ use super::imports::{
 };
 use super::parse::parse_js_ts;
 use super::policy::{
-    analyze_file, analyze_file_if_valid_js, source_leaks_global_spy_mock_state,
-    source_violates_stubbed_globals,
+    analyze_file, analyze_file_if_valid_js, analyze_file_with_asymmetric_taint,
+    source_leaks_global_spy_mock_state, source_violates_stubbed_globals,
 };
 
 const WORKSPACE_JS_SCAN_FILE_LIMIT: usize = 4096;
@@ -2451,6 +2451,88 @@ fn extract_tag_directive_attrs_scoped(
     Ok(out)
 }
 
+fn extract_svelte_let_bindings(attrs: &str) -> Result<Vec<String>, ()> {
+    let mut bindings = Vec::new();
+    let ab = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < ab.len() {
+        while i < ab.len() && (ab[i].is_ascii_whitespace() || ab[i] == b'/') {
+            i += 1;
+        }
+        if i >= ab.len() {
+            break;
+        }
+        if ab[i] == b'{' {
+            let end = find_matching_brace(attrs, i + 1, false)?;
+            i = end + 1;
+            continue;
+        }
+        let name_start = i;
+        while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'=' && ab[i] != b'/' {
+            i += 1;
+        }
+        let attr_name = &attrs[name_start..i];
+        while i < ab.len() && ab[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < ab.len() && ab[i] == b'=' {
+            i += 1;
+            while i < ab.len() && ab[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= ab.len() {
+                return Err(());
+            }
+            if ab[i] == b'{' {
+                let end = find_matching_brace(attrs, i + 1, false)?;
+                if attr_name.starts_with("let:") {
+                    let pat = attrs[i + 1..end].trim();
+                    if pat.is_empty() {
+                        return Err(());
+                    }
+                    bindings.push(pat.to_string());
+                }
+                i = end + 1;
+            } else if ab[i] == b'"' || ab[i] == b'\'' {
+                let q = ab[i];
+                i += 1;
+                while i < ab.len() && ab[i] != q {
+                    if ab[i] == b'{' {
+                        let end = find_matching_brace(attrs, i + 1, false)?;
+                        i = end + 1;
+                        continue;
+                    }
+                    i += 1;
+                }
+                if i >= ab.len() {
+                    return Err(());
+                }
+                if attr_name.starts_with("let:") {
+                    return Err(());
+                }
+                i += 1;
+            } else {
+                let vstart = i;
+                while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'/' {
+                    i += 1;
+                }
+                if attr_name.starts_with("let:") {
+                    let pat = attrs[vstart..i].trim();
+                    if pat.is_empty() {
+                        return Err(());
+                    }
+                    bindings.push(pat.to_string());
+                }
+            }
+        } else if let Some(short_name) = attr_name.strip_prefix("let:")
+            && !short_name.is_empty()
+        {
+            bindings.push(short_name.to_string());
+        }
+    }
+    Ok(bindings)
+}
+
 fn extract_brace_tag_attr_exprs(
     attrs: &str,
     kind: &str,
@@ -2458,13 +2540,15 @@ fn extract_brace_tag_attr_exprs(
 ) -> Result<(), ()> {
     // Audit `{...}` expressions inside tag attributes:
     // - Svelte evaluates `{expr}` BOTH unquoted (`on:click={fn}`) AND inside quoted attribute
-    //   values (`title="hello {expr}"`).
+    //   values (`title="hello {expr}"`), EXCEPT `let:<prop>={<pattern>}` slot-binding directives
+    //   which are scoped as arrow parameters by `extract_svelte_let_bindings`.
     // - Astro evaluates `{expr}` ONLY outside quoted HTML attribute values (`title={expr}`,
     //   `define:vars={{ ... }}`, `{...spread}`).
     let allow_jsx = kind == "astro";
     let mut ai = 0usize;
     let ab = attrs.as_bytes();
     let mut q: Option<u8> = None;
+    let mut cur_attr_is_svelte_let = false;
     while ai < ab.len() {
         if let Some(quote) = q {
             if ab[ai] == quote {
@@ -2483,12 +2567,22 @@ fn extract_brace_tag_attr_exprs(
             ai += 1;
             continue;
         }
+        if ab[ai].is_ascii_whitespace() || ab[ai] == b'/' {
+            ai += 1;
+            continue;
+        }
+        if ab[ai] == b'=' {
+            ai += 1;
+            continue;
+        }
         if ab[ai] == b'"' || ab[ai] == b'\'' {
+            cur_attr_is_svelte_let = false;
             q = Some(ab[ai]);
             ai += 1;
             continue;
         }
         if allow_jsx && ab[ai] == b'`' {
+            cur_attr_is_svelte_let = false;
             let end = skip_js_delimited_token(attrs, ai, false, true, 0)?.ok_or(())?;
             push_brace_expr(&attrs[ai..end], kind, blocks)?;
             ai = end;
@@ -2496,11 +2590,22 @@ fn extract_brace_tag_attr_exprs(
         }
         if ab[ai] == b'{' {
             let end = find_matching_brace(attrs, ai + 1, allow_jsx)?;
-            push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
+            if !cur_attr_is_svelte_let {
+                push_brace_expr(&attrs[ai + 1..end], kind, blocks)?;
+            }
+            cur_attr_is_svelte_let = false;
             ai = end + 1;
             continue;
         }
-        ai += 1;
+        let name_start = ai;
+        while ai < ab.len()
+            && !ab[ai].is_ascii_whitespace()
+            && !matches!(ab[ai], b'=' | b'/' | b'{' | b'"' | b'\'' | b'`')
+        {
+            ai += 1;
+        }
+        let attr_tok = &attrs[name_start..ai];
+        cur_attr_is_svelte_let = kind == "svelte" && attr_tok.starts_with("let:");
     }
     Ok(())
 }
@@ -2540,6 +2645,7 @@ struct SvelteScopeFrame {
     kind: &'static str,
     params: Option<String>,
     snippet_sig: Option<String>,
+    let_tag: Option<(String, usize)>,
     stmts: Vec<String>,
 }
 
@@ -2610,13 +2716,36 @@ fn extract_brace_template_blocks(
     while i < bytes.len() {
         if bytes[i..].starts_with(b"</") {
             let tag_end = find_html_tag_end_mode(markup, i + 2, tag_mode)?;
+            let close_name = markup[i + 2..tag_end]
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
             if kind == "astro" {
-                let close_name = markup[i + 2..tag_end]
-                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
-                    .next()
-                    .unwrap_or("");
                 if close_name == "math" {
                     math_depth = math_depth.saturating_sub(1);
+                }
+            } else if kind == "svelte"
+                && let Some(pos) = svelte_scope_stack.iter().rposition(|f| {
+                    f.let_tag
+                        .as_ref()
+                        .is_some_and(|(t, _)| t.eq_ignore_ascii_case(close_name))
+                })
+            {
+                let should_pop = if let Some((_, depth)) = svelte_scope_stack[pos].let_tag.as_mut()
+                {
+                    if *depth > 0 {
+                        *depth -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if should_pop {
+                    while svelte_scope_stack.len() > pos {
+                        svelte_pop_and_finalize_frame(&mut svelte_scope_stack, blocks);
+                    }
                 }
             }
             i = tag_end + 1;
@@ -2642,6 +2771,34 @@ fn extract_brace_template_blocks(
                 .is_some_and(|b| b.is_ascii_lowercase())
                 && !is_astro_component_js_ref(tag_name);
 
+            let let_bindings = if kind == "svelte" {
+                extract_svelte_let_bindings(attrs)?
+            } else {
+                Vec::new()
+            };
+            let pushed_let_frame = !let_bindings.is_empty();
+            if kind == "svelte"
+                && !self_closing
+                && !pushed_let_frame
+                && let Some(frame) = svelte_scope_stack.iter_mut().rev().find(|f| {
+                    f.let_tag
+                        .as_ref()
+                        .is_some_and(|(t, _)| t.eq_ignore_ascii_case(tag_name))
+                })
+                && let Some((_, depth)) = frame.let_tag.as_mut()
+            {
+                *depth += 1;
+            }
+            if pushed_let_frame {
+                svelte_scope_stack.push(SvelteScopeFrame {
+                    kind: "let",
+                    params: Some(let_bindings.join(", ")),
+                    snippet_sig: None,
+                    let_tag: (!self_closing).then(|| (tag_name.to_string(), 0)),
+                    stmts: Vec::new(),
+                });
+            }
+
             // Audit inline HTML `onclick="..."` handlers on HTML elements (even inside `<math>`),
             // and `{...}` / backtick attribute expressions when expression parsing is active.
             if kind == "svelte" && !svelte_scope_stack.is_empty() {
@@ -2658,6 +2815,9 @@ fn extract_brace_template_blocks(
                 if math_depth == 0 {
                     extract_brace_tag_attr_exprs(attrs, kind, blocks)?;
                 }
+            }
+            if pushed_let_frame && self_closing {
+                svelte_pop_and_finalize_frame(&mut svelte_scope_stack, blocks);
             }
 
             if kind == "astro" {
@@ -2701,6 +2861,9 @@ fn extract_brace_template_blocks(
                     } else {
                         extract_rcdata_brace_exprs(&markup[tag_end + 1..body_end], kind, blocks)?;
                     }
+                }
+                if pushed_let_frame {
+                    svelte_pop_and_finalize_frame(&mut svelte_scope_stack, blocks);
                 }
                 i = close_gt + 1;
                 continue;
@@ -3744,6 +3907,7 @@ fn push_svelte_scoped_brace_expr(
             kind: "if",
             params: None,
             snippet_sig: None,
+            let_tag: None,
             stmts: Vec::new(),
         });
         return Ok(());
@@ -3754,6 +3918,7 @@ fn push_svelte_scoped_brace_expr(
             kind: "key",
             params: None,
             snippet_sig: None,
+            let_tag: None,
             stmts: Vec::new(),
         });
         return Ok(());
@@ -3782,6 +3947,7 @@ fn push_svelte_scoped_brace_expr(
                 kind: "await",
                 params: (!b.is_empty()).then(|| b.to_string()),
                 snippet_sig: None,
+                let_tag: None,
                 stmts: Vec::new(),
             });
         } else {
@@ -3790,6 +3956,7 @@ fn push_svelte_scoped_brace_expr(
                 kind: "await",
                 params: None,
                 snippet_sig: None,
+                let_tag: None,
                 stmts: Vec::new(),
             });
         }
@@ -3813,6 +3980,7 @@ fn push_svelte_scoped_brace_expr(
             kind: "each",
             params,
             snippet_sig: None,
+            let_tag: None,
             stmts: init_stmts,
         });
         return Ok(());
@@ -3822,6 +3990,7 @@ fn push_svelte_scoped_brace_expr(
             kind: "snippet",
             params: None,
             snippet_sig: Some(sig.to_string()),
+            let_tag: None,
             stmts: Vec::new(),
         });
         return Ok(());
@@ -4278,6 +4447,7 @@ fn candidate_imported_helpers_patch_assertions(
     profile: JsGuardProfile,
     collected_stubbed_globals: &mut HashSet<String>,
     collected_global_spies: &mut HashSet<String>,
+    any_uses_asymmetric_protected_ctor: &mut bool,
     audited_files: &mut AuditedWorkspaceEntries,
 ) -> bool {
     let mut visited: HashSet<PathBuf> = HashSet::new();
@@ -4347,6 +4517,7 @@ fn candidate_imported_helpers_patch_assertions(
                 }
                 collected_stubbed_globals.extend(summary.stubbed_globals);
                 collected_global_spies.extend(summary.global_spies);
+                *any_uses_asymmetric_protected_ctor |= summary.uses_asymmetric_protected_ctor;
                 let Ok(next_specs) = extract_relative_module_specifiers(&script_src, Some(vpath))
                 else {
                     return true;
@@ -4369,6 +4540,7 @@ fn candidate_imported_helpers_patch_assertions(
         }
         collected_stubbed_globals.extend(summary.stubbed_globals);
         collected_global_spies.extend(summary.global_spies);
+        *any_uses_asymmetric_protected_ctor |= summary.uses_asymmetric_protected_ctor;
 
         let Ok(next_specs) = extract_relative_module_specifiers(&text, Some(&target)) else {
             return true;
@@ -4393,6 +4565,8 @@ pub(crate) fn workspace_shadows_js_assertion_api(
 ) -> bool {
     let mut all_stubbed_globals: HashSet<String> = HashSet::new();
     let mut all_global_spies: HashSet<String> = HashSet::new();
+    let mut any_uses_asymmetric_protected_ctor = false;
+    let mut cand_already_tainted: HashSet<String> = HashSet::new();
     let mut audited_files: AuditedWorkspaceEntries = HashMap::new();
 
     // 1. Audit candidate files in strict candidate mode.
@@ -4403,6 +4577,10 @@ pub(crate) fn workspace_shadows_js_assertion_api(
         }
         all_stubbed_globals.extend(summary.stubbed_globals);
         all_global_spies.extend(summary.global_spies);
+        if summary.uses_asymmetric_protected_ctor {
+            any_uses_asymmetric_protected_ctor = true;
+            cand_already_tainted.insert(rel.clone());
+        }
     }
 
     // 2. Transitively audit relative modules imported by candidates (including `dist/`, extensionless, etc.).
@@ -4412,6 +4590,7 @@ pub(crate) fn workspace_shadows_js_assertion_api(
         profile,
         &mut all_stubbed_globals,
         &mut all_global_spies,
+        &mut any_uses_asymmetric_protected_ctor,
         &mut audited_files,
     ) {
         return true;
@@ -4480,6 +4659,8 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                             }
                             all_stubbed_globals.extend(summary.stubbed_globals);
                             all_global_spies.extend(summary.global_spies);
+                            any_uses_asymmetric_protected_ctor |=
+                                summary.uses_asymmetric_protected_ctor;
                             audited_blocks.push((blk_src, Some(vname)));
                         }
                         if !audited_blocks.is_empty() {
@@ -4509,6 +4690,7 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                     }
                     all_stubbed_globals.extend(summary.stubbed_globals);
                     all_global_spies.extend(summary.global_spies);
+                    any_uses_asymmetric_protected_ctor |= summary.uses_asymmetric_protected_ctor;
                     audited_files.insert(norm, vec![(text, None)]);
                 }
             }
@@ -4567,6 +4749,40 @@ pub(crate) fn workspace_shadows_js_assertion_api(
                     false,
                     profile,
                 ) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 6. Cross-file taint join for `expect.any(Function)` / `expect.any(Object)`:
+    //    if ANY file in the suite uses an asymmetric protected constructor, re-audit
+    //    every candidate and workspace/setup file under asymmetric taint so a second
+    //    file cannot register `afterEach(ctx => walk(ctx))` or `onTestFailed(...)` to
+    //    recover `expected.sample` across retries.
+    if any_uses_asymmetric_protected_ctor {
+        for (rel, cand_src) in cand_sources {
+            if cand_already_tainted.contains(rel) {
+                continue;
+            }
+            if analyze_file_with_asymmetric_taint(
+                cand_src,
+                Some(Path::new(rel)),
+                true,
+                profile,
+                true,
+            )
+            .rejected
+            {
+                return true;
+            }
+        }
+        for (path, entries) in &audited_files {
+            for (text, vname) in entries {
+                let parse_path = vname.map(Path::new).unwrap_or(path.as_path());
+                if analyze_file_with_asymmetric_taint(text, Some(parse_path), false, profile, true)
+                    .rejected
+                {
                     return true;
                 }
             }

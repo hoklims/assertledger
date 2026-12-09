@@ -638,12 +638,14 @@ fn is_error_ctor_name(name: &str) -> bool {
 }
 
 /// Summary extracted during a workspace file scan so `workspace.rs` can run
-/// cross-file taint joins for `vi.stubGlobal` and `vi.spyOn(global, ...)`.
+/// cross-file taint joins for `vi.stubGlobal`, `vi.spyOn(global, ...)`, and
+/// `expect.any(Function|Object)` asymmetric matchers.
 #[derive(Debug, Default)]
 pub(crate) struct FileGuardSummary {
     pub(crate) rejected: bool,
     pub(crate) stubbed_globals: Vec<String>,
     pub(crate) global_spies: Vec<String>,
+    pub(crate) uses_asymmetric_protected_ctor: bool,
 }
 
 /// Checks whether a workspace/helper file patches or compromises global JS assertion APIs.
@@ -696,6 +698,7 @@ pub(crate) fn analyze_file_if_valid_js(
         rejected: ctx.rejected,
         stubbed_globals: ctx.stubbed_globals.into_iter().collect(),
         global_spies: ctx.global_spies.into_iter().collect(),
+        uses_asymmetric_protected_ctor: ctx.uses_asymmetric_protected_ctor,
     })
 }
 
@@ -705,6 +708,18 @@ pub(crate) fn analyze_file(
     path: Option<&Path>,
     is_candidate: bool,
     profile: JsGuardProfile,
+) -> FileGuardSummary {
+    analyze_file_with_asymmetric_taint(source, path, is_candidate, profile, false)
+}
+
+/// Full single-file AST + semantic audit with optional cross-file `expect.any(Function|Object)`
+/// taint propagation (used when another file in the suite uses an asymmetric protected ctor).
+pub(crate) fn analyze_file_with_asymmetric_taint(
+    source: &str,
+    path: Option<&Path>,
+    is_candidate: bool,
+    profile: JsGuardProfile,
+    force_asymmetric_taint: bool,
 ) -> FileGuardSummary {
     let allocator = Allocator::default();
     let Ok(parsed) = parse_js_ts(&allocator, source, path) else {
@@ -727,12 +742,14 @@ pub(crate) fn analyze_file(
         is_candidate,
         profile,
     );
+    ctx.uses_asymmetric_protected_ctor = force_asymmetric_taint;
     ctx.run();
 
     FileGuardSummary {
         rejected: ctx.rejected,
         stubbed_globals: ctx.stubbed_globals.into_iter().collect(),
         global_spies: ctx.global_spies.into_iter().collect(),
+        uses_asymmetric_protected_ctor: ctx.uses_asymmetric_protected_ctor,
     }
 }
 
@@ -3348,6 +3365,78 @@ impl<'a> PolicyCtx<'a> {
             Statement::LabeledStatement(ls) => {
                 self.visit_stmt_for_returned_callbacks(
                     &ls.body,
+                    forwarded_params,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            Statement::ForStatement(fs) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &fs.body,
+                    forwarded_params,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            Statement::ForInStatement(fi) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &fi.body,
+                    forwarded_params,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            Statement::ForOfStatement(fo) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &fo.body,
+                    forwarded_params,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            Statement::WhileStatement(ws) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &ws.body,
+                    forwarded_params,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            Statement::DoWhileStatement(dw) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &dw.body,
+                    forwarded_params,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                    saw_return,
+                    all_resolved,
+                );
+            }
+            Statement::WithStatement(ws) => {
+                self.visit_stmt_for_returned_callbacks(
+                    &ws.body,
                     forwarded_params,
                     ctx_param_idx,
                     callback_fn_syms,
