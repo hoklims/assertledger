@@ -8572,11 +8572,47 @@ impl<'a> PolicyCtx<'a> {
                     // bound symbol(s) are themselves checked by this confinement audit!
                     return expr_span(&ap.right) == self.nodes.kind(cur).span();
                 }
+                AstKind::AssignmentTargetPropertyIdentifier(prop)
+                    if !stepped_member
+                        && !saw_ts_cast
+                        && prop
+                            .init
+                            .as_ref()
+                            .is_none_or(|e| expr_span(e) != self.nodes.kind(cur).span()) =>
+                {
+                    cur = p;
+                }
+                AstKind::AssignmentTargetPropertyProperty(_)
+                | AstKind::ObjectAssignmentTarget(_)
+                | AstKind::ArrayAssignmentTarget(_)
+                | AstKind::AssignmentTargetRest(_)
+                    if !stepped_member && !saw_ts_cast =>
+                {
+                    cur = p;
+                }
+                AstKind::AssignmentTargetWithDefault(d)
+                    if !stepped_member
+                        && !saw_ts_cast
+                        && expr_span(&d.init) != self.nodes.kind(cur).span() =>
+                {
+                    cur = p;
+                }
                 AstKind::AssignmentExpression(a) => {
                     // Standalone `total += window.end - window.start` is handled at `BinaryExpression` above.
                     // Non-standalone assignment `(d ||= null)`, `(d &&= d)`, `(d = d)` in value position -> REJECT!
                     if !matches!(self.nodes.parent_kind(p), AstKind::ExpressionStatement(_)) {
                         return false;
+                    }
+                    // Plain direct assignment TO a locally bound tainted DOM variable (`parent = value;`,
+                    // `({ parent } = obj);`, `[parent] = arr;`) replaces the local binding without leaking
+                    // its value; member writes (`parent.foo = ...`) have `stepped_member == true` and
+                    // remain rejected, and the RHS is still audited independently.
+                    if !stepped_member
+                        && !saw_ts_cast
+                        && a.operator == oxc_ast::ast::AssignmentOperator::Assign
+                        && expr_span(&a.right) != self.nodes.kind(cur).span()
+                    {
+                        return true;
                     }
                     if expr_span(&a.right) == self.nodes.kind(cur).span()
                         && let AssignmentTarget::AssignmentTargetIdentifier(lhs) = &a.left

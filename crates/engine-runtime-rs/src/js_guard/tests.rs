@@ -2351,6 +2351,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "{#each items as parent, idx (parent.id)}<p>{parent}</p>{/each}\n{#await promise then parent}<p>{parent}</p>{:catch top}<p>{top}</p>{/await}\n{#snippet top()}<p>ok</p>{/snippet}{@render top()}\n{#if ok}{@const parent = 1}<p>{parent}</p>{/if}\n",
     )
     .expect("write GoodSvelteScopedLoop.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodSvelteReactive.svelte"),
+        "<script>\nexport let top;\nlet value = 1;\n$: parent = value;\n$: ({ frames } = { frames: value });\n</script>\n<p>{parent} {top} {frames}</p>\n",
+    )
+    .expect("write GoodSvelteReactive.svelte");
     // Unrelated workspace Vue components with non-executable `<docs>` / `<i18n>` custom blocks
     // MUST pass workspace auditing, whereas candidate-imported custom blocks and unknown or
     // executable custom blocks (`<guard>`, JS inside `<docs>`/`<i18n>`) fail closed!
@@ -2421,6 +2426,23 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "expected Vue synthetic-binding security rejection for: {bad_vue}"
         );
         let _ = std::fs::remove_file(sfc_tpl_ws.join("src/BadVueBinding.vue"));
+    }
+
+    // Implicit Svelte reactive bindings and uninitialized props MUST remain tainted for
+    // DOM-global names and MUST NEVER shadow protected globals!
+    for bad_svelte in [
+        "<script>let value = 1; $: parent = value;</script>\n<p>{parent.eval('boom')}</p>\n",
+        "<script>$: parent = globalThis;</script>\n<p>{parent}</p>\n",
+        "<script>$: globalThis = {};</script>\n<p>ok</p>\n",
+        "<script>export let parent;</script>\n<p>{parent.constructor}</p>\n",
+    ] {
+        std::fs::write(sfc_tpl_ws.join("src/BadSvelteReactive.svelte"), bad_svelte)
+            .expect("write BadSvelteReactive.svelte");
+        assert!(
+            workspace_shadows_js_assertion_api(&sfc_tpl_ws, &sfc_ok_cands),
+            "expected Svelte reactive security rejection for: {bad_svelte}"
+        );
+        let _ = std::fs::remove_file(sfc_tpl_ws.join("src/BadSvelteReactive.svelte"));
     }
 
     // Astro `is:raw` with unclosed inner `<span>` MUST end at `</div>` and audit following `{...}`!

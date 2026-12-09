@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, FunctionBody,
-    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, TSSignature, TSType,
+    AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern,
+    Declaration, ExportDefaultDeclarationKind, Expression, FunctionBody, ObjectExpression,
+    ObjectPropertyKind, PropertyKey, Statement, TSSignature, TSType, VariableDeclarationKind,
 };
 use oxc_span::GetSpan;
 
@@ -381,9 +382,9 @@ fn extract_sfc_executable_blocks(
                     "sfc.js"
                 };
                 let script_body = rest[body_start..body_end].to_string();
-                blocks.push((script_body.clone(), virtual_name));
                 match kind {
                     "vue" => {
+                        blocks.push((script_body.clone(), virtual_name));
                         if html_attrs_has_name(open_attrs, "setup") {
                             setup_scripts.push((script_body, virtual_name));
                         } else {
@@ -395,12 +396,20 @@ fn extract_sfc_executable_blocks(
                             || html_attr_value(open_attrs, "context")
                                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("module"));
                         if is_module {
+                            blocks.push((script_body.clone(), virtual_name));
                             module_scripts.push((script_body, virtual_name));
                         } else {
+                            let rewritten = rewrite_svelte_instance_script_standalone(
+                                &script_body,
+                                virtual_name,
+                            );
+                            blocks.push((rewritten, virtual_name));
                             setup_scripts.push((script_body, virtual_name));
                         }
                     }
-                    _ => {}
+                    _ => {
+                        blocks.push((script_body, virtual_name));
+                    }
                 }
             } else if is_style && kind == "vue" {
                 let style_lang = html_attr_value(open_attrs, "lang").unwrap_or("").trim();
@@ -434,12 +443,9 @@ fn extract_sfc_executable_blocks(
     //    + template expressions so component-local bindings (e.g. `const parent = 'hello'` or
     //    `import { expect as e }`) remain in scope when auditing template expressions.
     //    Only emit standalone template blocks when no script/frontmatter block exists.
-    if let Some(merged) = build_merged_sfc_scope(
-        &module_scripts,
-        &setup_scripts,
-        &template_blocks,
-        kind == "vue",
-    )? {
+    if let Some(merged) =
+        build_merged_sfc_scope(&module_scripts, &setup_scripts, &template_blocks, kind)?
+    {
         blocks.push(merged);
     } else {
         blocks.extend(template_blocks);
@@ -454,10 +460,14 @@ fn split_sfc_script_for_merge(
     hoisted_imports: &mut Vec<String>,
     seen_imports: &mut HashSet<String>,
     body_stmts: &mut Vec<String>,
+    omit_svelte_uninit_props: bool,
 ) -> Result<(), ()> {
     let allocator = Allocator::default();
     let parsed = parse_js_ts(&allocator, src, Some(Path::new(vname)))?;
     for stmt in &parsed.program.body {
+        if omit_svelte_uninit_props && svelte_uninit_export_let_prop_names(stmt).is_some() {
+            continue;
+        }
         match stmt {
             Statement::ImportDeclaration(imp) => {
                 let s = imp.span;
@@ -1103,12 +1113,224 @@ impl VueBindingCollector {
     }
 }
 
+fn collect_assignment_target_ident_names(target: &AssignmentTarget<'_>, out: &mut Vec<String>) {
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            out.push(id.name.as_str().to_string());
+        }
+        AssignmentTarget::ArrayAssignmentTarget(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                match elem {
+                    AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                        collect_assignment_target_ident_names(&d.binding, out);
+                    }
+                    other => {
+                        if let Some(at) = other.as_assignment_target() {
+                            collect_assignment_target_ident_names(at, out);
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = &arr.rest {
+                collect_assignment_target_ident_names(&rest.target, out);
+            }
+        }
+        AssignmentTarget::ObjectAssignmentTarget(obj) => {
+            for prop in &obj.properties {
+                match prop {
+                    AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                        out.push(p.binding.name.as_str().to_string());
+                    }
+                    AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                        match &p.binding {
+                            AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
+                                collect_assignment_target_ident_names(&d.binding, out);
+                            }
+                            other => {
+                                if let Some(at) = other.as_assignment_target() {
+                                    collect_assignment_target_ident_names(at, out);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = &obj.rest {
+                collect_assignment_target_ident_names(&rest.target, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// If `stmt` is a Svelte 4 uninitialized prop declaration (`export let parent;` or
+/// `export let parent: string, top: number;`), returns the declared prop identifier names.
+fn svelte_uninit_export_let_prop_names(stmt: &Statement<'_>) -> Option<Vec<String>> {
+    let Statement::ExportDeclaration(exp) = stmt else {
+        return None;
+    };
+    let Declaration::VariableDeclaration(vd) = &exp.declaration else {
+        return None;
+    };
+    if vd.kind != VariableDeclarationKind::Let || vd.declarations.is_empty() {
+        return None;
+    }
+    let mut names = Vec::new();
+    for d in &vd.declarations {
+        if d.init.is_some() {
+            return None;
+        }
+        let BindingPattern::BindingIdentifier(id) = &d.id else {
+            return None;
+        };
+        let name = id.name.as_str();
+        if !is_safe_vue_template_param_ident(name) {
+            return None;
+        }
+        names.push(name.to_string());
+    }
+    Some(names)
+}
+
+fn collect_svelte_implicit_instance_params(
+    program: &oxc_ast::ast::Program<'_>,
+    outer_lexicals: &HashSet<String>,
+) -> Vec<String> {
+    let mut lexicals = outer_lexicals.clone();
+    let mut raw_names: Vec<String> = Vec::new();
+
+    for stmt in &program.body {
+        if let Some(prop_names) = svelte_uninit_export_let_prop_names(stmt) {
+            raw_names.extend(prop_names);
+            continue;
+        }
+        match stmt {
+            Statement::ImportDeclaration(imp) => {
+                if let Some(specs) = &imp.specifiers {
+                    for sp in specs {
+                        lexicals.insert(sp.local().name.as_str().to_string());
+                    }
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                Declaration::VariableDeclaration(vd) => {
+                    for d in &vd.declarations {
+                        collect_binding_pattern_names(&d.id, &mut lexicals);
+                    }
+                }
+                Declaration::FunctionDeclaration(f) => {
+                    if let Some(id) = &f.id {
+                        lexicals.insert(id.name.as_str().to_string());
+                    }
+                }
+                Declaration::ClassDeclaration(c) => {
+                    if let Some(id) = &c.id {
+                        lexicals.insert(id.name.as_str().to_string());
+                    }
+                }
+                _ => {}
+            },
+            Statement::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    collect_binding_pattern_names(&d.id, &mut lexicals);
+                }
+            }
+            Statement::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    lexicals.insert(id.name.as_str().to_string());
+                }
+            }
+            Statement::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    lexicals.insert(id.name.as_str().to_string());
+                }
+            }
+            Statement::LabeledStatement(ls) if ls.label.name.as_str() == "$" => {
+                if let Statement::ExpressionStatement(es) = &ls.body
+                    && let Expression::AssignmentExpression(assign) =
+                        unwrap_ts_and_parens_ws(&es.expression)
+                {
+                    collect_assignment_target_ident_names(&assign.left, &mut raw_names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut params = Vec::new();
+    for name in raw_names {
+        if !lexicals.contains(&name)
+            && is_safe_vue_template_param_ident(&name)
+            && seen.insert(name.clone())
+        {
+            params.push(name);
+        }
+    }
+    params
+}
+
+/// Models Svelte implicit reactive assignment declarations (`$: parent = value;`) and
+/// uninitialized Svelte 4 props (`export let parent;`) for standalone script auditing by
+/// wrapping non-module-header statements in an arrow parameter scope so bindings remain
+/// component-local while still undergoing DOM-global taint confinement.
+fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> String {
+    let allocator = Allocator::default();
+    let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) else {
+        return src.to_string();
+    };
+    let params = collect_svelte_implicit_instance_params(&parsed.program, &HashSet::new());
+    if params.is_empty() {
+        return src.to_string();
+    }
+    let mut top_level: Vec<&str> = Vec::new();
+    let mut body: Vec<&str> = Vec::new();
+    for stmt in &parsed.program.body {
+        if svelte_uninit_export_let_prop_names(stmt).is_some() {
+            continue;
+        }
+        let s = stmt.span();
+        let text = src[s.start as usize..s.end as usize].trim();
+        let keep_top = matches!(
+            stmt,
+            Statement::ImportDeclaration(_)
+                | Statement::TSImportEqualsDeclaration(_)
+                | Statement::ExportDeclaration(_)
+                | Statement::ExportNamedDeclaration(_)
+                | Statement::ExportFromDeclaration(_)
+                | Statement::ExportAllDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+        ) || (stmt.is_declaration() && text.starts_with("declare "));
+        if keep_top {
+            top_level.push(text);
+        } else {
+            body.push(text);
+        }
+    }
+    let mut out = String::new();
+    for s in top_level {
+        out.push_str(s);
+        out.push('\n');
+    }
+    out.push_str("((");
+    out.push_str(&params.join(", "));
+    out.push_str(") => {\n");
+    for s in body {
+        out.push_str(s);
+        out.push_str("\n;\n");
+    }
+    out.push_str("})(undefined);\n");
+    out
+}
+
 fn build_merged_sfc_scope(
     module_scripts: &[(String, &'static str)],
     setup_scripts: &[(String, &'static str)],
     template_blocks: &[(String, &'static str)],
-    is_vue: bool,
+    kind: &str,
 ) -> Result<Option<(String, &'static str)>, ()> {
+    let is_vue = kind == "vue";
+    let is_svelte = kind == "svelte";
     let total_scripts = module_scripts.len() + setup_scripts.len();
     // Need at least two scope-sharing blocks (scripts and/or template blocks) to warrant merging.
     if (total_scripts == 0 && template_blocks.len() <= 1)
@@ -1133,6 +1355,7 @@ fn build_merged_sfc_scope(
             &mut hoisted_imports,
             &mut seen_imports,
             &mut module_body,
+            false,
         )?;
     }
     for (src, vname) in setup_scripts {
@@ -1145,8 +1368,37 @@ fn build_merged_sfc_scope(
             &mut hoisted_imports,
             &mut seen_imports,
             &mut setup_body,
+            is_svelte,
         )?;
     }
+
+    let svelte_instance_params = if is_svelte && !setup_scripts.is_empty() {
+        let mut module_lexicals = VueBindingCollector::default();
+        for (src, vname) in module_scripts {
+            let allocator = Allocator::default();
+            if let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) {
+                module_lexicals.scan_script_types_and_lexicals(&parsed.program);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut params = Vec::new();
+        for (src, vname) in setup_scripts {
+            let allocator = Allocator::default();
+            if let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) {
+                for p in collect_svelte_implicit_instance_params(
+                    &parsed.program,
+                    &module_lexicals.lexical_bindings,
+                ) {
+                    if seen.insert(p.clone()) {
+                        params.push(p);
+                    }
+                }
+            }
+        }
+        params
+    } else {
+        Vec::new()
+    };
 
     let vue_template_params = if is_vue && !template_blocks.is_empty() {
         let mut collector = VueBindingCollector::default();
@@ -1183,7 +1435,13 @@ fn build_merged_sfc_scope(
         merged.push_str("\n;\n");
     }
     if !setup_body.is_empty() || !template_blocks.is_empty() {
-        merged.push_str("void (async () => {\n");
+        if !svelte_instance_params.is_empty() {
+            merged.push_str("void (async (");
+            merged.push_str(&svelte_instance_params.join(", "));
+            merged.push_str(") => {\n");
+        } else {
+            merged.push_str("void (async () => {\n");
+        }
         for stmt in &setup_body {
             merged.push_str(stmt);
             merged.push_str("\n;\n");
