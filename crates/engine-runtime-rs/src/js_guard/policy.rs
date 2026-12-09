@@ -6525,7 +6525,7 @@ impl<'a> PolicyCtx<'a> {
                 return true;
             }
             if let Some(key) = static_property_key_name(&p.key, self.source) {
-                if matches!(key.as_str(), "stacks" | "showDiff") {
+                if matches!(key.as_str(), "stacks" | "showDiff" | "__proto__") {
                     return true;
                 }
                 if key == "stack" {
@@ -6709,6 +6709,20 @@ impl<'a> PolicyCtx<'a> {
                                 && (self.expr_is_error_instance_or_local(target)
                                     || self.expr_is_test_context(target)))
                     })
+            {
+                return true;
+            }
+
+            // `Promise.reject(opaque)` in a candidate fails the test with the rejected value
+            // identically to `throw opaque`, so reject opaque/deserialized rejection payloads.
+            if self.is_candidate
+                && method == "reject"
+                && matches!(obj, Expression::Identifier(id) if id.name.as_str() == "Promise")
+                && call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|e| self.expr_is_opaque_deserialized_object(e, 0))
             {
                 return true;
             }
@@ -7131,6 +7145,12 @@ impl<'a> PolicyCtx<'a> {
                             prop == "fromEntries"
                                 || (prop == "assign"
                                     && !self.object_assign_sources_are_strictly_safe_literals(call))
+                                || (prop == "create"
+                                    && call.arguments.iter().any(|arg| {
+                                        arg.as_expression().is_some_and(|e| {
+                                            self.expr_is_opaque_deserialized_object(e, depth + 1)
+                                        })
+                                    }))
                         }
                         _ => false,
                     }
@@ -7142,7 +7162,10 @@ impl<'a> PolicyCtx<'a> {
                 oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                     self.expr_is_opaque_deserialized_object(&sp.argument, depth + 1)
                 }
-                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_) => false,
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) => {
+                    static_property_key_name(&prop.key, self.source)
+                        .is_some_and(|k| k == "__proto__")
+                }
             }),
             Expression::ConditionalExpression(c) => {
                 self.expr_is_opaque_deserialized_object(&c.consequent, depth + 1)

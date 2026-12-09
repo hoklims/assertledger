@@ -1820,6 +1820,38 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.on_dot();
         return i + 1;
     }
+    // Private identifiers (`#in`, `#break`, `#\u0069n`): always a single identifier token
+    // (never a keyword like `in`/`return`/`break`), so `this.#in / 2` and `this?.#break / 2`
+    // preserve value state and tokenize `/` as division rather than a regex literal.
+    if ch == '#' {
+        let after_hash = i + 1;
+        let next_ident_end = consume_js_unicode_escape(src, after_hash).or_else(|| {
+            src[after_hash..]
+                .chars()
+                .next()
+                .filter(|c| is_js_ident_continue(*c))
+                .map(|c| after_hash + c.len_utf8())
+        });
+        if let Some(mut end) = next_ident_end {
+            while end < src.len() {
+                if let Some(esc_end) = consume_js_unicode_escape(src, end) {
+                    end = esc_end;
+                    continue;
+                }
+                if let Some(next_ch) = src[end..].chars().next()
+                    && is_js_ident_continue(next_ch)
+                {
+                    end += next_ch.len_utf8();
+                    continue;
+                }
+                break;
+            }
+            state.on_value();
+            return end;
+        }
+        state.on_punct();
+        return after_hash;
+    }
     if is_js_ident_continue(ch) || consume_js_unicode_escape(src, i).is_some() {
         let mut end = if let Some(esc_end) = consume_js_unicode_escape(src, i) {
             esc_end
