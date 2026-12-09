@@ -631,21 +631,106 @@ fn find_html_end_tag(lower: &str, from: usize, close_kw: &str) -> Result<(usize,
 }
 
 fn script_type_is_non_executable_data(lower_attrs: &str) -> bool {
-    if lower_attrs.contains('{') {
-        return false;
+    let bytes = lower_attrs.as_bytes();
+    let mut i = 0usize;
+    let mut found_static_data_type = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Standalone `{...spread}` or `{type}` shorthand could supply/override `type` dynamically.
+        if bytes[i] == b'{' {
+            return false;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let attr_name = &lower_attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            if attr_name == "type" || attr_name == ":type" || attr_name.starts_with("v-bind") {
+                return false;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+
+        let mut is_dynamic = false;
+        let val: &str;
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let vstart = i;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return false;
+            }
+            val = &lower_attrs[vstart..i];
+            i += 1;
+        } else if bytes[i] == b'{' {
+            let Ok(end) = find_matching_brace(lower_attrs, i + 1, false) else {
+                return false;
+            };
+            is_dynamic = true;
+            val = &lower_attrs[i..=end];
+            i = end + 1;
+        } else if bytes[i] == b'`' {
+            let Ok(Some(end)) = skip_js_delimited_token(lower_attrs, i, false, false, 0) else {
+                return false;
+            };
+            is_dynamic = true;
+            val = &lower_attrs[i..end];
+            i = end;
+        } else {
+            let vstart = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            val = &lower_attrs[vstart..i];
+        }
+
+        if attr_name == ":type" || attr_name == "v-bind:type" || attr_name == "v-bind" {
+            return false;
+        }
+        if attr_name == "type" {
+            if is_dynamic || val.contains('{') {
+                return false;
+            }
+            let mime = val.split(';').next().unwrap_or("").trim();
+            if !matches!(
+                mime,
+                "application/ld+json"
+                    | "application/json"
+                    | "text/plain"
+                    | "importmap"
+                    | "speculationrules"
+            ) {
+                return false;
+            }
+            found_static_data_type = true;
+        }
     }
-    let Some(raw_type) = html_attr_value(lower_attrs, "type") else {
-        return false;
-    };
-    let mime = raw_type.split(';').next().unwrap_or("").trim();
-    matches!(
-        mime,
-        "application/ld+json"
-            | "application/json"
-            | "text/plain"
-            | "importmap"
-            | "speculationrules"
-    )
+
+    found_static_data_type
 }
 
 fn html_attr_value<'a>(lower_attrs: &'a str, name: &str) -> Option<&'a str> {
