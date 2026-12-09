@@ -880,6 +880,7 @@ struct PolicyCtx<'a> {
     trusted_lifecycle_symbols: HashSet<SymbolId>,
     trusted_failure_hook_symbols: HashSet<SymbolId>,
     trusted_test_registrar_symbols: HashSet<SymbolId>,
+    runner_symbols: HashMap<SymbolId, TestRegistrarKind>,
     trusted_suite_registrar_symbols: HashSet<SymbolId>,
     test_context_symbols: HashSet<SymbolId>,
     test_context_container_symbols: HashSet<SymbolId>,
@@ -926,6 +927,7 @@ impl<'a> PolicyCtx<'a> {
             trusted_lifecycle_symbols: HashSet::new(),
             trusted_failure_hook_symbols: HashSet::new(),
             trusted_test_registrar_symbols: HashSet::new(),
+            runner_symbols: HashMap::new(),
             trusted_suite_registrar_symbols: HashSet::new(),
             test_context_symbols: HashSet::new(),
             test_context_container_symbols: HashSet::new(),
@@ -1967,6 +1969,7 @@ impl<'a> PolicyCtx<'a> {
                 break;
             }
         }
+        self.runner_symbols = runner_symbols.clone();
 
         // 2. Collect Vitest `TestContext` callback parameters from `test`/`it`/lifecycle calls
         //    (inline arrow/function callbacks, local named functions, AND wrapper/factory calls
@@ -5451,18 +5454,9 @@ impl<'a> PolicyCtx<'a> {
                     if !is_arg {
                         return false;
                     }
-                    let is_test_call = match unwrap_parens(&call.callee) {
-                        Expression::Identifier(id) => {
-                            matches!(id.name.as_str(), "test" | "it")
-                        }
-                        Expression::StaticMemberExpression(m) => {
-                            matches!(
-                                m.property.name.as_str(),
-                                "test" | "it" | "only" | "skip" | "concurrent" | "sequential"
-                            )
-                        }
-                        _ => false,
-                    };
+                    let is_test_call = self
+                        .callee_test_registrar_kind(&call.callee, &self.runner_symbols)
+                        .is_some();
                     return is_test_call && self.call_is_unescaped_statement(parent_id);
                 }
                 _ => return false,

@@ -1332,22 +1332,41 @@ fn rewrite_svelte_instance_script_standalone(src: &str, vname: &'static str) -> 
         if svelte_uninit_export_let_prop_names(stmt).is_some() {
             continue;
         }
-        let s = stmt.span();
-        let text = src[s.start as usize..s.end as usize].trim();
-        let keep_top = matches!(
-            stmt,
-            Statement::ImportDeclaration(_)
-                | Statement::TSImportEqualsDeclaration(_)
-                | Statement::ExportDeclaration(_)
-                | Statement::ExportNamedDeclaration(_)
-                | Statement::ExportFromDeclaration(_)
-                | Statement::ExportAllDeclaration(_)
-                | Statement::ExportDefaultDeclaration(_)
-        ) || (stmt.is_declaration() && text.starts_with("declare "));
-        if keep_top {
-            top_level.push(text);
-        } else {
-            body.push(text);
+        match stmt {
+            Statement::ImportDeclaration(_) | Statement::TSImportEqualsDeclaration(_) => {
+                let s = stmt.span();
+                top_level.push(src[s.start as usize..s.end as usize].trim());
+            }
+            Statement::ExportDeclaration(exp) => {
+                let s = exp.declaration.span();
+                let text = src[s.start as usize..s.end as usize].trim();
+                if exp.declaration.declare() {
+                    top_level.push(text);
+                } else {
+                    body.push(text);
+                }
+            }
+            Statement::ExportNamedDeclaration(_) => {
+                // Local `export { foo }` re-export lists reference instance bindings moved into
+                // the synthetic scope; omit them here just like `split_sfc_script_for_merge`.
+            }
+            Statement::ExportFromDeclaration(_) | Statement::ExportAllDeclaration(_) => {
+                let s = stmt.span();
+                top_level.push(src[s.start as usize..s.end as usize].trim());
+            }
+            Statement::ExportDefaultDeclaration(exp) => {
+                let s = exp.declaration.span();
+                body.push(src[s.start as usize..s.end as usize].trim());
+            }
+            other => {
+                let s = other.span();
+                let text = src[s.start as usize..s.end as usize].trim();
+                if other.is_declaration() && text.starts_with("declare ") {
+                    top_level.push(text);
+                } else {
+                    body.push(text);
+                }
+            }
         }
     }
     let mut out = String::new();
@@ -1639,15 +1658,39 @@ fn script_type_is_non_executable_data(lower_attrs: &str) -> bool {
             if is_dynamic || val.contains('{') {
                 return false;
             }
+            // Per WHATWG HTML5 §4.12.1.1 & MIME Sniffing Standard, a `<script>` with a static
+            // non-empty `type` only executes as JS when `type` is `"module"` or one of the 16
+            // JavaScript MIME types (plus TS/JSX/Babel compiler MIME types). Every other static
+            // type (`x-shader/x-fragment`, `application/geo+json`, `application/ld+json`,
+            // `importmap`, `speculationrules`, `text/plain`, etc.) is a non-executable data block.
             let mime = val.split(';').next().unwrap_or("").trim();
-            if !matches!(
-                mime,
-                "application/ld+json"
-                    | "application/json"
-                    | "text/plain"
-                    | "importmap"
-                    | "speculationrules"
-            ) {
+            if mime.is_empty()
+                || matches!(
+                    mime,
+                    "module"
+                        | "application/ecmascript"
+                        | "application/javascript"
+                        | "application/x-ecmascript"
+                        | "application/x-javascript"
+                        | "text/ecmascript"
+                        | "text/javascript"
+                        | "text/javascript1.0"
+                        | "text/javascript1.1"
+                        | "text/javascript1.2"
+                        | "text/javascript1.3"
+                        | "text/javascript1.4"
+                        | "text/javascript1.5"
+                        | "text/jscript"
+                        | "text/livescript"
+                        | "text/x-ecmascript"
+                        | "text/x-javascript"
+                        | "text/typescript"
+                        | "application/typescript"
+                        | "text/jsx"
+                        | "text/tsx"
+                        | "text/babel"
+                )
+            {
                 return false;
             }
             found_static_data_type = true;
@@ -2464,6 +2507,11 @@ struct JsScanState {
     /// so an optional label identifier (`break outer\n /re/`) ends the statement and leaves
     /// `prev_was_value = false` for a following regex literal.
     expect_jump_label: bool,
+    /// True while scanning a TypeScript `as <Type>` or `satisfies <Type>` type expression,
+    /// so `as const / 2` and closing `>` of `as Box<number> / 2` preserve value-token state.
+    in_ts_type_assertion: bool,
+    /// Angle-bracket nesting depth inside a TypeScript `as` / `satisfies` type expression.
+    ts_type_angle_depth: usize,
     /// Paren depth at which a `function` or `class` keyword appeared in expression position,
     /// so its body `{ ... }` yields a value upon closing `}`.
     pending_expr_brace_paren_depth: Option<usize>,
@@ -2505,6 +2553,9 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        if self.ts_type_angle_depth == 0 {
+            self.in_ts_type_assertion = false;
+        }
     }
 
     fn on_punct(&mut self) {
@@ -2515,6 +2566,9 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        if self.ts_type_angle_depth == 0 {
+            self.in_ts_type_assertion = false;
+        }
     }
 
     fn on_dot(&mut self) {
@@ -2535,6 +2589,9 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        if self.ts_type_angle_depth == 0 {
+            self.in_ts_type_assertion = false;
+        }
     }
 
     fn on_semicolon(&mut self) {
@@ -2545,6 +2602,8 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.in_ts_type_assertion = false;
+        self.ts_type_angle_depth = 0;
         if let Some(ParenKind::ForHeader { saw_semicolon }) = self.paren_stack.last_mut() {
             *saw_semicolon = true;
         }
@@ -2652,8 +2711,54 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.on_arrow();
         return i + 2;
     }
+    if ch == '<' && (state.in_ts_type_assertion || state.ts_type_angle_depth > 0) {
+        state.ts_type_angle_depth += 1;
+        state.prev_was_value = false;
+        state.expect_control_paren = None;
+        state.last_was_arrow = false;
+        state.last_was_stmt_end = false;
+        state.last_was_async_expr = false;
+        state.last_was_dot = false;
+        state.expect_jump_label = false;
+        return i + 1;
+    }
+    if ch == '>' && state.ts_type_angle_depth > 0 {
+        state.ts_type_angle_depth -= 1;
+        state.prev_was_value = state.ts_type_angle_depth == 0;
+        state.expect_control_paren = None;
+        state.last_was_arrow = false;
+        state.last_was_stmt_end = false;
+        state.last_was_async_expr = false;
+        state.last_was_dot = false;
+        state.expect_jump_label = false;
+        return i + 1;
+    }
+    if (ch == '|' || ch == '&') && (state.in_ts_type_assertion || state.ts_type_angle_depth > 0) {
+        if src[i..].starts_with("||") || src[i..].starts_with("&&") {
+            state.in_ts_type_assertion = false;
+            state.ts_type_angle_depth = 0;
+            state.on_punct();
+            return i + 2;
+        }
+        state.prev_was_value = false;
+        state.expect_control_paren = None;
+        state.last_was_arrow = false;
+        state.last_was_stmt_end = false;
+        state.last_was_async_expr = false;
+        state.last_was_dot = false;
+        state.expect_jump_label = false;
+        return i + 1;
+    }
+    if ch == '?' && src[i..].starts_with("??") {
+        state.in_ts_type_assertion = false;
+        state.ts_type_angle_depth = 0;
+        state.on_punct();
+        return i + 2;
+    }
     if ch == ']' {
+        let keep_ts_type = state.in_ts_type_assertion;
         state.on_value();
+        state.in_ts_type_assertion = keep_ts_type;
         return i + 1;
     }
     if ch == '!' {
@@ -2804,6 +2909,21 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         let was_async_expr = std::mem::take(&mut state.last_was_async_expr);
         let was_jump_label = std::mem::take(&mut state.expect_jump_label);
         state.last_was_arrow = false;
+        if !preceded_by_dot
+            && state.prev_was_value
+            && matches!(word, "as" | "satisfies")
+            && state.ts_type_angle_depth == 0
+        {
+            state.prev_was_value = false;
+            state.expect_control_paren = None;
+            state.last_was_stmt_end = false;
+            state.in_ts_type_assertion = true;
+            return end;
+        }
+        if !preceded_by_dot && state.in_ts_type_assertion && word == "const" {
+            state.on_value();
+            return end;
+        }
         if !preceded_by_dot && matches!(word, "break" | "continue") {
             state.prev_was_value = false;
             state.expect_control_paren = None;
