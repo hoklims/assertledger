@@ -80,6 +80,7 @@ fn extract_sfc_executable_blocks(
     };
     let mut pos = 0usize;
     let mut vue_template_depth = 0usize;
+    let mut svelte_open_tags: Vec<String> = Vec::new();
     let mut markup = String::with_capacity(rest.len());
 
     while pos < bytes.len() {
@@ -141,6 +142,15 @@ fn extract_sfc_executable_blocks(
                     .unwrap_or("");
                 if close_name.eq_ignore_ascii_case("template") {
                     vue_template_depth = vue_template_depth.saturating_sub(1);
+                }
+            } else if kind == "svelte" {
+                let close_name = rest[pos + 2..tag_end]
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if let Some(idx) = svelte_open_tags.iter().rposition(|t| t == &close_name) {
+                    svelte_open_tags.truncate(idx);
                 }
             }
             markup.push_str(&rest[pos..=tag_end]);
@@ -309,6 +319,9 @@ fn extract_sfc_executable_blocks(
                         continue;
                     }
                 }
+                if kind == "svelte" && !self_closing {
+                    svelte_open_tags.push(tag_name.to_ascii_lowercase());
+                }
                 markup.push_str(&rest[pos..=tag_end]);
                 pos = tag_end + 1;
                 continue;
@@ -347,9 +360,14 @@ fn extract_sfc_executable_blocks(
             let body_start = tag_end + 1;
             let close_kw = if is_script { "</script" } else { "</style" };
             let (body_end, close_gt) = find_html_end_tag(&lower, body_start, close_kw)?;
-            // Vue and Svelte compile every top-level `<script>` block as an ES module regardless
-            // of HTML `type="..."`; only Astro treats JSON/text MIME types as browser data blocks.
-            if is_script && (kind != "astro" || !script_type_is_non_executable_data(open_attrs)) {
+            // Vue compiles every top-level `<script>` block as an ES module regardless of HTML
+            // `type="..."`. Svelte compiles root-level `<script>` blocks as component modules,
+            // whereas nested `<script>` elements (e.g. `<svelte:head><script type="application/ld+json">`)
+            // and Astro `<script>` elements follow browser data-MIME classification.
+            let is_svelte_nested = kind == "svelte" && !svelte_open_tags.is_empty();
+            let is_non_exec_data_script = (kind == "astro" || is_svelte_nested)
+                && script_type_is_non_executable_data(open_attrs);
+            if is_script && !is_non_exec_data_script {
                 let virtual_name = if open_attrs.contains("tsx") {
                     "sfc.tsx"
                 } else if open_attrs.contains("jsx") {
@@ -369,7 +387,7 @@ fn extract_sfc_executable_blocks(
                             module_scripts.push((script_body, virtual_name));
                         }
                     }
-                    "svelte" => {
+                    "svelte" if !is_svelte_nested => {
                         let is_module = html_attrs_has_name(open_attrs, "module")
                             || html_attr_value(open_attrs, "context")
                                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("module"));

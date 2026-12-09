@@ -1928,6 +1928,46 @@ impl<'a> PolicyCtx<'a> {
                             }
                         }
                     }
+                    AstKind::CallExpression(call) => {
+                        // Propagate `test_context_symbols` into local helper parameters
+                        // (e.g. `afterEach(ctx => walk(ctx))`) so helper-parameter laundering
+                        // cannot evade `ctx.expect` / `ctx.task` / `Object.entries(ctx)` checks.
+                        if let Expression::Identifier(callee_id) =
+                            unwrap_ts_and_parens(&call.callee)
+                            && let Some(callee_sym) = self.ref_symbol(callee_id)
+                        {
+                            let decl_node = self.scoping.symbol_declaration(callee_sym);
+                            let params_opt: Option<&[FormalParameter<'_>]> =
+                                match self.nodes.kind(decl_node) {
+                                    AstKind::Function(f) => Some(&f.params.items),
+                                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().and_then(
+                                        |init| match unwrap_ts_and_parens(init) {
+                                            Expression::ArrowFunctionExpression(a) => {
+                                                Some(a.params.items.as_slice())
+                                            }
+                                            Expression::FunctionExpression(f) => {
+                                                Some(f.params.items.as_slice())
+                                            }
+                                            _ => None,
+                                        },
+                                    ),
+                                    _ => None,
+                                };
+                            if let Some(params) = params_opt {
+                                for (idx, arg) in call.arguments.iter().enumerate() {
+                                    let Some(arg_expr) = arg.as_expression() else {
+                                        continue;
+                                    };
+                                    if self.expr_is_test_context(arg_expr)
+                                        && let Some(param) = params.get(idx)
+                                    {
+                                        changed |=
+                                            self.propagate_test_context_pattern(&param.pattern);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2595,20 +2635,32 @@ impl<'a> PolicyCtx<'a> {
                         depth + 1,
                     );
                 }
-                // Propagate context tracking into any callback passed into a wrapper call
-                // (e.g. `test('x', wrap(ctx => id(ctx.expect).extend(...)))`), AND resolve
-                // returned callbacks from local wrapper/factory functions.
-                for warg in &wrapper_call.arguments {
-                    if let Some(we) = warg.as_expression()
-                        && !Self::is_obviously_non_callback_arg(we)
-                    {
-                        let _ = self.register_callback_expr_for_context(
+                // Propagate context tracking into callback-bearing arguments passed into a
+                // wrapper call (e.g. `test('x', wrap(ctx => id(ctx.expect).extend(...)))`), while
+                // excluding ordinary configuration/data arguments (e.g. `const options = {};
+                // wrap(options, () => ...)`), AND resolve returned callbacks from local wrappers.
+                let forwarded_indices = self.wrapper_forwarded_param_indices(&wrapper_call.callee);
+                for (arg_idx, warg) in wrapper_call.arguments.iter().enumerate() {
+                    let Some(we) = warg.as_expression() else {
+                        continue;
+                    };
+                    if Self::is_obviously_non_callback_arg(we) {
+                        continue;
+                    }
+                    let is_forwarded = forwarded_indices
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&arg_idx));
+                    if is_forwarded || self.expr_is_wrapper_callback_arg(we) {
+                        let resolved = self.register_callback_expr_for_context(
                             we,
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
                             depth + 1,
                         );
+                        if is_forwarded && !resolved {
+                            return false;
+                        }
                     }
                 }
                 match unwrap_ts_and_parens(&wrapper_call.callee) {
@@ -2644,6 +2696,157 @@ impl<'a> PolicyCtx<'a> {
                 }
             }
             _ => false,
+        }
+    }
+
+    fn expr_is_wrapper_callback_arg(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
+            Expression::Identifier(_) | Expression::CallExpression(_) => {
+                self.expr_resolves_to_callable(expr)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_wrapper_callback_arg(&c.consequent)
+                    || self.expr_is_wrapper_callback_arg(&c.alternate)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_is_wrapper_callback_arg(&l.left)
+                    || self.expr_is_wrapper_callback_arg(&l.right)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_is_wrapper_callback_arg(last)),
+            _ => false,
+        }
+    }
+
+    fn wrapper_forwarded_param_indices(&self, callee: &Expression<'_>) -> Option<HashSet<usize>> {
+        let mut indices = HashSet::new();
+        let collect_from_arrow = |arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
+                                  out: &mut HashSet<usize>| {
+            let mut param_map: HashMap<SymbolId, usize> = HashMap::new();
+            for (idx, p) in arrow.params.items.iter().enumerate() {
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    && let Some(sym) = id.symbol_id.get()
+                {
+                    param_map.insert(sym, idx);
+                }
+            }
+            if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                self.collect_returned_param_indices_in_body(body, &param_map, out);
+            } else if let Some(expr) = arrow.body.as_expression()
+                && let Expression::Identifier(id) = unwrap_ts_and_parens(expr)
+                && let Some(sym) = self.ref_symbol(id)
+                && let Some(&idx) = param_map.get(&sym)
+            {
+                out.insert(idx);
+            }
+        };
+        let collect_from_fn = |func: &oxc_ast::ast::Function<'_>, out: &mut HashSet<usize>| {
+            let Some(body) = &func.body else {
+                return;
+            };
+            let mut param_map: HashMap<SymbolId, usize> = HashMap::new();
+            for (idx, p) in func.params.items.iter().enumerate() {
+                if let BindingPattern::BindingIdentifier(id) = &p.pattern
+                    && let Some(sym) = id.symbol_id.get()
+                {
+                    param_map.insert(sym, idx);
+                }
+            }
+            self.collect_returned_param_indices_in_body(body, &param_map, out);
+        };
+        match unwrap_ts_and_parens(callee) {
+            Expression::ArrowFunctionExpression(arrow) => collect_from_arrow(arrow, &mut indices),
+            Expression::FunctionExpression(func) => collect_from_fn(func, &mut indices),
+            Expression::Identifier(id) => {
+                let sym = self.ref_symbol(id)?;
+                let decl = self.scoping.symbol_declaration(sym);
+                match self.nodes.kind(decl) {
+                    AstKind::Function(f) => collect_from_fn(f, &mut indices),
+                    AstKind::VariableDeclarator(vd) => {
+                        let init = vd.init.as_ref()?;
+                        match unwrap_ts_and_parens(init) {
+                            Expression::ArrowFunctionExpression(a) => {
+                                collect_from_arrow(a, &mut indices)
+                            }
+                            Expression::FunctionExpression(f) => collect_from_fn(f, &mut indices),
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+        Some(indices)
+    }
+
+    fn collect_returned_param_indices_in_body(
+        &self,
+        body: &oxc_ast::ast::FunctionBody<'_>,
+        param_map: &HashMap<SymbolId, usize>,
+        out: &mut HashSet<usize>,
+    ) {
+        for stmt in &body.statements {
+            self.collect_returned_param_indices_in_stmt(stmt, param_map, out);
+        }
+    }
+
+    fn collect_returned_param_indices_in_stmt(
+        &self,
+        stmt: &Statement<'_>,
+        param_map: &HashMap<SymbolId, usize>,
+        out: &mut HashSet<usize>,
+    ) {
+        match stmt {
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument
+                    && let Expression::Identifier(id) = unwrap_ts_and_parens(arg)
+                    && let Some(sym) = self.ref_symbol(id)
+                    && let Some(&idx) = param_map.get(&sym)
+                {
+                    out.insert(idx);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.collect_returned_param_indices_in_stmt(s, param_map, out);
+                }
+            }
+            Statement::IfStatement(ifs) => {
+                self.collect_returned_param_indices_in_stmt(&ifs.consequent, param_map, out);
+                if let Some(alt) = &ifs.alternate {
+                    self.collect_returned_param_indices_in_stmt(alt, param_map, out);
+                }
+            }
+            Statement::TryStatement(ts) => {
+                for s in &ts.block.body {
+                    self.collect_returned_param_indices_in_stmt(s, param_map, out);
+                }
+                if let Some(h) = &ts.handler {
+                    for s in &h.body.body {
+                        self.collect_returned_param_indices_in_stmt(s, param_map, out);
+                    }
+                }
+                if let Some(f) = &ts.finalizer {
+                    for s in &f.body {
+                        self.collect_returned_param_indices_in_stmt(s, param_map, out);
+                    }
+                }
+            }
+            Statement::SwitchStatement(sw) => {
+                for c in &sw.cases {
+                    for s in &c.consequent {
+                        self.collect_returned_param_indices_in_stmt(s, param_map, out);
+                    }
+                }
+            }
+            Statement::LabeledStatement(ls) => {
+                self.collect_returned_param_indices_in_stmt(&ls.body, param_map, out);
+            }
+            _ => {}
         }
     }
 
@@ -4866,6 +5069,7 @@ impl<'a> PolicyCtx<'a> {
                         }
                         if self.uses_asymmetric_protected_ctor
                             && matches!(key.as_str(), "sample" | "task" | "expected")
+                            && self.destructure_source_may_leak_asymmetric_ctor(node_id)
                         {
                             self.rejected = true;
                             return;
@@ -4881,6 +5085,7 @@ impl<'a> PolicyCtx<'a> {
                     }
                     if self.uses_asymmetric_protected_ctor
                         && matches!(ap.binding.name.as_str(), "sample" | "task" | "expected")
+                        && self.assign_destructure_source_may_leak_asymmetric_ctor(node_id)
                     {
                         self.rejected = true;
                         return;
@@ -4919,6 +5124,7 @@ impl<'a> PolicyCtx<'a> {
                         }
                         if self.uses_asymmetric_protected_ctor
                             && matches!(key.as_str(), "sample" | "task" | "expected")
+                            && self.assign_destructure_source_may_leak_asymmetric_ctor(node_id)
                         {
                             self.rejected = true;
                             return;
@@ -4952,7 +5158,9 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::IdentifierReference(id) => {
-                    if self.uses_asymmetric_protected_ctor && id.name.as_str() == "onTestFailed" {
+                    if self.uses_asymmetric_protected_ctor
+                        && matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -5788,6 +5996,32 @@ impl<'a> PolicyCtx<'a> {
     fn call_is_forbidden(&self, call_node_id: NodeId, call: &CallExpression<'_>) -> bool {
         let callee = unwrap_ts_and_parens(&call.callee);
 
+        // 0. When `expect.any(Function)` / `expect.any(Object)` is used in the file, reject
+        //    passing a Vitest `TestContext` as an argument to ANY call (blocking `afterEach(ctx => walk(ctx))`
+        //    / `Object.entries(ctx)` / indirect helper laundering) and reject parameterized
+        //    `afterEach` / `afterAll` hooks (which expose `ctx.task.result.errors` on retries).
+        if self.uses_asymmetric_protected_ctor {
+            if call.arguments.iter().any(|arg| {
+                arg.as_expression()
+                    .is_some_and(|e| self.expr_is_test_context(e))
+            }) {
+                return true;
+            }
+            let is_after_hook = match callee {
+                Expression::Identifier(id) => matches!(id.name.as_str(), "afterEach" | "afterAll"),
+                Expression::StaticMemberExpression(m) => {
+                    matches!(m.property.name.as_str(), "afterEach" | "afterAll")
+                }
+                _ => false,
+            };
+            if is_after_hook
+                && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
+                && !self.after_hook_callback_is_zero_param(cb)
+            {
+                return true;
+            }
+        }
+
         // 1. Direct `eval(...)` or `Function(...)`
         if let Expression::Identifier(id) = callee {
             let name = id.name.as_str();
@@ -6345,6 +6579,120 @@ impl<'a> PolicyCtx<'a> {
                 .expressions
                 .last()
                 .is_some_and(|last| self.expr_is_opaque_deserialized_object(last, depth + 1)),
+            _ => false,
+        }
+    }
+
+    fn after_hook_callback_is_zero_param(&self, cb: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(cb) {
+            Expression::ArrowFunctionExpression(arrow) => {
+                arrow.params.items.is_empty() && arrow.params.rest.is_none()
+            }
+            Expression::FunctionExpression(func) => {
+                func.params.items.is_empty()
+                    && func.params.rest.is_none()
+                    && !self.span_mentions_arguments_ident(func.span)
+            }
+            _ => false,
+        }
+    }
+
+    fn span_mentions_arguments_ident(&self, span: oxc_span::Span) -> bool {
+        for node in self.nodes.iter() {
+            let ns = node.span();
+            if ns.start < span.start || ns.end > span.end {
+                continue;
+            }
+            if let AstKind::IdentifierReference(id) = node.kind()
+                && id.name.as_str() == "arguments"
+                && self.ref_symbol(id).is_none()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn destructure_source_may_leak_asymmetric_ctor(&self, bp_node_id: NodeId) -> bool {
+        let mut cur = bp_node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return true;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ObjectPattern(_)
+                | AstKind::AssignmentPattern(_)
+                | AstKind::BindingRestElement(_) => {
+                    cur = p;
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    let Some(init) = &vd.init else {
+                        return true;
+                    };
+                    return !self.expr_is_plain_safe_data_object(init, 0);
+                }
+                _ => return true,
+            }
+        }
+        true
+    }
+
+    fn assign_destructure_source_may_leak_asymmetric_ctor(&self, ap_node_id: NodeId) -> bool {
+        let mut cur = ap_node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return true;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ObjectAssignmentTarget(_)
+                | AstKind::ArrayAssignmentTarget(_)
+                | AstKind::AssignmentTargetWithDefault(_)
+                | AstKind::AssignmentTargetRest(_) => {
+                    cur = p;
+                }
+                AstKind::AssignmentExpression(assign) => {
+                    return !self.expr_is_plain_safe_data_object(&assign.right, 0);
+                }
+                _ => return true,
+            }
+        }
+        true
+    }
+
+    fn expr_is_plain_safe_data_object(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                    !op.computed && !self.value_may_be_real_expect(&op.value)
+                }
+            }),
+            Expression::Identifier(id) => {
+                let Some(sym) = self.ref_symbol(id) else {
+                    return false;
+                };
+                if self.error_local_symbols.contains(&sym)
+                    || self.test_context_symbols.contains(&sym)
+                    || self
+                        .scoping
+                        .get_resolved_references(sym)
+                        .any(|r| r.is_write())
+                {
+                    return false;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl) else {
+                    return false;
+                };
+                vd.init
+                    .as_ref()
+                    .is_some_and(|init| self.expr_is_plain_safe_data_object(init, depth + 1))
+            }
             _ => false,
         }
     }
