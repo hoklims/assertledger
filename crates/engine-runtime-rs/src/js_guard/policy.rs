@@ -2167,6 +2167,72 @@ impl<'a> PolicyCtx<'a> {
                             }
                         }
                     }
+                    AstKind::TaggedTemplateExpression(tt) => {
+                        // Propagate `test_context_symbols` across tagged-template substitutions
+                        // (e.g. `` stash`${ctx}` ``) into tag parameters (param 0 is the strings array,
+                        // substitutions start at param 1) or rest parameters.
+                        if let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&tt.tag)
+                            && tt
+                                .quasi
+                                .expressions
+                                .iter()
+                                .any(|e| self.expr_carries_test_context(e, 0))
+                            && let Some(root_sym) = self.expr_root_ident_symbol(&m.object)
+                        {
+                            changed |= self.test_context_container_symbols.insert(root_sym);
+                        }
+                        if let Expression::Identifier(tag_id) = unwrap_ts_and_parens(&tt.tag)
+                            && let Some(tag_sym) = self.ref_symbol(tag_id)
+                        {
+                            let decl_node = self.scoping.symbol_declaration(tag_sym);
+                            let fp_opt: Option<&oxc_ast::ast::FormalParameters<'_>> =
+                                match self.nodes.kind(decl_node) {
+                                    AstKind::Function(f) => Some(f.params.as_ref()),
+                                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().and_then(
+                                        |init| match unwrap_ts_and_parens(init) {
+                                            Expression::ArrowFunctionExpression(a) => {
+                                                Some(a.params.as_ref())
+                                            }
+                                            Expression::FunctionExpression(f) => {
+                                                Some(f.params.as_ref())
+                                            }
+                                            _ => None,
+                                        },
+                                    ),
+                                    _ => None,
+                                };
+                            if let Some(fp) = fp_opt {
+                                for (idx, sub) in tt.quasi.expressions.iter().enumerate() {
+                                    let param_idx = idx + 1;
+                                    if let Some(param) = fp.items.get(param_idx) {
+                                        if self.expr_is_test_context(sub) {
+                                            changed |=
+                                                self.propagate_test_context_pattern(&param.pattern);
+                                        } else if self.expr_carries_test_context(sub, 0) {
+                                            collect_binding_symbols(
+                                                &param.pattern,
+                                                &mut |sym, _| {
+                                                    changed |= self
+                                                        .test_context_container_symbols
+                                                        .insert(sym);
+                                                },
+                                            );
+                                        }
+                                    } else if let Some(rest) = &fp.rest
+                                        && self.expr_carries_test_context(sub, 0)
+                                    {
+                                        collect_binding_symbols(
+                                            &rest.rest.argument,
+                                            &mut |sym, _| {
+                                                changed |=
+                                                    self.test_context_container_symbols.insert(sym);
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3548,6 +3614,15 @@ impl<'a> PolicyCtx<'a> {
                     .as_expression()
                     .is_some_and(|e| self.expr_carries_test_context(e, depth + 1)),
             }),
+            Expression::NewExpression(ne) => ne.arguments.iter().any(|arg| {
+                arg.as_expression()
+                    .is_some_and(|e| self.expr_carries_test_context(e, depth + 1))
+            }),
+            Expression::TaggedTemplateExpression(tt) => tt
+                .quasi
+                .expressions
+                .iter()
+                .any(|e| self.expr_carries_test_context(e, depth + 1)),
             Expression::ConditionalExpression(c) => {
                 self.expr_carries_test_context(&c.consequent, depth + 1)
                     || self.expr_carries_test_context(&c.alternate, depth + 1)
@@ -5555,12 +5630,31 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    if self.uses_asymmetric_protected_ctor
+                        && tt
+                            .quasi
+                            .expressions
+                            .iter()
+                            .any(|e| self.expr_carries_test_context(e, 0))
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                 }
                 AstKind::NewExpression(ne) => {
                     if matches!(
                         unwrap_ts_and_parens(&ne.callee),
                         Expression::Identifier(id) if id.name.as_str() == "Function"
                     ) {
+                        self.rejected = true;
+                        return;
+                    }
+                    if self.uses_asymmetric_protected_ctor
+                        && ne.arguments.iter().any(|arg| {
+                            arg.as_expression()
+                                .is_some_and(|e| self.expr_carries_test_context(e, 0))
+                        })
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -5573,14 +5667,23 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::IdentifierReference(id) => {
-                    if self.uses_asymmetric_protected_ctor
-                        && (matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
+                    if self.uses_asymmetric_protected_ctor {
+                        if matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
                             || self
                                 .ref_symbol(id)
-                                .is_some_and(|s| self.trusted_failure_hook_symbols.contains(&s)))
-                    {
-                        self.rejected = true;
-                        return;
+                                .is_some_and(|s| self.trusted_failure_hook_symbols.contains(&s))
+                        {
+                            self.rejected = true;
+                            return;
+                        }
+                        if self.ref_symbol(id).is_some_and(|s| {
+                            self.test_context_symbols.contains(&s)
+                                || self.test_context_container_symbols.contains(&s)
+                        }) && !self.test_context_ref_is_confined(node_id)
+                        {
+                            self.rejected = true;
+                            return;
+                        }
                     }
                     if self.identifier_reference_is_forbidden(node_id, id) {
                         self.rejected = true;
@@ -7024,6 +7127,58 @@ impl<'a> PolicyCtx<'a> {
                 .is_some_and(|last| self.expr_is_opaque_deserialized_object(last, depth + 1)),
             _ => false,
         }
+    }
+
+    /// When `expect.any(Function)` / `expect.any(Object)` is active in the suite, a `TestContext`
+    /// identifier may ONLY appear as the receiver of a direct safe static member read (`ctx.expect`,
+    /// `ctx.skip`, `ctx.meta`, `ctx.signal`, custom fixture props) or the initializer of a non-rest
+    /// `ObjectPattern` destructuring (`const { expect: e } = ctx`). Every other use (`stash`${ctx}``,
+    /// `walk(ctx)`, `new Box(ctx)`, `holder.ctx = ctx`, `{ ctx }`, `[ctx]`, `throw ctx`, `return ctx`,
+    /// etc.) is fail-closed rejected so `TestContext` can never escape to hooks or helpers.
+    fn test_context_ref_is_confined(&self, ident_node_id: NodeId) -> bool {
+        let mut cur = ident_node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_) => {
+                    cur = p;
+                }
+                AstKind::StaticMemberExpression(m) => {
+                    if expr_span(&m.object) != self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    let prop = m.property.name.as_str();
+                    return !matches!(
+                        prop,
+                        "task"
+                            | "onTestFailed"
+                            | "onTestFinished"
+                            | "valueOf"
+                            | "toJSON"
+                            | "toString"
+                    );
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    return vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(cur).span())
+                        && matches!(
+                            &vd.id,
+                            BindingPattern::ObjectPattern(obj) if obj.rest.is_none()
+                        );
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn expr_is_failure_hook_ref(&self, expr: &Expression<'_>) -> bool {
