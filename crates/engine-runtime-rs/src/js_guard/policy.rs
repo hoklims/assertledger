@@ -95,6 +95,35 @@ enum TestRegistrarKind {
     EachTableOnly,
 }
 
+fn registrar_kind_rank(kind: TestRegistrarKind) -> u8 {
+    match kind {
+        TestRegistrarKind::EachTableOnly => 0,
+        TestRegistrarKind::ForContextParam1 => 1,
+        TestRegistrarKind::DirectContextParam0 => 2,
+    }
+}
+
+fn insert_runner_symbol(
+    map: &mut HashMap<SymbolId, TestRegistrarKind>,
+    sym: SymbolId,
+    kind: TestRegistrarKind,
+) -> bool {
+    match map.get_mut(&sym) {
+        Some(existing) => {
+            if registrar_kind_rank(kind) > registrar_kind_rank(*existing) {
+                *existing = kind;
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            map.insert(sym, kind);
+            true
+        }
+    }
+}
+
 fn is_vitest_test_registrar_name(name: &str) -> bool {
     matches!(
         name,
@@ -811,6 +840,7 @@ struct PolicyCtx<'a> {
     trusted_test_registrar_symbols: HashSet<SymbolId>,
     trusted_suite_registrar_symbols: HashSet<SymbolId>,
     test_context_symbols: HashSet<SymbolId>,
+    test_context_container_symbols: HashSet<SymbolId>,
     expect_alias_symbols: HashSet<SymbolId>,
     vi_symbols: HashSet<SymbolId>,
     trusted_require_call_nodes: HashSet<NodeId>,
@@ -856,6 +886,7 @@ impl<'a> PolicyCtx<'a> {
             trusted_test_registrar_symbols: HashSet::new(),
             trusted_suite_registrar_symbols: HashSet::new(),
             test_context_symbols: HashSet::new(),
+            test_context_container_symbols: HashSet::new(),
             expect_alias_symbols: HashSet::new(),
             vi_symbols: HashSet::new(),
             trusted_require_call_nodes: HashSet::new(),
@@ -1794,8 +1825,13 @@ impl<'a> PolicyCtx<'a> {
     fn collect_context_expect_symbols(&mut self) {
         // 1. Seed with trusted Vitest registrar imports and discover custom test runners created
         //    via `const myTest = test.extend(...)` / `it.extend(...)`, plus local aliases of
-        //    lifecycle / failure hooks (`const f = onTestFailed`, `const { onTestFailed: f } = v`).
-        let mut runner_symbols: HashSet<SymbolId> = self.trusted_test_registrar_symbols.clone();
+        //    parameterized builders (`const cases = test.each([...])`, `const rows = test.for([...])`)
+        //    and lifecycle / failure hooks (`const f = onTestFailed`, `const { onTestFailed: f } = v`).
+        let mut runner_symbols: HashMap<SymbolId, TestRegistrarKind> = self
+            .trusted_test_registrar_symbols
+            .iter()
+            .map(|&s| (s, TestRegistrarKind::DirectContextParam0))
+            .collect();
         loop {
             let mut changed = false;
             for node in self.nodes.iter() {
@@ -1808,18 +1844,24 @@ impl<'a> PolicyCtx<'a> {
                             && let Some(sym) = id.symbol_id.get()
                         {
                             let reg = self.callee_test_registrar_kind(init, &runner_symbols);
-                            if self.expr_is_test_runner_extension(init, &runner_symbols)
-                                || reg.is_some()
+                            if let Some((reg_kind, is_lc)) = reg {
+                                changed |= insert_runner_symbol(&mut runner_symbols, sym, reg_kind);
+                                if is_lc {
+                                    changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                }
+                            } else if let Some(ext_kind) =
+                                self.expr_test_runner_extension_kind(init, &runner_symbols)
                             {
-                                changed |= runner_symbols.insert(sym);
-                            }
-                            if reg.is_some_and(|(_, is_lc)| is_lc) {
-                                changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                changed |= insert_runner_symbol(&mut runner_symbols, sym, ext_kind);
                             }
                             if self.expr_is_failure_hook_ref(init) {
                                 changed |= self.trusted_failure_hook_symbols.insert(sym);
                                 changed |= self.trusted_lifecycle_symbols.insert(sym);
-                                changed |= runner_symbols.insert(sym);
+                                changed |= insert_runner_symbol(
+                                    &mut runner_symbols,
+                                    sym,
+                                    TestRegistrarKind::DirectContextParam0,
+                                );
                             }
                         } else if let BindingPattern::ObjectPattern(obj) = &vd.id
                             && let Expression::Identifier(ns_id) = unwrap_ts_and_parens(init)
@@ -1833,7 +1875,11 @@ impl<'a> PolicyCtx<'a> {
                                     && let Some(sym) = bid.symbol_id.get()
                                 {
                                     if is_vitest_test_registrar_name(&key) {
-                                        changed |= runner_symbols.insert(sym);
+                                        changed |= insert_runner_symbol(
+                                            &mut runner_symbols,
+                                            sym,
+                                            TestRegistrarKind::DirectContextParam0,
+                                        );
                                     }
                                     if self.profile.lifecycle_hook_names().contains(&key.as_str()) {
                                         changed |= self.trusted_lifecycle_symbols.insert(sym);
@@ -1851,18 +1897,24 @@ impl<'a> PolicyCtx<'a> {
                         {
                             let reg =
                                 self.callee_test_registrar_kind(&assign.right, &runner_symbols);
-                            if self.expr_is_test_runner_extension(&assign.right, &runner_symbols)
-                                || reg.is_some()
+                            if let Some((reg_kind, is_lc)) = reg {
+                                changed |= insert_runner_symbol(&mut runner_symbols, sym, reg_kind);
+                                if is_lc {
+                                    changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                }
+                            } else if let Some(ext_kind) =
+                                self.expr_test_runner_extension_kind(&assign.right, &runner_symbols)
                             {
-                                changed |= runner_symbols.insert(sym);
-                            }
-                            if reg.is_some_and(|(_, is_lc)| is_lc) {
-                                changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                changed |= insert_runner_symbol(&mut runner_symbols, sym, ext_kind);
                             }
                             if self.expr_is_failure_hook_ref(&assign.right) {
                                 changed |= self.trusted_failure_hook_symbols.insert(sym);
                                 changed |= self.trusted_lifecycle_symbols.insert(sym);
-                                changed |= runner_symbols.insert(sym);
+                                changed |= insert_runner_symbol(
+                                    &mut runner_symbols,
+                                    sym,
+                                    TestRegistrarKind::DirectContextParam0,
+                                );
                             }
                         }
                     }
@@ -1977,8 +2029,9 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
-        // 4. Fixed-point propagation across `const`/`let`/assignments for `test_context_symbols`
-        //    and `expect_alias_symbols` (e.g. `const c = ctx; const { expect: e } = c; const f = e;`).
+        // 4. Fixed-point propagation across `const`/`let`/assignments/member stores/containers
+        //    for `test_context_symbols`, `test_context_container_symbols`, and `expect_alias_symbols`
+        //    (e.g. `const c = ctx; holder.ctx = ctx; const { ctx: c2 } = holder;`).
         for _ in 0..8 {
             let mut changed = false;
             for node in self.nodes.iter() {
@@ -1989,6 +2042,19 @@ impl<'a> PolicyCtx<'a> {
                         };
                         if self.expr_is_test_context(init) {
                             changed |= self.propagate_test_context_pattern(&vd.id);
+                        } else if self.expr_carries_test_context(init, 0) {
+                            match &vd.id {
+                                BindingPattern::BindingIdentifier(id) => {
+                                    if let Some(sym) = id.symbol_id.get() {
+                                        changed |= self.test_context_container_symbols.insert(sym);
+                                    }
+                                }
+                                _ => {
+                                    collect_binding_symbols(&vd.id, &mut |sym, _| {
+                                        changed |= self.test_context_symbols.insert(sym);
+                                    });
+                                }
+                            }
                         } else if self.expr_is_expect_like(init) {
                             collect_binding_symbols(&vd.id, &mut |sym, _| {
                                 if self.expect_alias_symbols.insert(sym) {
@@ -1997,21 +2063,48 @@ impl<'a> PolicyCtx<'a> {
                             });
                         }
                     }
-                    AstKind::AssignmentExpression(assign) => {
-                        if let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) = &assign.left
-                            && let Some(sym) = self.ref_symbol(lhs_id)
-                        {
-                            if self.expr_is_test_context(&assign.right) {
-                                changed |= self.test_context_symbols.insert(sym);
-                            } else if self.expr_is_expect_like(&assign.right) {
-                                changed |= self.expect_alias_symbols.insert(sym);
+                    AstKind::AssignmentExpression(assign) => match &assign.left {
+                        AssignmentTarget::AssignmentTargetIdentifier(lhs_id) => {
+                            if let Some(sym) = self.ref_symbol(lhs_id) {
+                                if self.expr_is_test_context(&assign.right) {
+                                    changed |= self.test_context_symbols.insert(sym);
+                                } else if self.expr_carries_test_context(&assign.right, 0) {
+                                    changed |= self.test_context_container_symbols.insert(sym);
+                                } else if self.expr_is_expect_like(&assign.right) {
+                                    changed |= self.expect_alias_symbols.insert(sym);
+                                }
                             }
                         }
-                    }
+                        AssignmentTarget::StaticMemberExpression(m) => {
+                            if self.expr_carries_test_context(&assign.right, 0)
+                                && let Some(root_sym) = self.expr_root_ident_symbol(&m.object)
+                            {
+                                changed |= self.test_context_container_symbols.insert(root_sym);
+                            }
+                        }
+                        AssignmentTarget::ComputedMemberExpression(m) => {
+                            if self.expr_carries_test_context(&assign.right, 0)
+                                && let Some(root_sym) = self.expr_root_ident_symbol(&m.object)
+                            {
+                                changed |= self.test_context_container_symbols.insert(root_sym);
+                            }
+                        }
+                        _ => {}
+                    },
                     AstKind::CallExpression(call) => {
-                        // Propagate `test_context_symbols` into local helper parameters
-                        // (e.g. `afterEach(ctx => walk(ctx))`) so helper-parameter laundering
-                        // cannot evade `ctx.expect` / `ctx.task` / `Object.entries(ctx)` checks.
+                        // Propagate `test_context_symbols` into container mutator calls
+                        // (`arr.push(ctx)`, `map.set('k', ctx)`) and local helper parameters
+                        // (`afterEach(ctx => walk(ctx))`) so laundering cannot evade checks.
+                        if let Expression::StaticMemberExpression(m) =
+                            unwrap_ts_and_parens(&call.callee)
+                            && call.arguments.iter().any(|arg| {
+                                arg.as_expression()
+                                    .is_some_and(|e| self.expr_carries_test_context(e, 0))
+                            })
+                            && let Some(root_sym) = self.expr_root_ident_symbol(&m.object)
+                        {
+                            changed |= self.test_context_container_symbols.insert(root_sym);
+                        }
                         if let Expression::Identifier(callee_id) =
                             unwrap_ts_and_parens(&call.callee)
                             && let Some(callee_sym) = self.ref_symbol(callee_id)
@@ -2038,11 +2131,20 @@ impl<'a> PolicyCtx<'a> {
                                     let Some(arg_expr) = arg.as_expression() else {
                                         continue;
                                     };
-                                    if self.expr_is_test_context(arg_expr)
-                                        && let Some(param) = params.get(idx)
-                                    {
-                                        changed |=
-                                            self.propagate_test_context_pattern(&param.pattern);
+                                    if let Some(param) = params.get(idx) {
+                                        if self.expr_is_test_context(arg_expr) {
+                                            changed |=
+                                                self.propagate_test_context_pattern(&param.pattern);
+                                        } else if self.expr_carries_test_context(arg_expr, 0) {
+                                            collect_binding_symbols(
+                                                &param.pattern,
+                                                &mut |sym, _| {
+                                                    changed |= self
+                                                        .test_context_container_symbols
+                                                        .insert(sym);
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -2060,7 +2162,7 @@ impl<'a> PolicyCtx<'a> {
     fn callee_test_registrar_kind(
         &self,
         callee: &Expression<'_>,
-        runner_symbols: &HashSet<SymbolId>,
+        runner_symbols: &HashMap<SymbolId, TestRegistrarKind>,
     ) -> Option<(TestRegistrarKind, bool)> {
         let mut cur = unwrap_ts_and_parens(callee);
         let mut saw_each = false;
@@ -2072,11 +2174,16 @@ impl<'a> PolicyCtx<'a> {
             match cur {
                 Expression::Identifier(id) => {
                     let resolved = self.ref_symbol(id);
-                    let is_reg = match resolved {
-                        Some(sym) => runner_symbols.contains(&sym),
-                        None => is_vitest_test_registrar_name(id.name.as_str()),
+                    let base_kind = match resolved {
+                        Some(sym) => *runner_symbols.get(&sym)?,
+                        None => {
+                            if !is_vitest_test_registrar_name(id.name.as_str()) {
+                                return None;
+                            }
+                            TestRegistrarKind::DirectContextParam0
+                        }
                     };
-                    if !is_reg || saw_non_registration || curried_calls < required_curried_calls {
+                    if saw_non_registration || curried_calls < required_curried_calls {
                         return None;
                     }
                     let is_lifecycle = resolved
@@ -2090,7 +2197,7 @@ impl<'a> PolicyCtx<'a> {
                     } else if saw_for {
                         TestRegistrarKind::ForContextParam1
                     } else {
-                        TestRegistrarKind::DirectContextParam0
+                        base_kind
                     };
                     return Some((kind, is_lifecycle));
                 }
@@ -2142,22 +2249,22 @@ impl<'a> PolicyCtx<'a> {
         None
     }
 
-    fn expr_is_test_runner_extension(
+    fn expr_test_runner_extension_kind(
         &self,
         expr: &Expression<'_>,
-        runner_symbols: &HashSet<SymbolId>,
-    ) -> bool {
+        runner_symbols: &HashMap<SymbolId, TestRegistrarKind>,
+    ) -> Option<TestRegistrarKind> {
         let Expression::CallExpression(call) = unwrap_ts_and_parens(expr) else {
-            return false;
+            return None;
         };
         let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee) else {
-            return false;
+            return None;
         };
         if !matches!(m.property.name.as_str(), "extend" | "skipIf" | "runIf") {
-            return false;
+            return None;
         }
         self.callee_test_registrar_kind(&m.object, runner_symbols)
-            .is_some()
+            .map(|(k, _)| k)
     }
 
     fn select_test_registrar_callback_arg<'b>(
@@ -3306,6 +3413,68 @@ impl<'a> PolicyCtx<'a> {
         changed
     }
 
+    fn expr_root_ident_symbol(&self, expr: &Expression<'_>) -> Option<SymbolId> {
+        let mut cur = unwrap_ts_and_parens(expr);
+        for _ in 0..8 {
+            match cur {
+                Expression::Identifier(id) => return self.ref_symbol(id),
+                Expression::StaticMemberExpression(m) => cur = unwrap_ts_and_parens(&m.object),
+                Expression::ComputedMemberExpression(m) => cur = unwrap_ts_and_parens(&m.object),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn expr_carries_test_context(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        if self.expr_is_test_context_inner(expr, depth) {
+            return true;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|s| self.test_context_container_symbols.contains(&s)),
+            Expression::StaticMemberExpression(m) => {
+                self.expr_carries_test_context(&m.object, depth + 1)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.expr_carries_test_context(&m.object, depth + 1)
+            }
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                    self.expr_carries_test_context(&op.value, depth + 1)
+                }
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                    self.expr_carries_test_context(&sp.argument, depth + 1)
+                }
+            }),
+            Expression::ArrayExpression(arr) => arr.elements.iter().any(|el| match el {
+                oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                    self.expr_carries_test_context(&sp.argument, depth + 1)
+                }
+                other => other
+                    .as_expression()
+                    .is_some_and(|e| self.expr_carries_test_context(e, depth + 1)),
+            }),
+            Expression::ConditionalExpression(c) => {
+                self.expr_carries_test_context(&c.consequent, depth + 1)
+                    || self.expr_carries_test_context(&c.alternate, depth + 1)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_carries_test_context(&l.left, depth + 1)
+                    || self.expr_carries_test_context(&l.right, depth + 1)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_carries_test_context(last, depth + 1)),
+            _ => false,
+        }
+    }
+
     fn expr_is_test_context(&self, expr: &Expression<'_>) -> bool {
         self.expr_is_test_context_inner(expr, 0)
     }
@@ -3318,6 +3487,21 @@ impl<'a> PolicyCtx<'a> {
             Expression::Identifier(id) => self
                 .ref_symbol(id)
                 .is_some_and(|s| self.test_context_symbols.contains(&s)),
+            Expression::StaticMemberExpression(m) => self
+                .expr_root_ident_symbol(&m.object)
+                .is_some_and(|s| self.test_context_container_symbols.contains(&s)),
+            Expression::ComputedMemberExpression(m) => self
+                .expr_root_ident_symbol(&m.object)
+                .is_some_and(|s| self.test_context_container_symbols.contains(&s)),
+            Expression::CallExpression(ce) => match unwrap_ts_and_parens(&ce.callee) {
+                Expression::StaticMemberExpression(m) => self
+                    .expr_root_ident_symbol(&m.object)
+                    .is_some_and(|s| self.test_context_container_symbols.contains(&s)),
+                Expression::ComputedMemberExpression(m) => self
+                    .expr_root_ident_symbol(&m.object)
+                    .is_some_and(|s| self.test_context_container_symbols.contains(&s)),
+                _ => false,
+            },
             Expression::ObjectExpression(obj) if self.uses_asymmetric_protected_ctor => {
                 obj.properties.iter().any(|p| match p {
                     oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
@@ -3349,7 +3533,7 @@ impl<'a> PolicyCtx<'a> {
     fn binding_property_expect_source_may_be_real_assertion(
         &self,
         bp_node_id: NodeId,
-        runner_symbols: &HashSet<SymbolId>,
+        runner_symbols: &HashMap<SymbolId, TestRegistrarKind>,
     ) -> bool {
         let mut cur = bp_node_id;
         for _ in 0..8 {
@@ -3381,18 +3565,38 @@ impl<'a> PolicyCtx<'a> {
                         if let AstKind::CallExpression(outer_call) = self.nodes.kind(gp)
                             && let Some((TestRegistrarKind::EachTableOnly, false)) =
                                 self.callee_test_registrar_kind(&outer_call.callee, runner_symbols)
-                            && let Expression::CallExpression(each_call) =
-                                unwrap_ts_and_parens(&outer_call.callee)
-                            && let Some(table_arg) =
-                                each_call.arguments.first().and_then(|a| a.as_expression())
-                            && let Expression::ArrayExpression(arr) =
-                                unwrap_ts_and_parens(table_arg)
-                            && arr.elements.iter().all(|el| {
-                                el.as_expression()
-                                    .is_some_and(|e| !self.expr_may_carry_real_expect_prop(e, 0))
-                            })
                         {
-                            return false;
+                            let each_call_opt = match unwrap_ts_and_parens(&outer_call.callee) {
+                                Expression::CallExpression(each_call) => Some(each_call),
+                                Expression::Identifier(alias_id) => {
+                                    self.ref_symbol(alias_id).and_then(|sym| {
+                                        if let AstKind::VariableDeclarator(vd) =
+                                            self.nodes.kind(self.scoping.symbol_declaration(sym))
+                                            && let Some(init) = &vd.init
+                                            && let Expression::CallExpression(each_call) =
+                                                unwrap_ts_and_parens(init)
+                                        {
+                                            Some(each_call)
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                }
+                                _ => None,
+                            };
+                            if let Some(each_call) = each_call_opt
+                                && let Some(table_arg) =
+                                    each_call.arguments.first().and_then(|a| a.as_expression())
+                                && let Expression::ArrayExpression(arr) =
+                                    unwrap_ts_and_parens(table_arg)
+                                && arr.elements.iter().all(|el| {
+                                    el.as_expression().is_some_and(|e| {
+                                        !self.expr_may_carry_real_expect_prop(e, 0)
+                                    })
+                                })
+                            {
+                                return false;
+                            }
                         }
                         anc = gp;
                     }
@@ -5067,6 +5271,12 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::AssignmentExpression(assign) => {
+                    if self.uses_asymmetric_protected_ctor
+                        && self.expr_carries_test_context(&assign.right, 0)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     if self.assignment_is_forbidden(&assign.left, &assign.right, assign.operator) {
                         self.rejected = true;
                         return;
@@ -5102,7 +5312,35 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::ObjectExpression(obj) => {
+                    if self.uses_asymmetric_protected_ctor
+                        && obj.properties.iter().any(|p| match p {
+                            oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                                self.expr_carries_test_context(&op.value, 0)
+                            }
+                            oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                                self.expr_carries_test_context(&sp.argument, 0)
+                            }
+                        })
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     if self.object_literal_forges_error(node_id, obj) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ArrayExpression(arr) => {
+                    if self.uses_asymmetric_protected_ctor
+                        && arr.elements.iter().any(|el| match el {
+                            oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                                self.expr_carries_test_context(&sp.argument, 0)
+                            }
+                            other => other
+                                .as_expression()
+                                .is_some_and(|e| self.expr_carries_test_context(e, 0)),
+                        })
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -6112,7 +6350,7 @@ impl<'a> PolicyCtx<'a> {
         if self.uses_asymmetric_protected_ctor {
             if call.arguments.iter().any(|arg| {
                 arg.as_expression()
-                    .is_some_and(|e| self.expr_is_test_context(e))
+                    .is_some_and(|e| self.expr_carries_test_context(e, 0))
             }) {
                 return true;
             }
