@@ -798,6 +798,7 @@ struct PolicyCtx<'a> {
     trusted_expect_symbols: HashSet<SymbolId>,
     trusted_lifecycle_symbols: HashSet<SymbolId>,
     trusted_test_registrar_symbols: HashSet<SymbolId>,
+    trusted_suite_registrar_symbols: HashSet<SymbolId>,
     test_context_symbols: HashSet<SymbolId>,
     expect_alias_symbols: HashSet<SymbolId>,
     vi_symbols: HashSet<SymbolId>,
@@ -841,6 +842,7 @@ impl<'a> PolicyCtx<'a> {
             trusted_expect_symbols: HashSet::new(),
             trusted_lifecycle_symbols: HashSet::new(),
             trusted_test_registrar_symbols: HashSet::new(),
+            trusted_suite_registrar_symbols: HashSet::new(),
             test_context_symbols: HashSet::new(),
             expect_alias_symbols: HashSet::new(),
             vi_symbols: HashSet::new(),
@@ -1196,6 +1198,9 @@ impl<'a> PolicyCtx<'a> {
                                             if is_vitest_test_registrar_name(orig) {
                                                 self.trusted_test_registrar_symbols.insert(sym);
                                             }
+                                            if matches!(orig, "describe" | "suite") {
+                                                self.trusted_suite_registrar_symbols.insert(sym);
+                                            }
                                         } else if spec == "vitest"
                                             && orig == self.profile.runner_helper_name()
                                         {
@@ -1484,6 +1489,9 @@ impl<'a> PolicyCtx<'a> {
                             if is_vitest_test_registrar_name(mp) {
                                 self.trusted_test_registrar_symbols.insert(sym);
                             }
+                            if matches!(mp, "describe" | "suite") {
+                                self.trusted_suite_registrar_symbols.insert(sym);
+                            }
                         } else if spec == "vitest" && mp == helper_name {
                             if local == helper_name {
                                 self.vi_symbols.insert(sym);
@@ -1550,6 +1558,9 @@ impl<'a> PolicyCtx<'a> {
                                 }
                                 if is_vitest_test_registrar_name(&key_name) {
                                     self.trusted_test_registrar_symbols.insert(sym);
+                                }
+                                if matches!(key_name.as_str(), "describe" | "suite") {
+                                    self.trusted_suite_registrar_symbols.insert(sym);
                                 }
                             } else if spec == "vitest" && key_name == helper_name {
                                 if local == helper_name {
@@ -1871,11 +1882,14 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
-        // 3. Collect any `{ expect: alias }` / `{ ['expect']: alias }` destructured bindings anywhere
-        //    so helper functions like `function h({ expect: e }) { e.extend(...); }` are caught.
-        for node in self.nodes.iter() {
+        // 3. Collect `{ expect: alias }` / `{ ['expect']: alias }` destructured bindings when
+        //    the destructured source may carry a real assertion/context object (e.g. `function h({ expect: e })`,
+        //    `const { expect: e } = ctx`, `const { expect: e } = { expect }`), while preserving
+        //    ordinary local fixture objects like `const fixture = { expect: [1] }; const { expect: expected } = fixture;`.
+        for (nid, node) in self.nodes.iter_enumerated() {
             if let AstKind::BindingProperty(bp) = node.kind()
                 && self.binding_property_static_key(bp).as_deref() == Some("expect")
+                && self.binding_property_expect_source_may_be_real_assertion(nid, &runner_symbols)
             {
                 collect_binding_symbols(&bp.value, &mut |sym, _| {
                     self.expect_alias_symbols.insert(sym);
@@ -3010,11 +3024,178 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn expr_is_test_context(&self, expr: &Expression<'_>) -> bool {
-        matches!(
-            unwrap_ts_and_parens(expr),
-            Expression::Identifier(id)
-                if self.ref_symbol(id).is_some_and(|s| self.test_context_symbols.contains(&s))
-        )
+        self.expr_is_test_context_inner(expr, 0)
+    }
+
+    fn expr_is_test_context_inner(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|s| self.test_context_symbols.contains(&s)),
+            Expression::ObjectExpression(obj) if self.uses_asymmetric_protected_ctor => {
+                obj.properties.iter().any(|p| match p {
+                    oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                        self.expr_is_test_context_inner(&sp.argument, depth + 1)
+                    }
+                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_) => false,
+                })
+            }
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_test_context_inner(&c.consequent, depth + 1)
+                    || self.expr_is_test_context_inner(&c.alternate, depth + 1)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_is_test_context_inner(&l.left, depth + 1)
+                    || self.expr_is_test_context_inner(&l.right, depth + 1)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_is_test_context_inner(last, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if a `{ expect: alias }` destructuring binding could plausibly receive a real
+    /// `expect` function or Vitest `TestContext`, and `false` only when provenance statically proves
+    /// the destructured source is an unmodified plain fixture/table object whose `expect` property
+    /// is ordinary data (e.g. `const fixture = { expect: [1] }; const { expect: expected } = fixture;`).
+    fn binding_property_expect_source_may_be_real_assertion(
+        &self,
+        bp_node_id: NodeId,
+        runner_symbols: &HashSet<SymbolId>,
+    ) -> bool {
+        let mut cur = bp_node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return true;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ObjectPattern(_)
+                | AstKind::AssignmentPattern(_)
+                | AstKind::BindingRestElement(_) => {
+                    cur = p;
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    let Some(init) = &vd.init else {
+                        return true;
+                    };
+                    return self.expr_may_carry_real_expect_prop(init, 0);
+                }
+                AstKind::FormalParameter(_) => {
+                    // Check for `test.each([{ expect: [1] }])('case', ({ expect: expected }) => ...)`
+                    // where every row in the table literal is a plain object with non-expect data.
+                    let mut anc = p;
+                    for _ in 0..6 {
+                        let gp = self.nodes.parent_id(anc);
+                        if gp == anc {
+                            break;
+                        }
+                        if let AstKind::CallExpression(outer_call) = self.nodes.kind(gp)
+                            && let Some((TestRegistrarKind::EachTableOnly, false)) =
+                                self.callee_test_registrar_kind(&outer_call.callee, runner_symbols)
+                            && let Expression::CallExpression(each_call) =
+                                unwrap_ts_and_parens(&outer_call.callee)
+                            && let Some(table_arg) =
+                                each_call.arguments.first().and_then(|a| a.as_expression())
+                            && let Expression::ArrayExpression(arr) =
+                                unwrap_ts_and_parens(table_arg)
+                            && arr.elements.iter().all(|el| {
+                                el.as_expression()
+                                    .is_some_and(|e| !self.expr_may_carry_real_expect_prop(e, 0))
+                            })
+                        {
+                            return false;
+                        }
+                        anc = gp;
+                    }
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        true
+    }
+
+    fn expr_may_carry_real_expect_prop(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 6 {
+            return true;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ObjectExpression(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => return true,
+                        oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                            if op.computed {
+                                return true;
+                            }
+                            if static_property_key_name(&op.key, self.source).as_deref()
+                                == Some("expect")
+                                && self.value_may_be_real_expect(&op.value)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            Expression::Identifier(id) => {
+                let Some(sym) = self.ref_symbol(id) else {
+                    return true;
+                };
+                if self.test_context_symbols.contains(&sym)
+                    || self.vitest_namespace_symbols.contains(&sym)
+                    || self.imported_assertion_symbols.contains(&sym)
+                {
+                    return true;
+                }
+                if self
+                    .scoping
+                    .get_resolved_references(sym)
+                    .any(|r| r.is_write())
+                {
+                    return true;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl) else {
+                    return true;
+                };
+                let Some(init) = &vd.init else {
+                    return true;
+                };
+                self.expr_may_carry_real_expect_prop(init, depth + 1)
+            }
+            _ => true,
+        }
+    }
+
+    fn value_may_be_real_expect(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::TemplateLiteral(_) => false,
+            Expression::ArrayExpression(arr) => arr.elements.iter().any(|el| {
+                el.as_expression()
+                    .is_none_or(|e| self.value_may_be_real_expect(e))
+            }),
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => true,
+                oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
+                    self.value_may_be_real_expect(&op.value)
+                }
+            }),
+            _ => true,
+        }
     }
 
     fn expr_is_expect_like(&self, expr: &Expression<'_>) -> bool {
@@ -5959,6 +6140,18 @@ impl<'a> PolicyCtx<'a> {
                             changed |= self.error_local_symbols.insert(sym);
                         }
                     }
+                    AstKind::ForOfStatement(fo) if self.uses_asymmetric_protected_ctor => {
+                        if self.expr_is_error_instance_or_local(&fo.right)
+                            && let oxc_ast::ast::ForStatementLeft::VariableDeclaration(vd) =
+                                &fo.left
+                        {
+                            for decl in &vd.declarations {
+                                collect_binding_symbols(&decl.id, &mut |sym, _| {
+                                    changed |= self.error_local_symbols.insert(sym);
+                                });
+                            }
+                        }
+                    }
                     AstKind::CallExpression(call) => {
                         let Expression::Identifier(callee_id) = unwrap_ts_and_parens(&call.callee)
                         else {
@@ -6157,6 +6350,13 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn expr_is_error_instance_or_local(&self, expr: &Expression<'_>) -> bool {
+        self.expr_is_error_instance_or_local_inner(expr, 0)
+    }
+
+    fn expr_is_error_instance_or_local_inner(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
         match unwrap_ts_and_parens(expr) {
             Expression::ThisExpression(te) => self.span_is_inside_error_subclass(te.span),
             Expression::NewExpression(ne) => match unwrap_ts_and_parens(&ne.callee) {
@@ -6168,25 +6368,73 @@ impl<'a> PolicyCtx<'a> {
                 }
                 _ => false,
             },
-            Expression::CallExpression(ce) => matches!(
-                unwrap_ts_and_parens(&ce.callee),
-                Expression::Identifier(id) if is_error_ctor_name(id.name.as_str())
-            ),
+            Expression::CallExpression(ce) => match unwrap_ts_and_parens(&ce.callee) {
+                Expression::Identifier(id) => {
+                    is_error_ctor_name(id.name.as_str())
+                        || (self.uses_asymmetric_protected_ctor
+                            && id.name.as_str() == "structuredClone"
+                            && ce
+                                .arguments
+                                .first()
+                                .and_then(|a| a.as_expression())
+                                .is_some_and(|arg| {
+                                    self.expr_is_error_instance_or_local_inner(arg, depth + 1)
+                                }))
+                }
+                Expression::StaticMemberExpression(m) if self.uses_asymmetric_protected_ctor => {
+                    matches!(
+                        unwrap_ts_and_parens(&m.object),
+                        Expression::Identifier(id) if id.name.as_str() == "Object"
+                    ) && matches!(
+                        m.property.name.as_str(),
+                        "assign" | "values" | "entries" | "getOwnPropertyDescriptors"
+                    ) && ce.arguments.iter().any(|arg| {
+                        arg.as_expression().is_some_and(|e| {
+                            self.expr_is_error_instance_or_local_inner(e, depth + 1)
+                        })
+                    })
+                }
+                _ => false,
+            },
             Expression::Identifier(id) => self
                 .ref_symbol(id)
                 .is_some_and(|sym| self.error_local_symbols.contains(&sym)),
+            Expression::ObjectExpression(obj) if self.uses_asymmetric_protected_ctor => {
+                obj.properties.iter().any(|p| match p {
+                    oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
+                        self.expr_is_error_instance_or_local_inner(&sp.argument, depth + 1)
+                    }
+                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_) => false,
+                })
+            }
+            Expression::ArrayExpression(arr) if self.uses_asymmetric_protected_ctor => {
+                arr.elements.iter().any(|el| match el {
+                    oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                        self.expr_is_error_instance_or_local_inner(&sp.argument, depth + 1)
+                    }
+                    other => other
+                        .as_expression()
+                        .is_some_and(|e| self.expr_is_error_instance_or_local_inner(e, depth + 1)),
+                })
+            }
+            Expression::StaticMemberExpression(m) if self.uses_asymmetric_protected_ctor => {
+                self.expr_is_error_instance_or_local_inner(&m.object, depth + 1)
+            }
+            Expression::ComputedMemberExpression(m) if self.uses_asymmetric_protected_ctor => {
+                self.expr_is_error_instance_or_local_inner(&m.object, depth + 1)
+            }
             Expression::ConditionalExpression(c) => {
-                self.expr_is_error_instance_or_local(&c.consequent)
-                    || self.expr_is_error_instance_or_local(&c.alternate)
+                self.expr_is_error_instance_or_local_inner(&c.consequent, depth + 1)
+                    || self.expr_is_error_instance_or_local_inner(&c.alternate, depth + 1)
             }
             Expression::LogicalExpression(l) => {
-                self.expr_is_error_instance_or_local(&l.left)
-                    || self.expr_is_error_instance_or_local(&l.right)
+                self.expr_is_error_instance_or_local_inner(&l.left, depth + 1)
+                    || self.expr_is_error_instance_or_local_inner(&l.right, depth + 1)
             }
             Expression::SequenceExpression(s) => s
                 .expressions
                 .last()
-                .is_some_and(|last| self.expr_is_error_instance_or_local(last)),
+                .is_some_and(|last| self.expr_is_error_instance_or_local_inner(last, depth + 1)),
             _ => false,
         }
     }
@@ -6547,10 +6795,14 @@ impl<'a> PolicyCtx<'a> {
             match cur {
                 Expression::Identifier(id) => {
                     let name = id.name.as_str();
-                    return matches!(name, "test" | "it" | "describe" | "suite")
-                        || self
-                            .ref_symbol(id)
-                            .is_some_and(|s| self.trusted_test_registrar_symbols.contains(&s));
+                    return match self.ref_symbol(id) {
+                        Some(s) => {
+                            (self.trusted_test_registrar_symbols.contains(&s)
+                                && !self.trusted_lifecycle_symbols.contains(&s))
+                                || self.trusted_suite_registrar_symbols.contains(&s)
+                        }
+                        None => matches!(name, "test" | "it" | "describe" | "suite"),
+                    };
                 }
                 Expression::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();

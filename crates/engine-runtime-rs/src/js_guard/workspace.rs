@@ -1619,6 +1619,64 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.on_value();
         return i + 2;
     }
+    // Consume complete ECMAScript numeric literals (including trailing decimal points like `100. / 2`,
+    // leading-dot decimals like `.5 / 2`, scientific notation like `1e+5 / 2`, hex/binary/octal, and
+    // BigInt `100n`) so trailing `.` is not misclassified as punctuation before a division `/`.
+    let bytes = src.as_bytes();
+    if ch.is_ascii_digit() || (ch == '.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        let mut end = i;
+        if ch == '0'
+            && matches!(
+                bytes.get(i + 1),
+                Some(b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+            )
+        {
+            end += 2;
+            while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if bytes.get(end) == Some(&b'n') {
+                end += 1;
+            }
+        } else {
+            if ch == '.' {
+                end += 1;
+                while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                    end += 1;
+                }
+            } else {
+                while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'.') {
+                    end += 1;
+                    while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'_') {
+                        end += 1;
+                    }
+                }
+            }
+            if matches!(bytes.get(end), Some(b'e' | b'E')) {
+                let mut exp_end = end + 1;
+                if matches!(bytes.get(exp_end), Some(b'+' | b'-')) {
+                    exp_end += 1;
+                }
+                let digits_start = exp_end;
+                while exp_end < bytes.len()
+                    && (bytes[exp_end].is_ascii_digit() || bytes[exp_end] == b'_')
+                {
+                    exp_end += 1;
+                }
+                if exp_end > digits_start {
+                    end = exp_end;
+                }
+            }
+            if bytes.get(end) == Some(&b'n') {
+                end += 1;
+            }
+        }
+        state.on_value();
+        return end;
+    }
     if is_js_ident_continue(ch) || consume_js_unicode_escape(src, i).is_some() {
         let mut end = if let Some(esc_end) = consume_js_unicode_escape(src, i) {
             esc_end
