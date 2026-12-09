@@ -532,8 +532,10 @@ fn build_merged_sfc_scope(
     template_blocks: &[(String, &'static str)],
 ) -> Result<Option<(String, &'static str)>, ()> {
     let total_scripts = module_scripts.len() + setup_scripts.len();
-    // Need at least one script block AND at least one other scope-sharing block (second script or template expr).
-    if total_scripts == 0 || (total_scripts == 1 && template_blocks.is_empty()) {
+    // Need at least two scope-sharing blocks (scripts and/or template blocks) to warrant merging.
+    if (total_scripts == 0 && template_blocks.len() <= 1)
+        || (total_scripts == 1 && template_blocks.is_empty())
+    {
         return Ok(None);
     }
 
@@ -583,10 +585,18 @@ fn build_merged_sfc_scope(
             merged.push_str(stmt);
             merged.push_str("\n;\n");
         }
-        for (tpl_src, _) in template_blocks {
+        if !template_blocks.is_empty() {
+            for (_, vname) in template_blocks {
+                if *vname == "sfc.tsx" || *vname == "sfc.jsx" {
+                    uses_jsx = true;
+                }
+            }
             merged.push_str("{\n");
-            merged.push_str(tpl_src);
-            merged.push_str("\n}\n");
+            for (tpl_src, _) in template_blocks {
+                merged.push_str(tpl_src);
+                merged.push_str("\n;\n");
+            }
+            merged.push_str("}\n");
         }
         merged.push_str("});\n");
     }
@@ -1257,6 +1267,17 @@ fn es_line_terminator_len(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+fn slice_has_es_line_terminator(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if es_line_terminator_len(bytes, i).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Skips a JS string literal, template literal (including nested `${...}`), line/block comment,
 /// or regular-expression literal starting at `bytes[i]`. Returns `Ok(Some(next_index))` if a
 /// token was consumed, `Ok(None)` if `bytes[i]` is not one of those tokens, or `Err(())` if
@@ -1518,6 +1539,10 @@ struct JsScanState {
     /// True immediately after a member-access `.` (or `?.`), preserved across whitespace and
     /// comments so `{obj. /* note */ in / 2}` still recognizes `in` as a property name.
     last_was_dot: bool,
+    /// True immediately after `break` or `continue` on the same line (before any line terminator),
+    /// so an optional label identifier (`break outer\n /re/`) ends the statement and leaves
+    /// `prev_was_value = false` for a following regex literal.
+    expect_jump_label: bool,
     /// Paren depth at which a `function` or `class` keyword appeared in expression position,
     /// so its body `{ ... }` yields a value upon closing `}`.
     pending_expr_brace_paren_depth: Option<usize>,
@@ -1536,6 +1561,21 @@ impl JsScanState {
         }
     }
 
+    fn on_line_terminator(&mut self) {
+        self.expect_jump_label = false;
+    }
+
+    fn on_delimited_token(&mut self, token: &[u8]) {
+        let is_comment = token.first() == Some(&b'/') && matches!(token.get(1), Some(b'/' | b'*'));
+        if is_comment {
+            if slice_has_es_line_terminator(token) {
+                self.on_line_terminator();
+            }
+        } else {
+            self.on_value();
+        }
+    }
+
     fn on_value(&mut self) {
         self.prev_was_value = true;
         self.expect_control_paren = false;
@@ -1543,6 +1583,7 @@ impl JsScanState {
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
     }
 
     fn on_punct(&mut self) {
@@ -1552,6 +1593,7 @@ impl JsScanState {
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
     }
 
     fn on_dot(&mut self) {
@@ -1561,6 +1603,7 @@ impl JsScanState {
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
         self.last_was_dot = true;
+        self.expect_jump_label = false;
     }
 
     fn on_arrow(&mut self) {
@@ -1570,6 +1613,7 @@ impl JsScanState {
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
     }
 
     fn on_semicolon(&mut self) {
@@ -1579,6 +1623,7 @@ impl JsScanState {
         self.last_was_stmt_end = true;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
         if self.pending_expr_brace_paren_depth == Some(self.paren_is_control.len()) {
             self.pending_expr_brace_paren_depth = None;
         }
@@ -1592,6 +1637,7 @@ impl JsScanState {
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
     }
 
     fn on_close_paren(&mut self) {
@@ -1602,6 +1648,7 @@ impl JsScanState {
         self.last_was_stmt_end = is_ctrl;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
         if self
             .pending_expr_brace_paren_depth
             .is_some_and(|d| d > self.paren_is_control.len())
@@ -1627,6 +1674,7 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
         self.last_was_stmt_end = !is_obj_literal;
     }
 
@@ -1637,6 +1685,7 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
+        self.expect_jump_label = false;
         self.last_was_stmt_end = !is_expr;
         if self.pending_expr_brace_paren_depth == Some(self.paren_is_control.len()) {
             self.pending_expr_brace_paren_depth = None;
@@ -1684,6 +1733,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_arrow = false;
         state.last_was_async_expr = false;
         state.last_was_dot = false;
+        state.expect_jump_label = false;
         if src[i..].starts_with("!==") {
             state.prev_was_value = false;
             state.last_was_stmt_end = false;
@@ -1792,7 +1842,21 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         let word = &src[i..end];
         let preceded_by_dot = std::mem::take(&mut state.last_was_dot);
         let was_async_expr = std::mem::take(&mut state.last_was_async_expr);
+        let was_jump_label = std::mem::take(&mut state.expect_jump_label);
         state.last_was_arrow = false;
+        if !preceded_by_dot && matches!(word, "break" | "continue") {
+            state.prev_was_value = false;
+            state.expect_control_paren = false;
+            state.last_was_stmt_end = true;
+            state.expect_jump_label = true;
+            return end;
+        }
+        if !preceded_by_dot && (word == "debugger" || was_jump_label) {
+            state.prev_was_value = false;
+            state.expect_control_paren = false;
+            state.last_was_stmt_end = true;
+            return end;
+        }
         if !preceded_by_dot && matches!(word, "if" | "while" | "for" | "with" | "switch" | "catch")
         {
             state.prev_was_value = false;
@@ -1931,14 +1995,12 @@ fn find_astro_frontmatter_end(src: &str, start: usize) -> Result<usize, ()> {
             return Ok(i);
         }
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             i += lt_len;
             continue;
         }
         if let Some(next) = skip_js_delimited_token(src, i, state.prev_was_value, false, 0)? {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             i = next;
             continue;
         }
@@ -3432,6 +3494,7 @@ fn lower_astro_expr(
     let mut state = JsScanState::default();
     while i < bytes.len() {
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             out.push_str(&expr[i..i + lt_len]);
             i += lt_len;
             continue;
@@ -3489,10 +3552,7 @@ fn lower_astro_expr(
             continue;
         }
         if let Some(next) = skip_js_delimited_token(expr, i, state.prev_was_value, true, nesting)? {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             out.push_str(&expr[i..next]);
             i = next;
             continue;
@@ -3634,6 +3694,7 @@ fn find_matching_brace_internal(
     let mut state = JsScanState::default();
     while i < bytes.len() {
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             i += lt_len;
             continue;
         }
@@ -3648,10 +3709,7 @@ fn find_matching_brace_internal(
         if let Some(next) =
             skip_js_delimited_token(src, i, state.prev_was_value, allow_jsx, nesting)?
         {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             i = next;
             continue;
         }
@@ -4059,14 +4117,12 @@ fn split_svelte_each_as(rest: &str) -> Result<(&str, Option<(&str, Option<&str>)
     let mut state = JsScanState::default();
     while i < bytes.len() {
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             i += lt_len;
             continue;
         }
         if let Ok(Some(next)) = skip_js_delimited_token(rest, i, state.prev_was_value, false, 0) {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             i = next;
             continue;
         }
@@ -4152,16 +4208,14 @@ fn normalize_vue_v_for_params(lhs_params: &str) -> String {
 
     while i < bytes.len() {
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             i += lt_len;
             continue;
         }
         if let Ok(Some(next)) =
             skip_js_delimited_token(lhs_params, i, state.prev_was_value, false, 0)
         {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             i = next;
             continue;
         }
@@ -4239,14 +4293,12 @@ fn split_top_level_keyword<'a>(input: &'a str, keyword: &str) -> Option<(&'a str
 
     while i < bytes.len() {
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             i += lt_len;
             continue;
         }
         if let Ok(Some(next)) = skip_js_delimited_token(input, i, state.prev_was_value, false, 0) {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             i = next;
             continue;
         }
@@ -4313,14 +4365,12 @@ fn find_matching_open_paren(s: &str) -> Result<usize, ()> {
     let mut matched_open: Option<usize> = None;
     while i < bytes.len() {
         if let Some(lt_len) = es_line_terminator_len(bytes, i) {
+            state.on_line_terminator();
             i += lt_len;
             continue;
         }
         if let Some(next) = skip_js_delimited_token(s, i, state.prev_was_value, false, 0)? {
-            let is_comment = bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*'));
-            if !is_comment {
-                state.on_value();
-            }
+            state.on_delimited_token(&bytes[i..next]);
             i = next;
             continue;
         }
