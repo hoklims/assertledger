@@ -1205,7 +1205,8 @@ fn extract_vue_template_blocks(
             let is_html_el = tag_name
                 .bytes()
                 .next()
-                .is_some_and(|b| b.is_ascii_lowercase());
+                .is_some_and(|b| b.is_ascii_lowercase())
+                && (enters_v_pre || !is_astro_component_js_ref(tag_name));
             let is_rcdata = !self_closing && is_astro_rcdata_expr_tag(tag_name);
             let extracted = if enters_v_pre {
                 // Inside `v-pre`, Vue ignores directives and mustaches, but raw HTML `on*` handlers
@@ -2474,7 +2475,8 @@ fn extract_brace_template_blocks(
             let is_html_el = tag_name
                 .bytes()
                 .next()
-                .is_some_and(|b| b.is_ascii_lowercase());
+                .is_some_and(|b| b.is_ascii_lowercase())
+                && !is_astro_component_js_ref(tag_name);
 
             // Audit inline HTML `onclick="..."` handlers on HTML elements (even inside `<math>`),
             // and `{...}` / backtick attribute expressions when expression parsing is active.
@@ -2854,7 +2856,8 @@ fn lower_astro_jsx_attrs(
     let is_html_el = tag_name
         .bytes()
         .next()
-        .is_some_and(|b| b.is_ascii_lowercase());
+        .is_some_and(|b| b.is_ascii_lowercase())
+        && !is_astro_component_js_ref(tag_name);
     let bytes = attrs.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {

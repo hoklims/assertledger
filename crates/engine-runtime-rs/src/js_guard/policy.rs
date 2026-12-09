@@ -7044,6 +7044,7 @@ impl<'a> PolicyCtx<'a> {
     fn expect_any_call_is_confined(&self, call_node_id: NodeId) -> bool {
         let mut cur = call_node_id;
         let mut expect_matcher_call_id: Option<NodeId> = None;
+        let mut is_async_expect = false;
         for _ in 0..16 {
             let p = self.nodes.parent_id(cur);
             if p == cur {
@@ -7075,6 +7076,7 @@ impl<'a> PolicyCtx<'a> {
                         }
                         if self.expr_is_expect_matcher_receiver(&m.object) {
                             expect_matcher_call_id = Some(p);
+                            is_async_expect = self.expr_is_async_expect_matcher_receiver(&m.object);
                             break;
                         }
                     }
@@ -7086,6 +7088,58 @@ impl<'a> PolicyCtx<'a> {
         let Some(expect_call_id) = expect_matcher_call_id else {
             return false;
         };
+        // Ensure the `expect(...)` matcher call's return value (e.g. a Promise from
+        // `.resolves`/`.rejects`/`expect.poll`) is NOT captured or chained into `.catch(...)`,
+        // `.then(ok, onRejected)`, `Promise.allSettled([...])`, a variable, or a helper call.
+        // It must be executed directly as a standalone statement (optionally `await`ed) or
+        // returned directly from the test callback (and async matchers must be awaited or
+        // directly returned so rejections cannot escape to unhandled-rejection listeners).
+        let mut stmt_cur = expect_call_id;
+        let mut was_awaited = false;
+        let mut reached_statement = false;
+        let mut is_returned = false;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(stmt_cur);
+            if p == stmt_cur {
+                break;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_) => {
+                    stmt_cur = p;
+                }
+                AstKind::AwaitExpression(_) => {
+                    was_awaited = true;
+                    stmt_cur = p;
+                }
+                AstKind::ReturnStatement(_) => {
+                    reached_statement = true;
+                    is_returned = true;
+                    break;
+                }
+                AstKind::ArrowFunctionExpression(arrow)
+                    if arrow
+                        .body
+                        .as_expression()
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(stmt_cur).span()) =>
+                {
+                    reached_statement = true;
+                    is_returned = true;
+                    break;
+                }
+                AstKind::ExpressionStatement(_) => {
+                    reached_statement = true;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !reached_statement || (is_async_expect && !was_awaited && !is_returned) {
+            return false;
+        }
         // Ensure the enclosing `expect(...)` matcher call cannot be caught by `try/catch`,
         // a helper invoked inside `try/catch`, `.catch(...)`, `new Promise(...)`, or
         // `expect(() => ...).toThrow()`. Every enclosing function must be a direct test/suite
@@ -7185,6 +7239,30 @@ impl<'a> PolicyCtx<'a> {
             }
             _ => false,
         }
+    }
+
+    fn expr_is_async_expect_matcher_receiver(&self, expr: &Expression<'_>) -> bool {
+        let mut cur = unwrap_parens(expr);
+        for _ in 0..8 {
+            match cur {
+                Expression::StaticMemberExpression(m)
+                    if EXPECT_CHAIN_MODIFIERS.contains(&m.property.name.as_str()) =>
+                {
+                    if matches!(m.property.name.as_str(), "resolves" | "rejects") {
+                        return true;
+                    }
+                    cur = unwrap_parens(&m.object);
+                }
+                Expression::CallExpression(c) => {
+                    return matches!(
+                        unwrap_parens(&c.callee),
+                        Expression::StaticMemberExpression(m) if m.property.name.as_str() == "poll"
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn expr_is_expect_matcher_receiver(&self, expr: &Expression<'_>) -> bool {
