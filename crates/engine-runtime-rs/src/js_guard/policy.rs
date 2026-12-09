@@ -528,11 +528,22 @@ pub(crate) fn is_dangerous_js_loader_module(spec: &str) -> bool {
         return true;
     }
     let base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
-    matches!(base, "node:module" | "module" | "node:vm" | "vm")
-        || base.starts_with("node:module/")
+    matches!(
+        base,
+        "node:module"
+            | "module"
+            | "node:vm"
+            | "vm"
+            | "node:inspector"
+            | "inspector"
+            | "node:inspector/promises"
+            | "inspector/promises"
+    ) || base.starts_with("node:module/")
         || base.starts_with("node:vm/")
+        || base.starts_with("node:inspector/")
         || base.starts_with("module/")
         || base.starts_with("vm/")
+        || base.starts_with("inspector/")
 }
 
 fn is_dangerous_global_chain_member(name: &str) -> bool {
@@ -7515,17 +7526,6 @@ impl<'a> PolicyCtx<'a> {
                 {
                     true
                 }
-                AstKind::CallExpression(c) if name == "Function" => {
-                    matches!(
-                        unwrap_parens(&c.callee),
-                        Expression::StaticMemberExpression(m)
-                            if m.property.name.as_str() == "any"
-                                && matches!(
-                                    unwrap_parens(&m.object),
-                                    Expression::Identifier(e) if self.is_trusted_expect_ident(e)
-                                )
-                    ) && self.expect_any_call_is_confined(p)
-                }
                 _ => false,
             };
             if !is_readonly_type_check {
@@ -7600,15 +7600,6 @@ impl<'a> PolicyCtx<'a> {
                     }
                     AstKind::CallExpression(c) => {
                         expr_span(unwrap_parens(&c.callee)) == self.nodes.kind(node_id).span()
-                            || (matches!(
-                                unwrap_parens(&c.callee),
-                                Expression::StaticMemberExpression(m)
-                                    if m.property.name.as_str() == "any"
-                                        && matches!(
-                                            unwrap_parens(&m.object),
-                                            Expression::Identifier(e) if self.is_trusted_expect_ident(e)
-                                        )
-                            ) && self.expect_any_call_is_confined(p))
                     }
                     AstKind::NewExpression(ne) => {
                         expr_span(unwrap_parens(&ne.callee)) == self.nodes.kind(node_id).span()
@@ -7707,270 +7698,6 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
-        false
-    }
-
-    /// Confines asymmetric matcher calls like `expect.any(Function)` / `expect.any(Object)`
-    /// (which expose the passed constructor on `.sample` at runtime) so they can ONLY appear
-    /// inside arguments to non-soft trusted `expect(...)` matcher invocations that are NOT
-    /// enclosed in a `try` block or catchable helper/callback (preventing recovery of `Function`
-    /// / `Object` from a caught assertion error's `expected.sample`).
-    fn expect_any_call_is_confined(&self, call_node_id: NodeId) -> bool {
-        let mut cur = call_node_id;
-        let mut expect_matcher_call_id: Option<NodeId> = None;
-        let mut is_async_expect = false;
-        for _ in 0..16 {
-            let p = self.nodes.parent_id(cur);
-            if p == cur {
-                return false;
-            }
-            match self.nodes.kind(p) {
-                AstKind::ParenthesizedExpression(_)
-                | AstKind::TSAsExpression(_)
-                | AstKind::TSSatisfiesExpression(_)
-                | AstKind::TSTypeAssertion(_)
-                | AstKind::TSNonNullExpression(_)
-                | AstKind::ObjectProperty(_)
-                | AstKind::ObjectExpression(_)
-                | AstKind::ArrayExpression(_) => {
-                    cur = p;
-                }
-                AstKind::CallExpression(call) => {
-                    if expr_span(unwrap_parens(&call.callee)) == self.nodes.kind(cur).span() {
-                        return false;
-                    }
-                    if let Expression::StaticMemberExpression(m) = unwrap_parens(&call.callee) {
-                        if matches!(
-                            m.property.name.as_str(),
-                            "objectContaining" | "arrayContaining"
-                        ) && self.expr_is_trusted_expect_or_not(&m.object)
-                        {
-                            cur = p;
-                            continue;
-                        }
-                        if self.expr_is_expect_matcher_receiver(&m.object) {
-                            expect_matcher_call_id = Some(p);
-                            is_async_expect = self.expr_is_async_expect_matcher_receiver(&m.object);
-                            break;
-                        }
-                    }
-                    return false;
-                }
-                _ => return false,
-            }
-        }
-        let Some(expect_call_id) = expect_matcher_call_id else {
-            return false;
-        };
-        // Ensure the `expect(...)` matcher call's return value (e.g. a Promise from
-        // `.resolves`/`.rejects`/`expect.poll`) is NOT captured or chained into `.catch(...)`,
-        // `.then(ok, onRejected)`, `Promise.allSettled([...])`, a variable, or a helper call.
-        // It must be executed directly as a standalone statement (optionally `await`ed) or
-        // returned directly from the test callback (and async matchers must be awaited or
-        // directly returned so rejections cannot escape to unhandled-rejection listeners).
-        let mut stmt_cur = expect_call_id;
-        let mut was_awaited = false;
-        let mut reached_statement = false;
-        let mut is_returned = false;
-        for _ in 0..8 {
-            let p = self.nodes.parent_id(stmt_cur);
-            if p == stmt_cur {
-                break;
-            }
-            match self.nodes.kind(p) {
-                AstKind::ParenthesizedExpression(_)
-                | AstKind::TSAsExpression(_)
-                | AstKind::TSSatisfiesExpression(_)
-                | AstKind::TSTypeAssertion(_)
-                | AstKind::TSNonNullExpression(_) => {
-                    stmt_cur = p;
-                }
-                AstKind::AwaitExpression(_) => {
-                    was_awaited = true;
-                    stmt_cur = p;
-                }
-                AstKind::ReturnStatement(_) => {
-                    reached_statement = true;
-                    is_returned = true;
-                    break;
-                }
-                AstKind::ArrowFunctionExpression(arrow)
-                    if arrow
-                        .body
-                        .as_expression()
-                        .is_some_and(|e| expr_span(e) == self.nodes.kind(stmt_cur).span()) =>
-                {
-                    reached_statement = true;
-                    is_returned = true;
-                    break;
-                }
-                AstKind::ExpressionStatement(_) => {
-                    reached_statement = true;
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if !reached_statement || (is_async_expect && !was_awaited && !is_returned) {
-            return false;
-        }
-        // Ensure the enclosing `expect(...)` matcher call cannot be caught by `try/catch`,
-        // a helper invoked inside `try/catch`, `.catch(...)`, `new Promise(...)`, or
-        // `expect(() => ...).toThrow()`. Every enclosing function must be a direct test/suite
-        // registration callback (never a helper, hook, or promise/expect wrapper).
-        let mut anc = expect_call_id;
-        loop {
-            let p = self.nodes.parent_id(anc);
-            if p == anc {
-                break;
-            }
-            match self.nodes.kind(p) {
-                AstKind::TryStatement(_) => return false,
-                AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)
-                    if !self.fn_node_is_direct_test_or_suite_callback(p) =>
-                {
-                    return false;
-                }
-                _ => {}
-            }
-            anc = p;
-        }
-        true
-    }
-
-    fn fn_node_is_direct_test_or_suite_callback(&self, fn_node_id: NodeId) -> bool {
-        let mut cur = fn_node_id;
-        for _ in 0..8 {
-            let p = self.nodes.parent_id(cur);
-            if p == cur {
-                return false;
-            }
-            match self.nodes.kind(p) {
-                AstKind::ParenthesizedExpression(_)
-                | AstKind::TSAsExpression(_)
-                | AstKind::TSSatisfiesExpression(_)
-                | AstKind::TSTypeAssertion(_)
-                | AstKind::TSNonNullExpression(_) => {
-                    cur = p;
-                }
-                AstKind::CallExpression(call) => {
-                    if expr_span(unwrap_parens(&call.callee)) == self.nodes.kind(cur).span() {
-                        return false;
-                    }
-                    return self.callee_is_test_or_suite_registrar(&call.callee);
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn callee_is_test_or_suite_registrar(&self, callee: &Expression<'_>) -> bool {
-        let mut cur = unwrap_ts_and_parens(callee);
-        for _ in 0..8 {
-            match cur {
-                Expression::Identifier(id) => {
-                    let name = id.name.as_str();
-                    return match self.ref_symbol(id) {
-                        Some(s) => {
-                            (self.trusted_test_registrar_symbols.contains(&s)
-                                && !self.trusted_lifecycle_symbols.contains(&s))
-                                || self.trusted_suite_registrar_symbols.contains(&s)
-                        }
-                        None => matches!(name, "test" | "it" | "describe" | "suite"),
-                    };
-                }
-                Expression::StaticMemberExpression(m) => {
-                    let prop = m.property.name.as_str();
-                    if matches!(prop, "test" | "it" | "describe" | "suite")
-                        && matches!(
-                            unwrap_ts_and_parens(&m.object),
-                            Expression::Identifier(ns)
-                                if self.ref_symbol(ns).is_some_and(|s| self.vitest_namespace_symbols.contains(&s))
-                        )
-                    {
-                        return true;
-                    }
-                    cur = unwrap_ts_and_parens(&m.object);
-                }
-                Expression::CallExpression(inner) => {
-                    cur = unwrap_ts_and_parens(&inner.callee);
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn expr_is_trusted_expect_or_not(&self, expr: &Expression<'_>) -> bool {
-        match unwrap_parens(expr) {
-            Expression::Identifier(e) => self.is_trusted_expect_ident(e),
-            Expression::StaticMemberExpression(m) if m.property.name.as_str() == "not" => {
-                matches!(
-                    unwrap_parens(&m.object),
-                    Expression::Identifier(e) if self.is_trusted_expect_ident(e)
-                )
-            }
-            _ => false,
-        }
-    }
-
-    fn expr_is_async_expect_matcher_receiver(&self, expr: &Expression<'_>) -> bool {
-        let mut cur = unwrap_parens(expr);
-        for _ in 0..8 {
-            match cur {
-                Expression::StaticMemberExpression(m)
-                    if EXPECT_CHAIN_MODIFIERS.contains(&m.property.name.as_str()) =>
-                {
-                    if matches!(m.property.name.as_str(), "resolves" | "rejects") {
-                        return true;
-                    }
-                    cur = unwrap_parens(&m.object);
-                }
-                Expression::CallExpression(c) => {
-                    return matches!(
-                        unwrap_parens(&c.callee),
-                        Expression::StaticMemberExpression(m) if m.property.name.as_str() == "poll"
-                    );
-                }
-                _ => return false,
-            }
-        }
-        false
-    }
-
-    fn expr_is_expect_matcher_receiver(&self, expr: &Expression<'_>) -> bool {
-        let mut cur = unwrap_parens(expr);
-        for _ in 0..8 {
-            match cur {
-                Expression::StaticMemberExpression(m)
-                    if EXPECT_CHAIN_MODIFIERS.contains(&m.property.name.as_str()) =>
-                {
-                    cur = unwrap_parens(&m.object);
-                }
-                Expression::CallExpression(c) => {
-                    return match unwrap_parens(&c.callee) {
-                        Expression::Identifier(e) => self.is_trusted_expect_ident(e),
-                        Expression::StaticMemberExpression(m) => {
-                            let prop = m.property.name.as_str();
-                            if prop == "poll" {
-                                matches!(
-                                    unwrap_parens(&m.object),
-                                    Expression::Identifier(e) if self.is_trusted_expect_ident(e)
-                                )
-                            } else if prop == "expect" {
-                                self.expr_is_test_context(&m.object)
-                                    || self.is_unresolved_global_object(&m.object)
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    };
-                }
-                _ => return false,
-            }
-        }
         false
     }
 

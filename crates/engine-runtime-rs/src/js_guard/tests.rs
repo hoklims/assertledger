@@ -2328,7 +2328,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // `{#each items as parent}`) MUST keep those bindings in scope across descendant expressions!
     std::fs::write(
         sfc_tpl_ws.join("src/GoodVueScopedLoop.vue"),
-        "<template><div v-for=\"parent in items\" :key=\"parent.id\"><div><span>{{ parent }}</span></div><p>{{ parent }}</p></div><Widget v-slot=\"{ parent }\"><p>{{ parent }}</p></Widget></template>\n",
+        "<script setup>const café = 1;</script>\n<template><p>{{ caf&eacute; }} {{ '&#128;&copy;' }}</p><div v-for=\"parent in items\" :key=\"parent.id\"><div><span>{{ parent }}</span></div><p>{{ parent }}</p></div><Widget v-slot=\"{ parent }\"><p>{{ parent }}</p></Widget></template>\n",
     )
     .expect("write GoodVueScopedLoop.vue");
     std::fs::write(
@@ -2829,17 +2829,31 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // 31. Direct `Object(...)` conversion and `new Object(...)` construction in candidates MUST pass,
     //     while aliasing `Object` or reading reflective methods stays rejected!
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\ntest('object boxing', () => {\n  expect(Object('abc')).toEqual(expect.any(Object));\n  expect(new Object()).toEqual({});\n});\n"
+        "import { test, expect } from 'vitest';\ntest('object boxing', () => {\n  expect(Object('abc')).toEqual(expect.any(String));\n  expect(new Object()).toEqual({});\n});\n"
     ));
     assert!(source_shadows_js_assertion_api("const O = Object;\n"));
 
-    // 32. Read-only `expect.any(Function)` MUST be allowed ONLY when confined inside `expect(...)`
-    //     matcher arguments, while `.sample(...)`, aliasing, or passing to helpers MUST be rejected!
+    // 32. `expect.any(String)` / `expect.any(Number)` / `expect.objectContaining(...)` /
+    //     `typeof Function` / `x instanceof Function` MUST be allowed, while passing live
+    //     `Function` or `Object` constructors to `expect.any(...)` (which exposes them on
+    //     `.sample` / `AssertionError.expected`) MUST be fail-closed rejected!
     assert!(!source_patches_global_js_assertion_api(
-        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) })); });\n"
+        "import { test, expect } from 'vitest';\ntest('cb', () => { expect('hi').toEqual(expect.any(String)); expect(42).toEqual(expect.any(Number)); expect({ n: 1 }).toEqual(expect.objectContaining({ n: expect.any(Number) })); expect(typeof Function).toBe('function'); expect((() => {}) instanceof Function).toBe(true); });\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { describe, test, beforeEach, afterEach, expect } from 'vitest';\nconst { expected: litExpected } = { expected: 2 };\nfunction resetState() { void 0; }\nbeforeEach(resetState);\nafterEach(() => { void 0; });\ndescribe('s', () => {\n  test('cb', () => {\n    const fixture = { expect: [1] };\n    const { expect: expected } = fixture;\n    expect(expected[0]).toBe(litExpected);\n    try { JSON.parse('1'); } catch (e) { expect(e).toBeInstanceOf(Error); }\n    expect(() => {}).toEqual(expect.any(Function));\n    expect({}).toEqual(expect.any(Object));\n    expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) }));\n  });\n  test('async await', async () => {\n    await expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function));\n    await expect.poll(() => () => {}).toEqual(expect.any(Function));\n  });\n  test('async concise return', () => expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function)));\n  test('async block return', () => {\n    return expect(Promise.resolve(() => {})).resolves.toEqual(expect.any(Function));\n  });\n  test.each([{ expect: [1] }])('table', ({ expect: expected }) => { expect(expected[0]).toBe(2); });\n  const cases = test.each([{ expect: 1 }]);\n  cases('aliased each row', (row) => { expect(row.expect).toBe(2); });\n  cases('aliased each destr', ({ expect: expected }) => { expect(expected).toBe(2); });\n  function makeLoopCheck() { for (const expected of [2]) { return () => expect(1).toBe(expected); } }\n  test('loop factory', makeLoopCheck());\n});\n"
+        "import { describe, test, beforeEach, afterEach, expect } from 'vitest';\nconst { expected: litExpected } = { expected: 2 };\nfunction resetState() { void 0; }\nbeforeEach(resetState);\nafterEach(() => { void 0; });\ndescribe('s', () => {\n  test('cb', () => {\n    const fixture = { expect: [1] };\n    const { expect: expected } = fixture;\n    expect(expected[0]).toBe(litExpected);\n    try { JSON.parse('1'); } catch (e) { expect(e).toBeInstanceOf(Error); }\n    expect('hi').toEqual(expect.any(String));\n    expect({ n: 1 }).toEqual(expect.objectContaining({ n: expect.any(Number) }));\n  });\n  test('async await', async () => {\n    await expect(Promise.resolve('ok')).resolves.toEqual(expect.any(String));\n    await expect.poll(() => 42).toEqual(expect.any(Number));\n  });\n  test('async concise return', () => expect(Promise.resolve('ok')).resolves.toEqual(expect.any(String)));\n  test('async block return', () => {\n    return expect(Promise.resolve('ok')).resolves.toEqual(expect.any(String));\n  });\n  test.each([{ expect: [1] }])('table', ({ expect: expected }) => { expect(expected[0]).toBe(2); });\n  const cases = test.each([{ expect: 1 }]);\n  cases('aliased each row', (row) => { expect(row.expect).toBe(2); });\n  cases('aliased each destr', ({ expect: expected }) => { expect(expected).toBe(2); });\n  function makeLoopCheck() { for (const expected of [2]) { return () => expect(1).toBe(expected); } }\n  test('loop factory', makeLoopCheck());\n});\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('anyFn', () => { expect(() => {}).toEqual(expect.any(Function)); });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('anyObj', () => { expect({}).toEqual(expect.any(Object)); });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('anyFnWs', () => { expect(() => {}).toEqual(expect.any(Function)); });\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "import { createHook } from 'node:async_hooks';\nimport { test, expect } from 'vitest';\ncreateHook({}).enable();\ntest('asyncHooksAnyFn', () => { expect(0).toEqual(expect.any(Function)); });\n"
     ));
     for bad_any in [
         "const f = Function('return 1');\n",
