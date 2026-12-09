@@ -1520,13 +1520,20 @@ fn consume_js_unicode_escape(src: &str, i: usize) -> Option<usize> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenKind {
+    Normal,
+    Control,
+    ForHeader { saw_semicolon: bool },
+}
+
 #[derive(Default)]
 struct JsScanState {
     prev_was_value: bool,
-    /// True immediately after a control-flow keyword (`if`, `while`, `for`, `with`, `switch`,
-    /// `catch`, or `for await`) whose parenthesized header `(...)` is followed by a statement
-    /// (where `/` begins a regex literal rather than division).
-    expect_control_paren: bool,
+    /// Pending control-flow header paren (`if`, `while`, `for`, `with`, `switch`, `catch`, or
+    /// `for await`) whose parenthesized header `(...)` is followed by a statement (where `/`
+    /// begins a regex literal rather than division).
+    expect_control_paren: Option<ParenKind>,
     /// True immediately after `=>` (so an immediately following `{` opens an arrow block body
     /// rather than an object literal).
     last_was_arrow: bool,
@@ -1546,8 +1553,8 @@ struct JsScanState {
     /// Paren depth at which a `function` or `class` keyword appeared in expression position,
     /// so its body `{ ... }` yields a value upon closing `}`.
     pending_expr_brace_paren_depth: Option<usize>,
-    /// Stack of open `(` frames: `true` if that `(` opened a control-flow header, `false` otherwise.
-    paren_is_control: Vec<bool>,
+    /// Stack of open `(` frames distinguishing normal grouping, control headers, and `for` headers.
+    paren_stack: Vec<ParenKind>,
     /// Stack of open `{` frames: `true` if closing `}` ends an expression (object literal or
     /// function/class expression) where a following `/` is division; `false` for statement blocks.
     brace_is_expr: Vec<bool>,
@@ -1578,7 +1585,7 @@ impl JsScanState {
 
     fn on_value(&mut self) {
         self.prev_was_value = true;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
@@ -1588,7 +1595,7 @@ impl JsScanState {
 
     fn on_punct(&mut self) {
         self.prev_was_value = false;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
@@ -1598,7 +1605,7 @@ impl JsScanState {
 
     fn on_dot(&mut self) {
         self.prev_was_value = false;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
@@ -1608,7 +1615,7 @@ impl JsScanState {
 
     fn on_arrow(&mut self) {
         self.prev_was_value = false;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = true;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
@@ -1618,20 +1625,26 @@ impl JsScanState {
 
     fn on_semicolon(&mut self) {
         self.prev_was_value = false;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_stmt_end = true;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
-        if self.pending_expr_brace_paren_depth == Some(self.paren_is_control.len()) {
+        if let Some(ParenKind::ForHeader { saw_semicolon }) = self.paren_stack.last_mut() {
+            *saw_semicolon = true;
+        }
+        if self.pending_expr_brace_paren_depth == Some(self.paren_stack.len()) {
             self.pending_expr_brace_paren_depth = None;
         }
     }
 
     fn on_open_paren(&mut self) {
-        let is_ctrl = std::mem::take(&mut self.expect_control_paren);
-        self.paren_is_control.push(is_ctrl);
+        let kind = self
+            .expect_control_paren
+            .take()
+            .unwrap_or(ParenKind::Normal);
+        self.paren_stack.push(kind);
         self.prev_was_value = false;
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
@@ -1641,9 +1654,10 @@ impl JsScanState {
     }
 
     fn on_close_paren(&mut self) {
-        let is_ctrl = self.paren_is_control.pop().unwrap_or(false);
+        let kind = self.paren_stack.pop().unwrap_or(ParenKind::Normal);
+        let is_ctrl = !matches!(kind, ParenKind::Normal);
         self.prev_was_value = !is_ctrl;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_stmt_end = is_ctrl;
         self.last_was_async_expr = false;
@@ -1651,14 +1665,14 @@ impl JsScanState {
         self.expect_jump_label = false;
         if self
             .pending_expr_brace_paren_depth
-            .is_some_and(|d| d > self.paren_is_control.len())
+            .is_some_and(|d| d > self.paren_stack.len())
         {
             self.pending_expr_brace_paren_depth = None;
         }
     }
 
     fn on_open_brace(&mut self) {
-        let cur_paren_depth = self.paren_is_control.len();
+        let cur_paren_depth = self.paren_stack.len();
         let is_expr_fn_or_class_body = self.pending_expr_brace_paren_depth == Some(cur_paren_depth);
         if is_expr_fn_or_class_body {
             self.pending_expr_brace_paren_depth = None;
@@ -1670,7 +1684,7 @@ impl JsScanState {
         self.brace_is_expr
             .push(is_obj_literal || is_expr_fn_or_class_body);
         self.prev_was_value = false;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
@@ -1681,13 +1695,13 @@ impl JsScanState {
     fn on_close_brace(&mut self) {
         let is_expr = self.brace_is_expr.pop().unwrap_or(false);
         self.prev_was_value = is_expr;
-        self.expect_control_paren = false;
+        self.expect_control_paren = None;
         self.last_was_arrow = false;
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.last_was_stmt_end = !is_expr;
-        if self.pending_expr_brace_paren_depth == Some(self.paren_is_control.len()) {
+        if self.pending_expr_brace_paren_depth == Some(self.paren_stack.len()) {
             self.pending_expr_brace_paren_depth = None;
         }
     }
@@ -1729,7 +1743,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         return i + 1;
     }
     if ch == '!' {
-        state.expect_control_paren = false;
+        state.expect_control_paren = None;
         state.last_was_arrow = false;
         state.last_was_async_expr = false;
         state.last_was_dot = false;
@@ -1878,34 +1892,40 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_arrow = false;
         if !preceded_by_dot && matches!(word, "break" | "continue") {
             state.prev_was_value = false;
-            state.expect_control_paren = false;
+            state.expect_control_paren = None;
             state.last_was_stmt_end = true;
             state.expect_jump_label = true;
             return end;
         }
         if !preceded_by_dot && (word == "debugger" || was_jump_label) {
             state.prev_was_value = false;
-            state.expect_control_paren = false;
+            state.expect_control_paren = None;
             state.last_was_stmt_end = true;
             return end;
         }
         if !preceded_by_dot && matches!(word, "if" | "while" | "for" | "with" | "switch" | "catch")
         {
             state.prev_was_value = false;
-            state.expect_control_paren = true;
+            state.expect_control_paren = Some(if word == "for" {
+                ParenKind::ForHeader {
+                    saw_semicolon: false,
+                }
+            } else {
+                ParenKind::Control
+            });
             state.last_was_stmt_end = word == "catch";
             return end;
         }
         if !preceded_by_dot && matches!(word, "else" | "do" | "try" | "finally") {
             state.prev_was_value = false;
-            state.expect_control_paren = false;
+            state.expect_control_paren = None;
             state.last_was_stmt_end = true;
             return end;
         }
         if !preceded_by_dot && word == "async" {
             state.last_was_async_expr = !state.prev_was_value && !state.last_was_stmt_end;
             state.prev_was_value = true;
-            state.expect_control_paren = false;
+            state.expect_control_paren = None;
             state.last_was_stmt_end = false;
             return end;
         }
@@ -1914,30 +1934,53 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             && ((!state.prev_was_value && !state.last_was_stmt_end)
                 || (word == "function" && was_async_expr))
         {
-            state.pending_expr_brace_paren_depth = Some(state.paren_is_control.len());
+            state.pending_expr_brace_paren_depth = Some(state.paren_stack.len());
         }
         // Keep `expect_control_paren` across `for await (...)`.
-        let keep_for_await = !preceded_by_dot && state.expect_control_paren && word == "await";
+        let keep_for_await = if !preceded_by_dot
+            && matches!(
+                state.expect_control_paren,
+                Some(ParenKind::ForHeader { .. })
+            )
+            && word == "await"
+        {
+            state.expect_control_paren
+        } else {
+            None
+        };
+        let in_for_header_before_semi = matches!(
+            state.paren_stack.last(),
+            Some(ParenKind::ForHeader {
+                saw_semicolon: false
+            })
+        );
+        let is_for_of_operator =
+            !preceded_by_dot && word == "of" && in_for_header_before_semi && state.prev_was_value;
+        let is_for_let_decl =
+            !preceded_by_dot && word == "let" && in_for_header_before_semi && !state.prev_was_value;
         state.expect_control_paren = keep_for_await;
         state.last_was_stmt_end = false;
         state.prev_was_value = preceded_by_dot
-            || !matches!(
-                word,
-                "return"
-                    | "typeof"
-                    | "void"
-                    | "delete"
-                    | "throw"
-                    | "new"
-                    | "in"
-                    | "of"
-                    | "instanceof"
-                    | "case"
-                    | "yield"
-                    | "await"
-                    | "else"
-                    | "do"
-            );
+            || !(is_for_of_operator
+                || is_for_let_decl
+                || matches!(
+                    word,
+                    "return"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "throw"
+                        | "new"
+                        | "in"
+                        | "instanceof"
+                        | "case"
+                        | "yield"
+                        | "await"
+                        | "else"
+                        | "do"
+                        | "var"
+                        | "const"
+                ));
         return end;
     }
     state.on_punct();
