@@ -98,7 +98,15 @@ enum TestRegistrarKind {
 fn is_vitest_test_registrar_name(name: &str) -> bool {
     matches!(
         name,
-        "test" | "it" | "beforeEach" | "afterEach" | "beforeAll" | "afterAll" | "bench"
+        "test"
+            | "it"
+            | "beforeEach"
+            | "afterEach"
+            | "beforeAll"
+            | "afterAll"
+            | "onTestFailed"
+            | "onTestFinished"
+            | "bench"
     )
 }
 
@@ -797,6 +805,7 @@ struct PolicyCtx<'a> {
     vitest_namespace_symbols: HashSet<SymbolId>,
     trusted_expect_symbols: HashSet<SymbolId>,
     trusted_lifecycle_symbols: HashSet<SymbolId>,
+    trusted_failure_hook_symbols: HashSet<SymbolId>,
     trusted_test_registrar_symbols: HashSet<SymbolId>,
     trusted_suite_registrar_symbols: HashSet<SymbolId>,
     test_context_symbols: HashSet<SymbolId>,
@@ -841,6 +850,7 @@ impl<'a> PolicyCtx<'a> {
             vitest_namespace_symbols: HashSet::new(),
             trusted_expect_symbols: HashSet::new(),
             trusted_lifecycle_symbols: HashSet::new(),
+            trusted_failure_hook_symbols: HashSet::new(),
             trusted_test_registrar_symbols: HashSet::new(),
             trusted_suite_registrar_symbols: HashSet::new(),
             test_context_symbols: HashSet::new(),
@@ -1195,6 +1205,9 @@ impl<'a> PolicyCtx<'a> {
                                             if self.profile.lifecycle_hook_names().contains(&orig) {
                                                 self.trusted_lifecycle_symbols.insert(sym);
                                             }
+                                            if matches!(orig, "onTestFailed" | "onTestFinished") {
+                                                self.trusted_failure_hook_symbols.insert(sym);
+                                            }
                                             if is_vitest_test_registrar_name(orig) {
                                                 self.trusted_test_registrar_symbols.insert(sym);
                                             }
@@ -1486,6 +1499,9 @@ impl<'a> PolicyCtx<'a> {
                             if self.profile.lifecycle_hook_names().contains(&mp) {
                                 self.trusted_lifecycle_symbols.insert(sym);
                             }
+                            if matches!(mp, "onTestFailed" | "onTestFinished") {
+                                self.trusted_failure_hook_symbols.insert(sym);
+                            }
                             if is_vitest_test_registrar_name(mp) {
                                 self.trusted_test_registrar_symbols.insert(sym);
                             }
@@ -1555,6 +1571,9 @@ impl<'a> PolicyCtx<'a> {
                                     .contains(&key_name.as_str())
                                 {
                                     self.trusted_lifecycle_symbols.insert(sym);
+                                }
+                                if matches!(key_name.as_str(), "onTestFailed" | "onTestFinished") {
+                                    self.trusted_failure_hook_symbols.insert(sym);
                                 }
                                 if is_vitest_test_registrar_name(&key_name) {
                                     self.trusted_test_registrar_symbols.insert(sym);
@@ -1772,21 +1791,80 @@ impl<'a> PolicyCtx<'a> {
 
     fn collect_context_expect_symbols(&mut self) {
         // 1. Seed with trusted Vitest registrar imports and discover custom test runners created
-        //    via `const myTest = test.extend(...)` / `it.extend(...)`.
+        //    via `const myTest = test.extend(...)` / `it.extend(...)`, plus local aliases of
+        //    lifecycle / failure hooks (`const f = onTestFailed`, `const { onTestFailed: f } = v`).
         let mut runner_symbols: HashSet<SymbolId> = self.trusted_test_registrar_symbols.clone();
         loop {
             let mut changed = false;
             for node in self.nodes.iter() {
-                if let AstKind::VariableDeclarator(vd) = node.kind()
-                    && let Some(init) = &vd.init
-                    && (self.expr_is_test_runner_extension(init, &runner_symbols)
-                        || self
-                            .callee_test_registrar_kind(init, &runner_symbols)
-                            .is_some())
-                    && let BindingPattern::BindingIdentifier(id) = &vd.id
-                    && let Some(sym) = id.symbol_id.get()
-                {
-                    changed |= runner_symbols.insert(sym);
+                match node.kind() {
+                    AstKind::VariableDeclarator(vd) => {
+                        let Some(init) = &vd.init else {
+                            continue;
+                        };
+                        if let BindingPattern::BindingIdentifier(id) = &vd.id
+                            && let Some(sym) = id.symbol_id.get()
+                        {
+                            let reg = self.callee_test_registrar_kind(init, &runner_symbols);
+                            if self.expr_is_test_runner_extension(init, &runner_symbols)
+                                || reg.is_some()
+                            {
+                                changed |= runner_symbols.insert(sym);
+                            }
+                            if reg.is_some_and(|(_, is_lc)| is_lc) {
+                                changed |= self.trusted_lifecycle_symbols.insert(sym);
+                            }
+                            if self.expr_is_failure_hook_ref(init) {
+                                changed |= self.trusted_failure_hook_symbols.insert(sym);
+                                changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                changed |= runner_symbols.insert(sym);
+                            }
+                        } else if let BindingPattern::ObjectPattern(obj) = &vd.id
+                            && let Expression::Identifier(ns_id) = unwrap_ts_and_parens(init)
+                            && self
+                                .ref_symbol(ns_id)
+                                .is_some_and(|s| self.vitest_namespace_symbols.contains(&s))
+                        {
+                            for prop in &obj.properties {
+                                if let Some(key) = static_property_key_name(&prop.key, self.source)
+                                    && let BindingPattern::BindingIdentifier(bid) = &prop.value
+                                    && let Some(sym) = bid.symbol_id.get()
+                                {
+                                    if is_vitest_test_registrar_name(&key) {
+                                        changed |= runner_symbols.insert(sym);
+                                    }
+                                    if self.profile.lifecycle_hook_names().contains(&key.as_str()) {
+                                        changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                    }
+                                    if matches!(key.as_str(), "onTestFailed" | "onTestFinished") {
+                                        changed |= self.trusted_failure_hook_symbols.insert(sym);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    AstKind::AssignmentExpression(assign) => {
+                        if let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) = &assign.left
+                            && let Some(sym) = self.ref_symbol(lhs_id)
+                        {
+                            let reg =
+                                self.callee_test_registrar_kind(&assign.right, &runner_symbols);
+                            if self.expr_is_test_runner_extension(&assign.right, &runner_symbols)
+                                || reg.is_some()
+                            {
+                                changed |= runner_symbols.insert(sym);
+                            }
+                            if reg.is_some_and(|(_, is_lc)| is_lc) {
+                                changed |= self.trusted_lifecycle_symbols.insert(sym);
+                            }
+                            if self.expr_is_failure_hook_ref(&assign.right) {
+                                changed |= self.trusted_failure_hook_symbols.insert(sym);
+                                changed |= self.trusted_lifecycle_symbols.insert(sym);
+                                changed |= runner_symbols.insert(sym);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             if !changed {
@@ -4850,6 +4928,7 @@ impl<'a> PolicyCtx<'a> {
                     //     so a caught assertion failure can never recover the constructor.
                     if self.uses_asymmetric_protected_ctor
                         && (prop == "sample"
+                            || matches!(prop, "onTestFailed" | "onTestFinished")
                             || (prop == "expected"
                                 && self.expr_is_error_instance_or_local(&m.object))
                             || (prop == "task" && self.expr_is_test_context(&m.object)))
@@ -4976,6 +5055,7 @@ impl<'a> PolicyCtx<'a> {
                     if self.uses_asymmetric_protected_ctor
                         && let Some((key, _)) = static_string_literal(&m.expression, self.source)
                         && (key == "sample"
+                            || matches!(key.as_str(), "onTestFailed" | "onTestFinished")
                             || (key == "expected"
                                 && self.expr_is_error_instance_or_local(&m.object))
                             || (key == "task" && self.expr_is_test_context(&m.object)))
@@ -5068,8 +5148,9 @@ impl<'a> PolicyCtx<'a> {
                             return;
                         }
                         if self.uses_asymmetric_protected_ctor
-                            && matches!(key.as_str(), "sample" | "task" | "expected")
-                            && self.destructure_source_may_leak_asymmetric_ctor(node_id)
+                            && (matches!(key.as_str(), "onTestFailed" | "onTestFinished")
+                                || (matches!(key.as_str(), "sample" | "task" | "expected")
+                                    && self.destructure_source_may_leak_asymmetric_ctor(node_id)))
                         {
                             self.rejected = true;
                             return;
@@ -5084,8 +5165,10 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                     if self.uses_asymmetric_protected_ctor
-                        && matches!(ap.binding.name.as_str(), "sample" | "task" | "expected")
-                        && self.assign_destructure_source_may_leak_asymmetric_ctor(node_id)
+                        && (matches!(ap.binding.name.as_str(), "onTestFailed" | "onTestFinished")
+                            || (matches!(ap.binding.name.as_str(), "sample" | "task" | "expected")
+                                && self
+                                    .assign_destructure_source_may_leak_asymmetric_ctor(node_id)))
                     {
                         self.rejected = true;
                         return;
@@ -5123,8 +5206,11 @@ impl<'a> PolicyCtx<'a> {
                             return;
                         }
                         if self.uses_asymmetric_protected_ctor
-                            && matches!(key.as_str(), "sample" | "task" | "expected")
-                            && self.assign_destructure_source_may_leak_asymmetric_ctor(node_id)
+                            && (matches!(key.as_str(), "onTestFailed" | "onTestFinished")
+                                || (matches!(key.as_str(), "sample" | "task" | "expected")
+                                    && self.assign_destructure_source_may_leak_asymmetric_ctor(
+                                        node_id,
+                                    )))
                         {
                             self.rejected = true;
                             return;
@@ -5159,7 +5245,10 @@ impl<'a> PolicyCtx<'a> {
                 }
                 AstKind::IdentifierReference(id) => {
                     if self.uses_asymmetric_protected_ctor
-                        && matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
+                        && (matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
+                            || self
+                                .ref_symbol(id)
+                                .is_some_and(|s| self.trusted_failure_hook_symbols.contains(&s)))
                     {
                         self.rejected = true;
                         return;
@@ -6007,14 +6096,21 @@ impl<'a> PolicyCtx<'a> {
             }) {
                 return true;
             }
-            let is_after_hook = match callee {
-                Expression::Identifier(id) => matches!(id.name.as_str(), "afterEach" | "afterAll"),
-                Expression::StaticMemberExpression(m) => {
-                    matches!(m.property.name.as_str(), "afterEach" | "afterAll")
-                }
+            let is_lifecycle_hook = match callee {
+                Expression::Identifier(id) => match self.ref_symbol(id) {
+                    Some(sym) => self.trusted_lifecycle_symbols.contains(&sym),
+                    None => self
+                        .profile
+                        .lifecycle_hook_names()
+                        .contains(&id.name.as_str()),
+                },
+                Expression::StaticMemberExpression(m) => self
+                    .profile
+                    .lifecycle_hook_names()
+                    .contains(&m.property.name.as_str()),
                 _ => false,
             };
-            if is_after_hook
+            if is_lifecycle_hook
                 && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
                 && !self.after_hook_callback_is_zero_param(cb)
             {
@@ -6583,6 +6679,25 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn expr_is_failure_hook_ref(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => match self.ref_symbol(id) {
+                Some(sym) => self.trusted_failure_hook_symbols.contains(&sym),
+                None => matches!(id.name.as_str(), "onTestFailed" | "onTestFinished"),
+            },
+            Expression::StaticMemberExpression(m) => {
+                matches!(m.property.name.as_str(), "onTestFailed" | "onTestFinished")
+                    && match unwrap_ts_and_parens(&m.object) {
+                        Expression::Identifier(ns) => self
+                            .ref_symbol(ns)
+                            .is_some_and(|s| self.vitest_namespace_symbols.contains(&s)),
+                        _ => self.expr_is_test_context(&m.object),
+                    }
+            }
+            _ => false,
+        }
+    }
+
     fn after_hook_callback_is_zero_param(&self, cb: &Expression<'_>) -> bool {
         match unwrap_ts_and_parens(cb) {
             Expression::ArrowFunctionExpression(arrow) => {
@@ -6592,6 +6707,42 @@ impl<'a> PolicyCtx<'a> {
                 func.params.items.is_empty()
                     && func.params.rest.is_none()
                     && !self.span_mentions_arguments_ident(func.span)
+            }
+            Expression::Identifier(id) => {
+                let Some(sym) = self.ref_symbol(id) else {
+                    return false;
+                };
+                if !self
+                    .scoping
+                    .get_resolved_references(sym)
+                    .all(|r| !r.is_write())
+                {
+                    return false;
+                }
+                let decl_node = self.scoping.symbol_declaration(sym);
+                match self.nodes.kind(decl_node) {
+                    AstKind::Function(func) => {
+                        func.params.items.is_empty()
+                            && func.params.rest.is_none()
+                            && !self.span_mentions_arguments_ident(func.span)
+                    }
+                    AstKind::VariableDeclarator(vd) => {
+                        vd.init
+                            .as_ref()
+                            .is_some_and(|init| match unwrap_ts_and_parens(init) {
+                                Expression::ArrowFunctionExpression(arrow) => {
+                                    arrow.params.items.is_empty() && arrow.params.rest.is_none()
+                                }
+                                Expression::FunctionExpression(func) => {
+                                    func.params.items.is_empty()
+                                        && func.params.rest.is_none()
+                                        && !self.span_mentions_arguments_ident(func.span)
+                                }
+                                _ => false,
+                            })
+                    }
+                    _ => false,
+                }
             }
             _ => false,
         }
