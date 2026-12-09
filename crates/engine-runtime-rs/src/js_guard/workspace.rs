@@ -962,10 +962,50 @@ impl VueBindingCollector {
         }
     }
 
+    fn collect_ts_decl_members_from_type(
+        ty: &TSType<'_>,
+        existing: &HashMap<String, Vec<String>>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        match ty {
+            TSType::TSTypeLiteral(lit) => Self::collect_ts_signature_names(&lit.members, out),
+            TSType::TSParenthesizedType(p) => Self::collect_ts_decl_members_from_type(
+                &p.type_annotation,
+                existing,
+                out,
+                depth + 1,
+            ),
+            TSType::TSIntersectionType(inter) => {
+                for t in &inter.types {
+                    Self::collect_ts_decl_members_from_type(t, existing, out, depth + 1);
+                }
+            }
+            TSType::TSTypeReference(tr) => {
+                if let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &tr.type_name
+                    && let Some(members) = existing.get(id.name.as_str())
+                {
+                    out.extend(members.iter().cloned());
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn record_ts_decl(&mut self, decl: &Declaration<'_>) {
         match decl {
             Declaration::TSInterfaceDeclaration(iface) => {
                 let mut names = Vec::new();
+                for heritage in &iface.extends {
+                    if let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &heritage.type_name
+                        && let Some(base_members) = self.ts_type_members.get(id.name.as_str())
+                    {
+                        names.extend(base_members.iter().cloned());
+                    }
+                }
                 Self::collect_ts_signature_names(&iface.body.body, &mut names);
                 if !names.is_empty() {
                     self.ts_type_members
@@ -975,15 +1015,18 @@ impl VueBindingCollector {
                 }
             }
             Declaration::TSTypeAliasDeclaration(alias) => {
-                if let TSType::TSTypeLiteral(lit) = &alias.type_annotation {
-                    let mut names = Vec::new();
-                    Self::collect_ts_signature_names(&lit.members, &mut names);
-                    if !names.is_empty() {
-                        self.ts_type_members
-                            .entry(alias.id.name.as_str().to_string())
-                            .or_default()
-                            .extend(names);
-                    }
+                let mut names = Vec::new();
+                Self::collect_ts_decl_members_from_type(
+                    &alias.type_annotation,
+                    &self.ts_type_members,
+                    &mut names,
+                    0,
+                );
+                if !names.is_empty() {
+                    self.ts_type_members
+                        .entry(alias.id.name.as_str().to_string())
+                        .or_default()
+                        .extend(names);
                 }
             }
             _ => {}
@@ -2851,6 +2894,8 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
                         | "do"
                         | "var"
                         | "const"
+                        | "export"
+                        | "default"
                 ));
         return end;
     }

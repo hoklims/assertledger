@@ -2417,11 +2417,11 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
-    fn expr_resolves_to_callable(&self, expr: &Expression<'_>) -> bool {
+    fn expr_resolves_to_callable(&self, expr: &'a Expression<'a>) -> bool {
         self.expr_resolves_to_callable_inner(expr, 0)
     }
 
-    fn expr_resolves_to_callable_inner(&self, expr: &Expression<'_>, depth: usize) -> bool {
+    fn expr_resolves_to_callable_inner(&self, expr: &'a Expression<'a>, depth: usize) -> bool {
         if depth > 8 {
             return false;
         }
@@ -2455,14 +2455,20 @@ impl<'a> PolicyCtx<'a> {
                 }
                 self.callee_expr_returns_callable(&call.callee, depth + 1)
             }
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                self.resolve_unmutated_class_static_method(expr).is_some()
+                    || self
+                        .resolve_local_member_init(expr, 0)
+                        .is_some_and(|val| self.expr_resolves_to_callable_inner(val, depth + 1))
+            }
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 match self.nodes.kind(decl) {
                     AstKind::Function(_) => true,
-                    AstKind::VariableDeclarator(vd) => vd
-                        .init
-                        .as_ref()
-                        .is_some_and(|init| self.expr_resolves_to_callable_inner(init, depth + 1)),
+                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|init| {
+                        self.resolve_binding_init_expr(&vd.id, init, sym)
+                            .is_some_and(|e| self.expr_resolves_to_callable_inner(e, depth + 1))
+                    }),
                     _ => false,
                 }
             }),
@@ -2470,7 +2476,7 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
-    fn callee_expr_returns_callable(&self, callee: &Expression<'_>, depth: usize) -> bool {
+    fn callee_expr_returns_callable(&self, callee: &'a Expression<'a>, depth: usize) -> bool {
         if depth > 8 {
             return false;
         }
@@ -2488,6 +2494,16 @@ impl<'a> PolicyCtx<'a> {
                     .as_expression()
                     .is_some_and(|e| self.expr_resolves_to_callable_inner(e, depth + 1)),
             },
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                if let Some(f) = self.resolve_unmutated_class_static_method(callee) {
+                    return f
+                        .body
+                        .as_deref()
+                        .is_some_and(|b| self.fn_body_returns_callable(b, depth + 1));
+                }
+                self.resolve_local_member_init(callee, 0)
+                    .is_some_and(|val| self.callee_expr_returns_callable(val, depth + 1))
+            }
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 match self.nodes.kind(decl) {
@@ -2495,10 +2511,10 @@ impl<'a> PolicyCtx<'a> {
                         .body
                         .as_deref()
                         .is_some_and(|b| self.fn_body_returns_callable(b, depth + 1)),
-                    AstKind::VariableDeclarator(vd) => vd
-                        .init
-                        .as_ref()
-                        .is_some_and(|init| self.callee_expr_returns_callable(init, depth + 1)),
+                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|init| {
+                        self.resolve_binding_init_expr(&vd.id, init, sym)
+                            .is_some_and(|e| self.callee_expr_returns_callable(e, depth + 1))
+                    }),
                     _ => false,
                 }
             }),
@@ -2508,7 +2524,7 @@ impl<'a> PolicyCtx<'a> {
 
     fn fn_body_returns_callable(
         &self,
-        body: &oxc_ast::ast::FunctionBody<'_>,
+        body: &'a oxc_ast::ast::FunctionBody<'a>,
         depth: usize,
     ) -> bool {
         if depth > 8 {
@@ -2519,7 +2535,7 @@ impl<'a> PolicyCtx<'a> {
             .any(|stmt| self.stmt_returns_callable(stmt, depth + 1))
     }
 
-    fn stmt_returns_callable(&self, stmt: &Statement<'_>, depth: usize) -> bool {
+    fn stmt_returns_callable(&self, stmt: &'a Statement<'a>, depth: usize) -> bool {
         if depth > 8 {
             return false;
         }
@@ -2900,93 +2916,442 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
-    fn resolve_local_static_member_init<'b>(
-        &'b self,
-        expr: &'b Expression<'b>,
+    fn member_chain_is_mutated_or_escaped(&self, member_node_id: NodeId) -> bool {
+        let mut cur = member_node_id;
+        loop {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_)
+                | AstKind::ChainExpression(_) => {
+                    cur = p;
+                }
+                AstKind::StaticMemberExpression(m)
+                    if expr_span(&m.object) == self.nodes.kind(cur).span() =>
+                {
+                    cur = p;
+                }
+                AstKind::ComputedMemberExpression(m)
+                    if expr_span(&m.object) == self.nodes.kind(cur).span() =>
+                {
+                    cur = p;
+                }
+                AstKind::AssignmentExpression(a) => {
+                    return expr_span(&a.right) != self.nodes.kind(cur).span();
+                }
+                AstKind::UpdateExpression(_)
+                | AstKind::AssignmentTargetPropertyIdentifier(_)
+                | AstKind::AssignmentTargetPropertyProperty(_)
+                | AstKind::ObjectAssignmentTarget(_)
+                | AstKind::ArrayAssignmentTarget(_)
+                | AstKind::AssignmentTargetRest(_) => return true,
+                AstKind::AssignmentTargetWithDefault(d) => {
+                    return expr_span(&d.init) != self.nodes.kind(cur).span();
+                }
+                AstKind::UnaryExpression(u) => {
+                    return u.operator == UnaryOperator::Delete;
+                }
+                AstKind::ForInStatement(f) => {
+                    return f
+                        .left
+                        .span()
+                        .contains_inclusive(self.nodes.kind(cur).span());
+                }
+                AstKind::ForOfStatement(f) => {
+                    return f
+                        .left
+                        .span()
+                        .contains_inclusive(self.nodes.kind(cur).span());
+                }
+                AstKind::CallExpression(call) => {
+                    if call
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .is_some_and(|a0| expr_span(a0) == self.nodes.kind(cur).span())
+                        && let Expression::StaticMemberExpression(cm) =
+                            unwrap_ts_and_parens(&call.callee)
+                        && matches!(
+                            cm.property.name.as_str(),
+                            "assign"
+                                | "defineProperty"
+                                | "defineProperties"
+                                | "set"
+                                | "deleteProperty"
+                                | "setPrototypeOf"
+                        )
+                    {
+                        return true;
+                    }
+                    return false;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn local_object_symbol_is_strictly_unmutated(&self, sym: SymbolId) -> bool {
+        for r in self.scoping.get_resolved_references(sym) {
+            if r.is_write() {
+                return false;
+            }
+            let mut cur = r.node_id();
+            loop {
+                let p = self.nodes.parent_id(cur);
+                if p == cur {
+                    return false;
+                }
+                match self.nodes.kind(p) {
+                    AstKind::ParenthesizedExpression(_)
+                    | AstKind::TSAsExpression(_)
+                    | AstKind::TSSatisfiesExpression(_)
+                    | AstKind::TSTypeAssertion(_)
+                    | AstKind::TSNonNullExpression(_)
+                    | AstKind::ChainExpression(_) => {
+                        cur = p;
+                    }
+                    AstKind::StaticMemberExpression(m)
+                        if expr_span(&m.object) == self.nodes.kind(cur).span() =>
+                    {
+                        if self.member_chain_is_mutated_or_escaped(p) {
+                            return false;
+                        }
+                        break;
+                    }
+                    AstKind::ComputedMemberExpression(m)
+                        if expr_span(&m.object) == self.nodes.kind(cur).span() =>
+                    {
+                        if self.member_chain_is_mutated_or_escaped(p) {
+                            return false;
+                        }
+                        break;
+                    }
+                    AstKind::VariableDeclarator(vd)
+                        if vd
+                            .init
+                            .as_ref()
+                            .is_some_and(|e| expr_span(e) == self.nodes.kind(cur).span())
+                            && matches!(
+                                vd.id,
+                                BindingPattern::ObjectPattern(_) | BindingPattern::ArrayPattern(_)
+                            ) =>
+                    {
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    fn resolve_unmutated_object_expr(
+        &self,
+        expr: &'a Expression<'a>,
         depth: usize,
-    ) -> Option<&'b Expression<'b>> {
+    ) -> Option<&'a oxc_ast::ast::ObjectExpression<'a>> {
         if depth > 4 {
             return None;
         }
-        let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(expr) else {
-            return None;
-        };
-        let prop_name = m.property.name.as_str();
-        let obj_expr = match unwrap_ts_and_parens(&m.object) {
+        match unwrap_ts_and_parens(expr) {
             Expression::ObjectExpression(obj) => Some(obj.as_ref()),
             Expression::Identifier(id) => self.ref_symbol(id).and_then(|sym| {
-                if self
-                    .scoping
-                    .get_resolved_references(sym)
-                    .any(|r| r.is_write())
-                {
+                if !self.local_object_symbol_is_strictly_unmutated(sym) {
                     return None;
                 }
                 let decl = self.scoping.symbol_declaration(sym);
                 match self.nodes.kind(decl) {
-                    AstKind::VariableDeclarator(vd) => {
-                        vd.init
-                            .as_ref()
-                            .and_then(|init| match unwrap_ts_and_parens(init) {
-                                Expression::ObjectExpression(obj) => Some(obj.as_ref()),
-                                _ => None,
-                            })
-                    }
+                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().and_then(|init| {
+                        self.resolve_binding_init_expr(&vd.id, init, sym)
+                            .and_then(|e| self.resolve_unmutated_object_expr(e, depth + 1))
+                    }),
                     _ => None,
                 }
             }),
             other => self
-                .resolve_local_static_member_init(other, depth + 1)
-                .and_then(|init| match unwrap_ts_and_parens(init) {
-                    Expression::ObjectExpression(obj) => Some(obj.as_ref()),
+                .resolve_local_member_init(other, depth + 1)
+                .and_then(|init| self.resolve_unmutated_object_expr(init, depth + 1)),
+        }
+    }
+
+    fn resolve_unmutated_array_expr(
+        &self,
+        expr: &'a Expression<'a>,
+        depth: usize,
+    ) -> Option<&'a oxc_ast::ast::ArrayExpression<'a>> {
+        if depth > 4 {
+            return None;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrayExpression(arr) => Some(arr.as_ref()),
+            Expression::Identifier(id) => self.ref_symbol(id).and_then(|sym| {
+                if !self.local_object_symbol_is_strictly_unmutated(sym) {
+                    return None;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                match self.nodes.kind(decl) {
+                    AstKind::VariableDeclarator(vd) => vd.init.as_ref().and_then(|init| {
+                        self.resolve_binding_init_expr(&vd.id, init, sym)
+                            .and_then(|e| self.resolve_unmutated_array_expr(e, depth + 1))
+                    }),
                     _ => None,
-                }),
-        }?;
-        obj_expr.properties.iter().find_map(|p| {
+                }
+            }),
+            other => self
+                .resolve_local_member_init(other, depth + 1)
+                .and_then(|init| self.resolve_unmutated_array_expr(init, depth + 1)),
+        }
+    }
+
+    fn object_literal_unique_prop_init(
+        &self,
+        obj_expr: &'a oxc_ast::ast::ObjectExpression<'a>,
+        prop_name: &str,
+    ) -> Option<&'a Expression<'a>> {
+        // Fail closed if the object literal contains any spread or computed property that could
+        // dynamically override `prop_name`, or if `prop_name` is duplicated or non-init (getter).
+        let mut matched: Option<&'a Expression<'a>> = None;
+        for p in &obj_expr.properties {
             let ObjectPropertyKind::ObjectProperty(prop) = p else {
                 return None;
             };
             if prop.computed {
                 return None;
             }
-            static_property_key_name(&prop.key, self.source)
-                .filter(|k| k == prop_name)
-                .map(|_| &prop.value)
-        })
+            if static_property_key_name(&prop.key, self.source).as_deref() == Some(prop_name) {
+                if !matches!(prop.kind, oxc_ast::ast::PropertyKind::Init) || matched.is_some() {
+                    return None;
+                }
+                matched = Some(&prop.value);
+            }
+        }
+        matched
     }
 
-    fn expr_resolves_to_numeric_timeout(&self, expr: &Expression<'_>) -> bool {
+    fn array_literal_elem_init<'b>(
+        arr_expr: &'b oxc_ast::ast::ArrayExpression<'b>,
+        index: usize,
+    ) -> Option<&'b Expression<'b>> {
+        if arr_expr
+            .elements
+            .iter()
+            .any(|el| matches!(el, oxc_ast::ast::ArrayExpressionElement::SpreadElement(_)))
+        {
+            return None;
+        }
+        arr_expr.elements.get(index)?.as_expression()
+    }
+
+    fn resolve_unmutated_class_static_prop(
+        &self,
+        obj: &'a Expression<'a>,
+        prop_name: &str,
+    ) -> Option<&'a Expression<'a>> {
+        let Expression::Identifier(id) = unwrap_ts_and_parens(obj) else {
+            return None;
+        };
+        let sym = self.ref_symbol(id)?;
+        if !self.local_object_symbol_is_strictly_unmutated(sym) {
+            return None;
+        }
+        let decl = self.scoping.symbol_declaration(sym);
+        let AstKind::Class(class) = self.nodes.kind(decl) else {
+            return None;
+        };
+        let mut matched: Option<&'a Expression<'a>> = None;
+        for el in &class.body.body {
+            match el {
+                oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.r#static => {
+                    if p.computed {
+                        return None;
+                    }
+                    if static_property_key_name(&p.key, self.source).as_deref() == Some(prop_name) {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = p.value.as_ref();
+                    }
+                }
+                _ => {}
+            }
+        }
+        matched
+    }
+
+    fn resolve_unmutated_class_static_method(
+        &self,
+        expr: &'a Expression<'a>,
+    ) -> Option<&'a oxc_ast::ast::Function<'a>> {
+        let (obj, prop_name) = match unwrap_ts_and_parens(expr) {
+            Expression::StaticMemberExpression(m) => {
+                (&m.object, m.property.name.as_str().to_string())
+            }
+            Expression::ComputedMemberExpression(m) => {
+                let (k, _) = static_string_literal(&m.expression, self.source)?;
+                (&m.object, k)
+            }
+            _ => return None,
+        };
+        let Expression::Identifier(id) = unwrap_ts_and_parens(obj) else {
+            return None;
+        };
+        let sym = self.ref_symbol(id)?;
+        if !self.local_object_symbol_is_strictly_unmutated(sym) {
+            return None;
+        }
+        let decl = self.scoping.symbol_declaration(sym);
+        let AstKind::Class(class) = self.nodes.kind(decl) else {
+            return None;
+        };
+        let mut matched: Option<&'a oxc_ast::ast::Function<'a>> = None;
+        for el in &class.body.body {
+            if let oxc_ast::ast::ClassElement::MethodDefinition(md) = el
+                && md.r#static
+            {
+                if md.computed {
+                    return None;
+                }
+                if static_property_key_name(&md.key, self.source).as_deref()
+                    == Some(prop_name.as_str())
+                {
+                    if !matches!(md.kind, MethodDefinitionKind::Method) || matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(md.value.as_ref());
+                }
+            }
+        }
+        matched
+    }
+
+    fn resolve_local_member_init(
+        &self,
+        expr: &'a Expression<'a>,
+        depth: usize,
+    ) -> Option<&'a Expression<'a>> {
+        if depth > 4 {
+            return None;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::StaticMemberExpression(m) => {
+                let prop_name = m.property.name.as_str();
+                if let Some(obj_expr) = self.resolve_unmutated_object_expr(&m.object, depth + 1) {
+                    return self.object_literal_unique_prop_init(obj_expr, prop_name);
+                }
+                self.resolve_unmutated_class_static_prop(&m.object, prop_name)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                if let Some((prop_name, _)) = static_string_literal(&m.expression, self.source) {
+                    if let Some(obj_expr) = self.resolve_unmutated_object_expr(&m.object, depth + 1)
+                    {
+                        return self.object_literal_unique_prop_init(obj_expr, &prop_name);
+                    }
+                    return self.resolve_unmutated_class_static_prop(&m.object, &prop_name);
+                }
+                if let Expression::NumericLiteral(n) = unwrap_ts_and_parens(&m.expression)
+                    && n.value.is_finite()
+                    && n.value >= 0.0
+                    && n.value.fract() == 0.0
+                    && let Some(arr_expr) = self.resolve_unmutated_array_expr(&m.object, depth + 1)
+                {
+                    return Self::array_literal_elem_init(arr_expr, n.value as usize);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_binding_init_expr(
+        &self,
+        pat: &'a BindingPattern<'a>,
+        init: &'a Expression<'a>,
+        target_sym: SymbolId,
+    ) -> Option<&'a Expression<'a>> {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => {
+                (id.symbol_id.get() == Some(target_sym)).then_some(init)
+            }
+            BindingPattern::ObjectPattern(obj_pat) => {
+                let obj_expr = self.resolve_unmutated_object_expr(init, 0)?;
+                for prop in &obj_pat.properties {
+                    if prop.computed {
+                        continue;
+                    }
+                    let Some(key) = static_property_key_name(&prop.key, self.source) else {
+                        continue;
+                    };
+                    if let Some(val) = self.object_literal_unique_prop_init(obj_expr, &key)
+                        && let Some(found) =
+                            self.resolve_binding_init_expr(&prop.value, val, target_sym)
+                    {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BindingPattern::ArrayPattern(arr_pat) => {
+                let arr_expr = self.resolve_unmutated_array_expr(init, 0)?;
+                for (idx, elem) in arr_pat.elements.iter().enumerate() {
+                    let Some(el_pat) = elem else {
+                        continue;
+                    };
+                    if let Some(val) = Self::array_literal_elem_init(arr_expr, idx)
+                        && let Some(found) = self.resolve_binding_init_expr(el_pat, val, target_sym)
+                    {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BindingPattern::AssignmentPattern(_) => None,
+        }
+    }
+
+    fn expr_resolves_to_numeric_timeout(&self, expr: &'a Expression<'a>) -> bool {
         match unwrap_ts_and_parens(expr) {
             Expression::NumericLiteral(_)
             | Expression::UnaryExpression(_)
             | Expression::BinaryExpression(_) => true,
-            Expression::StaticMemberExpression(_) => self
-                .resolve_local_static_member_init(expr, 0)
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => self
+                .resolve_local_member_init(expr, 0)
                 .is_some_and(|val| self.expr_resolves_to_numeric_timeout(val)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 matches!(
                     self.nodes.kind(decl),
                     AstKind::VariableDeclarator(vd)
-                        if vd.init.as_ref().is_some_and(|init| self.expr_resolves_to_numeric_timeout(init))
+                        if vd.init.as_ref().is_some_and(|init| {
+                            self.resolve_binding_init_expr(&vd.id, init, sym)
+                                .is_some_and(|e| self.expr_resolves_to_numeric_timeout(e))
+                        })
                 )
             }),
             _ => false,
         }
     }
 
-    fn expr_resolves_to_options_object(&self, expr: &Expression<'_>) -> bool {
+    fn expr_resolves_to_options_object(&self, expr: &'a Expression<'a>) -> bool {
         match unwrap_ts_and_parens(expr) {
             Expression::ObjectExpression(_) => true,
-            Expression::StaticMemberExpression(_) => self
-                .resolve_local_static_member_init(expr, 0)
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => self
+                .resolve_local_member_init(expr, 0)
                 .is_some_and(|val| self.expr_resolves_to_options_object(val)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 matches!(
                     self.nodes.kind(decl),
                     AstKind::VariableDeclarator(vd)
-                        if vd.init.as_ref().is_some_and(|init| self.expr_resolves_to_options_object(init))
+                        if vd.init.as_ref().is_some_and(|init| {
+                            self.resolve_binding_init_expr(&vd.id, init, sym)
+                                .is_some_and(|e| self.expr_resolves_to_options_object(e))
+                        })
                 )
             }),
             _ => false,
@@ -3016,7 +3381,7 @@ impl<'a> PolicyCtx<'a> {
 
     fn register_callback_expr_for_context(
         &mut self,
-        expr: &Expression<'_>,
+        expr: &'a Expression<'a>,
         ctx_param_idx: usize,
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
@@ -3167,19 +3532,87 @@ impl<'a> PolicyCtx<'a> {
                             depth + 1,
                         )
                     }
+                    Expression::StaticMemberExpression(_)
+                    | Expression::ComputedMemberExpression(_) => {
+                        if let Some(func) =
+                            self.resolve_unmutated_class_static_method(&wrapper_call.callee)
+                        {
+                            let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                            return self.register_returned_callbacks_from_fn_body(
+                                func.body.as_deref(),
+                                Some(&forwarded),
+                                ctx_param_idx,
+                                callback_fn_syms,
+                                factory_call_syms,
+                                depth + 1,
+                            );
+                        }
+                        let Some(resolved) =
+                            self.resolve_local_member_init(&wrapper_call.callee, 0)
+                        else {
+                            return false;
+                        };
+                        match unwrap_ts_and_parens(resolved) {
+                            Expression::Identifier(callee_id) => {
+                                if let Some(sym) = self.ref_symbol(callee_id)
+                                    && self.symbol_has_local_fn_or_var_decl(sym)
+                                {
+                                    factory_call_syms.insert((sym, ctx_param_idx));
+                                    return true;
+                                }
+                                false
+                            }
+                            Expression::ArrowFunctionExpression(arrow) => self
+                                .register_returned_callbacks_from_arrow(
+                                    arrow,
+                                    ctx_param_idx,
+                                    callback_fn_syms,
+                                    factory_call_syms,
+                                    depth + 1,
+                                ),
+                            Expression::FunctionExpression(func) => {
+                                let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                                self.register_returned_callbacks_from_fn_body(
+                                    func.body.as_deref(),
+                                    Some(&forwarded),
+                                    ctx_param_idx,
+                                    callback_fn_syms,
+                                    factory_call_syms,
+                                    depth + 1,
+                                )
+                            }
+                            _ => false,
+                        }
+                    }
                     _ => false,
                 }
+            }
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                if let Some(func) = self.resolve_unmutated_class_static_method(expr) {
+                    self.register_test_callback_context_param(&func.params.items, ctx_param_idx);
+                    return true;
+                }
+                self.resolve_local_member_init(expr, 0).is_some_and(|val| {
+                    self.register_callback_expr_for_context(
+                        val,
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth + 1,
+                    )
+                })
             }
             _ => false,
         }
     }
 
-    fn expr_is_wrapper_callback_arg(&self, expr: &Expression<'_>) -> bool {
+    fn expr_is_wrapper_callback_arg(&self, expr: &'a Expression<'a>) -> bool {
         match unwrap_ts_and_parens(expr) {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
-            Expression::Identifier(_) | Expression::CallExpression(_) => {
-                self.expr_resolves_to_callable(expr)
-            }
+            Expression::Identifier(_)
+            | Expression::CallExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_) => self.expr_resolves_to_callable(expr),
             Expression::ConditionalExpression(c) => {
                 self.expr_is_wrapper_callback_arg(&c.consequent)
                     || self.expr_is_wrapper_callback_arg(&c.alternate)
@@ -3342,8 +3775,11 @@ impl<'a> PolicyCtx<'a> {
                 let Some(init) = &vd.init else {
                     return false;
                 };
+                let Some(bound_expr) = self.resolve_binding_init_expr(&vd.id, init, sym) else {
+                    return false;
+                };
                 self.register_callback_expr_for_context(
-                    init,
+                    bound_expr,
                     ctx_param_idx,
                     callback_fn_syms,
                     factory_call_syms,
@@ -3437,7 +3873,7 @@ impl<'a> PolicyCtx<'a> {
 
     fn register_returned_callbacks_from_arrow(
         &mut self,
-        arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
+        arrow: &'a oxc_ast::ast::ArrowFunctionExpression<'a>,
         ctx_param_idx: usize,
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
@@ -3475,7 +3911,7 @@ impl<'a> PolicyCtx<'a> {
 
     fn register_returned_callbacks_from_fn_body(
         &mut self,
-        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        body: Option<&'a oxc_ast::ast::FunctionBody<'a>>,
         forwarded_params: Option<&HashSet<SymbolId>>,
         ctx_param_idx: usize,
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
@@ -3505,7 +3941,7 @@ impl<'a> PolicyCtx<'a> {
     #[allow(clippy::too_many_arguments)]
     fn visit_stmt_for_returned_callbacks(
         &mut self,
-        stmt: &Statement<'_>,
+        stmt: &'a Statement<'a>,
         forwarded_params: Option<&HashSet<SymbolId>>,
         ctx_param_idx: usize,
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,

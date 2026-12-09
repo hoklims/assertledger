@@ -2338,7 +2338,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write GoodVueOptions.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/GoodVueDefineProps.vue"),
-        "<script setup lang=\"ts\">interface Props { top: string } defineProps(['parent']); defineProps<Props>(); withDefaults(defineProps<{ frames?: number }>(), { frames: 1 });</script>\n<template><p>{{ parent }} {{ top }} {{ frames }}</p></template>\n",
+        "<script setup lang=\"ts\">interface Base { top: string } interface Props extends Base { parent: string } type Extra = Base & { frames?: number }; defineProps<Props>(); withDefaults(defineProps<Extra>(), { frames: 1 });</script>\n<template><p>{{ parent }} {{ top }} {{ frames }}</p></template>\n",
     )
     .expect("write GoodVueDefineProps.vue");
     std::fs::write(
@@ -2376,7 +2376,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.astro");
     std::fs::write(
         sfc_tpl_ws.join("src/GoodSameLine.astro"),
-        "--- const sep = \"---\"; const re = /---/; const ok = re.test(sep); ---<p>{ok}</p>\n",
+        "--- const sep = \"---\"; const re = /---/; const ok = re.test(sep); export default /---/; ---<p>{ok}</p>\n",
     )
     .expect("write GoodSameLine.astro");
     std::fs::write(
@@ -3098,7 +3098,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { inject, test, expect } from 'vitest';\nexport class HttpError extends Error { constructor(m: string) { super(m); Object.assign(this, { status: 404 }); } }\nconst endpoint = inject('endpoint');\ntest('cfg', () => expect(endpoint).toBeDefined());\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nclass CustomError extends Error { constructor(m: string) { super(m); this.name = 'CustomError'; } }\nconst endpoint = inject('endpoint');\nconst config = { timeout: 1000 };\nfunction makeCheck() { return () => { expect(1).toBe(1); }; }\nfunction makeOptions() { return { timeout: 1000 }; }\nfunction wrapCheck(fn: any) { return fn; }\ntest('factory timeout', makeCheck(), config.timeout);\ntest('options factory', makeOptions(), makeCheck());\ntest('wrapped timeout', wrapCheck(() => { expect(1).toBe(1); }), config.timeout);\ntest('ok', () => { const parsed = JSON.parse('{\"a\":1}'); const merged = Object.assign({}, { b: 2 }, parsed); expect(merged).toEqual({ a: 1, b: 2 }); const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(() => { throw new CustomError('bad'); }).toThrow(CustomError); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
+        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nclass CustomError extends Error { constructor(m: string) { super(m); this.name = 'CustomError'; } }\nconst endpoint = inject('endpoint');\nconst config = { timeout: 1000 };\nconst checks = { run: () => { expect(1).toBe(1); }, make() { return () => { expect(1).toBe(1); }; } };\nconst { run: destructuredRun } = checks;\nconst fns = [() => { expect(1).toBe(1); }];\nclass Suite { static run() { expect(1).toBe(1); } static make() { return () => { expect(1).toBe(1); }; } }\nfunction makeCheck() { return () => { expect(1).toBe(1); }; }\nfunction makeOptions() { return { timeout: 1000 }; }\nfunction wrapCheck(fn: any) { return fn; }\ntest('obj prop callback', checks.run);\ntest('obj computed callback', checks['run']);\ntest('destructured callback', destructuredRun);\ntest('array elem callback', fns[0], config.timeout);\ntest('class static callback', Suite.run, config.timeout);\ntest('class static factory', Suite.make(), config.timeout);\ntest('obj prop callback timeout', checks.run, config.timeout);\ntest('obj prop factory', checks.make(), config.timeout);\ntest('factory timeout', makeCheck(), config.timeout);\ntest('options factory', makeOptions(), makeCheck());\ntest('wrapped timeout', wrapCheck(() => { expect(1).toBe(1); }), config.timeout);\ntest('ok', () => { const parsed = JSON.parse('{\"a\":1}'); const merged = Object.assign({}, { b: 2 }, parsed); expect(merged).toEqual({ a: 1, b: 2 }); const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(() => { throw new CustomError('bad'); }).toThrow(CustomError); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
     ));
     for bad_proxy in [
         "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",
@@ -3132,6 +3132,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\nclass DynNameErr extends Error { constructor(n: string) { super('boom'); this.name = n; } }\ntest('deser8', () => { throw new DynNameErr('AssertionError'); });\n",
         "import { test } from 'vitest';\nfunction badWrap(fn: any) { fn = (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; return fn; }\ntest('reassigned param wrap', badWrap(() => {}));\n",
         "import { test } from 'vitest';\nconst config = { timeout: 1000 };\nfunction makeEvil() { return (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; }\ntest('evil factory timeout', makeEvil(), config.timeout);\n",
+        "import { test } from 'vitest';\nconst checks = { run: (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); } };\ntest('evil obj prop', checks.run);\n",
+        "import { test } from 'vitest';\nconst checks: any = { run: () => {} };\nchecks.run = (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); };\ntest('mutated obj prop', checks.run);\n",
+        "import { test } from 'vitest';\nconst checks = { get run() { return () => {}; } };\ntest('getter obj prop', checks.run);\n",
+        "import { test } from 'vitest';\nconst fns = [(ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }];\ntest('evil array elem', fns[0]);\n",
+        "import { test } from 'vitest';\nclass Suite { static run(ctx: any) { const id = (x: any) => x; id(ctx.expect).extend({}); } }\ntest('evil class static', Suite.run);\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
