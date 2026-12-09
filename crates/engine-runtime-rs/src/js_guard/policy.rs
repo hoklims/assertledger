@@ -809,6 +809,7 @@ struct PolicyCtx<'a> {
     error_subclass_symbols: HashSet<SymbolId>,
     error_subclass_spans: Vec<oxc_span::Span>,
     opaque_object_symbols: HashSet<SymbolId>,
+    uses_asymmetric_protected_ctor: bool,
     safe_literal_dom_symbols: HashSet<SymbolId>,
     tainted_dom_symbols: HashSet<SymbolId>,
     aliased_reflect: bool,
@@ -851,6 +852,7 @@ impl<'a> PolicyCtx<'a> {
             error_subclass_symbols: HashSet::new(),
             error_subclass_spans: Vec::new(),
             opaque_object_symbols: HashSet::new(),
+            uses_asymmetric_protected_ctor: false,
             safe_literal_dom_symbols: HashSet::new(),
             tainted_dom_symbols: HashSet::new(),
             aliased_reflect: false,
@@ -4459,6 +4461,18 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    // 4c. When `expect.any(Function)` / `expect.any(Object)` is used in the file,
+                    //     block extracting `.sample`, reading `err.expected`, or reading `ctx.task`
+                    //     so a caught assertion failure can never recover the constructor.
+                    if self.uses_asymmetric_protected_ctor
+                        && (prop == "sample"
+                            || (prop == "expected"
+                                && self.expr_is_error_instance_or_local(&m.object))
+                            || (prop == "task" && self.expr_is_test_context(&m.object)))
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                 }
                 AstKind::JSXMemberExpression(jm) => {
                     // Apply dangerous-member and protected-receiver rules to JSX tag members
@@ -4575,6 +4589,16 @@ impl<'a> PolicyCtx<'a> {
                             return;
                         }
                     }
+                    if self.uses_asymmetric_protected_ctor
+                        && let Some((key, _)) = static_string_literal(&m.expression, self.source)
+                        && (key == "sample"
+                            || (key == "expected"
+                                && self.expr_is_error_instance_or_local(&m.object))
+                            || (key == "task" && self.expr_is_test_context(&m.object)))
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                 }
                 AstKind::AssignmentExpression(assign) => {
                     if self.assignment_is_forbidden(&assign.left, &assign.right, assign.operator) {
@@ -4652,17 +4676,30 @@ impl<'a> PolicyCtx<'a> {
                     }
                     // Reject destructuring `expect` mutators (`const { extend } = ctx.expect` /
                     // `const { ['extend']: f } = e`) from any expect-like source.
-                    if let Some(key) = self.binding_property_static_key(bp)
-                        && is_expect_mutator_member(&key)
-                        && self.destructure_parent_is_expect_like(node_id)
-                    {
-                        self.rejected = true;
-                        return;
+                    if let Some(key) = self.binding_property_static_key(bp) {
+                        if is_expect_mutator_member(&key)
+                            && self.destructure_parent_is_expect_like(node_id)
+                        {
+                            self.rejected = true;
+                            return;
+                        }
+                        if self.uses_asymmetric_protected_ctor
+                            && matches!(key.as_str(), "sample" | "task" | "expected")
+                        {
+                            self.rejected = true;
+                            return;
+                        }
                     }
                 }
                 AstKind::AssignmentTargetPropertyIdentifier(ap) => {
                     if is_expect_mutator_member(ap.binding.name.as_str())
                         && self.assign_destructure_parent_is_expect_like(node_id)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    if self.uses_asymmetric_protected_ctor
+                        && matches!(ap.binding.name.as_str(), "sample" | "task" | "expected")
                     {
                         self.rejected = true;
                         return;
@@ -4692,12 +4729,19 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    if let Some(key) = self.assign_target_property_static_key(ap)
-                        && is_expect_mutator_member(&key)
-                        && self.assign_destructure_parent_is_expect_like(node_id)
-                    {
-                        self.rejected = true;
-                        return;
+                    if let Some(key) = self.assign_target_property_static_key(ap) {
+                        if is_expect_mutator_member(&key)
+                            && self.assign_destructure_parent_is_expect_like(node_id)
+                        {
+                            self.rejected = true;
+                            return;
+                        }
+                        if self.uses_asymmetric_protected_ctor
+                            && matches!(key.as_str(), "sample" | "task" | "expected")
+                        {
+                            self.rejected = true;
+                            return;
+                        }
                     }
                 }
                 AstKind::TaggedTemplateExpression(tt) => {
@@ -4727,6 +4771,10 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::IdentifierReference(id) => {
+                    if self.uses_asymmetric_protected_ctor && id.name.as_str() == "onTestFailed" {
+                        self.rejected = true;
+                        return;
+                    }
                     if self.identifier_reference_is_forbidden(node_id, id) {
                         self.rejected = true;
                         return;
@@ -5656,13 +5704,19 @@ impl<'a> PolicyCtx<'a> {
                     | "keys"
                     | "getOwnPropertyNames"
                     | "getOwnPropertySymbols"
+                    | "getOwnPropertyDescriptors"
                     | "create"
             ) && matches!(obj, Expression::Identifier(id) if id.name.as_str() == "Object")
                 && call
                     .arguments
                     .first()
                     .and_then(|a| a.as_expression())
-                    .is_some_and(|target| self.expr_touches_protected_or_global(target))
+                    .is_some_and(|target| {
+                        self.expr_touches_protected_or_global(target)
+                            || (self.uses_asymmetric_protected_ctor
+                                && (self.expr_is_error_instance_or_local(target)
+                                    || self.expr_is_test_context(target)))
+                    })
             {
                 return true;
             }
@@ -5808,6 +5862,30 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn collect_error_subclasses_and_opaque_objects(&mut self) {
+        // 0. Detect whether this file passes a protected constructor (`Function` / `Object`)
+        //    to an asymmetric matcher (`expect.any(Function)` / `expect.any(Object)`).
+        for node in self.nodes.iter() {
+            if let AstKind::CallExpression(call) = node.kind()
+                && let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee)
+                && m.property.name.as_str() == "any"
+                && call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|arg| {
+                        matches!(
+                            unwrap_ts_and_parens(arg),
+                            Expression::Identifier(id)
+                                if matches!(id.name.as_str(), "Function" | "Object")
+                                    && self.ref_symbol(id).is_none()
+                        )
+                    })
+            {
+                self.uses_asymmetric_protected_ctor = true;
+                break;
+            }
+        }
+
         // 1. Fixed-point collect all `class ... extends Error` (directly or transitively).
         for _ in 0..8 {
             let mut changed = false;
@@ -6364,10 +6442,12 @@ impl<'a> PolicyCtx<'a> {
 
     /// Confines asymmetric matcher calls like `expect.any(Function)` / `expect.any(Object)`
     /// (which expose the passed constructor on `.sample` at runtime) so they can ONLY appear
-    /// inside arguments to trusted `expect(...)` matcher invocations (optionally wrapped in plain
-    /// object/array literals or `expect.objectContaining(...)` / `expect.arrayContaining(...)`).
+    /// inside arguments to non-soft trusted `expect(...)` matcher invocations that are NOT
+    /// enclosed in a `try` block or catchable helper/callback (preventing recovery of `Function`
+    /// / `Object` from a caught assertion error's `expected.sample`).
     fn expect_any_call_is_confined(&self, call_node_id: NodeId) -> bool {
         let mut cur = call_node_id;
+        let mut expect_matcher_call_id: Option<NodeId> = None;
         for _ in 0..16 {
             let p = self.nodes.parent_id(cur);
             if p == cur {
@@ -6398,10 +6478,95 @@ impl<'a> PolicyCtx<'a> {
                             continue;
                         }
                         if self.expr_is_expect_matcher_receiver(&m.object) {
-                            return true;
+                            expect_matcher_call_id = Some(p);
+                            break;
                         }
                     }
                     return false;
+                }
+                _ => return false,
+            }
+        }
+        let Some(expect_call_id) = expect_matcher_call_id else {
+            return false;
+        };
+        // Ensure the enclosing `expect(...)` matcher call cannot be caught by `try/catch`,
+        // a helper invoked inside `try/catch`, `.catch(...)`, `new Promise(...)`, or
+        // `expect(() => ...).toThrow()`. Every enclosing function must be a direct test/suite
+        // registration callback (never a helper, hook, or promise/expect wrapper).
+        let mut anc = expect_call_id;
+        loop {
+            let p = self.nodes.parent_id(anc);
+            if p == anc {
+                break;
+            }
+            match self.nodes.kind(p) {
+                AstKind::TryStatement(_) => return false,
+                AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)
+                    if !self.fn_node_is_direct_test_or_suite_callback(p) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+            anc = p;
+        }
+        true
+    }
+
+    fn fn_node_is_direct_test_or_suite_callback(&self, fn_node_id: NodeId) -> bool {
+        let mut cur = fn_node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_) => {
+                    cur = p;
+                }
+                AstKind::CallExpression(call) => {
+                    if expr_span(unwrap_parens(&call.callee)) == self.nodes.kind(cur).span() {
+                        return false;
+                    }
+                    return self.callee_is_test_or_suite_registrar(&call.callee);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn callee_is_test_or_suite_registrar(&self, callee: &Expression<'_>) -> bool {
+        let mut cur = unwrap_ts_and_parens(callee);
+        for _ in 0..8 {
+            match cur {
+                Expression::Identifier(id) => {
+                    let name = id.name.as_str();
+                    return matches!(name, "test" | "it" | "describe" | "suite")
+                        || self
+                            .ref_symbol(id)
+                            .is_some_and(|s| self.trusted_test_registrar_symbols.contains(&s));
+                }
+                Expression::StaticMemberExpression(m) => {
+                    let prop = m.property.name.as_str();
+                    if matches!(prop, "test" | "it" | "describe" | "suite")
+                        && matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(ns)
+                                if self.ref_symbol(ns).is_some_and(|s| self.vitest_namespace_symbols.contains(&s))
+                        )
+                    {
+                        return true;
+                    }
+                    cur = unwrap_ts_and_parens(&m.object);
+                }
+                Expression::CallExpression(inner) => {
+                    cur = unwrap_ts_and_parens(&inner.callee);
                 }
                 _ => return false,
             }
@@ -6436,7 +6601,7 @@ impl<'a> PolicyCtx<'a> {
                         Expression::Identifier(e) => self.is_trusted_expect_ident(e),
                         Expression::StaticMemberExpression(m) => {
                             let prop = m.property.name.as_str();
-                            if matches!(prop, "soft" | "poll") {
+                            if prop == "poll" {
                                 matches!(
                                     unwrap_parens(&m.object),
                                     Expression::Identifier(e) if self.is_trusted_expect_ident(e)

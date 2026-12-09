@@ -2819,7 +2819,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) })); });\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { test, expect } from 'vitest';\ntest('cb', () => { expect(() => {}).toEqual(expect.any(Function)); expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) })); });\n"
+        "import { describe, test, expect } from 'vitest';\ndescribe('s', () => {\n  test('cb', () => {\n    try { JSON.parse('1'); } catch (e) { expect(e).toBeInstanceOf(Error); }\n    expect(() => {}).toEqual(expect.any(Function));\n    expect({ f: () => {} }).toEqual(expect.objectContaining({ f: expect.any(Function) }));\n  });\n});\n"
     ));
     for bad_any in [
         "const f = Function('return 1');\n",
@@ -2827,6 +2827,14 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "const m = expect.any(Function);\nm.sample('return 1')();\n",
         "const { sample } = expect.any(Function);\nsample('return 1')();\n",
         "expect.objectContaining({ f: expect.any(Function) }).sample.f.sample('return 1')();\n",
+        // Caught assertion failure MUST NOT leak `expect.any(Function)` / `expect.any(Object)` via `err.expected.sample` or hooks!
+        "import { test, expect } from 'vitest';\ntest('catch', () => { try { expect(0).toEqual(expect.any(Function)); } catch (e: any) { e.expected.sample('expect.extend({})')(); } });\n",
+        "import { test, expect } from 'vitest';\ntest('catch2', () => { try { expect(0).toEqual(expect.any(Function)); } catch (e: any) { Object.values(e); } });\n",
+        "import { test, expect } from 'vitest';\nfunction trigger() { expect(0).toEqual(expect.any(Function)); }\ntest('helper', () => { try { trigger(); } catch (e: any) { void e; } });\n",
+        "import { test, expect } from 'vitest';\ntest('soft', () => { expect.soft(0).toEqual(expect.any(Function)); });\n",
+        "import { test, afterEach, expect } from 'vitest';\nafterEach((ctx: any) => { void ctx.task.result.errors; });\ntest('hook', () => { expect(0).toEqual(expect.any(Function)); });\n",
+        "import { test, expect, onTestFailed } from 'vitest';\ntest('otf', () => { onTestFailed(() => {}); expect(0).toEqual(expect.any(Function)); });\n",
+        "import { test, expect } from 'vitest';\ntest('catchObj', () => { try { expect(0).toEqual(expect.any(Object)); } catch (e: any) { e.expected.sample.defineProperty(globalThis, 'x', { value: 1 }); } });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_any),
