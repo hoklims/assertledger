@@ -1522,7 +1522,7 @@ fn extract_vue_style_v_bind_blocks(
 }
 
 fn is_js_ident_continue(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '$' | '\u{200C}' | '\u{200D}')
+    oxc_syntax::identifier::is_identifier_part(ch)
 }
 
 fn consume_js_unicode_escape(src: &str, i: usize) -> Option<usize> {
