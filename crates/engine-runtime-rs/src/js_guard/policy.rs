@@ -2427,8 +2427,34 @@ impl<'a> PolicyCtx<'a> {
         }
         match unwrap_ts_and_parens(expr) {
             Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => true,
-            Expression::CallExpression(call) => Self::callee_bind_target(&call.callee, self.source)
-                .is_some_and(|target| self.expr_resolves_to_callable_inner(target, depth + 1)),
+            Expression::ConditionalExpression(c) => {
+                self.expr_resolves_to_callable_inner(&c.consequent, depth + 1)
+                    || self.expr_resolves_to_callable_inner(&c.alternate, depth + 1)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_resolves_to_callable_inner(&l.left, depth + 1)
+                    || self.expr_resolves_to_callable_inner(&l.right, depth + 1)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|e| self.expr_resolves_to_callable_inner(e, depth + 1)),
+            Expression::CallExpression(call) => {
+                if let Some(target) = Self::callee_bind_target(&call.callee, self.source) {
+                    return self.expr_resolves_to_callable_inner(target, depth + 1);
+                }
+                if let Some(forwarded) = self.wrapper_forwarded_param_indices(&call.callee)
+                    && forwarded.into_iter().any(|idx| {
+                        call.arguments
+                            .get(idx)
+                            .and_then(|a| a.as_expression())
+                            .is_some_and(|arg| self.expr_resolves_to_callable_inner(arg, depth + 1))
+                    })
+                {
+                    return true;
+                }
+                self.callee_expr_returns_callable(&call.callee, depth + 1)
+            }
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 match self.nodes.kind(decl) {
@@ -2440,6 +2466,107 @@ impl<'a> PolicyCtx<'a> {
                     _ => false,
                 }
             }),
+            _ => false,
+        }
+    }
+
+    fn callee_expr_returns_callable(&self, callee: &Expression<'_>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match unwrap_ts_and_parens(callee) {
+            Expression::FunctionExpression(f) => f
+                .body
+                .as_deref()
+                .is_some_and(|b| self.fn_body_returns_callable(b, depth + 1)),
+            Expression::ArrowFunctionExpression(a) => match &a.body {
+                oxc_ast::ast::ArrowFunctionBody::FunctionBody(b) => {
+                    self.fn_body_returns_callable(b, depth + 1)
+                }
+                _ => a
+                    .body
+                    .as_expression()
+                    .is_some_and(|e| self.expr_resolves_to_callable_inner(e, depth + 1)),
+            },
+            Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
+                let decl = self.scoping.symbol_declaration(sym);
+                match self.nodes.kind(decl) {
+                    AstKind::Function(f) => f
+                        .body
+                        .as_deref()
+                        .is_some_and(|b| self.fn_body_returns_callable(b, depth + 1)),
+                    AstKind::VariableDeclarator(vd) => vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|init| self.callee_expr_returns_callable(init, depth + 1)),
+                    _ => false,
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    fn fn_body_returns_callable(
+        &self,
+        body: &oxc_ast::ast::FunctionBody<'_>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        body.statements
+            .iter()
+            .any(|stmt| self.stmt_returns_callable(stmt, depth + 1))
+    }
+
+    fn stmt_returns_callable(&self, stmt: &Statement<'_>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match stmt {
+            Statement::ReturnStatement(ret) => ret
+                .argument
+                .as_ref()
+                .is_some_and(|arg| self.expr_resolves_to_callable_inner(arg, depth + 1)),
+            Statement::BlockStatement(b) => b
+                .body
+                .iter()
+                .any(|s| self.stmt_returns_callable(s, depth + 1)),
+            Statement::IfStatement(i) => {
+                self.stmt_returns_callable(&i.consequent, depth + 1)
+                    || i.alternate
+                        .as_ref()
+                        .is_some_and(|alt| self.stmt_returns_callable(alt, depth + 1))
+            }
+            Statement::SwitchStatement(sw) => sw.cases.iter().any(|c| {
+                c.consequent
+                    .iter()
+                    .any(|s| self.stmt_returns_callable(s, depth + 1))
+            }),
+            Statement::TryStatement(t) => {
+                t.block
+                    .body
+                    .iter()
+                    .any(|s| self.stmt_returns_callable(s, depth + 1))
+                    || t.handler.as_ref().is_some_and(|h| {
+                        h.body
+                            .body
+                            .iter()
+                            .any(|s| self.stmt_returns_callable(s, depth + 1))
+                    })
+                    || t.finalizer.as_ref().is_some_and(|f| {
+                        f.body
+                            .iter()
+                            .any(|s| self.stmt_returns_callable(s, depth + 1))
+                    })
+            }
+            Statement::ForStatement(f) => self.stmt_returns_callable(&f.body, depth + 1),
+            Statement::ForInStatement(f) => self.stmt_returns_callable(&f.body, depth + 1),
+            Statement::ForOfStatement(f) => self.stmt_returns_callable(&f.body, depth + 1),
+            Statement::WhileStatement(w) => self.stmt_returns_callable(&w.body, depth + 1),
+            Statement::DoWhileStatement(d) => self.stmt_returns_callable(&d.body, depth + 1),
+            Statement::LabeledStatement(l) => self.stmt_returns_callable(&l.body, depth + 1),
+            Statement::WithStatement(w) => self.stmt_returns_callable(&w.body, depth + 1),
             _ => false,
         }
     }
@@ -2773,22 +2900,75 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn resolve_local_static_member_init<'b>(
+        &'b self,
+        expr: &'b Expression<'b>,
+        depth: usize,
+    ) -> Option<&'b Expression<'b>> {
+        if depth > 4 {
+            return None;
+        }
+        let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(expr) else {
+            return None;
+        };
+        let prop_name = m.property.name.as_str();
+        let obj_expr = match unwrap_ts_and_parens(&m.object) {
+            Expression::ObjectExpression(obj) => Some(obj.as_ref()),
+            Expression::Identifier(id) => self.ref_symbol(id).and_then(|sym| {
+                if self
+                    .scoping
+                    .get_resolved_references(sym)
+                    .any(|r| r.is_write())
+                {
+                    return None;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                match self.nodes.kind(decl) {
+                    AstKind::VariableDeclarator(vd) => {
+                        vd.init
+                            .as_ref()
+                            .and_then(|init| match unwrap_ts_and_parens(init) {
+                                Expression::ObjectExpression(obj) => Some(obj.as_ref()),
+                                _ => None,
+                            })
+                    }
+                    _ => None,
+                }
+            }),
+            other => self
+                .resolve_local_static_member_init(other, depth + 1)
+                .and_then(|init| match unwrap_ts_and_parens(init) {
+                    Expression::ObjectExpression(obj) => Some(obj.as_ref()),
+                    _ => None,
+                }),
+        }?;
+        obj_expr.properties.iter().find_map(|p| {
+            let ObjectPropertyKind::ObjectProperty(prop) = p else {
+                return None;
+            };
+            if prop.computed {
+                return None;
+            }
+            static_property_key_name(&prop.key, self.source)
+                .filter(|k| k == prop_name)
+                .map(|_| &prop.value)
+        })
+    }
+
     fn expr_resolves_to_numeric_timeout(&self, expr: &Expression<'_>) -> bool {
         match unwrap_ts_and_parens(expr) {
             Expression::NumericLiteral(_)
             | Expression::UnaryExpression(_)
             | Expression::BinaryExpression(_) => true,
+            Expression::StaticMemberExpression(_) => self
+                .resolve_local_static_member_init(expr, 0)
+                .is_some_and(|val| self.expr_resolves_to_numeric_timeout(val)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 matches!(
                     self.nodes.kind(decl),
                     AstKind::VariableDeclarator(vd)
-                        if vd.init.as_ref().is_some_and(|init| matches!(
-                            unwrap_ts_and_parens(init),
-                            Expression::NumericLiteral(_)
-                                | Expression::UnaryExpression(_)
-                                | Expression::BinaryExpression(_)
-                        ))
+                        if vd.init.as_ref().is_some_and(|init| self.expr_resolves_to_numeric_timeout(init))
                 )
             }),
             _ => false,
@@ -2798,15 +2978,15 @@ impl<'a> PolicyCtx<'a> {
     fn expr_resolves_to_options_object(&self, expr: &Expression<'_>) -> bool {
         match unwrap_ts_and_parens(expr) {
             Expression::ObjectExpression(_) => true,
+            Expression::StaticMemberExpression(_) => self
+                .resolve_local_static_member_init(expr, 0)
+                .is_some_and(|val| self.expr_resolves_to_options_object(val)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 matches!(
                     self.nodes.kind(decl),
                     AstKind::VariableDeclarator(vd)
-                        if vd.init.as_ref().is_some_and(|init| matches!(
-                            unwrap_ts_and_parens(init),
-                            Expression::ObjectExpression(_)
-                        ))
+                        if vd.init.as_ref().is_some_and(|init| self.expr_resolves_to_options_object(init))
                 )
             }),
             _ => false,

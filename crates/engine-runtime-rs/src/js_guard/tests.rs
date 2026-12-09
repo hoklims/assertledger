@@ -3076,7 +3076,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { inject, test, expect } from 'vitest';\nexport class HttpError extends Error { constructor(m: string) { super(m); Object.assign(this, { status: 404 }); } }\nconst endpoint = inject('endpoint');\ntest('cfg', () => expect(endpoint).toBeDefined());\n"
     ));
     assert!(!source_shadows_js_assertion_api(
-        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nclass CustomError extends Error { constructor(m: string) { super(m); this.name = 'CustomError'; } }\nconst endpoint = inject('endpoint');\ntest('ok', () => { const parsed = JSON.parse('{\"a\":1}'); const merged = Object.assign({}, { b: 2 }, parsed); expect(merged).toEqual({ a: 1, b: 2 }); const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(() => { throw new CustomError('bad'); }).toThrow(CustomError); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
+        "import { expect, assert } from 'chai';\nimport { inject, test } from 'vitest';\nclass CustomError extends Error { constructor(m: string) { super(m); this.name = 'CustomError'; } }\nconst endpoint = inject('endpoint');\nconst config = { timeout: 1000 };\nfunction makeCheck() { return () => { expect(1).toBe(1); }; }\nfunction makeOptions() { return { timeout: 1000 }; }\nfunction wrapCheck(fn: any) { return fn; }\ntest('factory timeout', makeCheck(), config.timeout);\ntest('options factory', makeOptions(), makeCheck());\ntest('wrapped timeout', wrapCheck(() => { expect(1).toBe(1); }), config.timeout);\ntest('ok', () => { const parsed = JSON.parse('{\"a\":1}'); const merged = Object.assign({}, { b: 2 }, parsed); expect(merged).toEqual({ a: 1, b: 2 }); const box = { a: 0, b: 0 }; [box.a, box.b] = [1, 2]; expect(box.a + box.b).toBe(3); expect(() => { throw new CustomError('bad'); }).toThrow(CustomError); expect(typeof Proxy).toBe('function'); expect(endpoint).toBeDefined(); assert.strictEqual(1, 1); });\n"
     ));
     for bad_proxy in [
         "import { test } from 'vitest';\ntest('p', () => { throw new Proxy({}, { get: () => 'AssertionError' }); });\n",
@@ -3109,6 +3109,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('deser7e', () => { return Promise.reject(JSON.parse('{}')); });\n",
         "import { test } from 'vitest';\nclass DynNameErr extends Error { constructor(n: string) { super('boom'); this.name = n; } }\ntest('deser8', () => { throw new DynNameErr('AssertionError'); });\n",
         "import { test } from 'vitest';\nfunction badWrap(fn: any) { fn = (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; return fn; }\ntest('reassigned param wrap', badWrap(() => {}));\n",
+        "import { test } from 'vitest';\nconst config = { timeout: 1000 };\nfunction makeEvil() { return (ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }; }\ntest('evil factory timeout', makeEvil(), config.timeout);\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
