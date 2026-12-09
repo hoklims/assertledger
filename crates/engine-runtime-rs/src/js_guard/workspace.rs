@@ -10,7 +10,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{ExportDefaultDeclarationKind, Statement};
+use oxc_ast::ast::{
+    BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, FunctionBody,
+    ObjectExpression, ObjectPropertyKind, PropertyKey, Statement, TSSignature, TSType,
+};
 use oxc_span::GetSpan;
 
 use super::JsGuardProfile;
@@ -431,8 +434,12 @@ fn extract_sfc_executable_blocks(
     //    + template expressions so component-local bindings (e.g. `const parent = 'hello'` or
     //    `import { expect as e }`) remain in scope when auditing template expressions.
     //    Only emit standalone template blocks when no script/frontmatter block exists.
-    if let Some(merged) = build_merged_sfc_scope(&module_scripts, &setup_scripts, &template_blocks)?
-    {
+    if let Some(merged) = build_merged_sfc_scope(
+        &module_scripts,
+        &setup_scripts,
+        &template_blocks,
+        kind == "vue",
+    )? {
         blocks.push(merged);
     } else {
         blocks.extend(template_blocks);
@@ -526,10 +533,581 @@ fn split_sfc_script_for_merge(
     Ok(())
 }
 
+fn collect_binding_pattern_names(pat: &BindingPattern<'_>, out: &mut HashSet<String>) {
+    match pat {
+        BindingPattern::BindingIdentifier(id) => {
+            out.insert(id.name.as_str().to_string());
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_pattern_names(&prop.value, out);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_binding_pattern_names(elem, out);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_pattern_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_pattern_names(&assign.left, out);
+        }
+    }
+}
+
+fn unwrap_ts_and_parens_ws<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {
+    loop {
+        match expr {
+            Expression::ParenthesizedExpression(p) => expr = &p.expression,
+            Expression::TSAsExpression(e) => expr = &e.expression,
+            Expression::TSSatisfiesExpression(e) => expr = &e.expression,
+            Expression::TSTypeAssertion(e) => expr = &e.expression,
+            Expression::TSNonNullExpression(e) => expr = &e.expression,
+            _ => return expr,
+        }
+    }
+}
+
+fn vue_prop_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_string()),
+        PropertyKey::StringLiteral(s) => s.value.as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
+fn vue_kebab_to_camel(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut upper_next = false;
+    for ch in raw.chars() {
+        if ch == '-' {
+            upper_next = true;
+        } else if upper_next {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_safe_vue_template_param_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first == '_' || first == '$' || first.is_alphabetic()) {
+        return false;
+    }
+    if !chars.all(is_js_ident_continue) {
+        return false;
+    }
+    !matches!(
+        name,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "await"
+            | "let"
+            | "static"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "arguments"
+            | "eval"
+            | "Function"
+            | "globalThis"
+            | "process"
+            | "require"
+            | "module"
+            | "exports"
+            | "Proxy"
+            | "Reflect"
+            | "Object"
+            | "Error"
+            | "expect"
+            | "assert"
+            | "vi"
+            | "vitest"
+            | "chai"
+            | "test"
+            | "it"
+            | "describe"
+            | "suite"
+            | "beforeEach"
+            | "afterEach"
+            | "beforeAll"
+            | "afterAll"
+            | "onTestFailed"
+            | "onTestFinished"
+    )
+}
+
+#[derive(Default)]
+struct VueBindingCollector {
+    lexical_bindings: HashSet<String>,
+    ts_type_members: HashMap<String, Vec<String>>,
+    raw_instance_names: Vec<String>,
+}
+
+impl VueBindingCollector {
+    fn push_raw_name(&mut self, name: &str) {
+        self.raw_instance_names.push(name.to_string());
+        if name.contains('-') {
+            self.raw_instance_names.push(vue_kebab_to_camel(name));
+        }
+    }
+
+    fn collect_object_keys(&mut self, obj: &ObjectExpression<'_>) {
+        for prop in &obj.properties {
+            if let ObjectPropertyKind::ObjectProperty(p) = prop
+                && !p.computed
+                && let Some(name) = vue_prop_key_name(&p.key)
+            {
+                self.push_raw_name(&name);
+            }
+        }
+    }
+
+    fn collect_string_array_or_object_keys(&mut self, expr: &Expression<'_>) {
+        match unwrap_ts_and_parens_ws(expr) {
+            Expression::ArrayExpression(arr) => {
+                for elem in &arr.elements {
+                    if let Some(el_expr) = elem.as_expression()
+                        && let Expression::StringLiteral(s) = unwrap_ts_and_parens_ws(el_expr)
+                        && let Some(sv) = s.value.as_str()
+                    {
+                        self.push_raw_name(sv);
+                    }
+                }
+            }
+            Expression::ObjectExpression(obj) => self.collect_object_keys(obj),
+            _ => {}
+        }
+    }
+
+    fn collect_returned_object_keys_from_stmt(&mut self, stmt: &Statement<'_>) {
+        match stmt {
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = &ret.argument
+                    && let Expression::ObjectExpression(obj) = unwrap_ts_and_parens_ws(arg)
+                {
+                    self.collect_object_keys(obj);
+                }
+            }
+            Statement::BlockStatement(b) => {
+                for s in &b.body {
+                    self.collect_returned_object_keys_from_stmt(s);
+                }
+            }
+            Statement::IfStatement(i) => {
+                self.collect_returned_object_keys_from_stmt(&i.consequent);
+                if let Some(alt) = &i.alternate {
+                    self.collect_returned_object_keys_from_stmt(alt);
+                }
+            }
+            Statement::TryStatement(t) => {
+                for s in &t.block.body {
+                    self.collect_returned_object_keys_from_stmt(s);
+                }
+                if let Some(h) = &t.handler {
+                    for s in &h.body.body {
+                        self.collect_returned_object_keys_from_stmt(s);
+                    }
+                }
+                if let Some(f) = &t.finalizer {
+                    for s in &f.body {
+                        self.collect_returned_object_keys_from_stmt(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_returned_object_keys_from_fn_body(&mut self, body: &FunctionBody<'_>) {
+        for s in &body.statements {
+            self.collect_returned_object_keys_from_stmt(s);
+        }
+    }
+
+    fn collect_returned_object_keys_from_expr(&mut self, expr: &Expression<'_>) {
+        match unwrap_ts_and_parens_ws(expr) {
+            Expression::FunctionExpression(f) => {
+                if let Some(body) = &f.body {
+                    self.collect_returned_object_keys_from_fn_body(body);
+                }
+            }
+            Expression::ArrowFunctionExpression(a) => {
+                if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &a.body {
+                    self.collect_returned_object_keys_from_fn_body(body);
+                } else if let Some(ret_expr) = a.body.as_expression()
+                    && let Expression::ObjectExpression(obj) = unwrap_ts_and_parens_ws(ret_expr)
+                {
+                    self.collect_object_keys(obj);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_ts_signature_names(sigs: &[TSSignature<'_>], out: &mut Vec<String>) {
+        for sig in sigs {
+            match sig {
+                TSSignature::TSPropertySignature(p) if !p.computed => {
+                    if let Some(name) = vue_prop_key_name(&p.key) {
+                        out.push(name);
+                    }
+                }
+                TSSignature::TSMethodSignature(m) if !m.computed => {
+                    if let Some(name) = vue_prop_key_name(&m.key) {
+                        out.push(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_ts_type_names(&mut self, ty: &TSType<'_>, depth: usize) {
+        if depth > 6 {
+            return;
+        }
+        match ty {
+            TSType::TSTypeLiteral(lit) => {
+                let mut names = Vec::new();
+                Self::collect_ts_signature_names(&lit.members, &mut names);
+                for n in names {
+                    self.push_raw_name(&n);
+                }
+            }
+            TSType::TSParenthesizedType(p) => {
+                self.collect_ts_type_names(&p.type_annotation, depth + 1)
+            }
+            TSType::TSIntersectionType(inter) => {
+                for t in &inter.types {
+                    self.collect_ts_type_names(t, depth + 1);
+                }
+            }
+            TSType::TSTypeReference(tr) => {
+                if let oxc_ast::ast::TSTypeName::IdentifierReference(id) = &tr.type_name
+                    && let Some(members) = self.ts_type_members.get(id.name.as_str()).cloned()
+                {
+                    for m in members {
+                        self.push_raw_name(&m);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_options_object(&mut self, obj: &ObjectExpression<'_>) {
+        for prop in &obj.properties {
+            let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                continue;
+            };
+            if p.computed {
+                continue;
+            }
+            let Some(key) = vue_prop_key_name(&p.key) else {
+                continue;
+            };
+            match key.as_str() {
+                "props" | "inject" => self.collect_string_array_or_object_keys(&p.value),
+                "computed" | "methods" => {
+                    if let Expression::ObjectExpression(inner) = unwrap_ts_and_parens_ws(&p.value) {
+                        self.collect_object_keys(inner);
+                    }
+                }
+                "data" | "setup" => self.collect_returned_object_keys_from_expr(&p.value),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_options_expr<'a>(
+        &mut self,
+        expr: &'a Expression<'a>,
+        local_inits: &HashMap<String, &'a Expression<'a>>,
+        depth: usize,
+    ) {
+        if depth > 4 {
+            return;
+        }
+        match unwrap_ts_and_parens_ws(expr) {
+            Expression::ObjectExpression(obj) => self.collect_options_object(obj),
+            Expression::CallExpression(call) => {
+                let is_wrapper = match unwrap_ts_and_parens_ws(&call.callee) {
+                    Expression::Identifier(id) => {
+                        matches!(id.name.as_str(), "defineComponent" | "defineAsyncComponent")
+                    }
+                    Expression::StaticMemberExpression(m) => {
+                        matches!(m.property.name.as_str(), "extend" | "freeze")
+                    }
+                    _ => false,
+                };
+                if is_wrapper
+                    && let Some(arg0) = call.arguments.first().and_then(|a| a.as_expression())
+                {
+                    self.collect_options_expr(arg0, local_inits, depth + 1);
+                }
+            }
+            Expression::Identifier(id) => {
+                if let Some(init) = local_inits.get(id.name.as_str()) {
+                    self.collect_options_expr(init, local_inits, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_setup_macro_expr(&mut self, expr: &Expression<'_>, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        let Expression::CallExpression(call) = unwrap_ts_and_parens_ws(expr) else {
+            return;
+        };
+        let Expression::Identifier(callee) = unwrap_ts_and_parens_ws(&call.callee) else {
+            return;
+        };
+        match callee.name.as_str() {
+            "defineProps" => {
+                if let Some(arg0) = call.arguments.first().and_then(|a| a.as_expression()) {
+                    self.collect_string_array_or_object_keys(arg0);
+                }
+                if let Some(type_args) = &call.type_arguments
+                    && let Some(first_ty) = type_args.params.first()
+                {
+                    self.collect_ts_type_names(first_ty, 0);
+                }
+            }
+            "withDefaults" => {
+                if let Some(arg0) = call.arguments.first().and_then(|a| a.as_expression()) {
+                    self.collect_setup_macro_expr(arg0, depth + 1);
+                }
+                if let Some(arg1) = call.arguments.get(1).and_then(|a| a.as_expression())
+                    && let Expression::ObjectExpression(obj) = unwrap_ts_and_parens_ws(arg1)
+                {
+                    self.collect_object_keys(obj);
+                }
+            }
+            "defineModel" => {
+                if let Some(arg0) = call.arguments.first().and_then(|a| a.as_expression())
+                    && let Expression::StringLiteral(s) = unwrap_ts_and_parens_ws(arg0)
+                    && let Some(sv) = s.value.as_str()
+                {
+                    self.push_raw_name(sv);
+                } else {
+                    self.push_raw_name("modelValue");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_ts_decl(&mut self, decl: &Declaration<'_>) {
+        match decl {
+            Declaration::TSInterfaceDeclaration(iface) => {
+                let mut names = Vec::new();
+                Self::collect_ts_signature_names(&iface.body.body, &mut names);
+                if !names.is_empty() {
+                    self.ts_type_members
+                        .entry(iface.id.name.as_str().to_string())
+                        .or_default()
+                        .extend(names);
+                }
+            }
+            Declaration::TSTypeAliasDeclaration(alias) => {
+                if let TSType::TSTypeLiteral(lit) = &alias.type_annotation {
+                    let mut names = Vec::new();
+                    Self::collect_ts_signature_names(&lit.members, &mut names);
+                    if !names.is_empty() {
+                        self.ts_type_members
+                            .entry(alias.id.name.as_str().to_string())
+                            .or_default()
+                            .extend(names);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_lexical_decl(&mut self, decl: &Declaration<'_>) {
+        match decl {
+            Declaration::VariableDeclaration(vd) => {
+                for d in &vd.declarations {
+                    collect_binding_pattern_names(&d.id, &mut self.lexical_bindings);
+                }
+            }
+            Declaration::FunctionDeclaration(f) => {
+                if let Some(id) = &f.id {
+                    self.lexical_bindings.insert(id.name.as_str().to_string());
+                }
+            }
+            Declaration::ClassDeclaration(c) => {
+                if let Some(id) = &c.id {
+                    self.lexical_bindings.insert(id.name.as_str().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_script_types_and_lexicals(&mut self, program: &oxc_ast::ast::Program<'_>) {
+        for stmt in &program.body {
+            match stmt {
+                Statement::ImportDeclaration(imp) => {
+                    if let Some(specs) = &imp.specifiers {
+                        for sp in specs {
+                            self.lexical_bindings
+                                .insert(sp.local().name.as_str().to_string());
+                        }
+                    }
+                }
+                Statement::ExportDeclaration(exp) => {
+                    self.record_ts_decl(&exp.declaration);
+                    self.record_lexical_decl(&exp.declaration);
+                }
+                Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                        if let Some(id) = &f.id {
+                            self.lexical_bindings.insert(id.name.as_str().to_string());
+                        }
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                        if let Some(id) = &c.id {
+                            self.lexical_bindings.insert(id.name.as_str().to_string());
+                        }
+                    }
+                    ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
+                        let mut names = Vec::new();
+                        Self::collect_ts_signature_names(&iface.body.body, &mut names);
+                        if !names.is_empty() {
+                            self.ts_type_members
+                                .entry(iface.id.name.as_str().to_string())
+                                .or_default()
+                                .extend(names);
+                        }
+                    }
+                    _ => {}
+                },
+                Statement::VariableDeclaration(_)
+                | Statement::FunctionDeclaration(_)
+                | Statement::ClassDeclaration(_)
+                | Statement::TSInterfaceDeclaration(_)
+                | Statement::TSTypeAliasDeclaration(_) => {
+                    if let Some(decl) = stmt.as_declaration() {
+                        self.record_ts_decl(decl);
+                        self.record_lexical_decl(decl);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scan_script_vue_bindings(&mut self, program: &oxc_ast::ast::Program<'_>, is_setup: bool) {
+        let mut local_inits: HashMap<String, &Expression<'_>> = HashMap::new();
+        for stmt in &program.body {
+            let vd = match stmt {
+                Statement::VariableDeclaration(vd) => Some(vd.as_ref()),
+                Statement::ExportDeclaration(exp) => match &exp.declaration {
+                    Declaration::VariableDeclaration(vd) => Some(vd.as_ref()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(vd) = vd {
+                for d in &vd.declarations {
+                    if let Some(init) = &d.init {
+                        if let BindingPattern::BindingIdentifier(id) = &d.id {
+                            local_inits.insert(id.name.as_str().to_string(), init);
+                        }
+                        if is_setup {
+                            self.collect_setup_macro_expr(init, 0);
+                        }
+                    }
+                }
+            }
+            if is_setup && let Statement::ExpressionStatement(es) = stmt {
+                self.collect_setup_macro_expr(&es.expression, 0);
+            }
+            if let Statement::ExportDefaultDeclaration(exp) = stmt
+                && let Some(expr) = exp.declaration.as_expression()
+            {
+                self.collect_options_expr(expr, &local_inits, 0);
+            }
+        }
+    }
+
+    fn finalize_params(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut params = Vec::new();
+        for name in &self.raw_instance_names {
+            if !self.lexical_bindings.contains(name)
+                && is_safe_vue_template_param_ident(name)
+                && seen.insert(name.clone())
+            {
+                params.push(name.clone());
+            }
+        }
+        params
+    }
+}
+
 fn build_merged_sfc_scope(
     module_scripts: &[(String, &'static str)],
     setup_scripts: &[(String, &'static str)],
     template_blocks: &[(String, &'static str)],
+    is_vue: bool,
 ) -> Result<Option<(String, &'static str)>, ()> {
     let total_scripts = module_scripts.len() + setup_scripts.len();
     // Need at least two scope-sharing blocks (scripts and/or template blocks) to warrant merging.
@@ -570,6 +1148,31 @@ fn build_merged_sfc_scope(
         )?;
     }
 
+    let vue_template_params = if is_vue && !template_blocks.is_empty() {
+        let mut collector = VueBindingCollector::default();
+        for (src, vname) in module_scripts.iter().chain(setup_scripts.iter()) {
+            let allocator = Allocator::default();
+            if let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) {
+                collector.scan_script_types_and_lexicals(&parsed.program);
+            }
+        }
+        for (src, vname) in module_scripts {
+            let allocator = Allocator::default();
+            if let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) {
+                collector.scan_script_vue_bindings(&parsed.program, false);
+            }
+        }
+        for (src, vname) in setup_scripts {
+            let allocator = Allocator::default();
+            if let Ok(parsed) = parse_js_ts(&allocator, src, Some(Path::new(vname))) {
+                collector.scan_script_vue_bindings(&parsed.program, true);
+            }
+        }
+        collector.finalize_params()
+    } else {
+        Vec::new()
+    };
+
     let mut merged = String::new();
     for imp in &hoisted_imports {
         merged.push_str(imp);
@@ -591,12 +1194,22 @@ fn build_merged_sfc_scope(
                     uses_jsx = true;
                 }
             }
-            merged.push_str("{\n");
+            if !vue_template_params.is_empty() {
+                merged.push_str("((");
+                merged.push_str(&vue_template_params.join(", "));
+                merged.push_str(") => {\n");
+            } else {
+                merged.push_str("{\n");
+            }
             for (tpl_src, _) in template_blocks {
                 merged.push_str(tpl_src);
                 merged.push_str("\n;\n");
             }
-            merged.push_str("}\n");
+            if !vue_template_params.is_empty() {
+                merged.push_str("})(undefined);\n");
+            } else {
+                merged.push_str("}\n");
+            }
         }
         merged.push_str("});\n");
     }
@@ -2312,6 +2925,8 @@ fn extract_tag_directive_attrs_scoped(
     tag_mode: SfcTagMode,
 ) -> Result<ExtractedTagDirectiveAttrs, ()> {
     let mut out = ExtractedTagDirectiveAttrs::default();
+    let mut loop_scope_params: Vec<String> = Vec::new();
+    let mut slot_scope_params: Vec<String> = Vec::new();
     let allow_jsx = tag_mode == SfcTagMode::Astro;
     let svelte_quoted_braces = tag_mode == SfcTagMode::Svelte;
     let allow_brace_exprs = tag_mode != SfcTagMode::Plain;
@@ -2484,15 +3099,14 @@ fn extract_tag_directive_attrs_scoped(
                     .and_then(|s| s.strip_suffix(')'))
                     .unwrap_or(lhs_trim);
                 if !lhs_params.trim().is_empty() {
-                    out.scope_params
-                        .push(normalize_vue_v_for_params(lhs_params));
+                    loop_scope_params.push(normalize_vue_v_for_params(lhs_params));
                 }
                 out.outer_stmts.push(format!("void (\n{}\n);", rhs.trim()));
             } else if attr_name.starts_with('#')
                 || lower_name == "v-slot"
                 || lower_name.starts_with("v-slot:")
             {
-                out.scope_params.push(trimmed.to_string());
+                slot_scope_params.push(trimmed.to_string());
             } else if attr_name.starts_with('@') || lower_name.starts_with("v-on:") {
                 // Vue `v-on` accepts both expressions (including anonymous `function () { ... }`)
                 // and inline statements (`a = 1; b = 2`). Prefer expression context when valid so
@@ -2519,6 +3133,9 @@ fn extract_tag_directive_attrs_scoped(
                 .push(format!("(() => {{\n{trimmed}\n}})();"));
         }
     }
+    // Always nest Vue `v-slot` scopes inside `v-for` scopes regardless of attribute order.
+    out.scope_params.extend(loop_scope_params);
+    out.scope_params.extend(slot_scope_params);
     Ok(out)
 }
 

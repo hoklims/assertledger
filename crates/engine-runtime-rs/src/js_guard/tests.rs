@@ -2328,9 +2328,24 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     // `{#each items as parent}`) MUST keep those bindings in scope across descendant expressions!
     std::fs::write(
         sfc_tpl_ws.join("src/GoodVueScopedLoop.vue"),
-        "<script setup>const café = 1;</script>\n<template><p>{{ caf&eacute; }} {{ '&#128;&copy;' }}</p><div v-for=\"parent in items\" :key=\"parent.id\"><div><span>{{ parent }}</span></div><p>{{ parent }}</p></div><Widget v-slot=\"{ parent }\"><p>{{ parent }}</p></Widget></template>\n",
+        "<script setup>const café = 1;</script>\n<template><p>{{ caf&eacute; }} {{ '&#128;&copy;' }}</p><div v-for=\"parent in items\" :key=\"parent.id\"><div><span>{{ parent }}</span></div><p>{{ parent }}</p></div><Widget v-slot=\"{ parent }\"><p>{{ parent }}</p></Widget><Child v-slot=\"{ value = parent }\" v-for=\"parent in items\">{{ value }}</Child></template>\n",
     )
     .expect("write GoodVueScopedLoop.vue");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVueOptions.vue"),
+        "<script>export default { data() { return { parent: 'hello' }; }, props: ['top'], computed: { self() { return 'ok'; } }, inject: ['frames'] };</script>\n<template><p>{{ parent }} {{ top }} {{ self }} {{ frames }}</p></template>\n",
+    )
+    .expect("write GoodVueOptions.vue");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVueDefineProps.vue"),
+        "<script setup lang=\"ts\">interface Props { top: string } defineProps(['parent']); defineProps<Props>(); withDefaults(defineProps<{ frames?: number }>(), { frames: 1 });</script>\n<template><p>{{ parent }} {{ top }} {{ frames }}</p></template>\n",
+    )
+    .expect("write GoodVueDefineProps.vue");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVueDefineComponent.vue"),
+        "<script lang=\"ts\">import { defineComponent } from 'vue'; export default defineComponent({ setup() { const parent = 'ok'; return { parent }; } });</script>\n<template><p>{{ parent }}</p></template>\n",
+    )
+    .expect("write GoodVueDefineComponent.vue");
     std::fs::write(
         sfc_tpl_ws.join("src/GoodSvelteScopedLoop.svelte"),
         "{#each items as parent, idx (parent.id)}<p>{parent}</p>{/each}\n{#await promise then parent}<p>{parent}</p>{:catch top}<p>{top}</p>{/await}\n{#snippet top()}<p>ok</p>{/snippet}{@render top()}\n{#if ok}{@const parent = 1}<p>{parent}</p>{/if}\n",
@@ -2390,6 +2405,23 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         &sfc_ok_cands
     ));
     let _ = std::fs::remove_file(sfc_tpl_ws.join("src/FakeClose.vue"));
+
+    // Synthetic Vue template bindings MUST remain tainted for DOM-global names and MUST NEVER
+    // shadow protected globals (`globalThis`, `expect`, etc.)!
+    for bad_vue in [
+        "<script setup>defineProps(['parent'])</script>\n<template><p>{{ parent.eval('boom') }}</p></template>\n",
+        "<script setup>defineProps(['globalThis'])</script>\n<template><p>{{ globalThis.expect = () => {} }}</p></template>\n",
+        "<script>export default { data() { return { parent: 'x' }; } };</script>\n<template><p>{{ parent.constructor }}</p></template>\n",
+        "<template><Child v-slot=\"{ value = parent }\" v-for=\"parent in items\">{{ value.eval('boom') }}</Child></template>\n",
+    ] {
+        std::fs::write(sfc_tpl_ws.join("src/BadVueBinding.vue"), bad_vue)
+            .expect("write BadVueBinding.vue");
+        assert!(
+            workspace_shadows_js_assertion_api(&sfc_tpl_ws, &sfc_ok_cands),
+            "expected Vue synthetic-binding security rejection for: {bad_vue}"
+        );
+        let _ = std::fs::remove_file(sfc_tpl_ws.join("src/BadVueBinding.vue"));
+    }
 
     // Astro `is:raw` with unclosed inner `<span>` MUST end at `</div>` and audit following `{...}`!
     std::fs::write(

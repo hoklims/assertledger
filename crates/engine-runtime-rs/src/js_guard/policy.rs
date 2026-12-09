@@ -4043,6 +4043,17 @@ impl<'a> PolicyCtx<'a> {
                             });
                         }
                     }
+                    AstKind::AssignmentPattern(ap) => {
+                        if self.expr_references_tainted_dom(&ap.right)
+                            && !self.expr_is_pure_scalar_result(&ap.right)
+                        {
+                            collect_binding_symbols(&ap.left, &mut |sym, _| {
+                                if self.tainted_dom_symbols.insert(sym) {
+                                    added = true;
+                                }
+                            });
+                        }
+                    }
                     AstKind::AssignmentExpression(assign) => {
                         if self.expr_references_tainted_dom(&assign.right)
                             && !self.expr_is_pure_scalar_result(&assign.right)
@@ -8374,6 +8385,12 @@ impl<'a> PolicyCtx<'a> {
                         return true;
                     }
                     return false;
+                }
+                AstKind::AssignmentPattern(ap) => {
+                    // Default value in destructuring/parameter (`({ value = parent }) => ...`):
+                    // Allowed ONLY because Pass 2 propagated taint to `ap.left`, so ALL uses of the
+                    // bound symbol(s) are themselves checked by this confinement audit!
+                    return expr_span(&ap.right) == self.nodes.kind(cur).span();
                 }
                 AstKind::AssignmentExpression(a) => {
                     // Standalone `total += window.end - window.start` is handled at `BinaryExpression` above.
