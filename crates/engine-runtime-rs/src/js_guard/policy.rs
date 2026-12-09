@@ -436,6 +436,8 @@ pub(crate) fn is_shadowable_dom_global_name(name: &str) -> bool {
 
 pub(crate) fn is_protected_js_global_stub_target(name: &str) -> bool {
     is_protected_js_binding_name(name)
+        || is_vitest_test_registrar_name(name)
+        || matches!(name, "describe" | "suite")
         || matches!(
             name,
             "vi" | "jest"
@@ -5490,11 +5492,20 @@ impl<'a> PolicyCtx<'a> {
         if self.is_candidate && is_protected_js_binding_name(name) {
             return true;
         }
-        if is_reserved_js_assertion_name(name) && self.ref_symbol(id).is_none() {
+        if (is_reserved_js_assertion_name(name)
+            || is_vitest_test_registrar_name(name)
+            || matches!(name, "describe" | "suite"))
+            && self.ref_symbol(id).is_none()
+        {
             return true;
         }
         if let Some(sym) = self.ref_symbol(id)
-            && (self.imported_assertion_symbols.contains(&sym) || self.vi_symbols.contains(&sym))
+            && (self.imported_assertion_symbols.contains(&sym)
+                || self.vi_symbols.contains(&sym)
+                || self.trusted_test_registrar_symbols.contains(&sym)
+                || self.trusted_suite_registrar_symbols.contains(&sym)
+                || self.trusted_lifecycle_symbols.contains(&sym)
+                || self.vitest_namespace_symbols.contains(&sym))
         {
             return true;
         }
@@ -5709,9 +5720,18 @@ impl<'a> PolicyCtx<'a> {
                         }
                         return false;
                     }
+                    if (is_vitest_test_registrar_name(name) || matches!(name, "describe" | "suite"))
+                        && self.ref_symbol(id).is_none()
+                    {
+                        return true;
+                    }
                     if let Some(sym) = self.ref_symbol(id)
                         && (self.imported_assertion_symbols.contains(&sym)
                             || self.vi_symbols.contains(&sym)
+                            || self.trusted_test_registrar_symbols.contains(&sym)
+                            || self.trusted_suite_registrar_symbols.contains(&sym)
+                            || self.trusted_lifecycle_symbols.contains(&sym)
+                            || self.vitest_namespace_symbols.contains(&sym)
                             || self.error_local_symbols.contains(&sym)
                             || self.tainted_dom_symbols.contains(&sym))
                     {
@@ -6881,17 +6901,18 @@ impl<'a> PolicyCtx<'a> {
                                 }))
                 }
                 Expression::StaticMemberExpression(m) if self.uses_asymmetric_protected_ctor => {
-                    matches!(
-                        unwrap_ts_and_parens(&m.object),
-                        Expression::Identifier(id) if id.name.as_str() == "Object"
-                    ) && matches!(
-                        m.property.name.as_str(),
-                        "assign" | "values" | "entries" | "getOwnPropertyDescriptors"
-                    ) && ce.arguments.iter().any(|arg| {
-                        arg.as_expression().is_some_and(|e| {
-                            self.expr_is_error_instance_or_local_inner(e, depth + 1)
-                        })
-                    })
+                    self.expr_is_error_instance_or_local_inner(&m.object, depth + 1)
+                        || (matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(id) if matches!(id.name.as_str(), "Object" | "JSON" | "Array")
+                        ) && ce.arguments.iter().any(|arg| {
+                            arg.as_expression().is_some_and(|e| {
+                                self.expr_is_error_instance_or_local_inner(e, depth + 1)
+                            })
+                        }))
+                }
+                Expression::ComputedMemberExpression(m) if self.uses_asymmetric_protected_ctor => {
+                    self.expr_is_error_instance_or_local_inner(&m.object, depth + 1)
                 }
                 _ => false,
             },

@@ -1581,6 +1581,9 @@ struct JsScanState {
     /// True immediately after `async` in expression position so `async function() {}` is
     /// recognized as a function expression rather than a declaration.
     last_was_async_expr: bool,
+    /// True immediately after a member-access `.` (or `?.`), preserved across whitespace and
+    /// comments so `{obj. /* note */ in / 2}` still recognizes `in` as a property name.
+    last_was_dot: bool,
     /// Paren depth at which a `function` or `class` keyword appeared in expression position,
     /// so its body `{ ... }` yields a value upon closing `}`.
     pending_expr_brace_paren_depth: Option<usize>,
@@ -1605,6 +1608,7 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
     }
 
     fn on_punct(&mut self) {
@@ -1613,6 +1617,16 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
+    }
+
+    fn on_dot(&mut self) {
+        self.prev_was_value = false;
+        self.expect_control_paren = false;
+        self.last_was_arrow = false;
+        self.last_was_stmt_end = false;
+        self.last_was_async_expr = false;
+        self.last_was_dot = true;
     }
 
     fn on_arrow(&mut self) {
@@ -1621,6 +1635,7 @@ impl JsScanState {
         self.last_was_arrow = true;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
     }
 
     fn on_semicolon(&mut self) {
@@ -1629,6 +1644,7 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_stmt_end = true;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
         if self.pending_expr_brace_paren_depth == Some(self.paren_is_control.len()) {
             self.pending_expr_brace_paren_depth = None;
         }
@@ -1641,6 +1657,7 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_stmt_end = false;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
     }
 
     fn on_close_paren(&mut self) {
@@ -1650,6 +1667,7 @@ impl JsScanState {
         self.last_was_arrow = false;
         self.last_was_stmt_end = is_ctrl;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
         if self
             .pending_expr_brace_paren_depth
             .is_some_and(|d| d > self.paren_is_control.len())
@@ -1674,6 +1692,7 @@ impl JsScanState {
         self.expect_control_paren = false;
         self.last_was_arrow = false;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
         self.last_was_stmt_end = !is_obj_literal;
     }
 
@@ -1683,6 +1702,7 @@ impl JsScanState {
         self.expect_control_paren = false;
         self.last_was_arrow = false;
         self.last_was_async_expr = false;
+        self.last_was_dot = false;
         self.last_was_stmt_end = !is_expr;
         if self.pending_expr_brace_paren_depth == Some(self.paren_is_control.len()) {
             self.pending_expr_brace_paren_depth = None;
@@ -1729,6 +1749,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.expect_control_paren = false;
         state.last_was_arrow = false;
         state.last_was_async_expr = false;
+        state.last_was_dot = false;
         if src[i..].starts_with("!==") {
             state.prev_was_value = false;
             state.last_was_stmt_end = false;
@@ -1807,6 +1828,14 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.on_value();
         return end;
     }
+    if ch == '.' {
+        if src[i..].starts_with("...") {
+            state.on_punct();
+            return i + 3;
+        }
+        state.on_dot();
+        return i + 1;
+    }
     if is_js_ident_continue(ch) || consume_js_unicode_escape(src, i).is_some() {
         let mut end = if let Some(esc_end) = consume_js_unicode_escape(src, i) {
             esc_end
@@ -1827,8 +1856,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             break;
         }
         let word = &src[i..end];
-        let trimmed_before = src[..i].trim_end();
-        let preceded_by_dot = trimmed_before.ends_with('.') && !trimmed_before.ends_with("..");
+        let preceded_by_dot = std::mem::take(&mut state.last_was_dot);
         let was_async_expr = std::mem::take(&mut state.last_was_async_expr);
         state.last_was_arrow = false;
         if !preceded_by_dot && matches!(word, "if" | "while" | "for" | "with" | "switch" | "catch")
