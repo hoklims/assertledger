@@ -1164,6 +1164,7 @@ impl<'a> PolicyCtx<'a> {
                 continue;
             }
             match node.kind() {
+                AstKind::WithStatement(_) => return true,
                 AstKind::StaticMemberExpression(m) => {
                     if matches!(
                         m.property.name.as_str(),
@@ -2585,7 +2586,6 @@ impl<'a> PolicyCtx<'a> {
             Statement::WhileStatement(w) => self.stmt_returns_callable(&w.body, depth + 1),
             Statement::DoWhileStatement(d) => self.stmt_returns_callable(&d.body, depth + 1),
             Statement::LabeledStatement(l) => self.stmt_returns_callable(&l.body, depth + 1),
-            Statement::WithStatement(w) => self.stmt_returns_callable(&w.body, depth + 1),
             _ => false,
         }
     }
@@ -4135,18 +4135,6 @@ impl<'a> PolicyCtx<'a> {
             Statement::DoWhileStatement(dw) => {
                 self.visit_stmt_for_returned_callbacks(
                     &dw.body,
-                    forwarded_params,
-                    ctx_param_idx,
-                    callback_fn_syms,
-                    factory_call_syms,
-                    depth,
-                    saw_return,
-                    all_resolved,
-                );
-            }
-            Statement::WithStatement(ws) => {
-                self.visit_stmt_for_returned_callbacks(
-                    &ws.body,
                     forwarded_params,
                     ctx_param_idx,
                     callback_fn_syms,
@@ -5802,6 +5790,10 @@ impl<'a> PolicyCtx<'a> {
                 continue;
             }
             match node.kind() {
+                AstKind::WithStatement(_) => {
+                    self.rejected = true;
+                    return;
+                }
                 AstKind::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
                     // 1. Prototype/constructor/codegen/loader/DOM-window/V8-stack/runner-state escapes everywhere.

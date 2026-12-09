@@ -3142,6 +3142,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\nconst checks = { get run() { return () => {}; } };\ntest('getter obj prop', checks.run);\n",
         "import { test } from 'vitest';\nconst fns = [(ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }];\ntest('evil array elem', fns[0]);\n",
         "import { test } from 'vitest';\nclass Suite { static run(ctx: any) { const id = (x: any) => x; id(ctx.expect).extend({}); } }\ntest('evil class static', Suite.run);\n",
+        "test('with sloppy bypass', function () { with (() => {}) { constructor('return 1')(); } });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
