@@ -337,11 +337,12 @@ fn parse_git_index_entries(
             raw
         };
 
-        // Split-index replacement entries carry an empty path; fail closed to disk fallback.
+        // Split-index replacement entries carry an empty path, and non-UTF-8 index paths
+        // cannot be losslessly reconstructed as Rust strings; fail closed to disk fallback.
         if path_bytes.is_empty() {
             return None;
         }
-        let path = String::from_utf8_lossy(&path_bytes).into_owned();
+        let path = std::str::from_utf8(&path_bytes).ok()?.to_string();
         let rel = path.replace('\\', "/");
         if rel.starts_with('/')
             || rel

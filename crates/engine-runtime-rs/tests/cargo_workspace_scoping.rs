@@ -852,3 +852,198 @@ async fn doctest_in_sibling_package_is_never_skipped() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn custom_harness_false_in_sibling_package_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-harness-false-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_harness/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_harness/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_literal\", \"crates/pkg_harness\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/Cargo.toml"),
+        "[package]\nname = \"pkg_literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_harness/Cargo.toml"),
+        "[package]\nname = \"pkg_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[test]]\nname = \"custom\"\npath = \"tests/custom.rs\"\nharness = false\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/pkg_harness/src/lib.rs"), "").unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_harness/tests/custom.rs"),
+        "fn main() { std::process::exit(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "compile_error!(\"unrelated pure crate must still not be built\");\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("custom harness observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing harness=false target in sibling package must never be skipped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn workspace_default_members_excludes_non_default_sibling_from_baseline() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-default-members-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_default/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_non_default/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_default\", \"crates/pkg_non_default\"]\ndefault-members = [\"crates/pkg_default\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_default/Cargo.toml"),
+        "[package]\nname = \"pkg_default\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_default/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_non_default/Cargo.toml"),
+        "[package]\nname = \"pkg_non_default\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_non_default/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("default-members observation");
+
+    assert_eq!(
+        obs.outcome, "PASS",
+        "non-default workspace member must not be forced into Pass 1; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

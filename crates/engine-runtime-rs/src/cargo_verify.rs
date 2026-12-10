@@ -608,7 +608,12 @@ fn extra_args_has_package_scope(extra_args: &[String]) -> bool {
 }
 
 struct CargoWorkspaceMetadata {
+    /// All workspace members (`workspace_members`) — used for Pass 2 candidate package resolution
+    /// and when an explicit `-p <pkg>` is supplied.
     members: HashMap<PathBuf, String>,
+    /// Default workspace members (`workspace_default_members`) — the exact package set executed
+    /// by an unscoped `cargo test` in Pass 1.
+    default_members: HashMap<PathBuf, String>,
     /// Authoritative Cargo-parsed target kind per canonical `src_path` from `cargo metadata`
     /// (immune to quoted TOML keys, inline tables, `autotests = false`, etc.).
     target_by_src_path: HashMap<PathBuf, CargoTargetKind>,
@@ -621,6 +626,100 @@ struct CargoWorkspaceMetadata {
     /// (e.g. targets outside package dir, `harness = false`, multiple targets sharing one
     /// `src_path`, testable examples/benches, or `std`/`core` dependency aliases).
     external_target_pkgs: BTreeSet<String>,
+}
+
+/// Conservatively inspects a Cargo manifest (`Cargo.toml`) to detect any `harness = false`
+/// target setting (including quoted keys `"harness"` / `'harness'`, inline tables, and dotted
+/// keys), because `cargo metadata --format-version 1` omits the `harness` field.
+/// Fail-closed: returns `true` if the manifest cannot be safely read.
+fn manifest_has_custom_harness(manifest_path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(manifest_path) else {
+        return true;
+    };
+    if engine_rs::scan::is_symlink_or_reparse_dir(&meta) || !meta.file_type().is_file() {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(manifest_path) else {
+        return true;
+    };
+    // Strip TOML `#` comments outside quotes and scan key/value tokens for `harness = false`.
+    let mut cleaned = String::with_capacity(text.len());
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    for ch in text.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+                cleaned.push('\n');
+            }
+            continue;
+        }
+        if in_double {
+            cleaned.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            cleaned.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '#' => in_comment = true,
+            '"' => {
+                in_double = true;
+                cleaned.push(ch);
+            }
+            '\'' => {
+                in_single = true;
+                cleaned.push(ch);
+            }
+            _ => cleaned.push(ch),
+        }
+    }
+    // Tokenize around `=`, `{`, `}`, `,`, `.`, whitespace, and quotes so `harness = false`,
+    // `"harness"=false`, `'harness' = false`, `lib.harness = false`, and `{ harness = false }`
+    // are all caught reliably.
+    let mut toks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in cleaned.chars() {
+        if matches!(ch, '=' | '{' | '}' | ',' | '[' | ']' | '.') || ch.is_whitespace() {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+            if !ch.is_whitespace() {
+                toks.push(ch.to_string());
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    for i in 0..toks.len() {
+        let key = toks[i].trim_matches(|c| c == '"' || c == '\'');
+        if key == "harness"
+            && toks.get(i + 1).map(String::as_str) == Some("=")
+            && toks
+                .get(i + 2)
+                .map(|v| v.trim_matches(|c| c == '"' || c == '\''))
+                != Some("true")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn resolve_cargo_workspace_members(
@@ -655,8 +754,14 @@ async fn resolve_cargo_workspace_members(
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let default_member_ids: HashSet<&str> = parsed
+        .get("workspace_default_members")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_else(|| member_ids.clone());
     let packages = parsed.get("packages")?.as_array()?;
     let mut members = HashMap::new();
+    let mut default_members = HashMap::new();
     let mut target_by_src_path = HashMap::new();
     let mut multi_crate_root_pkgs = BTreeSet::new();
     let mut doctest_pkgs = BTreeSet::new();
@@ -679,6 +784,9 @@ async fn resolve_cargo_workspace_members(
         };
         if let Some(dir) = Path::new(manifest_path).parent() {
             let canon = engine_rs::common::node_realpath(dir).unwrap_or_else(|_| dir.to_path_buf());
+            if manifest_has_custom_harness(Path::new(manifest_path)) {
+                external_target_pkgs.insert(name.to_string());
+            }
             let mut crate_root_count = 0usize;
             if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
                 for target in targets {
@@ -754,14 +862,21 @@ async fn resolve_cargo_workspace_members(
                     }
                 }
             }
+            if default_member_ids.contains(id) {
+                default_members.insert(canon.clone(), name.to_string());
+            }
             members.insert(canon, name.to_string());
         }
     }
     if members.is_empty() {
         None
     } else {
+        if default_members.is_empty() {
+            default_members = members.clone();
+        }
         Some(CargoWorkspaceMetadata {
             members,
+            default_members,
             target_by_src_path,
             multi_crate_root_pkgs,
             doctest_pkgs,
@@ -4910,13 +5025,29 @@ fn discover_baseline_targets_and_tests(
     base_tests: &[String],
     cand_rel_paths: &HashSet<String>,
     workspace_meta: Option<&CargoWorkspaceMetadata>,
+    use_default_members: bool,
 ) -> DiscoveredBaselineTests {
-    let workspace_members = workspace_meta.map(|m| &m.members);
+    let workspace_members = workspace_meta.map(|m| {
+        if use_default_members {
+            &m.default_members
+        } else {
+            &m.members
+        }
+    });
+    let active_pkg_names: HashSet<&str> = workspace_members
+        .map(|m| m.values().map(String::as_str).collect())
+        .unwrap_or_default();
     let mut targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> = BTreeMap::new();
     let mut base_pairs: HashSet<(Option<String>, CargoTargetKind, String)> = HashSet::new();
     let mut matched_filters: HashSet<String> = HashSet::new();
     let mut unscoped_pkgs: BTreeSet<String> = workspace_meta
-        .map(|m| m.external_target_pkgs.clone())
+        .map(|m| {
+            m.external_target_pkgs
+                .iter()
+                .filter(|p| active_pkg_names.contains(p.as_str()))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default();
     let mut has_unscoped_generated_tests = false;
     let mut truncated = false;
@@ -5257,6 +5388,7 @@ pub async fn execute_cargo_test_observation(
         cfg.base_tests,
         &cand_rel_set,
         workspace_meta.as_ref(),
+        cfg.package.is_none(),
     );
     let mut scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
         if let Some(explicit_pkg) = cfg.package {
@@ -5403,7 +5535,9 @@ pub async fn execute_cargo_test_observation(
                     invocations.push((pkg.iter().cloned().collect(), targets.clone()));
                 }
             }
-            let total_members = workspace_members.map_or(0, HashMap::len);
+            let total_members = workspace_meta
+                .as_ref()
+                .map_or(0, |m| m.default_members.len());
             if has_global_unscoped
                 || (invocations.is_empty()
                     && total_members > 0
@@ -6878,6 +7012,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             &["smoke".to_string()],
             &cand_set,
             None,
+            true,
         );
         assert_eq!(
             discovered
