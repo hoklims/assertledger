@@ -1047,3 +1047,146 @@ async fn workspace_default_members_excludes_non_default_sibling_from_baseline() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn custom_bin_path_shared_module_and_disabled_lib_test_false_honor_cargo_semantics() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-bin-disabled-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/tool/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/tool/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/disabled_lib/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/disabled_lib/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/tool\", \"crates/disabled_lib\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    // 1. Binary-only crate with custom `[[bin]] path = "src/cli.rs"` declaring `mod shared;`
+    std::fs::write(
+        dir.join("crates/tool/Cargo.toml"),
+        "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/cli.rs\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/tool/src/cli.rs"),
+        "mod shared;\nfn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/tool/src/shared.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    let cand_content = "#[test]\nfn detects_cand() { assert_eq!(1, 2); }\n";
+    std::fs::write(dir.join("crates/tool/tests/regression.rs"), cand_content).unwrap();
+
+    // 2. Crate with `[lib] test = false, doctest = false` containing a failing `base_smoke`
+    //    that Cargo itself skips, plus an enabled `tests/base.rs` passing `base_smoke`.
+    std::fs::write(
+        dir.join("crates/disabled_lib/Cargo.toml"),
+        "[package]\nname = \"disabled_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = false\ndoctest = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/disabled_lib/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/disabled_lib/tests/base.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+
+    // 3. Unrelated broken crate must never be compiled.
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "compile_error!(\"unrelated pure crate must still not be built\");\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    // Control run (`has_candidate == false`) must pass both `tool` (custom bin root) and
+    // `disabled_lib` (skipping disabled `[lib]`), without building `broken_unused`.
+    let ctrl = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("control observation");
+    assert_eq!(ctrl.outcome, "PASS", "control diag: {:?}", ctrl.diagnostic);
+    assert_eq!(ctrl.tests_discovered, 2);
+
+    // Candidate run inside `tool` (same package as custom bin root!) must ALSO scope Pass 1 to
+    // `--bin tool` (never `--lib`), skip disabled `[lib]` in `disabled_lib`, and attribute the
+    // candidate assertion failure cleanly without building `broken_unused`.
+    let cand_files = vec![serde_json::json!({
+        "path": "crates/tool/tests/regression.rs",
+        "content": cand_content,
+    })];
+    let cand_res = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("candidate observation");
+    assert_eq!(
+        cand_res.outcome, "ASSERTION_FAILURE",
+        "cand diag: {:?}",
+        cand_res.diagnostic
+    );
+    assert!(cand_res.attributed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

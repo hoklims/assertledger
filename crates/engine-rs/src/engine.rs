@@ -343,8 +343,11 @@ fn parse_git_index_entries(
             return None;
         }
         let path = std::str::from_utf8(&path_bytes).ok()?.to_string();
-        let rel = path.replace('\\', "/");
+        // Git index paths always use `/` as the directory separator; preserve literal backslashes
+        // in Unix filenames instead of rewriting them to `/`.
+        let rel = path;
         if rel.starts_with('/')
+            || (cfg!(windows) && rel.contains('\\'))
             || rel
                 .split('/')
                 .any(|seg| seg.is_empty() || seg == "." || seg == "..")

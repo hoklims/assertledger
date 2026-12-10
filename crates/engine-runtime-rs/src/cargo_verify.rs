@@ -614,12 +614,16 @@ struct CargoWorkspaceMetadata {
     /// Default workspace members (`workspace_default_members`) — the exact package set executed
     /// by an unscoped `cargo test` in Pass 1.
     default_members: HashMap<PathBuf, String>,
-    /// Authoritative Cargo-parsed target kind per canonical `src_path` from `cargo metadata`
-    /// (immune to quoted TOML keys, inline tables, `autotests = false`, etc.).
+    /// Authoritative Cargo-parsed testable (`test != false`) target kind per canonical `src_path`
+    /// from `cargo metadata` (immune to quoted TOML keys, inline tables, `autotests = false`, etc.).
     target_by_src_path: HashMap<PathBuf, CargoTargetKind>,
-    /// Workspace member packages that declare 2+ lib/bin crate roots (e.g. `src/lib.rs` and
-    /// `src/main.rs`) where a shared submodule like `src/shared.rs` can belong to multiple targets.
-    multi_crate_root_pkgs: BTreeSet<String>,
+    /// Canonical `src_path` of targets explicitly marked `test = false` in `cargo metadata`, so
+    /// filename fallbacks never re-enable disabled targets in Pass 1.
+    disabled_target_src_paths: HashSet<PathBuf>,
+    /// Testable (`test != false`) lib/bin crate roots per package from `cargo metadata`, used to
+    /// attribute `src/<submod>.rs` modules accurately (including custom `[[bin]] path = "..."`
+    /// without a `[lib]`, or multi-root `lib` + `bin` crates).
+    testable_crate_roots_by_pkg: HashMap<String, Vec<CargoTargetKind>>,
     /// Workspace member packages that have a doctest-enabled library target (`doctest != false`).
     doctest_pkgs: BTreeSet<String>,
     /// Workspace member packages that cannot safely be target-restricted or excluded in Pass 1
@@ -763,7 +767,8 @@ async fn resolve_cargo_workspace_members(
     let mut members = HashMap::new();
     let mut default_members = HashMap::new();
     let mut target_by_src_path = HashMap::new();
-    let mut multi_crate_root_pkgs = BTreeSet::new();
+    let mut disabled_target_src_paths = HashSet::new();
+    let mut testable_crate_roots_by_pkg: HashMap<String, Vec<CargoTargetKind>> = HashMap::new();
     let mut doctest_pkgs = BTreeSet::new();
     let mut external_target_pkgs = BTreeSet::new();
     for pkg in packages {
@@ -787,10 +792,10 @@ async fn resolve_cargo_workspace_members(
             if manifest_has_custom_harness(Path::new(manifest_path)) {
                 external_target_pkgs.insert(name.to_string());
             }
-            let mut crate_root_count = 0usize;
+            let mut testable_crate_roots: Vec<CargoTargetKind> = Vec::new();
             if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
                 for target in targets {
-                    let is_testable = target.get("test") == Some(&Value::Bool(true));
+                    let is_testable = target.get("test") != Some(&Value::Bool(false));
                     if is_testable && target.get("harness") == Some(&Value::Bool(false)) {
                         external_target_pkgs.insert(name.to_string());
                     }
@@ -799,7 +804,7 @@ async fn resolve_cargo_workspace_members(
                     };
                     let src_canon = engine_rs::common::node_realpath(Path::new(src_path))
                         .unwrap_or_else(|_| PathBuf::from(src_path));
-                    if !src_canon.starts_with(&canon) {
+                    if !src_canon.starts_with(&canon) && is_testable {
                         external_target_pkgs.insert(name.to_string());
                     }
                     let kinds: Vec<&str> = target
@@ -807,6 +812,19 @@ async fn resolve_cargo_workspace_members(
                         .and_then(Value::as_array)
                         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                         .unwrap_or_default();
+                    let is_lib_target = kinds.iter().any(|k| {
+                        matches!(
+                            *k,
+                            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                        )
+                    });
+                    if is_lib_target && target.get("doctest") != Some(&Value::Bool(false)) {
+                        doctest_pkgs.insert(name.to_string());
+                    }
+                    if !is_testable {
+                        disabled_target_src_paths.insert(src_canon);
+                        continue;
+                    }
                     let target_name = target.get("name").and_then(Value::as_str).unwrap_or("");
                     let resolved_kind = if kinds.contains(&"test") {
                         if is_safe_cargo_value(target_name) {
@@ -815,27 +833,20 @@ async fn resolve_cargo_workspace_members(
                             external_target_pkgs.insert(name.to_string());
                             None
                         }
-                    } else if kinds.iter().any(|k| {
-                        matches!(
-                            *k,
-                            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
-                        )
-                    }) {
-                        crate_root_count += 1;
-                        if target.get("doctest") != Some(&Value::Bool(false)) {
-                            doctest_pkgs.insert(name.to_string());
-                        }
+                    } else if is_lib_target {
+                        testable_crate_roots.push(CargoTargetKind::Lib);
                         Some(CargoTargetKind::Lib)
                     } else if kinds.contains(&"bin") {
-                        crate_root_count += 1;
                         if is_safe_cargo_value(target_name) {
-                            Some(CargoTargetKind::Bin(target_name.to_string()))
+                            let bin_kind = CargoTargetKind::Bin(target_name.to_string());
+                            testable_crate_roots.push(bin_kind.clone());
+                            Some(bin_kind)
                         } else {
                             external_target_pkgs.insert(name.to_string());
                             None
                         }
                     } else {
-                        if is_testable {
+                        if target.get("test") == Some(&Value::Bool(true)) {
                             external_target_pkgs.insert(name.to_string());
                         }
                         None
@@ -848,9 +859,7 @@ async fn resolve_cargo_workspace_members(
                     }
                 }
             }
-            if crate_root_count >= 2 {
-                multi_crate_root_pkgs.insert(name.to_string());
-            }
+            testable_crate_roots_by_pkg.insert(name.to_string(), testable_crate_roots);
             if let Some(deps) = pkg.get("dependencies").and_then(Value::as_array) {
                 for dep in deps {
                     let dep_alias = dep
@@ -878,7 +887,8 @@ async fn resolve_cargo_workspace_members(
             members,
             default_members,
             target_by_src_path,
-            multi_crate_root_pkgs,
+            disabled_target_src_paths,
+            testable_crate_roots_by_pkg,
             doctest_pkgs,
             external_target_pkgs,
         })
@@ -945,12 +955,23 @@ fn is_builtin_non_test_derive(path_tokens: &[&str], has_glob_use: bool) -> bool 
     is_builtin_non_test_derive_name(last)
 }
 
+fn is_rust_ident_start_char(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_rust_ident_continue_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || c == '_'
+        || (!c.is_ascii()
+            && !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(c, '\u{00A0}'..='\u{00BF}' | '\u{2000}'..='\u{206F}'))
+}
+
 fn is_rust_ident_token(tok: &str) -> bool {
     let mut chars = tok.chars();
     match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        }
+        Some(c) if is_rust_ident_start_char(c) => chars.all(is_rust_ident_continue_char),
         _ => false,
     }
 }
@@ -1271,7 +1292,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
 
         if tokens[i] == "!"
             && i > 0
-            && is_rust_ident_token(&tokens[i - 1])
+            && (is_rust_ident_token(&tokens[i - 1]) || !tokens[i - 1].is_ascii())
             && matches!(tokens.get(i + 1).map(String::as_str), Some("(" | "[" | "{"))
             && !matches!(
                 tokens[i - 1].as_str(),
@@ -1821,25 +1842,43 @@ fn tokenize_rust_for_shadow_scan(source: &str) -> Vec<String> {
                 }
             }
         }
-        // Raw identifier `r#ident`
+        // Raw identifier `r#ident` (ASCII or Unicode XID)
         if b == b'r'
             && i + 2 < len
             && bytes[i + 1] == b'#'
-            && (bytes[i + 2].is_ascii_alphabetic() || bytes[i + 2] == b'_')
+            && source[i + 2..]
+                .chars()
+                .next()
+                .is_some_and(is_rust_ident_start_char)
         {
             i += 2;
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            while i < len {
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
+                if !is_rust_ident_continue_char(ch) {
+                    break;
+                }
+                i += ch.len_utf8();
             }
             tokens.push(source[start..i].to_string());
             continue;
         }
-        // Identifier
-        if b.is_ascii_alphabetic() || b == b'_' {
+        // Identifier (ASCII or Unicode XID)
+        if let Some(first_ch) = source[i..].chars().next()
+            && is_rust_ident_start_char(first_ch)
+        {
             let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+            i += first_ch.len_utf8();
+            while i < len {
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
+                if !is_rust_ident_continue_char(ch) {
+                    break;
+                }
+                i += ch.len_utf8();
             }
             tokens.push(source[start..i].to_string());
             continue;
@@ -5184,6 +5223,15 @@ fn discover_baseline_targets_and_tests(
                 let meta_target_kind = workspace_meta
                     .and_then(|m| m.target_by_src_path.get(&canon_file))
                     .cloned();
+                // Never select a target explicitly marked `test = false` in `cargo metadata`
+                // (even if its filename would otherwise match `src/lib.rs`, `src/main.rs`, or
+                // `tests/<name>.rs`).
+                if meta_target_kind.is_none()
+                    && workspace_meta
+                        .is_some_and(|m| m.disabled_target_src_paths.contains(&canon_file))
+                {
+                    continue;
+                }
                 let Some((mut target_kind, file_prefix)) = meta_target_kind
                     .clone()
                     .map(|k| (k, Vec::new()))
@@ -5197,26 +5245,36 @@ fn discover_baseline_targets_and_tests(
                     }
                     continue;
                 };
-                // If Cargo metadata is available and a `.rs` file outside any registered target
-                // root (`tests/` submodule, custom `[[test]]` helper, or a shared `src/` submodule
-                // inside a package that has 2+ lib/bin crate roots such as `src/lib.rs` +
-                // `src/main.rs`) contains tests, leave the owning package target-unrestricted so
-                // Pass 1 executes every target that includes that module.
+                // Resolve `src/<submod>.rs` and `tests/` submodule ownership authoritatively from
+                // `cargo metadata` testable crate roots so custom `[[bin]] path = "src/cli.rs"`
+                // roots never misclassify as `--lib`, disabled `[lib] test = false` crates never
+                // re-enable `--lib`, and multi-root crates (`lib` + `bin`) stay target-unrestricted.
                 if let Some(meta_ws) = workspace_meta
                     && meta_target_kind.is_none()
-                    && scan.test_attr_count > 0
                 {
-                    let pkg_is_multi_root = pkg_opt_cached
-                        .get_or_insert_with(|| {
+                    if matches!(target_kind, CargoTargetKind::Integration(_)) {
+                        if scan.test_attr_count > 0 {
+                            mark_unscoped(&mut pkg_opt_cached);
+                        }
+                    } else if target_kind == CargoTargetKind::Lib && !file_prefix.is_empty() {
+                        let pkg_opt = pkg_opt_cached.get_or_insert_with(|| {
                             resolve_workspace_package_name(workspace, &rel_norm, workspace_members)
-                        })
-                        .as_ref()
-                        .is_some_and(|p| meta_ws.multi_crate_root_pkgs.contains(p));
-                    if matches!(target_kind, CargoTargetKind::Integration(_)) || pkg_is_multi_root {
-                        mark_unscoped(&mut pkg_opt_cached);
+                        });
+                        if let Some(pkg_name) = pkg_opt.as_deref()
+                            && let Some(roots) = meta_ws.testable_crate_roots_by_pkg.get(pkg_name)
+                        {
+                            match roots.as_slice() {
+                                [] => continue,
+                                [single_root] => target_kind = single_root.clone(),
+                                _ => {
+                                    if scan.test_attr_count > 0 {
+                                        mark_unscoped(&mut pkg_opt_cached);
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-                if target_kind == CargoTargetKind::Bins
+                } else if target_kind == CargoTargetKind::Bins
                     && let Some(bin_name) = resolve_default_bin_name(workspace, &rel_norm)
                 {
                     target_kind = CargoTargetKind::Bin(bin_name);
@@ -5390,10 +5448,23 @@ pub async fn execute_cargo_test_observation(
         workspace_meta.as_ref(),
         cfg.package.is_none(),
     );
+    let cand_pkgs: HashSet<Option<String>> = if has_candidate {
+        cand_files
+            .iter()
+            .filter_map(|f| f.get("path").and_then(Value::as_str))
+            .map(|rel_path| {
+                resolve_workspace_package_name(&canonical_workspace, rel_path, workspace_members)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
         if let Some(explicit_pkg) = cfg.package {
             let mut filtered = BTreeMap::new();
-            if discovered_base.unscoped_pkgs.contains(explicit_pkg) {
+            let cand_in_explicit_pkg =
+                has_candidate && cand_pkgs.contains(&Some(explicit_pkg.to_string()));
+            if !cand_in_explicit_pkg || discovered_base.unscoped_pkgs.contains(explicit_pkg) {
                 filtered.insert(None, Vec::new());
             } else if let Some(targets) = discovered_base
                 .targets_by_pkg
@@ -5406,6 +5477,15 @@ pub async fn execute_cargo_test_observation(
             BTreeMap::new()
         } else {
             let mut map = discovered_base.targets_by_pkg.clone();
+            // For any package that contains no candidate file (including all control runs),
+            // let Cargo select all enabled targets of `-p <pkg>` natively instead of passing
+            // `--lib`/`--bin`/`--test` flags. Only packages sharing a candidate file need
+            // per-target isolation to avoid compiling an uncompilable candidate target in Pass 1.
+            for (pkg, targets) in &mut map {
+                if !cand_pkgs.contains(pkg) {
+                    targets.clear();
+                }
+            }
             // Any workspace package that could harbor macro-generated / attribute-generated tests
             // MUST be included in Pass 1 with all its targets (never excluded or target-restricted).
             for pkg in &discovered_base.unscoped_pkgs {
@@ -8186,5 +8266,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert!(source_may_generate_rust_tests(
             "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n"
         ));
+        assert!(source_may_generate_rust_tests("généré!(base_smoke);\n"));
+        assert!(source_may_generate_rust_tests("généré1!(base_smoke);\n"));
+        assert!(source_may_generate_rust_tests("r#généré1!(base_smoke);\n"));
+        assert!(source_may_generate_rust_tests("α!();\n"));
     }
 }
