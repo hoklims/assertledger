@@ -1134,6 +1134,33 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
         "editing a tracked file matching .gitignore must update repositoryDigest"
     );
 
+    // Split-index repositories (`git update-index --split-index`) store tracked entries in a
+    // shared index referenced by the `link` extension. The static parser MUST reject split
+    // indexes so `audit` falls back to complete disk inventory instead of silently dropping
+    // tracked files matching `.gitignore`.
+    run_git(&["update-index", "--split-index"]);
+    let audit_split = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("split-index audit falls back to complete disk inventory");
+    let split_files: Vec<&str> = audit_split["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        split_files.contains(&"generated/tracked.js"),
+        "split-index fallback must never drop tracked files: {split_files:?}"
+    );
+    // Restore standard non-split index before subsequent assertions.
+    run_git(&["update-index", "--no-split-index"]);
+
     // On case-sensitive filesystems, tracked files under case-colliding directories beneath an
     // ignored directory (`generated/A/one.js` and `generated/a/two.js`) must still fail closed
     // with `PORTABLE_PATH_COLLISION`.

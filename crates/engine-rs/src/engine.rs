@@ -243,10 +243,9 @@ fn parse_git_index_bytes(bytes: &[u8]) -> Option<Vec<String>> {
         return None;
     }
     let entry_count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    if entry_count == 0 {
-        return Some(Vec::new());
-    }
     // Support standard 20-byte SHA-1 object IDs and 32-byte SHA-256 object IDs.
+    // Even when `entry_count == 0`, we MUST still validate trailing extensions and checksum
+    // so split indexes (`link` extension) fail closed instead of looking empty.
     for oid_len in [20usize, 32usize] {
         if let Some(paths) = parse_git_index_entries(bytes, version, entry_count, oid_len) {
             return Some(paths);
@@ -261,6 +260,10 @@ fn parse_git_index_entries(
     entry_count: usize,
     oid_len: usize,
 ) -> Option<Vec<String>> {
+    let checksum_start = bytes.len().checked_sub(oid_len)?;
+    if checksum_start < 12 {
+        return None;
+    }
     // Fixed prefix per entry: 40 bytes stat fields + `oid_len` bytes OID + 2 bytes flags.
     let fixed_len = 40usize.checked_add(oid_len)?.checked_add(2)?;
     let mut pos = 12usize;
@@ -270,13 +273,13 @@ fn parse_git_index_entries(
     for _ in 0..entry_count {
         let entry_start = pos;
         let flags_offset = entry_start.checked_add(40 + oid_len)?;
-        if flags_offset.checked_add(2)? > bytes.len() {
+        if flags_offset.checked_add(2)? > checksum_start {
             return None;
         }
         let flags = u16::from_be_bytes([bytes[flags_offset], bytes[flags_offset + 1]]);
         pos = entry_start.checked_add(fixed_len)?;
         if version >= 3 && (flags & 0x4000) != 0 {
-            if pos.checked_add(2)? > bytes.len() {
+            if pos.checked_add(2)? > checksum_start {
                 return None;
             }
             pos += 2;
@@ -295,7 +298,10 @@ fn parse_git_index_entries(
                     .checked_shl(7)?
                     .checked_add((b & 0x7f) as usize)?;
             }
-            let nul_rel = bytes.get(pos..)?.iter().position(|&c| c == 0)?;
+            let nul_rel = bytes
+                .get(pos..checksum_start)?
+                .iter()
+                .position(|&c| c == 0)?;
             let suffix = std::str::from_utf8(&bytes[pos..pos + nul_rel]).ok()?;
             pos = pos.checked_add(nul_rel)?.checked_add(1)?;
             let prefix_len = prev_path.len().checked_sub(strip_len)?;
@@ -311,7 +317,10 @@ fn parse_git_index_entries(
             prev_path = full.clone();
             full
         } else {
-            let nul_rel = bytes.get(pos..)?.iter().position(|&c| c == 0)?;
+            let nul_rel = bytes
+                .get(pos..checksum_start)?
+                .iter()
+                .position(|&c| c == 0)?;
             if name_len_hint < 0x0fff && nul_rel != name_len_hint {
                 return None;
             }
@@ -322,24 +331,53 @@ fn parse_git_index_entries(
             if rem != 0 {
                 pos = pos.checked_add(8 - rem)?;
             }
-            if pos > bytes.len() {
+            if pos > checksum_start {
                 return None;
             }
             raw_path
         };
 
+        // Split-index replacement entries carry an empty path; fail closed to disk fallback.
+        if path.is_empty() {
+            return None;
+        }
         let rel = path.replace('\\', "/");
         if rel.starts_with('/')
             || rel
                 .split('/')
                 .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         {
-            continue;
+            return None;
         }
         tracked.push(rel);
     }
-    // Every valid Git index ends with at least an `oid_len`-byte trailing checksum.
-    if pos.checked_add(oid_len)? > bytes.len() {
+
+    // Walk trailing Git index extensions up to the checksum boundary and fail closed on
+    // split-index (`link`) or sparse-directory (`sdir`) extensions whose full tracked file set
+    // is not self-contained in `.git/index`.
+    while pos < checksum_start {
+        if pos.checked_add(8)? > checksum_start {
+            return None;
+        }
+        let sig = &bytes[pos..pos + 4];
+        if !sig.iter().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_size = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_size)?;
+        if pos > checksum_start {
+            return None;
+        }
+    }
+    if pos != checksum_start {
         return None;
     }
     Some(tracked)

@@ -612,6 +612,9 @@ struct CargoWorkspaceMetadata {
     /// Authoritative Cargo-parsed target kind per canonical `src_path` from `cargo metadata`
     /// (immune to quoted TOML keys, inline tables, `autotests = false`, etc.).
     target_by_src_path: HashMap<PathBuf, CargoTargetKind>,
+    /// Workspace member packages that declare 2+ lib/bin crate roots (e.g. `src/lib.rs` and
+    /// `src/main.rs`) where a shared submodule like `src/shared.rs` can belong to multiple targets.
+    multi_crate_root_pkgs: BTreeSet<String>,
     /// Workspace member packages that cannot safely be target-restricted or excluded in Pass 1
     /// (e.g. targets outside package dir, `harness = false`, multiple targets sharing one
     /// `src_path`, testable examples/benches, or `std`/`core` dependency aliases).
@@ -653,6 +656,7 @@ async fn resolve_cargo_workspace_members(
     let packages = parsed.get("packages")?.as_array()?;
     let mut members = HashMap::new();
     let mut target_by_src_path = HashMap::new();
+    let mut multi_crate_root_pkgs = BTreeSet::new();
     let mut external_target_pkgs = BTreeSet::new();
     for pkg in packages {
         let Some(id) = pkg.get("id").and_then(Value::as_str) else {
@@ -672,6 +676,7 @@ async fn resolve_cargo_workspace_members(
         };
         if let Some(dir) = Path::new(manifest_path).parent() {
             let canon = engine_rs::common::node_realpath(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let mut crate_root_count = 0usize;
             if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
                 for target in targets {
                     let is_testable = target.get("test") == Some(&Value::Bool(true));
@@ -705,8 +710,10 @@ async fn resolve_cargo_workspace_members(
                             "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
                         )
                     }) {
+                        crate_root_count += 1;
                         Some(CargoTargetKind::Lib)
                     } else if kinds.contains(&"bin") {
+                        crate_root_count += 1;
                         if is_safe_cargo_value(target_name) {
                             Some(CargoTargetKind::Bin(target_name.to_string()))
                         } else {
@@ -726,6 +733,9 @@ async fn resolve_cargo_workspace_members(
                         external_target_pkgs.insert(name.to_string());
                     }
                 }
+            }
+            if crate_root_count >= 2 {
+                multi_crate_root_pkgs.insert(name.to_string());
             }
             if let Some(deps) = pkg.get("dependencies").and_then(Value::as_array) {
                 for dep in deps {
@@ -747,6 +757,7 @@ async fn resolve_cargo_workspace_members(
         Some(CargoWorkspaceMetadata {
             members,
             target_by_src_path,
+            multi_crate_root_pkgs,
             external_target_pkgs,
         })
     }
@@ -4989,14 +5000,23 @@ fn discover_baseline_targets_and_tests(
                     continue;
                 };
                 // If Cargo metadata is available and a `.rs` file outside any registered target
-                // root (`tests/` submodule, custom `[[test]]` helper, etc.) contains tests, mark
-                // the owning package unscoped so Pass 1 never mis-attributes its target name.
-                if workspace_meta.is_some()
+                // root (`tests/` submodule, custom `[[test]]` helper, or a shared `src/` submodule
+                // inside a package that has 2+ lib/bin crate roots such as `src/lib.rs` +
+                // `src/main.rs`) contains tests, leave the owning package target-unrestricted so
+                // Pass 1 executes every target that includes that module.
+                if let Some(meta_ws) = workspace_meta
                     && meta_target_kind.is_none()
-                    && matches!(target_kind, CargoTargetKind::Integration(_))
                     && scan.test_attr_count > 0
                 {
-                    mark_unscoped(&mut pkg_opt_cached);
+                    let pkg_is_multi_root = pkg_opt_cached
+                        .get_or_insert_with(|| {
+                            resolve_workspace_package_name(workspace, &rel_norm, workspace_members)
+                        })
+                        .as_ref()
+                        .is_some_and(|p| meta_ws.multi_crate_root_pkgs.contains(p));
+                    if matches!(target_kind, CargoTargetKind::Integration(_)) || pkg_is_multi_root {
+                        mark_unscoped(&mut pkg_opt_cached);
+                    }
                 }
                 if target_kind == CargoTargetKind::Bins
                     && let Some(bin_name) = resolve_default_bin_name(workspace, &rel_norm)
