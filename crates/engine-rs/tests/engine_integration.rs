@@ -856,11 +856,29 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
     let repo = temp_dir("gitignore-audit");
     std::fs::create_dir_all(repo.join("src/sub")).unwrap();
     std::fs::create_dir_all(repo.join("tests")).unwrap();
-    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
     std::fs::create_dir_all(repo.join("gen/out")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
 
     std::fs::write(repo.join(".gitignore"), ".semctx/\n*.log\n!keep.log\n").unwrap();
     std::fs::write(repo.join("src/sub/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
     std::fs::write(repo.join(".git/info/exclude"), "local.secret\n").unwrap();
     std::fs::write(repo.join(".assertledgerignore"), "scratch.dat\n").unwrap();
     std::fs::write(
@@ -876,12 +894,14 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
     .unwrap();
     std::fs::write(repo.join("keep.log"), "kept\n").unwrap();
     std::fs::write(repo.join("gen/out/generated.js"), "export const G = 0;\n").unwrap();
+    run_git(&["add", "src/math.js", "tests/math.test.js"]);
+    run_git(&["commit", "-q", "-m", "init"]);
 
     let repo_str = repo.to_string_lossy().into_owned();
     let base_audit = audit_repository(
         &repo_str,
         &RepositoryAuditOptions {
-            no_git: true,
+            no_git: false,
             excludes: Some(vec!["gen/out".to_string()]),
         },
     )
@@ -923,7 +943,7 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
     let after_audit = audit_repository(
         &repo_str,
         &RepositoryAuditOptions {
-            no_git: true,
+            no_git: false,
             excludes: Some(vec!["gen/out".to_string()]),
         },
     )
@@ -951,8 +971,24 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
     );
     assert_eq!(after_analyze["files"], base_analyze["files"]);
 
-    // Verify symlinks inside an ignored directory do NOT abort audit, while a non-ignored
-    // symlink still fails closed with `UNSUPPORTED_REPOSITORY_SYMLINK`.
+    // When `--no-git` (`no_git: true`) is requested, disk inventory MUST be retained so
+    // `.gitignore` rules can never hide disk files from an explicit disk audit.
+    let disk_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: Some(vec!["gen/out".to_string()]),
+        },
+    )
+    .await
+    .expect("no-git disk audit");
+    assert!(
+        disk_audit["fileCount"].as_u64().unwrap() > base_audit["fileCount"].as_u64().unwrap(),
+        "--no-git must retain disk files instead of hiding them behind .gitignore"
+    );
+
+    // Verify symlinks inside an ignored directory do NOT abort Git-aware audit, while a
+    // non-ignored symlink or symlinked `.gitignore` still fails closed.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -964,7 +1000,7 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
         let with_ignored_link = audit_repository(
             &repo_str,
             &RepositoryAuditOptions {
-                no_git: true,
+                no_git: false,
                 excludes: Some(vec!["gen/out".to_string()]),
             },
         )
@@ -979,7 +1015,7 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
         let err = audit_repository(
             &repo_str,
             &RepositoryAuditOptions {
-                no_git: true,
+                no_git: false,
                 excludes: Some(vec!["gen/out".to_string()]),
             },
         )
@@ -994,7 +1030,7 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
         let sym_gi_err = audit_repository(
             &repo_str,
             &RepositoryAuditOptions {
-                no_git: true,
+                no_git: false,
                 excludes: None,
             },
         )
@@ -1043,7 +1079,7 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
     let audit_1 = audit_repository(
         &repo_str,
         &RepositoryAuditOptions {
-            no_git: true,
+            no_git: false,
             excludes: None,
         },
     )
@@ -1073,7 +1109,7 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
     let audit_2 = audit_repository(
         &repo_str,
         &RepositoryAuditOptions {
-            no_git: true,
+            no_git: false,
             excludes: None,
         },
     )
@@ -1087,7 +1123,7 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
     let audit_3 = audit_repository(
         &repo_str,
         &RepositoryAuditOptions {
-            no_git: true,
+            no_git: false,
             excludes: None,
         },
     )
@@ -1097,6 +1133,28 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
         audit_3["repositoryDigest"], audit_1["repositoryDigest"],
         "editing a tracked file matching .gitignore must update repositoryDigest"
     );
+
+    // On case-sensitive filesystems, tracked files under case-colliding directories beneath an
+    // ignored directory (`generated/A/one.js` and `generated/a/two.js`) must still fail closed
+    // with `PORTABLE_PATH_COLLISION`.
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::create_dir_all(repo.join("generated/A")).unwrap();
+        std::fs::create_dir_all(repo.join("generated/a")).unwrap();
+        std::fs::write(repo.join("generated/A/one.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(repo.join("generated/a/two.js"), "export const b = 2;\n").unwrap();
+        run_git(&["add", "-f", "generated/A/one.js", "generated/a/two.js"]);
+        let col_err = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect_err("case-colliding tracked ancestor dirs must fail closed");
+        assert_eq!(col_err, "PORTABLE_PATH_COLLISION");
+    }
 
     let _ = std::fs::remove_dir_all(&repo);
 }

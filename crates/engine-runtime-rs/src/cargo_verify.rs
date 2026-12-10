@@ -609,9 +609,12 @@ fn extra_args_has_package_scope(extra_args: &[String]) -> bool {
 
 struct CargoWorkspaceMetadata {
     members: HashMap<PathBuf, String>,
-    /// Workspace member packages with targets whose `src_path` lies outside the package's own
-    /// directory (e.g. `path = "../shared/extra.rs"`), which static per-package directory scans
-    /// cannot safely assume closed.
+    /// Authoritative Cargo-parsed target kind per canonical `src_path` from `cargo metadata`
+    /// (immune to quoted TOML keys, inline tables, `autotests = false`, etc.).
+    target_by_src_path: HashMap<PathBuf, CargoTargetKind>,
+    /// Workspace member packages that cannot safely be target-restricted or excluded in Pass 1
+    /// (e.g. targets outside package dir, `harness = false`, multiple targets sharing one
+    /// `src_path`, testable examples/benches, or `std`/`core` dependency aliases).
     external_target_pkgs: BTreeSet<String>,
 }
 
@@ -649,6 +652,7 @@ async fn resolve_cargo_workspace_members(
         .collect();
     let packages = parsed.get("packages")?.as_array()?;
     let mut members = HashMap::new();
+    let mut target_by_src_path = HashMap::new();
     let mut external_target_pkgs = BTreeSet::new();
     for pkg in packages {
         let Some(id) = pkg.get("id").and_then(Value::as_str) else {
@@ -670,15 +674,54 @@ async fn resolve_cargo_workspace_members(
             let canon = engine_rs::common::node_realpath(dir).unwrap_or_else(|_| dir.to_path_buf());
             if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
                 for target in targets {
-                    if let Some(src_path) = target.get("src_path").and_then(Value::as_str) {
-                        let src_canon = engine_rs::common::node_realpath(Path::new(src_path))
-                            .unwrap_or_else(|_| PathBuf::from(src_path));
-                        if !src_canon.starts_with(&canon) {
+                    let is_testable = target.get("test") == Some(&Value::Bool(true));
+                    if is_testable && target.get("harness") == Some(&Value::Bool(false)) {
+                        external_target_pkgs.insert(name.to_string());
+                    }
+                    let Some(src_path) = target.get("src_path").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let src_canon = engine_rs::common::node_realpath(Path::new(src_path))
+                        .unwrap_or_else(|_| PathBuf::from(src_path));
+                    if !src_canon.starts_with(&canon) {
+                        external_target_pkgs.insert(name.to_string());
+                    }
+                    let kinds: Vec<&str> = target
+                        .get("kind")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let target_name = target.get("name").and_then(Value::as_str).unwrap_or("");
+                    let resolved_kind = if kinds.contains(&"test") {
+                        if is_safe_cargo_value(target_name) {
+                            Some(CargoTargetKind::Integration(target_name.to_string()))
+                        } else {
+                            external_target_pkgs.insert(name.to_string());
+                            None
+                        }
+                    } else if kinds.iter().any(|k| {
+                        matches!(
+                            *k,
+                            "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                        )
+                    }) {
+                        Some(CargoTargetKind::Lib)
+                    } else if kinds.contains(&"bin") {
+                        if is_safe_cargo_value(target_name) {
+                            Some(CargoTargetKind::Bin(target_name.to_string()))
+                        } else {
+                            external_target_pkgs.insert(name.to_string());
+                            None
+                        }
+                    } else {
+                        if is_testable {
                             external_target_pkgs.insert(name.to_string());
                         }
-                    }
-                    if target.get("test") == Some(&Value::Bool(true))
-                        && target.get("harness") == Some(&Value::Bool(false))
+                        None
+                    };
+                    if let Some(kind) = resolved_kind
+                        && let Some(prev) = target_by_src_path.insert(src_canon, kind.clone())
+                        && prev != kind
                     {
                         external_target_pkgs.insert(name.to_string());
                     }
@@ -703,6 +746,7 @@ async fn resolve_cargo_workspace_members(
     } else {
         Some(CargoWorkspaceMetadata {
             members,
+            target_by_src_path,
             external_target_pkgs,
         })
     }
@@ -778,32 +822,48 @@ fn is_rust_ident_token(tok: &str) -> bool {
     }
 }
 
+struct RustTestCoverageScan {
+    may_generate: bool,
+    test_attr_count: usize,
+    token_tests: Vec<String>,
+}
+
 /// Conservatively determines whether a Rust source file could generate tests via declarative
 /// macros, `include!`, `#[cfg_attr(...)]`, custom attributes, or custom `#[derive(...)]`
-/// proc-macros that static `extract_rust_qualified_tests` does not expand.
-///
-/// Fail-closed: returns `true` whenever the file cannot be statically proven free of
-/// test-generating macros/attributes, so Pass 1 NEVER excludes a package that could harbor
-/// generated tests matching `baseTests`.
-fn source_may_generate_rust_tests(source: &str) -> bool {
+/// proc-macros, and counts all token-level built-in `#[test]` attributes (including multiline
+/// `#[\ntest\n]` or commented `#[/* c */ test]`) so any discrepancy with
+/// `extract_rust_qualified_tests` marks the owning package as unscoped.
+fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
     let tokens = tokenize_rust_for_shadow_scan(source);
     let len = tokens.len();
 
-    // Pass A: detect `macro_rules!`, `extern crate`, glob imports, or non-std imports that
-    // could shadow built-in prelude macros, built-in derives, or `test`/`std`/`core`.
+    // Pass A: detect `macro_rules!`, `extern crate`, `mod std`/`mod core`, glob imports, or
+    // non-std imports that could shadow built-in prelude macros, built-in derives, or `test`.
     let mut has_glob_use = false;
     let mut i = 0usize;
     while i < len {
         if tokens[i] == "macro_rules" && tokens.get(i + 1).map(String::as_str) == Some("!") {
-            return true;
+            return RustTestCoverageScan {
+                may_generate: true,
+                test_attr_count: 0,
+                token_tests: Vec::new(),
+            };
         }
         if tokens[i] == "extern" && tokens.get(i + 1).map(String::as_str) == Some("crate") {
-            return true;
+            return RustTestCoverageScan {
+                may_generate: true,
+                test_attr_count: 0,
+                token_tests: Vec::new(),
+            };
         }
         if tokens[i] == "mod"
             && matches!(tokens.get(i + 1).map(String::as_str), Some("std" | "core"))
         {
-            return true;
+            return RustTestCoverageScan {
+                may_generate: true,
+                test_attr_count: 0,
+                token_tests: Vec::new(),
+            };
         }
         if tokens[i] == "use" {
             let start = i + 1;
@@ -835,7 +895,11 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                         || is_builtin_non_test_macro(alias)
                         || is_builtin_non_test_derive_name(alias))
                 {
-                    return true;
+                    return RustTestCoverageScan {
+                        may_generate: true,
+                        test_attr_count: 0,
+                        token_tests: Vec::new(),
+                    };
                 }
                 if !is_std_root
                     && (is_builtin_non_test_macro(tok)
@@ -843,7 +907,11 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                         || matches!(tok, "test" | "derive"))
                     && !matches!(slice.get(j + 1).map(String::as_str), Some("::"))
                 {
-                    return true;
+                    return RustTestCoverageScan {
+                        may_generate: true,
+                        test_attr_count: 0,
+                        token_tests: Vec::new(),
+                    };
                 }
             }
             i = end + 1;
@@ -852,9 +920,56 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
         i += 1;
     }
 
-    // Pass B: inspect attributes (`#[...]` / `#![...]`) and macro invocations (`ident!(...)`).
+    // Pass B: inspect attributes (`#[...]` / `#![...]`) and macro invocations (`ident!(...)`),
+    // counting every token-level built-in `#[test]` attribute and tracking inline `mod <ident> {`
+    // scopes so multiline attributes/modules (`#[\ntest\n]`, `mod\ninner {`) are always caught.
+    let mut test_attr_count = 0usize;
+    let mut token_tests: Vec<String> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut mod_stack: Vec<(String, usize)> = Vec::new();
+    let mut pending_mod_name: Option<String> = None;
+    let mut pending_test_attr = false;
     i = 0;
     while i < len {
+        if tokens[i] == "{" {
+            brace_depth += 1;
+            if let Some(m) = pending_mod_name.take() {
+                mod_stack.push((m, brace_depth));
+            }
+            i += 1;
+            continue;
+        }
+        if tokens[i] == "}" {
+            while mod_stack.last().is_some_and(|(_, d)| *d == brace_depth) {
+                mod_stack.pop();
+            }
+            brace_depth = brace_depth.saturating_sub(1);
+            pending_mod_name = None;
+            pending_test_attr = false;
+            i += 1;
+            continue;
+        }
+        if tokens[i] == ";" {
+            pending_mod_name = None;
+            pending_test_attr = false;
+        }
+        if tokens[i] == "mod"
+            && let Some(mname) = tokens.get(i + 1)
+            && is_rust_ident_token(mname)
+            && tokens.get(i + 2).map(String::as_str) == Some("{")
+        {
+            pending_mod_name = Some(mname.clone());
+        }
+        if pending_test_attr
+            && tokens[i] == "fn"
+            && let Some(fname) = tokens.get(i + 1)
+            && is_rust_ident_token(fname)
+        {
+            let mut parts: Vec<&str> = mod_stack.iter().map(|(m, _)| m.as_str()).collect();
+            parts.push(fname.as_str());
+            token_tests.push(parts.join("::"));
+            pending_test_attr = false;
+        }
         if tokens[i] == "#" {
             let mut j = i + 1;
             if tokens.get(j).map(String::as_str) == Some("!") {
@@ -874,11 +989,19 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                     j += 1;
                 }
                 if depth != 0 {
-                    return true;
+                    return RustTestCoverageScan {
+                        may_generate: true,
+                        test_attr_count,
+                        token_tests,
+                    };
                 }
                 let attr = &tokens[attr_start..j - 1];
                 if attr.is_empty() {
-                    return true;
+                    return RustTestCoverageScan {
+                        may_generate: true,
+                        test_attr_count,
+                        token_tests,
+                    };
                 }
                 // Parse leading path segments
                 let mut p = 0usize;
@@ -894,6 +1017,14 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                     } else {
                         break;
                     }
+                }
+                let is_test_attr = matches!(
+                    path_parts.as_slice(),
+                    ["test"] | ["core", "prelude", "v1", "test"] | ["std", "prelude", "v1", "test"]
+                );
+                if is_test_attr {
+                    test_attr_count += 1;
+                    pending_test_attr = true;
                 }
                 let allowed_attr = match path_parts.as_slice() {
                     [single]
@@ -958,7 +1089,11 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                     _ => false,
                 };
                 if !allowed_attr {
-                    return true;
+                    return RustTestCoverageScan {
+                        may_generate: true,
+                        test_attr_count,
+                        token_tests,
+                    };
                 }
                 i = j;
                 continue;
@@ -975,11 +1110,19 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
             )
         {
             if has_glob_use {
-                return true;
+                return RustTestCoverageScan {
+                    may_generate: true,
+                    test_attr_count,
+                    token_tests,
+                };
             }
             let macro_name = tokens[i - 1].as_str();
             if !is_builtin_non_test_macro(macro_name) {
-                return true;
+                return RustTestCoverageScan {
+                    may_generate: true,
+                    test_attr_count,
+                    token_tests,
+                };
             }
             // If path-qualified (`foo::bar::println!`), only allow `std::...` or `core::...`.
             if i >= 2 && tokens[i - 2] == "::" {
@@ -990,14 +1133,27 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                     root = tokens[k].as_str();
                 }
                 if !matches!(root, "std" | "core") {
-                    return true;
+                    return RustTestCoverageScan {
+                        may_generate: true,
+                        test_attr_count,
+                        token_tests,
+                    };
                 }
             }
         }
         i += 1;
     }
 
-    false
+    RustTestCoverageScan {
+        may_generate: false,
+        test_attr_count,
+        token_tests,
+    }
+}
+
+#[cfg(test)]
+fn source_may_generate_rust_tests(source: &str) -> bool {
+    scan_rust_source_for_test_coverage(source).may_generate
 }
 
 fn resolve_workspace_package_name(
@@ -4810,19 +4966,38 @@ fn discover_baseline_targets_and_tests(
                     mark_unscoped(&mut pkg_opt_cached);
                     continue;
                 };
-                let may_generate = source_may_generate_rust_tests(&content);
-                if may_generate {
+                let scan = scan_rust_source_for_test_coverage(&content);
+                if scan.may_generate {
                     mark_unscoped(&mut pkg_opt_cached);
                 }
-                let Some((mut target_kind, file_prefix)) =
-                    resolve_manifest_test_target(workspace, &rel_norm)
-                        .or_else(|| target_and_file_module_prefix(&rel_norm))
+                let canon_file =
+                    engine_rs::common::node_realpath(&path).unwrap_or_else(|_| path.clone());
+                let meta_target_kind = workspace_meta
+                    .and_then(|m| m.target_by_src_path.get(&canon_file))
+                    .cloned();
+                let Some((mut target_kind, file_prefix)) = meta_target_kind
+                    .clone()
+                    .map(|k| (k, Vec::new()))
+                    .or_else(|| resolve_manifest_test_target(workspace, &rel_norm))
+                    .or_else(|| target_and_file_module_prefix(&rel_norm))
                 else {
-                    if !extract_rust_qualified_tests(&[], &content).is_empty() {
+                    if scan.test_attr_count > 0
+                        || !extract_rust_qualified_tests(&[], &content).is_empty()
+                    {
                         mark_unscoped(&mut pkg_opt_cached);
                     }
                     continue;
                 };
+                // If Cargo metadata is available and a `.rs` file outside any registered target
+                // root (`tests/` submodule, custom `[[test]]` helper, etc.) contains tests, mark
+                // the owning package unscoped so Pass 1 never mis-attributes its target name.
+                if workspace_meta.is_some()
+                    && meta_target_kind.is_none()
+                    && matches!(target_kind, CargoTargetKind::Integration(_))
+                    && scan.test_attr_count > 0
+                {
+                    mark_unscoped(&mut pkg_opt_cached);
+                }
                 if target_kind == CargoTargetKind::Bins
                     && let Some(bin_name) = resolve_default_bin_name(workspace, &rel_norm)
                 {
@@ -4831,7 +5006,28 @@ fn discover_baseline_targets_and_tests(
                     target_kind =
                         resolve_src_module_target_kind(workspace, &rel_norm, &file_prefix);
                 }
-                for qname in extract_rust_qualified_tests(&file_prefix, &content) {
+                let extracted_tests = extract_rust_qualified_tests(&file_prefix, &content);
+                let token_qualified: Vec<String> = scan
+                    .token_tests
+                    .iter()
+                    .map(|t| {
+                        if file_prefix.is_empty() {
+                            t.clone()
+                        } else {
+                            format!("{}::{t}", file_prefix.join("::"))
+                        }
+                    })
+                    .collect();
+                // If token-level `#[test]` attributes or inline `mod` scopes (e.g. multiline
+                // `#[\ntest\n]`, commented `#[/* c */ test]`, or multiline `mod\ninner {`) were
+                // not all faithfully extracted by `extract_rust_qualified_tests`, mark the owning
+                // package unscoped so Pass 1 never silently skips them.
+                if scan.test_attr_count != extracted_tests.len()
+                    || token_qualified != extracted_tests
+                {
+                    mark_unscoped(&mut pkg_opt_cached);
+                }
+                for qname in extracted_tests {
                     let mut matched_any = false;
                     for f in base_tests {
                         if qname.contains(f.as_str()) {

@@ -216,33 +216,119 @@ fn path_matches_excludes(relative: &str, excludes: &HashSet<String>) -> bool {
     false
 }
 
-/// Lists Git-tracked paths via argv-only `git -c core.precomposeUnicode=false ls-files --cached -z`
-/// so tracked files that match `.gitignore` / `.git/info/exclude` rules remain included in the
-/// repository inventory (per `docs/repository-audit.md`).
-fn list_git_tracked_files(root: &Path) -> Option<Vec<String>> {
-    let output = std::process::Command::new("git")
-        .arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-c")
-        .arg("core.untrackedCache=false")
-        .arg("-c")
-        .arg("core.precomposeUnicode=false")
-        .arg("-C")
-        .arg(root)
-        .arg("ls-files")
-        .arg("--cached")
-        .arg("-z")
-        .output()
-        .ok()?;
-    if !output.status.success() {
+/// Reads Git-tracked paths directly from `.git/index` (Git index format v2/v3/v4, `DIRC` binary
+/// header) in pure safe Rust with zero subprocess execution so `engine-rs` stays strictly
+/// static/pure per `AGENTS.md` and tracked files matching `.gitignore` / `.git/info/exclude`
+/// remain included in the repository inventory (per `docs/repository-audit.md`).
+fn read_git_index_tracked_files(root: &Path) -> Option<Vec<String>> {
+    const MAX_GIT_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+    let index_path = root.join(".git").join("index");
+    let meta = std::fs::symlink_metadata(&index_path).ok()?;
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_GIT_INDEX_BYTES
+    {
         return None;
     }
-    let mut tracked = Vec::new();
-    for raw in output.stdout.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
+    let bytes = std::fs::read(&index_path).ok()?;
+    parse_git_index_bytes(&bytes)
+}
+
+fn parse_git_index_bytes(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if !matches!(version, 2..=4) {
+        return None;
+    }
+    let entry_count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if entry_count == 0 {
+        return Some(Vec::new());
+    }
+    // Support standard 20-byte SHA-1 object IDs and 32-byte SHA-256 object IDs.
+    for oid_len in [20usize, 32usize] {
+        if let Some(paths) = parse_git_index_entries(bytes, version, entry_count, oid_len) {
+            return Some(paths);
         }
-        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+    }
+    None
+}
+
+fn parse_git_index_entries(
+    bytes: &[u8],
+    version: u32,
+    entry_count: usize,
+    oid_len: usize,
+) -> Option<Vec<String>> {
+    // Fixed prefix per entry: 40 bytes stat fields + `oid_len` bytes OID + 2 bytes flags.
+    let fixed_len = 40usize.checked_add(oid_len)?.checked_add(2)?;
+    let mut pos = 12usize;
+    let mut tracked = Vec::with_capacity(entry_count.min(4096));
+    let mut prev_path = String::new();
+
+    for _ in 0..entry_count {
+        let entry_start = pos;
+        let flags_offset = entry_start.checked_add(40 + oid_len)?;
+        if flags_offset.checked_add(2)? > bytes.len() {
+            return None;
+        }
+        let flags = u16::from_be_bytes([bytes[flags_offset], bytes[flags_offset + 1]]);
+        pos = entry_start.checked_add(fixed_len)?;
+        if version >= 3 && (flags & 0x4000) != 0 {
+            if pos.checked_add(2)? > bytes.len() {
+                return None;
+            }
+            pos += 2;
+        }
+
+        let name_len_hint = (flags & 0x0fff) as usize;
+        let path = if version == 4 {
+            let mut b = *bytes.get(pos)?;
+            pos += 1;
+            let mut strip_len = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                b = *bytes.get(pos)?;
+                pos += 1;
+                strip_len = strip_len
+                    .checked_add(1)?
+                    .checked_shl(7)?
+                    .checked_add((b & 0x7f) as usize)?;
+            }
+            let nul_rel = bytes.get(pos..)?.iter().position(|&c| c == 0)?;
+            let suffix = std::str::from_utf8(&bytes[pos..pos + nul_rel]).ok()?;
+            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+            let prefix_len = prev_path.len().checked_sub(strip_len)?;
+            if !prev_path.is_char_boundary(prefix_len) {
+                return None;
+            }
+            let mut full = String::with_capacity(prefix_len + suffix.len());
+            full.push_str(&prev_path[..prefix_len]);
+            full.push_str(suffix);
+            if name_len_hint < 0x0fff && full.len() != name_len_hint {
+                return None;
+            }
+            prev_path = full.clone();
+            full
+        } else {
+            let nul_rel = bytes.get(pos..)?.iter().position(|&c| c == 0)?;
+            if name_len_hint < 0x0fff && nul_rel != name_len_hint {
+                return None;
+            }
+            let raw_path = String::from_utf8_lossy(&bytes[pos..pos + nul_rel]).into_owned();
+            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+            let entry_len = pos - entry_start;
+            let rem = entry_len % 8;
+            if rem != 0 {
+                pos = pos.checked_add(8 - rem)?;
+            }
+            if pos > bytes.len() {
+                return None;
+            }
+            raw_path
+        };
+
+        let rel = path.replace('\\', "/");
         if rel.starts_with('/')
             || rel
                 .split('/')
@@ -252,18 +338,45 @@ fn list_git_tracked_files(root: &Path) -> Option<Vec<String>> {
         }
         tracked.push(rel);
     }
+    // Every valid Git index ends with at least an `oid_len`-byte trailing checksum.
+    if pos.checked_add(oid_len)? > bytes.len() {
+        return None;
+    }
     Some(tracked)
 }
 
-/// Walks a repository for `audit`, `analyze`, and `init` respecting root + nested `.gitignore`,
-/// `.git/info/exclude`, and `.assertledgerignore` deterministically across machines
-/// (`git_global(false)`, `parents(false)`, `require_git(false)`), while strictly preserving
-/// fail-closed `UNSUPPORTED_REPOSITORY_SYMLINK` and `PORTABLE_PATH_COLLISION` guarantees on all
-/// non-ignored repository entries.
-pub fn walk_files_gitignore_aware(
+/// Walks a repository respecting root + nested `.gitignore`, `.git/info/exclude`, and
+/// `.assertledgerignore` ONLY when `use_git_ignores` is enabled AND `root` is a verified Git
+/// repository with a safe non-symlink `.git` tree and readable `.git/index`.
+///
+/// Outside a verified Git worktree or when `use_git_ignores` is `false` (e.g. `audit --no-git`),
+/// strictly preserves the complete disk inventory (`walk_files`) so `.gitignore` rules can never
+/// hide disk content from an explicit disk audit (per `docs/repository-audit.md` and `SECURITY.md`).
+pub fn walk_repository_inventory(
     root: &Path,
     excludes: &HashSet<String>,
     collect_links: bool,
+    use_git_ignores: bool,
+) -> Result<RepositoryInventory, String> {
+    if !use_git_ignores || !git_info_exclude_is_safe_real_tree(root) {
+        return walk_files(root, excludes, collect_links, None);
+    }
+    let Some(tracked_paths) = read_git_index_tracked_files(root) else {
+        return walk_files(root, excludes, collect_links, None);
+    };
+    walk_files_gitignore_aware_with_tracked(root, excludes, collect_links, &tracked_paths)
+}
+
+/// Walks a verified Git repository respecting root + nested `.gitignore`, `.git/info/exclude`,
+/// and `.assertledgerignore` deterministically across machines (`git_global(false)`,
+/// `parents(false)`, `require_git(true)`), while retaining all Git-tracked files from
+/// `tracked_paths` and strictly preserving fail-closed `UNSUPPORTED_REPOSITORY_SYMLINK` and
+/// `PORTABLE_PATH_COLLISION` guarantees.
+fn walk_files_gitignore_aware_with_tracked(
+    root: &Path,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    tracked_paths: &[String],
 ) -> Result<RepositoryInventory, String> {
     // Reject symlinked root ignore files before `ignore::WalkBuilder` can open them.
     let root_gitignore_symlink = std::fs::symlink_metadata(root.join(".gitignore"))
@@ -273,7 +386,6 @@ pub fn walk_files_gitignore_aware(
     if !collect_links && (root_gitignore_symlink || root_al_ignore_symlink) {
         return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
     }
-    let allow_git_exclude = git_info_exclude_is_safe_real_tree(root);
 
     let mut files = Vec::new();
     let mut directories = Vec::new();
@@ -286,10 +398,10 @@ pub fn walk_files_gitignore_aware(
         .hidden(false)
         .ignore(false)
         .git_ignore(!root_gitignore_symlink)
-        .git_exclude(allow_git_exclude)
+        .git_exclude(true)
         .git_global(false)
         .parents(false)
-        .require_git(false)
+        .require_git(true)
         .follow_links(false)
         .same_file_system(true)
         .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
@@ -448,13 +560,16 @@ pub fn walk_files_gitignore_aware(
     // Preserve Git-tracked files even when they match `.gitignore` / `.git/info/exclude`
     // patterns (per `docs/repository-audit.md`: ignore rules apply only to untracked files,
     // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
-    if allow_git_exclude && let Some(tracked_paths) = list_git_tracked_files(root) {
+    {
         let mut seen_files: HashSet<String> = files.iter().cloned().collect();
-        for rel in tracked_paths {
+        for rel in tracked_paths.iter().cloned() {
             if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
                 continue;
             }
-            // Check every ancestor directory component for symlinks / NTFS junctions.
+            // Check every ancestor directory component for symlinks / NTFS junctions and
+            // register its portable path spelling so case-colliding directories (e.g.
+            // `generated/A/one.js` and `generated/a/two.js` under ignored `generated/`) still
+            // fail closed with `PORTABLE_PATH_COLLISION`.
             let mut ancestor_missing = false;
             let mut ancestor_symlink = false;
             let mut prefix = String::new();
@@ -464,7 +579,8 @@ pub fn walk_files_gitignore_aware(
                     prefix.push('/');
                 }
                 prefix.push_str(dir_part);
-                match std::fs::symlink_metadata(root.join(&prefix)) {
+                let ancestor_full = root.join(&prefix);
+                match std::fs::symlink_metadata(&ancestor_full) {
                     Ok(m) => {
                         if crate::scan::is_symlink_or_reparse_dir(&m) {
                             if !collect_links {
@@ -475,6 +591,23 @@ pub fn walk_files_gitignore_aware(
                             }
                             ancestor_symlink = true;
                             break;
+                        }
+                        let dir_key = portable_path_key(&prefix)?;
+                        if let Some(existing) = spellings.get(&dir_key) {
+                            if existing != &prefix {
+                                #[cfg(any(windows, target_os = "macos"))]
+                                let same_disk_entry = node_realpath(&root.join(existing))
+                                    .ok()
+                                    .zip(node_realpath(&ancestor_full).ok())
+                                    .is_some_and(|(a, b)| a == b);
+                                #[cfg(not(any(windows, target_os = "macos")))]
+                                let same_disk_entry = false;
+                                if !same_disk_entry {
+                                    return Err("PORTABLE_PATH_COLLISION".to_string());
+                                }
+                            }
+                        } else {
+                            spellings.insert(dir_key, prefix.clone());
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -857,7 +990,7 @@ pub async fn analyze_repository(
     }
     let declared = excludes.unwrap_or(&[]);
     let eff = effective_excludes(declared)?;
-    let inv = walk_files_gitignore_aware(&root, &eff, false)?;
+    let inv = walk_repository_inventory(&root, &eff, false, true)?;
     analyze_repository_files(&root, &inv.files)
 }
 
@@ -1185,7 +1318,7 @@ pub async fn audit_repository(
     let mut applied_entries: Vec<String> = eff.iter().cloned().collect();
     applied_entries.sort_by(|a, b| compare_ordinal(a, b));
 
-    let inv = walk_files_gitignore_aware(&root, &eff, false)?;
+    let inv = walk_repository_inventory(&root, &eff, false, !options.no_git)?;
     let initial = analyze_repository_files(&root, &inv.files)?;
     let initial_digest = initial
         .get("repositoryDigest")
@@ -1311,7 +1444,7 @@ pub async fn audit_repository(
         })
         .collect();
 
-    let final_inv = walk_files_gitignore_aware(&root, &eff, false)?;
+    let final_inv = walk_repository_inventory(&root, &eff, false, !options.no_git)?;
     let final_digest = repository_inventory_digest(&root, &final_inv.files)?;
     if final_digest != initial_digest {
         return Err("REPOSITORY_CHANGED_DURING_AUDIT".to_string());
@@ -1414,7 +1547,7 @@ pub async fn initialize_repository(
 
     let declared = options.excludes.clone().unwrap_or_default();
     let eff = effective_excludes(&declared)?;
-    let inv = walk_files_gitignore_aware(&root, &eff, true)?;
+    let inv = walk_repository_inventory(&root, &eff, true, true)?;
     let pkg_mgr = detect_package_manager(&inv.files);
 
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
