@@ -2601,6 +2601,10 @@ struct JsScanState {
     /// so an optional label identifier (`break outer\n /re/`) ends the statement and leaves
     /// `prev_was_value = false` for a following regex literal.
     expect_jump_label: bool,
+    /// True immediately after `return` or `yield` on the same line (before any line terminator),
+    /// because ECMAScript `[no LineTerminator here]` ASI ends the statement on a line terminator
+    /// so a following `{}` / `function` / `class` begins a new statement rather than an expression.
+    expect_no_lt_operand: bool,
     /// True immediately after an identifier (or `default`) at statement start, so a following `:`
     /// ends a label / `default:` clause and preserves statement-start context for a following `{`.
     expect_label_colon: bool,
@@ -2643,7 +2647,12 @@ impl JsScanState {
 
     fn on_line_terminator(&mut self) {
         self.expect_jump_label = false;
+        self.last_was_async_expr = false;
         self.saw_line_terminator_since_token = true;
+        if std::mem::take(&mut self.expect_no_lt_operand) {
+            self.prev_was_value = false;
+            self.last_was_stmt_end = true;
+        }
     }
 
     fn on_delimited_token(&mut self, token: &[u8]) {
@@ -2665,6 +2674,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2681,6 +2691,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2697,6 +2708,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = true;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2710,6 +2722,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = true;
@@ -2726,6 +2739,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2759,6 +2773,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2774,6 +2789,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2813,6 +2829,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2827,6 +2844,7 @@ impl JsScanState {
         self.last_was_async_expr = false;
         self.last_was_dot = false;
         self.expect_jump_label = false;
+        self.expect_no_lt_operand = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
         self.last_was_type_expr_prefix = false;
@@ -2889,6 +2907,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.expect_no_lt_operand = false;
         state.last_was_type_expr_prefix = true;
         return i + 1;
     }
@@ -2901,6 +2920,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.expect_no_lt_operand = false;
         state.last_was_type_expr_prefix = false;
         return i + 1;
     }
@@ -2918,6 +2938,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.expect_no_lt_operand = false;
         state.last_was_type_expr_prefix = true;
         return i + 1;
     }
@@ -2979,6 +3000,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.expect_no_lt_operand = false;
         if src[i..].starts_with("!==") {
             state.prev_was_value = false;
             state.last_was_stmt_end = false;
@@ -3127,6 +3149,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         let preceded_by_dot = std::mem::take(&mut state.last_was_dot);
         let was_async_expr = std::mem::take(&mut state.last_was_async_expr);
         let was_jump_label = std::mem::take(&mut state.expect_jump_label);
+        state.expect_no_lt_operand = false;
         let was_stmt_start = state.last_was_stmt_end;
         state.saw_line_terminator_since_token = false;
         state.last_was_type_expr_prefix = false;
@@ -3260,6 +3283,9 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             )
         {
             state.last_was_type_expr_prefix = true;
+        }
+        if !preceded_by_dot && matches!(word, "return" | "yield") {
+            state.expect_no_lt_operand = true;
         }
         if !preceded_by_dot && was_stmt_start && state.prev_was_value {
             state.expect_label_colon = true;
