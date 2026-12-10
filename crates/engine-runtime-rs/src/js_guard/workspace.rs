@@ -2573,19 +2573,19 @@ struct JsScanState {
     /// True immediately after an identifier (or `default`) at statement start, so a following `:`
     /// ends a label / `default:` clause and preserves statement-start context for a following `{`.
     expect_label_colon: bool,
-    /// `(brace_depth, paren_depth)` of an active `switch` `case <expr>:` header, so its terminating
-    /// `:` restores statement-start context for a following `{ ... }` block.
-    case_clause_depth: Option<(usize, usize)>,
-    /// Nested ternary `?` count inside an active `case <expr>:` expression.
-    case_ternary_depth: usize,
+    /// Stack of active `switch` `case <expr>:` headers as `(brace_depth, paren_depth, ternary_depth)`
+    /// so each terminating `:` restores statement-start context for a following `{ ... }` block
+    /// without nested `switch` statements clobbering an outer `case` header.
+    case_clause_stack: Vec<(usize, usize, usize)>,
     /// True while scanning a TypeScript `as <Type>` or `satisfies <Type>` type expression,
     /// so `as const / 2` and closing `>` of `as Box<number> / 2` preserve value-token state.
     in_ts_type_assertion: bool,
     /// Angle-bracket nesting depth inside a TypeScript `as` / `satisfies` type expression.
     ts_type_angle_depth: usize,
-    /// Paren depth at which a `function` or `class` keyword appeared in expression position,
-    /// so its body `{ ... }` yields a value upon closing `}`.
-    pending_expr_brace_paren_depth: Option<usize>,
+    /// Stack of `(brace_depth, paren_depth)` frames where a `function` or `class` keyword
+    /// appeared in expression position, so nested function/class expressions inside parameter
+    /// defaults or `extends` clauses do not overwrite the enclosing expression's pending body `{`.
+    pending_expr_braces: Vec<(usize, usize)>,
     /// Stack of open `(` frames distinguishing normal grouping, control headers, and `for` headers.
     paren_stack: Vec<ParenKind>,
     /// Stack of open `{` frames: `true` if closing `}` ends an expression (object literal or
@@ -2678,15 +2678,21 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
-        self.case_clause_depth = None;
-        self.case_ternary_depth = 0;
+        let cur_depth = (self.brace_is_expr.len(), self.paren_stack.len());
+        while self
+            .case_clause_stack
+            .last()
+            .is_some_and(|&(bd, pd, _)| (bd, pd) == cur_depth)
+        {
+            self.case_clause_stack.pop();
+        }
         self.in_ts_type_assertion = false;
         self.ts_type_angle_depth = 0;
         if let Some(ParenKind::ForHeader { saw_semicolon }) = self.paren_stack.last_mut() {
             *saw_semicolon = true;
         }
-        if self.pending_expr_brace_paren_depth == Some(self.paren_stack.len()) {
-            self.pending_expr_brace_paren_depth = None;
+        while self.pending_expr_braces.last().copied() == Some(cur_depth) {
+            self.pending_expr_braces.pop();
         }
     }
 
@@ -2716,19 +2722,28 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
-        if self
-            .pending_expr_brace_paren_depth
-            .is_some_and(|d| d > self.paren_stack.len())
+        let cur_pd = self.paren_stack.len();
+        while self
+            .case_clause_stack
+            .last()
+            .is_some_and(|&(_, pd, _)| pd > cur_pd)
         {
-            self.pending_expr_brace_paren_depth = None;
+            self.case_clause_stack.pop();
+        }
+        while self
+            .pending_expr_braces
+            .last()
+            .is_some_and(|&(_, pd)| pd > cur_pd)
+        {
+            self.pending_expr_braces.pop();
         }
     }
 
     fn on_open_brace(&mut self) {
-        let cur_paren_depth = self.paren_stack.len();
-        let is_expr_fn_or_class_body = self.pending_expr_brace_paren_depth == Some(cur_paren_depth);
+        let cur_depth = (self.brace_is_expr.len(), self.paren_stack.len());
+        let is_expr_fn_or_class_body = self.pending_expr_braces.last().copied() == Some(cur_depth);
         if is_expr_fn_or_class_body {
-            self.pending_expr_brace_paren_depth = None;
+            self.pending_expr_braces.pop();
         }
         let is_obj_literal = !is_expr_fn_or_class_body
             && !self.prev_was_value
@@ -2755,16 +2770,21 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
-        if self
-            .case_clause_depth
-            .is_some_and(|(bd, _)| bd > self.brace_is_expr.len())
+        let cur_bd = self.brace_is_expr.len();
+        while self
+            .case_clause_stack
+            .last()
+            .is_some_and(|&(bd, _, _)| bd > cur_bd)
         {
-            self.case_clause_depth = None;
-            self.case_ternary_depth = 0;
+            self.case_clause_stack.pop();
         }
         self.last_was_stmt_end = !is_expr;
-        if self.pending_expr_brace_paren_depth == Some(self.paren_stack.len()) {
-            self.pending_expr_brace_paren_depth = None;
+        while self
+            .pending_expr_braces
+            .last()
+            .is_some_and(|&(bd, _)| bd > cur_bd)
+        {
+            self.pending_expr_braces.pop();
         }
     }
 }
@@ -2849,26 +2869,33 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             state.on_dot();
             return i + 2;
         }
-        if state.case_clause_depth.is_some()
-            && !state.in_ts_type_assertion
+        if !state.in_ts_type_assertion
             && state.ts_type_angle_depth == 0
+            && let Some((bd, pd, td)) = state.case_clause_stack.last_mut()
+            && (*bd, *pd) == (state.brace_is_expr.len(), state.paren_stack.len())
         {
-            state.case_ternary_depth += 1;
+            *td += 1;
         }
         state.on_punct();
         return i + 1;
     }
     if ch == ':' {
         let is_label = std::mem::take(&mut state.expect_label_colon);
-        let is_case_colon = state.case_clause_depth
-            == Some((state.brace_is_expr.len(), state.paren_stack.len()))
-            && state.case_ternary_depth == 0;
-        if state.case_ternary_depth > 0 {
-            state.case_ternary_depth -= 1;
+        let cur_bd = state.brace_is_expr.len();
+        let cur_pd = state.paren_stack.len();
+        let mut is_case_colon = false;
+        if let Some((bd, pd, td)) = state.case_clause_stack.last_mut()
+            && (*bd, *pd) == (cur_bd, cur_pd)
+        {
+            if *td == 0 {
+                is_case_colon = true;
+                state.case_clause_stack.pop();
+            } else {
+                *td -= 1;
+            }
         }
         state.on_punct();
         if is_label || is_case_colon {
-            state.case_clause_depth = None;
             state.last_was_stmt_end = true;
         }
         return i + 1;
@@ -3095,7 +3122,9 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             && ((!state.prev_was_value && !state.last_was_stmt_end)
                 || (word == "function" && was_async_expr))
         {
-            state.pending_expr_brace_paren_depth = Some(state.paren_stack.len());
+            state
+                .pending_expr_braces
+                .push((state.brace_is_expr.len(), state.paren_stack.len()));
         }
         // Keep `expect_control_paren` across `for await (...)`.
         let keep_for_await = if !preceded_by_dot
@@ -3122,8 +3151,9 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.expect_control_paren = keep_for_await;
         state.last_was_stmt_end = false;
         if !preceded_by_dot && word == "case" {
-            state.case_clause_depth = Some((state.brace_is_expr.len(), state.paren_stack.len()));
-            state.case_ternary_depth = 0;
+            state
+                .case_clause_stack
+                .push((state.brace_is_expr.len(), state.paren_stack.len(), 0));
         }
         state.prev_was_value = preceded_by_dot
             || !(is_for_of_operator
@@ -3138,6 +3168,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
                         | "new"
                         | "in"
                         | "instanceof"
+                        | "extends"
                         | "case"
                         | "yield"
                         | "await"

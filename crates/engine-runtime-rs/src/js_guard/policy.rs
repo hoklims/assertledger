@@ -899,6 +899,50 @@ pub(crate) fn source_leaks_global_spy_mock_state(
     false
 }
 
+fn is_node_deserializer_module(spec: &str) -> bool {
+    let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
+    matches!(
+        base,
+        "node:v8"
+            | "v8"
+            | "node:querystring"
+            | "querystring"
+            | "node:stream/consumers"
+            | "stream/consumers"
+            | "node:worker_threads"
+            | "worker_threads"
+            | "node:sqlite"
+            | "sqlite"
+    ) || base.starts_with("node:v8/")
+        || base.starts_with("v8/")
+        || base.starts_with("node:querystring/")
+        || base.starts_with("querystring/")
+        || base.starts_with("node:stream/consumers/")
+        || base.starts_with("stream/consumers/")
+        || base.starts_with("node:worker_threads/")
+        || base.starts_with("worker_threads/")
+        || base.starts_with("node:sqlite/")
+        || base.starts_with("sqlite/")
+}
+
+fn is_json_module_import(decl: &oxc_ast::ast::ImportDeclaration<'_>, spec: &str) -> bool {
+    let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
+    if base.to_ascii_lowercase().ends_with(".json") {
+        return true;
+    }
+    decl.with_clause.as_ref().is_some_and(|wc| {
+        wc.with_entries.iter().any(|entry| {
+            let key_is_type = match &entry.key {
+                oxc_ast::ast::ImportAttributeKey::Identifier(id) => id.name.as_str() == "type",
+                oxc_ast::ast::ImportAttributeKey::StringLiteral(s) => {
+                    s.value.as_str() == Some("type")
+                }
+            };
+            key_is_type && entry.value.value.as_str() == Some("json")
+        })
+    })
+}
+
 fn is_svelte_rune_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
@@ -967,6 +1011,10 @@ struct PolicyCtx<'a> {
     error_subclass_symbols: HashSet<SymbolId>,
     error_subclass_spans: Vec<oxc_span::Span>,
     opaque_object_symbols: HashSet<SymbolId>,
+    deserializer_symbols: HashSet<SymbolId>,
+    opaque_returning_fn_symbols: HashSet<SymbolId>,
+    promise_reject_symbols: HashSet<SymbolId>,
+    promise_resolvers_symbols: HashSet<SymbolId>,
     uses_asymmetric_protected_ctor: bool,
     safe_literal_dom_symbols: HashSet<SymbolId>,
     tainted_dom_symbols: HashSet<SymbolId>,
@@ -1021,6 +1069,10 @@ impl<'a> PolicyCtx<'a> {
             error_subclass_symbols: HashSet::new(),
             error_subclass_spans: Vec::new(),
             opaque_object_symbols: HashSet::new(),
+            deserializer_symbols: HashSet::new(),
+            opaque_returning_fn_symbols: HashSet::new(),
+            promise_reject_symbols: HashSet::new(),
+            promise_resolvers_symbols: HashSet::new(),
             uses_asymmetric_protected_ctor: false,
             safe_literal_dom_symbols: HashSet::new(),
             tainted_dom_symbols: HashSet::new(),
@@ -1403,6 +1455,12 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if self.is_candidate && is_node_deserializer_module(spec)
+                                    {
+                                        self.deserializer_symbols.insert(sym);
+                                    } else if self.is_candidate && is_json_module_import(decl, spec)
+                                    {
+                                        self.opaque_object_symbols.insert(sym);
                                     } else if self.allow_vue_macros
                                         && matches!(spec, "vue" | "@vue/reactivity")
                                         && matches!(orig, "ref" | "shallowRef")
@@ -1423,6 +1481,12 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if self.is_candidate && is_node_deserializer_module(spec)
+                                    {
+                                        self.deserializer_symbols.insert(sym);
+                                    } else if self.is_candidate && is_json_module_import(decl, spec)
+                                    {
+                                        self.opaque_object_symbols.insert(sym);
                                     }
                                 }
                                 ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
@@ -1438,6 +1502,12 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if self.is_candidate && is_node_deserializer_module(spec)
+                                    {
+                                        self.deserializer_symbols.insert(sym);
+                                    } else if self.is_candidate && is_json_module_import(decl, spec)
+                                    {
+                                        self.opaque_object_symbols.insert(sym);
                                     } else if self.allow_vue_macros
                                         && matches!(spec, "vue" | "@vue/reactivity")
                                     {
@@ -1496,6 +1566,18 @@ impl<'a> PolicyCtx<'a> {
                             } else if self.is_candidate && is_protected_js_binding_name(local) {
                                 self.rejected = true;
                                 return;
+                            } else if self.is_candidate && is_node_deserializer_module(spec) {
+                                self.deserializer_symbols.insert(sym);
+                            } else if self.is_candidate
+                                && spec
+                                    .trim()
+                                    .split(['?', '#'])
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .ends_with(".json")
+                            {
+                                self.opaque_object_symbols.insert(sym);
                             }
                         }
                         TSModuleReference::IdentifierReference(_)
@@ -7562,6 +7644,20 @@ impl<'a> PolicyCtx<'a> {
             if matches!(name, "eval" | "Function") {
                 return true;
             }
+            // Candidate ban on rejecting a Promise with an opaque/deserialized payload via
+            // `new Promise((_, reject) => reject(opaque))` or `Promise.withResolvers()`.
+            if self.is_candidate
+                && self
+                    .ref_symbol(id)
+                    .is_some_and(|sym| self.promise_reject_symbols.contains(&sym))
+                && call
+                    .arguments
+                    .first()
+                    .and_then(|a| a.as_expression())
+                    .is_some_and(|e| self.expr_is_opaque_deserialized_object(e, 0))
+            {
+                return true;
+            }
             // Candidate ban on bare `stubGlobal(...)`, `spyOn(...)`, `mock(...)`, etc.
             if self.is_candidate && CANDIDATE_FORBIDDEN_VI_METHODS.contains(&name) {
                 return true;
@@ -7670,11 +7766,19 @@ impl<'a> PolicyCtx<'a> {
                 return true;
             }
 
-            // `Promise.reject(opaque)` in a candidate fails the test with the rejected value
-            // identically to `throw opaque`, so reject opaque/deserialized rejection payloads.
+            // `Promise.reject(opaque)` or `resolvers.reject(opaque)` in a candidate fails the
+            // test with the rejected value identically to `throw opaque`, so reject opaque/
+            // deserialized rejection payloads.
             if self.is_candidate
                 && method == "reject"
-                && matches!(obj, Expression::Identifier(id) if id.name.as_str() == "Promise")
+                && matches!(
+                    obj,
+                    Expression::Identifier(id)
+                        if id.name.as_str() == "Promise"
+                            || self
+                                .ref_symbol(id)
+                                .is_some_and(|s| self.promise_resolvers_symbols.contains(&s))
+                )
                 && call
                     .arguments
                     .first()
@@ -7986,10 +8090,81 @@ impl<'a> PolicyCtx<'a> {
         }
 
         // 3. In candidates, track opaque/deserialized objects (`JSON.parse(...)`,
-        //    `Object.fromEntries(...)`, `structuredClone(...)`, `Object.assign(...)`, and
-        //    objects mutated via `Object.assign` from non-literal sources) so they cannot
-        //    be thrown to synthesize structured assertion metadata.
+        //    `Object.fromEntries(...)`, `structuredClone(...)`, `node:v8` `deserialize`/`Deserializer`,
+        //    `node:querystring`, `node:stream/consumers`, `node:worker_threads`, `node:sqlite`,
+        //    `Response.json()`, JSON module imports, computed-key mutated objects, `Object.assign(...)`,
+        //    and helper functions returning them) plus Promise `reject` callbacks so none can
+        //    synthesize structured assertion metadata via `throw` or Promise rejection.
         if self.is_candidate {
+            // 3a. Collect `Promise` executor `reject` params and `Promise.withResolvers()` bindings.
+            for node in self.nodes.iter() {
+                match node.kind() {
+                    AstKind::NewExpression(ne) => {
+                        if matches!(
+                            unwrap_ts_and_parens(&ne.callee),
+                            Expression::Identifier(id)
+                                if id.name.as_str() == "Promise" && self.ref_symbol(id).is_none()
+                        ) && let Some(exec_arg) =
+                            ne.arguments.first().and_then(|a| a.as_expression())
+                        {
+                            let params_opt: Option<&[FormalParameter<'_>]> =
+                                match unwrap_ts_and_parens(exec_arg) {
+                                    Expression::ArrowFunctionExpression(a) => {
+                                        Some(a.params.items.as_slice())
+                                    }
+                                    Expression::FunctionExpression(f) => {
+                                        Some(f.params.items.as_slice())
+                                    }
+                                    _ => None,
+                                };
+                            if let Some(params) = params_opt
+                                && let Some(reject_param) = params.get(1)
+                            {
+                                collect_binding_symbols(&reject_param.pattern, &mut |sym, _| {
+                                    self.promise_reject_symbols.insert(sym);
+                                });
+                            }
+                        }
+                    }
+                    AstKind::VariableDeclarator(vd) => {
+                        if let Some(init) = &vd.init
+                            && let Expression::CallExpression(call) = unwrap_ts_and_parens(init)
+                            && let Expression::StaticMemberExpression(m) =
+                                unwrap_ts_and_parens(&call.callee)
+                            && m.property.name.as_str() == "withResolvers"
+                            && matches!(
+                                unwrap_ts_and_parens(&m.object),
+                                Expression::Identifier(id)
+                                    if id.name.as_str() == "Promise" && self.ref_symbol(id).is_none()
+                            )
+                        {
+                            match &vd.id {
+                                BindingPattern::BindingIdentifier(bid) => {
+                                    if let Some(sym) = bid.symbol_id.get() {
+                                        self.promise_resolvers_symbols.insert(sym);
+                                    }
+                                }
+                                BindingPattern::ObjectPattern(obj) => {
+                                    for prop in &obj.properties {
+                                        if static_property_key_name(&prop.key, self.source)
+                                            .is_some_and(|k| k == "reject")
+                                        {
+                                            collect_binding_symbols(&prop.value, &mut |sym, _| {
+                                                self.promise_reject_symbols.insert(sym);
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // 3b. Fixed-point propagate `deserializer_symbols`, `opaque_object_symbols`,
+            //     `opaque_returning_fn_symbols`, and `promise_reject_symbols`.
             for _ in 0..8 {
                 let mut changed = false;
                 for node in self.nodes.iter() {
@@ -7998,20 +8173,92 @@ impl<'a> PolicyCtx<'a> {
                             let Some(init) = &vd.init else {
                                 continue;
                             };
-                            if self.expr_is_opaque_deserialized_object(init, 0)
-                                && let BindingPattern::BindingIdentifier(bid) = &vd.id
+                            if self.expr_is_deserializer_source(init) {
+                                collect_binding_symbols(&vd.id, &mut |sym, _| {
+                                    changed |= self.deserializer_symbols.insert(sym);
+                                });
+                            }
+                            if self.expr_is_opaque_deserialized_object(init, 0) {
+                                collect_binding_symbols(&vd.id, &mut |sym, _| {
+                                    changed |= self.opaque_object_symbols.insert(sym);
+                                });
+                            }
+                            if let BindingPattern::BindingIdentifier(bid) = &vd.id
                                 && let Some(sym) = bid.symbol_id.get()
                             {
-                                changed |= self.opaque_object_symbols.insert(sym);
+                                if let Expression::Identifier(rid) = unwrap_ts_and_parens(init)
+                                    && self
+                                        .ref_symbol(rid)
+                                        .is_some_and(|s| self.promise_reject_symbols.contains(&s))
+                                {
+                                    changed |= self.promise_reject_symbols.insert(sym);
+                                }
+                                if self.expr_is_fn_returning_opaque(init) {
+                                    changed |= self.opaque_returning_fn_symbols.insert(sym);
+                                }
+                            }
+                        }
+                        AstKind::Function(f) => {
+                            if let Some(fid) = &f.id
+                                && let Some(sym) = fid.symbol_id.get()
+                                && let Some(body) = &f.body
+                                && self.function_body_returns_opaque(body)
+                            {
+                                changed |= self.opaque_returning_fn_symbols.insert(sym);
                             }
                         }
                         AstKind::AssignmentExpression(assign) => {
-                            if self.expr_is_opaque_deserialized_object(&assign.right, 0)
-                                && let AssignmentTarget::AssignmentTargetIdentifier(lhs_id) =
-                                    &assign.left
-                                && let Some(sym) = self.ref_symbol(lhs_id)
-                            {
-                                changed |= self.opaque_object_symbols.insert(sym);
+                            match &assign.left {
+                                AssignmentTarget::AssignmentTargetIdentifier(lhs_id) => {
+                                    if let Some(sym) = self.ref_symbol(lhs_id) {
+                                        if self.expr_is_deserializer_source(&assign.right) {
+                                            changed |= self.deserializer_symbols.insert(sym);
+                                        }
+                                        if self.expr_is_opaque_deserialized_object(&assign.right, 0)
+                                        {
+                                            changed |= self.opaque_object_symbols.insert(sym);
+                                        }
+                                        if self.expr_is_fn_returning_opaque(&assign.right) {
+                                            changed |= self.opaque_returning_fn_symbols.insert(sym);
+                                        }
+                                    }
+                                }
+                                AssignmentTarget::ComputedMemberExpression(cm) => {
+                                    // Dynamic computed property write (`o[dynKey] = val`) can
+                                    // fabricate protected Error fields (`name`/`operator`/`stack`)
+                                    // without spelling them in source; taint `o` so `throw o` /
+                                    // `Promise.reject(o)` is rejected while normal assertions pass.
+                                    let is_safe_static_key =
+                                        match unwrap_ts_and_parens(&cm.expression) {
+                                            Expression::NumericLiteral(_) => true,
+                                            other => static_string_literal(other, self.source)
+                                                .is_some_and(|(k, escaped)| {
+                                                    !escaped
+                                                        && !matches!(
+                                                            k.as_str(),
+                                                            "name"
+                                                                | "code"
+                                                                | "stack"
+                                                                | "stacks"
+                                                                | "showDiff"
+                                                                | "actual"
+                                                                | "expected"
+                                                                | "operator"
+                                                                | "__proto__"
+                                                                | "constructor"
+                                                                | "prototype"
+                                                        )
+                                                }),
+                                        };
+                                    if !is_safe_static_key
+                                        && let Expression::Identifier(obj_id) =
+                                            unwrap_ts_and_parens(&cm.object)
+                                        && let Some(sym) = self.ref_symbol(obj_id)
+                                    {
+                                        changed |= self.opaque_object_symbols.insert(sym);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         AstKind::CallExpression(call) => {
@@ -8038,6 +8285,91 @@ impl<'a> PolicyCtx<'a> {
                     break;
                 }
             }
+        }
+    }
+
+    fn expr_is_deserializer_source(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|s| self.deserializer_symbols.contains(&s)),
+            Expression::StaticMemberExpression(m) => self.expr_is_deserializer_source(&m.object),
+            Expression::ComputedMemberExpression(m) => self.expr_is_deserializer_source(&m.object),
+            Expression::NewExpression(ne) => match unwrap_ts_and_parens(&ne.callee) {
+                Expression::Identifier(id) => {
+                    self.ref_symbol(id)
+                        .is_some_and(|s| self.deserializer_symbols.contains(&s))
+                        || (self.ref_symbol(id).is_none()
+                            && matches!(
+                                id.name.as_str(),
+                                "Response" | "Request" | "MessageChannel" | "BroadcastChannel"
+                            ))
+                }
+                Expression::StaticMemberExpression(m) => {
+                    self.expr_is_deserializer_source(&m.object)
+                }
+                _ => false,
+            },
+            Expression::CallExpression(call) => match unwrap_ts_and_parens(&call.callee) {
+                Expression::StaticMemberExpression(m) => {
+                    self.expr_is_deserializer_source(&m.object)
+                }
+                Expression::Identifier(id) => self
+                    .ref_symbol(id)
+                    .is_some_and(|s| self.deserializer_symbols.contains(&s)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn function_body_returns_opaque(&self, body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
+        fn stmt_returns_opaque(ctx: &PolicyCtx<'_>, stmt: &Statement<'_>) -> bool {
+            match stmt {
+                Statement::ReturnStatement(ret) => ret
+                    .argument
+                    .as_ref()
+                    .is_some_and(|e| ctx.expr_is_opaque_deserialized_object(e, 0)),
+                Statement::BlockStatement(b) => b.body.iter().any(|s| stmt_returns_opaque(ctx, s)),
+                Statement::IfStatement(ifs) => {
+                    stmt_returns_opaque(ctx, &ifs.consequent)
+                        || ifs
+                            .alternate
+                            .as_ref()
+                            .is_some_and(|alt| stmt_returns_opaque(ctx, alt))
+                }
+                Statement::TryStatement(ts) => {
+                    ts.block.body.iter().any(|s| stmt_returns_opaque(ctx, s))
+                        || ts.handler.as_ref().is_some_and(|h| {
+                            h.body.body.iter().any(|s| stmt_returns_opaque(ctx, s))
+                        })
+                        || ts
+                            .finalizer
+                            .as_ref()
+                            .is_some_and(|f| f.body.iter().any(|s| stmt_returns_opaque(ctx, s)))
+                }
+                _ => false,
+            }
+        }
+        body.statements.iter().any(|s| stmt_returns_opaque(self, s))
+    }
+
+    fn expr_is_fn_returning_opaque(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(arrow) => {
+                if let Some(body_expr) = arrow.body.as_expression() {
+                    return self.expr_is_opaque_deserialized_object(body_expr, 0);
+                }
+                if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                    return self.function_body_returns_opaque(body);
+                }
+                false
+            }
+            Expression::FunctionExpression(f) => f
+                .body
+                .as_ref()
+                .is_some_and(|body| self.function_body_returns_opaque(body)),
+            _ => false,
         }
     }
 
@@ -8090,12 +8422,34 @@ impl<'a> PolicyCtx<'a> {
             return false;
         }
         match unwrap_ts_and_parens(expr) {
+            Expression::AwaitExpression(a) => {
+                self.expr_is_opaque_deserialized_object(&a.argument, depth + 1)
+            }
             Expression::Identifier(id) => self
                 .ref_symbol(id)
                 .is_some_and(|s| self.opaque_object_symbols.contains(&s)),
+            Expression::StaticMemberExpression(m) => {
+                self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+            }
             Expression::CallExpression(call) => match unwrap_ts_and_parens(&call.callee) {
                 Expression::StaticMemberExpression(m) => {
                     let prop = m.property.name.as_str();
+                    if matches!(prop, "json" | "deserialize" | "readValue") {
+                        return true;
+                    }
+                    if prop == "then"
+                        && self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+                    {
+                        return true;
+                    }
+                    if self.expr_is_deserializer_source(&m.object)
+                        || self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+                    {
+                        return true;
+                    }
                     match unwrap_ts_and_parens(&m.object) {
                         Expression::Identifier(id) if id.name.as_str() == "JSON" => prop == "parse",
                         Expression::Identifier(id) if id.name.as_str() == "Object" => {
@@ -8112,16 +8466,42 @@ impl<'a> PolicyCtx<'a> {
                         _ => false,
                     }
                 }
-                Expression::Identifier(id) => id.name.as_str() == "structuredClone",
+                Expression::ComputedMemberExpression(m) => {
+                    self.expr_is_deserializer_source(&m.object)
+                        || self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+                }
+                Expression::Identifier(id) => {
+                    id.name.as_str() == "structuredClone"
+                        || self.ref_symbol(id).is_some_and(|s| {
+                            self.deserializer_symbols.contains(&s)
+                                || self.opaque_returning_fn_symbols.contains(&s)
+                        })
+                }
+                other @ (Expression::ArrowFunctionExpression(_)
+                | Expression::FunctionExpression(_)) => self.expr_is_fn_returning_opaque(other),
                 _ => false,
             },
+            Expression::NewExpression(ne) => {
+                self.expr_is_deserializer_source(expr)
+                    || match unwrap_ts_and_parens(&ne.callee) {
+                        Expression::Identifier(id) => self
+                            .ref_symbol(id)
+                            .is_some_and(|s| self.deserializer_symbols.contains(&s)),
+                        _ => false,
+                    }
+            }
+            Expression::ArrayExpression(arr) => arr.elements.iter().any(|el| {
+                el.as_expression()
+                    .is_some_and(|e| self.expr_is_opaque_deserialized_object(e, depth + 1))
+            }),
             Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
                 oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                     self.expr_is_opaque_deserialized_object(&sp.argument, depth + 1)
                 }
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) => {
-                    static_property_key_name(&prop.key, self.source)
-                        .is_some_and(|k| k == "__proto__")
+                    prop.computed
+                        || static_property_key_name(&prop.key, self.source)
+                            .is_some_and(|k| k == "__proto__")
                 }
             }),
             Expression::ConditionalExpression(c) => {
