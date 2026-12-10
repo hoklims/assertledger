@@ -3310,6 +3310,33 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import p from 'node:process';\nexport default p;\n",
         "export { deserialize } from 'node:v8';\n",
         "import { deserialize } from 'node:v8';\nexport { deserialize };\n",
+        // Sliced / transformed / stateful / helper-synthesized prototype keys MUST be rejected
+        // in candidates before helper indirection (`get(get([], key), key)`), and local bindings
+        // named `constructor` / `__proto__` / `getPrototypeOf` / `setPrototypeOf` stay blocked.
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor slice named', () => { const constructor = 'xconstructor'.slice(1); get(get([], constructor), constructor); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor slice', () => { const k = 'xconstructor'.slice(1); get(get([], k), k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor substring', () => { const k = 'xxconstructor'.substring(2); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor substr', () => { const k = 'xconstructorx'.substr(1, 11); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor trim lower', () => { const k = '  CONSTRUCTOR  '.trim().toLowerCase(); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor replace', () => { const k = 'constXuctor'.replace('X', 'r'); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor regex replace', () => { const k = 'xconstructor'.replace(/^x/, ''); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor reverse join', () => { const k = 'rotcurtsnoc'.split('').reverse().join(''); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor spread reverse', () => { const k = [...'rotcurtsnoc'].reverse().join(''); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor decodeURI', () => { const k = decodeURIComponent('%63onstructor'); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor json parse', () => { const k = JSON.parse('\"\\\\u0063onstructor\"'); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor map charcode', () => { const k = String.fromCharCode(...[100,112,111,116,117,115,118,100,117,112,115].map(c => c - 1)); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor textdecoder', () => { const k = new TextDecoder().decode(new Uint8Array([99,111,110,115,116,114,117,99,116,111,114])); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor regex source', () => { const k = /constructor/.source; get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor regex match', () => { const k = 'xconstructor'.match(/constructor/)![0]; get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor let plus eq', () => { let k = 'con'; k += 'structor'; get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor array push', () => { const parts = ['con']; parts.push('structor'); get([], parts.join('')); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor for of', () => { let k = ''; for (const p of ['con', 'structor']) k += p; get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor forEach', () => { let k = ''; ['con', 'structor'].forEach(p => { k += p; }); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor reduce', () => { const k = ['con', 'structor'].reduce((a, b) => a + b); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor obj keys', () => { const k = Object.keys({ con: 1, structor: 2 }).join(''); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor local helper', () => { const slice1 = (s: string) => s.slice(1); get([], slice1('xconstructor')); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor split destructure', () => { const [, k] = 'xconstructor'.split('x'); get([], k); });\n",
+        "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor filter join', () => { const k = 'xconstructor'.split('').filter((_, i) => i > 0).join(''); get([], k); });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
@@ -3330,5 +3357,8 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(!source_shadows_js_assertion_api(
         "import * as p from 'node:process';\nimport { test, expect } from 'vitest';\ntest('proc safe static', () => { expect(typeof p.cwd()).toBe('string'); });\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\nclass Box { value: string; constructor(v: string) { this.value = v; } }\ntest('benign slice and class constructor', () => { const s = 'xhello'.slice(1); expect(new Box(s).value).toBe('hello'); });\n"
     ));
 }

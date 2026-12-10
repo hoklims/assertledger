@@ -962,6 +962,288 @@ fn decode_simple_base64_utf8(input: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+#[derive(Clone)]
+enum FoldedCandidateVal {
+    Str(String),
+    Num(f64),
+    StrArr(Vec<String>),
+    NumArr(Vec<f64>),
+}
+
+fn decode_percent_encoded_utf8(input: &str, allow_u_escape: bool) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if allow_u_escape
+                && i + 5 < bytes.len()
+                && matches!(bytes[i + 1], b'u' | b'U')
+                && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
+            {
+                let hex = std::str::from_utf8(&bytes[i + 2..i + 6]).ok()?;
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                let ch = char::from_u32(code)?;
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                i += 6;
+                continue;
+            }
+            if i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+                let val = u8::from_str_radix(hex, 16).ok()?;
+                out.push(val);
+                i += 3;
+                continue;
+            }
+            if !allow_u_escape {
+                return None;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn js_slice_str(s: &str, start: Option<i64>, end: Option<i64>) -> Option<String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len() as i64;
+    let s_idx = match start {
+        None => 0,
+        Some(v) if v < 0 => (len + v).max(0),
+        Some(v) => v.min(len),
+    } as usize;
+    let e_idx = match end {
+        None => len,
+        Some(v) if v < 0 => (len + v).max(0),
+        Some(v) => v.min(len),
+    } as usize;
+    if s_idx >= e_idx {
+        Some(String::new())
+    } else {
+        String::from_utf16(&units[s_idx..e_idx]).ok()
+    }
+}
+
+fn js_substring_str(s: &str, start: Option<i64>, end: Option<i64>) -> Option<String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len() as i64;
+    let s_idx = start.unwrap_or(0).clamp(0, len) as usize;
+    let e_idx = end.unwrap_or(len).clamp(0, len) as usize;
+    let (lo, hi) = if s_idx <= e_idx {
+        (s_idx, e_idx)
+    } else {
+        (e_idx, s_idx)
+    };
+    String::from_utf16(&units[lo..hi]).ok()
+}
+
+fn js_substr_str(s: &str, start: Option<i64>, count: Option<i64>) -> Option<String> {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len() as i64;
+    let s_idx = match start {
+        None => 0,
+        Some(v) if v < 0 => (len + v).max(0),
+        Some(v) => v.min(len),
+    } as usize;
+    let rem = (units.len().saturating_sub(s_idx)) as i64;
+    let take = count.unwrap_or(rem).clamp(0, rem) as usize;
+    String::from_utf16(&units[s_idx..s_idx + take]).ok()
+}
+
+fn js_slice_vec<T: Clone>(items: &[T], start: Option<i64>, end: Option<i64>) -> Vec<T> {
+    let len = items.len() as i64;
+    let s_idx = match start {
+        None => 0,
+        Some(v) if v < 0 => (len + v).max(0),
+        Some(v) => v.min(len),
+    } as usize;
+    let e_idx = match end {
+        None => len,
+        Some(v) if v < 0 => (len + v).max(0),
+        Some(v) => v.min(len),
+    } as usize;
+    if s_idx >= e_idx {
+        Vec::new()
+    } else {
+        items[s_idx..e_idx].to_vec()
+    }
+}
+
+fn parse_simple_regex_literal(pattern: &str) -> Option<(bool, bool, String)> {
+    let mut rest = pattern;
+    let anchored_start = if let Some(stripped) = rest.strip_prefix('^') {
+        rest = stripped;
+        true
+    } else {
+        false
+    };
+    let mut anchored_end = false;
+    let chars: Vec<char> = rest.chars().collect();
+    let mut literal = String::with_capacity(rest.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            let next = *chars.get(i + 1)?;
+            if matches!(
+                next,
+                'd' | 'D'
+                    | 'w'
+                    | 'W'
+                    | 's'
+                    | 'S'
+                    | 'b'
+                    | 'B'
+                    | 'p'
+                    | 'P'
+                    | 'k'
+                    | 'x'
+                    | 'u'
+                    | 'c'
+                    | '0'..='9'
+            ) {
+                return None;
+            }
+            literal.push(next);
+            i += 2;
+            continue;
+        }
+        if ch == '$' && i + 1 == chars.len() {
+            anchored_end = true;
+            break;
+        }
+        if matches!(
+            ch,
+            '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '^' | '$'
+        ) {
+            return None;
+        }
+        literal.push(ch);
+        i += 1;
+    }
+    Some((anchored_start, anchored_end, literal))
+}
+
+fn apply_simple_regex_replace(
+    haystack: &str,
+    pattern: &str,
+    case_insensitive: bool,
+    global: bool,
+    replacement: &str,
+) -> Option<String> {
+    let (anchored_start, anchored_end, lit) = parse_simple_regex_literal(pattern)?;
+    if lit.is_empty() {
+        return None;
+    }
+    let eq = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if anchored_start && anchored_end {
+        return Some(if eq(haystack, &lit) {
+            replacement.to_string()
+        } else {
+            haystack.to_string()
+        });
+    }
+    if anchored_start {
+        if haystack.len() >= lit.len()
+            && haystack.is_char_boundary(lit.len())
+            && eq(&haystack[..lit.len()], &lit)
+        {
+            return Some(format!("{replacement}{}", &haystack[lit.len()..]));
+        }
+        return Some(haystack.to_string());
+    }
+    if anchored_end {
+        let start = haystack.len().checked_sub(lit.len());
+        if let Some(st) = start
+            && haystack.is_char_boundary(st)
+            && eq(&haystack[st..], &lit)
+        {
+            return Some(format!("{}{replacement}", &haystack[..st]));
+        }
+        return Some(haystack.to_string());
+    }
+    if !case_insensitive {
+        return Some(if global {
+            haystack.replace(&lit, replacement)
+        } else {
+            haystack.replacen(&lit, replacement, 1)
+        });
+    }
+    if !haystack.is_ascii() || !lit.is_ascii() {
+        return None;
+    }
+    let lower_h = haystack.to_ascii_lowercase();
+    let lower_l = lit.to_ascii_lowercase();
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    while let Some(rel) = lower_h[pos..].find(&lower_l) {
+        let abs = pos + rel;
+        out.push_str(&haystack[pos..abs]);
+        out.push_str(replacement);
+        pos = abs + lit.len();
+        if !global {
+            break;
+        }
+    }
+    out.push_str(&haystack[pos..]);
+    Some(out)
+}
+
+fn match_simple_regex(haystack: &str, pattern: &str, case_insensitive: bool) -> Option<String> {
+    let (anchored_start, anchored_end, lit) = parse_simple_regex_literal(pattern)?;
+    if lit.is_empty() {
+        return None;
+    }
+    let eq = |a: &str, b: &str| {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if anchored_start && anchored_end {
+        return eq(haystack, &lit).then(|| haystack.to_string());
+    }
+    if anchored_start {
+        if haystack.len() >= lit.len()
+            && haystack.is_char_boundary(lit.len())
+            && eq(&haystack[..lit.len()], &lit)
+        {
+            return Some(haystack[..lit.len()].to_string());
+        }
+        return None;
+    }
+    if anchored_end {
+        let st = haystack.len().checked_sub(lit.len())?;
+        if haystack.is_char_boundary(st) && eq(&haystack[st..], &lit) {
+            return Some(haystack[st..].to_string());
+        }
+        return None;
+    }
+    if !case_insensitive {
+        let idx = haystack.find(&lit)?;
+        return Some(haystack[idx..idx + lit.len()].to_string());
+    }
+    if !haystack.is_ascii() || !lit.is_ascii() {
+        return None;
+    }
+    let idx = haystack
+        .to_ascii_lowercase()
+        .find(&lit.to_ascii_lowercase())?;
+    Some(haystack[idx..idx + lit.len()].to_string())
+}
+
 fn is_node_deserializer_module(spec: &str) -> bool {
     let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
     matches!(
@@ -1190,6 +1472,15 @@ impl<'a> PolicyCtx<'a> {
         self.audit_all_nodes();
         if self.rejected {
             return;
+        }
+
+        // Pass 4b: Stateful sequential static key-synthesis audit for candidates (`let k = 'con';
+        // k += 'structor'`, `const k = 'xconstructor'.slice(1)`, `parts.push(...)`, etc.).
+        if self.is_candidate {
+            self.audit_candidate_static_key_synthesis();
+            if self.rejected {
+                return;
+            }
         }
 
         // Pass 5: Validate all references to tracked symbol sets (imported assertions, `vi`,
@@ -7047,8 +7338,22 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                 }
+                AstKind::BindingIdentifier(id) => {
+                    if matches!(
+                        id.name.as_str(),
+                        "constructor" | "__proto__" | "getPrototypeOf" | "setPrototypeOf"
+                    ) {
+                        self.rejected = true;
+                        return;
+                    }
+                }
                 AstKind::IdentifierReference(id) => {
-                    if is_internal_runner_state_name(id.name.as_str()) {
+                    if is_internal_runner_state_name(id.name.as_str())
+                        || matches!(
+                            id.name.as_str(),
+                            "constructor" | "__proto__" | "getPrototypeOf" | "setPrototypeOf"
+                        )
+                    {
                         self.rejected = true;
                         return;
                     }
@@ -8830,7 +9135,17 @@ impl<'a> PolicyCtx<'a> {
         tpl: &oxc_ast::ast::TemplateLiteral<'_>,
         depth: usize,
     ) -> Option<String> {
-        if depth > 6 {
+        let empty = HashMap::new();
+        self.fold_candidate_static_template_string_with_env(tpl, depth, &empty)
+    }
+
+    fn fold_candidate_static_template_string_with_env(
+        &self,
+        tpl: &oxc_ast::ast::TemplateLiteral<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<String> {
+        if depth > 8 {
             return None;
         }
         let mut out = String::new();
@@ -8843,7 +9158,11 @@ impl<'a> PolicyCtx<'a> {
                 .unwrap_or(q.value.raw.as_str());
             out.push_str(chunk);
             if let Some(expr) = tpl.expressions.get(idx) {
-                out.push_str(&self.fold_candidate_static_string_expr(expr, depth + 1)?);
+                out.push_str(&self.fold_candidate_static_string_expr_with_env(
+                    expr,
+                    depth + 1,
+                    env,
+                )?);
             }
         }
         Some(out)
@@ -8854,138 +9173,305 @@ impl<'a> PolicyCtx<'a> {
         b: &oxc_ast::ast::BinaryExpression<'_>,
         depth: usize,
     ) -> Option<String> {
-        if depth > 6 || b.operator != oxc_ast::ast::BinaryOperator::Addition {
+        let empty = HashMap::new();
+        self.fold_candidate_static_binary_string_with_env(b, depth, &empty)
+    }
+
+    fn fold_candidate_static_binary_string_with_env(
+        &self,
+        b: &oxc_ast::ast::BinaryExpression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<String> {
+        if depth > 8 || b.operator != oxc_ast::ast::BinaryOperator::Addition {
             return None;
         }
-        let left = self.fold_candidate_static_string_expr(&b.left, depth + 1)?;
-        let right = self.fold_candidate_static_string_expr(&b.right, depth + 1)?;
+        let left = self.fold_candidate_static_string_expr_with_env(&b.left, depth + 1, env)?;
+        let right = self.fold_candidate_static_string_expr_with_env(&b.right, depth + 1, env)?;
         Some(format!("{left}{right}"))
     }
 
-    fn fold_candidate_static_call_string(
+    fn fold_candidate_static_number_expr_with_env(
         &self,
-        call: &CallExpression<'_>,
+        expr: &Expression<'_>,
         depth: usize,
-    ) -> Option<String> {
-        if depth > 6 || call.optional {
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<f64> {
+        if depth > 8 {
             return None;
         }
-        match unwrap_ts_and_parens(&call.callee) {
-            Expression::Identifier(id)
-                if id.name.as_str() == "atob" && self.ref_symbol(id).is_none() =>
-            {
-                let arg0 = call.arguments.first()?.as_expression()?;
-                let raw = self.fold_candidate_static_string_expr(arg0, depth + 1)?;
-                decode_simple_base64_utf8(&raw)
+        match unwrap_ts_and_parens(expr) {
+            Expression::NumericLiteral(n) if n.value.is_finite() => Some(n.value),
+            Expression::UnaryExpression(u) => {
+                let v =
+                    self.fold_candidate_static_number_expr_with_env(&u.argument, depth + 1, env)?;
+                let res = match u.operator {
+                    UnaryOperator::UnaryPlus => v,
+                    UnaryOperator::UnaryNegation => -v,
+                    UnaryOperator::BitwiseNot => (!(v as i32)) as f64,
+                    _ => return None,
+                };
+                res.is_finite().then_some(res)
             }
-            Expression::StaticMemberExpression(m) if !m.optional => {
+            Expression::BinaryExpression(b) => {
+                let l = self.fold_candidate_static_number_expr_with_env(&b.left, depth + 1, env)?;
+                let r =
+                    self.fold_candidate_static_number_expr_with_env(&b.right, depth + 1, env)?;
+                let res = match b.operator {
+                    oxc_ast::ast::BinaryOperator::Addition => l + r,
+                    oxc_ast::ast::BinaryOperator::Subtraction => l - r,
+                    oxc_ast::ast::BinaryOperator::Multiplication => l * r,
+                    oxc_ast::ast::BinaryOperator::Division => {
+                        if r == 0.0 {
+                            return None;
+                        }
+                        l / r
+                    }
+                    oxc_ast::ast::BinaryOperator::Remainder => {
+                        if r == 0.0 {
+                            return None;
+                        }
+                        l % r
+                    }
+                    oxc_ast::ast::BinaryOperator::BitwiseOR => ((l as i32) | (r as i32)) as f64,
+                    oxc_ast::ast::BinaryOperator::BitwiseAnd => ((l as i32) & (r as i32)) as f64,
+                    oxc_ast::ast::BinaryOperator::BitwiseXOR => ((l as i32) ^ (r as i32)) as f64,
+                    oxc_ast::ast::BinaryOperator::ShiftLeft => {
+                        ((l as i32).wrapping_shl((r as u32) & 0x1f)) as f64
+                    }
+                    oxc_ast::ast::BinaryOperator::ShiftRight => {
+                        ((l as i32).wrapping_shr((r as u32) & 0x1f)) as f64
+                    }
+                    oxc_ast::ast::BinaryOperator::ShiftRightZeroFill => {
+                        (((l as i32) as u32).wrapping_shr((r as u32) & 0x1f)) as f64
+                    }
+                    _ => return None,
+                };
+                res.is_finite().then_some(res)
+            }
+            Expression::StaticMemberExpression(m)
+                if !m.optional && m.property.name.as_str() == "length" =>
+            {
+                if let Some(s) =
+                    self.fold_candidate_static_string_expr_with_env(&m.object, depth + 1, env)
+                {
+                    return Some(s.encode_utf16().count() as f64);
+                }
+                if let Some(arr) =
+                    self.fold_candidate_static_string_array_with_env(&m.object, depth + 1, env)
+                {
+                    return Some(arr.len() as f64);
+                }
+                if let Some(arr) =
+                    self.fold_candidate_static_number_array_with_env(&m.object, depth + 1, env)
+                {
+                    return Some(arr.len() as f64);
+                }
+                None
+            }
+            Expression::Identifier(id) => {
+                let sym = self.ref_symbol(id)?;
+                if let Some(FoldedCandidateVal::Num(n)) = env.get(&sym) {
+                    return Some(*n);
+                }
+                if self.symbol_is_reassigned(sym) {
+                    return None;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl) else {
+                    return None;
+                };
+                if !matches!(&vd.id, BindingPattern::BindingIdentifier(bid) if bid.symbol_id.get() == Some(sym))
+                {
+                    return None;
+                }
+                self.fold_candidate_static_number_expr_with_env(vd.init.as_ref()?, depth + 1, env)
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_candidate_static_int_expr_with_env(
+        &self,
+        expr: &Expression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<i64> {
+        let v = self.fold_candidate_static_number_expr_with_env(expr, depth, env)?;
+        if !v.is_finite() || v.fract() != 0.0 || v.abs() > 1_000_000.0 {
+            return None;
+        }
+        Some(v as i64)
+    }
+
+    fn fold_candidate_static_number_array_with_env(
+        &self,
+        expr: &Expression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<Vec<f64>> {
+        if depth > 8 {
+            return None;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrayExpression(arr) => {
+                if arr.elements.len() > 256 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(arr.elements.len());
+                for el in &arr.elements {
+                    match el {
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                            let sub = self.fold_candidate_static_number_array_with_env(
+                                &sp.argument,
+                                depth + 1,
+                                env,
+                            )?;
+                            out.extend(sub);
+                        }
+                        _ => {
+                            let e = el.as_expression()?;
+                            out.push(self.fold_candidate_static_number_expr_with_env(
+                                e,
+                                depth + 1,
+                                env,
+                            )?);
+                        }
+                    }
+                    if out.len() > 256 {
+                        return None;
+                    }
+                }
+                Some(out)
+            }
+            Expression::Identifier(id) => {
+                let sym = self.ref_symbol(id)?;
+                if let Some(FoldedCandidateVal::NumArr(arr)) = env.get(&sym) {
+                    return Some(arr.clone());
+                }
+                if self.symbol_is_reassigned(sym) {
+                    return None;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl) else {
+                    return None;
+                };
+                if !matches!(&vd.id, BindingPattern::BindingIdentifier(bid) if bid.symbol_id.get() == Some(sym))
+                {
+                    return None;
+                }
+                self.fold_candidate_static_number_array_with_env(vd.init.as_ref()?, depth + 1, env)
+            }
+            Expression::NewExpression(ne) => {
+                let Expression::Identifier(id) = unwrap_ts_and_parens(&ne.callee) else {
+                    return None;
+                };
+                if id.name.as_str() != "Uint8Array" || self.ref_symbol(id).is_some() {
+                    return None;
+                }
+                let arg0 = ne.arguments.first()?.as_expression()?;
+                self.fold_candidate_static_number_array_with_env(arg0, depth + 1, env)
+            }
+            Expression::CallExpression(call) if !call.optional => {
+                let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee)
+                else {
+                    return None;
+                };
+                if m.optional {
+                    return None;
+                }
                 let prop = m.property.name.as_str();
                 match (unwrap_ts_and_parens(&m.object), prop) {
-                    (Expression::Identifier(id), "fromCharCode" | "fromCodePoint")
-                        if id.name.as_str() == "String" && self.ref_symbol(id).is_none() =>
+                    (Expression::Identifier(id), "from")
+                        if id.name.as_str() == "Uint8Array" && self.ref_symbol(id).is_none() =>
                     {
-                        let mut out = String::new();
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        self.fold_candidate_static_number_array_with_env(arg0, depth + 1, env)
+                    }
+                    (Expression::Identifier(id), "of")
+                        if id.name.as_str() == "Uint8Array" && self.ref_symbol(id).is_none() =>
+                    {
+                        let mut out = Vec::with_capacity(call.arguments.len());
                         for arg in &call.arguments {
-                            let Expression::NumericLiteral(n) =
-                                unwrap_ts_and_parens(arg.as_expression()?)
-                            else {
-                                return None;
-                            };
-                            if !n.value.is_finite()
-                                || n.value < 0.0
-                                || n.value.fract() != 0.0
-                                || n.value > 0x10_FFFF as f64
-                            {
-                                return None;
-                            }
-                            let ch = char::from_u32(n.value as u32)?;
-                            out.push(ch);
+                            out.push(self.fold_candidate_static_number_expr_with_env(
+                                arg.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?);
                         }
                         Some(out)
                     }
-                    (Expression::ArrayExpression(arr), "join") => {
-                        let sep = match call.arguments.first() {
-                            None => ",".to_string(),
-                            Some(a) => self
-                                .fold_candidate_static_string_expr(a.as_expression()?, depth + 1)?,
+                    (recv, "reverse") => {
+                        let mut arr =
+                            self.fold_candidate_static_number_array_with_env(recv, depth + 1, env)?;
+                        arr.reverse();
+                        Some(arr)
+                    }
+                    (recv, "slice") => {
+                        let arr =
+                            self.fold_candidate_static_number_array_with_env(recv, depth + 1, env)?;
+                        let start = match call.arguments.first() {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
                         };
-                        let mut parts = Vec::with_capacity(arr.elements.len());
-                        for el in &arr.elements {
-                            let e = el.as_expression()?;
-                            parts.push(self.fold_candidate_static_string_expr(e, depth + 1)?);
-                        }
-                        Some(parts.join(&sep))
+                        let end = match call.arguments.get(1) {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        Some(js_slice_vec(&arr, start, end))
                     }
                     (recv, "concat") => {
-                        let mut out = self.fold_candidate_static_string_expr(recv, depth + 1)?;
+                        let mut out =
+                            self.fold_candidate_static_number_array_with_env(recv, depth + 1, env)?;
                         for arg in &call.arguments {
                             let e = arg.as_expression()?;
-                            out.push_str(&self.fold_candidate_static_string_expr(e, depth + 1)?);
+                            if let Some(sub) =
+                                self.fold_candidate_static_number_array_with_env(e, depth + 1, env)
+                            {
+                                out.extend(sub);
+                            } else {
+                                out.push(self.fold_candidate_static_number_expr_with_env(
+                                    e,
+                                    depth + 1,
+                                    env,
+                                )?);
+                            }
+                            if out.len() > 256 {
+                                return None;
+                            }
                         }
                         Some(out)
                     }
-                    (Expression::CallExpression(inner), "toString") => {
-                        let Expression::StaticMemberExpression(im) =
-                            unwrap_ts_and_parens(&inner.callee)
-                        else {
-                            return None;
-                        };
-                        if im.property.name.as_str() != "from" {
-                            return None;
-                        }
-                        let Expression::Identifier(buf_id) = unwrap_ts_and_parens(&im.object)
-                        else {
-                            return None;
-                        };
-                        if buf_id.name.as_str() != "Buffer" || self.ref_symbol(buf_id).is_some() {
+                    (recv, "map") => {
+                        let arr =
+                            self.fold_candidate_static_number_array_with_env(recv, depth + 1, env)?;
+                        let cb = call.arguments.first()?.as_expression()?;
+                        let (params, body_expr) = Self::extract_inline_single_expr_fn(cb)?;
+                        if params.is_empty() || params.len() > 2 {
                             return None;
                         }
-                        let src_arg = inner.arguments.first()?.as_expression()?;
-                        let enc = inner.arguments.get(1).and_then(|a| {
-                            self.fold_candidate_static_string_expr(a.as_expression()?, depth + 1)
-                        });
-                        match unwrap_ts_and_parens(src_arg) {
-                            Expression::ArrayExpression(arr) => {
-                                let mut bytes = Vec::with_capacity(arr.elements.len());
-                                for el in &arr.elements {
-                                    let Expression::NumericLiteral(n) =
-                                        unwrap_ts_and_parens(el.as_expression()?)
-                                    else {
-                                        return None;
-                                    };
-                                    if !n.value.is_finite()
-                                        || n.value < 0.0
-                                        || n.value > 255.0
-                                        || n.value.fract() != 0.0
-                                    {
-                                        return None;
-                                    }
-                                    bytes.push(n.value as u8);
-                                }
-                                String::from_utf8(bytes).ok()
+                        let mut out = Vec::with_capacity(arr.len());
+                        let mut child_env = env.clone();
+                        for (idx, val) in arr.into_iter().enumerate() {
+                            child_env.insert(params[0], FoldedCandidateVal::Num(val));
+                            if let Some(&idx_sym) = params.get(1) {
+                                child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
                             }
-                            other => {
-                                let s = self.fold_candidate_static_string_expr(other, depth + 1)?;
-                                match enc.as_deref() {
-                                    Some("base64") => decode_simple_base64_utf8(&s),
-                                    Some("hex") => {
-                                        let trimmed = s.trim();
-                                        if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
-                                            return None;
-                                        }
-                                        let mut bytes = Vec::with_capacity(trimmed.len() / 2);
-                                        for chunk in trimmed.as_bytes().as_chunks::<2>().0 {
-                                            let hi = (chunk[0] as char).to_digit(16)?;
-                                            let lo = (chunk[1] as char).to_digit(16)?;
-                                            bytes.push(((hi << 4) | lo) as u8);
-                                        }
-                                        String::from_utf8(bytes).ok()
-                                    }
-                                    None | Some("utf8" | "utf-8" | "ascii" | "latin1") => Some(s),
-                                    _ => None,
-                                }
-                            }
+                            out.push(self.fold_candidate_static_number_expr_with_env(
+                                body_expr,
+                                depth + 1,
+                                &child_env,
+                            )?);
                         }
+                        Some(out)
                     }
                     _ => None,
                 }
@@ -8994,25 +9480,1136 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
-    fn fold_candidate_static_string_expr(
+    fn fold_candidate_static_string_array_with_env(
         &self,
         expr: &Expression<'_>,
         depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<Vec<String>> {
+        if depth > 8 {
+            return None;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrayExpression(arr) => {
+                if arr.elements.len() > 256 {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(arr.elements.len());
+                for el in &arr.elements {
+                    match el {
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                            if let Some(sub) = self.fold_candidate_static_string_array_with_env(
+                                &sp.argument,
+                                depth + 1,
+                                env,
+                            ) {
+                                out.extend(sub);
+                            } else {
+                                let s = self.fold_candidate_static_string_expr_with_env(
+                                    &sp.argument,
+                                    depth + 1,
+                                    env,
+                                )?;
+                                out.extend(s.chars().map(|c| c.to_string()));
+                            }
+                        }
+                        _ => {
+                            let e = el.as_expression()?;
+                            out.push(self.fold_candidate_static_string_expr_with_env(
+                                e,
+                                depth + 1,
+                                env,
+                            )?);
+                        }
+                    }
+                    if out.len() > 256 {
+                        return None;
+                    }
+                }
+                Some(out)
+            }
+            Expression::Identifier(id) => {
+                let sym = self.ref_symbol(id)?;
+                if let Some(FoldedCandidateVal::StrArr(arr)) = env.get(&sym) {
+                    return Some(arr.clone());
+                }
+                if self.symbol_is_reassigned(sym) {
+                    return None;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl) else {
+                    return None;
+                };
+                if !matches!(&vd.id, BindingPattern::BindingIdentifier(bid) if bid.symbol_id.get() == Some(sym))
+                {
+                    return None;
+                }
+                self.fold_candidate_static_string_array_with_env(vd.init.as_ref()?, depth + 1, env)
+            }
+            Expression::CallExpression(call) if !call.optional => {
+                let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee)
+                else {
+                    return None;
+                };
+                if m.optional {
+                    return None;
+                }
+                let prop = m.property.name.as_str();
+                match (unwrap_ts_and_parens(&m.object), prop) {
+                    (Expression::Identifier(id), "keys" | "values")
+                        if id.name.as_str() == "Object" && self.ref_symbol(id).is_none() =>
+                    {
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        let obj_lit = self.resolve_static_object_literal(arg0)?;
+                        let mut out = Vec::with_capacity(obj_lit.properties.len());
+                        for p in &obj_lit.properties {
+                            let ObjectPropertyKind::ObjectProperty(op) = p else {
+                                return None;
+                            };
+                            if op.computed {
+                                return None;
+                            }
+                            if prop == "keys" {
+                                out.push(static_property_key_name(&op.key, self.source)?);
+                            } else {
+                                out.push(self.fold_candidate_static_string_expr_with_env(
+                                    &op.value,
+                                    depth + 1,
+                                    env,
+                                )?);
+                            }
+                        }
+                        Some(out)
+                    }
+                    (Expression::Identifier(id), "from")
+                        if id.name.as_str() == "Array" && self.ref_symbol(id).is_none() =>
+                    {
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        let base = if let Some(s) =
+                            self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)
+                        {
+                            s.chars().map(|c| c.to_string()).collect::<Vec<_>>()
+                        } else {
+                            self.fold_candidate_static_string_array_with_env(arg0, depth + 1, env)?
+                        };
+                        if let Some(cb_arg) = call.arguments.get(1) {
+                            let cb = cb_arg.as_expression()?;
+                            let (params, body_expr) = Self::extract_inline_single_expr_fn(cb)?;
+                            if params.is_empty() || params.len() > 2 {
+                                return None;
+                            }
+                            let mut out = Vec::with_capacity(base.len());
+                            let mut child_env = env.clone();
+                            for (idx, item) in base.into_iter().enumerate() {
+                                child_env.insert(params[0], FoldedCandidateVal::Str(item));
+                                if let Some(&idx_sym) = params.get(1) {
+                                    child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
+                                }
+                                out.push(self.fold_candidate_static_string_expr_with_env(
+                                    body_expr,
+                                    depth + 1,
+                                    &child_env,
+                                )?);
+                            }
+                            return Some(out);
+                        }
+                        Some(base)
+                    }
+                    (recv, "split") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let Some(arg0) = call.arguments.first() else {
+                            return Some(vec![s]);
+                        };
+                        let sep = self.fold_candidate_static_string_expr_with_env(
+                            arg0.as_expression()?,
+                            depth + 1,
+                            env,
+                        )?;
+                        let parts: Vec<String> = if sep.is_empty() {
+                            s.chars().map(|c| c.to_string()).collect()
+                        } else {
+                            s.split(&sep).map(str::to_string).collect()
+                        };
+                        Some(parts)
+                    }
+                    (recv, "match") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        let Expression::RegExpLiteral(re) = unwrap_ts_and_parens(arg0) else {
+                            return None;
+                        };
+                        let flags = re.regex.flags.to_string();
+                        let matched = match_simple_regex(
+                            &s,
+                            re.regex.pattern.text.as_str(),
+                            flags.contains('i'),
+                        )?;
+                        Some(vec![matched])
+                    }
+                    (Expression::RegExpLiteral(re), "exec") => {
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)?;
+                        let flags = re.regex.flags.to_string();
+                        let matched = match_simple_regex(
+                            &s,
+                            re.regex.pattern.text.as_str(),
+                            flags.contains('i'),
+                        )?;
+                        Some(vec![matched])
+                    }
+                    (recv, "reverse") => {
+                        let mut arr =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)?;
+                        arr.reverse();
+                        Some(arr)
+                    }
+                    (recv, "slice") => {
+                        let arr =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)?;
+                        let start = match call.arguments.first() {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        let end = match call.arguments.get(1) {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        Some(js_slice_vec(&arr, start, end))
+                    }
+                    (recv, "concat") => {
+                        let mut out =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)?;
+                        for arg in &call.arguments {
+                            let e = arg.as_expression()?;
+                            if let Some(sub) =
+                                self.fold_candidate_static_string_array_with_env(e, depth + 1, env)
+                            {
+                                out.extend(sub);
+                            } else {
+                                out.push(self.fold_candidate_static_string_expr_with_env(
+                                    e,
+                                    depth + 1,
+                                    env,
+                                )?);
+                            }
+                            if out.len() > 256 {
+                                return None;
+                            }
+                        }
+                        Some(out)
+                    }
+                    (recv, "map") => {
+                        let cb = call.arguments.first()?.as_expression()?;
+                        let (params, body_expr) = Self::extract_inline_single_expr_fn(cb)?;
+                        if params.is_empty() || params.len() > 2 {
+                            return None;
+                        }
+                        if let Some(arr) =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)
+                        {
+                            let mut out = Vec::with_capacity(arr.len());
+                            let mut child_env = env.clone();
+                            for (idx, val) in arr.into_iter().enumerate() {
+                                child_env.insert(params[0], FoldedCandidateVal::Str(val));
+                                if let Some(&idx_sym) = params.get(1) {
+                                    child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
+                                }
+                                out.push(self.fold_candidate_static_string_expr_with_env(
+                                    body_expr,
+                                    depth + 1,
+                                    &child_env,
+                                )?);
+                            }
+                            return Some(out);
+                        }
+                        if let Some(arr) =
+                            self.fold_candidate_static_number_array_with_env(recv, depth + 1, env)
+                        {
+                            let mut out = Vec::with_capacity(arr.len());
+                            let mut child_env = env.clone();
+                            for (idx, val) in arr.into_iter().enumerate() {
+                                child_env.insert(params[0], FoldedCandidateVal::Num(val));
+                                if let Some(&idx_sym) = params.get(1) {
+                                    child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
+                                }
+                                out.push(self.fold_candidate_static_string_expr_with_env(
+                                    body_expr,
+                                    depth + 1,
+                                    &child_env,
+                                )?);
+                            }
+                            return Some(out);
+                        }
+                        None
+                    }
+                    (recv, "filter") => {
+                        let arr =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)?;
+                        let cb = call.arguments.first()?.as_expression()?;
+                        let (params, body_expr) = Self::extract_inline_single_expr_fn(cb)?;
+                        if params.is_empty() || params.len() > 2 {
+                            return None;
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        let mut child_env = env.clone();
+                        for (idx, val) in arr.into_iter().enumerate() {
+                            child_env.insert(params[0], FoldedCandidateVal::Str(val.clone()));
+                            if let Some(&idx_sym) = params.get(1) {
+                                child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
+                            }
+                            if self.fold_candidate_static_bool_expr_with_env(
+                                body_expr,
+                                depth + 1,
+                                &child_env,
+                            )? {
+                                out.push(val);
+                            }
+                        }
+                        Some(out)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_candidate_static_bool_expr_with_env(
+        &self,
+        expr: &Expression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<bool> {
+        if depth > 8 {
+            return None;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::BooleanLiteral(b) => Some(b.value),
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => {
+                Some(!self.fold_candidate_static_bool_expr_with_env(&u.argument, depth + 1, env)?)
+            }
+            Expression::BinaryExpression(b) => {
+                if let (Some(l), Some(r)) = (
+                    self.fold_candidate_static_number_expr_with_env(&b.left, depth + 1, env),
+                    self.fold_candidate_static_number_expr_with_env(&b.right, depth + 1, env),
+                ) {
+                    return match b.operator {
+                        oxc_ast::ast::BinaryOperator::StrictEquality
+                        | oxc_ast::ast::BinaryOperator::Equality => Some(l == r),
+                        oxc_ast::ast::BinaryOperator::StrictInequality
+                        | oxc_ast::ast::BinaryOperator::Inequality => Some(l != r),
+                        oxc_ast::ast::BinaryOperator::LessThan => Some(l < r),
+                        oxc_ast::ast::BinaryOperator::LessEqualThan => Some(l <= r),
+                        oxc_ast::ast::BinaryOperator::GreaterThan => Some(l > r),
+                        oxc_ast::ast::BinaryOperator::GreaterEqualThan => Some(l >= r),
+                        _ => None,
+                    };
+                }
+                if let (Some(l), Some(r)) = (
+                    self.fold_candidate_static_string_expr_with_env(&b.left, depth + 1, env),
+                    self.fold_candidate_static_string_expr_with_env(&b.right, depth + 1, env),
+                ) {
+                    return match b.operator {
+                        oxc_ast::ast::BinaryOperator::StrictEquality
+                        | oxc_ast::ast::BinaryOperator::Equality => Some(l == r),
+                        oxc_ast::ast::BinaryOperator::StrictInequality
+                        | oxc_ast::ast::BinaryOperator::Inequality => Some(l != r),
+                        _ => None,
+                    };
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_inline_single_expr_fn<'b>(
+        expr: &'b Expression<'b>,
+    ) -> Option<(Vec<SymbolId>, &'b Expression<'b>)> {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(af) => {
+                if af.params.rest.is_some() || af.params.items.len() > 6 {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(af.params.items.len());
+                for p in &af.params.items {
+                    let BindingPattern::BindingIdentifier(bid) = &p.pattern else {
+                        return None;
+                    };
+                    params.push(bid.symbol_id.get()?);
+                }
+                if let Some(body_expr) = af.body.as_expression() {
+                    return Some((params, body_expr));
+                }
+                if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &af.body
+                    && body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                {
+                    return Some((params, ret.argument.as_ref()?));
+                }
+                None
+            }
+            Expression::FunctionExpression(func) => {
+                if func.params.rest.is_some() || func.params.items.len() > 6 {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(func.params.items.len());
+                for p in &func.params.items {
+                    let BindingPattern::BindingIdentifier(bid) = &p.pattern else {
+                        return None;
+                    };
+                    params.push(bid.symbol_id.get()?);
+                }
+                let body = func.body.as_ref()?;
+                if body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                {
+                    return Some((params, ret.argument.as_ref()?));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_local_single_expr_helper(
+        &self,
+        sym: SymbolId,
+    ) -> Option<(Vec<SymbolId>, &'a Expression<'a>)> {
+        if self.symbol_is_reassigned(sym) {
+            return None;
+        }
+        let decl = self.scoping.symbol_declaration(sym);
+        match self.nodes.kind(decl) {
+            AstKind::Function(func) => {
+                if func.params.rest.is_some() || func.params.items.len() > 6 {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(func.params.items.len());
+                for p in &func.params.items {
+                    let BindingPattern::BindingIdentifier(bid) = &p.pattern else {
+                        return None;
+                    };
+                    params.push(bid.symbol_id.get()?);
+                }
+                let body = func.body.as_ref()?;
+                if body.statements.len() == 1
+                    && let Statement::ReturnStatement(ret) = &body.statements[0]
+                {
+                    return Some((params, ret.argument.as_ref()?));
+                }
+                None
+            }
+            AstKind::VariableDeclarator(vd) => {
+                if !matches!(&vd.id, BindingPattern::BindingIdentifier(bid) if bid.symbol_id.get() == Some(sym))
+                {
+                    return None;
+                }
+                Self::extract_inline_single_expr_fn(vd.init.as_ref()?)
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_candidate_val_with_env(
+        &self,
+        expr: &Expression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<FoldedCandidateVal> {
+        if let Some(s) = self.fold_candidate_static_string_expr_with_env(expr, depth, env) {
+            return Some(FoldedCandidateVal::Str(s));
+        }
+        if let Some(n) = self.fold_candidate_static_number_expr_with_env(expr, depth, env) {
+            return Some(FoldedCandidateVal::Num(n));
+        }
+        if let Some(arr) = self.fold_candidate_static_string_array_with_env(expr, depth, env) {
+            return Some(FoldedCandidateVal::StrArr(arr));
+        }
+        if let Some(arr) = self.fold_candidate_static_number_array_with_env(expr, depth, env) {
+            return Some(FoldedCandidateVal::NumArr(arr));
+        }
+        None
+    }
+
+    fn fold_candidate_static_call_string(
+        &self,
+        call: &CallExpression<'_>,
+        depth: usize,
     ) -> Option<String> {
-        if depth > 6 {
+        let empty = HashMap::new();
+        self.fold_candidate_static_call_string_with_env(call, depth, &empty)
+    }
+
+    fn fold_candidate_static_call_string_with_env(
+        &self,
+        call: &CallExpression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<String> {
+        if depth > 8 || call.optional {
+            return None;
+        }
+        match unwrap_ts_and_parens(&call.callee) {
+            Expression::Identifier(id) if self.ref_symbol(id).is_none() => match id.name.as_str() {
+                "atob" => {
+                    let arg0 = call.arguments.first()?.as_expression()?;
+                    let raw =
+                        self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)?;
+                    decode_simple_base64_utf8(&raw)
+                }
+                "decodeURI" | "decodeURIComponent" => {
+                    let arg0 = call.arguments.first()?.as_expression()?;
+                    let raw =
+                        self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)?;
+                    decode_percent_encoded_utf8(&raw, false)
+                }
+                "unescape" => {
+                    let arg0 = call.arguments.first()?.as_expression()?;
+                    let raw =
+                        self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)?;
+                    decode_percent_encoded_utf8(&raw, true)
+                }
+                "String" => {
+                    let arg0 = call.arguments.first()?.as_expression()?;
+                    self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)
+                }
+                _ => None,
+            },
+            Expression::Identifier(id) => {
+                // Local single-expression helper call (`const f = (s) => s.slice(1); f('xconstructor')`).
+                let sym = self.ref_symbol(id)?;
+                let (params, body_expr) = self.resolve_local_single_expr_helper(sym)?;
+                if call.arguments.len() > params.len() {
+                    return None;
+                }
+                let mut child_env = env.clone();
+                for (param_sym, arg) in params.iter().zip(call.arguments.iter()) {
+                    let arg_expr = arg.as_expression()?;
+                    let val = self.fold_candidate_val_with_env(arg_expr, depth + 1, env)?;
+                    child_env.insert(*param_sym, val);
+                }
+                self.fold_candidate_static_string_expr_with_env(body_expr, depth + 1, &child_env)
+            }
+            Expression::StaticMemberExpression(m) if !m.optional => {
+                let prop = m.property.name.as_str();
+                match (unwrap_ts_and_parens(&m.object), prop) {
+                    (Expression::Identifier(id), "fromCharCode" | "fromCodePoint")
+                        if id.name.as_str() == "String" && self.ref_symbol(id).is_none() =>
+                    {
+                        let mut codes = Vec::new();
+                        for arg in &call.arguments {
+                            match arg {
+                                Argument::SpreadElement(sp) => {
+                                    let sub = self.fold_candidate_static_number_array_with_env(
+                                        &sp.argument,
+                                        depth + 1,
+                                        env,
+                                    )?;
+                                    codes.extend(sub);
+                                }
+                                _ => {
+                                    let n = self.fold_candidate_static_number_expr_with_env(
+                                        arg.as_expression()?,
+                                        depth + 1,
+                                        env,
+                                    )?;
+                                    codes.push(n);
+                                }
+                            }
+                            if codes.len() > 256 {
+                                return None;
+                            }
+                        }
+                        let mut out = String::with_capacity(codes.len());
+                        for n in codes {
+                            if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > 0x10_FFFF as f64
+                            {
+                                return None;
+                            }
+                            let ch = char::from_u32(n as u32)?;
+                            out.push(ch);
+                        }
+                        Some(out)
+                    }
+                    (Expression::Identifier(id), "parse")
+                        if id.name.as_str() == "JSON" && self.ref_symbol(id).is_none() =>
+                    {
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        let raw =
+                            self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)?;
+                        serde_json::from_str::<String>(&raw).ok()
+                    }
+                    (Expression::NewExpression(ne), "decode") => {
+                        let Expression::Identifier(td_id) = unwrap_ts_and_parens(&ne.callee) else {
+                            return None;
+                        };
+                        if td_id.name.as_str() != "TextDecoder" || self.ref_symbol(td_id).is_some()
+                        {
+                            return None;
+                        }
+                        let arg0 = call.arguments.first()?.as_expression()?;
+                        let nums =
+                            self.fold_candidate_static_number_array_with_env(arg0, depth + 1, env)?;
+                        let mut bytes = Vec::with_capacity(nums.len());
+                        for n in nums {
+                            if !n.is_finite() || n < 0.0 || n > 255.0 || n.fract() != 0.0 {
+                                return None;
+                            }
+                            bytes.push(n as u8);
+                        }
+                        String::from_utf8(bytes).ok()
+                    }
+                    (recv, "join") => {
+                        let sep = match call.arguments.first() {
+                            None => ",".to_string(),
+                            Some(a) => self.fold_candidate_static_string_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?,
+                        };
+                        let parts =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)?;
+                        Some(parts.join(&sep))
+                    }
+                    (recv, "reduce" | "reduceRight") => {
+                        let cb = call.arguments.first()?.as_expression()?;
+                        let (params, body_expr) = Self::extract_inline_single_expr_fn(cb)?;
+                        if params.len() < 2 || params.len() > 3 {
+                            return None;
+                        }
+                        let is_right = prop == "reduceRight";
+                        let init_val = match call.arguments.get(1) {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_string_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        let mut child_env = env.clone();
+                        if let Some(mut arr) =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)
+                        {
+                            if is_right {
+                                arr.reverse();
+                            }
+                            let mut iter = arr.into_iter().enumerate();
+                            let mut acc = match init_val {
+                                Some(v) => v,
+                                None => iter.next()?.1,
+                            };
+                            for (idx, item) in iter {
+                                child_env.insert(params[0], FoldedCandidateVal::Str(acc));
+                                child_env.insert(params[1], FoldedCandidateVal::Str(item));
+                                if let Some(&idx_sym) = params.get(2) {
+                                    child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
+                                }
+                                acc = self.fold_candidate_static_string_expr_with_env(
+                                    body_expr,
+                                    depth + 1,
+                                    &child_env,
+                                )?;
+                            }
+                            return Some(acc);
+                        }
+                        if let Some(mut arr) =
+                            self.fold_candidate_static_number_array_with_env(recv, depth + 1, env)
+                        {
+                            if is_right {
+                                arr.reverse();
+                            }
+                            let mut acc = init_val?;
+                            for (idx, item) in arr.into_iter().enumerate() {
+                                child_env.insert(params[0], FoldedCandidateVal::Str(acc));
+                                child_env.insert(params[1], FoldedCandidateVal::Num(item));
+                                if let Some(&idx_sym) = params.get(2) {
+                                    child_env.insert(idx_sym, FoldedCandidateVal::Num(idx as f64));
+                                }
+                                acc = self.fold_candidate_static_string_expr_with_env(
+                                    body_expr,
+                                    depth + 1,
+                                    &child_env,
+                                )?;
+                            }
+                            return Some(acc);
+                        }
+                        None
+                    }
+                    (recv, "concat") => {
+                        let mut out =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        for arg in &call.arguments {
+                            let e = arg.as_expression()?;
+                            out.push_str(&self.fold_candidate_static_string_expr_with_env(
+                                e,
+                                depth + 1,
+                                env,
+                            )?);
+                        }
+                        Some(out)
+                    }
+                    (recv, "slice") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let start = match call.arguments.first() {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        let end = match call.arguments.get(1) {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        js_slice_str(&s, start, end)
+                    }
+                    (recv, "substring") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let start = match call.arguments.first() {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        let end = match call.arguments.get(1) {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        js_substring_str(&s, start, end)
+                    }
+                    (recv, "substr") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let start = match call.arguments.first() {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        let count = match call.arguments.get(1) {
+                            None => None,
+                            Some(a) => Some(self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?),
+                        };
+                        js_substr_str(&s, start, count)
+                    }
+                    (recv, "trim") => Some(
+                        self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?
+                            .trim()
+                            .to_string(),
+                    ),
+                    (recv, "trimStart" | "trimLeft") => Some(
+                        self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?
+                            .trim_start()
+                            .to_string(),
+                    ),
+                    (recv, "trimEnd" | "trimRight") => Some(
+                        self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?
+                            .trim_end()
+                            .to_string(),
+                    ),
+                    (recv, "toLowerCase" | "toLocaleLowerCase") => Some(
+                        self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?
+                            .to_lowercase(),
+                    ),
+                    (recv, "toUpperCase" | "toLocaleUpperCase") => Some(
+                        self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?
+                            .to_uppercase(),
+                    ),
+                    (recv, "normalize") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        s.is_ascii().then_some(s)
+                    }
+                    (recv, "replace" | "replaceAll") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let pat_arg = call.arguments.first()?.as_expression()?;
+                        let rep_arg = call.arguments.get(1)?.as_expression()?;
+                        let rep = self.fold_candidate_static_string_expr_with_env(
+                            rep_arg,
+                            depth + 1,
+                            env,
+                        )?;
+                        let is_all = prop == "replaceAll";
+                        if let Expression::RegExpLiteral(re) = unwrap_ts_and_parens(pat_arg) {
+                            let flags = re.regex.flags.to_string();
+                            return apply_simple_regex_replace(
+                                &s,
+                                re.regex.pattern.text.as_str(),
+                                flags.contains('i'),
+                                is_all || flags.contains('g'),
+                                &rep,
+                            );
+                        }
+                        let pat = self.fold_candidate_static_string_expr_with_env(
+                            pat_arg,
+                            depth + 1,
+                            env,
+                        )?;
+                        Some(if is_all {
+                            s.replace(&pat, &rep)
+                        } else {
+                            s.replacen(&pat, &rep, 1)
+                        })
+                    }
+                    (recv, "repeat") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let count = self.fold_candidate_static_int_expr_with_env(
+                            call.arguments.first()?.as_expression()?,
+                            depth + 1,
+                            env,
+                        )?;
+                        if !(0..=64).contains(&count) {
+                            return None;
+                        }
+                        let total = s.len().saturating_mul(count as usize);
+                        (total <= 512).then(|| s.repeat(count as usize))
+                    }
+                    (recv, "padStart" | "padEnd") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let target_len = self.fold_candidate_static_int_expr_with_env(
+                            call.arguments.first()?.as_expression()?,
+                            depth + 1,
+                            env,
+                        )?;
+                        if !(0..=128).contains(&target_len) {
+                            return None;
+                        }
+                        let target_len = target_len as usize;
+                        let cur_len = s.encode_utf16().count();
+                        if cur_len >= target_len {
+                            return Some(s);
+                        }
+                        let pad = match call.arguments.get(1) {
+                            None => " ".to_string(),
+                            Some(a) => self.fold_candidate_static_string_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?,
+                        };
+                        if pad.is_empty() {
+                            return Some(s);
+                        }
+                        let needed = target_len - cur_len;
+                        let mut fill_units = Vec::with_capacity(needed);
+                        let pad_units: Vec<u16> = pad.encode_utf16().collect();
+                        while fill_units.len() < needed {
+                            for &u in &pad_units {
+                                if fill_units.len() == needed {
+                                    break;
+                                }
+                                fill_units.push(u);
+                            }
+                        }
+                        let fill_str = String::from_utf16(&fill_units).ok()?;
+                        Some(if prop == "padStart" {
+                            format!("{fill_str}{s}")
+                        } else {
+                            format!("{s}{fill_str}")
+                        })
+                    }
+                    (recv, "charAt") => {
+                        let s =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)?;
+                        let idx = match call.arguments.first() {
+                            None => 0,
+                            Some(a) => self.fold_candidate_static_int_expr_with_env(
+                                a.as_expression()?,
+                                depth + 1,
+                                env,
+                            )?,
+                        };
+                        let units: Vec<u16> = s.encode_utf16().collect();
+                        if idx < 0 || (idx as usize) >= units.len() {
+                            Some(String::new())
+                        } else {
+                            String::from_utf16(&units[idx as usize..idx as usize + 1]).ok()
+                        }
+                    }
+                    (recv, "at") => {
+                        let idx = self.fold_candidate_static_int_expr_with_env(
+                            call.arguments.first()?.as_expression()?,
+                            depth + 1,
+                            env,
+                        )?;
+                        if let Some(s) =
+                            self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)
+                        {
+                            let units: Vec<u16> = s.encode_utf16().collect();
+                            let len = units.len() as i64;
+                            let resolved = if idx < 0 { len + idx } else { idx };
+                            if resolved < 0 || resolved >= len {
+                                return None;
+                            }
+                            let u = resolved as usize;
+                            return String::from_utf16(&units[u..u + 1]).ok();
+                        }
+                        if let Some(arr) =
+                            self.fold_candidate_static_string_array_with_env(recv, depth + 1, env)
+                        {
+                            let len = arr.len() as i64;
+                            let resolved = if idx < 0 { len + idx } else { idx };
+                            if resolved < 0 || resolved >= len {
+                                return None;
+                            }
+                            return arr.get(resolved as usize).cloned();
+                        }
+                        None
+                    }
+                    (Expression::CallExpression(inner), "toString") => {
+                        if let Expression::StaticMemberExpression(im) =
+                            unwrap_ts_and_parens(&inner.callee)
+                            && im.property.name.as_str() == "from"
+                            && let Expression::Identifier(buf_id) = unwrap_ts_and_parens(&im.object)
+                            && buf_id.name.as_str() == "Buffer"
+                            && self.ref_symbol(buf_id).is_none()
+                        {
+                            let src_arg = inner.arguments.first()?.as_expression()?;
+                            let enc = inner.arguments.get(1).and_then(|a| {
+                                self.fold_candidate_static_string_expr_with_env(
+                                    a.as_expression()?,
+                                    depth + 1,
+                                    env,
+                                )
+                            });
+                            if let Some(nums) = self.fold_candidate_static_number_array_with_env(
+                                src_arg,
+                                depth + 1,
+                                env,
+                            ) {
+                                let mut bytes = Vec::with_capacity(nums.len());
+                                for n in nums {
+                                    if !n.is_finite() || n < 0.0 || n > 255.0 || n.fract() != 0.0 {
+                                        return None;
+                                    }
+                                    bytes.push(n as u8);
+                                }
+                                return String::from_utf8(bytes).ok();
+                            }
+                            let s = self.fold_candidate_static_string_expr_with_env(
+                                src_arg,
+                                depth + 1,
+                                env,
+                            )?;
+                            return match enc.as_deref() {
+                                Some("base64") => decode_simple_base64_utf8(&s),
+                                Some("hex") => {
+                                    let trimmed = s.trim();
+                                    if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
+                                        return None;
+                                    }
+                                    let mut bytes = Vec::with_capacity(trimmed.len() / 2);
+                                    for chunk in trimmed.as_bytes().as_chunks::<2>().0 {
+                                        let hi = (chunk[0] as char).to_digit(16)?;
+                                        let lo = (chunk[1] as char).to_digit(16)?;
+                                        bytes.push(((hi << 4) | lo) as u8);
+                                    }
+                                    String::from_utf8(bytes).ok()
+                                }
+                                None | Some("utf8" | "utf-8" | "ascii" | "latin1") => Some(s),
+                                _ => None,
+                            };
+                        }
+                        self.fold_candidate_static_call_string_with_env(inner, depth + 1, env)
+                    }
+                    (recv, "toString") => {
+                        self.fold_candidate_static_string_expr_with_env(recv, depth + 1, env)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_candidate_static_string_expr_with_env(
+        &self,
+        expr: &Expression<'_>,
+        depth: usize,
+        env: &HashMap<SymbolId, FoldedCandidateVal>,
+    ) -> Option<String> {
+        if depth > 8 {
             return None;
         }
         match unwrap_ts_and_parens(expr) {
             Expression::StringLiteral(s) => s.value.as_str().map(str::to_string),
             Expression::TemplateLiteral(tpl) => {
-                self.fold_candidate_static_template_string(tpl, depth + 1)
+                self.fold_candidate_static_template_string_with_env(tpl, depth + 1, env)
+            }
+            Expression::TaggedTemplateExpression(tt) => {
+                let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&tt.tag) else {
+                    return None;
+                };
+                let Expression::Identifier(id) = unwrap_ts_and_parens(&m.object) else {
+                    return None;
+                };
+                if id.name.as_str() != "String"
+                    || self.ref_symbol(id).is_some()
+                    || m.property.name.as_str() != "raw"
+                {
+                    return None;
+                }
+                let mut out = String::new();
+                for (idx, q) in tt.quasi.quasis.iter().enumerate() {
+                    out.push_str(q.value.raw.as_str());
+                    if let Some(e) = tt.quasi.expressions.get(idx) {
+                        out.push_str(&self.fold_candidate_static_string_expr_with_env(
+                            e,
+                            depth + 1,
+                            env,
+                        )?);
+                    }
+                }
+                Some(out)
             }
             Expression::BinaryExpression(b) => {
-                self.fold_candidate_static_binary_string(b, depth + 1)
+                self.fold_candidate_static_binary_string_with_env(b, depth + 1, env)
             }
             Expression::CallExpression(call) => {
-                self.fold_candidate_static_call_string(call, depth + 1)
+                self.fold_candidate_static_call_string_with_env(call, depth + 1, env)
             }
+            Expression::NewExpression(ne) => {
+                let Expression::Identifier(id) = unwrap_ts_and_parens(&ne.callee) else {
+                    return None;
+                };
+                if id.name.as_str() != "String" || self.ref_symbol(id).is_some() {
+                    return None;
+                }
+                let arg0 = ne.arguments.first()?.as_expression()?;
+                self.fold_candidate_static_string_expr_with_env(arg0, depth + 1, env)
+            }
+            Expression::StaticMemberExpression(m) if !m.optional => {
+                let prop = m.property.name.as_str();
+                match unwrap_ts_and_parens(&m.object) {
+                    Expression::RegExpLiteral(re) if prop == "source" => {
+                        Some(re.regex.pattern.text.to_string())
+                    }
+                    obj_expr => {
+                        let obj_lit = self.resolve_static_object_literal(obj_expr)?;
+                        for p in &obj_lit.properties {
+                            let ObjectPropertyKind::ObjectProperty(op) = p else {
+                                continue;
+                            };
+                            if !op.computed
+                                && static_property_key_name(&op.key, self.source).as_deref()
+                                    == Some(prop)
+                            {
+                                return self.fold_candidate_static_string_expr_with_env(
+                                    &op.value,
+                                    depth + 1,
+                                    env,
+                                );
+                            }
+                        }
+                        None
+                    }
+                }
+            }
+            Expression::ComputedMemberExpression(m) if !m.optional => {
+                if let Some(idx) =
+                    self.fold_candidate_static_int_expr_with_env(&m.expression, depth + 1, env)
+                {
+                    if idx < 0 {
+                        return None;
+                    }
+                    let u = idx as usize;
+                    if let Some(arr) =
+                        self.fold_candidate_static_string_array_with_env(&m.object, depth + 1, env)
+                    {
+                        return arr.get(u).cloned();
+                    }
+                    if let Some(s) =
+                        self.fold_candidate_static_string_expr_with_env(&m.object, depth + 1, env)
+                    {
+                        let units: Vec<u16> = s.encode_utf16().collect();
+                        return units.get(u).and_then(|&ch| String::from_utf16(&[ch]).ok());
+                    }
+                }
+                if let Some(key) =
+                    self.fold_candidate_static_string_expr_with_env(&m.expression, depth + 1, env)
+                    && let Some(obj_lit) = self.resolve_static_object_literal(&m.object)
+                {
+                    for p in &obj_lit.properties {
+                        let ObjectPropertyKind::ObjectProperty(op) = p else {
+                            continue;
+                        };
+                        if !op.computed
+                            && static_property_key_name(&op.key, self.source).as_deref()
+                                == Some(key.as_str())
+                        {
+                            return self.fold_candidate_static_string_expr_with_env(
+                                &op.value,
+                                depth + 1,
+                                env,
+                            );
+                        }
+                    }
+                }
+                None
+            }
+            Expression::Identifier(id) => {
+                let sym = self.ref_symbol(id)?;
+                if let Some(FoldedCandidateVal::Str(s)) = env.get(&sym) {
+                    return Some(s.clone());
+                }
+                if self.symbol_is_reassigned(sym) {
+                    return None;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl) else {
+                    return None;
+                };
+                if !matches!(&vd.id, BindingPattern::BindingIdentifier(bid) if bid.symbol_id.get() == Some(sym))
+                {
+                    return None;
+                }
+                self.fold_candidate_static_string_expr_with_env(vd.init.as_ref()?, depth + 1, env)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_static_object_literal<'b>(
+        &'b self,
+        expr: &'b Expression<'b>,
+    ) -> Option<&'b oxc_ast::ast::ObjectExpression<'b>> {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ObjectExpression(obj) => Some(obj),
             Expression::Identifier(id) => {
                 let sym = self.ref_symbol(id)?;
                 if self.symbol_is_reassigned(sym) {
@@ -9026,9 +10623,758 @@ impl<'a> PolicyCtx<'a> {
                 {
                     return None;
                 }
-                self.fold_candidate_static_string_expr(vd.init.as_ref()?, depth + 1)
+                match unwrap_ts_and_parens(vd.init.as_ref()?) {
+                    Expression::ObjectExpression(obj) => Some(obj),
+                    _ => None,
+                }
             }
             _ => None,
+        }
+    }
+
+    fn audit_candidate_static_key_synthesis(&mut self) {
+        let mut prog_opt = None;
+        for (_, node) in self.nodes.iter_enumerated() {
+            if let AstKind::Program(prog) = node.kind() {
+                prog_opt = Some(prog);
+                break;
+            }
+        }
+        let Some(prog) = prog_opt else {
+            return;
+        };
+        let mut vars: HashMap<SymbolId, FoldedCandidateVal> = HashMap::new();
+        self.walk_candidate_stmts_for_keys(&prog.body, &mut vars, 0);
+    }
+
+    fn walk_candidate_stmts_for_keys(
+        &mut self,
+        stmts: &'a [Statement<'a>],
+        vars: &mut HashMap<SymbolId, FoldedCandidateVal>,
+        depth: usize,
+    ) {
+        if self.rejected || depth > 24 {
+            return;
+        }
+        for stmt in stmts {
+            self.walk_candidate_stmt_for_keys(stmt, vars, depth);
+            if self.rejected {
+                return;
+            }
+        }
+    }
+
+    fn walk_candidate_stmt_for_keys(
+        &mut self,
+        stmt: &'a Statement<'a>,
+        vars: &mut HashMap<SymbolId, FoldedCandidateVal>,
+        depth: usize,
+    ) {
+        if self.rejected || depth > 24 {
+            return;
+        }
+        match stmt {
+            Statement::VariableDeclaration(decl) => {
+                for vd in &decl.declarations {
+                    if let Some(init) = vd.init.as_ref() {
+                        self.walk_candidate_expr_for_keys(init, vars, depth + 1);
+                        if self.rejected {
+                            return;
+                        }
+                        self.bind_candidate_pattern_val(&vd.id, init, vars);
+                        if self.rejected {
+                            return;
+                        }
+                    }
+                }
+            }
+            Statement::ExpressionStatement(es) => {
+                self.walk_candidate_expr_for_keys(&es.expression, vars, depth + 1);
+            }
+            Statement::BlockStatement(bs) => {
+                let mut inner = vars.clone();
+                self.walk_candidate_stmts_for_keys(&bs.body, &mut inner, depth + 1);
+            }
+            Statement::IfStatement(ifs) => {
+                self.walk_candidate_expr_for_keys(&ifs.test, vars, depth + 1);
+                let mut cons_vars = vars.clone();
+                self.walk_candidate_stmt_for_keys(&ifs.consequent, &mut cons_vars, depth + 1);
+                if let Some(alt) = ifs.alternate.as_ref() {
+                    let mut alt_vars = vars.clone();
+                    self.walk_candidate_stmt_for_keys(alt, &mut alt_vars, depth + 1);
+                }
+            }
+            Statement::ReturnStatement(ret) => {
+                if let Some(arg) = ret.argument.as_ref() {
+                    self.walk_candidate_expr_for_keys(arg, vars, depth + 1);
+                }
+            }
+            Statement::ThrowStatement(ts) => {
+                self.walk_candidate_expr_for_keys(&ts.argument, vars, depth + 1);
+            }
+            Statement::ForStatement(fs) => {
+                let mut inner = vars.clone();
+                if let Some(init) = fs.init.as_ref() {
+                    match init {
+                        oxc_ast::ast::ForStatementInit::VariableDeclaration(decl) => {
+                            for vd in &decl.declarations {
+                                if let Some(init_e) = vd.init.as_ref() {
+                                    self.walk_candidate_expr_for_keys(
+                                        init_e,
+                                        &mut inner,
+                                        depth + 1,
+                                    );
+                                    self.bind_candidate_pattern_val(&vd.id, init_e, &mut inner);
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(e) = init.as_expression() {
+                                self.walk_candidate_expr_for_keys(e, &mut inner, depth + 1);
+                            }
+                        }
+                    }
+                }
+                if let Some(test) = fs.test.as_ref() {
+                    self.walk_candidate_expr_for_keys(test, &mut inner, depth + 1);
+                }
+                if let Some(upd) = fs.update.as_ref() {
+                    self.walk_candidate_expr_for_keys(upd, &mut inner, depth + 1);
+                }
+                self.walk_candidate_stmt_for_keys(&fs.body, &mut inner, depth + 1);
+            }
+            Statement::ForInStatement(fi) => {
+                self.walk_candidate_expr_for_keys(&fi.right, vars, depth + 1);
+                let mut inner = vars.clone();
+                self.walk_candidate_stmt_for_keys(&fi.body, &mut inner, depth + 1);
+            }
+            Statement::ForOfStatement(fo) => {
+                self.walk_candidate_expr_for_keys(&fo.right, vars, depth + 1);
+                if self.rejected {
+                    return;
+                }
+                let loop_sym = match &fo.left {
+                    oxc_ast::ast::ForStatementLeft::VariableDeclaration(decl) => {
+                        decl.declarations.first().and_then(|vd| match &vd.id {
+                            BindingPattern::BindingIdentifier(bid) => bid.symbol_id.get(),
+                            _ => None,
+                        })
+                    }
+                    oxc_ast::ast::ForStatementLeft::AssignmentTargetIdentifier(id) => {
+                        self.ref_symbol(id)
+                    }
+                    _ => None,
+                };
+                let unrolled_items: Option<Vec<FoldedCandidateVal>> = if let Some(arr) =
+                    self.fold_candidate_static_string_array_with_env(&fo.right, 0, vars)
+                {
+                    (arr.len() <= 64)
+                        .then(|| arr.into_iter().map(FoldedCandidateVal::Str).collect())
+                } else if let Some(arr) =
+                    self.fold_candidate_static_number_array_with_env(&fo.right, 0, vars)
+                {
+                    (arr.len() <= 64)
+                        .then(|| arr.into_iter().map(FoldedCandidateVal::Num).collect())
+                } else if let Some(s) =
+                    self.fold_candidate_static_string_expr_with_env(&fo.right, 0, vars)
+                {
+                    let chars: Vec<FoldedCandidateVal> = s
+                        .chars()
+                        .map(|c| FoldedCandidateVal::Str(c.to_string()))
+                        .collect();
+                    (chars.len() <= 64).then_some(chars)
+                } else {
+                    None
+                };
+                if let (Some(sym), Some(items)) = (loop_sym, unrolled_items) {
+                    for item in items {
+                        vars.insert(sym, item);
+                        self.walk_candidate_stmt_for_keys(&fo.body, vars, depth + 1);
+                        if self.rejected {
+                            return;
+                        }
+                    }
+                    vars.remove(&sym);
+                } else {
+                    let mut inner = vars.clone();
+                    self.walk_candidate_stmt_for_keys(&fo.body, &mut inner, depth + 1);
+                }
+            }
+            Statement::WhileStatement(ws) => {
+                self.walk_candidate_expr_for_keys(&ws.test, vars, depth + 1);
+                let mut inner = vars.clone();
+                self.walk_candidate_stmt_for_keys(&ws.body, &mut inner, depth + 1);
+            }
+            Statement::DoWhileStatement(dw) => {
+                let mut inner = vars.clone();
+                self.walk_candidate_stmt_for_keys(&dw.body, &mut inner, depth + 1);
+                self.walk_candidate_expr_for_keys(&dw.test, &mut inner, depth + 1);
+            }
+            Statement::SwitchStatement(sw) => {
+                self.walk_candidate_expr_for_keys(&sw.discriminant, vars, depth + 1);
+                for c in &sw.cases {
+                    if let Some(t) = c.test.as_ref() {
+                        self.walk_candidate_expr_for_keys(t, vars, depth + 1);
+                    }
+                    let mut case_vars = vars.clone();
+                    self.walk_candidate_stmts_for_keys(&c.consequent, &mut case_vars, depth + 1);
+                }
+            }
+            Statement::TryStatement(ts) => {
+                let mut try_vars = vars.clone();
+                self.walk_candidate_stmts_for_keys(&ts.block.body, &mut try_vars, depth + 1);
+                if let Some(h) = ts.handler.as_ref() {
+                    let mut catch_vars = vars.clone();
+                    self.walk_candidate_stmts_for_keys(&h.body.body, &mut catch_vars, depth + 1);
+                }
+                if let Some(f) = ts.finalizer.as_ref() {
+                    let mut fin_vars = vars.clone();
+                    self.walk_candidate_stmts_for_keys(&f.body, &mut fin_vars, depth + 1);
+                }
+            }
+            Statement::LabeledStatement(ls) => {
+                self.walk_candidate_stmt_for_keys(&ls.body, vars, depth + 1);
+            }
+            Statement::FunctionDeclaration(func) => {
+                if let Some(body) = func.body.as_ref() {
+                    let mut fn_vars = vars.clone();
+                    self.walk_candidate_stmts_for_keys(&body.statements, &mut fn_vars, depth + 1);
+                }
+            }
+            Statement::ClassDeclaration(cls) => {
+                for el in &cls.body.body {
+                    match el {
+                        oxc_ast::ast::ClassElement::MethodDefinition(md) => {
+                            if let Some(body) = md.value.body.as_ref() {
+                                let mut m_vars = vars.clone();
+                                self.walk_candidate_stmts_for_keys(
+                                    &body.statements,
+                                    &mut m_vars,
+                                    depth + 1,
+                                );
+                            }
+                        }
+                        oxc_ast::ast::ClassElement::PropertyDefinition(pd) => {
+                            if let Some(val) = pd.value.as_ref() {
+                                self.walk_candidate_expr_for_keys(val, vars, depth + 1);
+                            }
+                        }
+                        oxc_ast::ast::ClassElement::StaticBlock(sb) => {
+                            let mut sb_vars = vars.clone();
+                            self.walk_candidate_stmts_for_keys(&sb.body, &mut sb_vars, depth + 1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Statement::ExportDeclaration(exp) => match &exp.declaration {
+                oxc_ast::ast::Declaration::VariableDeclaration(vd_decl) => {
+                    for vd in &vd_decl.declarations {
+                        if let Some(init) = vd.init.as_ref() {
+                            self.walk_candidate_expr_for_keys(init, vars, depth + 1);
+                            self.bind_candidate_pattern_val(&vd.id, init, vars);
+                        }
+                    }
+                }
+                oxc_ast::ast::Declaration::FunctionDeclaration(func) => {
+                    if let Some(body) = func.body.as_ref() {
+                        let mut fn_vars = vars.clone();
+                        self.walk_candidate_stmts_for_keys(
+                            &body.statements,
+                            &mut fn_vars,
+                            depth + 1,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Statement::ExportDefaultDeclaration(exp) => {
+                if let Some(e) = exp.declaration.as_expression() {
+                    self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_candidate_pattern_val(
+        &mut self,
+        pat: &BindingPattern<'_>,
+        init: &'a Expression<'a>,
+        vars: &mut HashMap<SymbolId, FoldedCandidateVal>,
+    ) {
+        let folded = self.fold_candidate_val_with_env(init, 0, vars);
+        if let Some(FoldedCandidateVal::Str(ref s)) = folded
+            && is_forbidden_candidate_string_key(s)
+        {
+            self.rejected = true;
+            return;
+        }
+        match pat {
+            BindingPattern::BindingIdentifier(bid) => {
+                if let Some(sym) = bid.symbol_id.get() {
+                    if let Some(v) = folded {
+                        vars.insert(sym, v);
+                    } else {
+                        vars.remove(&sym);
+                    }
+                }
+            }
+            BindingPattern::ArrayPattern(ap) => match folded {
+                Some(FoldedCandidateVal::StrArr(items)) => {
+                    for (idx, el) in ap.elements.iter().enumerate() {
+                        if let Some(BindingPattern::BindingIdentifier(bid)) = el
+                            && let Some(sym) = bid.symbol_id.get()
+                            && let Some(val) = items.get(idx)
+                        {
+                            if is_forbidden_candidate_string_key(val) {
+                                self.rejected = true;
+                                return;
+                            }
+                            vars.insert(sym, FoldedCandidateVal::Str(val.clone()));
+                        }
+                    }
+                }
+                Some(FoldedCandidateVal::NumArr(items)) => {
+                    for (idx, el) in ap.elements.iter().enumerate() {
+                        if let Some(BindingPattern::BindingIdentifier(bid)) = el
+                            && let Some(sym) = bid.symbol_id.get()
+                            && let Some(&val) = items.get(idx)
+                        {
+                            vars.insert(sym, FoldedCandidateVal::Num(val));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            BindingPattern::ObjectPattern(op) => {
+                if let Some(obj_lit) = self.resolve_static_object_literal(init) {
+                    for prop in &op.properties {
+                        if prop.computed {
+                            continue;
+                        }
+                        let Some(key) = static_property_key_name(&prop.key, self.source) else {
+                            continue;
+                        };
+                        let BindingPattern::BindingIdentifier(bid) = &prop.value else {
+                            continue;
+                        };
+                        let Some(sym) = bid.symbol_id.get() else {
+                            continue;
+                        };
+                        for p in &obj_lit.properties {
+                            let ObjectPropertyKind::ObjectProperty(obj_p) = p else {
+                                continue;
+                            };
+                            if !obj_p.computed
+                                && static_property_key_name(&obj_p.key, self.source).as_deref()
+                                    == Some(key.as_str())
+                                && let Some(v) =
+                                    self.fold_candidate_val_with_env(&obj_p.value, 0, vars)
+                            {
+                                if let FoldedCandidateVal::Str(ref s) = v
+                                    && is_forbidden_candidate_string_key(s)
+                                {
+                                    self.rejected = true;
+                                    return;
+                                }
+                                vars.insert(sym, v);
+                            }
+                        }
+                    }
+                }
+            }
+            BindingPattern::AssignmentPattern(ap) => {
+                self.bind_candidate_pattern_val(&ap.left, init, vars);
+            }
+        }
+    }
+
+    fn walk_candidate_expr_for_keys(
+        &mut self,
+        expr: &'a Expression<'a>,
+        vars: &mut HashMap<SymbolId, FoldedCandidateVal>,
+        depth: usize,
+    ) {
+        if self.rejected || depth > 24 {
+            return;
+        }
+        if self
+            .fold_candidate_static_string_expr_with_env(expr, 0, vars)
+            .as_deref()
+            .is_some_and(is_forbidden_candidate_string_key)
+        {
+            self.rejected = true;
+            return;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::AssignmentExpression(a) => {
+                self.walk_candidate_expr_for_keys(&a.right, vars, depth + 1);
+                if self.rejected {
+                    return;
+                }
+                if let AssignmentTarget::AssignmentTargetIdentifier(id) = &a.left
+                    && let Some(sym) = self.ref_symbol(id)
+                {
+                    match a.operator {
+                        AssignmentOperator::Assign => {
+                            if let Some(v) = self.fold_candidate_val_with_env(&a.right, 0, vars) {
+                                if let FoldedCandidateVal::Str(ref s) = v
+                                    && is_forbidden_candidate_string_key(s)
+                                {
+                                    self.rejected = true;
+                                    return;
+                                }
+                                vars.insert(sym, v);
+                            } else {
+                                vars.remove(&sym);
+                            }
+                        }
+                        AssignmentOperator::Addition => {
+                            if let Some(FoldedCandidateVal::Str(prev)) = vars.get(&sym).cloned()
+                                && let Some(rhs) = self
+                                    .fold_candidate_static_string_expr_with_env(&a.right, 0, vars)
+                            {
+                                let next = format!("{prev}{rhs}");
+                                if is_forbidden_candidate_string_key(&next) {
+                                    self.rejected = true;
+                                    return;
+                                }
+                                vars.insert(sym, FoldedCandidateVal::Str(next));
+                            } else if let Some(FoldedCandidateVal::Num(prev)) =
+                                vars.get(&sym).cloned()
+                                && let Some(rhs) = self
+                                    .fold_candidate_static_number_expr_with_env(&a.right, 0, vars)
+                            {
+                                vars.insert(sym, FoldedCandidateVal::Num(prev + rhs));
+                            } else {
+                                vars.remove(&sym);
+                            }
+                        }
+                        _ => {
+                            vars.remove(&sym);
+                        }
+                    }
+                }
+            }
+            Expression::CallExpression(call) => {
+                self.walk_candidate_expr_for_keys(&call.callee, vars, depth + 1);
+                for arg in &call.arguments {
+                    match arg {
+                        Argument::SpreadElement(sp) => {
+                            self.walk_candidate_expr_for_keys(&sp.argument, vars, depth + 1);
+                        }
+                        _ => {
+                            if let Some(e) = arg.as_expression() {
+                                self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                            }
+                        }
+                    }
+                    if self.rejected {
+                        return;
+                    }
+                }
+                if let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee)
+                    && let Expression::Identifier(id) = unwrap_ts_and_parens(&m.object)
+                    && let Some(sym) = self.ref_symbol(id)
+                {
+                    match m.property.name.as_str() {
+                        "push" | "unshift" => {
+                            let is_unshift = m.property.name.as_str() == "unshift";
+                            if let Some(FoldedCandidateVal::StrArr(mut arr)) =
+                                vars.get(&sym).cloned()
+                            {
+                                let mut additions = Vec::new();
+                                let mut ok = true;
+                                for arg in &call.arguments {
+                                    if let Some(e) = arg.as_expression()
+                                        && let Some(s) = self
+                                            .fold_candidate_static_string_expr_with_env(e, 0, vars)
+                                    {
+                                        additions.push(s);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok && arr.len() + additions.len() <= 256 {
+                                    if is_unshift {
+                                        additions.extend(arr);
+                                        arr = additions;
+                                    } else {
+                                        arr.extend(additions);
+                                    }
+                                    vars.insert(sym, FoldedCandidateVal::StrArr(arr));
+                                } else {
+                                    vars.remove(&sym);
+                                }
+                            } else if let Some(FoldedCandidateVal::NumArr(mut arr)) =
+                                vars.get(&sym).cloned()
+                            {
+                                let mut additions = Vec::new();
+                                let mut ok = true;
+                                for arg in &call.arguments {
+                                    if let Some(e) = arg.as_expression()
+                                        && let Some(n) = self
+                                            .fold_candidate_static_number_expr_with_env(e, 0, vars)
+                                    {
+                                        additions.push(n);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok && arr.len() + additions.len() <= 256 {
+                                    if is_unshift {
+                                        additions.extend(arr);
+                                        arr = additions;
+                                    } else {
+                                        arr.extend(additions);
+                                    }
+                                    vars.insert(sym, FoldedCandidateVal::NumArr(arr));
+                                } else {
+                                    vars.remove(&sym);
+                                }
+                            }
+                        }
+                        "reverse" => {
+                            if let Some(val) = vars.get_mut(&sym) {
+                                match val {
+                                    FoldedCandidateVal::StrArr(arr) => arr.reverse(),
+                                    FoldedCandidateVal::NumArr(arr) => arr.reverse(),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "shift" => {
+                            if let Some(val) = vars.get_mut(&sym) {
+                                match val {
+                                    FoldedCandidateVal::StrArr(arr) if !arr.is_empty() => {
+                                        arr.remove(0);
+                                    }
+                                    FoldedCandidateVal::NumArr(arr) if !arr.is_empty() => {
+                                        arr.remove(0);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        "pop" => {
+                            if let Some(val) = vars.get_mut(&sym) {
+                                match val {
+                                    FoldedCandidateVal::StrArr(arr) => {
+                                        arr.pop();
+                                    }
+                                    FoldedCandidateVal::NumArr(arr) => {
+                                        arr.pop();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Unroll static `arr.forEach((item) => { ... })` updates on outer vars.
+                if let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee)
+                    && m.property.name.as_str() == "forEach"
+                    && let Some(cb) = call.arguments.first().and_then(|a| a.as_expression())
+                {
+                    let items: Option<Vec<FoldedCandidateVal>> = if let Some(arr) =
+                        self.fold_candidate_static_string_array_with_env(&m.object, 0, vars)
+                    {
+                        (arr.len() <= 64)
+                            .then(|| arr.into_iter().map(FoldedCandidateVal::Str).collect())
+                    } else if let Some(arr) =
+                        self.fold_candidate_static_number_array_with_env(&m.object, 0, vars)
+                    {
+                        (arr.len() <= 64)
+                            .then(|| arr.into_iter().map(FoldedCandidateVal::Num).collect())
+                    } else {
+                        None
+                    };
+                    if let Some(items) = items {
+                        match unwrap_ts_and_parens(cb) {
+                            Expression::ArrowFunctionExpression(af)
+                                if af.params.rest.is_none()
+                                    && !af.params.items.is_empty()
+                                    && af.params.items.len() <= 2 =>
+                            {
+                                let p0 = match &af.params.items[0].pattern {
+                                    BindingPattern::BindingIdentifier(b) => b.symbol_id.get(),
+                                    _ => None,
+                                };
+                                let p1 = af.params.items.get(1).and_then(|p| match &p.pattern {
+                                    BindingPattern::BindingIdentifier(b) => b.symbol_id.get(),
+                                    _ => None,
+                                });
+                                if let Some(sym0) = p0 {
+                                    for (idx, item) in items.into_iter().enumerate() {
+                                        vars.insert(sym0, item);
+                                        if let Some(sym1) = p1 {
+                                            vars.insert(sym1, FoldedCandidateVal::Num(idx as f64));
+                                        }
+                                        if let Some(body_expr) = af.body.as_expression() {
+                                            self.walk_candidate_expr_for_keys(
+                                                body_expr,
+                                                vars,
+                                                depth + 1,
+                                            );
+                                        } else if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(
+                                            body,
+                                        ) = &af.body
+                                        {
+                                            self.walk_candidate_stmts_for_keys(
+                                                &body.statements,
+                                                vars,
+                                                depth + 1,
+                                            );
+                                        }
+                                        if self.rejected {
+                                            return;
+                                        }
+                                    }
+                                    vars.remove(&sym0);
+                                    if let Some(sym1) = p1 {
+                                        vars.remove(&sym1);
+                                    }
+                                }
+                            }
+                            Expression::FunctionExpression(func)
+                                if func.params.rest.is_none()
+                                    && !func.params.items.is_empty()
+                                    && func.params.items.len() <= 2 =>
+                            {
+                                let p0 = match &func.params.items[0].pattern {
+                                    BindingPattern::BindingIdentifier(b) => b.symbol_id.get(),
+                                    _ => None,
+                                };
+                                let p1 = func.params.items.get(1).and_then(|p| match &p.pattern {
+                                    BindingPattern::BindingIdentifier(b) => b.symbol_id.get(),
+                                    _ => None,
+                                });
+                                if let (Some(sym0), Some(body)) = (p0, func.body.as_ref()) {
+                                    for (idx, item) in items.into_iter().enumerate() {
+                                        vars.insert(sym0, item);
+                                        if let Some(sym1) = p1 {
+                                            vars.insert(sym1, FoldedCandidateVal::Num(idx as f64));
+                                        }
+                                        self.walk_candidate_stmts_for_keys(
+                                            &body.statements,
+                                            vars,
+                                            depth + 1,
+                                        );
+                                        if self.rejected {
+                                            return;
+                                        }
+                                    }
+                                    vars.remove(&sym0);
+                                    if let Some(sym1) = p1 {
+                                        vars.remove(&sym1);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Expression::NewExpression(ne) => {
+                self.walk_candidate_expr_for_keys(&ne.callee, vars, depth + 1);
+                for arg in &ne.arguments {
+                    if let Some(e) = arg.as_expression() {
+                        self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                    }
+                }
+            }
+            Expression::SequenceExpression(seq) => {
+                for e in &seq.expressions {
+                    self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                }
+            }
+            Expression::BinaryExpression(b) => {
+                self.walk_candidate_expr_for_keys(&b.left, vars, depth + 1);
+                self.walk_candidate_expr_for_keys(&b.right, vars, depth + 1);
+            }
+            Expression::LogicalExpression(l) => {
+                self.walk_candidate_expr_for_keys(&l.left, vars, depth + 1);
+                self.walk_candidate_expr_for_keys(&l.right, vars, depth + 1);
+            }
+            Expression::ConditionalExpression(c) => {
+                self.walk_candidate_expr_for_keys(&c.test, vars, depth + 1);
+                self.walk_candidate_expr_for_keys(&c.consequent, vars, depth + 1);
+                self.walk_candidate_expr_for_keys(&c.alternate, vars, depth + 1);
+            }
+            Expression::UnaryExpression(u) => {
+                self.walk_candidate_expr_for_keys(&u.argument, vars, depth + 1);
+            }
+            Expression::AwaitExpression(a) => {
+                self.walk_candidate_expr_for_keys(&a.argument, vars, depth + 1);
+            }
+            Expression::TemplateLiteral(tpl) => {
+                for e in &tpl.expressions {
+                    self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                }
+            }
+            Expression::TaggedTemplateExpression(tt) => {
+                self.walk_candidate_expr_for_keys(&tt.tag, vars, depth + 1);
+                for e in &tt.quasi.expressions {
+                    self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                self.walk_candidate_expr_for_keys(&m.object, vars, depth + 1);
+            }
+            Expression::ComputedMemberExpression(m) => {
+                self.walk_candidate_expr_for_keys(&m.object, vars, depth + 1);
+                self.walk_candidate_expr_for_keys(&m.expression, vars, depth + 1);
+            }
+            Expression::ArrayExpression(arr) => {
+                for el in &arr.elements {
+                    match el {
+                        oxc_ast::ast::ArrayExpressionElement::SpreadElement(sp) => {
+                            self.walk_candidate_expr_for_keys(&sp.argument, vars, depth + 1);
+                        }
+                        _ => {
+                            if let Some(e) = el.as_expression() {
+                                self.walk_candidate_expr_for_keys(e, vars, depth + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Expression::ObjectExpression(obj) => {
+                for prop in &obj.properties {
+                    match prop {
+                        ObjectPropertyKind::ObjectProperty(op) => {
+                            if op.computed
+                                && let Some(ke) = op.key.as_expression()
+                            {
+                                self.walk_candidate_expr_for_keys(ke, vars, depth + 1);
+                            }
+                            self.walk_candidate_expr_for_keys(&op.value, vars, depth + 1);
+                        }
+                        ObjectPropertyKind::SpreadProperty(sp) => {
+                            self.walk_candidate_expr_for_keys(&sp.argument, vars, depth + 1);
+                        }
+                    }
+                }
+            }
+            Expression::ArrowFunctionExpression(af) => {
+                let mut fn_vars = vars.clone();
+                if let Some(body_expr) = af.body.as_expression() {
+                    self.walk_candidate_expr_for_keys(body_expr, &mut fn_vars, depth + 1);
+                } else if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &af.body {
+                    self.walk_candidate_stmts_for_keys(&body.statements, &mut fn_vars, depth + 1);
+                }
+            }
+            Expression::FunctionExpression(func) => {
+                if let Some(body) = func.body.as_ref() {
+                    let mut fn_vars = vars.clone();
+                    self.walk_candidate_stmts_for_keys(&body.statements, &mut fn_vars, depth + 1);
+                }
+            }
+            _ => {}
         }
     }
 
