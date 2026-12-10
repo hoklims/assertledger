@@ -446,7 +446,7 @@ fn walk_files_gitignore_aware_with_tracked(
         .parents(false)
         .require_git(true)
         .follow_links(false)
-        .same_file_system(true)
+        .same_file_system(false)
         .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
     if !root_al_ignore_symlink {
         builder.add_custom_ignore_filename(".assertledgerignore");

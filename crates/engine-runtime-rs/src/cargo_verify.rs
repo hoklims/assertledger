@@ -5062,6 +5062,10 @@ fn resolve_manifest_test_target(
 struct DiscoveredBaselineTests {
     targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>>,
     pairs: HashSet<(Option<String>, CargoTargetKind, String)>,
+    /// All statically discovered non-candidate tests `(pkg, target, qname)`, regardless of
+    /// whether `base_tests` is empty or matched, so Pass 1 `--skip` can never suppress any
+    /// non-candidate baseline test in the same invocation.
+    all_pairs: HashSet<(Option<String>, CargoTargetKind, String)>,
     matched_filters: HashSet<String>,
     /// Packages that could harbor macro-generated / attribute-generated / external-path tests
     /// not expanded by static `extract_rust_qualified_tests`, and therefore MUST be included
@@ -5092,6 +5096,7 @@ fn discover_baseline_targets_and_tests(
         .unwrap_or_default();
     let mut targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> = BTreeMap::new();
     let mut base_pairs: HashSet<(Option<String>, CargoTargetKind, String)> = HashSet::new();
+    let mut all_pairs: HashSet<(Option<String>, CargoTargetKind, String)> = HashSet::new();
     let mut matched_filters: HashSet<String> = HashSet::new();
     let mut unscoped_pkgs: BTreeSet<String> = workspace_meta
         .map(|m| {
@@ -5318,7 +5323,7 @@ fn discover_baseline_targets_and_tests(
                         resolve_src_module_target_kind(workspace, &rel_norm, &file_prefix);
                 }
                 let extracted_tests = extract_rust_qualified_tests(&file_prefix, &content);
-                let token_qualified: Vec<String> = scan
+                let mut token_qualified: Vec<String> = scan
                     .token_tests
                     .iter()
                     .map(|t| {
@@ -5329,6 +5334,8 @@ fn discover_baseline_targets_and_tests(
                         }
                     })
                     .collect();
+                token_qualified.sort();
+                token_qualified.dedup();
                 // If token-level `#[test]` attributes or inline `mod` scopes (e.g. multiline
                 // `#[\ntest\n]`, commented `#[/* c */ test]`, or multiline `mod\ninner {`) were
                 // not all faithfully extracted by `extract_rust_qualified_tests`, mark the owning
@@ -5339,6 +5346,10 @@ fn discover_baseline_targets_and_tests(
                     mark_unscoped(&mut pkg_opt_cached);
                 }
                 for qname in extracted_tests {
+                    let pkg_opt = pkg_opt_cached.get_or_insert_with(|| {
+                        resolve_workspace_package_name(workspace, &rel_norm, workspace_members)
+                    });
+                    all_pairs.insert((pkg_opt.clone(), target_kind.clone(), qname.clone()));
                     let mut matched_any = false;
                     for f in base_tests {
                         if qname.contains(f.as_str()) {
@@ -5347,9 +5358,6 @@ fn discover_baseline_targets_and_tests(
                         }
                     }
                     if matched_any {
-                        let pkg_opt = pkg_opt_cached.get_or_insert_with(|| {
-                            resolve_workspace_package_name(workspace, &rel_norm, workspace_members)
-                        });
                         let targets = targets_by_pkg.entry(pkg_opt.clone()).or_default();
                         if !targets.contains(&target_kind) {
                             targets.push(target_kind.clone());
@@ -5369,6 +5377,7 @@ fn discover_baseline_targets_and_tests(
     DiscoveredBaselineTests {
         targets_by_pkg,
         pairs: base_pairs,
+        all_pairs,
         matched_filters,
         unscoped_pkgs,
         has_unscoped_generated_tests,
@@ -5461,7 +5470,7 @@ pub async fn execute_cargo_test_observation(
     let mut target_groups: BTreeMap<(Option<String>, CargoTargetKind), CandidateTargetGroup> =
         BTreeMap::new();
     let mut cand_sources: Vec<(String, String)> = Vec::new();
-    let mut cand_skip_names: Vec<String> = Vec::new();
+    let mut cand_skip_entries: Vec<(Option<String>, CargoTargetKind, String)> = Vec::new();
     let mut cand_rel_set: HashSet<String> = HashSet::new();
     if has_candidate {
         for f in cand_files {
@@ -5598,17 +5607,78 @@ pub async fn execute_cargo_test_observation(
                     if !group.exact_names.contains(&qname) {
                         group.exact_names.push(qname.clone());
                     }
-                    // Skip candidate tests in Pass 1 whenever `--skip <qname>` cannot suppress any base filter.
-                    if !cfg.base_tests.iter().any(|b| b.contains(&qname))
-                        && !cand_skip_names.contains(&qname)
-                    {
-                        cand_skip_names.push(qname);
+                    // Record candidate skip scoped to its owning `(pkg, target)` whenever Pass 1's
+                    // filters could match `qname` and `--skip <qname>` cannot suppress a base filter.
+                    let matches_base_filter = cfg.base_tests.is_empty()
+                        || cfg.base_tests.iter().any(|b| qname.contains(b.as_str()));
+                    if matches_base_filter && !cfg.base_tests.iter().any(|b| b.contains(&qname)) {
+                        let entry = (cand_pkg_for_base_check.clone(), target_kind.clone(), qname);
+                        if !cand_skip_entries.contains(&entry) {
+                            cand_skip_entries.push(entry);
+                        }
                     }
                 }
             }
         }
-        cand_skip_names.sort();
     }
+
+    let pkg_overlaps_invocation = |pkg: &Option<String>, effective_pkgs: &[&str]| -> bool {
+        if effective_pkgs.is_empty() {
+            return true;
+        }
+        match pkg.as_deref() {
+            Some(p) => effective_pkgs.contains(&p),
+            None => true,
+        }
+    };
+    let target_overlaps_invocation =
+        |target: &CargoTargetKind, targets: &[CargoTargetKind]| -> bool {
+            if targets.is_empty() {
+                return true;
+            }
+            targets.iter().any(|bt| match (target, bt) {
+                (CargoTargetKind::Bin(_), CargoTargetKind::Bins)
+                | (CargoTargetKind::Bins, CargoTargetKind::Bin(_)) => true,
+                _ => target == bt,
+            })
+        };
+    let skip_owner_pkgs: HashSet<&str> = cand_skip_entries
+        .iter()
+        .filter_map(|(pkg, _, _)| pkg.as_deref())
+        .collect();
+    let has_unresolved_skip_owner = cand_skip_entries.iter().any(|(pkg, _, _)| pkg.is_none());
+    let build_default_member_fallback_invocations =
+        || -> Vec<(Vec<String>, Vec<CargoTargetKind>)> {
+            if auto_scope_pkg
+                && !skip_owner_pkgs.is_empty()
+                && !has_unresolved_skip_owner
+                && let Some(meta) = workspace_meta.as_ref()
+                && meta.default_members.len() > 1
+            {
+                let mut non_skip_pkgs: Vec<String> = Vec::new();
+                let mut per_skip_pkg: Vec<(Vec<String>, Vec<CargoTargetKind>)> = Vec::new();
+                let mut default_names: Vec<String> =
+                    meta.default_members.values().cloned().collect();
+                default_names.sort();
+                default_names.dedup();
+                for p in default_names {
+                    if skip_owner_pkgs.contains(p.as_str()) {
+                        per_skip_pkg.push((vec![p], Vec::new()));
+                    } else {
+                        non_skip_pkgs.push(p);
+                    }
+                }
+                let mut split = Vec::new();
+                if !non_skip_pkgs.is_empty() {
+                    split.push((non_skip_pkgs, Vec::new()));
+                }
+                split.extend(per_skip_pkg);
+                if !split.is_empty() {
+                    return split;
+                }
+            }
+            vec![(Vec::new(), Vec::new())]
+        };
 
     // ---- Pass 1: Execute base/control tests ONLY (scoped to baseline package(s) & targets) ----
     let base_invocations: Vec<(Vec<String>, Vec<CargoTargetKind>)> =
@@ -5642,7 +5712,11 @@ pub async fn execute_cargo_test_observation(
             for (pkg, targets) in &scoped_base_targets_by_pkg {
                 if targets.is_empty() {
                     if let Some(p) = pkg {
-                        batched_unscoped_pkgs.push(p.clone());
+                        if skip_owner_pkgs.contains(p.as_str()) {
+                            invocations.push((vec![p.clone()], Vec::new()));
+                        } else {
+                            batched_unscoped_pkgs.push(p.clone());
+                        }
                     } else {
                         has_global_unscoped = true;
                     }
@@ -5658,19 +5732,19 @@ pub async fn execute_cargo_test_observation(
                     && total_members > 0
                     && batched_unscoped_pkgs.len() >= total_members)
             {
-                vec![(Vec::new(), Vec::new())]
+                build_default_member_fallback_invocations()
             } else {
                 if !batched_unscoped_pkgs.is_empty() {
                     invocations.push((batched_unscoped_pkgs, Vec::new()));
                 }
                 if invocations.is_empty() {
-                    vec![(Vec::new(), Vec::new())]
+                    build_default_member_fallback_invocations()
                 } else {
                     invocations
                 }
             }
         } else {
-            vec![(Vec::new(), Vec::new())]
+            build_default_member_fallback_invocations()
         };
 
     let mut total_duration_ms = 0u64;
@@ -5678,6 +5752,7 @@ pub async fn execute_cargo_test_observation(
     let mut combined_stderr: Vec<u8> = Vec::new();
     let mut base_executed = 0u64;
     let mut base_summary_count = 0u64;
+    let mut any_skip_emitted = false;
     let mut non_candidate_failure_count = 0u64;
     let mut final_exit_code: Option<i32> = Some(0);
 
@@ -5708,7 +5783,34 @@ pub async fn execute_cargo_test_observation(
         }
         base_args.push("--".to_string());
         base_args.push("--test-threads=1".to_string());
-        for skip_name in &cand_skip_names {
+        let effective_base_pkgs: Vec<&str> = if !base_pkgs.is_empty() {
+            base_pkgs.iter().map(String::as_str).collect()
+        } else if let Some(explicit_pkg) = cfg.package {
+            vec![explicit_pkg]
+        } else {
+            Vec::new()
+        };
+        let mut invocation_skips: Vec<String> = Vec::new();
+        for (cand_pkg, cand_target, qname) in &cand_skip_entries {
+            if !pkg_overlaps_invocation(cand_pkg, &effective_base_pkgs)
+                || !target_overlaps_invocation(cand_target, &base_targets)
+            {
+                continue;
+            }
+            let collides_with_base = discovered_base.all_pairs.iter().any(|(bp, bt, bq)| {
+                pkg_overlaps_invocation(bp, &effective_base_pkgs)
+                    && target_overlaps_invocation(bt, &base_targets)
+                    && bq.contains(qname.as_str())
+            });
+            if !collides_with_base && !invocation_skips.contains(qname) {
+                invocation_skips.push(qname.clone());
+            }
+        }
+        invocation_skips.sort();
+        if !invocation_skips.is_empty() {
+            any_skip_emitted = true;
+        }
+        for skip_name in &invocation_skips {
             base_args.push("--skip".to_string());
             base_args.push(skip_name.clone());
         }
@@ -5863,6 +5965,22 @@ pub async fn execute_cargo_test_observation(
             diagnostic: Some(format!(
                 "cargo-test base run produced invalid/truncated libtest output (exitCode={final_exit_code:?})"
             )),
+        });
+    }
+    if any_skip_emitted && !cfg.base_tests.is_empty() && base_executed == 0 {
+        return Ok(CargoVerifyOutcome {
+            outcome: "INFRA_ERROR".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: final_exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: Some(
+                "cargo-test base run executed 0 tests after applying candidate --skip filters"
+                    .to_string(),
+            ),
         });
     }
 

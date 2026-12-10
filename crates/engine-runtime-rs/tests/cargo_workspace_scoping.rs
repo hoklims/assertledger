@@ -1409,3 +1409,186 @@ async fn enclosing_member_module_beneath_nested_manifest_is_never_skipped() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn non_alphabetical_tests_preserve_workspace_scoping() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-nonalph-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/active/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/unrelated/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/active\", \"crates/unrelated\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/active/Cargo.toml"),
+        "[package]\nname = \"active\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/active/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    // Unrelated crate declares ordinary tests in reverse alphabetical order (`zebra` before
+    // `alpha`) plus a non-macro type error so any false unscoped fallback would fail compilation.
+    std::fs::write(
+        dir.join("crates/unrelated/Cargo.toml"),
+        "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/unrelated/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n#[test]\nfn zebra() {}\n#[test]\nfn alpha() {}\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("non-alphabetical scoping observation");
+
+    assert_eq!(
+        obs.outcome, "PASS",
+        "ordinary non-alphabetical tests in unrelated crate must not mark it unscoped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cross_package_candidate_same_name_does_not_skip_other_package_baseline() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-cross-skip-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_a/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_b/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_a\", \"crates/pkg_b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_a/Cargo.toml"),
+        "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Simulate a baseline in pkg_a that was broken by the candidate overlay.
+    std::fs::write(
+        dir.join("crates/pkg_a/src/lib.rs"),
+        "mod tests {\n    #[test]\n    fn base_smoke() {\n        assert_eq!(1, 2);\n    }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_b/Cargo.toml"),
+        "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Candidate in pkg_b reuses the exact same `(Lib, tests::base_smoke)` name.
+    let cand_content =
+        "mod tests {\n    #[test]\n    fn base_smoke() {\n        assert_eq!(2, 3);\n    }\n}\n";
+    std::fs::write(dir.join("crates/pkg_b/src/lib.rs"), cand_content).unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+    let cand_files = vec![serde_json::json!({
+        "path": "crates/pkg_b/src/lib.rs",
+        "content": cand_content,
+    })];
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("cross-package skip scoping observation");
+
+    assert!(
+        !obs.attributed,
+        "candidate --skip from pkg_b must never suppress pkg_a's failing baseline tests::base_smoke; outcome={} diag={:?}",
+        obs.outcome, obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
