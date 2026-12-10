@@ -5159,14 +5159,35 @@ fn discover_baseline_targets_and_tests(
             }
             let ft = meta.file_type();
             if ft.is_dir() {
-                // If we know the authoritative Cargo workspace members, skip any nested crate
-                // directory (one with its own `Cargo.toml`): nested workspace members are already
-                // seeded directly in `stack`, and non-member crates must not pollute discovery.
-                if workspace_members.is_some() {
+                // If we know the authoritative Cargo workspace members, skip descending into any
+                // nested crate directory (one with its own `Cargo.toml`): nested workspace members
+                // are already seeded directly in `stack`, and non-member crates must not pollute
+                // discovery. However, a directory with `Cargo.toml` inside an enclosing member's
+                // `src/` or `tests/` subtree (or containing `mod.rs`) can still be compiled as an
+                // ordinary Rust module by the enclosing member, so mark the enclosing member
+                // unscoped before skipping.
+                if let Some(members) = workspace_members {
                     let sub_manifest = path.join("Cargo.toml");
                     if std::fs::symlink_metadata(&sub_manifest)
                         .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
                     {
+                        if let Ok(parent_rel) = dir.strip_prefix(workspace) {
+                            let parent_norm = parent_rel.to_string_lossy().replace('\\', "/");
+                            let inside_src_or_tests = parent_norm
+                                .split('/')
+                                .any(|seg| matches!(seg, "src" | "tests"));
+                            let has_mod_rs = std::fs::symlink_metadata(path.join("mod.rs"))
+                                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+                            if (inside_src_or_tests || has_mod_rs)
+                                && let Some(enclosing_pkg) = resolve_workspace_package_name(
+                                    workspace,
+                                    &format!("{parent_norm}/__probe"),
+                                    Some(members),
+                                )
+                            {
+                                unscoped_pkgs.insert(enclosing_pkg);
+                            }
+                        }
                         continue;
                     }
                 }
