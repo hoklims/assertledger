@@ -850,3 +850,158 @@ async fn universal_mcp_connectors_support_mcp_json_cursor_and_vscode_lifecycle()
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+#[tokio::test]
+async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_deterministically() {
+    let repo = temp_dir("gitignore-audit");
+    std::fs::create_dir_all(repo.join("src/sub")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+    std::fs::create_dir_all(repo.join("gen/out")).unwrap();
+
+    std::fs::write(repo.join(".gitignore"), ".semctx/\n*.log\n!keep.log\n").unwrap();
+    std::fs::write(repo.join("src/sub/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::write(repo.join(".git/info/exclude"), "local.secret\n").unwrap();
+    std::fs::write(repo.join(".assertledgerignore"), "scratch.dat\n").unwrap();
+    std::fs::write(
+        repo.join("src/math.js"),
+        "export function add(a, b) { return a + b; }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/sub/helper.js"), "export const ONE = 1;\n").unwrap();
+    std::fs::write(
+        repo.join("tests/math.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/math.js';\ntest('add', () => assert.equal(add(1, 2), 3));\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("keep.log"), "kept\n").unwrap();
+    std::fs::write(repo.join("gen/out/generated.js"), "export const G = 0;\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let base_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: Some(vec!["gen/out".to_string()]),
+        },
+    )
+    .await
+    .expect("baseline audit");
+    let base_analyze = analyze_repository(&repo_str, Some(&["gen/out".to_string()]))
+        .await
+        .expect("baseline analyze");
+
+    assert_eq!(
+        base_audit["repositoryDigest"],
+        base_analyze["repositoryDigest"]
+    );
+    assert_eq!(base_audit["fileCount"], base_analyze["fileCount"]);
+    let base_paths: Vec<&str> = base_analyze["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        base_paths.contains(&"keep.log"),
+        "negated !keep.log must be included"
+    );
+    assert!(
+        !base_paths.contains(&"gen/out/generated.js"),
+        "explicit nested exclude gen/out must be excluded"
+    );
+
+    // Populate Git-ignored, .git/info/exclude, nested .gitignore, and .assertledgerignore files
+    // (including the exact issue #75 case `.semctx/semctx.db`).
+    std::fs::create_dir_all(repo.join(".semctx")).unwrap();
+    std::fs::write(repo.join(".semctx/semctx.db"), vec![0u8; 4096]).unwrap();
+    std::fs::write(repo.join("debug.log"), "ignored log\n").unwrap();
+    std::fs::write(repo.join("src/sub/cache.tmp"), "nested ignored\n").unwrap();
+    std::fs::write(repo.join("local.secret"), "git info excluded\n").unwrap();
+    std::fs::write(repo.join("scratch.dat"), "assertledgerignore excluded\n").unwrap();
+
+    let after_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: Some(vec!["gen/out".to_string()]),
+        },
+    )
+    .await
+    .expect("audit with ignored files");
+    let after_analyze = analyze_repository(&repo_str, Some(&["gen/out".to_string()]))
+        .await
+        .expect("analyze with ignored files");
+
+    assert_eq!(
+        after_audit["repositoryDigest"], base_audit["repositoryDigest"],
+        "Git-ignored files must not change audit repositoryDigest"
+    );
+    assert_eq!(
+        after_audit["fileCount"], base_audit["fileCount"],
+        "Git-ignored files must not change audit fileCount"
+    );
+    assert_eq!(
+        after_audit["repositoryBytes"], base_audit["repositoryBytes"],
+        "Git-ignored files must not change audit repositoryBytes"
+    );
+    assert_eq!(
+        after_analyze["repositoryDigest"], base_analyze["repositoryDigest"],
+        "Git-ignored files must not change analyze repositoryDigest"
+    );
+    assert_eq!(after_analyze["files"], base_analyze["files"]);
+
+    // Verify symlinks inside an ignored directory do NOT abort audit, while a non-ignored
+    // symlink still fails closed with `UNSUPPORTED_REPOSITORY_SYMLINK`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            repo.join("src/math.js"),
+            repo.join(".semctx/ignored-link.js"),
+        )
+        .unwrap();
+        let with_ignored_link = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: true,
+                excludes: Some(vec!["gen/out".to_string()]),
+            },
+        )
+        .await
+        .expect("symlink inside gitignored dir must be ignored");
+        assert_eq!(
+            with_ignored_link["repositoryDigest"],
+            base_audit["repositoryDigest"]
+        );
+
+        symlink(repo.join("src/math.js"), repo.join("src/active-link.js")).unwrap();
+        let err = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: true,
+                excludes: Some(vec!["gen/out".to_string()]),
+            },
+        )
+        .await
+        .expect_err("non-ignored symlink must fail closed");
+        assert_eq!(err, "UNSUPPORTED_REPOSITORY_SYMLINK");
+        let _ = std::fs::remove_file(repo.join("src/active-link.js"));
+
+        // A symlinked `.gitignore` MUST fail closed before `ignore::WalkBuilder` can read it.
+        std::fs::remove_file(repo.join(".gitignore")).unwrap();
+        symlink(repo.join("src/math.js"), repo.join(".gitignore")).unwrap();
+        let sym_gi_err = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: true,
+                excludes: None,
+            },
+        )
+        .await
+        .expect_err("symlinked .gitignore must fail closed");
+        assert_eq!(sym_gi_err, "UNSUPPORTED_REPOSITORY_SYMLINK");
+    }
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

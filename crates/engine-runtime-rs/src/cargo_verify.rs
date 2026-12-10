@@ -26,7 +26,7 @@ use engine_rs::common::sha256_bytes;
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct CargoVerifyConfig<'a> {
@@ -569,10 +569,15 @@ fn detect_cargo_harness_abort(stderr: &str, summary_count: u64) -> bool {
 }
 
 fn read_package_name_from_cargo_toml(crate_dir: &Path) -> Option<String> {
-    let toml_text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let manifest = crate_dir.join("Cargo.toml");
+    let meta = std::fs::symlink_metadata(&manifest).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let toml_text = std::fs::read_to_string(&manifest).ok()?;
     let mut in_package = false;
     for raw_line in toml_text.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.starts_with('[') {
             in_package = line == "[package]";
             continue;
@@ -586,6 +591,111 @@ fn read_package_name_from_cargo_toml(crate_dir: &Path) -> Option<String> {
                 return Some(trimmed.to_string());
             }
         }
+    }
+    None
+}
+
+fn extra_args_has_package_scope(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-p" | "--package" | "--workspace" | "--all" | "--exclude" | "--manifest-path"
+        ) || arg.starts_with("--package=")
+            || (arg.starts_with("-p") && arg.len() > 2)
+            || arg.starts_with("--exclude=")
+            || arg.starts_with("--manifest-path=")
+    })
+}
+
+async fn resolve_cargo_workspace_members(
+    cfg: &CargoVerifyConfig<'_>,
+    cwd: &str,
+    env: &IndexMap<String, String>,
+    timeout_ms: u64,
+) -> Option<HashMap<PathBuf, String>> {
+    let proc = run_process(ProcessInput {
+        executable: cfg.executable.to_string(),
+        args: vec![
+            "metadata".to_string(),
+            "--no-deps".to_string(),
+            "--format-version".to_string(),
+            "1".to_string(),
+            "--offline".to_string(),
+        ],
+        cwd: cwd.to_string(),
+        environment: env.clone(),
+        timeout_ms: timeout_ms.min(15_000),
+        maximum_output_bytes: 2 * 1024 * 1024,
+    })
+    .await
+    .ok()?;
+    if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(&proc.stdout.text).ok()?;
+    let member_ids: HashSet<&str> = parsed
+        .get("workspace_members")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let packages = parsed.get("packages")?.as_array()?;
+    let mut out = HashMap::new();
+    for pkg in packages {
+        let Some(id) = pkg.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !member_ids.contains(id) {
+            continue;
+        }
+        let Some(name) = pkg.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_safe_cargo_value(name) {
+            continue;
+        }
+        let Some(manifest_path) = pkg.get("manifest_path").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(dir) = Path::new(manifest_path).parent() {
+            let canon = engine_rs::common::node_realpath(dir).unwrap_or_else(|_| dir.to_path_buf());
+            out.insert(canon, name.to_string());
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn resolve_workspace_package_name(
+    workspace: &Path,
+    rel_path: &str,
+    workspace_members: Option<&HashMap<PathBuf, String>>,
+) -> Option<String> {
+    let members = workspace_members?;
+    let norm_rel = rel_path.replace('\\', "/");
+    let norm_rel = norm_rel.trim_start_matches("./");
+    let full = workspace.join(norm_rel);
+    let mut cur = full.parent();
+    while let Some(dir) = cur {
+        if !dir.starts_with(workspace) {
+            break;
+        }
+        let canon = engine_rs::common::node_realpath(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if let Some(pkg) = members.get(&canon) {
+            return Some(pkg.clone());
+        }
+        // Stop if we hit a nested non-member Cargo.toml so we never associate a fixture crate
+        // with an enclosing workspace package.
+        let nested_manifest = dir.join("Cargo.toml");
+        if dir != workspace
+            && std::fs::symlink_metadata(&nested_manifest)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            return None;
+        }
+        if dir == workspace {
+            break;
+        }
+        cur = dir.parent();
     }
     None
 }
@@ -4232,13 +4342,23 @@ fn resolve_manifest_test_target(
     None
 }
 
+struct DiscoveredBaselineTests {
+    targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>>,
+    pairs: HashSet<(Option<String>, CargoTargetKind, String)>,
+    matched_filters: HashSet<String>,
+    truncated: bool,
+}
+
 fn discover_baseline_targets_and_tests(
     workspace: &Path,
     base_tests: &[String],
     cand_rel_paths: &HashSet<String>,
-) -> (Vec<CargoTargetKind>, HashSet<(CargoTargetKind, String)>) {
-    let mut targets: Vec<CargoTargetKind> = Vec::new();
-    let mut base_pairs: HashSet<(CargoTargetKind, String)> = HashSet::new();
+    workspace_members: Option<&HashMap<PathBuf, String>>,
+) -> DiscoveredBaselineTests {
+    let mut targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> = BTreeMap::new();
+    let mut base_pairs: HashSet<(Option<String>, CargoTargetKind, String)> = HashSet::new();
+    let mut matched_filters: HashSet<String> = HashSet::new();
+    let mut truncated = false;
     let mut stack = vec![workspace.to_path_buf()];
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
@@ -4249,22 +4369,41 @@ fn discover_baseline_targets_and_tests(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(name_str.as_ref(), ".git" | "node_modules")
-                || is_cargo_build_output_dir(&path)
+            if matches!(
+                name_str.as_ref(),
+                ".git" | "node_modules" | ".assertledger" | ".testforge"
+            ) || is_cargo_build_output_dir(&path)
             {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
-            if ft.is_symlink() {
+            if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
                 continue;
             }
+            let ft = meta.file_type();
             if ft.is_dir() {
+                // If we know the authoritative Cargo workspace members, skip nested non-member
+                // crates (e.g. fixture sub-projects with their own `Cargo.toml`) so they never
+                // pollute baseline discovery.
+                if let Some(members) = workspace_members {
+                    let sub_manifest = path.join("Cargo.toml");
+                    if std::fs::symlink_metadata(&sub_manifest)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                    {
+                        let canon = engine_rs::common::node_realpath(&path)
+                            .unwrap_or_else(|_| path.clone());
+                        if !members.contains_key(&canon) {
+                            continue;
+                        }
+                    }
+                }
                 stack.push(path);
             } else if ft.is_file() && name_str.ends_with(".rs") {
                 inspected += 1;
                 if inspected > 4096 {
+                    truncated = true;
                     break;
                 }
                 let Ok(rel) = path.strip_prefix(workspace) else {
@@ -4296,22 +4435,41 @@ fn discover_baseline_targets_and_tests(
                     target_kind =
                         resolve_src_module_target_kind(workspace, &rel_norm, &file_prefix);
                 }
+                let mut pkg_opt_cached: Option<Option<String>> = None;
                 for qname in extract_rust_qualified_tests(&file_prefix, &content) {
-                    if base_tests.iter().any(|f| qname.contains(f.as_str())) {
+                    let mut matched_any = false;
+                    for f in base_tests {
+                        if qname.contains(f.as_str()) {
+                            matched_filters.insert(f.clone());
+                            matched_any = true;
+                        }
+                    }
+                    if matched_any {
+                        let pkg_opt = pkg_opt_cached.get_or_insert_with(|| {
+                            resolve_workspace_package_name(workspace, &rel_norm, workspace_members)
+                        });
+                        let targets = targets_by_pkg.entry(pkg_opt.clone()).or_default();
                         if !targets.contains(&target_kind) {
                             targets.push(target_kind.clone());
                         }
-                        base_pairs.insert((target_kind.clone(), qname));
+                        base_pairs.insert((pkg_opt.clone(), target_kind.clone(), qname));
                     }
                 }
             }
         }
-        if inspected > 512 {
+        if inspected > 4096 {
             break;
         }
     }
-    targets.sort();
-    (targets, base_pairs)
+    for targets in targets_by_pkg.values_mut() {
+        targets.sort();
+    }
+    DiscoveredBaselineTests {
+        targets_by_pkg,
+        pairs: base_pairs,
+        matched_filters,
+        truncated,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4384,10 +4542,19 @@ pub async fn execute_cargo_test_observation(
         sources: Vec<(String, String)>,
     }
 
-    // Pre-extract candidate target groups (with each target's own candidate source files) and
-    // qualified test names so Pass 1 can explicitly `--skip` candidate tests and Pass 2 matches
+    // Pre-extract candidate `(package, target)` groups (with each target's own candidate source
+    // files) and qualified test names so Pass 1 can scope to the exact baseline workspace crate(s)
+    // and `--skip` candidate tests, and Pass 2 builds only the candidate crate(s) and matches
     // panic locations strictly against the executed target's canonical source files.
-    let mut target_groups: BTreeMap<CargoTargetKind, CandidateTargetGroup> = BTreeMap::new();
+    let has_extra_pkg_scope = extra_args_has_package_scope(cfg.extra_args);
+    let auto_scope_pkg = cfg.package.is_none() && !has_extra_pkg_scope;
+    let workspace_members = if !has_extra_pkg_scope {
+        resolve_cargo_workspace_members(cfg, &cwd, &env, timeout_ms).await
+    } else {
+        None
+    };
+    let mut target_groups: BTreeMap<(Option<String>, CargoTargetKind), CandidateTargetGroup> =
+        BTreeMap::new();
     let mut cand_sources: Vec<(String, String)> = Vec::new();
     let mut cand_skip_names: Vec<String> = Vec::new();
     let mut cand_rel_set: HashSet<String> = HashSet::new();
@@ -4404,11 +4571,36 @@ pub async fn execute_cargo_test_observation(
             }
         }
     }
-    let (discovered_base_targets, baseline_target_tests) = if has_candidate {
-        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
-    } else {
-        (Vec::new(), HashSet::new())
-    };
+    let discovered_base = discover_baseline_targets_and_tests(
+        &canonical_workspace,
+        cfg.base_tests,
+        &cand_rel_set,
+        workspace_members.as_ref(),
+    );
+    let scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
+        if let Some(explicit_pkg) = cfg.package {
+            let mut filtered = BTreeMap::new();
+            if let Some(targets) = discovered_base
+                .targets_by_pkg
+                .get(&Some(explicit_pkg.to_string()))
+            {
+                filtered.insert(None, targets.clone());
+            }
+            filtered
+        } else if has_extra_pkg_scope {
+            BTreeMap::new()
+        } else {
+            discovered_base.targets_by_pkg.clone()
+        };
+    let has_mixed_unresolved_pkg =
+        scoped_base_targets_by_pkg.contains_key(&None) && scoped_base_targets_by_pkg.len() > 1;
+    let all_base_filters_discovered = !discovered_base.truncated
+        && !has_mixed_unresolved_pkg
+        && !scoped_base_targets_by_pkg.is_empty()
+        && cfg
+            .base_tests
+            .iter()
+            .all(|f| discovered_base.matched_filters.contains(f));
     if has_candidate {
         for f in cand_files {
             let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
@@ -4440,16 +4632,36 @@ pub async fn execute_cargo_test_observation(
                 target_kind =
                     resolve_src_module_target_kind(&canonical_workspace, rel_path, &file_prefix);
             }
+            let cand_pkg = if auto_scope_pkg {
+                resolve_workspace_package_name(
+                    &canonical_workspace,
+                    rel_path,
+                    workspace_members.as_ref(),
+                )
+            } else {
+                None
+            };
+            let cand_pkg_for_base_check = resolve_workspace_package_name(
+                &canonical_workspace,
+                rel_path,
+                workspace_members.as_ref(),
+            );
             let qualified = extract_rust_qualified_tests(&file_prefix, content);
-            let group = target_groups.entry(target_kind.clone()).or_default();
+            let group = target_groups
+                .entry((cand_pkg.clone(), target_kind.clone()))
+                .or_default();
             group
                 .sources
                 .push((rel_path.to_string(), content.to_string()));
             for qname in qualified {
-                // Only exclude a candidate test if BOTH its Cargo target AND qualified name
+                // Only exclude a candidate test if package, Cargo target, AND qualified name
                 // already belong to the baseline (never drop `tests/regression.rs::smoke` just
                 // because `tests/base.rs::smoke` is in `baseTests`!).
-                if !baseline_target_tests.contains(&(target_kind.clone(), qname.clone())) {
+                if !discovered_base.pairs.contains(&(
+                    cand_pkg_for_base_check.clone(),
+                    target_kind.clone(),
+                    qname.clone(),
+                )) {
                     if !group.exact_names.contains(&qname) {
                         group.exact_names.push(qname.clone());
                     }
@@ -4465,17 +4677,52 @@ pub async fn execute_cargo_test_observation(
         cand_skip_names.sort();
     }
 
-    // ---- Pass 1: Execute base/control tests ONLY (scoped to baseline targets & skipping candidate tests) ----
-    let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
-    push_common_cargo_args(&mut base_args, cfg)?;
-    if let Some(target) = cfg.test_target {
-        if !is_safe_cargo_value(target) {
-            return Err("CARGO_TEST_TARGET_INVALID".to_string());
+    // ---- Pass 1: Execute base/control tests ONLY (scoped to baseline package(s) & targets) ----
+    let base_invocations: Vec<(Option<String>, Vec<CargoTargetKind>)> =
+        if let Some(target) = cfg.test_target {
+            if !is_safe_cargo_value(target) {
+                return Err("CARGO_TEST_TARGET_INVALID".to_string());
+            }
+            let expected_target = CargoTargetKind::Integration(target.to_string());
+            let mut pkgs: Vec<Option<String>> = if all_base_filters_discovered && auto_scope_pkg {
+                scoped_base_targets_by_pkg
+                    .iter()
+                    .filter(|(_, targets)| targets.contains(&expected_target))
+                    .map(|(pkg, _)| pkg.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if pkgs.is_empty() {
+                pkgs.push(None);
+            }
+            pkgs.into_iter()
+                .map(|pkg| (pkg, vec![expected_target.clone()]))
+                .collect()
+        } else if all_base_filters_discovered {
+            scoped_base_targets_by_pkg
+                .iter()
+                .map(|(pkg, targets)| (pkg.clone(), targets.clone()))
+                .collect()
+        } else {
+            vec![(None, Vec::new())]
+        };
+
+    let mut total_duration_ms = 0u64;
+    let mut combined_stdout: Vec<u8> = Vec::new();
+    let mut combined_stderr: Vec<u8> = Vec::new();
+    let mut base_executed = 0u64;
+    let mut non_candidate_failure_count = 0u64;
+    let mut final_exit_code: Option<i32> = Some(0);
+
+    for (base_idx, (base_pkg, base_targets)) in base_invocations.into_iter().enumerate() {
+        let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
+        push_common_cargo_args(&mut base_args, cfg)?;
+        if let Some(ref pkg) = base_pkg {
+            base_args.push("-p".to_string());
+            base_args.push(pkg.clone());
         }
-        base_args.push("--test".to_string());
-        base_args.push(target.to_string());
-    } else if has_candidate && !discovered_base_targets.is_empty() {
-        for base_target in &discovered_base_targets {
+        for base_target in &base_targets {
             match base_target {
                 CargoTargetKind::Integration(stem) => {
                     base_args.push("--test".to_string());
@@ -4493,146 +4740,151 @@ pub async fn execute_cargo_test_observation(
                 }
             }
         }
-    }
-    base_args.push("--".to_string());
-    base_args.push("--test-threads=1".to_string());
-    for skip_name in &cand_skip_names {
-        base_args.push("--skip".to_string());
-        base_args.push(skip_name.clone());
-    }
-    base_args.extend(cfg.base_tests.iter().cloned());
+        base_args.push("--".to_string());
+        base_args.push("--test-threads=1".to_string());
+        for skip_name in &cand_skip_names {
+            base_args.push("--skip".to_string());
+            base_args.push(skip_name.clone());
+        }
+        base_args.extend(cfg.base_tests.iter().cloned());
 
-    let fallback_base_target = run_dir.join("cargo-target-base-unlocked");
-    let base_proc: ProcessResult = run_cargo_process_with_retry(
-        ProcessInput {
-            executable: cfg.executable.to_string(),
-            args: base_args,
-            cwd: cwd.clone(),
-            environment: env.clone(),
-            timeout_ms,
-            maximum_output_bytes: max_output_bytes,
-        },
-        &fallback_base_target,
-    )
-    .await?;
+        let remaining_timeout_ms = timeout_ms.saturating_sub(total_duration_ms).max(1);
+        let fallback_base_target = run_dir.join(format!("cargo-target-base-unlocked-{base_idx}"));
+        let base_proc: ProcessResult = run_cargo_process_with_retry(
+            ProcessInput {
+                executable: cfg.executable.to_string(),
+                args: base_args,
+                cwd: cwd.clone(),
+                environment: env.clone(),
+                timeout_ms: remaining_timeout_ms,
+                maximum_output_bytes: max_output_bytes,
+            },
+            &fallback_base_target,
+        )
+        .await?;
 
-    let mut total_duration_ms = base_proc.duration_ms;
-    let mut combined_stdout = base_proc.stdout.text.as_bytes().to_vec();
-    let mut combined_stderr = base_proc.stderr.text.as_bytes().to_vec();
+        total_duration_ms = total_duration_ms.saturating_add(base_proc.duration_ms);
+        combined_stdout.extend_from_slice(base_proc.stdout.text.as_bytes());
+        combined_stderr.extend_from_slice(base_proc.stderr.text.as_bytes());
+        if final_exit_code == Some(0) && base_proc.exit_code != Some(0) {
+            final_exit_code = base_proc.exit_code;
+        }
 
-    if base_proc.outcome == ProcessOutcome::Timeout {
-        return Ok(CargoVerifyOutcome {
-            outcome: "TIMEOUT".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: total_duration_ms,
-            exit_code: base_proc.exit_code,
-            stdout_digest: sha256_bytes(&combined_stdout),
-            stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: Some(format!(
-                "cargo-test base run timed out after {timeout_ms}ms (pass --timeout-ms or increase budgets.timeoutMsPerExecution)"
-            )),
-        });
-    }
-    if base_proc.outcome == ProcessOutcome::InfraError {
-        let reason = base_proc
-            .error
-            .clone()
-            .unwrap_or_else(|| "process spawn failed".to_string());
-        return Ok(CargoVerifyOutcome {
-            outcome: "INFRA_ERROR".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: total_duration_ms,
-            exit_code: base_proc.exit_code,
-            stdout_digest: sha256_bytes(&combined_stdout),
-            stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: Some(format!(
-                "cargo-test failed to launch '{}': {reason} (check executable and PATH/CARGO_HOME/RUSTUP_HOME in environmentAllowlist)",
-                cfg.executable
-            )),
-        });
-    }
-    if base_proc.signal.is_some() || base_proc.exit_code.is_none() {
-        return Ok(CargoVerifyOutcome {
-            outcome: "PROCESS_CRASH".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: total_duration_ms,
-            exit_code: base_proc.exit_code,
-            stdout_digest: sha256_bytes(&combined_stdout),
-            stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base run")),
-        });
-    }
-    if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
-        return Ok(CargoVerifyOutcome {
-            outcome: "COMPILE_FAILURE".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: total_duration_ms,
-            exit_code: base_proc.exit_code,
-            stdout_digest: sha256_bytes(&combined_stdout),
-            stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: Some(extract_cargo_compile_diagnostic(
-                &base_proc.stderr.text,
-                "base run",
-            )),
-        });
+        if base_proc.outcome == ProcessOutcome::Timeout {
+            return Ok(CargoVerifyOutcome {
+                outcome: "TIMEOUT".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: total_duration_ms,
+                exit_code: base_proc.exit_code,
+                stdout_digest: sha256_bytes(&combined_stdout),
+                stderr_digest: sha256_bytes(&combined_stderr),
+                diagnostic: Some(format!(
+                    "cargo-test base run timed out after {timeout_ms}ms (pass --timeout-ms or increase budgets.timeoutMsPerExecution)"
+                )),
+            });
+        }
+        if base_proc.outcome == ProcessOutcome::InfraError {
+            let reason = base_proc
+                .error
+                .clone()
+                .unwrap_or_else(|| "process spawn failed".to_string());
+            return Ok(CargoVerifyOutcome {
+                outcome: "INFRA_ERROR".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: total_duration_ms,
+                exit_code: base_proc.exit_code,
+                stdout_digest: sha256_bytes(&combined_stdout),
+                stderr_digest: sha256_bytes(&combined_stderr),
+                diagnostic: Some(format!(
+                    "cargo-test failed to launch '{}': {reason} (check executable and PATH/CARGO_HOME/RUSTUP_HOME in environmentAllowlist)",
+                    cfg.executable
+                )),
+            });
+        }
+        if base_proc.signal.is_some() || base_proc.exit_code.is_none() {
+            return Ok(CargoVerifyOutcome {
+                outcome: "PROCESS_CRASH".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: total_duration_ms,
+                exit_code: base_proc.exit_code,
+                stdout_digest: sha256_bytes(&combined_stdout),
+                stderr_digest: sha256_bytes(&combined_stderr),
+                diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base run")),
+            });
+        }
+        if base_proc.exit_code != Some(0) && detect_cargo_compile_failure(&base_proc.stderr.text) {
+            return Ok(CargoVerifyOutcome {
+                outcome: "COMPILE_FAILURE".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: total_duration_ms,
+                exit_code: base_proc.exit_code,
+                stdout_digest: sha256_bytes(&combined_stdout),
+                stderr_digest: sha256_bytes(&combined_stderr),
+                diagnostic: Some(extract_cargo_compile_diagnostic(
+                    &base_proc.stderr.text,
+                    "base run",
+                )),
+            });
+        }
+
+        let base_parsed = parse_libtest_stdout(&base_proc.stdout.text);
+        if detect_cargo_harness_abort(&base_proc.stderr.text, base_parsed.summary_count) {
+            return Ok(CargoVerifyOutcome {
+                outcome: "PROCESS_CRASH".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: total_duration_ms,
+                exit_code: base_proc.exit_code,
+                stdout_digest: sha256_bytes(&combined_stdout),
+                stderr_digest: sha256_bytes(&combined_stderr),
+                diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base harness")),
+            });
+        }
+        if base_parsed.summary_count == 0
+            || (base_parsed.passed.len() as u64) != base_parsed.summary_passed
+            || (base_parsed.failed.len() as u64) != base_parsed.summary_failed
+        {
+            let stderr_hint = summarize_text(&base_proc.stderr.text);
+            let diag = if stderr_hint.is_empty() {
+                format!(
+                    "cargo-test base run produced invalid/truncated libtest output (exitCode={:?})",
+                    base_proc.exit_code
+                )
+            } else {
+                format!(
+                    "cargo-test base run produced invalid/truncated libtest output (exitCode={:?}); stderr: {stderr_hint}",
+                    base_proc.exit_code
+                )
+            };
+            return Ok(CargoVerifyOutcome {
+                outcome: "INFRA_ERROR".to_string(),
+                tests_discovered: 0,
+                candidate_tests_discovered: 0,
+                attributed: false,
+                duration_ms: total_duration_ms,
+                exit_code: base_proc.exit_code,
+                stdout_digest: sha256_bytes(&combined_stdout),
+                stderr_digest: sha256_bytes(&combined_stderr),
+                diagnostic: Some(diag),
+            });
+        }
+
+        base_executed = base_executed
+            .saturating_add((base_parsed.passed.len() + base_parsed.failed.len()) as u64);
+        non_candidate_failure_count =
+            non_candidate_failure_count.saturating_add(base_parsed.failed.len() as u64);
     }
 
-    let base_parsed = parse_libtest_stdout(&base_proc.stdout.text);
-    if detect_cargo_harness_abort(&base_proc.stderr.text, base_parsed.summary_count) {
-        return Ok(CargoVerifyOutcome {
-            outcome: "PROCESS_CRASH".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: total_duration_ms,
-            exit_code: base_proc.exit_code,
-            stdout_digest: sha256_bytes(&combined_stdout),
-            stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base harness")),
-        });
-    }
-    if base_parsed.summary_count == 0
-        || (base_parsed.passed.len() as u64) != base_parsed.summary_passed
-        || (base_parsed.failed.len() as u64) != base_parsed.summary_failed
-    {
-        let stderr_hint = summarize_text(&base_proc.stderr.text);
-        let diag = if stderr_hint.is_empty() {
-            format!(
-                "cargo-test base run produced invalid/truncated libtest output (exitCode={:?})",
-                base_proc.exit_code
-            )
-        } else {
-            format!(
-                "cargo-test base run produced invalid/truncated libtest output (exitCode={:?}); stderr: {stderr_hint}",
-                base_proc.exit_code
-            )
-        };
-        return Ok(CargoVerifyOutcome {
-            outcome: "INFRA_ERROR".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: total_duration_ms,
-            exit_code: base_proc.exit_code,
-            stdout_digest: sha256_bytes(&combined_stdout),
-            stderr_digest: sha256_bytes(&combined_stderr),
-            diagnostic: Some(diag),
-        });
-    }
-
-    let base_executed = (base_parsed.passed.len() + base_parsed.failed.len()) as u64;
-    let non_candidate_failure_count = base_parsed.failed.len() as u64;
-    let mut final_exit_code = base_proc.exit_code;
-
-    // ---- Pass 2: Execute candidate tests strictly scoped to each candidate's target + `--exact` ----
+    // ---- Pass 2: Execute candidate tests strictly scoped to each candidate's package + target + `--exact` ----
     let mut candidate_tests_discovered = 0u64;
     let mut candidate_failure_count = 0u64;
     let mut candidate_owned_failures = 0u64;
@@ -4642,12 +4894,15 @@ pub async fn execute_cargo_test_observation(
         macro_shadowed =
             workspace_shadows_rust_assertion_macro(&canonical_workspace, &cand_sources);
         for (
-            target_kind,
-            CandidateTargetGroup {
-                mut exact_names,
-                sources: target_sources,
-            },
-        ) in target_groups
+            cand_idx,
+            (
+                (cand_pkg, target_kind),
+                CandidateTargetGroup {
+                    mut exact_names,
+                    sources: target_sources,
+                },
+            ),
+        ) in target_groups.into_iter().enumerate()
         {
             exact_names.sort();
             exact_names.dedup();
@@ -4656,6 +4911,10 @@ pub async fn execute_cargo_test_observation(
             }
             let mut cand_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
             push_common_cargo_args(&mut cand_args, cfg)?;
+            if let Some(ref pkg) = cand_pkg {
+                cand_args.push("-p".to_string());
+                cand_args.push(pkg.clone());
+            }
             match &target_kind {
                 CargoTargetKind::Integration(stem) => {
                     cand_args.push("--test".to_string());
@@ -4677,14 +4936,16 @@ pub async fn execute_cargo_test_observation(
             cand_args.push("--exact".to_string());
             cand_args.extend(exact_names.iter().cloned());
 
-            let fallback_cand_target = run_dir.join("cargo-target-cand-unlocked");
+            let remaining_timeout_ms = timeout_ms.saturating_sub(total_duration_ms).max(1);
+            let fallback_cand_target =
+                run_dir.join(format!("cargo-target-cand-unlocked-{cand_idx}"));
             let cand_proc: ProcessResult = run_cargo_process_with_retry(
                 ProcessInput {
                     executable: cfg.executable.to_string(),
                     args: cand_args,
                     cwd: cwd.clone(),
                     environment: env.clone(),
-                    timeout_ms,
+                    timeout_ms: remaining_timeout_ms,
                     maximum_output_bytes: max_output_bytes,
                 },
                 &fallback_cand_target,
@@ -5879,17 +6140,27 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         )
         .expect("write regression.rs");
         let cand_set: HashSet<String> = ["tests/regression.rs".to_string()].into_iter().collect();
-        let (base_targets, base_pairs) =
-            discover_baseline_targets_and_tests(&bin_only_dir, &["smoke".to_string()], &cand_set);
+        let discovered = discover_baseline_targets_and_tests(
+            &bin_only_dir,
+            &["smoke".to_string()],
+            &cand_set,
+            None,
+        );
         assert_eq!(
-            base_targets,
+            discovered
+                .targets_by_pkg
+                .get(&None)
+                .cloned()
+                .unwrap_or_default(),
             vec![CargoTargetKind::Integration("base".to_string())]
         );
-        assert!(base_pairs.contains(&(
+        assert!(discovered.pairs.contains(&(
+            None,
             CargoTargetKind::Integration("base".to_string()),
             "smoke".to_string()
         )));
-        assert!(!base_pairs.contains(&(
+        assert!(!discovered.pairs.contains(&(
+            None,
             CargoTargetKind::Integration("regression".to_string()),
             "smoke".to_string()
         )));
@@ -6985,5 +7256,36 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extra_args_package_scope_detection_handles_all_cargo_flags() {
+        assert!(extra_args_has_package_scope(&["-p".into(), "foo".into()]));
+        assert!(extra_args_has_package_scope(&["-pfoo".into()]));
+        assert!(extra_args_has_package_scope(&[
+            "--package".into(),
+            "foo".into()
+        ]));
+        assert!(extra_args_has_package_scope(&["--package=foo".into()]));
+        assert!(extra_args_has_package_scope(&["--workspace".into()]));
+        assert!(extra_args_has_package_scope(&["--all".into()]));
+        assert!(extra_args_has_package_scope(&[
+            "--exclude".into(),
+            "bar".into()
+        ]));
+        assert!(extra_args_has_package_scope(&["--exclude=bar".into()]));
+        assert!(extra_args_has_package_scope(&[
+            "--manifest-path".into(),
+            "sub/Cargo.toml".into()
+        ]));
+        assert!(extra_args_has_package_scope(&[
+            "--manifest-path=sub/Cargo.toml".into()
+        ]));
+        assert!(!extra_args_has_package_scope(&[
+            "--features".into(),
+            "serde".into(),
+            "--release".into(),
+            "--no-default-features".into(),
+        ]));
     }
 }

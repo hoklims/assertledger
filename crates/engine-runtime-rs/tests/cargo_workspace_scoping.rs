@@ -1,0 +1,211 @@
+//! Regression tests proving multi-crate Cargo workspaces scope Pass 1 and Pass 2
+//! builds to only the affected workspace packages without compiling unrelated crates.
+
+#![forbid(unsafe_code)]
+
+use engine_runtime_rs::cargo_verify::{CargoVerifyConfig, execute_cargo_test_observation};
+use indexmap::IndexMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[tokio::test]
+async fn multi_crate_workspace_scopes_builds_to_affected_packages_only() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-scope-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_base/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_cand/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_cand/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+    std::fs::create_dir_all(dir.join("fixtures/non_member/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_base\", \"crates/pkg_cand\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_base/Cargo.toml"),
+        "[package]\nname = \"pkg_base\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_base/src/lib.rs"),
+        "pub fn base_ok() -> bool { true }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn base_smoke() { assert!(super::base_ok()); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_cand/Cargo.toml"),
+        "[package]\nname = \"pkg_cand\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_cand/src/lib.rs"),
+        "pub fn value() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let cand_content =
+        "#[test]\nfn detects_value_bug() {\n    assert_eq!(pkg_cand::value(), 2);\n}\n";
+    std::fs::write(
+        dir.join("crates/pkg_cand/tests/regression.rs"),
+        cand_content,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "compile_error!(\"unrelated workspace member must not be built\");\n",
+    )
+    .unwrap();
+    // Non-member nested crate with the same base test name MUST NOT pollute Pass 1.
+    std::fs::write(
+        dir.join("fixtures/non_member/Cargo.toml"),
+        "[package]\nname = \"non_member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fixtures/non_member/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    // 1. Control run (`has_candidate == false`) MUST scope to `-p pkg_base --lib` and pass
+    //    without compiling `broken_unused` or attempting `-p non_member`.
+    let ctrl = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("control observation");
+    assert_eq!(ctrl.outcome, "PASS", "control diag: {:?}", ctrl.diagnostic);
+    assert_eq!(ctrl.tests_discovered, 1);
+
+    // 2. Candidate run on buggy code MUST scope Pass 1 to `pkg_base` and Pass 2 to `pkg_cand`
+    //    and produce an attributed `ASSERTION_FAILURE` without compiling `broken_unused`.
+    let cand_files = vec![serde_json::json!({
+        "path": "crates/pkg_cand/tests/regression.rs",
+        "content": cand_content,
+    })];
+    let bug_res = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("bug observation");
+    assert_eq!(
+        bug_res.outcome, "ASSERTION_FAILURE",
+        "bug diag: {:?}",
+        bug_res.diagnostic
+    );
+    assert!(
+        bug_res.attributed,
+        "candidate assertion failure must be attributed"
+    );
+
+    // 3. Candidate run on fixed code MUST pass without compiling `broken_unused`.
+    std::fs::write(
+        dir.join("crates/pkg_cand/src/lib.rs"),
+        "pub fn value() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let fix_res = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("fix observation");
+    assert_eq!(
+        fix_res.outcome, "PASS",
+        "fix diag: {:?}",
+        fix_res.diagnostic
+    );
+
+    // 4. Explicit `-p` / `--package=` in `extra_args` MUST NOT duplicate `-p` flags.
+    for extra in [
+        vec!["-p".to_string(), "pkg_base".to_string()],
+        vec!["--package=pkg_base".to_string()],
+    ] {
+        let explicit_cfg = CargoVerifyConfig {
+            executable: "cargo",
+            base_tests: &base_tests,
+            package: None,
+            test_target: None,
+            extra_args: &extra,
+            shared_target_dir: None,
+        };
+        let explicit_res = execute_cargo_test_observation(
+            &explicit_cfg,
+            &[],
+            false,
+            &dir,
+            &run_dir,
+            &env_map,
+            60_000,
+            256 * 1024,
+        )
+        .await
+        .expect("explicit extra_args observation");
+        assert_eq!(
+            explicit_res.outcome, "PASS",
+            "explicit extra_args {:?} diag: {:?}",
+            extra, explicit_res.diagnostic
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

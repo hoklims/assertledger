@@ -2282,7 +2282,7 @@ async fn qualify(
         } else if is_container || is_vitest {
             30_000
         } else {
-            5_000
+            15_000
         };
         let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
         let mut known_bug_files = changed_files(reference, target, &omitted)?;
