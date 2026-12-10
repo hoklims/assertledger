@@ -429,7 +429,16 @@ fn extract_sfc_executable_blocks(
                         }
                     }
                     _ => {
-                        blocks.push((script_body, virtual_name));
+                        let audited_script = if kind == "astro" {
+                            rewrite_astro_define_vars_script(
+                                &script_body,
+                                raw_open_attrs,
+                                virtual_name,
+                            )
+                        } else {
+                            script_body
+                        };
+                        blocks.push((audited_script, virtual_name));
                     }
                 }
             } else if is_style && kind == "vue" {
@@ -2595,6 +2604,10 @@ struct JsScanState {
     /// True immediately after an identifier (or `default`) at statement start, so a following `:`
     /// ends a label / `default:` clause and preserves statement-start context for a following `{`.
     expect_label_colon: bool,
+    /// True when an ECMAScript line terminator (`\n`, `\r`, U+2028, U+2029, or a multiline
+    /// comment containing one) appeared since the previous non-comment token, so `[no LineTerminator
+    /// here]` postfix operators (`++`, `--`, TS `!`) are classified as prefix operators instead.
+    saw_line_terminator_since_token: bool,
     /// Stack of active `switch` `case <expr>:` headers as `(brace_depth, paren_depth, ternary_depth)`
     /// so each terminating `:` restores statement-start context for a following `{ ... }` block
     /// without nested `switch` statements clobbering an outer `case` header.
@@ -2625,6 +2638,7 @@ impl JsScanState {
 
     fn on_line_terminator(&mut self) {
         self.expect_jump_label = false;
+        self.saw_line_terminator_since_token = true;
     }
 
     fn on_delimited_token(&mut self, token: &[u8]) {
@@ -2647,6 +2661,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         if self.ts_type_angle_depth == 0 {
             self.in_ts_type_assertion = false;
         }
@@ -2661,6 +2676,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         if self.ts_type_angle_depth == 0 {
             self.in_ts_type_assertion = false;
         }
@@ -2675,6 +2691,7 @@ impl JsScanState {
         self.last_was_dot = true;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
     }
 
     fn on_arrow(&mut self) {
@@ -2686,6 +2703,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         if self.ts_type_angle_depth == 0 {
             self.in_ts_type_assertion = false;
         }
@@ -2700,6 +2718,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         let cur_depth = (self.brace_is_expr.len(), self.paren_stack.len());
         while self
             .case_clause_stack
@@ -2731,6 +2750,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
     }
 
     fn on_close_paren(&mut self) {
@@ -2744,6 +2764,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         let cur_pd = self.paren_stack.len();
         while self
             .case_clause_stack
@@ -2780,6 +2801,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         self.last_was_stmt_end = !is_obj_literal;
     }
 
@@ -2792,6 +2814,7 @@ impl JsScanState {
         self.last_was_dot = false;
         self.expect_jump_label = false;
         self.expect_label_colon = false;
+        self.saw_line_terminator_since_token = false;
         let cur_bd = self.brace_is_expr.len();
         while self
             .case_clause_stack
@@ -2929,6 +2952,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         return i + 1;
     }
     if ch == '!' {
+        let had_lt = std::mem::take(&mut state.saw_line_terminator_since_token);
         state.expect_control_paren = None;
         state.last_was_arrow = false;
         state.last_was_async_expr = false;
@@ -2944,14 +2968,21 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             state.last_was_stmt_end = false;
             return i + 2;
         }
-        // Single `!`: preserves `prev_was_value` so TypeScript postfix non-null assertions
-        // (`total! / 2`, `arr[0]! / 2`, `total!! / 2`) keep `true` while prefix logical NOT
-        // (`!/foo/.test(x)`) keeps `false`.
+        // Single `!`: preserves `prev_was_value` on the same line so TypeScript postfix non-null
+        // assertions (`total! / 2`, `arr[0]! / 2`, `total!! / 2`) keep `true` while prefix logical
+        // NOT (`!/foo/.test(x)`, `a\n!/foo/.test(x)`) keeps `false`.
+        if had_lt {
+            state.prev_was_value = false;
+        }
         state.last_was_stmt_end = false;
         return i + 1;
     }
     if src[i..].starts_with("++") || src[i..].starts_with("--") {
-        state.on_value();
+        if state.prev_was_value && !state.saw_line_terminator_since_token {
+            state.on_value();
+        } else {
+            state.on_punct();
+        }
         return i + 2;
     }
     // Consume complete ECMAScript numeric literals (including trailing decimal points like `100. / 2`,
@@ -3076,6 +3107,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         let was_async_expr = std::mem::take(&mut state.last_was_async_expr);
         let was_jump_label = std::mem::take(&mut state.expect_jump_label);
         let was_stmt_start = state.last_was_stmt_end;
+        state.saw_line_terminator_since_token = false;
         state.expect_label_colon = false;
         state.last_was_arrow = false;
         if !preceded_by_dot
@@ -4248,10 +4280,200 @@ fn consume_astro_jsx_raw_text(
             } else {
                 "sfc.js"
             };
-            blocks.push((src[body_start..body_end].to_string(), virtual_name));
+            let audited =
+                rewrite_astro_define_vars_script(&src[body_start..body_end], attrs, virtual_name);
+            blocks.push((audited, virtual_name));
         }
     }
     Ok(close_gt + 1)
+}
+
+/// Extracts injected variable bindings from an Astro `<script define:vars={{ ... }}>` opening-tag
+/// attribute list and wraps the script body in an IIFE scope so injected bindings (e.g. `parent`,
+/// `window`, `title`) are in scope during standalone auditing without leaking outside the script.
+fn rewrite_astro_define_vars_script(
+    script_body: &str,
+    raw_open_attrs: &str,
+    vname: &'static str,
+) -> String {
+    let Some(expr) = extract_astro_define_vars_expr(raw_open_attrs) else {
+        return script_body.to_string();
+    };
+    let wrapped = format!("const __astro_vars = (\n{expr}\n);\n");
+    let var_alloc = Allocator::default();
+    let Ok(var_parsed) = parse_js_ts(&var_alloc, &wrapped, Some(Path::new("astro_vars.ts"))) else {
+        return script_body.to_string();
+    };
+    let Some(Statement::VariableDeclaration(vd)) = var_parsed.program.body.first() else {
+        return script_body.to_string();
+    };
+    let Some(init) = vd.declarations.first().and_then(|d| d.init.as_ref()) else {
+        return script_body.to_string();
+    };
+    let Expression::ObjectExpression(obj) = unwrap_ts_and_parens_ws(init) else {
+        return script_body.to_string();
+    };
+
+    let body_alloc = Allocator::default();
+    let Ok(body_parsed) = parse_js_ts(&body_alloc, script_body, Some(Path::new(vname))) else {
+        return script_body.to_string();
+    };
+    let mut existing_lexicals = VueBindingCollector::default();
+    existing_lexicals.scan_script_types_and_lexicals(&body_parsed.program);
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut param_names: Vec<String> = Vec::new();
+    let mut literal_decls: Vec<(String, String)> = Vec::new();
+    for prop in &obj.properties {
+        let ObjectPropertyKind::ObjectProperty(p) = prop else {
+            continue;
+        };
+        if p.computed || p.method || !matches!(p.kind, oxc_ast::ast::PropertyKind::Init) {
+            continue;
+        }
+        let key_name = match &p.key {
+            oxc_ast::ast::PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
+            oxc_ast::ast::PropertyKey::StringLiteral(s) => s.value.as_str(),
+            _ => None,
+        };
+        let Some(name) = key_name else {
+            continue;
+        };
+        if !is_safe_vue_template_param_ident(name)
+            || existing_lexicals.lexical_bindings.contains(name)
+            || !seen.insert(name.to_string())
+        {
+            continue;
+        }
+        let val = unwrap_ts_and_parens_ws(&p.value);
+        let is_primitive_lit = matches!(
+            val,
+            Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_)
+                | Expression::NullLiteral(_)
+        );
+        if is_primitive_lit {
+            let s = val.span();
+            let lit_src = wrapped[s.start as usize..s.end as usize].trim().to_string();
+            literal_decls.push((name.to_string(), lit_src));
+        } else {
+            param_names.push(name.to_string());
+        }
+    }
+    if param_names.is_empty() && literal_decls.is_empty() {
+        return script_body.to_string();
+    }
+
+    let mut top_level: Vec<&str> = Vec::new();
+    let mut body_stmts: Vec<&str> = Vec::new();
+    for stmt in &body_parsed.program.body {
+        let s = stmt.span();
+        let text = script_body[s.start as usize..s.end as usize].trim();
+        match stmt {
+            Statement::ImportDeclaration(_)
+            | Statement::TSImportEqualsDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_) => top_level.push(text),
+            other if other.is_declaration() && text.starts_with("declare ") => {
+                top_level.push(text);
+            }
+            _ => body_stmts.push(text),
+        }
+    }
+
+    let mut out = String::new();
+    for comment in &body_parsed.program.comments {
+        let s = comment.span;
+        let text = script_body[s.start as usize..s.end as usize].trim();
+        if text.contains("@jsx") {
+            out.push_str(text);
+            out.push('\n');
+        }
+    }
+    for s in top_level {
+        out.push_str(s);
+        out.push('\n');
+    }
+    out.push_str("((");
+    out.push_str(&param_names.join(", "));
+    out.push_str(") => {\n");
+    for (name, lit_src) in literal_decls {
+        out.push_str("let ");
+        out.push_str(&name);
+        out.push_str(" = ");
+        out.push_str(&lit_src);
+        out.push_str(";\n");
+    }
+    for s in body_stmts {
+        out.push_str(s);
+        out.push_str("\n;\n");
+    }
+    out.push_str("})(undefined);\n");
+    out
+}
+
+fn extract_astro_define_vars_expr(raw_open_attrs: &str) -> Option<&str> {
+    let bytes = raw_open_attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'{' {
+            let end = find_matching_brace(raw_open_attrs, i + 1, false).ok()?;
+            i = end + 1;
+            continue;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'/' | b'>')
+        {
+            i += 1;
+        }
+        let attr_name = &raw_open_attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'{' {
+            let end = find_matching_brace(raw_open_attrs, i + 1, false).ok()?;
+            if attr_name.eq_ignore_ascii_case("define:vars") {
+                return Some(&raw_open_attrs[i + 1..end]);
+            }
+            i = end + 1;
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else if bytes[i] == b'`' {
+            let end = skip_js_delimited_token(raw_open_attrs, i, false, false, 0).ok()??;
+            i = end;
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 fn parse_astro_jsx_opening_tag(
