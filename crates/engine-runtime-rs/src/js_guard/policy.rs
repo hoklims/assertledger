@@ -6822,6 +6822,28 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    if self.is_candidate
+                        && self.expr_is_process_object(&m.object, 0)
+                        && matches!(
+                            prop,
+                            "on" | "once"
+                                | "off"
+                                | "addListener"
+                                | "prependListener"
+                                | "prependOnceListener"
+                                | "removeListener"
+                                | "removeAllListeners"
+                                | "setMaxListeners"
+                                | "emit"
+                                | "listeners"
+                                | "rawListeners"
+                                | "setUncaughtExceptionCaptureCallback"
+                                | "valueOf"
+                        )
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     if (self.is_candidate || self.uses_asymmetric_protected_ctor)
                         && matches!(prop, "onTestFailed" | "onTestFinished")
                     {
@@ -8370,6 +8392,36 @@ impl<'a> PolicyCtx<'a> {
             let obj = unwrap_ts_and_parens(&member.object);
 
             if self.is_candidate && CANDIDATE_FORBIDDEN_VI_METHODS.contains(&method) {
+                return true;
+            }
+
+            // In candidates, reject fluent/EventEmitter/mutating calls on `process` objects
+            // (`process.on(...)`, `process.once(...)`, `process.addListener(...)`, `process.emit(...)`,
+            // `process.valueOf()`, etc.) that return `process` itself or invoke callbacks with
+            // `this === process`, while preserving benign static readers (`cwd()`, `hrtime()`, etc.).
+            if self.is_candidate
+                && self.expr_is_process_object(obj, 0)
+                && !matches!(
+                    method,
+                    "cwd"
+                        | "uptime"
+                        | "hrtime"
+                        | "memoryUsage"
+                        | "cpuUsage"
+                        | "resourceUsage"
+                        | "umask"
+                        | "getuid"
+                        | "geteuid"
+                        | "getgid"
+                        | "getegid"
+                        | "getgroups"
+                        | "hasUncaughtExceptionCaptureCallback"
+                        | "getMaxListeners"
+                        | "listenerCount"
+                        | "eventNames"
+                        | "nextTick"
+                )
+            {
                 return true;
             }
 
@@ -12024,6 +12076,41 @@ impl<'a> PolicyCtx<'a> {
                             arg.as_expression()
                                 .is_some_and(|e| self.expr_is_process_object(e, depth + 1))
                         })
+                    }
+                    // Preserve `process` provenance fail-closed across fluent EventEmitter /
+                    // mutator calls (`process.on(...)`, `process.once(...)`, `process.addListener(...)`,
+                    // `process.valueOf()`, etc.), exempting only pure-data readers.
+                    Expression::StaticMemberExpression(m)
+                        if self.expr_is_process_object(&m.object, depth + 1) =>
+                    {
+                        !matches!(
+                            m.property.name.as_str(),
+                            "cwd"
+                                | "uptime"
+                                | "hrtime"
+                                | "memoryUsage"
+                                | "cpuUsage"
+                                | "resourceUsage"
+                                | "umask"
+                                | "getuid"
+                                | "geteuid"
+                                | "getgid"
+                                | "getegid"
+                                | "getgroups"
+                                | "hasUncaughtExceptionCaptureCallback"
+                                | "getMaxListeners"
+                                | "listenerCount"
+                                | "eventNames"
+                                | "kill"
+                                | "emit"
+                                | "nextTick"
+                                | "chdir"
+                        )
+                    }
+                    Expression::ComputedMemberExpression(m)
+                        if self.expr_is_process_object(&m.object, depth + 1) =>
+                    {
+                        true
                     }
                     other @ (Expression::ArrowFunctionExpression(_)
                     | Expression::FunctionExpression(_)) => {

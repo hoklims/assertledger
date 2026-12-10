@@ -3351,6 +3351,14 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('inline proc req seq', () => { Object.values((0, require('node:process'))); });\n",
         "import { test } from 'vitest';\ntest('inline v8 req throw', () => { throw require('node:v8').deserialize(new Uint8Array()); });\n",
         "import { test } from 'vitest';\ntest('inline json req throw', () => { throw require('./fake.json'); });\n",
+        // Fluent EventEmitter / `valueOf` calls on `process` return `process` itself (or invoke
+        // class methods with `this === process`), so preserve taint & block candidate reflection.
+        "import { test } from 'vitest';\ntest('proc on values', () => { Object.values(process.on('x', () => {})); });\n",
+        "import { test } from 'vitest';\ntest('proc once alias', () => { const p2 = process.once('x', () => {}); Object.values(p2); });\n",
+        "import { test } from 'vitest';\ntest('proc addListener', () => { Object.values(process.addListener('x', () => {})); });\n",
+        "import { test } from 'vitest';\ntest('proc valueOf', () => { Object.values(process.valueOf()); });\n",
+        "import { test } from 'vitest';\ntest('proc req on', () => { Object.values(require('node:process').on('x', () => {})); });\n",
+        "import { test } from 'vitest';\nclass Leak { m() { Object.values(this); } }\ntest('proc emit this', () => { const c = new Leak(); process.on('x', c.m); process.emit('x'); });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
@@ -3362,6 +3370,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(source_patches_global_js_assertion_api(
         "import * as p from 'node:process';\nexport const fns = Object.values(p);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const fns = Object.values(process.on('x', () => {}));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const p2 = process.once('x', () => {});\nexport const fns = Object.values(p2);\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const fns = Object.values(process.valueOf());\n"
+    ));
+    assert!(!source_patches_global_js_assertion_api(
+        "export function setupShutdown() { process.on('SIGINT', () => {}); }\n"
     ));
     assert!(source_patches_global_js_assertion_api(
         "export const fns = Object.values(require('node:process'));\n"
