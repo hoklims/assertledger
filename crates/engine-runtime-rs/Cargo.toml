@@ -15,6 +15,13 @@ crate-type = ["rlib"]
 core-rs = { path = "../core-rs" }
 engine-rs = { path = "../engine-rs" }
 indexmap = { version = "2", features = ["serde"] }
+oxc_allocator = "0.158.0"
+oxc_ast = "0.158.0"
+oxc_ast_visit = "0.158.0"
+oxc_parser = { version = "0.158.0", default-features = false }
+oxc_semantic = { version = "0.158.0", default-features = false }
+oxc_span = "0.158.0"
+oxc_syntax = "0.158.0"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
