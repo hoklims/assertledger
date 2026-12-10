@@ -534,15 +534,23 @@ pub(crate) fn is_dangerous_js_loader_module(spec: &str) -> bool {
             | "module"
             | "node:vm"
             | "vm"
+            | "node:repl"
+            | "repl"
+            | "node:wasi"
+            | "wasi"
             | "node:inspector"
             | "inspector"
             | "node:inspector/promises"
             | "inspector/promises"
     ) || base.starts_with("node:module/")
         || base.starts_with("node:vm/")
+        || base.starts_with("node:repl/")
+        || base.starts_with("node:wasi/")
         || base.starts_with("node:inspector/")
         || base.starts_with("module/")
         || base.starts_with("vm/")
+        || base.starts_with("repl/")
+        || base.starts_with("wasi/")
         || base.starts_with("inspector/")
 }
 
@@ -903,9 +911,41 @@ fn is_forbidden_candidate_string_key(s: &str) -> bool {
     is_internal_runner_state_name(s)
         || matches!(
             s,
-            "stacks"
-                | "showDiff"
+            "eval"
+                | "Function"
+                | "AsyncFunction"
+                | "GeneratorFunction"
+                | "AsyncGeneratorFunction"
+                | "globalThis"
+                | "getBuiltinModule"
+                | "createRequire"
+                | "_linkedBinding"
+                | "dlopen"
+                | "mainModule"
+                | "runInThisContext"
+                | "runInNewContext"
+                | "runInContext"
+                | "compileFunction"
+                | "stubGlobal"
+                | "unstubAllGlobals"
+                | "doMock"
+                | "doUnmock"
+                | "addEqualityTesters"
+                | "addSnapshotSerializer"
+                | "onTestFailed"
+                | "onTestFinished"
+                | "defineProperty"
+                | "defineProperties"
+                | "getOwnPropertyDescriptor"
+                | "getOwnPropertyDescriptors"
+                | "getOwnPropertyNames"
+                | "getOwnPropertySymbols"
+                | "prepareStackTrace"
+                | "AssertionError"
                 | "ChaiAssertionError"
+                | "matcherResult"
+                | "stacks"
+                | "showDiff"
                 | "constructor"
                 | "__proto__"
                 | "prototype"

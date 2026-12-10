@@ -3372,12 +3372,29 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test, vi } from 'vitest';\nimport { parseArgs } from 'node:util';\ntest('mockRejectedValue opaque', async () => { const fn = vi.fn().mockRejectedValue(parseArgs({ strict: false, args: [] }).values); await fn(); });\n",
         "import { makeObj } from '../src/utils';\nimport { test } from 'vitest';\ntest('opaque helper throw', () => { throw makeObj(); });\n",
         "import { test } from 'vitest';\ntest('mutated plain obj throw', () => { const o: any = { code: 'E' }; o.actual = 1; throw o; });\n",
+        // `node:repl` / `node:wasi` and dangerous execution/reflection/mutator string keys
+        // (`eval`, `getBuiltinModule`, `defineProperty`, `addEqualityTesters`, etc.) MUST be
+        // rejected before helper indirection (`invoke(server, 'eval', ...)`).
+        "import repl from 'node:repl';\nimport { test } from 'vitest';\ntest('repl import', () => { void repl; });\n",
+        "import { test } from 'vitest';\ntest('repl require', () => { void require('node:repl'); });\n",
+        "import { WASI } from 'node:wasi';\nimport { test } from 'vitest';\ntest('wasi import', () => { void WASI; });\n",
+        "import { invoke } from '../src/utils';\nimport { test } from 'vitest';\ntest('eval key helper', () => { invoke({}, 'eval', '1+1'); });\n",
+        "import { invoke } from '../src/utils';\nimport { test } from 'vitest';\ntest('eval sliced key', () => { invoke({}, 'xeval'.slice(1), '1+1'); });\n",
+        "import { invoke } from '../src/utils';\nimport { test } from 'vitest';\ntest('builtin key helper', () => { invoke({}, 'getBuiltinModule', 'node:vm'); });\n",
+        "import { invoke } from '../src/utils';\nimport { test } from 'vitest';\ntest('defineProp key helper', () => { invoke(Object, 'defineProperty', {}, 'x', {}); });\n",
+        "import { invoke } from '../src/utils';\nimport { test } from 'vitest';\ntest('eq tester key helper', () => { invoke({}, 'addEqualityTesters', []); });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
             "expected candidate Proxy/destructuring/deserialized rejection for: {bad_proxy}"
         );
     }
+    assert!(source_patches_global_js_assertion_api(
+        "import repl from 'node:repl';\nexport const start = repl.start;\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const r = require('repl');\n"
+    ));
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect, vi } from 'vitest';\ntest('safe throws and rejections', async () => { const err = new Error('boom'); expect(() => { throw err; }).toThrow('boom'); expect(() => { throw 'oops'; }).toThrow(); expect(() => { throw { code: 'ENOENT', message: 'missing' }; }).toThrow(); try { throw new TypeError('inner'); } catch (e) { expect(() => { throw e; }).toThrow(TypeError); } await expect(Promise.reject(new RangeError('bad'))).rejects.toThrow(RangeError); const fn = vi.fn().mockRejectedValue(new Error('fail')); await expect(fn()).rejects.toThrow('fail'); });\n"
     ));
