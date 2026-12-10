@@ -1244,6 +1244,13 @@ fn match_simple_regex(haystack: &str, pattern: &str, case_insensitive: bool) -> 
     Some(haystack[idx..idx + lit.len()].to_string())
 }
 
+fn is_node_process_module(spec: &str) -> bool {
+    let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
+    matches!(base, "node:process" | "process")
+        || base.starts_with("node:process/")
+        || base.starts_with("process/")
+}
+
 fn is_node_deserializer_module(spec: &str) -> bool {
     let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
     matches!(
@@ -1358,6 +1365,7 @@ struct PolicyCtx<'a> {
     opaque_object_symbols: HashSet<SymbolId>,
     deserializer_symbols: HashSet<SymbolId>,
     process_namespace_symbols: HashSet<SymbolId>,
+    process_returning_fn_symbols: HashSet<SymbolId>,
     opaque_returning_fn_symbols: HashSet<SymbolId>,
     promise_reject_symbols: HashSet<SymbolId>,
     promise_resolvers_symbols: HashSet<SymbolId>,
@@ -1417,6 +1425,7 @@ impl<'a> PolicyCtx<'a> {
             opaque_object_symbols: HashSet::new(),
             deserializer_symbols: HashSet::new(),
             process_namespace_symbols: HashSet::new(),
+            process_returning_fn_symbols: HashSet::new(),
             opaque_returning_fn_symbols: HashSet::new(),
             promise_reject_symbols: HashSet::new(),
             promise_resolvers_symbols: HashSet::new(),
@@ -6808,20 +6817,7 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                     if prop == "binding"
-                        && (self.is_candidate
-                            || matches!(
-                                unwrap_ts_and_parens(&m.object),
-                                Expression::Identifier(id)
-                                    if id.name.as_str() == "process"
-                                        || self
-                                            .ref_symbol(id)
-                                            .is_some_and(|s| self.process_namespace_symbols.contains(&s))
-                            )
-                            || matches!(
-                                unwrap_ts_and_parens(&m.object),
-                                Expression::StaticMemberExpression(inner)
-                                    if inner.property.name.as_str() == "process"
-                            ))
+                        && (self.is_candidate || self.expr_is_process_object(&m.object, 0))
                     {
                         self.rejected = true;
                         return;
@@ -6982,14 +6978,16 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                     // Block `Object[...]` / `Function[...]` / `Error[...]` / `Reflect[...]` / `process[...]`
-                    // as well as computed access on imported `node:process` namespaces/defaults.
-                    if let Expression::Identifier(obj) = unwrap_ts_and_parens(&m.object)
-                        && (matches!(
-                            obj.name.as_str(),
-                            "Object" | "Function" | "Error" | "Reflect" | "process" | "vi"
-                        ) || self
-                            .ref_symbol(obj)
-                            .is_some_and(|s| self.process_namespace_symbols.contains(&s)))
+                    // as well as computed access on imported/required `node:process` namespaces/defaults.
+                    if self.expr_is_process_object(&m.object, 0)
+                        || matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(obj)
+                                if matches!(
+                                    obj.name.as_str(),
+                                    "Object" | "Function" | "Error" | "Reflect" | "process" | "vi"
+                                )
+                        )
                     {
                         self.rejected = true;
                         return;
@@ -7043,6 +7041,10 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::ForInStatement(fi) => {
+                    if self.expr_touches_protected_or_global(&fi.right) {
+                        self.rejected = true;
+                        return;
+                    }
                     if let Some(at) = fi.left.as_assignment_target()
                         && self.assignment_target_is_forbidden(at, false)
                     {
@@ -8335,6 +8337,13 @@ impl<'a> PolicyCtx<'a> {
                 {
                     return true;
                 }
+                if self.is_candidate
+                    && is_node_process_module(&spec)
+                    && !self.is_direct_static_member_object(call_node_id)
+                    && !self.is_simple_var_decl_init(call_node_id)
+                {
+                    return true;
+                }
                 if self.profile.is_trusted_assertion_module(&spec) {
                     if !self.is_candidate {
                         let root_kind = if matches!(
@@ -8745,56 +8754,49 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
-        // 2b. Propagate `process_namespace_symbols` through local aliases, CJS `require('node:process')`,
-        //     and object spread copies (`const copy = { ...p }`) so reflective enumeration on aliases
-        //     is rejected in both candidate and workspace files.
+        // 2b. Propagate `process_namespace_symbols` and `process_returning_fn_symbols` through
+        //     local aliases, CJS `require('node:process')`, object spread/assign copies,
+        //     reassignments, and helper functions returning `process` so reflective enumeration
+        //     on inline or aliased process values is rejected in both candidate and workspace files.
         for _ in 0..4 {
             let mut changed = false;
             for node in self.nodes.iter() {
-                let AstKind::VariableDeclarator(vd) = node.kind() else {
-                    continue;
-                };
-                let Some(init) = &vd.init else {
-                    continue;
-                };
-                let is_proc_alias = match unwrap_ts_and_parens(init) {
-                    Expression::Identifier(id) => {
-                        (id.name.as_str() == "process" && self.ref_symbol(id).is_none())
-                            || self
-                                .ref_symbol(id)
-                                .is_some_and(|s| self.process_namespace_symbols.contains(&s))
+                match node.kind() {
+                    AstKind::VariableDeclarator(vd) => {
+                        let Some(init) = &vd.init else {
+                            continue;
+                        };
+                        if let BindingPattern::BindingIdentifier(bid) = &vd.id
+                            && let Some(sym) = bid.symbol_id.get()
+                        {
+                            if self.expr_is_process_object(init, 0) {
+                                changed |= self.process_namespace_symbols.insert(sym);
+                            } else if self.expr_is_fn_returning_process(init) {
+                                changed |= self.process_returning_fn_symbols.insert(sym);
+                            }
+                        }
                     }
-                    Expression::CallExpression(call) => {
-                        matches!(
-                            unwrap_ts_and_parens(&call.callee),
-                            Expression::Identifier(id)
-                                if id.name.as_str() == "require" && self.ref_symbol(id).is_none()
-                        ) && call
-                            .arguments
-                            .first()
-                            .and_then(|a| a.as_expression())
-                            .and_then(|e| static_string_literal(e, self.source))
-                            .is_some_and(|(spec, _)| matches!(spec.as_str(), "node:process" | "process"))
+                    AstKind::AssignmentExpression(assign) => {
+                        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                            && let Some(sym) = self.ref_symbol(id)
+                        {
+                            if self.expr_is_process_object(&assign.right, 0) {
+                                changed |= self.process_namespace_symbols.insert(sym);
+                            } else if self.expr_is_fn_returning_process(&assign.right) {
+                                changed |= self.process_returning_fn_symbols.insert(sym);
+                            }
+                        }
                     }
-                    Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| {
-                        matches!(
-                            p,
-                            ObjectPropertyKind::SpreadProperty(sp)
-                                if matches!(
-                                    unwrap_ts_and_parens(&sp.argument),
-                                    Expression::Identifier(id)
-                                        if (id.name.as_str() == "process" && self.ref_symbol(id).is_none())
-                                            || self.ref_symbol(id).is_some_and(|s| self.process_namespace_symbols.contains(&s))
-                                )
-                        )
-                    }),
-                    _ => false,
-                };
-                if is_proc_alias
-                    && let BindingPattern::BindingIdentifier(bid) = &vd.id
-                    && let Some(sym) = bid.symbol_id.get()
-                {
-                    changed |= self.process_namespace_symbols.insert(sym);
+                    AstKind::Function(func) => {
+                        if let Some(id) = &func.id
+                            && let Some(sym) = id.symbol_id.get()
+                            && let Some(body) = &func.body
+                            && self.function_body_returns_process(body)
+                        {
+                            changed |= self.process_returning_fn_symbols.insert(sym);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if !changed {
@@ -9023,15 +9025,20 @@ impl<'a> PolicyCtx<'a> {
                 }
                 _ => false,
             },
-            Expression::CallExpression(call) => match unwrap_ts_and_parens(&call.callee) {
-                Expression::StaticMemberExpression(m) => {
-                    self.expr_is_deserializer_source(&m.object)
+            Expression::CallExpression(call) => {
+                if self.call_is_deserializer_or_json_require(call) {
+                    return true;
                 }
-                Expression::Identifier(id) => self
-                    .ref_symbol(id)
-                    .is_some_and(|s| self.deserializer_symbols.contains(&s)),
-                _ => false,
-            },
+                match unwrap_ts_and_parens(&call.callee) {
+                    Expression::StaticMemberExpression(m) => {
+                        self.expr_is_deserializer_source(&m.object)
+                    }
+                    Expression::Identifier(id) => self
+                        .ref_symbol(id)
+                        .is_some_and(|s| self.deserializer_symbols.contains(&s)),
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
@@ -11395,53 +11402,64 @@ impl<'a> PolicyCtx<'a> {
             Expression::ComputedMemberExpression(m) => {
                 self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
             }
-            Expression::CallExpression(call) => match unwrap_ts_and_parens(&call.callee) {
-                Expression::StaticMemberExpression(m) => {
-                    let prop = m.property.name.as_str();
-                    if matches!(prop, "json" | "deserialize" | "readValue") {
-                        return true;
-                    }
-                    if prop == "then"
-                        && self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
-                    {
-                        return true;
-                    }
-                    if self.expr_is_deserializer_source(&m.object)
-                        || self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
-                    {
-                        return true;
-                    }
-                    match unwrap_ts_and_parens(&m.object) {
-                        Expression::Identifier(id) if id.name.as_str() == "JSON" => prop == "parse",
-                        Expression::Identifier(id) if id.name.as_str() == "Object" => {
-                            prop == "fromEntries"
-                                || (prop == "assign"
-                                    && !self.object_assign_sources_are_strictly_safe_literals(call))
-                                || (prop == "create"
-                                    && call.arguments.iter().any(|arg| {
-                                        arg.as_expression().is_some_and(|e| {
-                                            self.expr_is_opaque_deserialized_object(e, depth + 1)
-                                        })
-                                    }))
+            Expression::CallExpression(call) => {
+                if self.call_is_deserializer_or_json_require(call) {
+                    return true;
+                }
+                match unwrap_ts_and_parens(&call.callee) {
+                    Expression::StaticMemberExpression(m) => {
+                        let prop = m.property.name.as_str();
+                        if matches!(prop, "json" | "deserialize" | "readValue") {
+                            return true;
                         }
-                        _ => false,
+                        if prop == "then"
+                            && self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+                        {
+                            return true;
+                        }
+                        if self.expr_is_deserializer_source(&m.object)
+                            || self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+                        {
+                            return true;
+                        }
+                        match unwrap_ts_and_parens(&m.object) {
+                            Expression::Identifier(id) if id.name.as_str() == "JSON" => {
+                                prop == "parse"
+                            }
+                            Expression::Identifier(id) if id.name.as_str() == "Object" => {
+                                prop == "fromEntries"
+                                    || (prop == "assign"
+                                        && !self
+                                            .object_assign_sources_are_strictly_safe_literals(call))
+                                    || (prop == "create"
+                                        && call.arguments.iter().any(|arg| {
+                                            arg.as_expression().is_some_and(|e| {
+                                                self.expr_is_opaque_deserialized_object(
+                                                    e,
+                                                    depth + 1,
+                                                )
+                                            })
+                                        }))
+                            }
+                            _ => false,
+                        }
                     }
+                    Expression::ComputedMemberExpression(m) => {
+                        self.expr_is_deserializer_source(&m.object)
+                            || self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
+                    }
+                    Expression::Identifier(id) => {
+                        id.name.as_str() == "structuredClone"
+                            || self.ref_symbol(id).is_some_and(|s| {
+                                self.deserializer_symbols.contains(&s)
+                                    || self.opaque_returning_fn_symbols.contains(&s)
+                            })
+                    }
+                    other @ (Expression::ArrowFunctionExpression(_)
+                    | Expression::FunctionExpression(_)) => self.expr_is_fn_returning_opaque(other),
+                    _ => false,
                 }
-                Expression::ComputedMemberExpression(m) => {
-                    self.expr_is_deserializer_source(&m.object)
-                        || self.expr_is_opaque_deserialized_object(&m.object, depth + 1)
-                }
-                Expression::Identifier(id) => {
-                    id.name.as_str() == "structuredClone"
-                        || self.ref_symbol(id).is_some_and(|s| {
-                            self.deserializer_symbols.contains(&s)
-                                || self.opaque_returning_fn_symbols.contains(&s)
-                        })
-                }
-                other @ (Expression::ArrowFunctionExpression(_)
-                | Expression::FunctionExpression(_)) => self.expr_is_fn_returning_opaque(other),
-                _ => false,
-            },
+            }
             Expression::NewExpression(ne) => {
                 self.expr_is_deserializer_source(expr)
                     || match unwrap_ts_and_parens(&ne.callee) {
@@ -11843,7 +11861,213 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn call_require_static_spec(&self, call: &CallExpression<'_>) -> Option<String> {
+        let Expression::Identifier(id) = unwrap_ts_and_parens(&call.callee) else {
+            return None;
+        };
+        if id.name.as_str() != "require" || self.ref_symbol(id).is_some() {
+            return None;
+        }
+        let arg = call.arguments.first()?.as_expression()?;
+        static_string_literal(arg, self.source).map(|(spec, _)| spec)
+    }
+
+    fn call_is_process_require(&self, call: &CallExpression<'_>) -> bool {
+        self.call_require_static_spec(call)
+            .as_deref()
+            .is_some_and(is_node_process_module)
+    }
+
+    fn call_is_deserializer_or_json_require(&self, call: &CallExpression<'_>) -> bool {
+        self.call_require_static_spec(call)
+            .as_deref()
+            .is_some_and(|spec| {
+                let base = spec.trim().split(['?', '#']).next().unwrap_or(spec.trim());
+                is_node_deserializer_module(spec) || base.to_ascii_lowercase().ends_with(".json")
+            })
+    }
+
+    fn call_is_protected_require(&self, call: &CallExpression<'_>) -> bool {
+        self.call_require_static_spec(call)
+            .as_deref()
+            .is_some_and(|spec| {
+                is_node_process_module(spec)
+                    || is_dangerous_js_loader_module(spec)
+                    || self.profile.is_trusted_assertion_module(spec)
+                    || self.profile.is_assertion_module_subpath_or_query(spec)
+                    || matches!(spec, "vitest" | "@jest/globals")
+            })
+    }
+
+    fn is_simple_var_decl_init(&self, expr_node_id: NodeId) -> bool {
+        let mut cur = expr_node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_) => {
+                    cur = p;
+                }
+                AstKind::VariableDeclarator(vd) => {
+                    return vd
+                        .init
+                        .as_ref()
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(cur).span())
+                        && matches!(&vd.id, BindingPattern::BindingIdentifier(_));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn function_body_returns_process(&self, body: &oxc_ast::ast::FunctionBody<'_>) -> bool {
+        fn stmt_returns_process(ctx: &PolicyCtx<'_>, stmt: &Statement<'_>) -> bool {
+            match stmt {
+                Statement::ReturnStatement(ret) => ret
+                    .argument
+                    .as_ref()
+                    .is_some_and(|e| ctx.expr_is_process_object(e, 0)),
+                Statement::BlockStatement(b) => b.body.iter().any(|s| stmt_returns_process(ctx, s)),
+                Statement::IfStatement(ifs) => {
+                    stmt_returns_process(ctx, &ifs.consequent)
+                        || ifs
+                            .alternate
+                            .as_ref()
+                            .is_some_and(|alt| stmt_returns_process(ctx, alt))
+                }
+                Statement::TryStatement(ts) => {
+                    ts.block.body.iter().any(|s| stmt_returns_process(ctx, s))
+                        || ts.handler.as_ref().is_some_and(|h| {
+                            h.body.body.iter().any(|s| stmt_returns_process(ctx, s))
+                        })
+                        || ts
+                            .finalizer
+                            .as_ref()
+                            .is_some_and(|f| f.body.iter().any(|s| stmt_returns_process(ctx, s)))
+                }
+                _ => false,
+            }
+        }
+        body.statements
+            .iter()
+            .any(|s| stmt_returns_process(self, s))
+    }
+
+    fn expr_is_fn_returning_process(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(arrow) => {
+                if let Some(body_expr) = arrow.body.as_expression() {
+                    return self.expr_is_process_object(body_expr, 0);
+                }
+                if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &arrow.body {
+                    return self.function_body_returns_process(body);
+                }
+                false
+            }
+            Expression::FunctionExpression(func) => func
+                .body
+                .as_ref()
+                .is_some_and(|body| self.function_body_returns_process(body)),
+            Expression::Identifier(id) => self
+                .ref_symbol(id)
+                .is_some_and(|s| self.process_returning_fn_symbols.contains(&s)),
+            _ => false,
+        }
+    }
+
+    fn expr_is_process_object(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => {
+                (id.name.as_str() == "process" && self.ref_symbol(id).is_none())
+                    || self
+                        .ref_symbol(id)
+                        .is_some_and(|s| self.process_namespace_symbols.contains(&s))
+            }
+            Expression::StaticMemberExpression(m) => m.property.name.as_str() == "process",
+            Expression::CallExpression(call) => {
+                if self.call_is_process_require(call) {
+                    return true;
+                }
+                match unwrap_ts_and_parens(&call.callee) {
+                    Expression::Identifier(id) => {
+                        if id.name.as_str() == "structuredClone" && self.ref_symbol(id).is_none() {
+                            return call
+                                .arguments
+                                .first()
+                                .and_then(|a| a.as_expression())
+                                .is_some_and(|e| self.expr_is_process_object(e, depth + 1));
+                        }
+                        self.ref_symbol(id)
+                            .is_some_and(|s| self.process_returning_fn_symbols.contains(&s))
+                    }
+                    Expression::StaticMemberExpression(m)
+                        if matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(id)
+                                if id.name.as_str() == "Object" && self.ref_symbol(id).is_none()
+                        ) && matches!(
+                            m.property.name.as_str(),
+                            "assign" | "freeze" | "seal" | "create" | "preventExtensions"
+                        ) =>
+                    {
+                        call.arguments.iter().any(|arg| {
+                            arg.as_expression()
+                                .is_some_and(|e| self.expr_is_process_object(e, depth + 1))
+                        })
+                    }
+                    other @ (Expression::ArrowFunctionExpression(_)
+                    | Expression::FunctionExpression(_)) => {
+                        self.expr_is_fn_returning_process(other)
+                    }
+                    _ => false,
+                }
+            }
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| {
+                matches!(
+                    p,
+                    ObjectPropertyKind::SpreadProperty(sp)
+                        if self.expr_is_process_object(&sp.argument, depth + 1)
+                )
+            }),
+            Expression::SequenceExpression(seq) => seq
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_is_process_object(last, depth + 1)),
+            Expression::LogicalExpression(l) => {
+                self.expr_is_process_object(&l.left, depth + 1)
+                    || self.expr_is_process_object(&l.right, depth + 1)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_process_object(&c.consequent, depth + 1)
+                    || self.expr_is_process_object(&c.alternate, depth + 1)
+            }
+            Expression::AssignmentExpression(a) => self.expr_is_process_object(&a.right, depth + 1),
+            Expression::AwaitExpression(a) => self.expr_is_process_object(&a.argument, depth + 1),
+            _ => false,
+        }
+    }
+
     fn expr_touches_protected_or_global(&self, expr: &Expression<'_>) -> bool {
+        self.expr_touches_protected_or_global_inner(expr, 0)
+    }
+
+    fn expr_touches_protected_or_global_inner(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if self.expr_is_process_object(expr, depth) {
+            return true;
+        }
         match unwrap_ts_and_parens(expr) {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
@@ -11859,10 +12083,101 @@ impl<'a> PolicyCtx<'a> {
             }
             Expression::StaticMemberExpression(m) => {
                 m.property.name.as_str() == "prototype"
-                    || self.expr_touches_protected_or_global(&m.object)
+                    || self.expr_touches_protected_or_global_inner(&m.object, depth + 1)
             }
             Expression::ComputedMemberExpression(m) => {
-                self.expr_touches_protected_or_global(&m.object)
+                self.expr_touches_protected_or_global_inner(&m.object, depth + 1)
+            }
+            Expression::CallExpression(call) => {
+                if self.call_is_protected_require(call) {
+                    return true;
+                }
+                match unwrap_ts_and_parens(&call.callee) {
+                    Expression::StaticMemberExpression(m)
+                        if matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(id)
+                                if id.name.as_str() == "Object" && self.ref_symbol(id).is_none()
+                        ) && matches!(
+                            m.property.name.as_str(),
+                            "assign" | "freeze" | "seal" | "create" | "preventExtensions"
+                        ) =>
+                    {
+                        call.arguments.iter().any(|arg| {
+                            arg.as_expression().is_some_and(|e| {
+                                self.expr_touches_protected_or_global_inner(e, depth + 1)
+                            })
+                        })
+                    }
+                    Expression::Identifier(id)
+                        if id.name.as_str() == "structuredClone"
+                            && self.ref_symbol(id).is_none() =>
+                    {
+                        call.arguments
+                            .first()
+                            .and_then(|a| a.as_expression())
+                            .is_some_and(|e| {
+                                self.expr_touches_protected_or_global_inner(e, depth + 1)
+                            })
+                    }
+                    Expression::ArrowFunctionExpression(af) => {
+                        if let Some(body_expr) = af.body.as_expression() {
+                            return self
+                                .expr_touches_protected_or_global_inner(body_expr, depth + 1);
+                        }
+                        if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(body) = &af.body {
+                            return body.statements.iter().any(|st| {
+                                matches!(
+                                    st,
+                                    Statement::ReturnStatement(r)
+                                        if r.argument.as_ref().is_some_and(|e| {
+                                            self.expr_touches_protected_or_global_inner(e, depth + 1)
+                                        })
+                                )
+                            });
+                        }
+                        false
+                    }
+                    Expression::FunctionExpression(func) => {
+                        func.body.as_ref().is_some_and(|body| {
+                            body.statements.iter().any(|st| {
+                            matches!(
+                                st,
+                                Statement::ReturnStatement(r)
+                                    if r.argument.as_ref().is_some_and(|e| {
+                                        self.expr_touches_protected_or_global_inner(e, depth + 1)
+                                    })
+                            )
+                        })
+                        })
+                    }
+                    _ => false,
+                }
+            }
+            Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| {
+                matches!(
+                    p,
+                    ObjectPropertyKind::SpreadProperty(sp)
+                        if self.expr_touches_protected_or_global_inner(&sp.argument, depth + 1)
+                )
+            }),
+            Expression::SequenceExpression(seq) => seq
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_touches_protected_or_global_inner(last, depth + 1)),
+            Expression::LogicalExpression(l) => {
+                self.expr_touches_protected_or_global_inner(&l.left, depth + 1)
+                    || self.expr_touches_protected_or_global_inner(&l.right, depth + 1)
+            }
+            Expression::ConditionalExpression(c) => {
+                self.expr_touches_protected_or_global_inner(&c.consequent, depth + 1)
+                    || self.expr_touches_protected_or_global_inner(&c.alternate, depth + 1)
+            }
+            Expression::AssignmentExpression(a) => {
+                self.expr_touches_protected_or_global_inner(&a.right, depth + 1)
+            }
+            Expression::AwaitExpression(a) => {
+                self.expr_touches_protected_or_global_inner(&a.argument, depth + 1)
             }
             _ => false,
         }

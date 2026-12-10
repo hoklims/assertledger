@@ -3337,6 +3337,20 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor local helper', () => { const slice1 = (s: string) => s.slice(1); get([], slice1('xconstructor')); });\n",
         "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor split destructure', () => { const [, k] = 'xconstructor'.split('x'); get([], k); });\n",
         "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor filter join', () => { const k = 'xconstructor'.split('').filter((_, i) => i > 0).join(''); get([], k); });\n",
+        // Inline `require('node:process')` / `require('process')` and inline deserializer/JSON
+        // requires MUST be protected from reflective enumeration, aliasing, and forged throws.
+        "import { test } from 'vitest';\ntest('inline proc req values', () => { Object.values(require('node:process')); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req bare', () => { Object.entries(require('process')); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req spread', () => { const c = { ...require('node:process') }; Object.values(c); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req assign', () => { Object.values(Object.assign({}, require('node:process'))); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req forin', () => { for (const k in require('node:process')) { void k; } });\n",
+        "import { test } from 'vitest';\ntest('inline proc req computed', () => { void require('node:process')['env']; });\n",
+        "import { test } from 'vitest';\ntest('inline proc req fn', () => { function getP() { return require('node:process'); } Object.values(getP()); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req reassign', () => { let x: any; x = require('node:process'); Object.values(x); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req iife', () => { Object.values((() => require('node:process'))()); });\n",
+        "import { test } from 'vitest';\ntest('inline proc req seq', () => { Object.values((0, require('node:process'))); });\n",
+        "import { test } from 'vitest';\ntest('inline v8 req throw', () => { throw require('node:v8').deserialize(new Uint8Array()); });\n",
+        "import { test } from 'vitest';\ntest('inline json req throw', () => { throw require('./fake.json'); });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
@@ -3350,6 +3364,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import * as p from 'node:process';\nexport const fns = Object.values(p);\n"
     ));
     assert!(source_patches_global_js_assertion_api(
+        "export const fns = Object.values(require('node:process'));\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export function getP() { return require('node:process'); }\nexport const fns = Object.values(getP());\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "export const fns = Object.values({ ...require('node:process') });\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "for (const k in require('node:process')) { void k; }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
         "export { default as p } from 'node:process';\n"
     ));
     assert!(source_patches_global_js_assertion_api(
@@ -3357,6 +3383,9 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(!source_shadows_js_assertion_api(
         "import * as p from 'node:process';\nimport { test, expect } from 'vitest';\ntest('proc safe static', () => { expect(typeof p.cwd()).toBe('string'); });\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect } from 'vitest';\ntest('proc req safe static', () => { const p = require('node:process'); expect(typeof p.cwd()).toBe('string'); expect(typeof require('node:process').cwd()).toBe('string'); });\n"
     ));
     assert!(!source_shadows_js_assertion_api(
         "import { test, expect } from 'vitest';\nclass Box { value: string; constructor(v: string) { this.value = v; } }\ntest('benign slice and class constructor', () => { const s = 'xhello'.slice(1); expect(new Box(s).value).toBe('hello'); });\n"
