@@ -804,7 +804,21 @@ async fn resolve_cargo_workspace_members(
                     };
                     let src_canon = engine_rs::common::node_realpath(Path::new(src_path))
                         .unwrap_or_else(|_| PathBuf::from(src_path));
-                    if !src_canon.starts_with(&canon) && is_testable {
+                    let target_unreachable_by_rs_walk = !src_canon.starts_with(&canon)
+                        || src_canon.extension().and_then(|e| e.to_str()) != Some("rs")
+                        || src_canon.strip_prefix(&canon).ok().is_some_and(|rel| {
+                            rel.components().any(|c| {
+                                matches!(
+                                    c.as_os_str().to_string_lossy().as_ref(),
+                                    ".git"
+                                        | "node_modules"
+                                        | ".assertledger"
+                                        | ".testforge"
+                                        | "target"
+                                )
+                            })
+                        });
+                    if is_testable && target_unreachable_by_rs_walk {
                         external_target_pkgs.insert(name.to_string());
                     }
                     let kinds: Vec<&str> = target

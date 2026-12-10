@@ -1190,3 +1190,110 @@ async fn custom_bin_path_shared_module_and_disabled_lib_test_false_honor_cargo_s
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn non_rs_cargo_target_source_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-non-rs-target-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_odd_ext/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_odd_ext/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_literal\", \"crates/pkg_odd_ext\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/Cargo.toml"),
+        "[package]\nname = \"pkg_literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_odd_ext/Cargo.toml"),
+        "[package]\nname = \"pkg_odd_ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[test]]\nname = \"odd_target\"\npath = \"tests/odd_target.txt\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/pkg_odd_ext/src/lib.rs"), "").unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_odd_ext/tests/odd_target.txt"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "compile_error!(\"unrelated pure crate must still not be built\");\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("non-rs target observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing non-.rs [[test]] target in sibling package must never be skipped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
