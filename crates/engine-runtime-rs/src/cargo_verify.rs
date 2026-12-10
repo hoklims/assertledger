@@ -615,6 +615,8 @@ struct CargoWorkspaceMetadata {
     /// Workspace member packages that declare 2+ lib/bin crate roots (e.g. `src/lib.rs` and
     /// `src/main.rs`) where a shared submodule like `src/shared.rs` can belong to multiple targets.
     multi_crate_root_pkgs: BTreeSet<String>,
+    /// Workspace member packages that have a doctest-enabled library target (`doctest != false`).
+    doctest_pkgs: BTreeSet<String>,
     /// Workspace member packages that cannot safely be target-restricted or excluded in Pass 1
     /// (e.g. targets outside package dir, `harness = false`, multiple targets sharing one
     /// `src_path`, testable examples/benches, or `std`/`core` dependency aliases).
@@ -657,6 +659,7 @@ async fn resolve_cargo_workspace_members(
     let mut members = HashMap::new();
     let mut target_by_src_path = HashMap::new();
     let mut multi_crate_root_pkgs = BTreeSet::new();
+    let mut doctest_pkgs = BTreeSet::new();
     let mut external_target_pkgs = BTreeSet::new();
     for pkg in packages {
         let Some(id) = pkg.get("id").and_then(Value::as_str) else {
@@ -711,6 +714,9 @@ async fn resolve_cargo_workspace_members(
                         )
                     }) {
                         crate_root_count += 1;
+                        if target.get("doctest") != Some(&Value::Bool(false)) {
+                            doctest_pkgs.insert(name.to_string());
+                        }
                         Some(CargoTargetKind::Lib)
                     } else if kinds.contains(&"bin") {
                         crate_root_count += 1;
@@ -758,6 +764,7 @@ async fn resolve_cargo_workspace_members(
             members,
             target_by_src_path,
             multi_crate_root_pkgs,
+            doctest_pkgs,
             external_target_pkgs,
         })
     }
@@ -833,8 +840,36 @@ fn is_rust_ident_token(tok: &str) -> bool {
     }
 }
 
+/// Conservatively detects whether raw Rust source contains doc comments (`///`, `//!`, `/**`,
+/// `/*!`) that `cargo test` could execute as doctests on a library target.
+fn source_contains_rust_doc_comment(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 2 < len {
+        if bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            if bytes[i + 2] == b'!' {
+                return true;
+            }
+            if bytes[i + 2] == b'/' && bytes.get(i + 3) != Some(&b'/') {
+                return true;
+            }
+        } else if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            if bytes[i + 2] == b'!' {
+                return true;
+            }
+            if bytes[i + 2] == b'*' && !matches!(bytes.get(i + 3), Some(b'/' | b'*')) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 struct RustTestCoverageScan {
     may_generate: bool,
+    has_doc_items: bool,
     test_attr_count: usize,
     token_tests: Vec<String>,
 }
@@ -845,6 +880,7 @@ struct RustTestCoverageScan {
 /// `#[\ntest\n]` or commented `#[/* c */ test]`) so any discrepancy with
 /// `extract_rust_qualified_tests` marks the owning package as unscoped.
 fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
+    let has_doc_items = source_contains_rust_doc_comment(source);
     let tokens = tokenize_rust_for_shadow_scan(source);
     let len = tokens.len();
 
@@ -856,6 +892,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
         if tokens[i] == "macro_rules" && tokens.get(i + 1).map(String::as_str) == Some("!") {
             return RustTestCoverageScan {
                 may_generate: true,
+                has_doc_items,
                 test_attr_count: 0,
                 token_tests: Vec::new(),
             };
@@ -863,6 +900,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
         if tokens[i] == "extern" && tokens.get(i + 1).map(String::as_str) == Some("crate") {
             return RustTestCoverageScan {
                 may_generate: true,
+                has_doc_items,
                 test_attr_count: 0,
                 token_tests: Vec::new(),
             };
@@ -872,6 +910,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
         {
             return RustTestCoverageScan {
                 may_generate: true,
+                has_doc_items,
                 test_attr_count: 0,
                 token_tests: Vec::new(),
             };
@@ -908,6 +947,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                 {
                     return RustTestCoverageScan {
                         may_generate: true,
+                        has_doc_items,
                         test_attr_count: 0,
                         token_tests: Vec::new(),
                     };
@@ -920,6 +960,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                 {
                     return RustTestCoverageScan {
                         may_generate: true,
+                        has_doc_items,
                         test_attr_count: 0,
                         token_tests: Vec::new(),
                     };
@@ -1002,6 +1043,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                 if depth != 0 {
                     return RustTestCoverageScan {
                         may_generate: true,
+                        has_doc_items,
                         test_attr_count,
                         token_tests,
                     };
@@ -1010,6 +1052,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                 if attr.is_empty() {
                     return RustTestCoverageScan {
                         may_generate: true,
+                        has_doc_items,
                         test_attr_count,
                         token_tests,
                     };
@@ -1046,7 +1089,6 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                                 | "deny"
                                 | "forbid"
                                 | "expect"
-                                | "doc"
                                 | "inline"
                                 | "cold"
                                 | "must_use"
@@ -1102,6 +1144,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                 if !allowed_attr {
                     return RustTestCoverageScan {
                         may_generate: true,
+                        has_doc_items,
                         test_attr_count,
                         token_tests,
                     };
@@ -1123,6 +1166,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
             if has_glob_use {
                 return RustTestCoverageScan {
                     may_generate: true,
+                    has_doc_items,
                     test_attr_count,
                     token_tests,
                 };
@@ -1131,6 +1175,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
             if !is_builtin_non_test_macro(macro_name) {
                 return RustTestCoverageScan {
                     may_generate: true,
+                    has_doc_items,
                     test_attr_count,
                     token_tests,
                 };
@@ -1146,6 +1191,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                 if !matches!(root, "std" | "core") {
                     return RustTestCoverageScan {
                         may_generate: true,
+                        has_doc_items,
                         test_attr_count,
                         token_tests,
                     };
@@ -1157,6 +1203,7 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
 
     RustTestCoverageScan {
         may_generate: false,
+        has_doc_items,
         test_attr_count,
         token_tests,
     }
@@ -4980,6 +5027,26 @@ fn discover_baseline_targets_and_tests(
                 let scan = scan_rust_source_for_test_coverage(&content);
                 if scan.may_generate {
                     mark_unscoped(&mut pkg_opt_cached);
+                } else if scan.has_doc_items {
+                    // Doc comments (`///`, `//!`, `/**`, `/*!`) inside a doctest-capable library
+                    // package may define doctests that `cargo test --lib` skips and static `#[test]`
+                    // discovery does not extract; leave that package target-unrestricted in Pass 1.
+                    let pkg_has_doctests = match workspace_meta {
+                        Some(meta_ws) => pkg_opt_cached
+                            .get_or_insert_with(|| {
+                                resolve_workspace_package_name(
+                                    workspace,
+                                    &rel_norm,
+                                    workspace_members,
+                                )
+                            })
+                            .as_ref()
+                            .is_some_and(|p| meta_ws.doctest_pkgs.contains(p)),
+                        None => true,
+                    };
+                    if pkg_has_doctests {
+                        mark_unscoped(&mut pkg_opt_cached);
+                    }
                 }
                 let canon_file =
                     engine_rs::common::node_realpath(&path).unwrap_or_else(|_| path.clone());

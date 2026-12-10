@@ -268,7 +268,7 @@ fn parse_git_index_entries(
     let fixed_len = 40usize.checked_add(oid_len)?.checked_add(2)?;
     let mut pos = 12usize;
     let mut tracked = Vec::with_capacity(entry_count.min(4096));
-    let mut prev_path = String::new();
+    let mut prev_path: Vec<u8> = Vec::new();
 
     for _ in 0..entry_count {
         let entry_start = pos;
@@ -286,7 +286,7 @@ fn parse_git_index_entries(
         }
 
         let name_len_hint = (flags & 0x0fff) as usize;
-        let path = if version == 4 {
+        let path_bytes: Vec<u8> = if version == 4 {
             let mut b = *bytes.get(pos)?;
             pos += 1;
             let mut strip_len = (b & 0x7f) as usize;
@@ -302,15 +302,15 @@ fn parse_git_index_entries(
                 .get(pos..checksum_start)?
                 .iter()
                 .position(|&c| c == 0)?;
-            let suffix = std::str::from_utf8(&bytes[pos..pos + nul_rel]).ok()?;
+            let suffix = &bytes[pos..pos + nul_rel];
             pos = pos.checked_add(nul_rel)?.checked_add(1)?;
             let prefix_len = prev_path.len().checked_sub(strip_len)?;
-            if !prev_path.is_char_boundary(prefix_len) {
-                return None;
-            }
-            let mut full = String::with_capacity(prefix_len + suffix.len());
-            full.push_str(&prev_path[..prefix_len]);
-            full.push_str(suffix);
+            // Reconstruct the full v4 pathname as raw bytes BEFORE UTF-8 decoding because Git's
+            // byte-level prefix compression can split a multi-byte UTF-8 character across entries
+            // (e.g. `src/é.js` followed by `src/ê.js`).
+            let mut full = Vec::with_capacity(prefix_len.checked_add(suffix.len())?);
+            full.extend_from_slice(&prev_path[..prefix_len]);
+            full.extend_from_slice(suffix);
             if name_len_hint < 0x0fff && full.len() != name_len_hint {
                 return None;
             }
@@ -324,7 +324,7 @@ fn parse_git_index_entries(
             if name_len_hint < 0x0fff && nul_rel != name_len_hint {
                 return None;
             }
-            let raw_path = String::from_utf8_lossy(&bytes[pos..pos + nul_rel]).into_owned();
+            let raw = bytes[pos..pos + nul_rel].to_vec();
             pos = pos.checked_add(nul_rel)?.checked_add(1)?;
             let entry_len = pos - entry_start;
             let rem = entry_len % 8;
@@ -334,13 +334,14 @@ fn parse_git_index_entries(
             if pos > checksum_start {
                 return None;
             }
-            raw_path
+            raw
         };
 
         // Split-index replacement entries carry an empty path; fail closed to disk fallback.
-        if path.is_empty() {
+        if path_bytes.is_empty() {
             return None;
         }
+        let path = String::from_utf8_lossy(&path_bytes).into_owned();
         let rel = path.replace('\\', "/");
         if rel.starts_with('/')
             || rel
@@ -630,6 +631,12 @@ fn walk_files_gitignore_aware_with_tracked(
                             ancestor_symlink = true;
                             break;
                         }
+                        if !m.file_type().is_dir() {
+                            // Unstaged directory-to-file replacement: tracked descendants beneath
+                            // the former directory are absent on disk.
+                            ancestor_missing = true;
+                            break;
+                        }
                         let dir_key = portable_path_key(&prefix)?;
                         if let Some(existing) = spellings.get(&dir_key) {
                             if existing != &prefix {
@@ -648,7 +655,12 @@ fn walk_files_gitignore_aware_with_tracked(
                             spellings.insert(dir_key, prefix.clone());
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
                         ancestor_missing = true;
                         break;
                     }
@@ -661,7 +673,14 @@ fn walk_files_gitignore_aware_with_tracked(
             let full = root.join(&rel);
             let meta = match std::fs::symlink_metadata(&full) {
                 Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
                 Err(e) => return Err(format!("{rel}: {e}")),
             };
             if crate::scan::is_symlink_or_reparse_dir(&meta) {

@@ -1161,6 +1161,64 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
     // Restore standard non-split index before subsequent assertions.
     run_git(&["update-index", "--no-split-index"]);
 
+    // Git index version 4 compresses pathnames at the byte level, which can split a multi-byte
+    // UTF-8 sequence across adjacent entries (`src/é.js` and `src/ê.js`). Verify v4 parsing
+    // reconstructs the full byte path before decoding UTF-8 so ignored files stay excluded.
+    std::fs::write(repo.join("src/é.js"), "export const e1 = 1;\n").unwrap();
+    std::fs::write(repo.join("src/ê.js"), "export const e2 = 2;\n").unwrap();
+    run_git(&["add", "src/é.js", "src/ê.js"]);
+    run_git(&["update-index", "--index-version", "4"]);
+    let audit_v4 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("v4 index with unicode filenames");
+    let v4_files: Vec<&str> = audit_v4["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(v4_files.contains(&"generated/tracked.js"));
+    assert!(
+        !v4_files.contains(&".semctx/semctx.db"),
+        "v4 index must keep untracked .semctx/semctx.db excluded: {v4_files:?}"
+    );
+    run_git(&["update-index", "--index-version", "2"]);
+
+    // Unstaged directory-to-file replacement: replacing tracked directory `generated/` with a
+    // regular file `generated` must treat deleted tracked descendants cleanly (never fail with
+    // `NotADirectory`).
+    std::fs::remove_dir_all(repo.join("generated")).unwrap();
+    std::fs::write(repo.join("generated"), "replacement file\n").unwrap();
+    let audit_replaced = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("directory-to-file replacement must remain auditable");
+    let replaced_files: Vec<&str> = audit_replaced["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        !replaced_files.contains(&"generated/tracked.js"),
+        "deleted descendant under replaced dir must be omitted"
+    );
+    // Restore `generated/` directory before Linux collision test.
+    std::fs::remove_file(repo.join("generated")).unwrap();
+    std::fs::create_dir_all(repo.join("generated")).unwrap();
+    std::fs::write(repo.join("generated/tracked.js"), "export const v = 2;\n").unwrap();
+
     // On case-sensitive filesystems, tracked files under case-colliding directories beneath an
     // ignored directory (`generated/A/one.js` and `generated/a/two.js`) must still fail closed
     // with `PORTABLE_PATH_COLLISION`.
