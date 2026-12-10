@@ -600,6 +600,38 @@ fn is_allowed_trusted_assertion_export(spec: &str, export_name: &str) -> bool {
     }
 }
 
+fn is_dangerous_imported_export_name(spec: &str, name: &str) -> bool {
+    let is_process_mod = matches!(spec, "node:process" | "process");
+    is_internal_runner_state_name(name)
+        || (is_process_mod && name == "binding")
+        || matches!(
+            name,
+            "getBuiltinModule"
+                | "_linkedBinding"
+                | "dlopen"
+                | "mainModule"
+                | "createRequire"
+                | "runInThisContext"
+                | "runInNewContext"
+                | "runInContext"
+                | "compileFunction"
+                | "prepareStackTrace"
+                | "captureStackTrace"
+                | "eval"
+                | "Function"
+                | "AsyncFunction"
+                | "GeneratorFunction"
+                | "AsyncGeneratorFunction"
+                | "constructor"
+                | "__proto__"
+                | "__defineGetter__"
+                | "__defineSetter__"
+                | "__lookupGetter__"
+                | "__lookupSetter__"
+                | "_compile"
+        )
+}
+
 fn is_dangerous_computed_key(key: &str) -> bool {
     is_dangerous_global_chain_member(key)
         || matches!(
@@ -1317,8 +1349,9 @@ impl<'a> PolicyCtx<'a> {
                                             self.rejected = true;
                                             return;
                                         }
-                                    } else if self.is_candidate
-                                        && is_protected_js_binding_name(local)
+                                    } else if is_dangerous_imported_export_name(spec, orig)
+                                        || (self.is_candidate
+                                            && is_protected_js_binding_name(local))
                                     {
                                         self.rejected = true;
                                         return;
@@ -1435,6 +1468,15 @@ impl<'a> PolicyCtx<'a> {
                     {
                         self.rejected = true;
                         return;
+                    }
+                    for sp in &decl.specifiers {
+                        if sp.export_kind.is_type() {
+                            continue;
+                        }
+                        if is_dangerous_imported_export_name(spec, sp.local.name().as_str()) {
+                            self.rejected = true;
+                            return;
+                        }
                     }
                 }
                 AstKind::ExportAllDeclaration(decl) => {
@@ -6167,7 +6209,9 @@ impl<'a> PolicyCtx<'a> {
                                     return;
                                 }
                             } else if let Some((k, _)) = static_string_literal(expr, self.source) {
-                                if is_dangerous_destructure_key(&k) {
+                                if is_dangerous_destructure_key(&k)
+                                    || is_dangerous_imported_export_name("", &k)
+                                {
                                     self.rejected = true;
                                     return;
                                 }
@@ -6177,7 +6221,8 @@ impl<'a> PolicyCtx<'a> {
                             }
                         }
                     } else if let Some(key) = static_property_key_name(&bp.key, self.source)
-                        && is_dangerous_destructure_key(&key)
+                        && (is_dangerous_destructure_key(&key)
+                            || is_dangerous_imported_export_name("", &key))
                     {
                         self.rejected = true;
                         return;

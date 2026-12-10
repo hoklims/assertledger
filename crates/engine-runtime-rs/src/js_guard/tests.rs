@@ -2381,7 +2381,7 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     .expect("write Good.astro");
     std::fs::write(
         sfc_tpl_ws.join("src/GoodSameLine.astro"),
-        "--- const sep = \"---\"; const re = /---/; const ok = re.test(sep); export default /---/; ---<p>{ok}</p>\n",
+        "--- const sep = \"---\"; const re = /---/; const ok = re.test(sep); export function getStaticPaths() { return []; }\n/---/.test('x');\nexport default /---/; ---<p>{ok}</p>\n",
     )
     .expect("write GoodSameLine.astro");
     std::fs::write(
@@ -3143,6 +3143,10 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\nconst fns = [(ctx: any) => { const id = (x: any) => x; id(ctx.expect).extend({}); }];\ntest('evil array elem', fns[0]);\n",
         "import { test } from 'vitest';\nclass Suite { static run(ctx: any) { const id = (x: any) => x; id(ctx.expect).extend({}); } }\ntest('evil class static', Suite.run);\n",
         "test('with sloppy bypass', function () { with (() => {}) { constructor('return 1')(); } });\n",
+        "import { getBuiltinModule as gbm } from 'node:process';\nimport { test } from 'vitest';\ntest('gbm', () => { gbm('node:vm'); });\n",
+        "import { binding as b } from 'node:process';\nimport { test } from 'vitest';\ntest('proc binding', () => { b('fs'); });\n",
+        "import * as p from 'node:process';\nimport { test } from 'vitest';\ntest('destr gbm', () => { const { getBuiltinModule: gbm } = p as any; gbm('node:vm'); });\n",
+        "export { getBuiltinModule as gbm } from 'node:process';\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),

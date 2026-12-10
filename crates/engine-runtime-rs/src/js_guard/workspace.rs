@@ -2984,7 +2984,12 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             state.last_was_stmt_end = word == "catch";
             return end;
         }
-        if !preceded_by_dot && matches!(word, "else" | "do" | "try" | "finally") {
+        if !preceded_by_dot
+            && matches!(
+                word,
+                "else" | "do" | "try" | "finally" | "export" | "default"
+            )
+        {
             state.prev_was_value = false;
             state.expect_control_paren = None;
             state.last_was_stmt_end = true;
@@ -3048,8 +3053,6 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
                         | "do"
                         | "var"
                         | "const"
-                        | "export"
-                        | "default"
                 ));
         return end;
     }
