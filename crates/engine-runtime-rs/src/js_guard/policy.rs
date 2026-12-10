@@ -1679,6 +1679,16 @@ impl<'a> PolicyCtx<'a> {
                     if self.profile.is_trusted_assertion_module(spec)
                         || self.profile.is_assertion_module_subpath_or_query(spec)
                         || is_dangerous_js_loader_module(spec)
+                        || (self.is_candidate
+                            && (matches!(spec, "node:process" | "process")
+                                || is_node_deserializer_module(spec)
+                                || spec
+                                    .trim()
+                                    .split(['?', '#'])
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .ends_with(".json")))
                     {
                         self.rejected = true;
                         return;
@@ -1687,7 +1697,10 @@ impl<'a> PolicyCtx<'a> {
                         if sp.export_kind.is_type() {
                             continue;
                         }
-                        if is_dangerous_imported_export_name(spec, sp.local.name().as_str()) {
+                        let orig = sp.local.name().as_str();
+                        if is_dangerous_imported_export_name(spec, orig)
+                            || (matches!(spec, "node:process" | "process") && orig == "default")
+                        {
                             self.rejected = true;
                             return;
                         }
@@ -1709,6 +1722,15 @@ impl<'a> PolicyCtx<'a> {
                         || self.profile.is_assertion_module_subpath_or_query(spec)
                         || is_dangerous_js_loader_module(spec)
                         || matches!(spec, "node:process" | "process")
+                        || (self.is_candidate
+                            && (is_node_deserializer_module(spec)
+                                || spec
+                                    .trim()
+                                    .split(['?', '#'])
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .ends_with(".json")))
                     {
                         self.rejected = true;
                         return;
@@ -6961,6 +6983,58 @@ impl<'a> PolicyCtx<'a> {
                             arg.as_expression()
                                 .is_some_and(|e| self.expr_carries_test_context(e, 0))
                         })
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                }
+                AstKind::ExportNamedDeclaration(exp) => {
+                    if !exp.export_kind.is_type() {
+                        for sp in &exp.specifiers {
+                            if sp.export_kind.is_type() {
+                                continue;
+                            }
+                            let local_name = sp.local.name().as_str();
+                            let reexports_protected =
+                                self.process_namespace_symbols
+                                    .iter()
+                                    .any(|&s| self.scoping.symbol_name(s) == local_name)
+                                    || self
+                                        .vitest_namespace_symbols
+                                        .iter()
+                                        .any(|&s| self.scoping.symbol_name(s) == local_name)
+                                    || self
+                                        .imported_assertion_symbols
+                                        .iter()
+                                        .any(|&s| self.scoping.symbol_name(s) == local_name)
+                                    || self
+                                        .vi_symbols
+                                        .iter()
+                                        .any(|&s| self.scoping.symbol_name(s) == local_name)
+                                    || (self.is_candidate
+                                        && (self
+                                            .deserializer_symbols
+                                            .iter()
+                                            .any(|&s| self.scoping.symbol_name(s) == local_name)
+                                            || self.opaque_object_symbols.iter().any(|&s| {
+                                                self.scoping.symbol_name(s) == local_name
+                                            })
+                                            || self.trusted_failure_hook_symbols.iter().any(
+                                                |&s| self.scoping.symbol_name(s) == local_name,
+                                            )));
+                            if reexports_protected {
+                                self.rejected = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+                AstKind::ExportDefaultDeclaration(exp) => {
+                    if let Some(expr) = exp.declaration.as_expression()
+                        && (self.expr_touches_protected_or_global(expr)
+                            || (self.is_candidate
+                                && (self.expr_is_deserializer_source(expr)
+                                    || self.expr_is_opaque_deserialized_object(expr, 0))))
                     {
                         self.rejected = true;
                         return;

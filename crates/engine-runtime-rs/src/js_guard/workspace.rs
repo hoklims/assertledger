@@ -2617,6 +2617,11 @@ struct JsScanState {
     in_ts_type_assertion: bool,
     /// Angle-bracket nesting depth inside a TypeScript `as` / `satisfies` type expression.
     ts_type_angle_depth: usize,
+    /// True immediately after a token that can introduce a TypeScript object type literal
+    /// (`:`, `|`, `&`, `<`, `,`, `?`, `=`, `=>`, `extends`, `implements`, `is`, `keyof`,
+    /// `readonly`, `asserts`, `infer`), so `{ ... }` inside a function/class return type or
+    /// generic constraint does not consume `pending_expr_braces`.
+    last_was_type_expr_prefix: bool,
     /// Stack of `(brace_depth, paren_depth)` frames where a `function` or `class` keyword
     /// appeared in expression position, so nested function/class expressions inside parameter
     /// defaults or `extends` clauses do not overwrite the enclosing expression's pending body `{`.
@@ -2662,6 +2667,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
         if self.ts_type_angle_depth == 0 {
             self.in_ts_type_assertion = false;
         }
@@ -2677,6 +2683,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
         if self.ts_type_angle_depth == 0 {
             self.in_ts_type_assertion = false;
         }
@@ -2692,6 +2699,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
     }
 
     fn on_arrow(&mut self) {
@@ -2704,6 +2712,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = true;
         if self.ts_type_angle_depth == 0 {
             self.in_ts_type_assertion = false;
         }
@@ -2719,6 +2728,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
         let cur_depth = (self.brace_is_expr.len(), self.paren_stack.len());
         while self
             .case_clause_stack
@@ -2751,6 +2761,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
     }
 
     fn on_close_paren(&mut self) {
@@ -2765,6 +2776,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
         let cur_pd = self.paren_stack.len();
         while self
             .case_clause_stack
@@ -2784,7 +2796,8 @@ impl JsScanState {
 
     fn on_open_brace(&mut self) {
         let cur_depth = (self.brace_is_expr.len(), self.paren_stack.len());
-        let is_expr_fn_or_class_body = self.pending_expr_braces.last().copied() == Some(cur_depth);
+        let is_expr_fn_or_class_body = !self.last_was_type_expr_prefix
+            && self.pending_expr_braces.last().copied() == Some(cur_depth);
         if is_expr_fn_or_class_body {
             self.pending_expr_braces.pop();
         }
@@ -2802,6 +2815,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
         self.last_was_stmt_end = !is_obj_literal;
     }
 
@@ -2815,6 +2829,7 @@ impl JsScanState {
         self.expect_jump_label = false;
         self.expect_label_colon = false;
         self.saw_line_terminator_since_token = false;
+        self.last_was_type_expr_prefix = false;
         let cur_bd = self.brace_is_expr.len();
         while self
             .case_clause_stack
@@ -2874,6 +2889,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.last_was_type_expr_prefix = true;
         return i + 1;
     }
     if ch == '>' && state.ts_type_angle_depth > 0 {
@@ -2885,6 +2901,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.last_was_type_expr_prefix = false;
         return i + 1;
     }
     if (ch == '|' || ch == '&') && (state.in_ts_type_assertion || state.ts_type_angle_depth > 0) {
@@ -2901,6 +2918,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.last_was_async_expr = false;
         state.last_was_dot = false;
         state.expect_jump_label = false;
+        state.last_was_type_expr_prefix = true;
         return i + 1;
     }
     if ch == '?' {
@@ -2922,6 +2940,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
             *td += 1;
         }
         state.on_punct();
+        state.last_was_type_expr_prefix = true;
         return i + 1;
     }
     if ch == ':' {
@@ -2942,6 +2961,8 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         state.on_punct();
         if is_label || is_case_colon {
             state.last_was_stmt_end = true;
+        } else {
+            state.last_was_type_expr_prefix = true;
         }
         return i + 1;
     }
@@ -3108,6 +3129,7 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
         let was_jump_label = std::mem::take(&mut state.expect_jump_label);
         let was_stmt_start = state.last_was_stmt_end;
         state.saw_line_terminator_since_token = false;
+        state.last_was_type_expr_prefix = false;
         state.expect_label_colon = false;
         state.last_was_arrow = false;
         if !preceded_by_dot
@@ -3231,12 +3253,23 @@ fn step_js_expr_token(src: &str, i: usize, state: &mut JsScanState) -> usize {
                         | "var"
                         | "const"
                 ));
+        if !preceded_by_dot
+            && matches!(
+                word,
+                "extends" | "implements" | "is" | "keyof" | "readonly" | "asserts" | "infer"
+            )
+        {
+            state.last_was_type_expr_prefix = true;
+        }
         if !preceded_by_dot && was_stmt_start && state.prev_was_value {
             state.expect_label_colon = true;
         }
         return end;
     }
     state.on_punct();
+    if matches!(ch, '|' | '&' | '<' | ',' | '=') {
+        state.last_was_type_expr_prefix = true;
+    }
     i + ch.len_utf8()
 }
 
