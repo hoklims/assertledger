@@ -1005,3 +1005,98 @@ async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_determinis
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[tokio::test]
+async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untracked() {
+    let repo = temp_dir("gitignore-tracked-audit");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("generated")).unwrap();
+
+    // Initialize a real Git repo and commit a file inside `generated/` BEFORE ignoring `generated/`.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    std::fs::write(repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+    std::fs::write(repo.join("generated/tracked.js"), "export const v = 1;\n").unwrap();
+    run_git(&["add", "src/app.js", "generated/tracked.js"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Now ignore `generated/` and `.semctx/`.
+    std::fs::write(repo.join(".gitignore"), "generated/\n.semctx/\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let audit_1 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit with tracked file matching gitignore");
+    let analyze_1 = analyze_repository(&repo_str, None)
+        .await
+        .expect("analyze with tracked file matching gitignore");
+
+    let paths_1: Vec<&str> = analyze_1["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        paths_1.contains(&"generated/tracked.js"),
+        "tracked file matching .gitignore must remain in inventory: {paths_1:?}"
+    );
+    assert_eq!(audit_1["repositoryDigest"], analyze_1["repositoryDigest"]);
+
+    // Adding untracked files inside `generated/` and `.semctx/` must NOT change digest or count.
+    std::fs::write(repo.join("generated/untracked.js"), "export const u = 9;\n").unwrap();
+    std::fs::create_dir_all(repo.join(".semctx")).unwrap();
+    std::fs::write(repo.join(".semctx/semctx.db"), vec![1u8; 2048]).unwrap();
+
+    let audit_2 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit with ignored untracked files");
+    assert_eq!(audit_2["repositoryDigest"], audit_1["repositoryDigest"]);
+    assert_eq!(audit_2["fileCount"], audit_1["fileCount"]);
+
+    // Modifying the tracked file inside `generated/` MUST change `repositoryDigest`.
+    std::fs::write(repo.join("generated/tracked.js"), "export const v = 2;\n").unwrap();
+    let audit_3 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit after editing tracked ignored file");
+    assert_ne!(
+        audit_3["repositoryDigest"], audit_1["repositoryDigest"],
+        "editing a tracked file matching .gitignore must update repositoryDigest"
+    );
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

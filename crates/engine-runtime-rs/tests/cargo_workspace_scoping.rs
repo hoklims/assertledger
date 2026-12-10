@@ -319,3 +319,121 @@ async fn macro_generated_baseline_test_in_sibling_package_is_never_skipped() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn workspace_member_beneath_non_member_crate_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-nested-member-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("fixtures/container/src")).unwrap();
+    std::fs::create_dir_all(dir.join("fixtures/container/member/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_literal\", \"fixtures/container/member\", \"crates/broken_unused\"]\nexclude = [\"fixtures/container\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/Cargo.toml"),
+        "[package]\nname = \"pkg_literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    // Non-member parent container crate
+    std::fs::write(
+        dir.join("fixtures/container/Cargo.toml"),
+        "[package]\nname = \"container\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fixtures/container/src/lib.rs"),
+        "compile_error!(\"non-member container must not be built\");\n",
+    )
+    .unwrap();
+    // Workspace member nested beneath the non-member container with a failing baseline test!
+    std::fs::write(
+        dir.join("fixtures/container/member/Cargo.toml"),
+        "[package]\nname = \"nested_member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fixtures/container/member/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "compile_error!(\"unrelated pure crate must still not be built\");\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("nested workspace member observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing baseline test in workspace member nested under non-member dir must run; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "non-member container and unrelated broken_unused must not be built; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

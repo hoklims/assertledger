@@ -684,6 +684,17 @@ async fn resolve_cargo_workspace_members(
                     }
                 }
             }
+            if let Some(deps) = pkg.get("dependencies").and_then(Value::as_array) {
+                for dep in deps {
+                    let dep_alias = dep
+                        .get("rename")
+                        .and_then(Value::as_str)
+                        .or_else(|| dep.get("name").and_then(Value::as_str));
+                    if matches!(dep_alias, Some("std" | "core")) {
+                        external_target_pkgs.insert(name.to_string());
+                    }
+                }
+            }
             members.insert(canon, name.to_string());
         }
     }
@@ -736,21 +747,25 @@ fn is_builtin_non_test_macro(name: &str) -> bool {
     )
 }
 
-fn is_builtin_non_test_derive(path_tokens: &[&str]) -> bool {
+fn is_builtin_non_test_derive_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default"
+    )
+}
+
+fn is_builtin_non_test_derive(path_tokens: &[&str], has_glob_use: bool) -> bool {
     let trimmed = if path_tokens.first() == Some(&"::") {
         &path_tokens[1..]
     } else {
         path_tokens
     };
     let last = match trimmed {
-        [single] => *single,
+        [single] if !has_glob_use => *single,
         [root, .., last] if matches!(*root, "std" | "core") => *last,
         _ => return false,
     };
-    matches!(
-        last,
-        "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default"
-    )
+    is_builtin_non_test_derive_name(last)
 }
 
 fn is_rust_ident_token(tok: &str) -> bool {
@@ -774,12 +789,20 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
     let tokens = tokenize_rust_for_shadow_scan(source);
     let len = tokens.len();
 
-    // Pass A: detect `macro_rules!`, glob imports, or non-std imports that could shadow
-    // built-in prelude macros or `test`/`std`/`core`/`tokio`/`async_std`.
+    // Pass A: detect `macro_rules!`, `extern crate`, glob imports, or non-std imports that
+    // could shadow built-in prelude macros, built-in derives, or `test`/`std`/`core`.
     let mut has_glob_use = false;
     let mut i = 0usize;
     while i < len {
         if tokens[i] == "macro_rules" && tokens.get(i + 1).map(String::as_str) == Some("!") {
+            return true;
+        }
+        if tokens[i] == "extern" && tokens.get(i + 1).map(String::as_str) == Some("crate") {
+            return true;
+        }
+        if tokens[i] == "mod"
+            && matches!(tokens.get(i + 1).map(String::as_str), Some("std" | "core"))
+        {
             return true;
         }
         if tokens[i] == "use" {
@@ -808,13 +831,16 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                 }
                 if tok == "as"
                     && let Some(alias) = slice.get(j + 1).map(String::as_str)
-                    && (matches!(alias, "std" | "core" | "test" | "tokio" | "async_std")
-                        || is_builtin_non_test_macro(alias))
+                    && (matches!(alias, "std" | "core" | "test" | "derive")
+                        || is_builtin_non_test_macro(alias)
+                        || is_builtin_non_test_derive_name(alias))
                 {
                     return true;
                 }
                 if !is_std_root
-                    && (is_builtin_non_test_macro(tok) || tok == "test")
+                    && (is_builtin_non_test_macro(tok)
+                        || is_builtin_non_test_derive_name(tok)
+                        || matches!(tok, "test" | "derive"))
                     && !matches!(slice.get(j + 1).map(String::as_str), Some("::"))
                 {
                     return true;
@@ -896,16 +922,13 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                                 | "ignore"
                                 | "should_panic"
                                 | "cfg"
-                                | "test"
                         ) =>
                     {
                         true
                     }
+                    ["test"] if !has_glob_use => true,
                     ["clippy", ..] | ["rustfmt", ..] => true,
-                    ["core", "prelude", "v1", "test"]
-                    | ["std", "prelude", "v1", "test"]
-                    | ["tokio", "test"]
-                    | ["async_std", "test"] => true,
+                    ["core", "prelude", "v1", "test"] | ["std", "prelude", "v1", "test"] => true,
                     ["derive"]
                         if attr.get(p).map(String::as_str) == Some("(")
                             && attr.last().map(String::as_str) == Some(")") =>
@@ -916,7 +939,7 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                         for tok in inner {
                             if tok == "," {
                                 if !seg.is_empty() {
-                                    if !is_builtin_non_test_derive(&seg) {
+                                    if !is_builtin_non_test_derive(&seg, has_glob_use) {
                                         ok = false;
                                         break;
                                     }
@@ -926,7 +949,8 @@ fn source_may_generate_rust_tests(source: &str) -> bool {
                                 seg.push(tok.as_str());
                             }
                         }
-                        if ok && !seg.is_empty() && !is_builtin_non_test_derive(&seg) {
+                        if ok && !seg.is_empty() && !is_builtin_non_test_derive(&seg, has_glob_use)
+                        {
                             ok = false;
                         }
                         ok
@@ -4682,9 +4706,24 @@ fn discover_baseline_targets_and_tests(
         .unwrap_or_default();
     let mut has_unscoped_generated_tests = false;
     let mut truncated = false;
-    let mut stack = vec![workspace.to_path_buf()];
+    // When authoritative Cargo workspace member directories are known, seed the traversal with
+    // every member directory directly so a workspace member nested beneath an excluded/non-member
+    // crate directory (e.g. `fixtures/container/member` under non-member `fixtures/container`)
+    // is ALWAYS visited and never pruned by its parent's `Cargo.toml`.
+    let mut stack: Vec<PathBuf> = if let Some(members) = workspace_members {
+        let mut roots: Vec<PathBuf> = members.keys().cloned().collect();
+        roots.sort();
+        roots
+    } else {
+        vec![workspace.to_path_buf()]
+    };
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
+        let canon_dir = engine_rs::common::node_realpath(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert(canon_dir) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             has_unscoped_generated_tests = true;
             continue;
@@ -4722,19 +4761,15 @@ fn discover_baseline_targets_and_tests(
             }
             let ft = meta.file_type();
             if ft.is_dir() {
-                // If we know the authoritative Cargo workspace members, skip nested non-member
-                // crates (e.g. fixture sub-projects with their own `Cargo.toml`) so they never
-                // pollute baseline discovery.
-                if let Some(members) = workspace_members {
+                // If we know the authoritative Cargo workspace members, skip any nested crate
+                // directory (one with its own `Cargo.toml`): nested workspace members are already
+                // seeded directly in `stack`, and non-member crates must not pollute discovery.
+                if workspace_members.is_some() {
                     let sub_manifest = path.join("Cargo.toml");
                     if std::fs::symlink_metadata(&sub_manifest)
                         .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
                     {
-                        let canon = engine_rs::common::node_realpath(&path)
-                            .unwrap_or_else(|_| path.clone());
-                        if !members.contains_key(&canon) {
-                            continue;
-                        }
+                        continue;
                     }
                 }
                 stack.push(path);
@@ -7702,5 +7737,36 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "--release".into(),
             "--no-default-features".into(),
         ]));
+    }
+
+    #[test]
+    fn source_may_generate_rust_tests_flags_shadowed_derives_and_macros() {
+        assert!(!source_may_generate_rust_tests(
+            "use std::fmt::Debug;\n#[derive(Debug, Clone)]\nstruct S;\n#[test]\nfn base_smoke() { assert_eq!(1, 1); }\n"
+        ));
+        assert!(!source_may_generate_rust_tests(
+            "compile_error!(\"broken unused crate\");\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "use custom::Debug;\n#[derive(Debug)]\nstruct S;\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "use custom::Foo as Debug;\n#[derive(Debug)]\nstruct S;\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "use custom::*;\n#[derive(Debug)]\nstruct S;\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "extern crate custom;\n#[derive(Debug)]\nstruct S;\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "mod std { pub use custom::Debug; }\n#[derive(std::Debug)]\nstruct S;\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "#[cfg_attr(test, test)]\nfn base_smoke() {}\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));\n"
+        ));
     }
 }

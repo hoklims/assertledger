@@ -191,6 +191,70 @@ fn git_info_exclude_is_safe_real_tree(root: &Path) -> bool {
     true
 }
 
+fn path_matches_excludes(relative: &str, excludes: &HashSet<String>) -> bool {
+    let mut prefix = String::new();
+    for segment in relative.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if let Ok(seg_key) = portable_path_key(segment)
+            && excludes.contains(&seg_key)
+        {
+            return true;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        if prefix.contains('/')
+            && let Ok(prefix_key) = portable_path_key(&prefix)
+            && excludes.contains(&prefix_key)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lists Git-tracked paths via argv-only `git -c core.precomposeUnicode=false ls-files --cached -z`
+/// so tracked files that match `.gitignore` / `.git/info/exclude` rules remain included in the
+/// repository inventory (per `docs/repository-audit.md`).
+fn list_git_tracked_files(root: &Path) -> Option<Vec<String>> {
+    let output = std::process::Command::new("git")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.untrackedCache=false")
+        .arg("-c")
+        .arg("core.precomposeUnicode=false")
+        .arg("-C")
+        .arg(root)
+        .arg("ls-files")
+        .arg("--cached")
+        .arg("-z")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut tracked = Vec::new();
+    for raw in output.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+        if rel.starts_with('/')
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            continue;
+        }
+        tracked.push(rel);
+    }
+    Some(tracked)
+}
+
 /// Walks a repository for `audit`, `analyze`, and `init` respecting root + nested `.gitignore`,
 /// `.git/info/exclude`, and `.assertledgerignore` deterministically across machines
 /// (`git_global(false)`, `parents(false)`, `require_git(false)`), while strictly preserving
@@ -378,6 +442,96 @@ pub fn walk_files_gitignore_aware(
             }
             spellings.insert(key, link.clone());
             links.push(link);
+        }
+    }
+
+    // Preserve Git-tracked files even when they match `.gitignore` / `.git/info/exclude`
+    // patterns (per `docs/repository-audit.md`: ignore rules apply only to untracked files,
+    // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
+    if allow_git_exclude && let Some(tracked_paths) = list_git_tracked_files(root) {
+        let mut seen_files: HashSet<String> = files.iter().cloned().collect();
+        for rel in tracked_paths {
+            if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
+                continue;
+            }
+            // Check every ancestor directory component for symlinks / NTFS junctions.
+            let mut ancestor_missing = false;
+            let mut ancestor_symlink = false;
+            let mut prefix = String::new();
+            let parts: Vec<&str> = rel.split('/').collect();
+            for dir_part in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(dir_part);
+                match std::fs::symlink_metadata(root.join(&prefix)) {
+                    Ok(m) => {
+                        if crate::scan::is_symlink_or_reparse_dir(&m) {
+                            if !collect_links {
+                                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                            }
+                            if !links.contains(&prefix) {
+                                links.push(prefix.clone());
+                            }
+                            ancestor_symlink = true;
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        ancestor_missing = true;
+                        break;
+                    }
+                    Err(e) => return Err(format!("{prefix}: {e}")),
+                }
+            }
+            if ancestor_missing || ancestor_symlink {
+                continue;
+            }
+            let full = root.join(&rel);
+            let meta = match std::fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{rel}: {e}")),
+            };
+            if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                if !collect_links {
+                    return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                }
+                let key = portable_path_key(&rel)?;
+                if let Some(existing) = spellings.get(&key)
+                    && existing != &rel
+                {
+                    return Err("PORTABLE_PATH_COLLISION".to_string());
+                }
+                spellings.insert(key, rel.clone());
+                if !links.contains(&rel) {
+                    links.push(rel);
+                }
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let key = portable_path_key(&rel)?;
+            if let Some(existing) = spellings.get(&key) {
+                if existing == &rel {
+                    continue;
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if let (Ok(a), Ok(b)) =
+                        (node_realpath(&root.join(existing)), node_realpath(&full))
+                        && a == b
+                    {
+                        continue;
+                    }
+                }
+                return Err("PORTABLE_PATH_COLLISION".to_string());
+            }
+            spellings.insert(key, rel.clone());
+            total_bytes = total_bytes.saturating_add(meta.len());
+            seen_files.insert(rel.clone());
+            files.push(rel);
         }
     }
 
