@@ -6513,6 +6513,12 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    if (self.is_candidate || self.uses_asymmetric_protected_ctor)
+                        && matches!(prop, "onTestFailed" | "onTestFinished")
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     // 3b. Block aliasing/reading reflective `Object` methods (`const f = Object.getOwnPropertyDescriptor`,
                     //     `const f = Object.defineProperty`, `Object.prototype`, etc.) — not just direct calls!
                     if matches!(
@@ -6831,10 +6837,17 @@ impl<'a> PolicyCtx<'a> {
                             self.rejected = true;
                             return;
                         }
-                        if self.uses_asymmetric_protected_ctor
+                        if (self.is_candidate || self.uses_asymmetric_protected_ctor)
                             && (matches!(key.as_str(), "onTestFailed" | "onTestFinished")
-                                || (matches!(key.as_str(), "sample" | "task" | "expected")
+                                || (key.as_str() == "task"
                                     && self.destructure_source_may_leak_asymmetric_ctor(node_id)))
+                        {
+                            self.rejected = true;
+                            return;
+                        }
+                        if self.uses_asymmetric_protected_ctor
+                            && matches!(key.as_str(), "sample" | "expected")
+                            && self.destructure_source_may_leak_asymmetric_ctor(node_id)
                         {
                             self.rejected = true;
                             return;
@@ -6848,11 +6861,18 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    if self.uses_asymmetric_protected_ctor
+                    if (self.is_candidate || self.uses_asymmetric_protected_ctor)
                         && (matches!(ap.binding.name.as_str(), "onTestFailed" | "onTestFinished")
-                            || (matches!(ap.binding.name.as_str(), "sample" | "task" | "expected")
+                            || (ap.binding.name.as_str() == "task"
                                 && self
                                     .assign_destructure_source_may_leak_asymmetric_ctor(node_id)))
+                    {
+                        self.rejected = true;
+                        return;
+                    }
+                    if self.uses_asymmetric_protected_ctor
+                        && matches!(ap.binding.name.as_str(), "sample" | "expected")
+                        && self.assign_destructure_source_may_leak_asymmetric_ctor(node_id)
                     {
                         self.rejected = true;
                         return;
@@ -6889,12 +6909,19 @@ impl<'a> PolicyCtx<'a> {
                             self.rejected = true;
                             return;
                         }
-                        if self.uses_asymmetric_protected_ctor
+                        if (self.is_candidate || self.uses_asymmetric_protected_ctor)
                             && (matches!(key.as_str(), "onTestFailed" | "onTestFinished")
-                                || (matches!(key.as_str(), "sample" | "task" | "expected")
+                                || (key.as_str() == "task"
                                     && self.assign_destructure_source_may_leak_asymmetric_ctor(
                                         node_id,
                                     )))
+                        {
+                            self.rejected = true;
+                            return;
+                        }
+                        if self.uses_asymmetric_protected_ctor
+                            && matches!(key.as_str(), "sample" | "expected")
+                            && self.assign_destructure_source_may_leak_asymmetric_ctor(node_id)
                         {
                             self.rejected = true;
                             return;
@@ -6910,7 +6937,7 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    if self.uses_asymmetric_protected_ctor
+                    if (self.is_candidate || self.uses_asymmetric_protected_ctor)
                         && tt
                             .quasi
                             .expressions
@@ -6929,7 +6956,7 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    if self.uses_asymmetric_protected_ctor
+                    if (self.is_candidate || self.uses_asymmetric_protected_ctor)
                         && ne.arguments.iter().any(|arg| {
                             arg.as_expression()
                                 .is_some_and(|e| self.expr_carries_test_context(e, 0))
@@ -6951,7 +6978,7 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    if self.uses_asymmetric_protected_ctor {
+                    if self.is_candidate || self.uses_asymmetric_protected_ctor {
                         if matches!(id.name.as_str(), "onTestFailed" | "onTestFinished")
                             || self
                                 .ref_symbol(id)
@@ -7841,15 +7868,17 @@ impl<'a> PolicyCtx<'a> {
     fn call_is_forbidden(&self, call_node_id: NodeId, call: &CallExpression<'_>) -> bool {
         let callee = unwrap_ts_and_parens(&call.callee);
 
-        // 0. When `expect.any(Function)` / `expect.any(Object)` is used in the file, reject
-        //    passing a Vitest `TestContext` as an argument to ANY call (blocking `afterEach(ctx => walk(ctx))`
-        //    / `Object.entries(ctx)` / indirect helper laundering) and reject parameterized
-        //    `afterEach` / `afterAll` hooks (which expose `ctx.task.result.errors` on retries).
-        if self.uses_asymmetric_protected_ctor {
+        // 0. In candidates (and whenever `expect.any(Function)` / `expect.any(Object)` is used in
+        //    the suite), unconditionally confine `TestContext` and lifecycle/failure hooks so
+        //    candidates cannot mutate `ctx.task.result.errors` or harvest `expected.sample` via
+        //    `onTestFailed`, `onTestFinished`, `afterEach(ctx => ...)`, or helper calls `walk(ctx)`.
+        if self.is_candidate || self.uses_asymmetric_protected_ctor {
             if call.arguments.iter().any(|arg| {
                 arg.as_expression()
                     .is_some_and(|e| self.expr_carries_test_context(e, 0))
-            }) {
+            }) && (self.uses_asymmetric_protected_ctor
+                || !self.call_is_wrapper_forwarding_context(call_node_id, call))
+            {
                 return true;
             }
             let is_lifecycle_hook = match callee {
@@ -9078,7 +9107,57 @@ impl<'a> PolicyCtx<'a> {
                             BindingPattern::ObjectPattern(obj) if obj.rest.is_none()
                         );
                 }
+                AstKind::CallExpression(call)
+                    if !self.uses_asymmetric_protected_ctor
+                        && expr_span(&call.callee) != self.nodes.kind(cur).span() =>
+                {
+                    return self.call_is_wrapper_forwarding_context(p, call);
+                }
                 _ => return false,
+            }
+        }
+        false
+    }
+
+    fn call_is_wrapper_forwarding_context(
+        &self,
+        call_node_id: NodeId,
+        call: &CallExpression<'_>,
+    ) -> bool {
+        let Expression::Identifier(fn_id) = unwrap_ts_and_parens(&call.callee) else {
+            return false;
+        };
+        let Some(fn_sym) = self.ref_symbol(fn_id) else {
+            return false;
+        };
+        if self.symbol_is_reassigned(fn_sym) || self.test_context_symbols.contains(&fn_sym) {
+            return false;
+        }
+        let decl_node = self.scoping.symbol_declaration(fn_sym);
+        let mut param_owner: Option<NodeId> = None;
+        for anc in self.nodes.ancestors(decl_node) {
+            match anc.kind() {
+                AstKind::FormalParameter(_) => {}
+                AstKind::ArrowFunctionExpression(_) | AstKind::Function(_) => {
+                    param_owner = Some(anc.id());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(owner_id) = param_owner else {
+            return false;
+        };
+        let mut enclosing_fn_count = 0usize;
+        for anc in self.nodes.ancestors(call_node_id) {
+            if matches!(
+                anc.kind(),
+                AstKind::ArrowFunctionExpression(_) | AstKind::Function(_)
+            ) {
+                enclosing_fn_count += 1;
+                if anc.id() == owner_id {
+                    return enclosing_fn_count >= 2;
+                }
             }
         }
         false

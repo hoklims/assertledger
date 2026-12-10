@@ -3294,6 +3294,15 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import * as p from 'node:process';\nimport { test } from 'vitest';\ntest('proc ns spread', () => { const c = { ...p }; Object.values(c); });\n",
         "import * as p from 'node:process';\nimport { test } from 'vitest';\ntest('proc ns forin', () => { for (const k in p) { void k; } });\n",
         "export * from 'node:process';\n",
+        // Unconditional candidate confinement of failure/lifecycle hooks & `TestContext.task`
+        // (even WITHOUT `expect.any(Function)`): prevent replacing `ctx.task.result.errors` with
+        // a caught real assertion after a target crash.
+        "import { test, expect, onTestFailed } from 'vitest';\ntest('swap err', () => { let saved: any; try { expect(1).toBe(2); } catch (e) { saved = e; } onTestFailed((ctx: any) => { ctx.task.result.errors = [saved]; }); throw new TypeError('crash'); });\n",
+        "import { test, expect, onTestFinished } from 'vitest';\ntest('swap err finished', () => { let saved: any; try { expect(1).toBe(2); } catch (e) { saved = e; } onTestFinished((ctx: any) => { ctx.task.result.errors = [saved]; }); throw new TypeError('crash'); });\n",
+        "import { test, expect, afterEach } from 'vitest';\nlet saved: any;\nafterEach((ctx: any) => { ctx.task.result.errors = [saved]; });\ntest('swap err afterEach', () => { try { expect(1).toBe(2); } catch (e) { saved = e; } throw new TypeError('crash'); });\n",
+        "import { test, expect } from 'vitest';\ntest('swap err ctx task', (ctx: any) => { let saved: any; try { expect(1).toBe(2); } catch (e) { saved = e; } ctx.task.result.errors = [saved]; });\n",
+        "import { test } from 'vitest';\ntest('swap err ctx onTestFailed', (ctx: any) => { ctx.onTestFailed(() => {}); });\n",
+        "import { test } from 'vitest';\ntest('swap err destr task', ({ task }: any) => { void task; });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
