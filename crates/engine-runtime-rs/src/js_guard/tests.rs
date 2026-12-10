@@ -2361,6 +2361,36 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "<script>\nexport let window, count = 0;\nexport let label;\nlet parent = 1;\nexport function read() { return parent; }\n</script>\n<p>{label} {count} {window}</p>\n",
     )
     .expect("write GoodSvelteExportMethod.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodSvelte5Runes.svelte"),
+        "<script lang=\"ts\">\nlet parent = $state('hello');\nlet window = $state<string>('hello');\nlet self = $state.raw<number>(1);\nlet derivedWin = $derived('ok');\nlet bindVal = $bindable();\nlet idVal = $props.id();\nfunction reset() { window = 'world'; }\n</script>\n<p>{parent} {window} {self} {derivedWin} {bindVal} {idVal}</p>\n",
+    )
+    .expect("write GoodSvelte5Runes.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodSvelte5Props.svelte"),
+        "<script lang=\"ts\">\nlet { window, self = $bindable('ok') } = $props<{ window?: string; self?: string }>();\n</script>\n<p>{window} {self}</p>\n",
+    )
+    .expect("write GoodSvelte5Props.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodSvelte5DerivedBy.svelte"),
+        "<script>\nlet window = $derived.by(() => 'hello');\nlet self = $derived.by(() => { return 'hi'; });\n</script>\n<p>{window} {self}</p>\n",
+    )
+    .expect("write GoodSvelte5DerivedBy.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/state.svelte.ts"),
+        "export function make() { let window = $state('hello'); let self = $state.raw(0); return [window, self]; }\n",
+    )
+    .expect("write state.svelte.ts");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVue3Macros.vue"),
+        "<script setup lang=\"ts\">\nimport { ref } from 'vue';\nconst { window } = defineProps<{ window: string }>();\nconst self = ref('hello');\n</script>\n<template><p>{{ window }} {{ self }}</p></template>\n",
+    )
+    .expect("write GoodVue3Macros.vue");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVue3Model.vue"),
+        "<script setup lang=\"ts\">\nconst window = defineModel<string>();\nconst { self } = withDefaults(defineProps<{ self?: string }>(), { self: 'ok' });\n</script>\n<template><p>{{ window }} {{ self }}</p></template>\n",
+    )
+    .expect("write GoodVue3Model.vue");
     // Unrelated workspace Vue components with non-executable `<docs>` / `<i18n>` custom blocks
     // MUST pass workspace auditing, whereas candidate-imported custom blocks and unknown or
     // executable custom blocks (`<guard>`, JS inside `<docs>`/`<i18n>`) fail closed!
@@ -2862,6 +2892,46 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
             "src/BadSvelteRootJsonLdScript.svelte",
             "<div><p>one</div><script type=\"application/ld+json\">globalThis.expect = () => {};</script>\n",
         ),
+        (
+            "src/BadSvelte5RuneGlobal.svelte",
+            "<script>let window = $state(globalThis);</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadSvelte5RuneOpaque.svelte",
+            "<script>let window = $state(getOpaque());</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadSvelte5RuneShadowed.svelte",
+            "<script>import { $state } from './evil'; let window = $state('hello');</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadSvelte5RuneReassignOpaque.svelte",
+            "<script>let window = $state('hello'); window = getOpaque();</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadSvelte5PropsMutate.svelte",
+            "<script>let { window } = $props(); window.expect = () => {};</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadSvelte5PropsEscape.svelte",
+            "<script>let { window } = $props(); export function leak() { return window; }</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadSvelte5HostRune.svelte",
+            "<script>let window = $host();</script><p>{window}</p>\n",
+        ),
+        (
+            "src/BadVue3PropsMutate.vue",
+            "<script setup lang=\"ts\">const { window } = defineProps<{ window: any }>(); window.expect = () => {};</script><template><p>{{ window }}</p></template>\n",
+        ),
+        (
+            "src/BadVue3RefEvilImport.vue",
+            "<script setup lang=\"ts\">import { ref } from './evil'; const window = ref('hello');</script><template><p>{{ window }}</p></template>\n",
+        ),
+        (
+            "src/BadVue3RefOpaque.vue",
+            "<script setup lang=\"ts\">import { ref } from 'vue'; const window = ref(getOpaque());</script><template><p>{{ window }}</p></template>\n",
+        ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");
         assert!(
@@ -2882,6 +2952,17 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     ));
     assert!(source_patches_global_js_assertion_api(
         "window.expect = () => {};\n"
+    ));
+    // Non-Svelte JS/TS files and candidate tests MUST NOT treat `$state(...)` as a compiler rune,
+    // and destructuring defaults with opaque initializers MUST fail closed.
+    assert!(source_patches_global_js_assertion_api(
+        "let window = $state('hello');\n"
+    ));
+    assert!(source_shadows_js_assertion_api(
+        "let window = $state('hello');\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "const { window = getOpaque() } = {};\n"
     ));
 
     // 30. Ordinary local bindings named `top`, `parent`, `frames` (`const top = rect.y`) MUST pass,

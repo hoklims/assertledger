@@ -743,6 +743,7 @@ pub(crate) fn analyze_file_if_valid_js(
 
     let mut ctx = PolicyCtx::new(
         source,
+        path,
         &parsed.program.comments,
         &scoping,
         &nodes,
@@ -793,6 +794,7 @@ pub(crate) fn analyze_file_with_asymmetric_taint(
 
     let mut ctx = PolicyCtx::new(
         source,
+        path,
         &parsed.program.comments,
         &scoping,
         &nodes,
@@ -833,6 +835,7 @@ pub(crate) fn source_violates_stubbed_globals(
 
     let mut ctx = PolicyCtx::new(
         source,
+        path,
         &parsed.program.comments,
         &scoping,
         &nodes,
@@ -874,6 +877,7 @@ pub(crate) fn source_leaks_global_spy_mock_state(
 
     let mut ctx = PolicyCtx::new(
         source,
+        path,
         &parsed.program.comments,
         &scoping,
         &nodes,
@@ -895,12 +899,47 @@ pub(crate) fn source_leaks_global_spy_mock_state(
     false
 }
 
+fn is_svelte_rune_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "svelte_sfc.js"
+            | "svelte_sfc.ts"
+            | "svelte_sfc.jsx"
+            | "svelte_sfc.tsx"
+            | "svelte_sfc_merged.ts"
+            | "svelte_sfc_merged.tsx"
+    ) || lower.ends_with(".svelte.js")
+        || lower.ends_with(".svelte.ts")
+}
+
+fn is_vue_macro_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "vue_sfc.js"
+            | "vue_sfc.ts"
+            | "vue_sfc.jsx"
+            | "vue_sfc.tsx"
+            | "vue_sfc_merged.ts"
+            | "vue_sfc_merged.tsx"
+    )
+}
+
 struct PolicyCtx<'a> {
     source: &'a str,
     comments: &'a [oxc_ast::Comment],
     scoping: &'a Scoping,
     nodes: &'a AstNodes<'a>,
     is_candidate: bool,
+    allow_svelte_runes: bool,
+    allow_vue_macros: bool,
     profile: JsGuardProfile,
     rejected: bool,
 
@@ -918,6 +957,8 @@ struct PolicyCtx<'a> {
     test_context_container_symbols: HashSet<SymbolId>,
     expect_alias_symbols: HashSet<SymbolId>,
     vi_symbols: HashSet<SymbolId>,
+    vue_ref_symbols: HashSet<SymbolId>,
+    vue_namespace_symbols: HashSet<SymbolId>,
     trusted_require_call_nodes: HashSet<NodeId>,
     validated_vi_call_nodes: HashSet<NodeId>,
     validated_spy_global_nodes: HashSet<NodeId>,
@@ -938,18 +979,23 @@ struct PolicyCtx<'a> {
 impl<'a> PolicyCtx<'a> {
     fn new(
         source: &'a str,
+        path: Option<&Path>,
         comments: &'a [oxc_ast::Comment],
         scoping: &'a Scoping,
         nodes: &'a AstNodes<'a>,
         is_candidate: bool,
         profile: JsGuardProfile,
     ) -> Self {
+        let allow_svelte_runes = !is_candidate && path.is_some_and(is_svelte_rune_path);
+        let allow_vue_macros = !is_candidate && path.is_some_and(is_vue_macro_path);
         Self {
             source,
             comments,
             scoping,
             nodes,
             is_candidate,
+            allow_svelte_runes,
+            allow_vue_macros,
             profile,
             rejected: false,
             imported_assertion_symbols: HashSet::new(),
@@ -965,6 +1011,8 @@ impl<'a> PolicyCtx<'a> {
             test_context_container_symbols: HashSet::new(),
             expect_alias_symbols: HashSet::new(),
             vi_symbols: HashSet::new(),
+            vue_ref_symbols: HashSet::new(),
+            vue_namespace_symbols: HashSet::new(),
             trusted_require_call_nodes: HashSet::new(),
             validated_vi_call_nodes: HashSet::new(),
             validated_spy_global_nodes: HashSet::new(),
@@ -1355,6 +1403,11 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if self.allow_vue_macros
+                                        && matches!(spec, "vue" | "@vue/reactivity")
+                                        && matches!(orig, "ref" | "shallowRef")
+                                    {
+                                        self.vue_ref_symbols.insert(sym);
                                     }
                                 }
                                 ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
@@ -1385,6 +1438,10 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if self.allow_vue_macros
+                                        && matches!(spec, "vue" | "@vue/reactivity")
+                                    {
+                                        self.vue_namespace_symbols.insert(sym);
                                     }
                                 }
                             }
@@ -1579,7 +1636,7 @@ impl<'a> PolicyCtx<'a> {
                     return;
                 }
             }
-            // Classify local DOM-global shadow bindings (`window`, `self`, `frames`, `top`, `parent`).
+            // Classify local DOM-global shadow bindings (`window`, `self`).
             if is_shadowable_dom_global_name(name) {
                 self.classify_local_dom_symbol(sym_id);
                 if self.rejected {
@@ -1809,23 +1866,37 @@ impl<'a> PolicyCtx<'a> {
         let decl_node_id = self.scoping.symbol_declaration(sym_id);
 
         // Check if this symbol is ever reassigned (outside its declaration / `for` update).
-        let mut is_reassigned = false;
+        // Permit direct assignment of a proven-literal RHS (e.g. `window = 'world'` on a
+        // Svelte 5 `$state('hello')` variable), while failing closed on any opaque reassignment.
+        let mut has_non_literal_reassign = false;
         for reference in self.scoping.get_resolved_references(sym_id) {
             if reference.is_write() {
-                // Allow simple numeric `for (let window = 0; window < 1; window++)` update?
-                // Even if incremented, check if parent is UpdateExpression inside ForStatement.
                 let ref_node = reference.node_id();
                 let is_for_update = self
                     .nodes
                     .ancestor_kinds(ref_node)
                     .any(|k| matches!(k, AstKind::UpdateExpression(_)));
-                if !is_for_update {
-                    is_reassigned = true;
+                if is_for_update {
+                    continue;
+                }
+                let is_direct_literal_assign = matches!(
+                    self.nodes.parent_kind(ref_node),
+                    AstKind::AssignmentExpression(assign)
+                        if assign.operator == oxc_ast::ast::AssignmentOperator::Assign
+                            && matches!(
+                                &assign.left,
+                                AssignmentTarget::AssignmentTargetIdentifier(lhs)
+                                    if lhs.span == self.nodes.kind(ref_node).span()
+                            )
+                            && self.expr_has_proven_literal_provenance(&assign.right)
+                );
+                if !is_direct_literal_assign {
+                    has_non_literal_reassign = true;
                     break;
                 }
             }
         }
-        if is_reassigned {
+        if has_non_literal_reassign {
             self.rejected = true;
             return;
         }
@@ -1869,7 +1940,7 @@ impl<'a> PolicyCtx<'a> {
                     break;
                 }
                 AstKind::Function(_) | AstKind::Class(_) | AstKind::ImportDeclaration(_) => {
-                    // Function/class/import named `window`/`self`/`frames`/`top`/`parent`
+                    // Function/class/import named `window`/`self`
                     self.tainted_dom_symbols.insert(sym_id);
                     return;
                 }
@@ -1897,15 +1968,82 @@ impl<'a> PolicyCtx<'a> {
             if matches!(
                 kind,
                 VariableDeclarationKind::Const | VariableDeclarationKind::Let
-            ) && self.expr_has_proven_literal_provenance(init)
-            {
-                self.safe_literal_dom_symbols.insert(sym_id);
-                return;
+            ) {
+                let has_non_literal_binding_default =
+                    self.binding_pattern_has_non_literal_default_for_sym(&vd.id, sym_id);
+                if !has_non_literal_binding_default && self.expr_has_proven_literal_provenance(init)
+                {
+                    self.safe_literal_dom_symbols.insert(sym_id);
+                    return;
+                }
+                if self.is_sfc_prop_or_model_macro_init(init) {
+                    self.tainted_dom_symbols.insert(sym_id);
+                    return;
+                }
             }
             // Non-literal initializer for `const window = ...` (e.g. `const window = x`,
             // `const window = getOpaque()`, `const window = document.defaultView`,
             // `const window = new Date()`): fail closed!
             self.rejected = true;
+        }
+    }
+
+    fn binding_pattern_contains_sym(pat: &BindingPattern<'_>, sym_id: SymbolId) -> bool {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => id.symbol_id.get() == Some(sym_id),
+            BindingPattern::AssignmentPattern(ap) => {
+                Self::binding_pattern_contains_sym(&ap.left, sym_id)
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                obj.properties
+                    .iter()
+                    .any(|p| Self::binding_pattern_contains_sym(&p.value, sym_id))
+                    || obj
+                        .rest
+                        .as_ref()
+                        .is_some_and(|r| Self::binding_pattern_contains_sym(&r.argument, sym_id))
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                arr.elements.iter().any(|e| {
+                    e.as_ref()
+                        .is_some_and(|el| Self::binding_pattern_contains_sym(el, sym_id))
+                }) || arr
+                    .rest
+                    .as_ref()
+                    .is_some_and(|r| Self::binding_pattern_contains_sym(&r.argument, sym_id))
+            }
+        }
+    }
+
+    fn binding_pattern_has_non_literal_default_for_sym(
+        &self,
+        pat: &BindingPattern<'_>,
+        sym_id: SymbolId,
+    ) -> bool {
+        match pat {
+            BindingPattern::BindingIdentifier(_) => false,
+            BindingPattern::AssignmentPattern(ap) => {
+                (Self::binding_pattern_contains_sym(&ap.left, sym_id)
+                    && !self.expr_has_proven_literal_provenance(&ap.right))
+                    || self.binding_pattern_has_non_literal_default_for_sym(&ap.left, sym_id)
+            }
+            BindingPattern::ObjectPattern(obj) => {
+                obj.properties
+                    .iter()
+                    .any(|p| self.binding_pattern_has_non_literal_default_for_sym(&p.value, sym_id))
+                    || obj.rest.as_ref().is_some_and(|r| {
+                        self.binding_pattern_has_non_literal_default_for_sym(&r.argument, sym_id)
+                    })
+            }
+            BindingPattern::ArrayPattern(arr) => {
+                arr.elements.iter().any(|e| {
+                    e.as_ref().is_some_and(|el| {
+                        self.binding_pattern_has_non_literal_default_for_sym(el, sym_id)
+                    })
+                }) || arr.rest.as_ref().is_some_and(|r| {
+                    self.binding_pattern_has_non_literal_default_for_sym(&r.argument, sym_id)
+                })
+            }
         }
     }
 
@@ -4660,8 +4798,169 @@ impl<'a> PolicyCtx<'a> {
                         && self.expr_has_proven_literal_provenance(&p.value)
                 }
             }),
+            Expression::CallExpression(call) if !call.optional => {
+                self.call_has_proven_sfc_literal_provenance(call)
+            }
             _ => false,
         }
+    }
+
+    /// Recognizes Svelte 5 compiler-provided value runes (`$state`, `$state.raw`, `$state.snapshot`,
+    /// `$derived`, `$derived.by`, `$bindable`, `$props.id`) and Vue 3 `ref`/`shallowRef` imported
+    /// from `vue`/`@vue/reactivity` ONLY in non-candidate Svelte/Vue contexts when initialized with
+    /// proven literal provenance (or empty `undefined`).
+    fn call_has_proven_sfc_literal_provenance(&self, call: &CallExpression<'_>) -> bool {
+        if self.allow_svelte_runes {
+            match unwrap_parens(&call.callee) {
+                Expression::Identifier(id) if self.ref_symbol(id).is_none() => {
+                    match id.name.as_str() {
+                        "$state" | "$bindable" => {
+                            return call.arguments.is_empty()
+                                || (call.arguments.len() == 1
+                                    && call.arguments[0].as_expression().is_some_and(|e| {
+                                        self.expr_has_proven_literal_provenance(e)
+                                    }));
+                        }
+                        "$derived" => {
+                            return call.arguments.len() == 1
+                                && call.arguments[0]
+                                    .as_expression()
+                                    .is_some_and(|e| self.expr_has_proven_literal_provenance(e));
+                        }
+                        _ => {}
+                    }
+                }
+                Expression::StaticMemberExpression(m) if !m.optional => {
+                    if let Expression::Identifier(obj) = unwrap_parens(&m.object)
+                        && self.ref_symbol(obj).is_none()
+                    {
+                        match (obj.name.as_str(), m.property.name.as_str()) {
+                            ("$state", "raw") => {
+                                return call.arguments.is_empty()
+                                    || (call.arguments.len() == 1
+                                        && call.arguments[0].as_expression().is_some_and(|e| {
+                                            self.expr_has_proven_literal_provenance(e)
+                                        }));
+                            }
+                            ("$state", "snapshot") => {
+                                return call.arguments.len() == 1
+                                    && call.arguments[0].as_expression().is_some_and(|e| {
+                                        self.expr_has_proven_literal_provenance(e)
+                                    });
+                            }
+                            ("$props", "id") => {
+                                return call.arguments.is_empty();
+                            }
+                            ("$derived", "by") => {
+                                return call.arguments.len() == 1
+                                    && call.arguments[0].as_expression().is_some_and(|e| {
+                                        if let Expression::ArrowFunctionExpression(arrow) =
+                                            unwrap_ts_and_parens(e)
+                                            && !arrow.r#async
+                                            && arrow.params.items.is_empty()
+                                            && arrow.params.rest.is_none()
+                                        {
+                                            if let Some(body_expr) = arrow.body.as_expression() {
+                                                return self
+                                                    .expr_has_proven_literal_provenance(body_expr);
+                                            }
+                                            if let oxc_ast::ast::ArrowFunctionBody::FunctionBody(
+                                                body,
+                                            ) = &arrow.body
+                                                && body.statements.len() == 1
+                                                && let Statement::ReturnStatement(ret) =
+                                                    &body.statements[0]
+                                                && let Some(arg) = &ret.argument
+                                            {
+                                                return self
+                                                    .expr_has_proven_literal_provenance(arg);
+                                            }
+                                        }
+                                        false
+                                    });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.allow_vue_macros {
+            let is_vue_ref_call = match unwrap_parens(&call.callee) {
+                Expression::Identifier(id) => self
+                    .ref_symbol(id)
+                    .is_some_and(|s| self.vue_ref_symbols.contains(&s)),
+                Expression::StaticMemberExpression(m) if !m.optional => {
+                    matches!(m.property.name.as_str(), "ref" | "shallowRef")
+                        && matches!(
+                            unwrap_parens(&m.object),
+                            Expression::Identifier(obj)
+                                if self
+                                    .ref_symbol(obj)
+                                    .is_some_and(|s| self.vue_namespace_symbols.contains(&s))
+                        )
+                }
+                _ => false,
+            };
+            if is_vue_ref_call {
+                return call.arguments.is_empty()
+                    || (call.arguments.len() == 1
+                        && call.arguments[0]
+                            .as_expression()
+                            .is_some_and(|e| self.expr_has_proven_literal_provenance(e)));
+            }
+        }
+        false
+    }
+
+    /// Recognizes Svelte 5 `$props()` and Vue 3 `<script setup>` `defineProps(...)` /
+    /// `withDefaults(defineProps(...), ...)` / `defineModel(...)` initializers so local
+    /// DOM-shadowing props (`let { window } = $props()`) are classified as `tainted_dom_symbols`
+    /// (allowed for template rendering & confined reads, rejected on any mutation or escape).
+    fn is_sfc_prop_or_model_macro_init(&self, init: &Expression<'_>) -> bool {
+        let Expression::CallExpression(call) = unwrap_ts_and_parens(init) else {
+            return false;
+        };
+        if call.optional {
+            return false;
+        }
+        let Expression::Identifier(callee) = unwrap_parens(&call.callee) else {
+            return false;
+        };
+        if self.ref_symbol(callee).is_some() {
+            return false;
+        }
+        if self.allow_svelte_runes && callee.name.as_str() == "$props" && call.arguments.is_empty()
+        {
+            return true;
+        }
+        if self.allow_vue_macros {
+            match callee.name.as_str() {
+                "defineProps" | "defineModel" => return true,
+                "withDefaults" => {
+                    return call
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .is_some_and(|first| {
+                            matches!(
+                                unwrap_ts_and_parens(first),
+                                Expression::CallExpression(inner)
+                                    if !inner.optional
+                                        && matches!(
+                                            unwrap_parens(&inner.callee),
+                                            Expression::Identifier(id)
+                                                if id.name.as_str() == "defineProps"
+                                                    && self.ref_symbol(id).is_none()
+                                        )
+                            )
+                        });
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     // -----------------------------------------------------------------------

@@ -372,14 +372,40 @@ fn extract_sfc_executable_blocks(
             let is_non_exec_data_script = (kind == "astro" || is_svelte_nested)
                 && script_type_is_non_executable_data(open_attrs);
             if is_script && !is_non_exec_data_script {
-                let virtual_name = if open_attrs.contains("tsx") {
-                    "sfc.tsx"
-                } else if open_attrs.contains("jsx") {
-                    "sfc.jsx"
-                } else if open_attrs.contains("ts") {
-                    "sfc.ts"
-                } else {
-                    "sfc.js"
+                let virtual_name = match kind {
+                    "svelte" if !is_svelte_nested => {
+                        if open_attrs.contains("tsx") {
+                            "svelte_sfc.tsx"
+                        } else if open_attrs.contains("jsx") {
+                            "svelte_sfc.jsx"
+                        } else if open_attrs.contains("ts") {
+                            "svelte_sfc.ts"
+                        } else {
+                            "svelte_sfc.js"
+                        }
+                    }
+                    "vue" => {
+                        if open_attrs.contains("tsx") {
+                            "vue_sfc.tsx"
+                        } else if open_attrs.contains("jsx") {
+                            "vue_sfc.jsx"
+                        } else if open_attrs.contains("ts") {
+                            "vue_sfc.ts"
+                        } else {
+                            "vue_sfc.js"
+                        }
+                    }
+                    _ => {
+                        if open_attrs.contains("tsx") {
+                            "sfc.tsx"
+                        } else if open_attrs.contains("jsx") {
+                            "sfc.jsx"
+                        } else if open_attrs.contains("ts") {
+                            "sfc.ts"
+                        } else {
+                            "sfc.js"
+                        }
+                    }
                 };
                 let script_body = rest[body_start..body_end].to_string();
                 match kind {
@@ -1441,7 +1467,7 @@ fn build_merged_sfc_scope(
     let mut uses_jsx = false;
 
     for (src, vname) in module_scripts {
-        if *vname == "sfc.tsx" || *vname == "sfc.jsx" {
+        if vname.ends_with(".tsx") || vname.ends_with(".jsx") {
             uses_jsx = true;
         }
         split_sfc_script_for_merge(
@@ -1454,7 +1480,7 @@ fn build_merged_sfc_scope(
         )?;
     }
     for (src, vname) in setup_scripts {
-        if *vname == "sfc.tsx" || *vname == "sfc.jsx" {
+        if vname.ends_with(".tsx") || vname.ends_with(".jsx") {
             uses_jsx = true;
         }
         split_sfc_script_for_merge(
@@ -1544,7 +1570,7 @@ fn build_merged_sfc_scope(
         }
         if !template_blocks.is_empty() {
             for (_, vname) in template_blocks {
-                if *vname == "sfc.tsx" || *vname == "sfc.jsx" {
+                if vname.ends_with(".tsx") || vname.ends_with(".jsx") {
                     uses_jsx = true;
                 }
             }
@@ -1568,10 +1594,13 @@ fn build_merged_sfc_scope(
         merged.push_str("});\n");
     }
 
-    let vname = if uses_jsx {
-        "sfc_merged.tsx"
-    } else {
-        "sfc_merged.ts"
+    let vname = match (is_svelte, is_vue, uses_jsx) {
+        (true, _, true) => "svelte_sfc_merged.tsx",
+        (true, _, false) => "svelte_sfc_merged.ts",
+        (_, true, true) => "vue_sfc_merged.tsx",
+        (_, true, false) => "vue_sfc_merged.ts",
+        (_, _, true) => "sfc_merged.tsx",
+        (_, _, false) => "sfc_merged.ts",
     };
     Ok(Some((merged, vname)))
 }
