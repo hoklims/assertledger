@@ -2377,6 +2377,16 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     )
     .expect("write GoodSvelte5DerivedBy.svelte");
     std::fs::write(
+        sfc_tpl_ws.join("src/GoodSvelteModuleToInstance.svelte"),
+        "<script module>const parent = 1;</script><script>const value = parent;</script><p>{value}</p>\n",
+    )
+    .expect("write GoodSvelteModuleToInstance.svelte");
+    std::fs::write(
+        sfc_tpl_ws.join("src/GoodVueModuleToSetup.vue"),
+        "<script lang=\"ts\">const parent = 1;</script><script setup lang=\"ts\">const value = parent;</script><template><p>{{ value }}</p></template>\n",
+    )
+    .expect("write GoodVueModuleToSetup.vue");
+    std::fs::write(
         sfc_tpl_ws.join("src/state.svelte.ts"),
         "export function make() { let window = $state('hello'); let self = $state.raw(0); return [window, self]; }\n",
     )
@@ -2931,6 +2941,18 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         (
             "src/BadVue3RefOpaque.vue",
             "<script setup lang=\"ts\">import { ref } from 'vue'; const window = ref(getOpaque());</script><template><p>{{ window }}</p></template>\n",
+        ),
+        (
+            "src/BadSvelteModuleReexport.svelte",
+            "<script module>const parent = 1;</script><script>export { getBuiltinModule as gbm } from 'node:process';</script><p>{parent}</p>\n",
+        ),
+        (
+            "src/BadSvelteModuleJsxPragma.svelte",
+            "<script module>const parent = 1;</script><script>/** @jsxImportSource node:vm */\nconst value = parent;</script><p>{value}</p>\n",
+        ),
+        (
+            "src/BadSvelteModuleUnboundParent.svelte",
+            "<script module>const other = 1;</script><script>const value = parent;</script><p>{other} {value}</p>\n",
         ),
     ] {
         std::fs::write(sfc_tpl_ws.join(fname), content).expect("write bad sfc fixture");

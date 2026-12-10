@@ -410,10 +410,10 @@ fn extract_sfc_executable_blocks(
                 let script_body = rest[body_start..body_end].to_string();
                 match kind {
                     "vue" => {
-                        blocks.push((script_body.clone(), virtual_name));
                         if html_attrs_has_name(open_attrs, "setup") {
                             setup_scripts.push((script_body, virtual_name));
                         } else {
+                            blocks.push((script_body.clone(), virtual_name));
                             module_scripts.push((script_body, virtual_name));
                         }
                     }
@@ -425,11 +425,6 @@ fn extract_sfc_executable_blocks(
                             blocks.push((script_body.clone(), virtual_name));
                             module_scripts.push((script_body, virtual_name));
                         } else {
-                            let rewritten = rewrite_svelte_instance_script_standalone(
-                                &script_body,
-                                virtual_name,
-                            );
-                            blocks.push((rewritten, virtual_name));
                             setup_scripts.push((script_body, virtual_name));
                         }
                     }
@@ -467,8 +462,20 @@ fn extract_sfc_executable_blocks(
 
     // 3. Build a merged lexical-scope view across `<script>` + `<script setup>` / `<script module>`
     //    + template expressions so component-local bindings (e.g. `const parent = 'hello'` or
-    //    `import { expect as e }`) remain in scope when auditing template expressions.
-    //    Only emit standalone template blocks when no script/frontmatter block exists.
+    //    `import { expect as e }`) remain in scope when auditing instance scripts and template
+    //    expressions. Only emit standalone setup/instance scripts when no enclosing `<script>` /
+    //    `<script module>` block exists, so module-level bindings remain visible inside instance scripts.
+    if module_scripts.is_empty() {
+        for (script_body, virtual_name) in &setup_scripts {
+            if kind == "svelte" {
+                let rewritten =
+                    rewrite_svelte_instance_script_standalone(script_body, virtual_name);
+                blocks.push((rewritten, *virtual_name));
+            } else {
+                blocks.push((script_body.clone(), *virtual_name));
+            }
+        }
+    }
     if let Some(merged) =
         build_merged_sfc_scope(&module_scripts, &setup_scripts, &template_blocks, kind)?
     {
@@ -490,6 +497,16 @@ fn split_sfc_script_for_merge(
 ) -> Result<(), ()> {
     let allocator = Allocator::default();
     let parsed = parse_js_ts(&allocator, src, Some(Path::new(vname)))?;
+    // Preserve any JSX pragma comments (`@jsx`, `@jsxFrag`, `@jsxImportSource`) in the merged
+    // scope so pragma-based bypasses inside `<script setup>` / Svelte instance scripts are still
+    // audited when the script is merged with its enclosing module script.
+    for comment in &parsed.program.comments {
+        let s = comment.span;
+        let text = src[s.start as usize..s.end as usize].trim();
+        if text.contains("@jsx") && seen_imports.insert(text.to_string()) {
+            hoisted_imports.push(text.to_string());
+        }
+    }
     for stmt in &parsed.program.body {
         if omit_svelte_uninit_props
             && let Some((_, remaining_stmt)) = split_svelte_export_let_props(stmt, src)
@@ -525,9 +542,14 @@ fn split_sfc_script_for_merge(
                     body_stmts.push(text);
                 }
             }
-            Statement::ExportNamedDeclaration(_)
-            | Statement::ExportFromDeclaration(_)
-            | Statement::ExportAllDeclaration(_) => {}
+            Statement::ExportNamedDeclaration(_) => {}
+            Statement::ExportFromDeclaration(_) | Statement::ExportAllDeclaration(_) => {
+                let s = stmt.span();
+                let text = src[s.start as usize..s.end as usize].trim().to_string();
+                if seen_imports.insert(text.clone()) {
+                    hoisted_imports.push(text);
+                }
+            }
             Statement::ExportDefaultDeclaration(exp) => match &exp.declaration {
                 ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
                     let text = src[f.span.start as usize..f.span.end as usize].trim();
