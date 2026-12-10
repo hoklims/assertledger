@@ -209,3 +209,113 @@ async fn multi_crate_workspace_scopes_builds_to_affected_packages_only() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn macro_generated_baseline_test_in_sibling_package_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-macro-gen-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_macro_gen/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_literal\", \"crates/pkg_macro_gen\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/Cargo.toml"),
+        "[package]\nname = \"pkg_literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_literal/src/lib.rs"),
+        "#[cfg(test)]\nmod tests {\n    #[test]\n    fn base_smoke() { assert!(true); }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_macro_gen/Cargo.toml"),
+        "[package]\nname = \"pkg_macro_gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Macro-generated failing test sharing `base_smoke` — static literal discovery only sees
+    // `pkg_literal::tests::base_smoke`, so Pass 1 MUST still execute `pkg_macro_gen` and fail!
+    std::fs::write(
+        dir.join("crates/pkg_macro_gen/src/lib.rs"),
+        "macro_rules! make_failing_test {\n    ($name:ident) => {\n        #[test]\n        fn $name() { assert_eq!(1, 2); }\n    };\n}\nmake_failing_test!(base_smoke);\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "compile_error!(\"unrelated pure crate must still not be compiled\");\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("macro-generated baseline observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing macro-generated baseline test in sibling package must never be skipped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "pure unrelated crate broken_unused must still not be compiled; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(
+        obs.tests_discovered, 2,
+        "both literal and macro-generated tests must run"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -25,7 +25,7 @@ use engine_rs::adapters::runtime_facts::{
 use engine_rs::common::sha256_bytes;
 use indexmap::IndexMap;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -607,12 +607,20 @@ fn extra_args_has_package_scope(extra_args: &[String]) -> bool {
     })
 }
 
+struct CargoWorkspaceMetadata {
+    members: HashMap<PathBuf, String>,
+    /// Workspace member packages with targets whose `src_path` lies outside the package's own
+    /// directory (e.g. `path = "../shared/extra.rs"`), which static per-package directory scans
+    /// cannot safely assume closed.
+    external_target_pkgs: BTreeSet<String>,
+}
+
 async fn resolve_cargo_workspace_members(
     cfg: &CargoVerifyConfig<'_>,
     cwd: &str,
     env: &IndexMap<String, String>,
     timeout_ms: u64,
-) -> Option<HashMap<PathBuf, String>> {
+) -> Option<CargoWorkspaceMetadata> {
     let proc = run_process(ProcessInput {
         executable: cfg.executable.to_string(),
         args: vec![
@@ -640,7 +648,8 @@ async fn resolve_cargo_workspace_members(
         .filter_map(Value::as_str)
         .collect();
     let packages = parsed.get("packages")?.as_array()?;
-    let mut out = HashMap::new();
+    let mut members = HashMap::new();
+    let mut external_target_pkgs = BTreeSet::new();
     for pkg in packages {
         let Some(id) = pkg.get("id").and_then(Value::as_str) else {
             continue;
@@ -659,10 +668,312 @@ async fn resolve_cargo_workspace_members(
         };
         if let Some(dir) = Path::new(manifest_path).parent() {
             let canon = engine_rs::common::node_realpath(dir).unwrap_or_else(|_| dir.to_path_buf());
-            out.insert(canon, name.to_string());
+            if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
+                for target in targets {
+                    if let Some(src_path) = target.get("src_path").and_then(Value::as_str) {
+                        let src_canon = engine_rs::common::node_realpath(Path::new(src_path))
+                            .unwrap_or_else(|_| PathBuf::from(src_path));
+                        if !src_canon.starts_with(&canon) {
+                            external_target_pkgs.insert(name.to_string());
+                        }
+                    }
+                    if target.get("test") == Some(&Value::Bool(true))
+                        && target.get("harness") == Some(&Value::Bool(false))
+                    {
+                        external_target_pkgs.insert(name.to_string());
+                    }
+                }
+            }
+            members.insert(canon, name.to_string());
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    if members.is_empty() {
+        None
+    } else {
+        Some(CargoWorkspaceMetadata {
+            members,
+            external_target_pkgs,
+        })
+    }
+}
+
+fn is_builtin_non_test_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "format"
+            | "format_args"
+            | "vec"
+            | "print"
+            | "println"
+            | "eprint"
+            | "eprintln"
+            | "write"
+            | "writeln"
+            | "dbg"
+            | "panic"
+            | "unreachable"
+            | "unimplemented"
+            | "todo"
+            | "compile_error"
+            | "matches"
+            | "cfg"
+            | "env"
+            | "option_env"
+            | "concat"
+            | "stringify"
+            | "include_str"
+            | "include_bytes"
+            | "line"
+            | "column"
+            | "file"
+            | "module_path"
+    )
+}
+
+fn is_builtin_non_test_derive(path_tokens: &[&str]) -> bool {
+    let trimmed = if path_tokens.first() == Some(&"::") {
+        &path_tokens[1..]
+    } else {
+        path_tokens
+    };
+    let last = match trimmed {
+        [single] => *single,
+        [root, .., last] if matches!(*root, "std" | "core") => *last,
+        _ => return false,
+    };
+    matches!(
+        last,
+        "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default"
+    )
+}
+
+fn is_rust_ident_token(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// Conservatively determines whether a Rust source file could generate tests via declarative
+/// macros, `include!`, `#[cfg_attr(...)]`, custom attributes, or custom `#[derive(...)]`
+/// proc-macros that static `extract_rust_qualified_tests` does not expand.
+///
+/// Fail-closed: returns `true` whenever the file cannot be statically proven free of
+/// test-generating macros/attributes, so Pass 1 NEVER excludes a package that could harbor
+/// generated tests matching `baseTests`.
+fn source_may_generate_rust_tests(source: &str) -> bool {
+    let tokens = tokenize_rust_for_shadow_scan(source);
+    let len = tokens.len();
+
+    // Pass A: detect `macro_rules!`, glob imports, or non-std imports that could shadow
+    // built-in prelude macros or `test`/`std`/`core`/`tokio`/`async_std`.
+    let mut has_glob_use = false;
+    let mut i = 0usize;
+    while i < len {
+        if tokens[i] == "macro_rules" && tokens.get(i + 1).map(String::as_str) == Some("!") {
+            return true;
+        }
+        if tokens[i] == "use" {
+            let start = i + 1;
+            let mut end = start;
+            let mut brace_depth = 0usize;
+            while end < len {
+                match tokens[end].as_str() {
+                    "{" => brace_depth += 1,
+                    "}" => brace_depth = brace_depth.saturating_sub(1),
+                    ";" if brace_depth == 0 => break,
+                    _ => {}
+                }
+                end += 1;
+            }
+            let slice = &tokens[start..end];
+            let first_non_sep = slice
+                .iter()
+                .find(|t| t.as_str() != "::")
+                .map(String::as_str);
+            let is_std_root = matches!(first_non_sep, Some("std" | "core"));
+            for j in 0..slice.len() {
+                let tok = slice[j].as_str();
+                if tok == "*" {
+                    has_glob_use = true;
+                }
+                if tok == "as"
+                    && let Some(alias) = slice.get(j + 1).map(String::as_str)
+                    && (matches!(alias, "std" | "core" | "test" | "tokio" | "async_std")
+                        || is_builtin_non_test_macro(alias))
+                {
+                    return true;
+                }
+                if !is_std_root
+                    && (is_builtin_non_test_macro(tok) || tok == "test")
+                    && !matches!(slice.get(j + 1).map(String::as_str), Some("::"))
+                {
+                    return true;
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    // Pass B: inspect attributes (`#[...]` / `#![...]`) and macro invocations (`ident!(...)`).
+    i = 0;
+    while i < len {
+        if tokens[i] == "#" {
+            let mut j = i + 1;
+            if tokens.get(j).map(String::as_str) == Some("!") {
+                j += 1;
+            }
+            if tokens.get(j).map(String::as_str) == Some("[") {
+                j += 1;
+                // Find matching `]`
+                let mut depth = 1usize;
+                let attr_start = j;
+                while j < len && depth > 0 {
+                    match tokens[j].as_str() {
+                        "[" => depth += 1,
+                        "]" => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth != 0 {
+                    return true;
+                }
+                let attr = &tokens[attr_start..j - 1];
+                if attr.is_empty() {
+                    return true;
+                }
+                // Parse leading path segments
+                let mut p = 0usize;
+                let mut path_parts: Vec<&str> = Vec::new();
+                if attr.get(p).map(String::as_str) == Some("::") {
+                    p += 1;
+                }
+                while p < attr.len() && is_rust_ident_token(&attr[p]) {
+                    path_parts.push(attr[p].as_str());
+                    p += 1;
+                    if attr.get(p).map(String::as_str) == Some("::") {
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let allowed_attr = match path_parts.as_slice() {
+                    [single]
+                        if matches!(
+                            *single,
+                            "allow"
+                                | "warn"
+                                | "deny"
+                                | "forbid"
+                                | "expect"
+                                | "doc"
+                                | "inline"
+                                | "cold"
+                                | "must_use"
+                                | "deprecated"
+                                | "repr"
+                                | "automatically_derived"
+                                | "track_caller"
+                                | "no_mangle"
+                                | "export_name"
+                                | "link_name"
+                                | "non_exhaustive"
+                                | "recursion_limit"
+                                | "windows_subsystem"
+                                | "feature"
+                                | "ignore"
+                                | "should_panic"
+                                | "cfg"
+                                | "test"
+                        ) =>
+                    {
+                        true
+                    }
+                    ["clippy", ..] | ["rustfmt", ..] => true,
+                    ["core", "prelude", "v1", "test"]
+                    | ["std", "prelude", "v1", "test"]
+                    | ["tokio", "test"]
+                    | ["async_std", "test"] => true,
+                    ["derive"]
+                        if attr.get(p).map(String::as_str) == Some("(")
+                            && attr.last().map(String::as_str) == Some(")") =>
+                    {
+                        let inner = &attr[p + 1..attr.len() - 1];
+                        let mut ok = !inner.is_empty();
+                        let mut seg: Vec<&str> = Vec::new();
+                        for tok in inner {
+                            if tok == "," {
+                                if !seg.is_empty() {
+                                    if !is_builtin_non_test_derive(&seg) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    seg.clear();
+                                }
+                            } else {
+                                seg.push(tok.as_str());
+                            }
+                        }
+                        if ok && !seg.is_empty() && !is_builtin_non_test_derive(&seg) {
+                            ok = false;
+                        }
+                        ok
+                    }
+                    _ => false,
+                };
+                if !allowed_attr {
+                    return true;
+                }
+                i = j;
+                continue;
+            }
+        }
+
+        if tokens[i] == "!"
+            && i > 0
+            && is_rust_ident_token(&tokens[i - 1])
+            && matches!(tokens.get(i + 1).map(String::as_str), Some("(" | "[" | "{"))
+            && !matches!(
+                tokens[i - 1].as_str(),
+                "if" | "while" | "match" | "return" | "yield" | "break" | "in"
+            )
+        {
+            if has_glob_use {
+                return true;
+            }
+            let macro_name = tokens[i - 1].as_str();
+            if !is_builtin_non_test_macro(macro_name) {
+                return true;
+            }
+            // If path-qualified (`foo::bar::println!`), only allow `std::...` or `core::...`.
+            if i >= 2 && tokens[i - 2] == "::" {
+                let mut k = i - 1;
+                let mut root = macro_name;
+                while k >= 2 && tokens[k - 1] == "::" && is_rust_ident_token(&tokens[k - 2]) {
+                    k -= 2;
+                    root = tokens[k].as_str();
+                }
+                if !matches!(root, "std" | "core") {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    false
 }
 
 fn resolve_workspace_package_name(
@@ -4346,6 +4657,13 @@ struct DiscoveredBaselineTests {
     targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>>,
     pairs: HashSet<(Option<String>, CargoTargetKind, String)>,
     matched_filters: HashSet<String>,
+    /// Packages that could harbor macro-generated / attribute-generated / external-path tests
+    /// not expanded by static `extract_rust_qualified_tests`, and therefore MUST be included
+    /// (with all their targets) in Pass 1 rather than excluded.
+    unscoped_pkgs: BTreeSet<String>,
+    /// True when a file/directory outside any resolved workspace package could contain
+    /// undiscovered tests, forcing Pass 1 to fall back to completely unscoped `cargo test`.
+    has_unscoped_generated_tests: bool,
     truncated: bool,
 }
 
@@ -4353,16 +4671,22 @@ fn discover_baseline_targets_and_tests(
     workspace: &Path,
     base_tests: &[String],
     cand_rel_paths: &HashSet<String>,
-    workspace_members: Option<&HashMap<PathBuf, String>>,
+    workspace_meta: Option<&CargoWorkspaceMetadata>,
 ) -> DiscoveredBaselineTests {
+    let workspace_members = workspace_meta.map(|m| &m.members);
     let mut targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> = BTreeMap::new();
     let mut base_pairs: HashSet<(Option<String>, CargoTargetKind, String)> = HashSet::new();
     let mut matched_filters: HashSet<String> = HashSet::new();
+    let mut unscoped_pkgs: BTreeSet<String> = workspace_meta
+        .map(|m| m.external_target_pkgs.clone())
+        .unwrap_or_default();
+    let mut has_unscoped_generated_tests = false;
     let mut truncated = false;
     let mut stack = vec![workspace.to_path_buf()];
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            has_unscoped_generated_tests = true;
             continue;
         };
         for entry in entries.flatten() {
@@ -4377,9 +4701,23 @@ fn discover_baseline_targets_and_tests(
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                has_unscoped_generated_tests = true;
                 continue;
             };
             if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
+                if let Ok(rel) = path.strip_prefix(workspace) {
+                    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                    match resolve_workspace_package_name(workspace, &rel_norm, workspace_members) {
+                        Some(pkg) => {
+                            unscoped_pkgs.insert(pkg);
+                        }
+                        None => {
+                            has_unscoped_generated_tests = true;
+                        }
+                    }
+                } else {
+                    has_unscoped_generated_tests = true;
+                }
                 continue;
             }
             let ft = meta.file_type();
@@ -4407,6 +4745,7 @@ fn discover_baseline_targets_and_tests(
                     break;
                 }
                 let Ok(rel) = path.strip_prefix(workspace) else {
+                    has_unscoped_generated_tests = true;
                     continue;
                 };
                 let rel_norm = rel.to_string_lossy().replace('\\', "/");
@@ -4418,13 +4757,35 @@ fn discover_baseline_targets_and_tests(
                 if cand_rel_paths.contains(&rel_cmp) {
                     continue;
                 }
+                let mut pkg_opt_cached: Option<Option<String>> = None;
+                let mut mark_unscoped = |pkg_cache: &mut Option<Option<String>>| {
+                    let pkg_opt = pkg_cache.get_or_insert_with(|| {
+                        resolve_workspace_package_name(workspace, &rel_norm, workspace_members)
+                    });
+                    match pkg_opt {
+                        Some(pkg) => {
+                            unscoped_pkgs.insert(pkg.clone());
+                        }
+                        None => {
+                            has_unscoped_generated_tests = true;
+                        }
+                    }
+                };
                 let Ok(content) = std::fs::read_to_string(&path) else {
+                    mark_unscoped(&mut pkg_opt_cached);
                     continue;
                 };
+                let may_generate = source_may_generate_rust_tests(&content);
+                if may_generate {
+                    mark_unscoped(&mut pkg_opt_cached);
+                }
                 let Some((mut target_kind, file_prefix)) =
                     resolve_manifest_test_target(workspace, &rel_norm)
                         .or_else(|| target_and_file_module_prefix(&rel_norm))
                 else {
+                    if !extract_rust_qualified_tests(&[], &content).is_empty() {
+                        mark_unscoped(&mut pkg_opt_cached);
+                    }
                     continue;
                 };
                 if target_kind == CargoTargetKind::Bins
@@ -4435,7 +4796,6 @@ fn discover_baseline_targets_and_tests(
                     target_kind =
                         resolve_src_module_target_kind(workspace, &rel_norm, &file_prefix);
                 }
-                let mut pkg_opt_cached: Option<Option<String>> = None;
                 for qname in extract_rust_qualified_tests(&file_prefix, &content) {
                     let mut matched_any = false;
                     for f in base_tests {
@@ -4468,6 +4828,8 @@ fn discover_baseline_targets_and_tests(
         targets_by_pkg,
         pairs: base_pairs,
         matched_filters,
+        unscoped_pkgs,
+        has_unscoped_generated_tests,
         truncated,
     }
 }
@@ -4548,11 +4910,12 @@ pub async fn execute_cargo_test_observation(
     // panic locations strictly against the executed target's canonical source files.
     let has_extra_pkg_scope = extra_args_has_package_scope(cfg.extra_args);
     let auto_scope_pkg = cfg.package.is_none() && !has_extra_pkg_scope;
-    let workspace_members = if !has_extra_pkg_scope {
+    let workspace_meta = if !has_extra_pkg_scope {
         resolve_cargo_workspace_members(cfg, &cwd, &env, timeout_ms).await
     } else {
         None
     };
+    let workspace_members = workspace_meta.as_ref().map(|m| &m.members);
     let mut target_groups: BTreeMap<(Option<String>, CargoTargetKind), CandidateTargetGroup> =
         BTreeMap::new();
     let mut cand_sources: Vec<(String, String)> = Vec::new();
@@ -4575,12 +4938,14 @@ pub async fn execute_cargo_test_observation(
         &canonical_workspace,
         cfg.base_tests,
         &cand_rel_set,
-        workspace_members.as_ref(),
+        workspace_meta.as_ref(),
     );
-    let scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
+    let mut scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
         if let Some(explicit_pkg) = cfg.package {
             let mut filtered = BTreeMap::new();
-            if let Some(targets) = discovered_base
+            if discovered_base.unscoped_pkgs.contains(explicit_pkg) {
+                filtered.insert(None, Vec::new());
+            } else if let Some(targets) = discovered_base
                 .targets_by_pkg
                 .get(&Some(explicit_pkg.to_string()))
             {
@@ -4590,17 +4955,27 @@ pub async fn execute_cargo_test_observation(
         } else if has_extra_pkg_scope {
             BTreeMap::new()
         } else {
-            discovered_base.targets_by_pkg.clone()
+            let mut map = discovered_base.targets_by_pkg.clone();
+            // Any workspace package that could harbor macro-generated / attribute-generated tests
+            // MUST be included in Pass 1 with all its targets (never excluded or target-restricted).
+            for pkg in &discovered_base.unscoped_pkgs {
+                map.insert(Some(pkg.clone()), Vec::new());
+            }
+            map
         };
     let has_mixed_unresolved_pkg =
         scoped_base_targets_by_pkg.contains_key(&None) && scoped_base_targets_by_pkg.len() > 1;
     let all_base_filters_discovered = !discovered_base.truncated
+        && !discovered_base.has_unscoped_generated_tests
         && !has_mixed_unresolved_pkg
         && !scoped_base_targets_by_pkg.is_empty()
         && cfg
             .base_tests
             .iter()
             .all(|f| discovered_base.matched_filters.contains(f));
+    if !all_base_filters_discovered {
+        scoped_base_targets_by_pkg.clear();
+    }
     if has_candidate {
         for f in cand_files {
             let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
@@ -4633,19 +5008,12 @@ pub async fn execute_cargo_test_observation(
                     resolve_src_module_target_kind(&canonical_workspace, rel_path, &file_prefix);
             }
             let cand_pkg = if auto_scope_pkg {
-                resolve_workspace_package_name(
-                    &canonical_workspace,
-                    rel_path,
-                    workspace_members.as_ref(),
-                )
+                resolve_workspace_package_name(&canonical_workspace, rel_path, workspace_members)
             } else {
                 None
             };
-            let cand_pkg_for_base_check = resolve_workspace_package_name(
-                &canonical_workspace,
-                rel_path,
-                workspace_members.as_ref(),
-            );
+            let cand_pkg_for_base_check =
+                resolve_workspace_package_name(&canonical_workspace, rel_path, workspace_members);
             let qualified = extract_rust_qualified_tests(&file_prefix, content);
             let group = target_groups
                 .entry((cand_pkg.clone(), target_kind.clone()))
@@ -4678,47 +5046,78 @@ pub async fn execute_cargo_test_observation(
     }
 
     // ---- Pass 1: Execute base/control tests ONLY (scoped to baseline package(s) & targets) ----
-    let base_invocations: Vec<(Option<String>, Vec<CargoTargetKind>)> =
+    let base_invocations: Vec<(Vec<String>, Vec<CargoTargetKind>)> =
         if let Some(target) = cfg.test_target {
             if !is_safe_cargo_value(target) {
                 return Err("CARGO_TEST_TARGET_INVALID".to_string());
             }
             let expected_target = CargoTargetKind::Integration(target.to_string());
-            let mut pkgs: Vec<Option<String>> = if all_base_filters_discovered && auto_scope_pkg {
+            let mut pkgs: Vec<Vec<String>> = if all_base_filters_discovered
+                && auto_scope_pkg
+                && discovered_base.unscoped_pkgs.is_empty()
+            {
                 scoped_base_targets_by_pkg
                     .iter()
                     .filter(|(_, targets)| targets.contains(&expected_target))
-                    .map(|(pkg, _)| pkg.clone())
+                    .map(|(pkg, _)| pkg.iter().cloned().collect())
                     .collect()
             } else {
                 Vec::new()
             };
             if pkgs.is_empty() {
-                pkgs.push(None);
+                pkgs.push(Vec::new());
             }
             pkgs.into_iter()
-                .map(|pkg| (pkg, vec![expected_target.clone()]))
+                .map(|pkg_list| (pkg_list, vec![expected_target.clone()]))
                 .collect()
         } else if all_base_filters_discovered {
-            scoped_base_targets_by_pkg
-                .iter()
-                .map(|(pkg, targets)| (pkg.clone(), targets.clone()))
-                .collect()
+            let mut invocations: Vec<(Vec<String>, Vec<CargoTargetKind>)> = Vec::new();
+            let mut batched_unscoped_pkgs: Vec<String> = Vec::new();
+            let mut has_global_unscoped = false;
+            for (pkg, targets) in &scoped_base_targets_by_pkg {
+                if targets.is_empty() {
+                    if let Some(p) = pkg {
+                        batched_unscoped_pkgs.push(p.clone());
+                    } else {
+                        has_global_unscoped = true;
+                    }
+                } else {
+                    invocations.push((pkg.iter().cloned().collect(), targets.clone()));
+                }
+            }
+            let total_members = workspace_members.map_or(0, HashMap::len);
+            if has_global_unscoped
+                || (invocations.is_empty()
+                    && total_members > 0
+                    && batched_unscoped_pkgs.len() >= total_members)
+            {
+                vec![(Vec::new(), Vec::new())]
+            } else {
+                if !batched_unscoped_pkgs.is_empty() {
+                    invocations.push((batched_unscoped_pkgs, Vec::new()));
+                }
+                if invocations.is_empty() {
+                    vec![(Vec::new(), Vec::new())]
+                } else {
+                    invocations
+                }
+            }
         } else {
-            vec![(None, Vec::new())]
+            vec![(Vec::new(), Vec::new())]
         };
 
     let mut total_duration_ms = 0u64;
     let mut combined_stdout: Vec<u8> = Vec::new();
     let mut combined_stderr: Vec<u8> = Vec::new();
     let mut base_executed = 0u64;
+    let mut base_summary_count = 0u64;
     let mut non_candidate_failure_count = 0u64;
     let mut final_exit_code: Option<i32> = Some(0);
 
-    for (base_idx, (base_pkg, base_targets)) in base_invocations.into_iter().enumerate() {
+    for (base_idx, (base_pkgs, base_targets)) in base_invocations.into_iter().enumerate() {
         let mut base_args: Vec<String> = vec!["test".to_string(), "--no-fail-fast".to_string()];
         push_common_cargo_args(&mut base_args, cfg)?;
-        if let Some(ref pkg) = base_pkg {
+        for pkg in &base_pkgs {
             base_args.push("-p".to_string());
             base_args.push(pkg.clone());
         }
@@ -4849,9 +5248,9 @@ pub async fn execute_cargo_test_observation(
                 diagnostic: Some(extract_cargo_crash_diagnostic(&base_proc, "base harness")),
             });
         }
-        if base_parsed.summary_count == 0
-            || (base_parsed.passed.len() as u64) != base_parsed.summary_passed
+        if (base_parsed.passed.len() as u64) != base_parsed.summary_passed
             || (base_parsed.failed.len() as u64) != base_parsed.summary_failed
+            || (base_parsed.summary_count == 0 && base_proc.exit_code != Some(0))
         {
             let stderr_hint = summarize_text(&base_proc.stderr.text);
             let diag = if stderr_hint.is_empty() {
@@ -4878,10 +5277,26 @@ pub async fn execute_cargo_test_observation(
             });
         }
 
+        base_summary_count = base_summary_count.saturating_add(base_parsed.summary_count);
         base_executed = base_executed
             .saturating_add((base_parsed.passed.len() + base_parsed.failed.len()) as u64);
         non_candidate_failure_count =
             non_candidate_failure_count.saturating_add(base_parsed.failed.len() as u64);
+    }
+    if base_summary_count == 0 {
+        return Ok(CargoVerifyOutcome {
+            outcome: "INFRA_ERROR".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: total_duration_ms,
+            exit_code: final_exit_code,
+            stdout_digest: sha256_bytes(&combined_stdout),
+            stderr_digest: sha256_bytes(&combined_stderr),
+            diagnostic: Some(format!(
+                "cargo-test base run produced invalid/truncated libtest output (exitCode={final_exit_code:?})"
+            )),
+        });
     }
 
     // ---- Pass 2: Execute candidate tests strictly scoped to each candidate's package + target + `--exact` ----
