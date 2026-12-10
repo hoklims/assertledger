@@ -3580,13 +3580,24 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn expr_resolves_to_numeric_timeout(&self, expr: &'a Expression<'a>) -> bool {
+        self.expr_resolves_to_numeric_timeout_inner(expr, 0)
+    }
+
+    fn expr_resolves_to_numeric_timeout_inner(
+        &self,
+        expr: &'a Expression<'a>,
+        depth: usize,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
         match unwrap_ts_and_parens(expr) {
             Expression::NumericLiteral(_)
             | Expression::UnaryExpression(_)
             | Expression::BinaryExpression(_) => true,
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => self
                 .resolve_local_member_init(expr, 0)
-                .is_some_and(|val| self.expr_resolves_to_numeric_timeout(val)),
+                .is_some_and(|val| self.expr_resolves_to_numeric_timeout_inner(val, depth + 1)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 matches!(
@@ -3594,7 +3605,9 @@ impl<'a> PolicyCtx<'a> {
                     AstKind::VariableDeclarator(vd)
                         if vd.init.as_ref().is_some_and(|init| {
                             self.resolve_binding_init_expr(&vd.id, init, sym)
-                                .is_some_and(|e| self.expr_resolves_to_numeric_timeout(e))
+                                .is_some_and(|e| {
+                                    self.expr_resolves_to_numeric_timeout_inner(e, depth + 1)
+                                })
                         })
                 )
             }),
@@ -3603,11 +3616,22 @@ impl<'a> PolicyCtx<'a> {
     }
 
     fn expr_resolves_to_options_object(&self, expr: &'a Expression<'a>) -> bool {
+        self.expr_resolves_to_options_object_inner(expr, 0)
+    }
+
+    fn expr_resolves_to_options_object_inner(
+        &self,
+        expr: &'a Expression<'a>,
+        depth: usize,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
         match unwrap_ts_and_parens(expr) {
             Expression::ObjectExpression(_) => true,
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => self
                 .resolve_local_member_init(expr, 0)
-                .is_some_and(|val| self.expr_resolves_to_options_object(val)),
+                .is_some_and(|val| self.expr_resolves_to_options_object_inner(val, depth + 1)),
             Expression::Identifier(id) => self.ref_symbol(id).is_some_and(|sym| {
                 let decl = self.scoping.symbol_declaration(sym);
                 matches!(
@@ -3615,7 +3639,9 @@ impl<'a> PolicyCtx<'a> {
                     AstKind::VariableDeclarator(vd)
                         if vd.init.as_ref().is_some_and(|init| {
                             self.resolve_binding_init_expr(&vd.id, init, sym)
-                                .is_some_and(|e| self.expr_resolves_to_options_object(e))
+                                .is_some_and(|e| {
+                                    self.expr_resolves_to_options_object_inner(e, depth + 1)
+                                })
                         })
                 )
             }),
@@ -3778,78 +3804,17 @@ impl<'a> PolicyCtx<'a> {
                         }
                         false
                     }
-                    Expression::ArrowFunctionExpression(arrow) => self
-                        .register_returned_callbacks_from_arrow(
-                            arrow,
+                    _ => {
+                        let mut visited = HashSet::new();
+                        self.resolve_factory_callee_expr(
+                            &wrapper_call.callee,
                             ctx_param_idx,
                             callback_fn_syms,
                             factory_call_syms,
-                            depth + 1,
-                        ),
-                    Expression::FunctionExpression(func) => {
-                        let forwarded = self.collect_unmodified_param_symbols(&func.params);
-                        self.register_returned_callbacks_from_fn_body(
-                            func.body.as_deref(),
-                            Some(&forwarded),
-                            ctx_param_idx,
-                            callback_fn_syms,
-                            factory_call_syms,
+                            &mut visited,
                             depth + 1,
                         )
                     }
-                    Expression::StaticMemberExpression(_)
-                    | Expression::ComputedMemberExpression(_) => {
-                        if let Some(func) =
-                            self.resolve_unmutated_class_static_method(&wrapper_call.callee)
-                        {
-                            let forwarded = self.collect_unmodified_param_symbols(&func.params);
-                            return self.register_returned_callbacks_from_fn_body(
-                                func.body.as_deref(),
-                                Some(&forwarded),
-                                ctx_param_idx,
-                                callback_fn_syms,
-                                factory_call_syms,
-                                depth + 1,
-                            );
-                        }
-                        let Some(resolved) =
-                            self.resolve_local_member_init(&wrapper_call.callee, 0)
-                        else {
-                            return false;
-                        };
-                        match unwrap_ts_and_parens(resolved) {
-                            Expression::Identifier(callee_id) => {
-                                if let Some(sym) = self.ref_symbol(callee_id)
-                                    && self.symbol_has_local_fn_or_var_decl(sym)
-                                {
-                                    factory_call_syms.insert((sym, ctx_param_idx));
-                                    return true;
-                                }
-                                false
-                            }
-                            Expression::ArrowFunctionExpression(arrow) => self
-                                .register_returned_callbacks_from_arrow(
-                                    arrow,
-                                    ctx_param_idx,
-                                    callback_fn_syms,
-                                    factory_call_syms,
-                                    depth + 1,
-                                ),
-                            Expression::FunctionExpression(func) => {
-                                let forwarded = self.collect_unmodified_param_symbols(&func.params);
-                                self.register_returned_callbacks_from_fn_body(
-                                    func.body.as_deref(),
-                                    Some(&forwarded),
-                                    ctx_param_idx,
-                                    callback_fn_syms,
-                                    factory_call_syms,
-                                    depth + 1,
-                                )
-                            }
-                            _ => false,
-                        }
-                    }
-                    _ => false,
                 }
             }
             Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
@@ -3894,7 +3859,23 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
-    fn wrapper_forwarded_param_indices(&self, callee: &Expression<'_>) -> Option<HashSet<usize>> {
+    fn wrapper_forwarded_param_indices(
+        &self,
+        callee: &'a Expression<'a>,
+    ) -> Option<HashSet<usize>> {
+        let mut visited = HashSet::new();
+        self.wrapper_forwarded_param_indices_inner(callee, &mut visited, 0)
+    }
+
+    fn wrapper_forwarded_param_indices_inner(
+        &self,
+        callee: &'a Expression<'a>,
+        visited: &mut HashSet<SymbolId>,
+        depth: usize,
+    ) -> Option<HashSet<usize>> {
+        if depth > 8 {
+            return None;
+        }
         let mut indices = HashSet::new();
         let collect_from_arrow = |arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
                                   out: &mut HashSet<usize>| {
@@ -3935,20 +3916,34 @@ impl<'a> PolicyCtx<'a> {
             Expression::FunctionExpression(func) => collect_from_fn(func, &mut indices),
             Expression::Identifier(id) => {
                 let sym = self.ref_symbol(id)?;
+                if self.symbol_is_reassigned(sym) || !visited.insert(sym) {
+                    return None;
+                }
                 let decl = self.scoping.symbol_declaration(sym);
                 match self.nodes.kind(decl) {
                     AstKind::Function(f) => collect_from_fn(f, &mut indices),
                     AstKind::VariableDeclarator(vd) => {
                         let init = vd.init.as_ref()?;
-                        match unwrap_ts_and_parens(init) {
-                            Expression::ArrowFunctionExpression(a) => {
-                                collect_from_arrow(a, &mut indices)
-                            }
-                            Expression::FunctionExpression(f) => collect_from_fn(f, &mut indices),
-                            _ => return None,
-                        }
+                        let bound_expr = self.resolve_binding_init_expr(&vd.id, init, sym)?;
+                        return self.wrapper_forwarded_param_indices_inner(
+                            bound_expr,
+                            visited,
+                            depth + 1,
+                        );
                     }
                     _ => return None,
+                }
+            }
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                if let Some(func) = self.resolve_unmutated_class_static_method(callee) {
+                    collect_from_fn(func, &mut indices);
+                } else {
+                    let member_init = self.resolve_local_member_init(callee, 0)?;
+                    return self.wrapper_forwarded_param_indices_inner(
+                        member_init,
+                        visited,
+                        depth + 1,
+                    );
                 }
             }
             _ => return None,
@@ -4023,6 +4018,12 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn symbol_is_reassigned(&self, sym: SymbolId) -> bool {
+        self.scoping
+            .get_resolved_references(sym)
+            .any(|r| r.is_write())
+    }
+
     fn resolve_named_callback_symbol(
         &mut self,
         sym: SymbolId,
@@ -4030,6 +4031,9 @@ impl<'a> PolicyCtx<'a> {
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
     ) -> bool {
+        if self.symbol_is_reassigned(sym) {
+            return false;
+        }
         let decl_node = self.scoping.symbol_declaration(sym);
         match self.nodes.kind(decl_node) {
             AstKind::Function(f) => {
@@ -4092,6 +4096,29 @@ impl<'a> PolicyCtx<'a> {
         callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
         factory_call_syms: &mut HashSet<(SymbolId, usize)>,
     ) -> bool {
+        let mut visited = HashSet::new();
+        self.resolve_factory_symbol_with_visited(
+            sym,
+            ctx_param_idx,
+            callback_fn_syms,
+            factory_call_syms,
+            &mut visited,
+            1,
+        )
+    }
+
+    fn resolve_factory_symbol_with_visited(
+        &mut self,
+        sym: SymbolId,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
+        visited: &mut HashSet<SymbolId>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 || self.symbol_is_reassigned(sym) || !visited.insert(sym) {
+            return false;
+        }
         let decl_node = self.scoping.symbol_declaration(sym);
         match self.nodes.kind(decl_node) {
             AstKind::Function(f) => {
@@ -4102,35 +4129,139 @@ impl<'a> PolicyCtx<'a> {
                     ctx_param_idx,
                     callback_fn_syms,
                     factory_call_syms,
-                    1,
+                    depth,
                 )
             }
             AstKind::VariableDeclarator(vd) => {
                 let Some(init) = &vd.init else {
                     return false;
                 };
-                match unwrap_ts_and_parens(init) {
-                    Expression::ArrowFunctionExpression(arrow) => self
-                        .register_returned_callbacks_from_arrow(
-                            arrow,
-                            ctx_param_idx,
-                            callback_fn_syms,
-                            factory_call_syms,
-                            1,
-                        ),
-                    Expression::FunctionExpression(func) => {
-                        let forwarded = self.collect_unmodified_param_symbols(&func.params);
-                        self.register_returned_callbacks_from_fn_body(
-                            func.body.as_deref(),
-                            Some(&forwarded),
-                            ctx_param_idx,
-                            callback_fn_syms,
-                            factory_call_syms,
-                            1,
-                        )
-                    }
-                    _ => false,
+                let Some(bound_expr) = self.resolve_binding_init_expr(&vd.id, init, sym) else {
+                    return false;
+                };
+                self.resolve_factory_callee_expr(
+                    bound_expr,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    visited,
+                    depth + 1,
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_factory_callee_expr(
+        &mut self,
+        expr: &'a Expression<'a>,
+        ctx_param_idx: usize,
+        callback_fn_syms: &mut HashSet<(SymbolId, usize)>,
+        factory_call_syms: &mut HashSet<(SymbolId, usize)>,
+        visited: &mut HashSet<SymbolId>,
+        depth: usize,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::ArrowFunctionExpression(arrow) => self
+                .register_returned_callbacks_from_arrow(
+                    arrow,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                ),
+            Expression::FunctionExpression(func) => {
+                let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                self.register_returned_callbacks_from_fn_body(
+                    func.body.as_deref(),
+                    Some(&forwarded),
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    depth,
+                )
+            }
+            Expression::Identifier(id) => {
+                let Some(next_sym) = self.ref_symbol(id) else {
+                    return false;
+                };
+                self.resolve_factory_symbol_with_visited(
+                    next_sym,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    visited,
+                    depth + 1,
+                )
+            }
+            Expression::StaticMemberExpression(_) | Expression::ComputedMemberExpression(_) => {
+                if let Some(func) = self.resolve_unmutated_class_static_method(expr) {
+                    let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                    return self.register_returned_callbacks_from_fn_body(
+                        func.body.as_deref(),
+                        Some(&forwarded),
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth,
+                    );
                 }
+                let Some(member_init) = self.resolve_local_member_init(expr, 0) else {
+                    return false;
+                };
+                self.resolve_factory_callee_expr(
+                    member_init,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    visited,
+                    depth + 1,
+                )
+            }
+            Expression::CallExpression(call) => {
+                if let Some(bind_target) = Self::callee_bind_target(&call.callee, self.source) {
+                    if call
+                        .arguments
+                        .iter()
+                        .any(|a| matches!(a, Argument::SpreadElement(_)))
+                        || !self.bind_target_has_unmutated_bind(bind_target)
+                    {
+                        return false;
+                    }
+                    return self.resolve_factory_callee_expr(
+                        bind_target,
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        visited,
+                        depth + 1,
+                    );
+                }
+                false
+            }
+            Expression::ConditionalExpression(cond) => {
+                let mut visited_a = visited.clone();
+                let a = self.resolve_factory_callee_expr(
+                    &cond.consequent,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    &mut visited_a,
+                    depth + 1,
+                );
+                let mut visited_b = visited.clone();
+                let b = self.resolve_factory_callee_expr(
+                    &cond.alternate,
+                    ctx_param_idx,
+                    callback_fn_syms,
+                    factory_call_syms,
+                    &mut visited_b,
+                    depth + 1,
+                );
+                a && b
             }
             _ => false,
         }
