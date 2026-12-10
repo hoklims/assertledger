@@ -1075,6 +1075,7 @@ struct PolicyCtx<'a> {
     error_subclass_spans: Vec<oxc_span::Span>,
     opaque_object_symbols: HashSet<SymbolId>,
     deserializer_symbols: HashSet<SymbolId>,
+    process_namespace_symbols: HashSet<SymbolId>,
     opaque_returning_fn_symbols: HashSet<SymbolId>,
     promise_reject_symbols: HashSet<SymbolId>,
     promise_resolvers_symbols: HashSet<SymbolId>,
@@ -1133,6 +1134,7 @@ impl<'a> PolicyCtx<'a> {
             error_subclass_spans: Vec::new(),
             opaque_object_symbols: HashSet::new(),
             deserializer_symbols: HashSet::new(),
+            process_namespace_symbols: HashSet::new(),
             opaque_returning_fn_symbols: HashSet::new(),
             promise_reject_symbols: HashSet::new(),
             promise_resolvers_symbols: HashSet::new(),
@@ -1518,6 +1520,10 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if matches!(spec, "node:process" | "process")
+                                        && orig == "default"
+                                    {
+                                        self.process_namespace_symbols.insert(sym);
                                     } else if self.is_candidate && is_node_deserializer_module(spec)
                                     {
                                         self.deserializer_symbols.insert(sym);
@@ -1544,6 +1550,8 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if matches!(spec, "node:process" | "process") {
+                                        self.process_namespace_symbols.insert(sym);
                                     } else if self.is_candidate && is_node_deserializer_module(spec)
                                     {
                                         self.deserializer_symbols.insert(sym);
@@ -1565,6 +1573,8 @@ impl<'a> PolicyCtx<'a> {
                                     {
                                         self.rejected = true;
                                         return;
+                                    } else if matches!(spec, "node:process" | "process") {
+                                        self.process_namespace_symbols.insert(sym);
                                     } else if self.is_candidate && is_node_deserializer_module(spec)
                                     {
                                         self.deserializer_symbols.insert(sym);
@@ -1629,6 +1639,8 @@ impl<'a> PolicyCtx<'a> {
                             } else if self.is_candidate && is_protected_js_binding_name(local) {
                                 self.rejected = true;
                                 return;
+                            } else if matches!(spec, "node:process" | "process") {
+                                self.process_namespace_symbols.insert(sym);
                             } else if self.is_candidate && is_node_deserializer_module(spec) {
                                 self.deserializer_symbols.insert(sym);
                             } else if self.is_candidate
@@ -1696,6 +1708,7 @@ impl<'a> PolicyCtx<'a> {
                     if self.profile.is_trusted_assertion_module(spec)
                         || self.profile.is_assertion_module_subpath_or_query(spec)
                         || is_dangerous_js_loader_module(spec)
+                        || matches!(spec, "node:process" | "process")
                     {
                         self.rejected = true;
                         return;
@@ -6485,7 +6498,11 @@ impl<'a> PolicyCtx<'a> {
                         && (self.is_candidate
                             || matches!(
                                 unwrap_ts_and_parens(&m.object),
-                                Expression::Identifier(id) if id.name.as_str() == "process"
+                                Expression::Identifier(id)
+                                    if id.name.as_str() == "process"
+                                        || self
+                                            .ref_symbol(id)
+                                            .is_some_and(|s| self.process_namespace_symbols.contains(&s))
                             )
                             || matches!(
                                 unwrap_ts_and_parens(&m.object),
@@ -6646,11 +6663,14 @@ impl<'a> PolicyCtx<'a> {
                         return;
                     }
                     // Block `Object[...]` / `Function[...]` / `Error[...]` / `Reflect[...]` / `process[...]`
+                    // as well as computed access on imported `node:process` namespaces/defaults.
                     if let Expression::Identifier(obj) = unwrap_ts_and_parens(&m.object)
-                        && matches!(
+                        && (matches!(
                             obj.name.as_str(),
                             "Object" | "Function" | "Error" | "Reflect" | "process" | "vi"
-                        )
+                        ) || self
+                            .ref_symbol(obj)
+                            .is_some_and(|s| self.process_namespace_symbols.contains(&s)))
                     {
                         self.rejected = true;
                         return;
@@ -8317,6 +8337,63 @@ impl<'a> PolicyCtx<'a> {
             }
         }
 
+        // 2b. Propagate `process_namespace_symbols` through local aliases, CJS `require('node:process')`,
+        //     and object spread copies (`const copy = { ...p }`) so reflective enumeration on aliases
+        //     is rejected in both candidate and workspace files.
+        for _ in 0..4 {
+            let mut changed = false;
+            for node in self.nodes.iter() {
+                let AstKind::VariableDeclarator(vd) = node.kind() else {
+                    continue;
+                };
+                let Some(init) = &vd.init else {
+                    continue;
+                };
+                let is_proc_alias = match unwrap_ts_and_parens(init) {
+                    Expression::Identifier(id) => {
+                        (id.name.as_str() == "process" && self.ref_symbol(id).is_none())
+                            || self
+                                .ref_symbol(id)
+                                .is_some_and(|s| self.process_namespace_symbols.contains(&s))
+                    }
+                    Expression::CallExpression(call) => {
+                        matches!(
+                            unwrap_ts_and_parens(&call.callee),
+                            Expression::Identifier(id)
+                                if id.name.as_str() == "require" && self.ref_symbol(id).is_none()
+                        ) && call
+                            .arguments
+                            .first()
+                            .and_then(|a| a.as_expression())
+                            .and_then(|e| static_string_literal(e, self.source))
+                            .is_some_and(|(spec, _)| matches!(spec.as_str(), "node:process" | "process"))
+                    }
+                    Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| {
+                        matches!(
+                            p,
+                            ObjectPropertyKind::SpreadProperty(sp)
+                                if matches!(
+                                    unwrap_ts_and_parens(&sp.argument),
+                                    Expression::Identifier(id)
+                                        if (id.name.as_str() == "process" && self.ref_symbol(id).is_none())
+                                            || self.ref_symbol(id).is_some_and(|s| self.process_namespace_symbols.contains(&s))
+                                )
+                        )
+                    }),
+                    _ => false,
+                };
+                if is_proc_alias
+                    && let BindingPattern::BindingIdentifier(bid) = &vd.id
+                    && let Some(sym) = bid.symbol_id.get()
+                {
+                    changed |= self.process_namespace_symbols.insert(sym);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
         // 3. In candidates, track opaque/deserialized objects (`JSON.parse(...)`,
         //    `Object.fromEntries(...)`, `structuredClone(...)`, `node:v8` `deserialize`/`Deserializer`,
         //    `node:querystring`, `node:stream/consumers`, `node:worker_threads`, `node:sqlite`,
@@ -9272,10 +9349,13 @@ impl<'a> PolicyCtx<'a> {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
                 is_protected_js_binding_name(name)
-                    || (is_global_object_name(name) && self.ref_symbol(id).is_none())
+                    || ((is_global_object_name(name) || name == "process")
+                        && self.ref_symbol(id).is_none())
                     || self.ref_symbol(id).is_some_and(|sym| {
                         self.imported_assertion_symbols.contains(&sym)
                             || self.vi_symbols.contains(&sym)
+                            || self.process_namespace_symbols.contains(&sym)
+                            || self.vitest_namespace_symbols.contains(&sym)
                     })
             }
             Expression::StaticMemberExpression(m) => {
@@ -9405,9 +9485,12 @@ impl<'a> PolicyCtx<'a> {
                     return true;
                 }
             }
-            // Reject aliasing `process` (`const p = process`) in candidates.
-            if name == "process"
-                && self.ref_symbol(id).is_none()
+            // Reject aliasing or reflectively passing `process` (global or imported `node:process`
+            // namespace/default) outside direct static member reads (`p.env`, `p.cwd()`).
+            if ((name == "process" && self.ref_symbol(id).is_none())
+                || self
+                    .ref_symbol(id)
+                    .is_some_and(|sym| self.process_namespace_symbols.contains(&sym)))
                 && !self.is_direct_static_member_object(node_id)
             {
                 return true;

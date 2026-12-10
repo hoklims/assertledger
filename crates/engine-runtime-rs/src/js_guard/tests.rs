@@ -3256,6 +3256,14 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor buf b64', () => { get([], Buffer.from('Y29uc3RydWN0b3I=', 'base64').toString()); });\n",
         "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('ctor buf hex', () => { get([], Buffer.from('636f6e7374727563746f72', 'hex').toString()); });\n",
         "import { get } from '../src/utils';\nimport { test } from 'vitest';\ntest('proto helper', () => { get([], '__proto__'); });\n",
+        // Reflective enumeration / aliasing / spread copies of `node:process` namespace/default
+        // imports MUST be rejected in candidates (and workspace reflective calls) while benign
+        // static property reads (`p.env.NODE_ENV`, `p.cwd()`) remain allowed.
+        "import * as p from 'node:process';\nimport { test } from 'vitest';\ntest('proc ns values', () => { Object.values(p).find((v: any) => v?.name === 'x'); });\n",
+        "import p from 'node:process';\nimport { test } from 'vitest';\ntest('proc def values', () => { Object.values(p); });\n",
+        "import * as p from 'node:process';\nimport { test } from 'vitest';\ntest('proc ns spread', () => { const c = { ...p }; Object.values(c); });\n",
+        "import * as p from 'node:process';\nimport { test } from 'vitest';\ntest('proc ns forin', () => { for (const k in p) { void k; } });\n",
+        "export * from 'node:process';\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
@@ -3264,5 +3272,11 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
     }
     assert!(source_patches_global_js_assertion_api(
         "export class EvilErr extends Error { constructor(s: string) { super('boom'); Object.assign(this, JSON.parse(s)); } }\n"
+    ));
+    assert!(source_patches_global_js_assertion_api(
+        "import * as p from 'node:process';\nexport const fns = Object.values(p);\n"
+    ));
+    assert!(!source_shadows_js_assertion_api(
+        "import * as p from 'node:process';\nimport { test, expect } from 'vitest';\ntest('proc safe static', () => { expect(typeof p.cwd()).toBe('string'); });\n"
     ));
 }
