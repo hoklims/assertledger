@@ -1265,6 +1265,10 @@ fn is_node_deserializer_module(spec: &str) -> bool {
             | "worker_threads"
             | "node:sqlite"
             | "sqlite"
+            | "node:util"
+            | "util"
+            | "node:url"
+            | "url"
     ) || base.starts_with("node:v8/")
         || base.starts_with("v8/")
         || base.starts_with("node:querystring/")
@@ -1275,6 +1279,10 @@ fn is_node_deserializer_module(spec: &str) -> bool {
         || base.starts_with("worker_threads/")
         || base.starts_with("node:sqlite/")
         || base.starts_with("sqlite/")
+        || base.starts_with("node:util/")
+        || base.starts_with("util/")
+        || base.starts_with("node:url/")
+        || base.starts_with("url/")
 }
 
 fn is_json_module_import(decl: &oxc_ast::ast::ImportDeclaration<'_>, spec: &str) -> bool {
@@ -6816,6 +6824,17 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
+                    // In candidates, reject aliasing or `.call`/`.apply`/`.bind` on `Promise.reject`
+                    // or `resolvers.reject` so every Promise rejection goes through direct payload
+                    // allowlist validation.
+                    if self.is_candidate
+                        && prop == "reject"
+                        && self.expr_is_promise_or_resolvers(&m.object)
+                        && !self.is_direct_call_callee(node_id)
+                    {
+                        self.rejected = true;
+                        return;
+                    }
                     if prop == "binding"
                         && (self.is_candidate || self.expr_is_process_object(&m.object, 0))
                     {
@@ -7356,7 +7375,8 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::ThrowStatement(ts) => {
-                    if self.is_candidate && self.expr_is_opaque_deserialized_object(&ts.argument, 0)
+                    if self.is_candidate
+                        && !self.expr_is_safe_candidate_throw_payload(&ts.argument, 0)
                     {
                         self.rejected = true;
                         return;
@@ -8324,8 +8344,8 @@ impl<'a> PolicyCtx<'a> {
             if matches!(name, "eval" | "Function") {
                 return true;
             }
-            // Candidate ban on rejecting a Promise with an opaque/deserialized payload via
-            // `new Promise((_, reject) => reject(opaque))` or `Promise.withResolvers()`.
+            // Candidate fail-closed allowlist on rejecting a Promise via
+            // `new Promise((_, reject) => reject(payload))` or `Promise.withResolvers()`.
             if self.is_candidate
                 && self
                     .ref_symbol(id)
@@ -8334,7 +8354,7 @@ impl<'a> PolicyCtx<'a> {
                     .arguments
                     .first()
                     .and_then(|a| a.as_expression())
-                    .is_some_and(|e| self.expr_is_opaque_deserialized_object(e, 0))
+                    .is_some_and(|e| !self.expr_is_safe_candidate_throw_payload(e, 0))
             {
                 return true;
             }
@@ -8483,24 +8503,18 @@ impl<'a> PolicyCtx<'a> {
                 return true;
             }
 
-            // `Promise.reject(opaque)` or `resolvers.reject(opaque)` in a candidate fails the
-            // test with the rejected value identically to `throw opaque`, so reject opaque/
-            // deserialized rejection payloads.
+            // `Promise.reject(payload)`, `resolvers.reject(payload)`,
+            // `Promise.withResolvers().reject(payload)`, or `fn.mockRejectedValue(payload)` in a
+            // candidate fails the test with the rejected value identically to `throw payload`, so
+            // require the same fail-closed safe-payload allowlist.
             if self.is_candidate
-                && method == "reject"
-                && matches!(
-                    obj,
-                    Expression::Identifier(id)
-                        if id.name.as_str() == "Promise"
-                            || self
-                                .ref_symbol(id)
-                                .is_some_and(|s| self.promise_resolvers_symbols.contains(&s))
-                )
+                && ((method == "reject" && self.expr_is_promise_or_resolvers(obj))
+                    || matches!(method, "mockRejectedValue" | "mockRejectedValueOnce"))
                 && call
                     .arguments
                     .first()
                     .and_then(|a| a.as_expression())
-                    .is_some_and(|e| self.expr_is_opaque_deserialized_object(e, 0))
+                    .is_some_and(|e| !self.expr_is_safe_candidate_throw_payload(e, 0))
             {
                 return true;
             }
@@ -8881,6 +8895,28 @@ impl<'a> PolicyCtx<'a> {
                                     }
                                     Expression::FunctionExpression(f) => {
                                         Some(f.params.items.as_slice())
+                                    }
+                                    Expression::Identifier(fn_id) => {
+                                        self.ref_symbol(fn_id).and_then(|sym| {
+                                            let decl = self.scoping.symbol_declaration(sym);
+                                            match self.nodes.kind(decl) {
+                                                AstKind::Function(f) => {
+                                                    Some(f.params.items.as_slice())
+                                                }
+                                                AstKind::VariableDeclarator(vd) => {
+                                                    match unwrap_ts_and_parens(vd.init.as_ref()?) {
+                                                        Expression::ArrowFunctionExpression(a) => {
+                                                            Some(a.params.items.as_slice())
+                                                        }
+                                                        Expression::FunctionExpression(f) => {
+                                                            Some(f.params.items.as_slice())
+                                                        }
+                                                        _ => None,
+                                                    }
+                                                }
+                                                _ => None,
+                                            }
+                                        })
                                     }
                                     _ => None,
                                 };
@@ -11913,6 +11949,259 @@ impl<'a> PolicyCtx<'a> {
         }
     }
 
+    fn expr_is_promise_or_resolvers(&self, expr: &Expression<'_>) -> bool {
+        match unwrap_ts_and_parens(expr) {
+            Expression::Identifier(id) => {
+                (id.name.as_str() == "Promise" && self.ref_symbol(id).is_none())
+                    || self
+                        .ref_symbol(id)
+                        .is_some_and(|s| self.promise_resolvers_symbols.contains(&s))
+            }
+            Expression::CallExpression(call) => {
+                let Expression::StaticMemberExpression(m) = unwrap_ts_and_parens(&call.callee)
+                else {
+                    return false;
+                };
+                m.property.name.as_str() == "withResolvers"
+                    && matches!(
+                        unwrap_ts_and_parens(&m.object),
+                        Expression::Identifier(id)
+                            if id.name.as_str() == "Promise" && self.ref_symbol(id).is_none()
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn is_direct_call_callee(&self, node_id: NodeId) -> bool {
+        let mut cur = node_id;
+        for _ in 0..8 {
+            let p = self.nodes.parent_id(cur);
+            if p == cur {
+                return false;
+            }
+            match self.nodes.kind(p) {
+                AstKind::ParenthesizedExpression(_)
+                | AstKind::TSAsExpression(_)
+                | AstKind::TSSatisfiesExpression(_)
+                | AstKind::TSTypeAssertion(_)
+                | AstKind::TSNonNullExpression(_) => {
+                    cur = p;
+                }
+                AstKind::CallExpression(call) => {
+                    return expr_span(&call.callee) == self.nodes.kind(cur).span();
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn symbol_has_member_writes(&self, sym: SymbolId) -> bool {
+        for r in self.scoping.get_resolved_references(sym) {
+            let ref_id = r.node_id();
+            if self.is_in_erased_ts_context(ref_id) {
+                continue;
+            }
+            let p = self.nodes.parent_id(ref_id);
+            if p == ref_id {
+                continue;
+            }
+            match self.nodes.kind(p) {
+                AstKind::StaticMemberExpression(_) | AstKind::ComputedMemberExpression(_) => {
+                    let gp = self.nodes.parent_id(p);
+                    if gp != p {
+                        match self.nodes.kind(gp) {
+                            AstKind::AssignmentExpression(a)
+                                if a.left.span() == self.nodes.kind(p).span() =>
+                            {
+                                return true;
+                            }
+                            AstKind::UpdateExpression(_) => return true,
+                            AstKind::UnaryExpression(u) if u.operator == UnaryOperator::Delete => {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                AstKind::CallExpression(call) => {
+                    if call
+                        .arguments
+                        .first()
+                        .and_then(|a| a.as_expression())
+                        .is_some_and(|e| expr_span(e) == self.nodes.kind(ref_id).span())
+                        && let Expression::StaticMemberExpression(m) =
+                            unwrap_ts_and_parens(&call.callee)
+                        && matches!(
+                            unwrap_ts_and_parens(&m.object),
+                            Expression::Identifier(id)
+                                if id.name.as_str() == "Object" && self.ref_symbol(id).is_none()
+                        )
+                        && matches!(
+                            m.property.name.as_str(),
+                            "assign" | "defineProperty" | "defineProperties" | "setPrototypeOf"
+                        )
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Fail-closed allowlist for candidate `throw <expr>`, `Promise.reject(<expr>)`,
+    /// `reject(<expr>)`, and `.mockRejectedValue(<expr>)` payloads.
+    ///
+    /// Instead of maintaining an open-ended blocklist of Node/Web/library object factories
+    /// (`JSON.parse`, `node:v8`, `node:querystring`, `node:util.parseArgs`, `Response.json`,
+    /// workspace helpers, etc.), candidates may only throw or reject with structurally safe
+    /// payloads that cannot forge structured assertion metadata:
+    /// - primitive literals/expressions (`string`, `number`, `boolean`, `null`, `undefined`, template, unary/binary),
+    /// - direct `new <StdError>(...)` or local audited `class` constructors,
+    /// - plain static non-forging object literals (no spread, no computed key, no getters/methods, no assertion keys),
+    /// - unmodified `catch (e)` bindings or unmodified local `const` aliases of the above.
+    fn expr_is_safe_candidate_throw_payload(&self, expr: &Expression<'_>, depth: usize) -> bool {
+        if depth > 8 || self.expr_is_opaque_deserialized_object(expr, 0) {
+            return false;
+        }
+        match unwrap_ts_and_parens(expr) {
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::TemplateLiteral(_) => true,
+            Expression::UnaryExpression(u) => matches!(
+                u.operator,
+                UnaryOperator::UnaryPlus
+                    | UnaryOperator::UnaryNegation
+                    | UnaryOperator::LogicalNot
+                    | UnaryOperator::BitwiseNot
+                    | UnaryOperator::Typeof
+                    | UnaryOperator::Void
+            ),
+            Expression::BinaryExpression(_) => true,
+            Expression::NewExpression(ne) => match unwrap_ts_and_parens(&ne.callee) {
+                Expression::Identifier(id) => {
+                    if self.ref_symbol(id).is_none() {
+                        matches!(
+                            id.name.as_str(),
+                            "Error"
+                                | "TypeError"
+                                | "RangeError"
+                                | "SyntaxError"
+                                | "ReferenceError"
+                                | "URIError"
+                                | "EvalError"
+                                | "AggregateError"
+                                | "DOMException"
+                        )
+                    } else if let Some(sym) = self.ref_symbol(id) {
+                        if self.deserializer_symbols.contains(&sym)
+                            || self.imported_assertion_symbols.contains(&sym)
+                        {
+                            return false;
+                        }
+                        let decl = self.scoping.symbol_declaration(sym);
+                        match self.nodes.kind(decl) {
+                            AstKind::Class(_) => true,
+                            AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|i| {
+                                matches!(unwrap_ts_and_parens(i), Expression::ClassExpression(_))
+                            }),
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| {
+                let ObjectPropertyKind::ObjectProperty(op) = p else {
+                    return false;
+                };
+                if op.computed || op.method || !matches!(op.kind, oxc_ast::ast::PropertyKind::Init)
+                {
+                    return false;
+                }
+                let Some(key) = static_property_key_name(&op.key, self.source) else {
+                    return false;
+                };
+                if key == "name" {
+                    return matches!(
+                        unwrap_ts_and_parens(&op.value),
+                        Expression::StringLiteral(s)
+                            if s.value.as_str().is_some_and(|v| {
+                                !matches!(v, "AssertionError" | "ChaiAssertionError")
+                                    && !v.contains("AssertionError")
+                            })
+                    );
+                }
+                !matches!(
+                    key.as_str(),
+                    "actual"
+                        | "expected"
+                        | "operator"
+                        | "showDiff"
+                        | "stacks"
+                        | "stack"
+                        | "matcherResult"
+                        | "__proto__"
+                        | "constructor"
+                        | "prototype"
+                        | "toJSON"
+                        | "valueOf"
+                        | "toString"
+                )
+            }),
+            Expression::ConditionalExpression(c) => {
+                self.expr_is_safe_candidate_throw_payload(&c.consequent, depth + 1)
+                    && self.expr_is_safe_candidate_throw_payload(&c.alternate, depth + 1)
+            }
+            Expression::LogicalExpression(l) => {
+                self.expr_is_safe_candidate_throw_payload(&l.left, depth + 1)
+                    && self.expr_is_safe_candidate_throw_payload(&l.right, depth + 1)
+            }
+            Expression::SequenceExpression(s) => s
+                .expressions
+                .last()
+                .is_some_and(|last| self.expr_is_safe_candidate_throw_payload(last, depth + 1)),
+            Expression::Identifier(id) => {
+                if id.name.as_str() == "undefined" && self.ref_symbol(id).is_none() {
+                    return true;
+                }
+                let Some(sym) = self.ref_symbol(id) else {
+                    return false;
+                };
+                if self.symbol_is_reassigned(sym) || self.opaque_object_symbols.contains(&sym) {
+                    return false;
+                }
+                let decl = self.scoping.symbol_declaration(sym);
+                if matches!(self.nodes.kind(decl), AstKind::CatchParameter(_))
+                    || matches!(self.nodes.parent_kind(decl), AstKind::CatchParameter(_))
+                {
+                    return !self.symbol_has_member_writes(sym);
+                }
+                if let AstKind::VariableDeclarator(vd) = self.nodes.kind(decl)
+                    && matches!(&vd.id, BindingPattern::BindingIdentifier(bid) if bid.symbol_id.get() == Some(sym))
+                    && let Some(init) = vd.init.as_ref()
+                {
+                    if matches!(unwrap_ts_and_parens(init), Expression::ObjectExpression(_))
+                        && self.symbol_has_member_writes(sym)
+                    {
+                        return false;
+                    }
+                    return self.expr_is_safe_candidate_throw_payload(init, depth + 1);
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn call_require_static_spec(&self, call: &CallExpression<'_>) -> Option<String> {
         let Expression::Identifier(id) = unwrap_ts_and_parens(&call.callee) else {
             return None;
@@ -12809,6 +13098,26 @@ impl<'a> PolicyCtx<'a> {
                 if !self.tainted_dom_reference_is_confined(ref_node) {
                     self.rejected = true;
                     return;
+                }
+            }
+        }
+
+        // 5e. Candidate `Promise` `reject` callbacks (`new Promise((_, reject) => ...)` and
+        //     `const { reject } = Promise.withResolvers()`): every reference MUST be a direct call
+        //     callee (whose argument is allowlisted in `call_is_forbidden`), preventing smuggling
+        //     `reject` to opaque helpers (`pass(reject)`) or `reject.call(null, forged)`.
+        if self.is_candidate {
+            let reject_syms: Vec<SymbolId> = self.promise_reject_symbols.iter().copied().collect();
+            for sym in reject_syms {
+                for reference in self.scoping.get_resolved_references(sym) {
+                    let ref_node = reference.node_id();
+                    if self.is_in_erased_ts_context(ref_node) {
+                        continue;
+                    }
+                    if !self.is_direct_call_callee(ref_node) {
+                        self.rejected = true;
+                        return;
+                    }
                 }
             }
         }

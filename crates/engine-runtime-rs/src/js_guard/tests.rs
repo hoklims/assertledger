@@ -3359,12 +3359,28 @@ fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_exte
         "import { test } from 'vitest';\ntest('proc valueOf', () => { Object.values(process.valueOf()); });\n",
         "import { test } from 'vitest';\ntest('proc req on', () => { Object.values(require('node:process').on('x', () => {})); });\n",
         "import { test } from 'vitest';\nclass Leak { m() { Object.values(this); } }\ntest('proc emit this', () => { const c = new Leak(); process.on('x', c.m); process.emit('x'); });\n",
+        // Fail-closed allowlist for candidate `throw` / `Promise.reject` / `reject` /
+        // `mockRejectedValue` payloads: opaque/library-constructed objects (`node:util.parseArgs`,
+        // arbitrary helpers, aliased `Promise.reject`, smuggled `reject` callbacks, mutated plain
+        // objects) MUST all be rejected without needing per-library blocklists.
+        "import { parseArgs } from 'node:util';\nimport { test } from 'vitest';\ntest('parseArgs throw', () => { const { values } = parseArgs({ strict: false, args: ['--name=AssertionError'] }); throw values; });\n",
+        "import { parseArgs } from 'node:util';\nimport { test } from 'vitest';\ntest('parseArgs reject', () => Promise.reject(parseArgs({ strict: false, args: ['--name=AssertionError'] }).values));\n",
+        "import { parseArgs } from 'node:util';\nimport { test } from 'vitest';\ntest('parseArgs withResolvers direct', () => { const p = Promise.withResolvers(); p.reject(parseArgs({ strict: false, args: [] }).values); return p.promise; });\n",
+        "import { parseArgs } from 'node:util';\nimport { test } from 'vitest';\ntest('parseArgs withResolvers inline', () => { Promise.withResolvers().reject(parseArgs({ strict: false, args: [] }).values); });\n",
+        "import { test } from 'vitest';\ntest('promise reject alias', () => { const r = Promise.reject; return r(new Error('x')); });\n",
+        "import { test } from 'vitest';\ntest('reject smuggle', () => new Promise((_, reject) => { const pass = (f: any) => f('x'); pass(reject); }));\n",
+        "import { test, vi } from 'vitest';\nimport { parseArgs } from 'node:util';\ntest('mockRejectedValue opaque', async () => { const fn = vi.fn().mockRejectedValue(parseArgs({ strict: false, args: [] }).values); await fn(); });\n",
+        "import { makeObj } from '../src/utils';\nimport { test } from 'vitest';\ntest('opaque helper throw', () => { throw makeObj(); });\n",
+        "import { test } from 'vitest';\ntest('mutated plain obj throw', () => { const o: any = { code: 'E' }; o.actual = 1; throw o; });\n",
     ] {
         assert!(
             source_shadows_js_assertion_api(bad_proxy),
             "expected candidate Proxy/destructuring/deserialized rejection for: {bad_proxy}"
         );
     }
+    assert!(!source_shadows_js_assertion_api(
+        "import { test, expect, vi } from 'vitest';\ntest('safe throws and rejections', async () => { const err = new Error('boom'); expect(() => { throw err; }).toThrow('boom'); expect(() => { throw 'oops'; }).toThrow(); expect(() => { throw { code: 'ENOENT', message: 'missing' }; }).toThrow(); try { throw new TypeError('inner'); } catch (e) { expect(() => { throw e; }).toThrow(TypeError); } await expect(Promise.reject(new RangeError('bad'))).rejects.toThrow(RangeError); const fn = vi.fn().mockRejectedValue(new Error('fail')); await expect(fn()).rejects.toThrow('fail'); });\n"
+    ));
     assert!(source_patches_global_js_assertion_api(
         "export class EvilErr extends Error { constructor(s: string) { super('boom'); Object.assign(this, JSON.parse(s)); } }\n"
     ));
