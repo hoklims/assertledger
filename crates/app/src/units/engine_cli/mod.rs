@@ -28,7 +28,9 @@ use engine_rs::common::{
 use engine_rs::connection::{
     ClientConnectionArtifact, ClientConnectionArtifactState, ClientConnectionResult,
 };
-use engine_rs::container::{parse_container_runtime_command, parse_container_transport};
+use engine_rs::container::{
+    DEFAULT_CONTAINER_RUNTIME_COMMAND, parse_container_runtime_command, parse_container_transport,
+};
 use engine_rs::demo::{FixtureDemoResult, run_fixture_demo_with};
 use engine_rs::engine::{
     RepositoryAuditOptions, RepositoryLinkAssessment, analyze_repository, assess_repository_links,
@@ -44,6 +46,7 @@ use engine_rs::test_closure::init_javascript_module_specifiers;
 use engine_rs::witness_import::{
     DEFAULT_WITNESS_ENVIRONMENT_ALLOWLIST, WitnessImportIsolation, WitnessImportOptions,
 };
+use engine_runtime_rs::container::probe_container_runtime;
 use engine_runtime_rs::git_regression::{
     GitRegressionExecOptions, discover_changed_regression_tests,
     is_auto_discoverable_regression_test_path, list_common_unchanged_git_files,
@@ -208,6 +211,14 @@ fn resolve_path_like_node(cwd: &Path, argument: &str) -> PathBuf {
 
 fn explicit_assertledger_bin() -> Option<String> {
     std::env::var("ASSERTLEDGER_BIN")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Reads an optional operator-controlled environment variable (never repository files).
+fn operator_env_opt(name: &str) -> Option<String> {
+    std::env::var(name)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -540,6 +551,15 @@ fn emit_engine_error(message: &str, stderr: &mut impl Write) -> ExitCode {
         && let Ok(rendered) = render_diagnostics_slice(&[cleaned])
     {
         let _ = writeln!(stderr, "{rendered}");
+        if matches!(
+            cleaned,
+            "CONTAINER_RUNTIME_NOT_FOUND" | "CONTAINER_RUNTIME_UNAVAILABLE"
+        ) {
+            let _ = writeln!(
+                stderr,
+                "Tip: run 'assertledger doctor --container' to diagnose container readiness (on Windows with WSL2 Docker, set ASSERTLEDGER_CONTAINER_RUNTIME or pass --container-runtime '[\"wsl.exe\",\"-d\",\"Ubuntu\",\"--exec\",\"docker\"]')."
+            );
+        }
     }
     if let Some(link_refusal) = render_repository_link_refusal(cleaned, None) {
         let _ = writeln!(stderr, "{link_refusal}");
@@ -2685,12 +2705,20 @@ fn handle_command_with_tty(
 
     match command {
         "doctor" => {
-            let boolean_flags = ["--json", "--brief", "--runtime", "--allow-unsafe-execution"];
+            let boolean_flags = [
+                "--json",
+                "--brief",
+                "--runtime",
+                "--container",
+                "--allow-unsafe-execution",
+            ];
             let override_flags = [
                 "--framework",
                 "--package-manager",
                 "--test-command-json",
                 "--adapter-config",
+                "--container-runtime",
+                "--container-image",
             ];
             let mut seen_flags: HashSet<&str> = HashSet::new();
             let mut root_argument: Option<&str> = None;
@@ -2743,6 +2771,7 @@ fn handle_command_with_tty(
                 }
             }
             let runtime = seen_flags.contains("--runtime");
+            let container_probe = seen_flags.contains("--container");
             let allow_unsafe = seen_flags.contains("--allow-unsafe-execution");
             let brief_mode = seen_flags.contains("--brief");
             let json_mode = seen_flags.contains("--json");
@@ -2769,8 +2798,20 @@ fn handle_command_with_tty(
                 Ok(v) => v,
                 Err(code) => return Some(emit_engine_error(&code, stderr)),
             };
+            let container_runtime_flag = match optional_flag(argv, "--container-runtime", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let container_image_flag = match optional_flag(argv, "--container-image", None) {
+                Ok(v) => v,
+                Err(code) => return Some(emit_engine_error(&code, stderr)),
+            };
+            let has_container_opts =
+                container_runtime_flag.is_some() || container_image_flag.is_some();
             if (allow_unsafe && !runtime)
-                || (runtime
+                || (container_probe && runtime)
+                || (has_container_opts && !container_probe)
+                || ((runtime || container_probe)
                     && (!exclude.is_empty()
                         || framework.is_some()
                         || package_manager.is_some()
@@ -2779,6 +2820,83 @@ fn handle_command_with_tty(
             {
                 let _ = stderr.write_all(USAGE.as_bytes());
                 return Some(ExitCode::from(64));
+            }
+            if container_probe {
+                let effective_runtime = container_runtime_flag
+                    .or_else(|| operator_env_opt("ASSERTLEDGER_CONTAINER_RUNTIME"));
+                let effective_image = container_image_flag
+                    .or_else(|| operator_env_opt("ASSERTLEDGER_CONTAINER_IMAGE"));
+                let runtime_cmd = match effective_runtime {
+                    None => DEFAULT_CONTAINER_RUNTIME_COMMAND
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect::<Vec<_>>(),
+                    Some(raw) => match parse_container_runtime_command(&Value::String(raw)) {
+                        Ok(cmd) => cmd,
+                        Err(code) => {
+                            return Some(emit_check_error(&code, json_mode, stdout, stderr));
+                        }
+                    },
+                };
+                let cwd_str = cwd.to_string_lossy().into_owned();
+                let probe_res = match block_on_future(probe_container_runtime(
+                    &runtime_cmd,
+                    effective_image.as_deref(),
+                    &cwd_str,
+                )) {
+                    Some(r) => r,
+                    None => {
+                        return Some(emit_check_error(
+                            "CONTAINER_RUNTIME_UNAVAILABLE",
+                            json_mode,
+                            stdout,
+                            stderr,
+                        ));
+                    }
+                };
+                match probe_res {
+                    Ok(probe) => {
+                        if json_mode {
+                            let payload = json!({
+                                "schemaVersion": "1.0.0",
+                                "status": "READY",
+                                "runtimeCommand": probe.runtime_command,
+                                "runtime": probe.runtime,
+                                "image": probe.image,
+                            });
+                            return Some(write_json_value(stdout, &payload));
+                        }
+                        let _ = writeln!(
+                            stdout,
+                            "[OK] Container runtime ready (client {}, server {}, {}/{}, cgroup v{})",
+                            probe.runtime.client_version,
+                            probe.runtime.server_version,
+                            probe.runtime.server_os,
+                            probe.runtime.server_architecture,
+                            if probe.runtime.cgroup_version.is_empty() {
+                                "unknown"
+                            } else {
+                                probe.runtime.cgroup_version.as_str()
+                            }
+                        );
+                        if let Some(img) = &probe.image {
+                            let _ = writeln!(
+                                stdout,
+                                "     Pinned image verified: {} ({}/{})",
+                                img.reference, img.os, img.architecture
+                            );
+                        } else if !brief_mode {
+                            let _ = writeln!(
+                                stdout,
+                                "     Next: pull a digest-pinned Linux image (e.g. 'docker pull node:22-slim' then inspect RepoDigests) and pass --container-image NAME@sha256:DIGEST (or set ASSERTLEDGER_CONTAINER_IMAGE)."
+                            );
+                        }
+                        return Some(ExitCode::SUCCESS);
+                    }
+                    Err(code) => {
+                        return Some(emit_check_error(&code, json_mode, stdout, stderr));
+                    }
+                }
             }
             let root = resolve_path_like_node(cwd, root_argument.unwrap_or("."));
             let root_str = root.to_string_lossy().into_owned();
@@ -3662,7 +3780,14 @@ fn handle_command_with_tty(
             let allow_unsafe = has_flag("--allow-unsafe-execution");
             let dry_run = has_flag("--dry-run");
             let json_mode = has_flag("--json");
-            if !dry_run && !allow_unsafe && !has_flag("--container-image") {
+            let env_container_image = operator_env_opt("ASSERTLEDGER_CONTAINER_IMAGE");
+            let env_container_runtime = operator_env_opt("ASSERTLEDGER_CONTAINER_RUNTIME");
+            let env_container_transport = operator_env_opt("ASSERTLEDGER_CONTAINER_TRANSPORT");
+            if !dry_run
+                && !allow_unsafe
+                && !has_flag("--container-image")
+                && env_container_image.is_none()
+            {
                 if json_mode {
                     return Some(emit_check_error(
                         "GIT_REGRESSION_UNSAFE_EXECUTION_NOT_ALLOWED",
@@ -3673,8 +3798,9 @@ fn handle_command_with_tty(
                 }
                 let _ = stderr.write_all(
                     b"Refusing trusted-local execution without --allow-unsafe-execution.\n\
-Pass --container-image NAME@sha256:DIGEST to qualify inside an isolated container, \
-or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
+Pass --container-image NAME@sha256:DIGEST (or set ASSERTLEDGER_CONTAINER_IMAGE) to qualify inside an isolated container,\n\
+run 'assertledger doctor --container' to check container readiness,\n\
+or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution only for reviewed code.\n",
                 );
                 return Some(ExitCode::from(4));
             }
@@ -3682,7 +3808,15 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 Ok(p) => p,
                 Err(code) => return Some(emit_check_error(&code, json_mode, stdout, stderr)),
             };
-            if parsed.container_image.is_none()
+            if parsed.container_image.is_some() && allow_unsafe {
+                return Some(emit_check_error(
+                    "ISOLATION_MODE_CONFLICT",
+                    json_mode,
+                    stdout,
+                    stderr,
+                ));
+            }
+            if allow_unsafe
                 && (parsed.container_runtime.is_some() || parsed.container_transport.is_some())
             {
                 return Some(emit_check_error(
@@ -3692,7 +3826,16 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                     stderr,
                 ));
             }
-            if parsed.container_image.is_some() && allow_unsafe {
+            let effective_container_image = parsed.container_image.clone().or_else(|| {
+                if !allow_unsafe {
+                    env_container_image.clone()
+                } else {
+                    None
+                }
+            });
+            if effective_container_image.is_none()
+                && (parsed.container_runtime.is_some() || parsed.container_transport.is_some())
+            {
                 return Some(emit_check_error(
                     "ISOLATION_MODE_CONFLICT",
                     json_mode,
@@ -3700,29 +3843,34 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                     stderr,
                 ));
             }
+            let effective_container_runtime = if effective_container_image.is_some() {
+                parsed.container_runtime.clone().or(env_container_runtime)
+            } else {
+                None
+            };
+            let effective_container_transport = if effective_container_image.is_some() {
+                parsed
+                    .container_transport
+                    .clone()
+                    .or(env_container_transport)
+            } else {
+                None
+            };
             let detected_adapter =
                 detect_check_adapter_kind(Path::new(&parsed.repository), &parsed.test);
-            if parsed.container_image.is_some() && detected_adapter == "bun-test" {
-                return Some(emit_check_error(
-                    "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED",
-                    json_mode,
-                    stdout,
-                    stderr,
-                ));
-            }
             if parsed.dry_run {
-                if let Some(ref raw) = parsed.container_runtime
+                if let Some(ref raw) = effective_container_runtime
                     && let Err(code) = parse_container_runtime_command(&Value::String(raw.clone()))
                 {
                     return Some(emit_check_error(&code, json_mode, stdout, stderr));
                 }
-                if let Some(ref raw) = parsed.container_transport
+                if let Some(ref raw) = effective_container_transport
                     && let Err(code) = parse_container_transport(&Value::String(raw.clone()))
                 {
                     return Some(emit_check_error(&code, json_mode, stdout, stderr));
                 }
                 let effective_after = parsed.after.as_deref().unwrap_or("HEAD");
-                let execution_mode = if parsed.container_image.is_some() {
+                let execution_mode = if effective_container_image.is_some() {
                     "container"
                 } else if allow_unsafe {
                     "trusted-local"
@@ -3758,7 +3906,7 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                         )),
                     );
                 }
-                if let Some(ref image) = parsed.container_image
+                if let Some(ref image) = effective_container_image
                     && let Some(obj) = plan.as_object_mut()
                 {
                     obj.insert("containerImage".to_string(), Value::String(image.clone()));
@@ -3779,20 +3927,24 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
                 }
                 return Some(ExitCode::SUCCESS);
             }
-            if let Some(ref image) = parsed.container_image {
-                let runtime_command = match &parsed.container_runtime {
+            if let Some(ref image) = effective_container_image {
+                let runtime_command = match &effective_container_runtime {
                     None => None,
                     Some(raw) => match parse_container_runtime_command(&Value::String(raw.clone()))
                     {
                         Ok(cmd) => Some(cmd),
-                        Err(code) => return Some(emit_engine_error(&code, stderr)),
+                        Err(code) => {
+                            return Some(emit_check_error(&code, json_mode, stdout, stderr));
+                        }
                     },
                 };
-                let transport = match &parsed.container_transport {
+                let transport = match &effective_container_transport {
                     None => None,
                     Some(raw) => match parse_container_transport(&Value::String(raw.clone())) {
                         Ok(t) => Some(t),
-                        Err(code) => return Some(emit_engine_error(&code, stderr)),
+                        Err(code) => {
+                            return Some(emit_check_error(&code, json_mode, stdout, stderr));
+                        }
                     },
                 };
                 let options = GitRegressionOptions {
@@ -4169,14 +4321,24 @@ or authorize UNSANDBOXED trusted-local execution only for reviewed code.\n",
             }
 
             let schema_version = request.get("schemaVersion").and_then(Value::as_str);
-            let container_runtime_command = match runtime_arg {
+            let effective_runtime_arg = if container_request {
+                runtime_arg.or_else(|| operator_env_opt("ASSERTLEDGER_CONTAINER_RUNTIME"))
+            } else {
+                runtime_arg
+            };
+            let effective_transport_arg = if container_request {
+                transport_arg.or_else(|| operator_env_opt("ASSERTLEDGER_CONTAINER_TRANSPORT"))
+            } else {
+                transport_arg
+            };
+            let container_runtime_command = match effective_runtime_arg {
                 None => None,
                 Some(raw) => match parse_container_runtime_command(&Value::String(raw)) {
                     Ok(cmd) => Some(cmd),
                     Err(code) => return Some(emit_engine_error(&code, stderr)),
                 },
             };
-            let container_transport = match transport_arg {
+            let container_transport = match effective_transport_arg {
                 None => None,
                 Some(raw) => match parse_container_transport(&Value::String(raw)) {
                     Ok(t) => Some(t),

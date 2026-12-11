@@ -31,6 +31,8 @@ pub const USAGE: &str = concat!(
     "                                               Inspect static repository readiness without writing\n",
     "  doctor [repository] --runtime --allow-unsafe-execution [--json]\n",
     "                                               Run controlled trusted-local runtime probes\n",
+    "  doctor --container [--container-runtime JSON_ARGV] [--container-image NAME@sha256:DIGEST] [--brief|--json]\n",
+    "                                               Check container runtime and pinned image readiness without executing repo code\n",
     "  setup [repository] --client <codex|claude-code|mcp-json|cursor|vscode> [--dry-run|--write] [--json]\n",
     "                                               Preview or apply init and client integration together\n",
     "  demo --allow-unsafe-execution [--report-html PATH] [--json]\n",
