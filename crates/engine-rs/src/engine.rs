@@ -533,18 +533,22 @@ fn resolve_case_insensitive_disk_path(root: &Path, rel: &str) -> Result<Option<S
             Err(e) => return Err(format!("{rel}: {e}")),
         };
         let mut matched: Vec<String> = Vec::new();
+        let mut portable_matches = 0usize;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Ok(entry_key) = portable_path_key(&name)
                 && entry_key == seg_key
             {
+                portable_matches += 1;
+            }
+            if name.eq_ignore_ascii_case(seg) {
                 matched.push(name);
             }
         }
         if matched.is_empty() {
             return Ok(None);
         }
-        if matched.len() > 1 {
+        if matched.len() > 1 || portable_matches > 1 {
             return Err("PORTABLE_PATH_COLLISION".to_string());
         }
         let disk_name = matched.remove(0);

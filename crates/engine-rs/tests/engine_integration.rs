@@ -1536,6 +1536,34 @@ async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
             before["repositoryDigest"], after["repositoryDigest"],
             "case-only rename on disk must update repositoryDigest"
         );
+
+        // Non-ASCII case differences (`É.js` vs `é.js`) must NOT be treated as interchangeable
+        // under Git's ASCII-only `core.ignorecase` reconciliation.
+        std::fs::write(ic_repo.join(".gitignore"), "generated/\né.js\n").unwrap();
+        std::fs::write(ic_repo.join("É.js"), "export const upper = 1;\n").unwrap();
+        run_ic_git(&["add", "-f", ".gitignore", "É.js"]);
+        run_ic_git(&["commit", "-q", "-m", "add non-ascii"]);
+        std::fs::remove_file(ic_repo.join("É.js")).unwrap();
+        std::fs::write(ic_repo.join("é.js"), "export const lower = 2;\n").unwrap();
+        let unicode_audit = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit after non-ascii replace");
+        let unicode_files: Vec<&str> = unicode_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            !unicode_files.contains(&"é.js"),
+            "non-ASCII case variant é.js must not be restored for deleted tracked É.js: {unicode_files:?}"
+        );
         let _ = std::fs::remove_dir_all(&ic_repo);
     }
 
