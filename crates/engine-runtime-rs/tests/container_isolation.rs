@@ -243,7 +243,7 @@ if (cmd === "cp") {{
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     const files = parseTarGz(Buffer.concat(chunks));
-    if (MODE === "cargo" || MODE === "cargo-workspace") {{
+    if (MODE === "cargo" || MODE === "cargo-workspace" || MODE === "cargo-reject-host-config") {{
       const rep = files.get("repository/Cargo.toml");
       if (!rep) {{
         process.stderr.write("missing Cargo.toml in upload\n");
@@ -356,7 +356,7 @@ if (cmd === "start") {{
     process.exit(exitCode);
   }}
 
-  if (MODE === "cargo" || MODE === "cargo-workspace") {{
+  if (MODE === "cargo" || MODE === "cargo-workspace" || MODE === "cargo-reject-host-config") {{
     const cargs = state.containerArgs || [];
     const sub = cargs[0] || "";
     if (sub === "test" && (state.env.CARGO_TARGET_DIR !== "/assertledger/out/cargo-target" || state.env.CARGO_NET_OFFLINE !== "true")) {{
@@ -367,6 +367,16 @@ if (cmd === "start") {{
     if (sub === "-vV") {{
       process.stdout.write("rustc 1.85.0\nhost: x86_64-unknown-linux-gnu\n");
     }} else if (sub === "metadata") {{
+      if (MODE === "cargo-reject-host-config") {{
+        fs.writeFileSync(path.join(STATE_DIR, "metadata-ran.flag"), cargs.join(" "), "utf8");
+        if (cargs.includes("sparc64-unknown-hostleak")) {{
+          fs.writeFileSync(path.join(STATE_DIR, "host-config-leaked.flag"), "leaked", "utf8");
+          process.stderr.write("host --config file outside workspace was read by host process\n");
+          state.exitCode = 99;
+          fs.writeFileSync(stateFile, JSON.stringify(state));
+          process.exit(99);
+        }}
+      }}
       if (MODE === "cargo-workspace") {{
         process.stdout.write(JSON.stringify({{
           packages: [
@@ -1232,6 +1242,157 @@ async fn cargo_workspace_non_default_member_infers_package_inside_container() {
     assert_eq!(
         manifest["evidenceContext"]["adapter"]["configuration"]["package"],
         "member_pkg"
+    );
+    assert_eq!(manifest["isolation"]["level"], "CONTAINER");
+    let replay = replay_evidence_manifest(&manifest);
+    assert!(replay.valid, "replay failed: {replay:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cargo_container_extra_args_config_never_reads_host_outside_files() {
+    let dir = temp_dir("cargo-container-config-escape");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    write_file(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    write_file(
+        &repo,
+        "tests/base.rs",
+        "#[test]\nfn base_double() {\n    assert_eq!(demo_crate::double(4), 8);\n}\n",
+    );
+
+    // Host file strictly outside the repository snapshot; container mode MUST NEVER read it.
+    let outside_host_cfg = dir.join("host-outside-cargo-config.toml");
+    std::fs::write(
+        &outside_host_cfg,
+        "[build]\ntarget = \"sparc64-unknown-hostleak\"\n",
+    )
+    .expect("write outside host config");
+
+    let fake_docker =
+        write_fake_docker_script(&dir.join("docker-cargo-cfg"), "cargo-reject-host-config");
+    let request = json!({
+        "schemaVersion": "6.0.0",
+        "repository": {
+            "root": repo.to_string_lossy(),
+            "exclude": [".git", "target", ".assertledger"],
+            "includeDependencies": false,
+            "git": "excluded",
+            "snapshot": "repository",
+            "include": []
+        },
+        "adapter": {
+            "kind": "cargo-test",
+            "executable": "cargo",
+            "baseTests": ["tests/base.rs"],
+            "extraArgs": ["--config", outside_host_cfg.to_string_lossy()]
+        },
+        "isolation": {
+            "kind": "container",
+            "image": PINNED_IMAGE,
+            "environment": [{ "name": "TZ", "value": "UTC" }],
+            "limits": {
+                "memoryBytes": 1073741824,
+                "cpuMillicores": 2000,
+                "pids": 256,
+                "temporaryDirectoryBytes": 67108864
+            }
+        },
+        "candidateRoots": ["tests/regression.rs"],
+        "budgets": {
+            "maximumCandidates": 1,
+            "maximumWorlds": 3,
+            "maximumExecutions": 12,
+            "maximumRepositoryFiles": 1000,
+            "maximumRepositoryBytes": 10485760,
+            "maximumWorldOverlayBytes": 1048576,
+            "maximumCandidateBytes": 1048576,
+            "maximumTotalCandidateBytes": 1048576,
+            "timeoutMsPerExecution": 30000,
+            "maximumOutputBytes": 65536
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 2,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            {
+                "id": "fixed",
+                "kind": "REFERENCE",
+                "required": true,
+                "weight": 0,
+                "provenance": "fixed reference",
+                "files": []
+            },
+            {
+                "id": "bug",
+                "kind": "TARGET",
+                "required": true,
+                "weight": 1,
+                "provenance": "known bug target",
+                "files": [{
+                    "path": "src/lib.rs",
+                    "content": "pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a - b }\n"
+                }]
+            },
+            {
+                "id": "neutral",
+                "kind": "NEUTRAL",
+                "required": true,
+                "weight": 0,
+                "provenance": "neutral control",
+                "files": []
+            }
+        ],
+        "candidates": [
+            {
+                "id": "cand-1",
+                "files": [{
+                    "path": "tests/regression.rs",
+                    "content": "#[test]\nfn reg_add() {\n    assert_eq!(demo_crate::add(2, 3), 5);\n}\n"
+                }]
+            }
+        ]
+    });
+
+    let opts = VerifyCampaignOptions {
+        container_runtime_command: Some(vec![
+            "node".to_string(),
+            fake_docker.to_string_lossy().into_owned(),
+        ]),
+        container_transport: Some("cli".to_string()),
+        vitest_dependency_root: None,
+    };
+    let (manifest, diags) = verify_campaign_with_diagnostics(request, &opts)
+        .await
+        .expect("cargo-test container campaign should complete");
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    let fake_state = dir.join("docker-cargo-cfg").join("fake-state");
+    assert!(
+        fake_state.join("metadata-ran.flag").exists(),
+        "expected container cargo metadata probe to execute"
+    );
+    assert!(
+        !fake_state.join("host-config-leaked.flag").exists(),
+        "container mode MUST NOT read host --config files outside workspace or leak their target to cargo metadata"
+    );
+    assert_eq!(
+        manifest["decision"]["status"], "VERIFIED",
+        "container mode must ignore absolute host --config path and verify using container rustc triple; manifest={manifest}"
     );
     assert_eq!(manifest["isolation"]["level"], "CONTAINER");
     let replay = replay_evidence_manifest(&manifest);

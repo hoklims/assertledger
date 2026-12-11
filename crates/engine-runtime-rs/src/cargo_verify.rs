@@ -3099,6 +3099,62 @@ fn parse_cargo_config_build_target_toml(text: &str) -> Option<String> {
     None
 }
 
+const MAX_CARGO_CONFIG_FILE_BYTES: usize = 256 * 1024;
+
+/// Reads a regular, non-symlink Cargo config file up to `MAX_CARGO_CONFIG_FILE_BYTES`,
+/// refusing special files (character devices such as `/dev/zero`, FIFOs, sockets, symlinks)
+/// and oversized files so adversarial configs can never exhaust host memory or block indefinitely.
+fn read_bounded_regular_cargo_config(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_CARGO_CONFIG_FILE_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.file_type().is_file() || open_meta.len() > MAX_CARGO_CONFIG_FILE_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let cap = (MAX_CARGO_CONFIG_FILE_BYTES + 1) as u64;
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_CARGO_CONFIG_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Reads a Cargo config file strictly confined inside `root` without following any symlink
+/// along intermediate directories or the target file, rejecting absolute paths and `..` traversal.
+fn read_confined_workspace_cargo_config(root: &Path, rel: &Path) -> Option<String> {
+    use std::path::Component;
+
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                saw_normal = true;
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if !saw_normal {
+        return None;
+    }
+    read_bounded_regular_cargo_config(&cur)
+}
+
 /// Resolves Cargo's configured `build.target` from `CARGO_BUILD_TARGET` or `.cargo/config.toml` /
 /// `.cargo/config` (walking upward from `start_dir`, then falling back to `CARGO_HOME`).
 fn read_configured_cargo_build_target(
@@ -3119,6 +3175,20 @@ fn read_configured_cargo_build_target(
             return Some(trimmed.to_string());
         }
     }
+    if is_container {
+        // In container mode, never walk host parent directories, never read host `CARGO_HOME`,
+        // and never follow symlinks or read unbounded/non-regular files from the adversarial snapshot.
+        let legacy_rel = Path::new(".cargo").join("config");
+        let text = if std::fs::symlink_metadata(start_dir.join(&legacy_rel)).is_ok() {
+            read_confined_workspace_cargo_config(start_dir, &legacy_rel)
+        } else {
+            read_confined_workspace_cargo_config(
+                start_dir,
+                &Path::new(".cargo").join("config.toml"),
+            )
+        };
+        return text.and_then(|t| parse_cargo_config_build_target_toml(&t));
+    }
     let mut dir = Some(start_dir);
     while let Some(cur) = dir {
         // Cargo prefers legacy extensionless `.cargo/config` over `.cargo/config.toml` when both
@@ -3131,18 +3201,12 @@ fn read_configured_cargo_build_target(
             toml.is_file().then_some(toml)
         };
         if let Some(path) = cfg_path
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_bounded_regular_cargo_config(&path)
             && let Some(triple) = parse_cargo_config_build_target_toml(&text)
         {
             return Some(triple);
         }
-        if is_container {
-            break;
-        }
         dir = cur.parent();
-    }
-    if is_container {
-        return None;
     }
     let cargo_home = env
         .get("CARGO_HOME")
@@ -3162,7 +3226,7 @@ fn read_configured_cargo_build_target(
             toml.is_file().then_some(toml)
         };
         if let Some(path) = cfg_path
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Some(text) = read_bounded_regular_cargo_config(&path)
             && let Some(triple) = parse_cargo_config_build_target_toml(&text)
         {
             return Some(triple);
@@ -3173,7 +3237,16 @@ fn read_configured_cargo_build_target(
 
 /// Extracts `build.target` from `--config <KEY=VALUE|PATH>` / `--config=<KEY=VALUE|PATH>`
 /// command-line overrides in `extra_args` (last matching override wins, matching Cargo).
-fn read_cli_config_build_target(extra_args: &[String], cwd: &Path) -> Option<String> {
+///
+/// In container mode (`is_container == true`), path-valued `--config` arguments are restricted to
+/// bounded, non-symlink, workspace-relative regular files inside `cwd` so repository-controlled
+/// arguments such as `--config /dev/zero` or `--config ../secret` never touch host paths outside
+/// the snapshot or exhaust host memory before the container runs.
+fn read_cli_config_build_target(
+    extra_args: &[String],
+    cwd: &Path,
+    is_container: bool,
+) -> Option<String> {
     let mut found: Option<String> = None;
     let mut idx = 0usize;
     while idx < extra_args.len() {
@@ -3186,17 +3259,24 @@ fn read_cli_config_build_target(extra_args: &[String], cwd: &Path) -> Option<Str
         if let Some(raw_spec) = spec {
             let trimmed = raw_spec.trim();
             if trimmed.contains('=') {
-                if let Some(triple) = parse_cargo_config_build_target_toml(trimmed) {
+                if trimmed.len() <= MAX_CARGO_CONFIG_FILE_BYTES
+                    && let Some(triple) = parse_cargo_config_build_target_toml(trimmed)
+                {
                     found = Some(triple);
                 }
             } else if !trimmed.is_empty() {
                 let p = Path::new(trimmed);
-                let path = if p.is_absolute() {
-                    p.to_path_buf()
+                let text = if is_container {
+                    read_confined_workspace_cargo_config(cwd, p)
                 } else {
-                    cwd.join(p)
+                    let path = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cwd.join(p)
+                    };
+                    read_bounded_regular_cargo_config(&path)
                 };
-                if let Ok(text) = std::fs::read_to_string(&path)
+                if let Some(text) = text
                     && let Some(triple) = parse_cargo_config_build_target_toml(&text)
                 {
                     found = Some(triple);
@@ -3234,7 +3314,9 @@ async fn resolve_effective_cargo_target_triple(
     }
     // Honor command-line `--config build.target="..."` / `--config path/to/config.toml`
     // before on-disk `.cargo/config.toml`, `CARGO_BUILD_TARGET`, and host fallback.
-    if let Some(cli_cfg_target) = read_cli_config_build_target(cfg.extra_args, Path::new(cwd)) {
+    if let Some(cli_cfg_target) =
+        read_cli_config_build_target(cfg.extra_args, Path::new(cwd), container_backend.is_some())
+    {
         return Some(cli_cfg_target);
     }
     // Cargo discovers `.cargo/config.toml` starting from the execution directory (`cwd`), NOT
@@ -7137,9 +7219,91 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                     "build.target=\"x86_64-unknown-linux-gnu\"".to_string(),
                 ],
                 &dir,
+                false,
             )
             .as_deref(),
             Some("x86_64-unknown-linux-gnu")
+        );
+        // Container-mode `--config <PATH>` security invariants:
+        // - accepts bounded workspace-relative regular files inside `cwd`;
+        // - rejects absolute host paths (e.g. `/dev/zero` or outside config files);
+        // - rejects `..` parent traversal and oversized (>256 KiB) files.
+        let nested_ws = dir.join("nested-ws");
+        std::fs::create_dir_all(nested_ws.join("ci")).unwrap();
+        std::fs::write(
+            nested_ws.join("ci/cargo-target.toml"),
+            "[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n",
+        )
+        .unwrap();
+        let outside_cfg = dir.join("outside-cargo-config.toml");
+        std::fs::write(
+            &outside_cfg,
+            "[build]\ntarget = \"x86_64-pc-windows-msvc\"\n",
+        )
+        .unwrap();
+        let huge_cfg = nested_ws.join("ci/huge.toml");
+        let mut huge_body = String::from("[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n# ");
+        huge_body.push_str(&"x".repeat(MAX_CARGO_CONFIG_FILE_BYTES + 128));
+        std::fs::write(&huge_cfg, huge_body).unwrap();
+        assert_eq!(
+            read_cli_config_build_target(
+                &["--config".to_string(), "ci/cargo-target.toml".to_string(),],
+                &nested_ws,
+                true,
+            )
+            .as_deref(),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &[
+                    "--config".to_string(),
+                    outside_cfg.to_string_lossy().into_owned(),
+                ],
+                &nested_ws,
+                true,
+            ),
+            None,
+            "container mode MUST reject absolute host --config paths"
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &["--config".to_string(), "/dev/zero".to_string()],
+                &nested_ws,
+                true,
+            ),
+            None,
+            "container mode MUST reject special device --config /dev/zero"
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &[
+                    "--config".to_string(),
+                    "../outside-cargo-config.toml".to_string(),
+                ],
+                &nested_ws,
+                true,
+            ),
+            None,
+            "container mode MUST reject parent-dir traversal in --config"
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &["--config".to_string(), "ci/huge.toml".to_string()],
+                &nested_ws,
+                true,
+            ),
+            None,
+            "container mode MUST reject oversized --config files"
+        );
+        assert_eq!(
+            read_cli_config_build_target(
+                &["--config".to_string(), "ci/huge.toml".to_string()],
+                &nested_ws,
+                false,
+            ),
+            None,
+            "host mode MUST also bound --config file reads"
         );
         // Legacy `.cargo/config` takes precedence over `.cargo/config.toml` when both exist!
         std::fs::write(
