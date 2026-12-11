@@ -2566,3 +2566,95 @@ async fn custom_root_target_module_with_cachedir_tag_is_never_skipped() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn cargo_config_toml_in_workspace_keeps_pass1_unscoped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-config-toml-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/other/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/literal\", \"crates/other\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join(".cargo/config.toml"), "[build]\nrustflags = []\n").unwrap();
+    std::fs::write(
+        dir.join("crates/literal/Cargo.toml"),
+        "[package]\nname = \"literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    // With `.cargo/config.toml` present, automatic narrowing is disabled so `other` is built
+    // as part of the unscoped Cargo baseline run rather than skipped.
+    std::fs::write(
+        dir.join("crates/other/Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/other/src/lib.rs"),
+        "const _BROKEN: usize = \"must_compile_when_unscoped\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("cargo config observation");
+
+    assert_eq!(
+        obs.outcome, "COMPILE_FAILURE",
+        "workspace .cargo/config.toml must disable automatic package narrowing; diag={:?}",
+        obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

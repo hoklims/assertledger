@@ -629,6 +629,108 @@ fn extra_args_has_target_scope(extra_args: &[String]) -> bool {
     })
 }
 
+fn cargo_config_file_sets_build_hook(path: &Path) -> bool {
+    const MAX_CARGO_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_CARGO_CONFIG_BYTES
+    {
+        return true;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rustc")
+        || lower.contains("wrapper")
+        || lower.contains("runner")
+        || lower.contains("rustflags")
+        || text.contains('\\')
+}
+
+/// Detects whether Cargo's effective build configuration (workspace `.cargo/config(.toml)`,
+/// ancestor/CARGO_HOME config setting `rustc`/`wrapper`/`runner`/`rustflags`, env vars such as
+/// `RUSTC_WRAPPER`/`RUSTC`/`RUSTFLAGS`, or `--config` extra args) could alter test compilation
+/// or generation, disabling automatic package narrowing so Pass 1 retains the exact Cargo scope.
+fn workspace_has_custom_cargo_build_config(
+    workspace: &Path,
+    env: &IndexMap<String, String>,
+    extra_args: &[String],
+) -> bool {
+    if extra_args
+        .iter()
+        .any(|a| a == "--config" || a.starts_with("--config="))
+    {
+        return true;
+    }
+    for (k, v) in env {
+        if v.trim().is_empty() {
+            continue;
+        }
+        let upper = k.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "RUSTC"
+                | "RUSTC_WRAPPER"
+                | "RUSTC_WORKSPACE_WRAPPER"
+                | "CARGO_BUILD_RUSTC"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
+                | "RUSTFLAGS"
+                | "CARGO_ENCODED_RUSTFLAGS"
+                | "CARGO_BUILD_RUSTFLAGS"
+        ) || (upper.starts_with("CARGO_TARGET_")
+            && (upper.ends_with("_RUNNER") || upper.ends_with("_RUSTFLAGS")))
+        {
+            return true;
+        }
+    }
+    let ws_cargo_dir = workspace.join(".cargo");
+    if let Ok(meta) = std::fs::symlink_metadata(&ws_cargo_dir)
+        && (engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+            || std::fs::symlink_metadata(ws_cargo_dir.join("config.toml")).is_ok()
+            || std::fs::symlink_metadata(ws_cargo_dir.join("config")).is_ok())
+    {
+        return true;
+    }
+    let mut cur = workspace.parent();
+    while let Some(dir) = cur {
+        let cargo_dir = dir.join(".cargo");
+        if std::fs::symlink_metadata(&cargo_dir)
+            .is_ok_and(|m| engine_rs::scan::is_symlink_or_reparse_dir(&m))
+        {
+            return true;
+        }
+        if cargo_config_file_sets_build_hook(&cargo_dir.join("config.toml"))
+            || cargo_config_file_sets_build_hook(&cargo_dir.join("config"))
+        {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    let cargo_home = env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("CARGO_HOME"))
+        .map(|(_, v)| PathBuf::from(v))
+        .or_else(|| {
+            env.iter()
+                .find(|(k, _)| {
+                    k.eq_ignore_ascii_case("HOME") || k.eq_ignore_ascii_case("USERPROFILE")
+                })
+                .map(|(_, v)| PathBuf::from(v).join(".cargo"))
+        });
+    if let Some(home) = cargo_home
+        && (cargo_config_file_sets_build_hook(&home.join("config.toml"))
+            || cargo_config_file_sets_build_hook(&home.join("config")))
+    {
+        return true;
+    }
+    false
+}
+
 struct CargoWorkspaceMetadata {
     /// All workspace members (`workspace_members`) — used for Pass 2 candidate package resolution
     /// and when an explicit `-p <pkg>` is supplied.
@@ -5565,8 +5667,12 @@ pub async fn execute_cargo_test_observation(
     // panic locations strictly against the executed target's canonical source files.
     let has_extra_pkg_scope = extra_args_has_package_scope(cfg.extra_args);
     let has_extra_target_scope = extra_args_has_target_scope(cfg.extra_args);
-    let auto_scope_pkg = cfg.package.is_none() && !has_extra_pkg_scope && !has_extra_target_scope;
-    let workspace_meta = if !has_extra_pkg_scope && !has_extra_target_scope {
+    let has_custom_cargo_config =
+        workspace_has_custom_cargo_build_config(&canonical_workspace, &env, cfg.extra_args);
+    let disable_auto_scope =
+        has_extra_pkg_scope || has_extra_target_scope || has_custom_cargo_config;
+    let auto_scope_pkg = cfg.package.is_none() && !disable_auto_scope;
+    let workspace_meta = if !disable_auto_scope {
         resolve_cargo_workspace_members(cfg, &cwd, &env, timeout_ms).await
     } else {
         None
@@ -5609,7 +5715,7 @@ pub async fn execute_cargo_test_observation(
         HashSet::new()
     };
     let mut scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
-        if has_extra_pkg_scope || has_extra_target_scope {
+        if disable_auto_scope {
             BTreeMap::new()
         } else if let Some(explicit_pkg) = cfg.package {
             let mut filtered = BTreeMap::new();
