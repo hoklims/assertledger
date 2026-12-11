@@ -243,7 +243,13 @@ if (cmd === "cp") {{
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     const files = parseTarGz(Buffer.concat(chunks));
-    if (MODE === "vitest" || MODE === "vitest-symlink-meta") {{
+    if (MODE === "cargo" || MODE === "cargo-workspace") {{
+      const rep = files.get("repository/Cargo.toml");
+      if (!rep) {{
+        process.stderr.write("missing Cargo.toml in upload\n");
+        process.exit(3);
+      }}
+    }} else if (MODE === "vitest" || MODE === "vitest-symlink-meta") {{
       const rep = files.get("reporter/assertledger-vitest-reporter.mjs");
       const pre = files.get("reporter/assertledger-vitest-preload.mjs");
       if (!rep || rep.mode !== 0o444 || rep.uid !== 0 || !pre || pre.mode !== 0o444 || pre.uid !== 0) {{
@@ -350,31 +356,76 @@ if (cmd === "start") {{
     process.exit(exitCode);
   }}
 
-  if (MODE === "cargo") {{
-    if (state.env.CARGO_TARGET_DIR !== "/assertledger/out/cargo-target" || state.env.CARGO_NET_OFFLINE !== "true") {{
+  if (MODE === "cargo" || MODE === "cargo-workspace") {{
+    const cargs = state.containerArgs || [];
+    const sub = cargs[0] || "";
+    if (sub === "test" && (state.env.CARGO_TARGET_DIR !== "/assertledger/out/cargo-target" || state.env.CARGO_NET_OFFLINE !== "true")) {{
       process.stderr.write("missing container cargo env vars\n");
       process.exit(4);
     }}
-    const cargs = state.containerArgs || [];
-    const sub = cargs[0] || "";
     let exitCode = 0;
     if (sub === "-vV") {{
       process.stdout.write("rustc 1.85.0\nhost: x86_64-unknown-linux-gnu\n");
     }} else if (sub === "metadata") {{
-      process.stdout.write(JSON.stringify({{
-        packages: [{{
-          id: "path+file:///assertledger/repository#demo_crate@0.1.0",
-          name: "demo_crate",
-          manifest_path: "/assertledger/repository/Cargo.toml",
-          targets: [{{ name: "demo_crate", kind: ["lib"] }}],
-        }}],
-        workspace_members: ["path+file:///assertledger/repository#demo_crate@0.1.0"],
-        resolve: {{ nodes: [{{ id: "path+file:///assertledger/repository#demo_crate@0.1.0", deps: [] }}] }},
-      }}));
+      if (MODE === "cargo-workspace") {{
+        process.stdout.write(JSON.stringify({{
+          packages: [
+            {{
+              id: "path+file:///assertledger/repository#root_pkg@0.1.0",
+              name: "root_pkg",
+              manifest_path: "/assertledger/repository/Cargo.toml",
+              targets: [{{ name: "root_pkg", kind: ["lib"] }}],
+            }},
+            {{
+              id: "path+file:///assertledger/repository/crates/member_pkg#member_pkg@0.1.0",
+              name: "member_pkg",
+              manifest_path: "/assertledger/repository/crates/member_pkg/Cargo.toml",
+              targets: [{{ name: "member_pkg", kind: ["lib"] }}],
+            }},
+          ],
+          workspace_members: [
+            "path+file:///assertledger/repository#root_pkg@0.1.0",
+            "path+file:///assertledger/repository/crates/member_pkg#member_pkg@0.1.0",
+          ],
+          resolve: {{ nodes: [
+            {{ id: "path+file:///assertledger/repository#root_pkg@0.1.0", deps: [] }},
+            {{ id: "path+file:///assertledger/repository/crates/member_pkg#member_pkg@0.1.0", deps: [] }},
+          ] }},
+        }}));
+      }} else {{
+        process.stdout.write(JSON.stringify({{
+          packages: [{{
+            id: "path+file:///assertledger/repository#demo_crate@0.1.0",
+            name: "demo_crate",
+            manifest_path: "/assertledger/repository/Cargo.toml",
+            targets: [{{ name: "demo_crate", kind: ["lib"] }}],
+          }}],
+          workspace_members: ["path+file:///assertledger/repository#demo_crate@0.1.0"],
+          resolve: {{ nodes: [{{ id: "path+file:///assertledger/repository#demo_crate@0.1.0", deps: [] }}] }},
+        }}));
+      }}
     }} else if (sub === "tree") {{
-      process.stdout.write("0demo_crate v0.1.0 (/assertledger/repository) || demo_crate\n");
+      if (MODE === "cargo-workspace") {{
+        process.stdout.write("0member_pkg v0.1.0 (/assertledger/repository/crates/member_pkg) || member_pkg\n");
+      }} else {{
+        process.stdout.write("0demo_crate v0.1.0 (/assertledger/repository) || demo_crate\n");
+      }}
     }} else if (sub === "test") {{
-      const srcLib = files["repository/src/lib.rs"] || "";
+      if (MODE === "cargo-workspace") {{
+        const pIdx = cargs.indexOf("-p");
+        if (pIdx < 0 || cargs[pIdx + 1] !== "member_pkg") {{
+          process.stderr.write("error: no test target named `base` in default-run packages\n");
+          state.exitCode = 101;
+          fs.writeFileSync(stateFile, JSON.stringify(state));
+          process.exit(101);
+        }}
+      }}
+      const srcLib = MODE === "cargo-workspace"
+        ? (files["repository/crates/member_pkg/src/lib.rs"] || "")
+        : (files["repository/src/lib.rs"] || "");
+      const panicFileRel = MODE === "cargo-workspace"
+        ? "crates/member_pkg/tests/regression.rs"
+        : "tests/regression.rs";
       const isBuggy = srcLib.includes("a - b");
       const isExactCand = cargs.includes("--exact") && cargs.includes("reg_add");
       if (isExactCand) {{
@@ -385,14 +436,14 @@ if (cmd === "start") {{
             "test reg_add ... FAILED\n\n" +
             "failures:\n\n" +
             "---- reg_add stdout ----\n" +
-            "thread 'reg_add' panicked at tests/regression.rs:3:5:\n" +
+            "thread 'reg_add' panicked at " + panicFileRel + ":3:5:\n" +
             "assertion `left == right` failed\n" +
             "  left: -1\n" +
             " right: 5\n" +
             "stack backtrace:\n" +
             "   0: core::panicking::assert_failed\n" +
             "   1: regression::reg_add\n" +
-            "             at /assertledger/repository/tests/regression.rs:3:5\n\n" +
+            "             at /assertledger/repository/" + panicFileRel + ":3:5\n\n" +
             "failures:\n" +
             "    reg_add\n\n" +
             "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
@@ -1092,6 +1143,99 @@ async fn cargo_test_git_check_in_container_verifies_and_replays_without_host_car
         replay.valid,
         "cargo-test container replay failed: {replay:?}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cargo_workspace_non_default_member_infers_package_inside_container() {
+    let dir = temp_dir("cargo-ws-container");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    git_ok(&repo, &["init", "-q"]);
+    git_ok(&repo, &["config", "user.name", "AssertLedger Test"]);
+    git_ok(&repo, &["config", "user.email", "test@assertledger.local"]);
+    git_ok(&repo, &["config", "commit.gpgsign", "false"]);
+
+    write_file(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"crates/member_pkg\"]\n",
+    );
+    write_file(&repo, "src/lib.rs", "pub fn root_ok() -> bool { true }\n");
+    write_file(
+        &repo,
+        "crates/member_pkg/Cargo.toml",
+        "[package]\nname = \"member_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo,
+        "crates/member_pkg/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a - b }\n",
+    );
+    write_file(
+        &repo,
+        "crates/member_pkg/tests/base.rs",
+        "#[test]\nfn base_double() {\n    assert_eq!(member_pkg::double(4), 8);\n}\n",
+    );
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "-q", "-m", "buggy member"]);
+    let before = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    write_file(
+        &repo,
+        "crates/member_pkg/src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    write_file(
+        &repo,
+        "crates/member_pkg/tests/regression.rs",
+        "#[test]\nfn reg_add() {\n    assert_eq!(member_pkg::add(2, 3), 5);\n}\n",
+    );
+    git_ok(&repo, &["add", "-A"]);
+    git_ok(&repo, &["commit", "-q", "-m", "fix member"]);
+    let after = git_ok(&repo, &["rev-parse", "HEAD"]);
+
+    let fake_docker = write_fake_docker_script(&dir.join("docker-ws"), "cargo-workspace");
+    let opts = GitRegressionOptions {
+        repository: repo.to_string_lossy().into_owned(),
+        before,
+        after: Some(after.clone()),
+        neutral: after,
+        neutral_reason: "fixed head".to_string(),
+        test: "crates/member_pkg/tests/regression.rs".to_string(),
+        base_tests: vec!["crates/member_pkg/tests/base.rs".to_string()],
+        out: ".assertledger/out".to_string(),
+        allow_unsafe_execution: false,
+        container: Some(GitRegressionContainerOptions {
+            image: PINNED_IMAGE.to_string(),
+            runtime_command: Some(vec![
+                "node".to_string(),
+                fake_docker.to_string_lossy().into_owned(),
+            ]),
+            transport: Some("cli".to_string()),
+        }),
+    };
+    let exec = GitRegressionExecOptions {
+        timeout_ms: Some(30_000),
+        overwrite: true,
+        sync_last_manifest: false,
+    };
+    let res = qualify_git_regression_v2_with_exec(&opts, exec).await;
+    assert!(
+        res.is_ok(),
+        "non-default workspace member check in container must infer -p member_pkg inside container: {:?}",
+        res.as_ref().err()
+    );
+    let manifest = res.unwrap();
+    assert_eq!(manifest["decision"]["status"], "VERIFIED");
+    assert_eq!(
+        manifest["evidenceContext"]["adapter"]["configuration"]["package"],
+        "member_pkg"
+    );
+    assert_eq!(manifest["isolation"]["level"], "CONTAINER");
+    let replay = replay_evidence_manifest(&manifest);
+    assert!(replay.valid, "replay failed: {replay:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
