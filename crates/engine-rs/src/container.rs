@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 pub const DEFAULT_CONTAINER_RUNTIME_COMMAND: &[&str] = &["docker"];
 pub const CONTAINER_ROOT: &str = "/assertledger";
 pub const CONTAINER_WORKSPACE: &str = "/assertledger/repository";
+pub const CONTAINER_OUT_DIR: &str = "/assertledger/out";
 pub const CONTAINER_RESULT_FILE: &str = "/assertledger/out/result.json";
 pub const CONTAINER_REPORTER_FILE: &str = "/assertledger/reporter/node-test-reporter.mjs";
 pub const CONTAINER_ASSET_DIRECTORY: &str = "/assertledger/reporter";
@@ -197,6 +198,15 @@ fn re_asset_name() -> Result<&'static Regex, String> {
     RE.get_or_init(|| Regex::new(r"^[a-z0-9][a-z0-9.-]{0,63}$").map_err(|e| e.to_string()))
         .as_ref()
         .map_err(|e| e.clone())
+}
+
+/// Validates a single-segment output or reporter asset filename inside the container
+/// (lowercase ASCII alphanumerics, dots, and hyphens only; rejects slashes and traversal).
+pub fn validate_container_output_file_name(name: &str) -> Result<(), String> {
+    if name == "." || name == ".." || !re_asset_name()?.is_match(name) {
+        return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
+    }
+    Ok(())
 }
 
 // ---- USTAR + PAX TAR ARCHIVE WRITER & STRICT RESULT READER ----
@@ -500,6 +510,22 @@ fn nul_terminated(slice: &[u8]) -> String {
 ///
 /// Extracts the single regular `result.json` entry that `cp CONTAINER:FILE -` streams.
 pub fn read_container_result_archive(archive: &[u8], maximum_bytes: usize) -> Option<Vec<u8>> {
+    read_container_named_file_archive(archive, "result.json", maximum_bytes)
+}
+
+/// Extracts a single regular file matching `expected_name` from a tar stream produced by
+/// `docker cp CONTAINER:/assertledger/out/<expected_name> -`.
+///
+/// Rejects symlinks, hardlinks, directories, multiple entries, mismatched names, checksum
+/// mismatches, and files exceeding `maximum_bytes`.
+pub fn read_container_named_file_archive(
+    archive: &[u8],
+    expected_name: &str,
+    maximum_bytes: usize,
+) -> Option<Vec<u8>> {
+    if validate_container_output_file_name(expected_name).is_err() {
+        return None;
+    }
     let mut offset = 0usize;
     let mut pax_path: Option<String> = None;
     let mut pax_size: Option<usize> = None;
@@ -572,7 +598,7 @@ pub fn read_container_result_archive(archive: &[u8], maximum_bytes: usize) -> Op
 
         if result.is_some()
             || (entry_type != b'0' && entry_type != 0)
-            || name != "result.json"
+            || name != expected_name
             || size > maximum_bytes
         {
             return None;

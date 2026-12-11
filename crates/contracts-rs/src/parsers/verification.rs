@@ -1666,7 +1666,7 @@ pub fn parse_verification_request_v6(
         ));
     }
     if let IsolationV4::Container(c) = &req.isolation {
-        if matches!(req.adapter.kind(), "bun-test" | "cargo-test" | "vitest") {
+        if matches!(req.adapter.kind(), "cargo-test" | "vitest") {
             return Err(ContractError::code_only("BUN_TEST_CONTAINER_UNSUPPORTED"));
         }
         let mut seen = HashSet::new();
