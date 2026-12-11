@@ -19,9 +19,10 @@ backend (both `assertledger verify` and `assertledger check`):
   from `/assertledger/out/`. Host `node_modules` is never mounted into the container; provide
   Linux dependencies inside the pinned image (for example via `NODE_PATH`) or in the Linux snapshot.
 - **`cargo-test`**: Every `rustc`, `cargo metadata`, `cargo tree`, and `cargo test` invocation runs
-  inside the container with `CARGO_NET_OFFLINE=true` and `CARGO_TARGET_DIR=/assertledger/target`
-  (zero host `cargo` execution). Projects with external crates.io dependencies should either vendor
-  dependencies (`cargo vendor`) or pre-populate `CARGO_HOME` in the pinned image.
+  inside the container with `CARGO_NET_OFFLINE=true` and
+  `CARGO_TARGET_DIR=/assertledger/out/cargo-target` (zero host `cargo` execution). Projects with
+  external crates.io dependencies should either vendor dependencies (`cargo vendor`) or pre-populate
+  `CARGO_HOME` in the pinned image.
 
 On Windows, the native WSL2 engine is selected with
 `--container-runtime '["wsl.exe","-d","Ubuntu","--exec","docker"]'` (or via the operator
@@ -30,9 +31,10 @@ environment variable `ASSERTLEDGER_CONTAINER_RUNTIME`). See the
 
 ## Ready-to-use image recipes
 
-Because containers execute with `--network=none` and `--pull=never`, build or pull your Linux image
-first and pin it by `@sha256:DIGEST` (using `docker image inspect <tag> --format '{{.Id}}'` or
-`{{index .RepoDigests 0}}`):
+Because containers execute with `--network=none` and `--pull=never`, pull your Linux image by
+repository digest first (using `docker image inspect <tag> --format '{{index .RepoDigests 0}}'`;
+for custom locally built images, push/pull through your registry or a local `registry:2` instance
+so Docker records an immutable `@sha256:DIGEST` repository digest):
 
 - **Node.js (`node:test`)**: `docker pull node:22-slim`
 - **Bun (`bun:test`)**: `docker pull oven/bun:1-slim`

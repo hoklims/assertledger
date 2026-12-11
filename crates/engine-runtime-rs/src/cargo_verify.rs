@@ -24,7 +24,7 @@ use engine_rs::adapters::runtime_facts::{
     RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
 };
 use engine_rs::common::sha256_bytes;
-use engine_rs::container::{CONTAINER_ROOT, CONTAINER_WORKSPACE};
+use engine_rs::container::{CONTAINER_OUT_DIR, CONTAINER_WORKSPACE};
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -3647,6 +3647,7 @@ fn live_cargo_lock_max_count_for_crate(workspace: &Path, sym_crate: &str) -> usi
 ///    own `Cargo.toml` AND is globally unique across workspace manifests, the candidate's declared
 ///    dependencies, and any `Cargo.lock` entries (preventing a dependency frame sharing the same
 ///    crate name from ever being credited to the candidate package).
+#[cfg(test)]
 fn backtrace_file_matches_panic_file(
     at_file: &str,
     cand_path: &str,
@@ -3655,12 +3656,33 @@ fn backtrace_file_matches_panic_file(
     manifest_dir: Option<&str>,
     pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
+    backtrace_file_matches_panic_file_with_roots(
+        at_file,
+        cand_path,
+        sym,
+        workspace,
+        workspace,
+        manifest_dir,
+        pre_run_facts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backtrace_file_matches_panic_file_with_roots(
+    at_file: &str,
+    cand_path: &str,
+    sym: Option<&str>,
+    disk_workspace: Option<&Path>,
+    report_workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
+) -> bool {
     let at_norm = normalize_ws_rel_key(at_file);
     let cand_norm = normalize_ws_rel_key(cand_path);
     if at_norm == cand_norm {
         return true;
     }
-    if let Some(ws) = workspace {
+    if let Some(ws) = report_workspace {
         let ws_str = ws.to_string_lossy().replace('\\', "/");
         let ws_trimmed = ws_str.trim_end_matches('/');
         let ws_cmp = if cfg!(windows) {
@@ -3674,7 +3696,7 @@ fn backtrace_file_matches_panic_file(
         }
     }
 
-    let Some(ws) = workspace else {
+    let Some(ws) = disk_workspace else {
         return false;
     };
     let Some(sym_str) = sym else {
@@ -3893,7 +3915,8 @@ fn verify_rust_panic_backtrace(
     panic_file: &str,
     line_num: usize,
     macro_kind: RustAssertionMacroKind,
-    workspace: Option<&Path>,
+    disk_workspace: Option<&Path>,
+    report_workspace: Option<&Path>,
     manifest_dir: Option<&str>,
     pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
@@ -3945,11 +3968,12 @@ fn verify_rust_panic_backtrace(
             return false;
         };
         return at_line == line_num
-            && backtrace_file_matches_panic_file(
+            && backtrace_file_matches_panic_file_with_roots(
                 at_file,
                 panic_file,
                 Some(sym),
-                workspace,
+                disk_workspace,
+                report_workspace,
                 manifest_dir,
                 pre_run_facts,
             );
@@ -3966,23 +3990,48 @@ fn is_rust_assertion_failure_block(
     workspace: Option<&Path>,
     manifest_dir: Option<&str>,
 ) -> bool {
-    is_rust_assertion_failure_block_with_facts(
+    is_rust_assertion_failure_block_with_roots(
         test_name,
         block,
         cand_sources,
         macro_shadowed,
+        workspace,
         workspace,
         manifest_dir,
         None,
     )
 }
 
+#[cfg(test)]
 fn is_rust_assertion_failure_block_with_facts(
     test_name: &str,
     block: &str,
     cand_sources: &[(String, String)],
     macro_shadowed: bool,
     workspace: Option<&Path>,
+    manifest_dir: Option<&str>,
+    pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
+) -> bool {
+    is_rust_assertion_failure_block_with_roots(
+        test_name,
+        block,
+        cand_sources,
+        macro_shadowed,
+        workspace,
+        workspace,
+        manifest_dir,
+        pre_run_facts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn is_rust_assertion_failure_block_with_roots(
+    test_name: &str,
+    block: &str,
+    cand_sources: &[(String, String)],
+    macro_shadowed: bool,
+    disk_workspace: Option<&Path>,
+    report_workspace: Option<&Path>,
     manifest_dir: Option<&str>,
     pre_run_facts: Option<&PreRunCargoWorkspaceFacts>,
 ) -> bool {
@@ -4017,7 +4066,8 @@ fn is_rust_assertion_failure_block_with_facts(
         cand_path,
         line_num,
         macro_kind,
-        workspace,
+        disk_workspace,
+        report_workspace,
         manifest_dir,
         pre_run_facts,
     ) {
@@ -4462,7 +4512,7 @@ pub async fn execute_cargo_test_observation_with_backend(
         }
         container_env.insert(
             "CARGO_TARGET_DIR".to_string(),
-            format!("{CONTAINER_ROOT}/target"),
+            format!("{CONTAINER_OUT_DIR}/cargo-target"),
         );
         container_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
         container_env
@@ -4957,11 +5007,12 @@ pub async fn execute_cargo_test_observation_with_backend(
                     candidate_tests_discovered += 1;
                     candidate_failure_count += 1;
                     if let Some(block) = cand_parsed.failure_blocks.get(name)
-                        && is_rust_assertion_failure_block_with_facts(
+                        && is_rust_assertion_failure_block_with_roots(
                             name,
                             block,
                             &target_sources,
                             macro_shadowed,
+                            Some(&canonical_workspace),
                             Some(attribution_workspace),
                             manifest_dir.as_deref(),
                             pre_run_facts.as_ref(),
@@ -7131,6 +7182,19 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 Some(&facts_target_pkg),
             ),
             "source package `crates/target` MUST attribute `./src/lib.rs` frames cleanly"
+        );
+        // Container mode separates disk workspace (host snapshot) from reported container root.
+        assert!(
+            backtrace_file_matches_panic_file_with_roots(
+                "./src/lib.rs",
+                "crates/target/src/lib.rs",
+                Some("probe::candidate"),
+                Some(&dir),
+                Some(Path::new(CONTAINER_WORKSPACE)),
+                None,
+                Some(&facts_target_pkg),
+            ),
+            "container mode MUST resolve package-relative `./src/lib.rs` using host disk workspace"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

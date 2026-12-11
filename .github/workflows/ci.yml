@@ -296,9 +296,20 @@ jobs:
           RUN npm install -g vitest@3.2.4
           ENV NODE_PATH=/usr/local/lib/node_modules
           EOF
-          docker build -q -t assertledger-vitest-ci:local "${VITEST_CTX}"
-          VITEST_ID="$(docker image inspect assertledger-vitest-ci:local --format '{{.Id}}')"
-          VITEST_IMG="assertledger-vitest-ci@${VITEST_ID}"
+          docker build -q -t 127.0.0.1:5000/assertledger-vitest-ci:local "${VITEST_CTX}"
+          docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
+          docker run -d --name assertledger-ci-registry -p 127.0.0.1:5000:5000 registry:2
+          trap 'docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:5000/v2/ >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker push -q 127.0.0.1:5000/assertledger-vitest-ci:local
+          docker pull -q 127.0.0.1:5000/assertledger-vitest-ci:local
+          VITEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-vitest-ci:local --format '{{index .RepoDigests 0}}')"
+          docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           echo "NODE_IMG=${NODE_IMG}" >> "${GITHUB_ENV}"
           echo "BUN_IMG=${BUN_IMG}" >> "${GITHUB_ENV}"
           echo "RUST_IMG=${RUST_IMG}" >> "${GITHUB_ENV}"

@@ -351,7 +351,7 @@ if (cmd === "start") {{
   }}
 
   if (MODE === "cargo") {{
-    if (state.env.CARGO_TARGET_DIR !== "/assertledger/target" || state.env.CARGO_NET_OFFLINE !== "true") {{
+    if (state.env.CARGO_TARGET_DIR !== "/assertledger/out/cargo-target" || state.env.CARGO_NET_OFFLINE !== "true") {{
       process.stderr.write("missing container cargo env vars\n");
       process.exit(4);
     }}
