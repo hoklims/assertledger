@@ -2235,3 +2235,114 @@ async fn unscoped_macro_package_refuses_candidate_skip_in_pass1() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn escaped_toml_harness_key_in_sibling_package_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-escaped-harness-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/escaped_harness/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/escaped_harness/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/literal\", \"crates/escaped_harness\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/Cargo.toml"),
+        "[package]\nname = \"literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    // Custom harness declared using a TOML unicode-escaped basic-string key (`"har\u006eess"`).
+    std::fs::write(
+        dir.join("crates/escaped_harness/Cargo.toml"),
+        "[package]\nname = \"escaped_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[[test]]\nname = \"custom\"\n\"har\\u006eess\" = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/escaped_harness/src/lib.rs"),
+        "pub fn ok() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/escaped_harness/tests/custom.rs"),
+        "fn main() { std::process::exit(1); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("escaped harness key observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing custom harness with escaped TOML key must never be skipped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

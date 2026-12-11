@@ -425,6 +425,78 @@ pub fn walk_repository_inventory(
     walk_files_gitignore_aware_with_tracked(root, excludes, collect_links, &tracked_paths)
 }
 
+/// Reconciles a Git index path whose exact spelling is absent on disk (e.g. an ASCII case-only
+/// rename on a case-sensitive filesystem with `core.ignorecase=true` whose disk spelling matches
+/// `.gitignore`) against the actual on-disk case-variant entry, without ever traversing symlinks
+/// and failing closed with `PORTABLE_PATH_COLLISION` if multiple case-variants coexist.
+fn resolve_case_insensitive_disk_path(root: &Path, rel: &str) -> Result<Option<String>, String> {
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = root.to_path_buf();
+    let mut resolved_parts: Vec<String> = Vec::with_capacity(parts.len());
+    for (idx, seg) in parts.iter().enumerate() {
+        let seg_key = portable_path_key(seg)?;
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("{rel}: {e}")),
+        };
+        let mut matched: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(entry_key) = portable_path_key(&name)
+                && entry_key == seg_key
+            {
+                matched.push(name);
+            }
+        }
+        if matched.is_empty() {
+            return Ok(None);
+        }
+        if matched.len() > 1 {
+            return Err("PORTABLE_PATH_COLLISION".to_string());
+        }
+        let disk_name = matched.remove(0);
+        cur.push(&disk_name);
+        resolved_parts.push(disk_name);
+        if idx + 1 < parts.len() {
+            let meta = match std::fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("{rel}: {e}")),
+            };
+            if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                // Never traverse into a symlink; return the path with the symlink ancestor so the
+                // caller's ancestor check enforces `UNSUPPORTED_REPOSITORY_SYMLINK` / `links`.
+                for rest in &parts[idx + 1..] {
+                    resolved_parts.push((*rest).to_string());
+                }
+                return Ok(Some(resolved_parts.join("/")));
+            }
+            if !meta.file_type().is_dir() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(resolved_parts.join("/")))
+}
+
 /// Walks a verified Git repository respecting root + nested `.gitignore`, `.git/info/exclude`,
 /// and `.assertledgerignore` deterministically across machines (`git_global(false)`,
 /// `parents(false)`, `require_git(true)`), while retaining all Git-tracked files from
@@ -648,7 +720,25 @@ fn walk_files_gitignore_aware_with_tracked(
     // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
     {
         let mut seen_files: HashSet<String> = files.iter().cloned().collect();
-        for rel in tracked_paths.iter().cloned() {
+        for raw_rel in tracked_paths {
+            if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
+                continue;
+            }
+            let rel = match std::fs::symlink_metadata(root.join(raw_rel)) {
+                Ok(_) => raw_rel.clone(),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
+                        continue;
+                    };
+                    disk_rel
+                }
+                Err(e) => return Err(format!("{raw_rel}: {e}")),
+            };
             if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
                 continue;
             }

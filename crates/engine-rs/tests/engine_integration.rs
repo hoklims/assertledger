@@ -1351,5 +1351,72 @@ async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
         assert!(fifo_paths.contains(&"src/index.js"));
     }
 
+    // On case-sensitive filesystems with `core.ignorecase=true`, renaming a tracked file by
+    // ASCII case only into a `.gitignore` pattern (`Generated/file.js` -> `generated/file.js`)
+    // must still reconcile the on-disk spelling and reflect byte edits in `repositoryDigest`.
+    #[cfg(target_os = "linux")]
+    {
+        let case_repo = temp_dir("case-rename-tracked");
+        std::fs::create_dir_all(case_repo.join("Generated")).unwrap();
+        let run_case_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&case_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_case_git(&["init", "-q"]);
+        run_case_git(&["config", "user.email", "test@example.com"]);
+        run_case_git(&["config", "user.name", "Test"]);
+        run_case_git(&["config", "core.ignorecase", "true"]);
+        std::fs::write(case_repo.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(case_repo.join("Generated/file.js"), "export const v = 1;\n").unwrap();
+        run_case_git(&["add", ".gitignore", "Generated/file.js"]);
+        run_case_git(&["commit", "-q", "-m", "init"]);
+        std::fs::rename(case_repo.join("Generated"), case_repo.join("generated")).unwrap();
+
+        let case_str = case_repo.to_string_lossy().into_owned();
+        let a1 = audit_repository(
+            &case_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("case-renamed tracked audit 1");
+        let f1: Vec<&str> = a1["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            f1.contains(&"generated/file.js"),
+            "case-renamed tracked file matching .gitignore must remain included: {f1:?}"
+        );
+        std::fs::write(
+            case_repo.join("generated/file.js"),
+            "export const v = 999;\n",
+        )
+        .unwrap();
+        let a2 = audit_repository(
+            &case_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("case-renamed tracked audit 2");
+        assert_ne!(
+            a1["repositoryDigest"], a2["repositoryDigest"],
+            "editing case-renamed tracked file must change repositoryDigest"
+        );
+        let _ = std::fs::remove_dir_all(&case_repo);
+    }
+
     let _ = std::fs::remove_dir_all(&repo);
 }

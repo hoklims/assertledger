@@ -713,13 +713,50 @@ fn manifest_has_custom_harness(manifest_path: &Path) -> bool {
             _ => cleaned.push(ch),
         }
     }
-    // Tokenize around `=`, `{`, `}`, `,`, `.`, whitespace, and quotes so `harness = false`,
-    // `"harness"=false`, `'harness' = false`, `lib.harness = false`, and `{ harness = false }`
-    // are all caught reliably.
+    // Quote-aware tokenization around `=`, `{`, `}`, `,`, `[`, `]`, `.`, and whitespace so
+    // `harness = false`, `"harness"=false`, `'harness' = false`, `lib.harness = false`,
+    // `{ harness = false }`, and escaped quoted keys like `"har\u006eess" = false` are all
+    // handled accurately. Any escaped basic-string TOML key before `=` fails closed (`true`)
+    // so Cargo-decoded escape sequences can never hide a custom harness.
     let mut toks: Vec<String> = Vec::new();
     let mut cur = String::new();
+    let mut q_double = false;
+    let mut q_single = false;
+    let mut q_escaped = false;
     for ch in cleaned.chars() {
-        if matches!(ch, '=' | '{' | '}' | ',' | '[' | ']' | '.') || ch.is_whitespace() {
+        if q_double {
+            cur.push(ch);
+            if q_escaped {
+                q_escaped = false;
+            } else if ch == '\\' {
+                q_escaped = true;
+            } else if ch == '"' {
+                q_double = false;
+                toks.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if q_single {
+            cur.push(ch);
+            if ch == '\'' {
+                q_single = false;
+                toks.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if ch == '"' {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+            q_double = true;
+            cur.push(ch);
+        } else if ch == '\'' {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+            q_single = true;
+            cur.push(ch);
+        } else if matches!(ch, '=' | '{' | '}' | ',' | '[' | ']' | '.') || ch.is_whitespace() {
             if !cur.is_empty() {
                 toks.push(std::mem::take(&mut cur));
             }
@@ -733,10 +770,19 @@ fn manifest_has_custom_harness(manifest_path: &Path) -> bool {
     if !cur.is_empty() {
         toks.push(cur);
     }
+    if q_double || q_single {
+        return true;
+    }
     for i in 0..toks.len() {
-        let key = toks[i].trim_matches(|c| c == '"' || c == '\'');
+        if toks.get(i + 1).map(String::as_str) != Some("=") {
+            continue;
+        }
+        let raw_key = toks[i].as_str();
+        if raw_key.starts_with('"') && raw_key.contains('\\') {
+            return true;
+        }
+        let key = raw_key.trim_matches(|c| c == '"' || c == '\'');
         if key == "harness"
-            && toks.get(i + 1).map(String::as_str) == Some("=")
             && toks
                 .get(i + 2)
                 .map(|v| v.trim_matches(|c| c == '"' || c == '\''))
