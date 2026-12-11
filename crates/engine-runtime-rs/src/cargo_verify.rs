@@ -5221,24 +5221,17 @@ fn discover_baseline_targets_and_tests(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            let is_pruned_name = matches!(
-                name_str.as_ref(),
-                ".git" | "node_modules" | ".assertledger" | ".testforge"
-            );
-            let is_build_dir = !is_pruned_name && is_cargo_build_output_dir(&path);
-            if is_pruned_name || is_build_dir {
-                // A Rust crate can legitimately declare `mod node_modules;` or `mod target;`
-                // inside its source tree (or place a decoy `CACHEDIR.TAG` beside `mod.rs`).
-                // Mark the enclosing workspace member unscoped before pruning so Pass 1 never
-                // skips hidden baseline tests beneath a pruned directory.
-                let inside_src_or_tests = dir.strip_prefix(workspace).ok().is_some_and(|rel| {
-                    rel.components().any(|c| {
-                        matches!(c.as_os_str().to_string_lossy().as_ref(), "src" | "tests")
-                    })
-                });
-                let has_mod_rs = std::fs::symlink_metadata(path.join("mod.rs"))
-                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
-                if name_str.as_ref() == "node_modules" || inside_src_or_tests || has_mod_rs {
+            let is_dot_pruned =
+                matches!(name_str.as_ref(), ".git" | ".assertledger" | ".testforge");
+            let is_ident_pruned = name_str.as_ref() == "node_modules"
+                || (!is_dot_pruned && is_cargo_build_output_dir(&path));
+            if is_dot_pruned || is_ident_pruned {
+                // Any valid-identifier directory (`node_modules/` or a `target/` dir carrying
+                // Cargo build markers like `CACHEDIR.TAG`) beneath a workspace member can still
+                // hold Rust modules (e.g. `mod node_modules;` or `code/target/hidden.rs` under a
+                // custom `[lib] path`), so mark the enclosing member unscoped unconditionally
+                // before pruning.
+                if is_ident_pruned {
                     if let Some(members) = workspace_members {
                         let enclosing = members
                             .iter()

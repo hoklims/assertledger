@@ -2452,3 +2452,117 @@ async fn pruned_node_modules_rust_module_in_sibling_package_is_never_skipped() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn custom_root_target_module_with_cachedir_tag_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-custom-target-mod-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/hidden/code/target")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/literal\", \"crates/hidden\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/Cargo.toml"),
+        "[package]\nname = \"literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    // Custom `[lib] path = "code/lib.rs"` outside `src/`/`tests/`, with `code/target.rs` loading
+    // `code/target/hidden.rs` alongside a `CACHEDIR.TAG` marker (no `mod.rs`).
+    std::fs::write(
+        dir.join("crates/hidden/Cargo.toml"),
+        "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"code/lib.rs\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/hidden/code/lib.rs"), "mod target;\n").unwrap();
+    std::fs::write(dir.join("crates/hidden/code/target.rs"), "mod hidden;\n").unwrap();
+    std::fs::write(
+        dir.join("crates/hidden/code/target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/hidden/code/target/hidden.rs"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("custom root target module observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing baseline inside custom-root code/target/hidden.rs must never be skipped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

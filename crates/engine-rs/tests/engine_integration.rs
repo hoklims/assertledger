@@ -1416,6 +1416,52 @@ async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
             "editing case-renamed tracked file must change repositoryDigest"
         );
         let _ = std::fs::remove_dir_all(&case_repo);
+
+        // Conversely, with `core.ignorecase=false`, deleting tracked `Tracked.js` and creating
+        // an untracked ignored `tracked.js` must NOT restore `tracked.js` as tracked.
+        let cs_repo = temp_dir("case-sensitive-deleted-tracked");
+        std::fs::create_dir_all(&cs_repo).unwrap();
+        let run_cs_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cs_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_cs_git(&["init", "-q"]);
+        run_cs_git(&["config", "user.email", "test@example.com"]);
+        run_cs_git(&["config", "user.name", "Test"]);
+        run_cs_git(&["config", "core.ignorecase", "false"]);
+        std::fs::write(cs_repo.join(".gitignore"), "tracked.js\n").unwrap();
+        std::fs::write(cs_repo.join("Tracked.js"), "export const v = 1;\n").unwrap();
+        run_cs_git(&["add", ".gitignore", "Tracked.js"]);
+        run_cs_git(&["commit", "-q", "-m", "init"]);
+        std::fs::remove_file(cs_repo.join("Tracked.js")).unwrap();
+        std::fs::write(cs_repo.join("tracked.js"), "export const untracked = 2;\n").unwrap();
+
+        let cs_str = cs_repo.to_string_lossy().into_owned();
+        let cs_audit = audit_repository(
+            &cs_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("case-sensitive audit");
+        let cs_files: Vec<&str> = cs_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            !cs_files.contains(&"tracked.js"),
+            "with core.ignorecase=false, ignored untracked replacement must stay excluded: {cs_files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&cs_repo);
     }
 
     let _ = std::fs::remove_dir_all(&repo);

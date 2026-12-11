@@ -425,6 +425,88 @@ pub fn walk_repository_inventory(
     walk_files_gitignore_aware_with_tracked(root, excludes, collect_links, &tracked_paths)
 }
 
+/// Parses `.git/config` (pure safe Rust, zero subprocesses, regular non-symlink files only) to
+/// determine whether `[core] ignorecase` is explicitly enabled for this repository.
+fn git_config_core_ignorecase(root: &Path) -> bool {
+    const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
+    let config_path = root.join(".git").join("config");
+    let Ok(meta) = std::fs::symlink_metadata(&config_path) else {
+        return false;
+    };
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_GIT_CONFIG_BYTES
+    {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
+        return false;
+    };
+    let mut in_core = false;
+    let mut ignorecase: Option<bool> = None;
+    for raw_line in text.lines() {
+        let mut line = String::new();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in raw_line.chars() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+                line.push(ch);
+            } else if ch == '"' {
+                in_quotes = true;
+                line.push(ch);
+            } else if ch == '#' || ch == ';' {
+                break;
+            } else {
+                line.push(ch);
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            let header = rest[..end].trim();
+            in_core = header.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("ignorecase") {
+                let val = v.trim().trim_matches('"').trim();
+                if val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("yes")
+                    || val.eq_ignore_ascii_case("on")
+                    || val == "1"
+                {
+                    ignorecase = Some(true);
+                } else if val.eq_ignore_ascii_case("false")
+                    || val.eq_ignore_ascii_case("no")
+                    || val.eq_ignore_ascii_case("off")
+                    || val == "0"
+                    || val.is_empty()
+                {
+                    ignorecase = Some(false);
+                }
+            }
+        } else if trimmed.eq_ignore_ascii_case("ignorecase") {
+            // Bare boolean key without `=` means `true` in Git config syntax.
+            ignorecase = Some(true);
+        }
+    }
+    ignorecase.unwrap_or(false)
+}
+
 /// Reconciles a Git index path whose exact spelling is absent on disk (e.g. an ASCII case-only
 /// rename on a case-sensitive filesystem with `core.ignorecase=true` whose disk spelling matches
 /// `.gitignore`) against the actual on-disk case-variant entry, without ever traversing symlinks
@@ -719,6 +801,7 @@ fn walk_files_gitignore_aware_with_tracked(
     // patterns (per `docs/repository-audit.md`: ignore rules apply only to untracked files,
     // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
     {
+        let core_ignorecase = git_config_core_ignorecase(root);
         let mut seen_files: HashSet<String> = files.iter().cloned().collect();
         for raw_rel in tracked_paths {
             if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
@@ -732,6 +815,9 @@ fn walk_files_gitignore_aware_with_tracked(
                         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                     ) =>
                 {
+                    if !core_ignorecase {
+                        continue;
+                    }
                     let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
                         continue;
                     };
