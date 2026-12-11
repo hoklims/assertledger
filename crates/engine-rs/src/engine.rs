@@ -807,23 +807,24 @@ fn walk_files_gitignore_aware_with_tracked(
             if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
                 continue;
             }
-            let rel = match std::fs::symlink_metadata(root.join(raw_rel)) {
-                Ok(_) => raw_rel.clone(),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    if !core_ignorecase {
+            let rel = if core_ignorecase {
+                let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
+                    continue;
+                };
+                disk_rel
+            } else {
+                match std::fs::symlink_metadata(root.join(raw_rel)) {
+                    Ok(_) => raw_rel.clone(),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
                         continue;
                     }
-                    let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
-                        continue;
-                    };
-                    disk_rel
+                    Err(e) => return Err(format!("{raw_rel}: {e}")),
                 }
-                Err(e) => return Err(format!("{raw_rel}: {e}")),
             };
             if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
                 continue;

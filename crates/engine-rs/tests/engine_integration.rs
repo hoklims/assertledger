@@ -1464,5 +1464,80 @@ async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
         let _ = std::fs::remove_dir_all(&cs_repo);
     }
 
+    // Cross-platform (including case-insensitive Windows/macOS): with `core.ignorecase=true`,
+    // renaming an ignored tracked file by case only (`generated/File.js` -> `generated/file.js`)
+    // must report the actual on-disk spelling and update `repositoryDigest`.
+    {
+        let ic_repo = temp_dir("ignorecase-disk-spelling");
+        std::fs::create_dir_all(ic_repo.join("generated")).unwrap();
+        let run_ic_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ic_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_ic_git(&["init", "-q"]);
+        run_ic_git(&["config", "user.email", "test@example.com"]);
+        run_ic_git(&["config", "user.name", "Test"]);
+        run_ic_git(&["config", "core.ignorecase", "true"]);
+        std::fs::write(ic_repo.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(ic_repo.join("generated/File.js"), "export const v = 1;\n").unwrap();
+        run_ic_git(&["add", "-f", ".gitignore", "generated/File.js"]);
+        run_ic_git(&["commit", "-q", "-m", "init"]);
+
+        let ic_str = ic_repo.to_string_lossy().into_owned();
+        let before = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit before case rename");
+        // Two-step rename ensures Windows/macOS updates the on-disk directory entry casing.
+        std::fs::rename(
+            ic_repo.join("generated/File.js"),
+            ic_repo.join("generated/file_tmp.js"),
+        )
+        .unwrap();
+        std::fs::rename(
+            ic_repo.join("generated/file_tmp.js"),
+            ic_repo.join("generated/file.js"),
+        )
+        .unwrap();
+        let after = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit after case rename");
+        let after_files: Vec<&str> = after["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            after_files.contains(&"generated/file.js"),
+            "on-disk spelling must be reconciled when core.ignorecase=true: {after_files:?}"
+        );
+        assert!(
+            !after_files.contains(&"generated/File.js"),
+            "stale index spelling must not remain after case rename: {after_files:?}"
+        );
+        assert_ne!(
+            before["repositoryDigest"], after["repositoryDigest"],
+            "case-only rename on disk must update repositoryDigest"
+        );
+        let _ = std::fs::remove_dir_all(&ic_repo);
+    }
+
     let _ = std::fs::remove_dir_all(&repo);
 }

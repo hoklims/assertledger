@@ -1347,7 +1347,6 @@ fn scan_rust_source_for_test_coverage(source: &str) -> RustTestCoverageScan {
                         true
                     }
                     ["test"] if !has_glob_use => true,
-                    ["clippy", ..] | ["rustfmt", ..] => true,
                     ["core", "prelude", "v1", "test"] | ["std", "prelude", "v1", "test"] => true,
                     ["derive"]
                         if attr.get(p).map(String::as_str) == Some("(")
@@ -8550,5 +8549,14 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         assert!(source_may_generate_rust_tests("généré1!(base_smoke);\n"));
         assert!(source_may_generate_rust_tests("r#généré1!(base_smoke);\n"));
         assert!(source_may_generate_rust_tests("α!();\n"));
+        assert!(source_may_generate_rust_tests(
+            "#[clippy::generate]\nstruct S;\n"
+        ));
+        assert!(source_may_generate_rust_tests(
+            "#[rustfmt::generate]\nstruct S;\n"
+        ));
+        assert!(!source_may_generate_rust_tests(
+            "#[allow(clippy::too_many_arguments)]\nfn ok() {}\n"
+        ));
     }
 }
