@@ -17,7 +17,7 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "fs", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros"] }
 unicode-id-start = "1"
 unicode-normalization = "0.1"
 

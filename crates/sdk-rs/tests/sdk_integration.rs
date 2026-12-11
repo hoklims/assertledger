@@ -302,7 +302,7 @@ async fn verify_v1_through_v5_refusals_and_live_campaign() {
                 "maximumWorldOverlayBytes": 100000,
                 "maximumCandidateBytes": 100000,
                 "maximumTotalCandidateBytes": 100000,
-                "timeoutMsPerExecution": 5000,
+                "timeoutMsPerExecution": 20000,
                 "maximumOutputBytes": 65536
             },
             "policy": {

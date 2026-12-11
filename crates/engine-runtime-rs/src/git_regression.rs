@@ -53,6 +53,339 @@ const PACKAGE_IDENTITY_FILES: &[&str] = &[
     "bun.lockb",
 ];
 
+const CARGO_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "Path",
+    "PATHEXT",
+    "SystemRoot",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+];
+
+const CARGO_METADATA_TIMEOUT_MS: u64 = 15_000;
+const CARGO_METADATA_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_safe_cargo_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.starts_with('-')
+        && !name.contains('\0')
+        && !name.chars().any(char::is_whitespace)
+}
+
+fn cargo_extra_args_forbid_package_inference(extra_args: Option<&[String]>) -> bool {
+    let Some(args) = extra_args else {
+        return false;
+    };
+    args.iter().any(|raw| {
+        let arg = raw.trim();
+        matches!(
+            arg,
+            "-p" | "--package"
+                | "--workspace"
+                | "--all"
+                | "--exclude"
+                | "--manifest-path"
+                | "-F"
+                | "--features"
+                | "--all-features"
+                | "--no-default-features"
+                | "--config"
+                | "-Z"
+                | "--lib"
+                | "--bins"
+                | "--bin"
+                | "--examples"
+                | "--example"
+                | "--tests"
+                | "--test"
+                | "--benches"
+                | "--bench"
+                | "--all-targets"
+                | "--doc"
+                | "--no-run"
+        ) || arg.starts_with("-p")
+            || arg.starts_with("--package=")
+            || arg.starts_with("--exclude=")
+            || arg.starts_with("--manifest-path=")
+            || arg.starts_with("-F")
+            || arg.starts_with("--features=")
+            || arg.starts_with("--config=")
+            || arg.starts_with("-Z")
+            || arg.starts_with("--bin=")
+            || arg.starts_with("--example=")
+            || arg.starts_with("--test=")
+            || arg.starts_with("--bench=")
+    })
+}
+
+fn nearest_manifest_in_revision(
+    entries: &IndexMap<String, GitTreeEntry>,
+    rel_path: &str,
+) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    let mut dir = norm.rsplit_once('/').map(|(parent, _)| parent);
+    loop {
+        let candidate = match dir {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}/Cargo.toml"),
+            _ => "Cargo.toml".to_string(),
+        };
+        if entries.contains_key(&candidate) {
+            return Some(candidate);
+        }
+        match dir {
+            Some(prefix) if !prefix.is_empty() => {
+                dir = prefix.rsplit_once('/').map(|(parent, _)| parent);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_simple_toml_string(rhs: &str) -> Option<String> {
+    let trimmed = rhs.trim();
+    if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let val = &rest[..end];
+        let trailing = rest[end + 1..].trim();
+        if val.contains('\\') || (!trailing.is_empty() && !trailing.starts_with('#')) {
+            return None;
+        }
+        return Some(val.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        let val = &rest[..end];
+        let trailing = rest[end + 1..].trim();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        return Some(val.to_string());
+    }
+    None
+}
+
+fn extract_cargo_toml_package_name(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.contains("\"\"\"") || text.contains("'''") {
+        return None;
+    }
+    let mut section: Option<String> = None;
+    let mut found: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("[[") {
+            section = Some(String::new());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let end = rest.find(']')?;
+            let header = rest[..end].trim();
+            let trailing = rest[end + 1..].trim();
+            if !trailing.is_empty() && !trailing.starts_with('#') {
+                return None;
+            }
+            let normalized = header
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| header.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(header)
+                .to_string();
+            section = Some(normalized);
+            continue;
+        }
+
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let is_package_name = match section.as_deref() {
+            Some("package") => key == "name" || key == "\"name\"" || key == "'name'",
+            None => {
+                let mut parts = key
+                    .split('.')
+                    .map(|s| s.trim().trim_matches('"').trim_matches('\''));
+                matches!(
+                    (parts.next(), parts.next(), parts.next()),
+                    (Some("package"), Some("name"), None)
+                )
+            }
+            _ => false,
+        };
+        if is_package_name {
+            let name = parse_simple_toml_string(rhs)?;
+            if !is_safe_cargo_package_name(&name) || found.is_some() {
+                return None;
+            }
+            found = Some(name);
+        }
+    }
+
+    found
+}
+
+fn revision_manifest_matches_package(
+    reference: &ResolvedRevision,
+    revision: &ResolvedRevision,
+    rel_manifest: &str,
+    expected_package: &str,
+) -> bool {
+    let Some(ref_entry) = reference.entries.get(rel_manifest) else {
+        return false;
+    };
+    let Some(rev_entry) = revision.entries.get(rel_manifest) else {
+        return false;
+    };
+    if rev_entry.oid == ref_entry.oid {
+        return true;
+    }
+    rev_entry
+        .bytes
+        .as_deref()
+        .and_then(extract_cargo_toml_package_name)
+        .is_some_and(|name| name == expected_package)
+}
+
+async fn infer_cargo_workspace_package(
+    snapshot: &Path,
+    reference: &ResolvedRevision,
+    target: &ResolvedRevision,
+    neutral: &ResolvedRevision,
+    selected_paths: &[String],
+) -> Option<String> {
+    if selected_paths.is_empty() {
+        return None;
+    }
+    if !reference.entries.contains_key("Cargo.toml")
+        || !target.entries.contains_key("Cargo.toml")
+        || !neutral.entries.contains_key("Cargo.toml")
+    {
+        return None;
+    }
+    let cargo_toml_count = reference
+        .entries
+        .keys()
+        .filter(|k| *k == "Cargo.toml" || k.ends_with("/Cargo.toml"))
+        .take(2)
+        .count();
+    if cargo_toml_count < 2 {
+        return None;
+    }
+
+    // All selected test paths must share the exact same nearest `Cargo.toml` in `reference`.
+    let mut shared_manifest: Option<String> = None;
+    for path in selected_paths {
+        let nearest = nearest_manifest_in_revision(&reference.entries, path)?;
+        match &shared_manifest {
+            None => shared_manifest = Some(nearest),
+            Some(prev) if prev == &nearest => {}
+            Some(_) => return None,
+        }
+    }
+    let shared_manifest = shared_manifest?;
+
+    let mut env = IndexMap::new();
+    for key in CARGO_ENV_ALLOWLIST {
+        if let Ok(val) = std::env::var(key) {
+            env.insert((*key).to_string(), val);
+        }
+    }
+    let res = crate::process::run_process(crate::process::ProcessInput {
+        executable: "cargo".to_string(),
+        args: vec![
+            "metadata".to_string(),
+            "--no-deps".to_string(),
+            "--format-version".to_string(),
+            "1".to_string(),
+            "--offline".to_string(),
+        ],
+        cwd: snapshot.to_string_lossy().into_owned(),
+        environment: env,
+        timeout_ms: CARGO_METADATA_TIMEOUT_MS,
+        maximum_output_bytes: CARGO_METADATA_MAX_OUTPUT_BYTES,
+    })
+    .await
+    .ok()?;
+    if res.outcome != crate::process::ProcessOutcome::Pass
+        || res.exit_code != Some(0)
+        || res.stdout.truncated
+    {
+        return None;
+    }
+
+    let meta: Value = serde_json::from_str(&res.stdout.text).ok()?;
+    let member_ids: HashSet<&str> = meta
+        .get("workspace_members")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    if member_ids.len() < 2 {
+        return None;
+    }
+
+    let snapshot_canon = std::fs::canonicalize(snapshot).ok()?;
+    let packages = meta.get("packages").and_then(Value::as_array)?;
+    let mut member_by_manifest: HashMap<String, String> = HashMap::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    for pkg in packages {
+        let Some(id) = pkg.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !member_ids.contains(id) {
+            continue;
+        }
+        let name = pkg.get("name").and_then(Value::as_str)?;
+        let manifest_path = pkg.get("manifest_path").and_then(Value::as_str)?;
+        if !is_safe_cargo_package_name(name) || !seen_names.insert(name.to_string()) {
+            return None;
+        }
+        let manifest_canon = std::fs::canonicalize(Path::new(manifest_path)).ok()?;
+        if manifest_canon.file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
+            return None;
+        }
+        let rel = manifest_canon.strip_prefix(&snapshot_canon).ok()?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        member_by_manifest.insert(rel_str, name.to_string());
+    }
+
+    let inferred_pkg = member_by_manifest.get(&shared_manifest)?.clone();
+    if !revision_manifest_matches_package(reference, target, &shared_manifest, &inferred_pkg)
+        || !revision_manifest_matches_package(reference, neutral, &shared_manifest, &inferred_pkg)
+    {
+        return None;
+    }
+    for path in selected_paths {
+        if target.entries.contains_key(path)
+            && nearest_manifest_in_revision(&target.entries, path).as_deref()
+                != Some(shared_manifest.as_str())
+        {
+            return None;
+        }
+        if neutral.entries.contains_key(path)
+            && nearest_manifest_in_revision(&neutral.entries, path).as_deref()
+                != Some(shared_manifest.as_str())
+        {
+            return None;
+        }
+    }
+
+    Some(inferred_pkg)
+}
+
 /// Result of checking whether a Git repository's working tree has uncommitted tracked or staged
 /// changes relative to `HEAD`. Fails closed as `Indeterminate` if `git` cannot verify cleanliness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2282,7 +2615,7 @@ async fn qualify(
         } else if is_container || is_vitest {
             30_000
         } else {
-            5_000
+            15_000
         };
         let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
         let mut known_bug_files = changed_files(reference, target, &omitted)?;
@@ -2328,6 +2661,24 @@ async fn qualify(
                     vec![json!({ "path": test, "content": candidate_content })],
                 )
             };
+        let inferred_cargo_package: Option<String> = if is_cargo_test
+            && configured_cargo_package.is_none()
+            && configured_cargo_test_target.is_none()
+            && !cargo_extra_args_forbid_package_inference(configured_cargo_extra_args.as_deref())
+        {
+            let mut selected_paths: Vec<String> =
+                Vec::with_capacity(1 + effective_candidate_roots.len() + base_tests.len());
+            selected_paths.push(test.clone());
+            selected_paths.extend(effective_candidate_roots.iter().cloned());
+            selected_paths.extend(base_tests.iter().cloned());
+            infer_cargo_workspace_package(&snapshot, reference, target, neutral, &selected_paths)
+                .await
+        } else {
+            None
+        };
+        let effective_cargo_package = configured_cargo_package
+            .clone()
+            .or_else(|| inferred_cargo_package.clone());
         let limits = ContainerLimits::default();
         let request = json!({
             "schemaVersion": if is_cargo_test || is_vitest { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
@@ -2340,7 +2691,7 @@ async fn qualify(
                 adapter.insert("kind".to_string(), json!("cargo-test"));
                 adapter.insert("executable".to_string(), json!("cargo"));
                 adapter.insert("baseTests".to_string(), json!(cargo_base_test_names));
-                if let Some(pkg) = configured_cargo_package {
+                if let Some(pkg) = effective_cargo_package {
                     adapter.insert("package".to_string(), json!(pkg));
                 }
                 if let Some(target) = configured_cargo_test_target {
@@ -2543,6 +2894,11 @@ async fn qualify(
             } else {
                 "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies.".to_string()
             }));
+            if let Some(ref inferred_pkg) = inferred_cargo_package {
+                lims.push(Value::String(format!(
+                    "Cargo workspace package '{inferred_pkg}' was inferred from the selected test paths and sealed in adapter.package."
+                )));
+            }
             lims.push(Value::String(if neutral.tree == reference.tree {
                 "The neutral control repeats the fixed tree and provides no independent robustness evidence.".to_string()
             } else {
@@ -2809,5 +3165,118 @@ mod second {
             "pre-existing helper-only #[cfg(test)] mod support must remain verbatim for controls: {host}"
         );
         assert!(host.contains("#[path = \"__assertledger_inline_cand.rs\"]\nmod tests;"));
+    }
+
+    #[test]
+    fn cargo_extra_args_forbid_package_inference_detects_scoping_flags() {
+        assert!(!cargo_extra_args_forbid_package_inference(None));
+        assert!(!cargo_extra_args_forbid_package_inference(Some(&[
+            "--locked".to_string(),
+            "--offline".to_string(),
+            "--jobs".to_string(),
+            "2".to_string(),
+        ])));
+        for flag in [
+            "-p",
+            "-pfoo",
+            "--package",
+            "--package=foo",
+            "--workspace",
+            "--all",
+            "--exclude",
+            "--exclude=foo",
+            "--manifest-path",
+            "--manifest-path=a/Cargo.toml",
+            "-F",
+            "-Ffeat",
+            "--features",
+            "--features=feat",
+            "--all-features",
+            "--no-default-features",
+            "--config",
+            "--config=build.jobs=1",
+            "-Z",
+            "-Zunstable-options",
+            "--lib",
+            "--test",
+            "--test=smoke",
+            "--all-targets",
+            "--doc",
+        ] {
+            assert!(
+                cargo_extra_args_forbid_package_inference(Some(&[flag.to_string()])),
+                "expected {flag} to disable automatic package inference"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_cargo_toml_package_name_handles_standard_and_dotted_forms() {
+        assert_eq!(
+            extract_cargo_toml_package_name(
+                b"[package]\nname = \"engine-rs\" # inline comment\nversion = \"1.0.0\"\n"
+            )
+            .as_deref(),
+            Some("engine-rs")
+        );
+        assert_eq!(
+            extract_cargo_toml_package_name(
+                b"[workspace.package]\nversion = \"1.0.0\"\n\n[ package ]\nname = 'pkg_a'\n"
+            )
+            .as_deref(),
+            Some("pkg_a")
+        );
+        assert_eq!(
+            extract_cargo_toml_package_name(b"package.name = \"dotted-pkg\"\n").as_deref(),
+            Some("dotted-pkg")
+        );
+        assert_eq!(
+            extract_cargo_toml_package_name(b"[package]\nname = \"escaped\\nname\"\n"),
+            None
+        );
+        assert_eq!(
+            extract_cargo_toml_package_name(b"[package]\nname = \"-bad\"\n"),
+            None
+        );
+        assert_eq!(
+            extract_cargo_toml_package_name(
+                b"[package]\nname = \"ok\"\ndescription = \"\"\"\nmulti\n\"\"\"\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn nearest_manifest_in_revision_resolves_nested_and_root_manifests() {
+        let mut entries = IndexMap::new();
+        for p in [
+            "Cargo.toml",
+            "crates/a/Cargo.toml",
+            "crates/a/examples/isolated/Cargo.toml",
+        ] {
+            entries.insert(
+                p.to_string(),
+                GitTreeEntry {
+                    path: p.to_string(),
+                    mode: "100644".to_string(),
+                    entry_type: "blob".to_string(),
+                    oid: "0".repeat(40),
+                    bytes: None,
+                },
+            );
+        }
+        assert_eq!(
+            nearest_manifest_in_revision(&entries, "crates/a/tests/reg.rs").as_deref(),
+            Some("crates/a/Cargo.toml")
+        );
+        assert_eq!(
+            nearest_manifest_in_revision(&entries, "crates/a/examples/isolated/tests/t.rs")
+                .as_deref(),
+            Some("crates/a/examples/isolated/Cargo.toml")
+        );
+        assert_eq!(
+            nearest_manifest_in_revision(&entries, "tests/root_test.rs").as_deref(),
+            Some("Cargo.toml")
+        );
     }
 }

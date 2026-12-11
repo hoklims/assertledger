@@ -18,6 +18,7 @@ use crate::js_tokens::{SyntaxKind, scan_javascript_tokens};
 use crate::test_closure::{
     TestClosureInput, UnboundedClosureEdge, compute_test_closure, init_javascript_module_specifiers,
 };
+use ignore::WalkBuilder;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -26,8 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const DEFAULT_EXCLUDES: &[&str] = &[".git", ".testforge", "node_modules"];
 const INIT_CONFIG_FILE: &str = "assertledger.config.json";
@@ -126,6 +127,832 @@ pub fn walk_files(
         &mut spellings,
         &mut total_bytes,
     )?;
+
+    files.sort_by(|a, b| compare_portable_paths(a, b));
+    directories.sort_by(|a, b| compare_portable_paths(a, b));
+    links.sort_by(|a, b| compare_portable_paths(a, b));
+    Ok(RepositoryInventory {
+        files,
+        directories,
+        links,
+        total_bytes,
+    })
+}
+
+fn portable_rel_from_root(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if !s.is_empty() && s != "." {
+            parts.push(s.into_owned());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirIgnoreFilesStatus {
+    Ok,
+    Symlink,
+    NonRegular,
+}
+
+fn inspect_dir_ignore_files(dir: &Path) -> DirIgnoreFilesStatus {
+    let mut saw_non_regular = false;
+    for ignore_name in [".gitignore", ".assertledgerignore"] {
+        let candidate = dir.join(ignore_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                return DirIgnoreFilesStatus::Symlink;
+            }
+            if !meta.file_type().is_file() {
+                saw_non_regular = true;
+            }
+        }
+    }
+    if saw_non_regular {
+        DirIgnoreFilesStatus::NonRegular
+    } else {
+        DirIgnoreFilesStatus::Ok
+    }
+}
+
+fn git_info_exclude_is_safe_real_tree(root: &Path) -> bool {
+    let git_dir = root.join(".git");
+    let Ok(git_meta) = std::fs::symlink_metadata(&git_dir) else {
+        return false;
+    };
+    if crate::scan::is_symlink_or_reparse_dir(&git_meta) || !git_meta.file_type().is_dir() {
+        return false;
+    }
+    let info_dir = git_dir.join("info");
+    if let Ok(info_meta) = std::fs::symlink_metadata(&info_dir) {
+        if crate::scan::is_symlink_or_reparse_dir(&info_meta) || !info_meta.file_type().is_dir() {
+            return false;
+        }
+        let exclude_file = info_dir.join("exclude");
+        if let Ok(exc_meta) = std::fs::symlink_metadata(&exclude_file)
+            && (crate::scan::is_symlink_or_reparse_dir(&exc_meta)
+                || !exc_meta.file_type().is_file())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn path_matches_excludes(relative: &str, excludes: &HashSet<String>) -> bool {
+    let mut prefix = String::new();
+    for segment in relative.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if let Ok(seg_key) = portable_path_key(segment)
+            && excludes.contains(&seg_key)
+        {
+            return true;
+        }
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(segment);
+        if prefix.contains('/')
+            && let Ok(prefix_key) = portable_path_key(&prefix)
+            && excludes.contains(&prefix_key)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads Git-tracked paths directly from `.git/index` (Git index format v2/v3/v4, `DIRC` binary
+/// header) in pure safe Rust with zero subprocess execution so `engine-rs` stays strictly
+/// static/pure per `AGENTS.md` and tracked files matching `.gitignore` / `.git/info/exclude`
+/// remain included in the repository inventory (per `docs/repository-audit.md`).
+fn read_git_index_tracked_files(root: &Path) -> Option<Vec<String>> {
+    const MAX_GIT_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+    let index_path = root.join(".git").join("index");
+    let meta = std::fs::symlink_metadata(&index_path).ok()?;
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_GIT_INDEX_BYTES
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&index_path).ok()?;
+    parse_git_index_bytes(&bytes)
+}
+
+fn parse_git_index_bytes(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if !matches!(version, 2..=4) {
+        return None;
+    }
+    let entry_count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    // Support standard 20-byte SHA-1 object IDs and 32-byte SHA-256 object IDs.
+    // Even when `entry_count == 0`, we MUST still validate trailing extensions and checksum
+    // so split indexes (`link` extension) fail closed instead of looking empty.
+    for oid_len in [20usize, 32usize] {
+        if let Some(paths) = parse_git_index_entries(bytes, version, entry_count, oid_len) {
+            return Some(paths);
+        }
+    }
+    None
+}
+
+fn parse_git_index_entries(
+    bytes: &[u8],
+    version: u32,
+    entry_count: usize,
+    oid_len: usize,
+) -> Option<Vec<String>> {
+    let checksum_start = bytes.len().checked_sub(oid_len)?;
+    if checksum_start < 12 {
+        return None;
+    }
+    // Fixed prefix per entry: 40 bytes stat fields + `oid_len` bytes OID + 2 bytes flags.
+    let fixed_len = 40usize.checked_add(oid_len)?.checked_add(2)?;
+    let mut pos = 12usize;
+    let mut tracked = Vec::with_capacity(entry_count.min(4096));
+    let mut prev_path: Vec<u8> = Vec::new();
+
+    for _ in 0..entry_count {
+        let entry_start = pos;
+        let flags_offset = entry_start.checked_add(40 + oid_len)?;
+        if flags_offset.checked_add(2)? > checksum_start {
+            return None;
+        }
+        let flags = u16::from_be_bytes([bytes[flags_offset], bytes[flags_offset + 1]]);
+        pos = entry_start.checked_add(fixed_len)?;
+        if version >= 3 && (flags & 0x4000) != 0 {
+            if pos.checked_add(2)? > checksum_start {
+                return None;
+            }
+            pos += 2;
+        }
+
+        let name_len_hint = (flags & 0x0fff) as usize;
+        let path_bytes: Vec<u8> = if version == 4 {
+            let mut b = *bytes.get(pos)?;
+            pos += 1;
+            let mut strip_len = (b & 0x7f) as usize;
+            while (b & 0x80) != 0 {
+                b = *bytes.get(pos)?;
+                pos += 1;
+                strip_len = strip_len
+                    .checked_add(1)?
+                    .checked_shl(7)?
+                    .checked_add((b & 0x7f) as usize)?;
+            }
+            let nul_rel = bytes
+                .get(pos..checksum_start)?
+                .iter()
+                .position(|&c| c == 0)?;
+            let suffix = &bytes[pos..pos + nul_rel];
+            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+            let prefix_len = prev_path.len().checked_sub(strip_len)?;
+            // Reconstruct the full v4 pathname as raw bytes BEFORE UTF-8 decoding because Git's
+            // byte-level prefix compression can split a multi-byte UTF-8 character across entries
+            // (e.g. `src/é.js` followed by `src/ê.js`).
+            let mut full = Vec::with_capacity(prefix_len.checked_add(suffix.len())?);
+            full.extend_from_slice(&prev_path[..prefix_len]);
+            full.extend_from_slice(suffix);
+            if name_len_hint < 0x0fff && full.len() != name_len_hint {
+                return None;
+            }
+            prev_path = full.clone();
+            full
+        } else {
+            let nul_rel = bytes
+                .get(pos..checksum_start)?
+                .iter()
+                .position(|&c| c == 0)?;
+            if name_len_hint < 0x0fff && nul_rel != name_len_hint {
+                return None;
+            }
+            let raw = bytes[pos..pos + nul_rel].to_vec();
+            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+            let entry_len = pos - entry_start;
+            let rem = entry_len % 8;
+            if rem != 0 {
+                pos = pos.checked_add(8 - rem)?;
+            }
+            if pos > checksum_start {
+                return None;
+            }
+            raw
+        };
+
+        // Split-index replacement entries carry an empty path, and non-UTF-8 index paths
+        // cannot be losslessly reconstructed as Rust strings; fail closed to disk fallback.
+        if path_bytes.is_empty() {
+            return None;
+        }
+        let path = std::str::from_utf8(&path_bytes).ok()?.to_string();
+        // Git index paths always use `/` as the directory separator; preserve literal backslashes
+        // in Unix filenames instead of rewriting them to `/`.
+        let rel = path;
+        if rel.starts_with('/')
+            || (cfg!(windows) && rel.contains('\\'))
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return None;
+        }
+        tracked.push(rel);
+    }
+
+    // Walk trailing Git index extensions up to the checksum boundary and fail closed on
+    // split-index (`link`) or sparse-directory (`sdir`) extensions whose full tracked file set
+    // is not self-contained in `.git/index`.
+    while pos < checksum_start {
+        if pos.checked_add(8)? > checksum_start {
+            return None;
+        }
+        let sig = &bytes[pos..pos + 4];
+        if !sig.iter().all(|b| b.is_ascii_alphabetic()) {
+            return None;
+        }
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_size = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_size)?;
+        if pos > checksum_start {
+            return None;
+        }
+    }
+    if pos != checksum_start {
+        return None;
+    }
+    Some(tracked)
+}
+
+/// Walks a repository respecting root + nested `.gitignore`, `.git/info/exclude`, and
+/// `.assertledgerignore` ONLY when `use_git_ignores` is enabled AND `root` is a verified Git
+/// repository with a safe non-symlink `.git` tree and readable `.git/index`.
+///
+/// Outside a verified Git worktree or when `use_git_ignores` is `false` (e.g. `audit --no-git`),
+/// strictly preserves the complete disk inventory (`walk_files`) so `.gitignore` rules can never
+/// hide disk content from an explicit disk audit (per `docs/repository-audit.md` and `SECURITY.md`).
+pub fn walk_repository_inventory(
+    root: &Path,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    use_git_ignores: bool,
+) -> Result<RepositoryInventory, String> {
+    if !use_git_ignores || !git_info_exclude_is_safe_real_tree(root) {
+        return walk_files(root, excludes, collect_links, None);
+    }
+    let Some(tracked_paths) = read_git_index_tracked_files(root) else {
+        return walk_files(root, excludes, collect_links, None);
+    };
+    walk_files_gitignore_aware_with_tracked(root, excludes, collect_links, &tracked_paths)
+}
+
+/// Parses `.git/config` (pure safe Rust, zero subprocesses, regular non-symlink files only) to
+/// determine whether `[core] ignorecase` is explicitly enabled for this repository.
+fn git_config_core_ignorecase(root: &Path) -> bool {
+    const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
+    let config_path = root.join(".git").join("config");
+    let Ok(meta) = std::fs::symlink_metadata(&config_path) else {
+        return false;
+    };
+    if crate::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_GIT_CONFIG_BYTES
+    {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&config_path) else {
+        return false;
+    };
+    let mut in_core = false;
+    let mut ignorecase: Option<bool> = None;
+    for raw_line in text.lines() {
+        let mut line = String::new();
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in raw_line.chars() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = false;
+                }
+                line.push(ch);
+            } else if ch == '"' {
+                in_quotes = true;
+                line.push(ch);
+            } else if ch == '#' || ch == ';' {
+                break;
+            } else {
+                line.push(ch);
+            }
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            let header = rest[..end].trim();
+            in_core = header.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("ignorecase") {
+                let val = v.trim().trim_matches('"').trim();
+                if val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("yes")
+                    || val.eq_ignore_ascii_case("on")
+                    || val == "1"
+                {
+                    ignorecase = Some(true);
+                } else if val.eq_ignore_ascii_case("false")
+                    || val.eq_ignore_ascii_case("no")
+                    || val.eq_ignore_ascii_case("off")
+                    || val == "0"
+                    || val.is_empty()
+                {
+                    ignorecase = Some(false);
+                }
+            }
+        } else if trimmed.eq_ignore_ascii_case("ignorecase") {
+            // Bare boolean key without `=` means `true` in Git config syntax.
+            ignorecase = Some(true);
+        }
+    }
+    ignorecase.unwrap_or(false)
+}
+
+/// Reconciles a Git index path whose exact spelling is absent on disk (e.g. an ASCII case-only
+/// rename on a case-sensitive filesystem with `core.ignorecase=true` whose disk spelling matches
+/// `.gitignore`) against the actual on-disk case-variant entry, without ever traversing symlinks
+/// and failing closed with `PORTABLE_PATH_COLLISION` if multiple case-variants coexist.
+fn resolve_case_insensitive_disk_path(root: &Path, rel: &str) -> Result<Option<String>, String> {
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = root.to_path_buf();
+    let mut resolved_parts: Vec<String> = Vec::with_capacity(parts.len());
+    for (idx, seg) in parts.iter().enumerate() {
+        let seg_key = portable_path_key(seg)?;
+        let entries = match std::fs::read_dir(&cur) {
+            Ok(rd) => rd,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(format!("{rel}: {e}")),
+        };
+        let mut matched: Vec<String> = Vec::new();
+        let mut portable_matches = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(entry_key) = portable_path_key(&name)
+                && entry_key == seg_key
+            {
+                portable_matches += 1;
+            }
+            if name.eq_ignore_ascii_case(seg) {
+                matched.push(name);
+            }
+        }
+        if matched.is_empty() {
+            return Ok(None);
+        }
+        if matched.len() > 1 || portable_matches > 1 {
+            return Err("PORTABLE_PATH_COLLISION".to_string());
+        }
+        let disk_name = matched.remove(0);
+        cur.push(&disk_name);
+        resolved_parts.push(disk_name);
+        if idx + 1 < parts.len() {
+            let meta = match std::fs::symlink_metadata(&cur) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("{rel}: {e}")),
+            };
+            if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                // Never traverse into a symlink; return the path with the symlink ancestor so the
+                // caller's ancestor check enforces `UNSUPPORTED_REPOSITORY_SYMLINK` / `links`.
+                for rest in &parts[idx + 1..] {
+                    resolved_parts.push((*rest).to_string());
+                }
+                return Ok(Some(resolved_parts.join("/")));
+            }
+            if !meta.file_type().is_dir() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(resolved_parts.join("/")))
+}
+
+/// Walks a verified Git repository respecting root + nested `.gitignore`, `.git/info/exclude`,
+/// and `.assertledgerignore` deterministically across machines (`git_global(false)`,
+/// `parents(false)`, `require_git(true)`), while retaining all Git-tracked files from
+/// `tracked_paths` and strictly preserving fail-closed `UNSUPPORTED_REPOSITORY_SYMLINK` and
+/// `PORTABLE_PATH_COLLISION` guarantees.
+fn walk_files_gitignore_aware_with_tracked(
+    root: &Path,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    tracked_paths: &[String],
+) -> Result<RepositoryInventory, String> {
+    // Reject symlinked or non-regular (e.g. FIFO/socket/dir) root ignore files before
+    // `ignore::WalkBuilder` can open them (opening a Unix FIFO would block indefinitely).
+    match inspect_dir_ignore_files(root) {
+        DirIgnoreFilesStatus::Ok => {}
+        DirIgnoreFilesStatus::Symlink => {
+            if !collect_links {
+                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+            }
+            return walk_files(root, excludes, collect_links, None);
+        }
+        DirIgnoreFilesStatus::NonRegular => {
+            return walk_files(root, excludes, collect_links, None);
+        }
+    }
+
+    let mut files = Vec::new();
+    let mut directories = Vec::new();
+    let mut links = Vec::new();
+    let mut spellings: HashMap<String, String> = HashMap::new();
+    let mut total_bytes = 0u64;
+
+    let core_ignorecase = git_config_core_ignorecase(root);
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .hidden(false)
+        .ignore(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(false)
+        .parents(false)
+        .require_git(true)
+        .ignore_case_insensitive(core_ignorecase)
+        .follow_links(false)
+        .same_file_system(false)
+        .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
+    builder.add_custom_ignore_filename(".assertledgerignore");
+
+    let excludes_owned = excludes.clone();
+    let root_owned = root.to_path_buf();
+    let fatal_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fallback_to_disk: Arc<std::sync::atomic::AtomicBool> =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let collected_links: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fatal_cb = Arc::clone(&fatal_err);
+    let fallback_cb = Arc::clone(&fallback_to_disk);
+    let links_cb = Arc::clone(&collected_links);
+
+    let walker = builder.filter_entry(move |entry| {
+        if entry.depth() == 0 {
+            return true;
+        }
+        if fatal_cb.lock().ok().is_some_and(|g| g.is_some())
+            || fallback_cb.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let path = entry.path();
+        let Some(relative) = portable_rel_from_root(&root_owned, path) else {
+            return false;
+        };
+        let name = entry.file_name().to_string_lossy();
+        if let Ok(entry_key) = portable_path_key(&name)
+            && excludes_owned.contains(&entry_key)
+        {
+            return false;
+        }
+        if relative.contains('/')
+            && let Ok(rel_key) = portable_path_key(&relative)
+            && excludes_owned.contains(&rel_key)
+        {
+            return false;
+        }
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && crate::scan::is_standard_noisy_dir_name(&name) =>
+            {
+                return false;
+            }
+            Err(e) => {
+                if let Ok(mut guard) = fatal_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(format!("{relative}: {e}"));
+                }
+                return false;
+            }
+        };
+        if crate::scan::is_symlink_or_reparse_dir(&meta) {
+            if !collect_links {
+                if let Ok(mut guard) = fatal_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                }
+            } else if let Ok(mut guard) = links_cb.lock() {
+                guard.push(relative);
+            }
+            return false;
+        }
+        if meta.file_type().is_dir() {
+            match inspect_dir_ignore_files(path) {
+                DirIgnoreFilesStatus::Ok => {}
+                DirIgnoreFilesStatus::Symlink => {
+                    if !collect_links {
+                        if let Ok(mut guard) = fatal_cb.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                        }
+                    } else {
+                        fallback_cb.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return false;
+                }
+                DirIgnoreFilesStatus::NonRegular => {
+                    fallback_cb.store(true, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    for result in walker.build() {
+        if let Some(err) = fatal_err.lock().ok().and_then(|mut g| g.take()) {
+            return Err(err);
+        }
+        if fallback_to_disk.load(std::sync::atomic::Ordering::Acquire) {
+            return walk_files(root, excludes, collect_links, None);
+        }
+        match result {
+            Ok(entry) => {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(relative) = portable_rel_from_root(root, path) else {
+                    continue;
+                };
+                let key = portable_path_key(&relative)?;
+                if let Some(existing) = spellings.get(&key)
+                    && existing != &relative
+                {
+                    return Err("PORTABLE_PATH_COLLISION".to_string());
+                }
+                spellings.insert(key, relative.clone());
+
+                let meta = match std::fs::symlink_metadata(path) {
+                    Ok(m) => m,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(crate::scan::is_standard_noisy_dir_name) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(format!("{relative}: {e}")),
+                };
+                if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                    if !collect_links {
+                        return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                    }
+                    links.push(relative);
+                    continue;
+                }
+                let ft = meta.file_type();
+                if ft.is_dir() {
+                    directories.push(relative);
+                } else if ft.is_file() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    files.push(relative);
+                }
+            }
+            Err(err) => {
+                if let Some(io_err) = err.io_error() {
+                    let is_noisy_perm = io_err.kind() == std::io::ErrorKind::PermissionDenied
+                        && err.to_string().split(['/', '\\']).any(|seg| {
+                            crate::scan::is_standard_noisy_dir_name(seg.trim_end_matches(':'))
+                        });
+                    if !is_noisy_perm {
+                        return Err(err.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(err) = fatal_err.lock().ok().and_then(|mut g| g.take()) {
+        return Err(err);
+    }
+    if fallback_to_disk.load(std::sync::atomic::Ordering::Acquire) {
+        return walk_files(root, excludes, collect_links, None);
+    }
+    if collect_links && let Ok(mut guard) = collected_links.lock() {
+        for link in guard.drain(..) {
+            let key = portable_path_key(&link)?;
+            if let Some(existing) = spellings.get(&key)
+                && existing != &link
+            {
+                return Err("PORTABLE_PATH_COLLISION".to_string());
+            }
+            spellings.insert(key, link.clone());
+            links.push(link);
+        }
+    }
+
+    // Preserve Git-tracked files even when they match `.gitignore` / `.git/info/exclude`
+    // patterns (per `docs/repository-audit.md`: ignore rules apply only to untracked files,
+    // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
+    {
+        let mut seen_files: HashSet<String> = files.iter().cloned().collect();
+        for raw_rel in tracked_paths {
+            if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
+                continue;
+            }
+            let rel = if core_ignorecase {
+                let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
+                    continue;
+                };
+                disk_rel
+            } else {
+                match std::fs::symlink_metadata(root.join(raw_rel)) {
+                    Ok(_) => raw_rel.clone(),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(format!("{raw_rel}: {e}")),
+                }
+            };
+            if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
+                continue;
+            }
+            // Check every ancestor directory component for symlinks / NTFS junctions and
+            // register its portable path spelling so case-colliding directories (e.g.
+            // `generated/A/one.js` and `generated/a/two.js` under ignored `generated/`) still
+            // fail closed with `PORTABLE_PATH_COLLISION`.
+            let mut ancestor_missing = false;
+            let mut ancestor_symlink = false;
+            let mut prefix = String::new();
+            let parts: Vec<&str> = rel.split('/').collect();
+            for dir_part in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(dir_part);
+                let ancestor_full = root.join(&prefix);
+                match std::fs::symlink_metadata(&ancestor_full) {
+                    Ok(m) => {
+                        if crate::scan::is_symlink_or_reparse_dir(&m) {
+                            if !collect_links {
+                                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                            }
+                            if !links.contains(&prefix) {
+                                links.push(prefix.clone());
+                            }
+                            ancestor_symlink = true;
+                            break;
+                        }
+                        if !m.file_type().is_dir() {
+                            // Unstaged directory-to-file replacement: tracked descendants beneath
+                            // the former directory are absent on disk.
+                            ancestor_missing = true;
+                            break;
+                        }
+                        let dir_key = portable_path_key(&prefix)?;
+                        if let Some(existing) = spellings.get(&dir_key) {
+                            if existing != &prefix {
+                                #[cfg(any(windows, target_os = "macos"))]
+                                let same_disk_entry = node_realpath(&root.join(existing))
+                                    .ok()
+                                    .zip(node_realpath(&ancestor_full).ok())
+                                    .is_some_and(|(a, b)| a == b);
+                                #[cfg(not(any(windows, target_os = "macos")))]
+                                let same_disk_entry = false;
+                                if !same_disk_entry {
+                                    return Err("PORTABLE_PATH_COLLISION".to_string());
+                                }
+                            }
+                        } else {
+                            spellings.insert(dir_key, prefix.clone());
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        ancestor_missing = true;
+                        break;
+                    }
+                    Err(e) => return Err(format!("{prefix}: {e}")),
+                }
+            }
+            if ancestor_missing || ancestor_symlink {
+                continue;
+            }
+            let full = root.join(&rel);
+            let meta = match std::fs::symlink_metadata(&full) {
+                Ok(m) => m,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("{rel}: {e}")),
+            };
+            if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                if !collect_links {
+                    return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                }
+                let key = portable_path_key(&rel)?;
+                if let Some(existing) = spellings.get(&key)
+                    && existing != &rel
+                {
+                    return Err("PORTABLE_PATH_COLLISION".to_string());
+                }
+                spellings.insert(key, rel.clone());
+                if !links.contains(&rel) {
+                    links.push(rel);
+                }
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let key = portable_path_key(&rel)?;
+            if let Some(existing) = spellings.get(&key) {
+                if existing == &rel {
+                    continue;
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    if let (Ok(a), Ok(b)) =
+                        (node_realpath(&root.join(existing)), node_realpath(&full))
+                        && a == b
+                    {
+                        continue;
+                    }
+                }
+                return Err("PORTABLE_PATH_COLLISION".to_string());
+            }
+            spellings.insert(key, rel.clone());
+            total_bytes = total_bytes.saturating_add(meta.len());
+            seen_files.insert(rel.clone());
+            files.push(rel);
+        }
+    }
 
     files.sort_by(|a, b| compare_portable_paths(a, b));
     directories.sort_by(|a, b| compare_portable_paths(a, b));
@@ -449,7 +1276,7 @@ pub async fn analyze_repository(
     }
     let declared = excludes.unwrap_or(&[]);
     let eff = effective_excludes(declared)?;
-    let inv = walk_files(&root, &eff, false, None)?;
+    let inv = walk_repository_inventory(&root, &eff, false, true)?;
     analyze_repository_files(&root, &inv.files)
 }
 
@@ -777,7 +1604,7 @@ pub async fn audit_repository(
     let mut applied_entries: Vec<String> = eff.iter().cloned().collect();
     applied_entries.sort_by(|a, b| compare_ordinal(a, b));
 
-    let inv = walk_files(&root, &eff, false, None)?;
+    let inv = walk_repository_inventory(&root, &eff, false, !options.no_git)?;
     let initial = analyze_repository_files(&root, &inv.files)?;
     let initial_digest = initial
         .get("repositoryDigest")
@@ -903,7 +1730,7 @@ pub async fn audit_repository(
         })
         .collect();
 
-    let final_inv = walk_files(&root, &eff, false, None)?;
+    let final_inv = walk_repository_inventory(&root, &eff, false, !options.no_git)?;
     let final_digest = repository_inventory_digest(&root, &final_inv.files)?;
     if final_digest != initial_digest {
         return Err("REPOSITORY_CHANGED_DURING_AUDIT".to_string());
@@ -1006,7 +1833,7 @@ pub async fn initialize_repository(
 
     let declared = options.excludes.clone().unwrap_or_default();
     let eff = effective_excludes(&declared)?;
-    let inv = walk_files(&root, &eff, true, None)?;
+    let inv = walk_repository_inventory(&root, &eff, true, true)?;
     let pkg_mgr = detect_package_manager(&inv.files);
 
     let mut frameworks: BTreeSet<String> = BTreeSet::new();

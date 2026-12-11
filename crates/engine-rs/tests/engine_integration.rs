@@ -850,3 +850,751 @@ async fn universal_mcp_connectors_support_mcp_json_cursor_and_vscode_lifecycle()
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&pkg);
 }
+
+#[tokio::test]
+async fn audit_and_analyze_ignore_gitignored_and_local_excluded_files_deterministically() {
+    let repo = temp_dir("gitignore-audit");
+    std::fs::create_dir_all(repo.join("src/sub")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    std::fs::create_dir_all(repo.join("gen/out")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    std::fs::write(repo.join(".gitignore"), ".semctx/\n*.log\n!keep.log\n").unwrap();
+    std::fs::write(repo.join("src/sub/.gitignore"), "*.tmp\n").unwrap();
+    std::fs::create_dir_all(repo.join(".git/info")).unwrap();
+    std::fs::write(repo.join(".git/info/exclude"), "local.secret\n").unwrap();
+    std::fs::write(repo.join(".assertledgerignore"), "scratch.dat\n").unwrap();
+    std::fs::write(
+        repo.join("src/math.js"),
+        "export function add(a, b) { return a + b; }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/sub/helper.js"), "export const ONE = 1;\n").unwrap();
+    std::fs::write(
+        repo.join("tests/math.test.js"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from '../src/math.js';\ntest('add', () => assert.equal(add(1, 2), 3));\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("keep.log"), "kept\n").unwrap();
+    std::fs::write(repo.join("gen/out/generated.js"), "export const G = 0;\n").unwrap();
+    run_git(&["add", "src/math.js", "tests/math.test.js"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let base_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: Some(vec!["gen/out".to_string()]),
+        },
+    )
+    .await
+    .expect("baseline audit");
+    let base_analyze = analyze_repository(&repo_str, Some(&["gen/out".to_string()]))
+        .await
+        .expect("baseline analyze");
+
+    assert_eq!(
+        base_audit["repositoryDigest"],
+        base_analyze["repositoryDigest"]
+    );
+    assert_eq!(base_audit["fileCount"], base_analyze["fileCount"]);
+    let base_paths: Vec<&str> = base_analyze["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        base_paths.contains(&"keep.log"),
+        "negated !keep.log must be included"
+    );
+    assert!(
+        !base_paths.contains(&"gen/out/generated.js"),
+        "explicit nested exclude gen/out must be excluded"
+    );
+
+    // Populate Git-ignored, .git/info/exclude, nested .gitignore, and .assertledgerignore files
+    // (including the exact issue #75 case `.semctx/semctx.db`).
+    std::fs::create_dir_all(repo.join(".semctx")).unwrap();
+    std::fs::write(repo.join(".semctx/semctx.db"), vec![0u8; 4096]).unwrap();
+    std::fs::write(repo.join("debug.log"), "ignored log\n").unwrap();
+    std::fs::write(repo.join("src/sub/cache.tmp"), "nested ignored\n").unwrap();
+    std::fs::write(repo.join("local.secret"), "git info excluded\n").unwrap();
+    std::fs::write(repo.join("scratch.dat"), "assertledgerignore excluded\n").unwrap();
+
+    let after_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: Some(vec!["gen/out".to_string()]),
+        },
+    )
+    .await
+    .expect("audit with ignored files");
+    let after_analyze = analyze_repository(&repo_str, Some(&["gen/out".to_string()]))
+        .await
+        .expect("analyze with ignored files");
+
+    assert_eq!(
+        after_audit["repositoryDigest"], base_audit["repositoryDigest"],
+        "Git-ignored files must not change audit repositoryDigest"
+    );
+    assert_eq!(
+        after_audit["fileCount"], base_audit["fileCount"],
+        "Git-ignored files must not change audit fileCount"
+    );
+    assert_eq!(
+        after_audit["repositoryBytes"], base_audit["repositoryBytes"],
+        "Git-ignored files must not change audit repositoryBytes"
+    );
+    assert_eq!(
+        after_analyze["repositoryDigest"], base_analyze["repositoryDigest"],
+        "Git-ignored files must not change analyze repositoryDigest"
+    );
+    assert_eq!(after_analyze["files"], base_analyze["files"]);
+
+    // When `--no-git` (`no_git: true`) is requested, disk inventory MUST be retained so
+    // `.gitignore` rules can never hide disk files from an explicit disk audit.
+    let disk_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: true,
+            excludes: Some(vec!["gen/out".to_string()]),
+        },
+    )
+    .await
+    .expect("no-git disk audit");
+    assert!(
+        disk_audit["fileCount"].as_u64().unwrap() > base_audit["fileCount"].as_u64().unwrap(),
+        "--no-git must retain disk files instead of hiding them behind .gitignore"
+    );
+
+    // Verify symlinks inside an ignored directory do NOT abort Git-aware audit, while a
+    // non-ignored symlink or symlinked `.gitignore` still fails closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(
+            repo.join("src/math.js"),
+            repo.join(".semctx/ignored-link.js"),
+        )
+        .unwrap();
+        let with_ignored_link = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: Some(vec!["gen/out".to_string()]),
+            },
+        )
+        .await
+        .expect("symlink inside gitignored dir must be ignored");
+        assert_eq!(
+            with_ignored_link["repositoryDigest"],
+            base_audit["repositoryDigest"]
+        );
+
+        symlink(repo.join("src/math.js"), repo.join("src/active-link.js")).unwrap();
+        let err = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: Some(vec!["gen/out".to_string()]),
+            },
+        )
+        .await
+        .expect_err("non-ignored symlink must fail closed");
+        assert_eq!(err, "UNSUPPORTED_REPOSITORY_SYMLINK");
+        let _ = std::fs::remove_file(repo.join("src/active-link.js"));
+
+        // A symlinked `.gitignore` MUST fail closed before `ignore::WalkBuilder` can read it.
+        std::fs::remove_file(repo.join(".gitignore")).unwrap();
+        symlink(repo.join("src/math.js"), repo.join(".gitignore")).unwrap();
+        let sym_gi_err = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect_err("symlinked .gitignore must fail closed");
+        assert_eq!(sym_gi_err, "UNSUPPORTED_REPOSITORY_SYMLINK");
+    }
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untracked() {
+    let repo = temp_dir("gitignore-tracked-audit");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("generated")).unwrap();
+
+    // Initialize a real Git repo and commit a file inside `generated/` BEFORE ignoring `generated/`.
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    std::fs::write(repo.join("src/app.js"), "export const x = 1;\n").unwrap();
+    std::fs::write(repo.join("generated/tracked.js"), "export const v = 1;\n").unwrap();
+    run_git(&["add", "src/app.js", "generated/tracked.js"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // Now ignore `generated/` and `.semctx/`.
+    std::fs::write(repo.join(".gitignore"), "generated/\n.semctx/\n").unwrap();
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    let audit_1 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit with tracked file matching gitignore");
+    let analyze_1 = analyze_repository(&repo_str, None)
+        .await
+        .expect("analyze with tracked file matching gitignore");
+
+    let paths_1: Vec<&str> = analyze_1["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        paths_1.contains(&"generated/tracked.js"),
+        "tracked file matching .gitignore must remain in inventory: {paths_1:?}"
+    );
+    assert_eq!(audit_1["repositoryDigest"], analyze_1["repositoryDigest"]);
+
+    // Adding untracked files inside `generated/` and `.semctx/` must NOT change digest or count.
+    std::fs::write(repo.join("generated/untracked.js"), "export const u = 9;\n").unwrap();
+    std::fs::create_dir_all(repo.join(".semctx")).unwrap();
+    std::fs::write(repo.join(".semctx/semctx.db"), vec![1u8; 2048]).unwrap();
+
+    let audit_2 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit with ignored untracked files");
+    assert_eq!(audit_2["repositoryDigest"], audit_1["repositoryDigest"]);
+    assert_eq!(audit_2["fileCount"], audit_1["fileCount"]);
+
+    // Modifying the tracked file inside `generated/` MUST change `repositoryDigest`.
+    std::fs::write(repo.join("generated/tracked.js"), "export const v = 2;\n").unwrap();
+    let audit_3 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("audit after editing tracked ignored file");
+    assert_ne!(
+        audit_3["repositoryDigest"], audit_1["repositoryDigest"],
+        "editing a tracked file matching .gitignore must update repositoryDigest"
+    );
+
+    // Split-index repositories (`git update-index --split-index`) store tracked entries in a
+    // shared index referenced by the `link` extension. The static parser MUST reject split
+    // indexes so `audit` falls back to complete disk inventory instead of silently dropping
+    // tracked files matching `.gitignore`.
+    run_git(&["update-index", "--split-index"]);
+    let audit_split = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("split-index audit falls back to complete disk inventory");
+    let split_files: Vec<&str> = audit_split["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        split_files.contains(&"generated/tracked.js"),
+        "split-index fallback must never drop tracked files: {split_files:?}"
+    );
+    // Restore standard non-split index before subsequent assertions.
+    run_git(&["update-index", "--no-split-index"]);
+
+    // Git index version 4 compresses pathnames at the byte level, which can split a multi-byte
+    // UTF-8 sequence across adjacent entries (`src/é.js` and `src/ê.js`). Verify v4 parsing
+    // reconstructs the full byte path before decoding UTF-8 so ignored files stay excluded.
+    std::fs::write(repo.join("src/é.js"), "export const e1 = 1;\n").unwrap();
+    std::fs::write(repo.join("src/ê.js"), "export const e2 = 2;\n").unwrap();
+    run_git(&["add", "src/é.js", "src/ê.js"]);
+    run_git(&["update-index", "--index-version", "4"]);
+    let audit_v4 = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("v4 index with unicode filenames");
+    let v4_files: Vec<&str> = audit_v4["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(v4_files.contains(&"generated/tracked.js"));
+    assert!(
+        !v4_files.contains(&".semctx/semctx.db"),
+        "v4 index must keep untracked .semctx/semctx.db excluded: {v4_files:?}"
+    );
+    run_git(&["update-index", "--index-version", "2"]);
+
+    // Unstaged directory-to-file replacement: replacing tracked directory `generated/` with a
+    // regular file `generated` must treat deleted tracked descendants cleanly (never fail with
+    // `NotADirectory`).
+    std::fs::remove_dir_all(repo.join("generated")).unwrap();
+    std::fs::write(repo.join("generated"), "replacement file\n").unwrap();
+    let audit_replaced = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("directory-to-file replacement must remain auditable");
+    let replaced_files: Vec<&str> = audit_replaced["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        !replaced_files.contains(&"generated/tracked.js"),
+        "deleted descendant under replaced dir must be omitted"
+    );
+    // Restore `generated/` directory before Linux collision test.
+    std::fs::remove_file(repo.join("generated")).unwrap();
+    std::fs::create_dir_all(repo.join("generated")).unwrap();
+    std::fs::write(repo.join("generated/tracked.js"), "export const v = 2;\n").unwrap();
+
+    // On case-sensitive filesystems, tracked files under case-colliding directories beneath an
+    // ignored directory (`generated/A/one.js` and `generated/a/two.js`) must still fail closed
+    // with `PORTABLE_PATH_COLLISION`.
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::create_dir_all(repo.join("generated/A")).unwrap();
+        std::fs::create_dir_all(repo.join("generated/a")).unwrap();
+        std::fs::write(repo.join("generated/A/one.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(repo.join("generated/a/two.js"), "export const b = 2;\n").unwrap();
+        run_git(&["add", "-f", "generated/A/one.js", "generated/a/two.js"]);
+        let col_err = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect_err("case-colliding tracked ancestor dirs must fail closed");
+        assert_eq!(col_err, "PORTABLE_PATH_COLLISION");
+    }
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
+    let repo = temp_dir("non-regular-ignore");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("sub/.assertledgerignore")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(repo.join("src/index.js"), "export const x = 1;\n").unwrap();
+    std::fs::write(repo.join("untracked.log"), "debug\n").unwrap();
+    std::fs::write(repo.join("sub/helper.js"), "export const y = 2;\n").unwrap();
+    run_git(&["add", "src/index.js", ".gitignore"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    // Nested non-regular ignore entry (`sub/.assertledgerignore` directory) must trigger safe
+    // fallback to disk `walk_files` instead of opening non-regular ignore files.
+    let audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("nested non-regular ignore file must remain auditable");
+    let paths: Vec<&str> = audit["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        paths.contains(&"untracked.log"),
+        "non-regular nested ignore file must fall back to full disk walk; got {paths:?}"
+    );
+    assert!(paths.contains(&"src/index.js"));
+    assert!(paths.contains(&"sub/helper.js"));
+
+    // Root non-regular ignore entry (`/.assertledgerignore` directory) must also fall back cleanly.
+    std::fs::remove_dir_all(repo.join("sub/.assertledgerignore")).unwrap();
+    std::fs::create_dir_all(repo.join(".assertledgerignore")).unwrap();
+    let root_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("root non-regular ignore file must remain auditable");
+    let root_paths: Vec<&str> = root_audit["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        root_paths.contains(&"untracked.log"),
+        "non-regular root ignore file must fall back to full disk walk; got {root_paths:?}"
+    );
+
+    // On Unix, verify a real FIFO named `.gitignore` or nested `sub/.gitignore` never blocks.
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_dir_all(repo.join(".assertledgerignore"));
+        let _ = std::fs::remove_file(repo.join(".gitignore"));
+        let fifo_out = std::process::Command::new("mkfifo")
+            .arg(repo.join(".gitignore"))
+            .output()
+            .expect("spawn mkfifo");
+        assert!(fifo_out.status.success(), "mkfifo failed");
+        let fifo_audit = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("FIFO .gitignore must never hang audit");
+        let fifo_paths: Vec<&str> = fifo_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(fifo_paths.contains(&"src/index.js"));
+    }
+
+    // On case-sensitive filesystems with `core.ignorecase=true`, renaming a tracked file by
+    // ASCII case only into a `.gitignore` pattern (`Generated/file.js` -> `generated/file.js`)
+    // must still reconcile the on-disk spelling and reflect byte edits in `repositoryDigest`.
+    #[cfg(target_os = "linux")]
+    {
+        let case_repo = temp_dir("case-rename-tracked");
+        std::fs::create_dir_all(case_repo.join("Generated")).unwrap();
+        let run_case_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&case_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_case_git(&["init", "-q"]);
+        run_case_git(&["config", "user.email", "test@example.com"]);
+        run_case_git(&["config", "user.name", "Test"]);
+        run_case_git(&["config", "core.ignorecase", "true"]);
+        std::fs::write(case_repo.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(case_repo.join("Generated/file.js"), "export const v = 1;\n").unwrap();
+        run_case_git(&["add", "-f", ".gitignore", "Generated/file.js"]);
+        run_case_git(&["commit", "-q", "-m", "init"]);
+        std::fs::rename(case_repo.join("Generated"), case_repo.join("generated")).unwrap();
+
+        let case_str = case_repo.to_string_lossy().into_owned();
+        let a1 = audit_repository(
+            &case_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("case-renamed tracked audit 1");
+        let f1: Vec<&str> = a1["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            f1.contains(&"generated/file.js"),
+            "case-renamed tracked file matching .gitignore must remain included: {f1:?}"
+        );
+        std::fs::write(
+            case_repo.join("generated/file.js"),
+            "export const v = 999;\n",
+        )
+        .unwrap();
+        let a2 = audit_repository(
+            &case_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("case-renamed tracked audit 2");
+        assert_ne!(
+            a1["repositoryDigest"], a2["repositoryDigest"],
+            "editing case-renamed tracked file must change repositoryDigest"
+        );
+        let _ = std::fs::remove_dir_all(&case_repo);
+
+        // Conversely, with `core.ignorecase=false`, deleting tracked `Tracked.js` and creating
+        // an untracked ignored `tracked.js` must NOT restore `tracked.js` as tracked.
+        let cs_repo = temp_dir("case-sensitive-deleted-tracked");
+        std::fs::create_dir_all(&cs_repo).unwrap();
+        let run_cs_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cs_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_cs_git(&["init", "-q"]);
+        run_cs_git(&["config", "user.email", "test@example.com"]);
+        run_cs_git(&["config", "user.name", "Test"]);
+        run_cs_git(&["config", "core.ignorecase", "false"]);
+        std::fs::write(cs_repo.join(".gitignore"), "tracked.js\n").unwrap();
+        std::fs::write(cs_repo.join("Tracked.js"), "export const v = 1;\n").unwrap();
+        run_cs_git(&["add", ".gitignore", "Tracked.js"]);
+        run_cs_git(&["commit", "-q", "-m", "init"]);
+        std::fs::remove_file(cs_repo.join("Tracked.js")).unwrap();
+        std::fs::write(cs_repo.join("tracked.js"), "export const untracked = 2;\n").unwrap();
+
+        let cs_str = cs_repo.to_string_lossy().into_owned();
+        let cs_audit = audit_repository(
+            &cs_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("case-sensitive audit");
+        let cs_files: Vec<&str> = cs_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            !cs_files.contains(&"tracked.js"),
+            "with core.ignorecase=false, ignored untracked replacement must stay excluded: {cs_files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&cs_repo);
+    }
+
+    // Cross-platform (including case-insensitive Windows/macOS): with `core.ignorecase=true`,
+    // renaming an ignored tracked file by case only (`generated/File.js` -> `generated/file.js`)
+    // must report the actual on-disk spelling and update `repositoryDigest`.
+    {
+        let ic_repo = temp_dir("ignorecase-disk-spelling");
+        std::fs::create_dir_all(ic_repo.join("generated")).unwrap();
+        let run_ic_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ic_repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_ic_git(&["init", "-q"]);
+        run_ic_git(&["config", "user.email", "test@example.com"]);
+        run_ic_git(&["config", "user.name", "Test"]);
+        run_ic_git(&["config", "core.ignorecase", "true"]);
+        std::fs::write(ic_repo.join(".gitignore"), "generated/\n").unwrap();
+        std::fs::write(ic_repo.join("generated/File.js"), "export const v = 1;\n").unwrap();
+        run_ic_git(&["add", "-f", ".gitignore", "generated/File.js"]);
+        run_ic_git(&["commit", "-q", "-m", "init"]);
+
+        let ic_str = ic_repo.to_string_lossy().into_owned();
+        let before = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit before case rename");
+        // Two-step rename ensures Windows/macOS updates the on-disk directory entry casing.
+        std::fs::rename(
+            ic_repo.join("generated/File.js"),
+            ic_repo.join("generated/file_tmp.js"),
+        )
+        .unwrap();
+        std::fs::rename(
+            ic_repo.join("generated/file_tmp.js"),
+            ic_repo.join("generated/file.js"),
+        )
+        .unwrap();
+        let after = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit after case rename");
+        let after_files: Vec<&str> = after["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            after_files.contains(&"generated/file.js"),
+            "on-disk spelling must be reconciled when core.ignorecase=true: {after_files:?}"
+        );
+        assert!(
+            !after_files.contains(&"generated/File.js"),
+            "stale index spelling must not remain after case rename: {after_files:?}"
+        );
+        assert_ne!(
+            before["repositoryDigest"], after["repositoryDigest"],
+            "case-only rename on disk must update repositoryDigest"
+        );
+
+        // Non-ASCII case differences (`É.js` vs `é.js`) must NOT be treated as interchangeable
+        // under Git's ASCII-only `core.ignorecase` reconciliation.
+        std::fs::write(ic_repo.join(".gitignore"), "generated/\né.js\n").unwrap();
+        std::fs::write(ic_repo.join("É.js"), "export const upper = 1;\n").unwrap();
+        run_ic_git(&["add", "-f", ".gitignore", "É.js"]);
+        run_ic_git(&["commit", "-q", "-m", "add non-ascii"]);
+        std::fs::remove_file(ic_repo.join("É.js")).unwrap();
+        std::fs::write(ic_repo.join("é.js"), "export const lower = 2;\n").unwrap();
+        let unicode_audit = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit after non-ascii replace");
+        let unicode_files: Vec<&str> = unicode_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            !unicode_files.contains(&"é.js"),
+            "non-ASCII case variant é.js must not be restored for deleted tracked É.js: {unicode_files:?}"
+        );
+
+        // With `core.ignorecase=true`, `.gitignore` rule `cache/` must also exclude untracked
+        // differently-cased `CACHE/generated.js`.
+        std::fs::write(ic_repo.join(".gitignore"), "generated/\né.js\ncache/\n").unwrap();
+        std::fs::create_dir_all(ic_repo.join("CACHE")).unwrap();
+        std::fs::write(
+            ic_repo.join("CACHE/generated.js"),
+            "export const ignored = true;\n",
+        )
+        .unwrap();
+        let ic_cache_audit = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit with core.ignorecase=true and CACHE/generated.js");
+        let ic_cache_files: Vec<&str> = ic_cache_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            !ic_cache_files.contains(&"CACHE/generated.js"),
+            "cache/ must ignore untracked CACHE/generated.js when core.ignorecase=true: {ic_cache_files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ic_repo);
+    }
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
