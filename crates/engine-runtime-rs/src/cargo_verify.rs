@@ -629,6 +629,14 @@ fn extra_args_has_target_scope(extra_args: &[String]) -> bool {
     })
 }
 
+fn extra_args_has_feature_scope(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(arg.as_str(), "-F" | "--features")
+            || arg.starts_with("--features=")
+            || (arg.starts_with("-F") && arg.len() > 2)
+    })
+}
+
 fn cargo_config_file_sets_build_hook(path: &Path) -> bool {
     const MAX_CARGO_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -662,7 +670,7 @@ fn workspace_has_custom_cargo_build_config(
 ) -> bool {
     if extra_args
         .iter()
-        .any(|a| a == "--config" || a.starts_with("--config="))
+        .any(|a| a == "--config" || a.starts_with("--config=") || a == "-Z" || a.starts_with("-Z"))
     {
         return true;
     }
@@ -676,6 +684,7 @@ fn workspace_has_custom_cargo_build_config(
             "RUSTC"
                 | "RUSTC_WRAPPER"
                 | "RUSTC_WORKSPACE_WRAPPER"
+                | "RUSTC_BOOTSTRAP"
                 | "CARGO_BUILD_RUSTC"
                 | "CARGO_BUILD_RUSTC_WRAPPER"
                 | "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"
@@ -5667,10 +5676,13 @@ pub async fn execute_cargo_test_observation(
     // panic locations strictly against the executed target's canonical source files.
     let has_extra_pkg_scope = extra_args_has_package_scope(cfg.extra_args);
     let has_extra_target_scope = extra_args_has_target_scope(cfg.extra_args);
+    let has_extra_feature_scope = extra_args_has_feature_scope(cfg.extra_args);
     let has_custom_cargo_config =
         workspace_has_custom_cargo_build_config(&canonical_workspace, &env, cfg.extra_args);
-    let disable_auto_scope =
-        has_extra_pkg_scope || has_extra_target_scope || has_custom_cargo_config;
+    let disable_auto_scope = has_extra_pkg_scope
+        || has_extra_target_scope
+        || has_extra_feature_scope
+        || has_custom_cargo_config;
     let auto_scope_pkg = cfg.package.is_none() && !disable_auto_scope;
     let workspace_meta = if !disable_auto_scope {
         resolve_cargo_workspace_members(cfg, &cwd, &env, timeout_ms).await
@@ -5714,6 +5726,40 @@ pub async fn execute_cargo_test_observation(
     } else {
         HashSet::new()
     };
+    // Any package containing a candidate file that declares no `#[test]` functions (or whose
+    // target cannot be resolved for Pass 2, e.g. a helper module or manifest overlay) will NOT
+    // be compiled by Pass 2; keep that active package target-unrestricted in Pass 1 so Cargo
+    // compiles it and surfaces any compile failure introduced by the candidate overlay.
+    let cand_helper_pkgs: HashSet<Option<String>> = if has_candidate {
+        let mut pkgs = HashSet::new();
+        for f in cand_files {
+            let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let content = f.get("content").and_then(Value::as_str).unwrap_or("");
+            let manifest_resolved = resolve_manifest_test_target(&canonical_workspace, rel_path);
+            let target_and_prefix = manifest_resolved
+                .or_else(|| resolve_inline_path_attr_module_prefix(&canonical_workspace, rel_path))
+                .or_else(|| target_and_file_module_prefix(rel_path));
+            let has_pass2_tests = target_and_prefix.as_ref().is_some_and(|(_, prefix)| {
+                !extract_rust_qualified_tests(prefix, content).is_empty()
+            });
+            if !has_pass2_tests {
+                pkgs.insert(resolve_workspace_package_name(
+                    &canonical_workspace,
+                    rel_path,
+                    workspace_members,
+                ));
+            }
+        }
+        pkgs
+    } else {
+        HashSet::new()
+    };
+    let active_default_pkgs: HashSet<&str> = workspace_meta
+        .as_ref()
+        .map(|m| m.default_members.values().map(String::as_str).collect())
+        .unwrap_or_default();
     let mut scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
         if disable_auto_scope {
             BTreeMap::new()
@@ -5721,7 +5767,12 @@ pub async fn execute_cargo_test_observation(
             let mut filtered = BTreeMap::new();
             let cand_in_explicit_pkg =
                 has_candidate && cand_pkgs.contains(&Some(explicit_pkg.to_string()));
-            if !cand_in_explicit_pkg || discovered_base.unscoped_pkgs.contains(explicit_pkg) {
+            let helper_in_explicit_pkg =
+                has_candidate && cand_helper_pkgs.contains(&Some(explicit_pkg.to_string()));
+            if !cand_in_explicit_pkg
+                || helper_in_explicit_pkg
+                || discovered_base.unscoped_pkgs.contains(explicit_pkg)
+            {
                 filtered.insert(None, Vec::new());
             } else if let Some(targets) = discovered_base
                 .targets_by_pkg
@@ -5739,6 +5790,22 @@ pub async fn execute_cargo_test_observation(
             for (pkg, targets) in &mut map {
                 if !cand_pkgs.contains(pkg) {
                     targets.clear();
+                }
+            }
+            // Any active default package touched by a non-test candidate overlay (helper module,
+            // non-test binary, manifest, etc.) MUST be compiled with all its targets in Pass 1.
+            for helper_pkg in &cand_helper_pkgs {
+                match helper_pkg {
+                    Some(p)
+                        if active_default_pkgs.is_empty()
+                            || active_default_pkgs.contains(p.as_str()) =>
+                    {
+                        map.insert(Some(p.clone()), Vec::new());
+                    }
+                    None => {
+                        map.insert(None, Vec::new());
+                    }
+                    _ => {}
                 }
             }
             // Any workspace package that could harbor macro-generated / attribute-generated tests
