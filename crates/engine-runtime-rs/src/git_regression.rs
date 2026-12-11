@@ -2581,12 +2581,6 @@ async fn qualify(
         if !is_vitest && !is_bun_test && (test.ends_with(".jsx") || test.ends_with(".tsx")) {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }
-        if is_cargo_test && is_container {
-            return Err("GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED".to_string());
-        }
-        if is_vitest && is_container {
-            return Err("GIT_REGRESSION_VITEST_CONTAINER_UNSUPPORTED".to_string());
-        }
         let mut cargo_base_test_names: Vec<String> = Vec::new();
         if is_cargo_test {
             for bt in &base_tests {
@@ -2659,6 +2653,7 @@ async fn qualify(
                 )
             };
         let inferred_cargo_package: Option<String> = if is_cargo_test
+            && !is_container
             && configured_cargo_package.is_none()
             && configured_cargo_test_target.is_none()
             && !cargo_extra_args_forbid_package_inference(configured_cargo_extra_args.as_deref())
@@ -2676,7 +2671,12 @@ async fn qualify(
         let effective_cargo_package = configured_cargo_package
             .clone()
             .or_else(|| inferred_cargo_package.clone());
-        let limits = ContainerLimits::default();
+        let mut limits = ContainerLimits::default();
+        if is_cargo_test {
+            limits.memory_bytes = 2_147_483_648;
+            limits.temporary_directory_bytes = 268_435_456;
+            limits.pids = 512;
+        }
         let request = json!({
             "schemaVersion": if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
             "repository": {

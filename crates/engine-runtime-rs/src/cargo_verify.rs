@@ -18,11 +18,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::container::{ContainerBackend, ContainerExecution, run_container_execution};
 use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
 use engine_rs::adapters::runtime_facts::{
     RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
 };
 use engine_rs::common::sha256_bytes;
+use engine_rs::container::{CONTAINER_ROOT, CONTAINER_WORKSPACE};
 use indexmap::IndexMap;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -677,10 +679,42 @@ fn is_windows_transient_linker_lock(proc_res: &ProcessResult) -> bool {
                 .contains("linking with `link.exe` failed: exit code: 1104"))
 }
 
+async fn run_cargo_exec(
+    input: ProcessInput,
+    container_backend: Option<&ContainerBackend>,
+    workspace: &Path,
+    run_dir: &Path,
+) -> Result<ProcessResult, String> {
+    if let Some(backend) = container_backend {
+        let exec = ContainerExecution {
+            workspace: workspace.to_string_lossy().into_owned(),
+            reporter_source: None,
+            assets: Vec::new(),
+            executable: input.executable,
+            args: input.args,
+            environment: input.environment,
+            timeout_ms: input.timeout_ms,
+            maximum_output_bytes: input.maximum_output_bytes,
+            result_maximum_bytes: None,
+            result_files: Vec::new(),
+        };
+        let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+        Ok(res.process)
+    } else {
+        run_process(input).await
+    }
+}
+
 async fn run_cargo_process_with_retry(
     mut input: ProcessInput,
     fallback_target_dir: &Path,
+    container_backend: Option<&ContainerBackend>,
+    workspace: &Path,
+    run_dir: &Path,
 ) -> Result<ProcessResult, String> {
+    if container_backend.is_some() {
+        return run_cargo_exec(input, container_backend, workspace, run_dir).await;
+    }
     let mut attempt = 0u32;
     loop {
         let res = run_process(input.clone()).await?;
@@ -3070,12 +3104,16 @@ fn parse_cargo_config_build_target_toml(text: &str) -> Option<String> {
 fn read_configured_cargo_build_target(
     start_dir: &Path,
     env: &IndexMap<String, String>,
+    is_container: bool,
 ) -> Option<String> {
-    if let Some(val) = env
-        .get("CARGO_BUILD_TARGET")
-        .cloned()
-        .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok())
-    {
+    let env_target = if is_container {
+        env.get("CARGO_BUILD_TARGET").cloned()
+    } else {
+        env.get("CARGO_BUILD_TARGET")
+            .cloned()
+            .or_else(|| std::env::var("CARGO_BUILD_TARGET").ok())
+    };
+    if let Some(val) = env_target {
         let trimmed = val.trim();
         if !trimmed.is_empty() && is_safe_cargo_value(trimmed) {
             return Some(trimmed.to_string());
@@ -3098,7 +3136,13 @@ fn read_configured_cargo_build_target(
         {
             return Some(triple);
         }
+        if is_container {
+            break;
+        }
         dir = cur.parent();
+    }
+    if is_container {
+        return None;
     }
     let cargo_home = env
         .get("CARGO_HOME")
@@ -3168,6 +3212,9 @@ async fn resolve_effective_cargo_target_triple(
     cfg: &CargoVerifyConfig<'_>,
     cwd: &str,
     env: &IndexMap<String, String>,
+    container_backend: Option<&ContainerBackend>,
+    workspace: &Path,
+    run_dir: &Path,
 ) -> Option<String> {
     let mut idx = 0usize;
     while idx < cfg.extra_args.len() {
@@ -3192,7 +3239,9 @@ async fn resolve_effective_cargo_target_triple(
     }
     // Cargo discovers `.cargo/config.toml` starting from the execution directory (`cwd`), NOT
     // from `--manifest-path`'s directory.
-    if let Some(configured) = read_configured_cargo_build_target(Path::new(cwd), env) {
+    if let Some(configured) =
+        read_configured_cargo_build_target(Path::new(cwd), env, container_backend.is_some())
+    {
         return Some(configured);
     }
     let rustc_exe = env
@@ -3200,14 +3249,19 @@ async fn resolve_effective_cargo_target_triple(
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| "rustc".to_string());
-    let proc = run_process(ProcessInput {
-        executable: rustc_exe,
-        args: vec!["-vV".to_string()],
-        cwd: cwd.to_string(),
-        environment: env.clone(),
-        timeout_ms: 5_000,
-        maximum_output_bytes: 65_536,
-    })
+    let proc = run_cargo_exec(
+        ProcessInput {
+            executable: rustc_exe,
+            args: vec!["-vV".to_string()],
+            cwd: cwd.to_string(),
+            environment: env.clone(),
+            timeout_ms: 15_000,
+            maximum_output_bytes: 65_536,
+        },
+        container_backend,
+        workspace,
+        run_dir,
+    )
     .await
     .ok()?;
     if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) {
@@ -3228,27 +3282,40 @@ async fn resolve_effective_cargo_target_triple(
 /// foreign-OS deps never break offline metadata) is authoritative for crate-identity uniqueness.
 /// Sets `require_metadata = true` so relative-frame attribution fails closed whenever metadata
 /// resolution does not succeed.
+#[allow(clippy::too_many_arguments)]
 async fn augment_pre_run_facts_with_cargo_metadata(
     facts: &mut PreRunCargoWorkspaceFacts,
     cfg: &CargoVerifyConfig<'_>,
     canonical_workspace: &Path,
+    attribution_workspace: &Path,
     cwd: &str,
     env: &IndexMap<String, String>,
     timeout_ms: u64,
+    container_backend: Option<&ContainerBackend>,
+    run_dir: &Path,
 ) {
     facts.require_metadata = true;
     if facts.scan_truncated {
         return;
     }
+    let effective_triple = resolve_effective_cargo_target_triple(
+        cfg,
+        cwd,
+        env,
+        container_backend,
+        canonical_workspace,
+        run_dir,
+    )
+    .await;
     let mut args = vec![
         "metadata".to_string(),
         "--format-version".to_string(),
         "1".to_string(),
         "--offline".to_string(),
     ];
-    if let Some(triple) = resolve_effective_cargo_target_triple(cfg, cwd, env).await {
+    if let Some(ref triple) = effective_triple {
         args.push("--filter-platform".to_string());
-        args.push(triple);
+        args.push(triple.clone());
     }
     let mut idx = 0usize;
     while idx < cfg.extra_args.len() {
@@ -3281,15 +3348,20 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         }
         idx += 1;
     }
-    let meta_timeout = timeout_ms.clamp(2_000, 15_000);
-    let Ok(proc) = run_process(ProcessInput {
-        executable: cfg.executable.to_string(),
-        args,
-        cwd: cwd.to_string(),
-        environment: env.clone(),
-        timeout_ms: meta_timeout,
-        maximum_output_bytes: 16 * 1024 * 1024,
-    })
+    let meta_timeout = timeout_ms.clamp(2_000, 30_000);
+    let Ok(proc) = run_cargo_exec(
+        ProcessInput {
+            executable: cfg.executable.to_string(),
+            args,
+            cwd: cwd.to_string(),
+            environment: env.clone(),
+            timeout_ms: meta_timeout,
+            maximum_output_bytes: 16 * 1024 * 1024,
+        },
+        container_backend,
+        canonical_workspace,
+        run_dir,
+    )
     .await
     else {
         return;
@@ -3300,7 +3372,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
     let Ok(json) = serde_json::from_str::<Value>(&proc.stdout.text) else {
         return;
     };
-    if apply_cargo_metadata_json(facts, canonical_workspace, &json) {
+    if apply_cargo_metadata_json(facts, attribution_workspace, &json) {
         facts.metadata_verified = true;
         // Refine per-manifest reachable dependency crates using `cargo tree` scoped to the exact
         // selected package / feature set (avoiding false collisions from workspace-wide feature
@@ -3316,9 +3388,9 @@ async fn augment_pre_run_facts_with_cargo_metadata(
             "--format".to_string(),
             "{p} || {lib}".to_string(),
         ];
-        if let Some(triple) = resolve_effective_cargo_target_triple(cfg, cwd, env).await {
+        if let Some(ref triple) = effective_triple {
             tree_args.push("--target".to_string());
-            tree_args.push(triple);
+            tree_args.push(triple.clone());
         }
         if let Some(pkg) = cfg.package {
             if !is_safe_cargo_value(pkg) {
@@ -3372,20 +3444,25 @@ async fn augment_pre_run_facts_with_cargo_metadata(
             }
             tidx += 1;
         }
-        if let Ok(tree_proc) = run_process(ProcessInput {
-            executable: cfg.executable.to_string(),
-            args: tree_args,
-            cwd: cwd.to_string(),
-            environment: env.clone(),
-            timeout_ms: meta_timeout,
-            maximum_output_bytes: 16 * 1024 * 1024,
-        })
+        if let Ok(tree_proc) = run_cargo_exec(
+            ProcessInput {
+                executable: cfg.executable.to_string(),
+                args: tree_args,
+                cwd: cwd.to_string(),
+                environment: env.clone(),
+                timeout_ms: meta_timeout,
+                maximum_output_bytes: 16 * 1024 * 1024,
+            },
+            container_backend,
+            canonical_workspace,
+            run_dir,
+        )
         .await
             && tree_proc.outcome == ProcessOutcome::Pass
             && tree_proc.exit_code == Some(0)
             && !tree_proc.stdout.truncated
         {
-            apply_cargo_tree_output(facts, canonical_workspace, &tree_proc.stdout.text);
+            apply_cargo_tree_output(facts, attribution_workspace, &tree_proc.stdout.text);
         }
     }
 }
@@ -4325,6 +4402,32 @@ pub async fn execute_cargo_test_observation(
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> Result<CargoVerifyOutcome, String> {
+    execute_cargo_test_observation_with_backend(
+        cfg,
+        cand_files,
+        has_candidate,
+        workspace,
+        run_dir,
+        env_map,
+        timeout_ms,
+        max_output_bytes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_cargo_test_observation_with_backend(
+    cfg: &CargoVerifyConfig<'_>,
+    cand_files: &[Value],
+    has_candidate: bool,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<CargoVerifyOutcome, String> {
     if cfg.base_tests.is_empty() {
         return Ok(CargoVerifyOutcome {
             outcome: "NO_TEST_DISCOVERED".to_string(),
@@ -4339,15 +4442,42 @@ pub async fn execute_cargo_test_observation(
         });
     }
 
-    let run_target_dir = cfg
-        .shared_target_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| run_dir.join("cargo-target"));
-    let mut env = env_map.clone();
-    env.insert(
-        "CARGO_TARGET_DIR".to_string(),
-        run_target_dir.to_string_lossy().into_owned(),
-    );
+    let is_container = container_backend.is_some();
+    let mut env = if let Some(backend) = container_backend {
+        let mut container_env = IndexMap::new();
+        let declared_env_names: HashSet<&str> = backend
+            .isolation
+            .environment
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for (k, v) in [
+            ("HOME", "/tmp"),
+            ("TMPDIR", "/tmp"),
+            ("CARGO_BUILD_JOBS", "2"),
+        ] {
+            if !declared_env_names.contains(k) {
+                container_env.insert(k.to_string(), v.to_string());
+            }
+        }
+        container_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            format!("{CONTAINER_ROOT}/target"),
+        );
+        container_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+        container_env
+    } else {
+        let run_target_dir = cfg
+            .shared_target_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| run_dir.join("cargo-target"));
+        let mut local_env = env_map.clone();
+        local_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            run_target_dir.to_string_lossy().into_owned(),
+        );
+        local_env
+    };
     // Disable incremental dep-graph reuse when sharing a campaign target dir so no stale
     // incremental state can cross between isolated worlds while external deps stay cached.
     env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
@@ -4359,6 +4489,11 @@ pub async fn execute_cargo_test_observation(
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let attribution_workspace: &Path = if is_container {
+        Path::new(CONTAINER_WORKSPACE)
+    } else {
+        &canonical_workspace
+    };
     let cwd = canonical_workspace.to_string_lossy().into_owned();
     let manifest_dir = extract_manifest_dir_from_extra_args(cfg.extra_args, &canonical_workspace);
     let mut pre_run_facts = if has_candidate {
@@ -4371,9 +4506,12 @@ pub async fn execute_cargo_test_observation(
             facts,
             cfg,
             &canonical_workspace,
+            attribution_workspace,
             &cwd,
             &env,
             timeout_ms,
+            container_backend,
+            run_dir,
         )
         .await;
     }
@@ -4396,7 +4534,7 @@ pub async fn execute_cargo_test_observation(
             if let Some(rel_path) = f.get("path").and_then(Value::as_str) {
                 let norm = rel_path.replace('\\', "/");
                 let norm = norm.trim_start_matches("./").to_string();
-                cand_rel_set.insert(if cfg!(windows) {
+                cand_rel_set.insert(if !is_container && cfg!(windows) {
                     norm.to_ascii_lowercase()
                 } else {
                     norm
@@ -4513,6 +4651,9 @@ pub async fn execute_cargo_test_observation(
             maximum_output_bytes: max_output_bytes,
         },
         &fallback_base_target,
+        container_backend,
+        &canonical_workspace,
+        run_dir,
     )
     .await?;
 
@@ -4688,6 +4829,9 @@ pub async fn execute_cargo_test_observation(
                     maximum_output_bytes: max_output_bytes,
                 },
                 &fallback_cand_target,
+                container_backend,
+                &canonical_workspace,
+                run_dir,
             )
             .await?;
 
@@ -4818,7 +4962,7 @@ pub async fn execute_cargo_test_observation(
                             block,
                             &target_sources,
                             macro_shadowed,
-                            Some(&canonical_workspace),
+                            Some(attribution_workspace),
                             manifest_dir.as_deref(),
                             pre_run_facts.as_ref(),
                         )
@@ -6918,8 +7062,13 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         .unwrap();
         let empty_env: IndexMap<String, String> = IndexMap::new();
         assert_eq!(
-            read_configured_cargo_build_target(&dir.join("a"), &empty_env).as_deref(),
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env, false).as_deref(),
             Some("x86_64-unknown-linux-musl")
+        );
+        // In container mode, never walk into host parent directories outside the snapshot root.
+        assert_eq!(
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env, true).as_deref(),
+            None
         );
         let mut override_env: IndexMap<String, String> = IndexMap::new();
         override_env.insert(
@@ -6927,7 +7076,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "aarch64-unknown-linux-musl".to_string(),
         );
         assert_eq!(
-            read_configured_cargo_build_target(&dir.join("a"), &override_env).as_deref(),
+            read_configured_cargo_build_target(&dir.join("a"), &override_env, false).as_deref(),
             Some("aarch64-unknown-linux-musl")
         );
         assert_eq!(
@@ -6948,7 +7097,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         )
         .unwrap();
         assert_eq!(
-            read_configured_cargo_build_target(&dir.join("a"), &empty_env).as_deref(),
+            read_configured_cargo_build_target(&dir.join("a"), &empty_env, false).as_deref(),
             Some("x86_64-unknown-linux-gnu")
         );
 

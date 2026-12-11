@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::container::{ContainerBackend, ContainerExecution, run_container_execution};
 #[cfg(test)]
 use crate::js_guard::source_patches_global_js_assertion_api;
 use crate::js_guard::{
@@ -32,6 +33,9 @@ use crate::js_guard::{
 use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
 use engine_rs::adapters::runtime_facts::{
     RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
+};
+use engine_rs::container::{
+    CONTAINER_ASSET_DIRECTORY, CONTAINER_OUT_DIR, CONTAINER_WORKSPACE, ContainerAsset,
 };
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -366,7 +370,11 @@ fn strip_windows_verbatim_prefix(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
+fn normalize_path_key_with_case(
+    path: &Path,
+    workspace: &Path,
+    case_insensitive: bool,
+) -> Option<String> {
     let rel_str = match path.strip_prefix(workspace) {
         Ok(r) => r.to_string_lossy().replace('\\', "/"),
         Err(_) => {
@@ -374,7 +382,7 @@ fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
             let w_raw = workspace.to_string_lossy().replace('\\', "/");
             let p_str = strip_windows_verbatim_prefix(&p_raw);
             let w_str = strip_windows_verbatim_prefix(&w_raw).trim_end_matches('/');
-            if cfg!(windows) {
+            if case_insensitive {
                 let p_low = p_str.to_ascii_lowercase();
                 let w_low = format!("{}/", w_str.to_ascii_lowercase());
                 if p_low.starts_with(&w_low) && p_str.is_char_boundary(w_low.len()) {
@@ -392,18 +400,23 @@ fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
     if cleaned.is_empty() || cleaned.starts_with("..") {
         return None;
     }
-    Some(if cfg!(windows) {
+    Some(if case_insensitive {
         cleaned.to_ascii_lowercase()
     } else {
         cleaned.to_string()
     })
 }
 
-fn canonical_rel_key(raw: &str, workspace: &Path) -> String {
-    normalize_path_key(Path::new(raw), workspace).unwrap_or_else(|| {
+#[cfg(test)]
+fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
+    normalize_path_key_with_case(path, workspace, cfg!(windows))
+}
+
+fn canonical_rel_key_with_case(raw: &str, workspace: &Path, case_insensitive: bool) -> String {
+    normalize_path_key_with_case(Path::new(raw), workspace, case_insensitive).unwrap_or_else(|| {
         let clean = raw.replace('\\', "/");
         let clean = clean.trim_start_matches("./");
-        if cfg!(windows) {
+        if case_insensitive {
             clean.to_ascii_lowercase()
         } else {
             clean.to_string()
@@ -460,7 +473,16 @@ fn failure_message_headers_are_assertions(failure_messages: &[String]) -> bool {
     true
 }
 
+#[cfg(test)]
 fn parse_reporter_meta(raw: &Value, workspace: &Path) -> Option<ReporterMeta> {
+    parse_reporter_meta_with_case(raw, workspace, cfg!(windows))
+}
+
+fn parse_reporter_meta_with_case(
+    raw: &Value,
+    workspace: &Path,
+    case_insensitive: bool,
+) -> Option<ReporterMeta> {
     let obj = raw.as_object()?;
     if obj.get("reporterRan").and_then(Value::as_bool) != Some(true) {
         return None;
@@ -469,7 +491,7 @@ fn parse_reporter_meta(raw: &Value, workspace: &Path) -> Option<ReporterMeta> {
     let mut failed_by_file: HashMap<String, Vec<ReporterFailedTest>> = HashMap::new();
     if let Some(map) = obj.get("failedByFile").and_then(Value::as_object) {
         for (raw_file, arr_val) in map {
-            let key = canonical_rel_key(raw_file, workspace);
+            let key = canonical_rel_key_with_case(raw_file, workspace, case_insensitive);
             let mut items = Vec::new();
             if let Some(arr) = arr_val.as_array() {
                 for item in arr {
@@ -498,7 +520,11 @@ fn parse_reporter_meta(raw: &Value, workspace: &Path) -> Option<ReporterMeta> {
                                         return None;
                                     }
                                     Some(ReporterFrameLocation {
-                                        file: canonical_rel_key(file, workspace),
+                                        file: canonical_rel_key_with_case(
+                                            file,
+                                            workspace,
+                                            case_insensitive,
+                                        ),
                                         line,
                                         column,
                                     })
@@ -865,6 +891,38 @@ pub async fn execute_vitest_observation(
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> Result<VitestVerifyOutcome, String> {
+    execute_vitest_observation_with_backend(
+        adapter_exec,
+        base_test_files,
+        config_path,
+        cand_files,
+        has_candidate,
+        repo_root,
+        workspace,
+        run_dir,
+        env_map,
+        timeout_ms,
+        max_output_bytes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_vitest_observation_with_backend(
+    adapter_exec: &str,
+    base_test_files: &[String],
+    config_path: Option<&str>,
+    cand_files: &[Value],
+    has_candidate: bool,
+    repo_root: &Path,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<VitestVerifyOutcome, String> {
     let cand_rel_paths: Vec<String> = cand_files
         .iter()
         .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
@@ -889,95 +947,203 @@ pub async fn execute_vitest_observation(
         });
     }
 
-    let report_path = run_dir.join("vitest-report.json");
-    let meta_path = run_dir.join("vitest-meta.json");
-    let reporter_path = run_dir.join("assertledger-vitest-reporter.mjs");
-    let preload_path = run_dir.join("assertledger-vitest-preload.mjs");
-    let _ = std::fs::remove_file(&report_path);
-    let _ = std::fs::remove_file(&meta_path);
-    std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
-    std::fs::write(&preload_path, VITEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
-
-    let canonical_workspace =
-        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let preload_url = path_to_file_url(&preload_path);
-
-    // Shell-free local Vitest resolution on Windows/macOS/Linux:
-    // Locate `node_modules` (direct repo or monorepo workspace root) and link it into the isolated
-    // campaign workspace for the duration of the run so ESM `vitest.config.ts`, Vite/esbuild, and
-    // pnpm's `.pnpm` symlink graph resolve cleanly without needing `includeDependencies: true`.
-    let repo_node_modules = find_vitest_node_modules(repo_root);
-    let _mounted_node_modules = repo_node_modules
-        .as_deref()
-        .map(|nm| mount_vitest_node_modules(repo_root, nm, &canonical_workspace));
-    let local_vitest_mjs = repo_node_modules
-        .as_deref()
-        .map(|nm| nm.join("vitest").join("vitest.mjs"));
-    let (resolved_exec, mut args) =
-        if adapter_exec == "vitest" && local_vitest_mjs.as_deref().is_some_and(Path::is_file) {
-            let vitest_mjs = local_vitest_mjs.as_deref().unwrap_or_else(|| Path::new(""));
-            (
-                "node".to_string(),
-                vec![
-                    "--import".to_string(),
-                    preload_url.clone(),
-                    vitest_mjs.to_string_lossy().into_owned(),
-                ],
-            )
-        } else {
-            (adapter_exec.to_string(), Vec::new())
-        };
-
-    args.push("run".to_string());
-    args.push("--reporter=json".to_string());
-    args.push(format!("--reporter={}", reporter_path.display()));
-    args.push(format!("--outputFile={}", report_path.display()));
-    if let Some(cfg) = config_path {
-        let safe_cfg = engine_rs::common::assert_safe_relative_path(cfg, &[".".to_string()])?;
-        if safe_cfg.starts_with('-') {
-            return Err("VITEST_CONFIG_PATH_INVALID".to_string());
+    let safe_cfg = match config_path {
+        Some(cfg) => {
+            let safe = engine_rs::common::assert_safe_relative_path(cfg, &[".".to_string()])?;
+            if safe.starts_with('-') {
+                return Err("VITEST_CONFIG_PATH_INVALID".to_string());
+            }
+            Some(safe)
         }
-        args.push("--config".to_string());
-        args.push(safe_cfg);
-    }
+        None => None,
+    };
+    let mut normalized_test_files = Vec::with_capacity(test_files.len());
     for file in &test_files {
         let norm = file.replace('\\', "/");
         if norm.starts_with('-') {
             return Err("VITEST_TEST_FILE_INVALID".to_string());
         }
-        args.push(norm);
+        normalized_test_files.push(norm);
     }
 
-    let mut env = env_map.clone();
-    if let Some(ref nm) = repo_node_modules
-        && !env.contains_key("NODE_PATH")
-    {
-        env.insert("NODE_PATH".to_string(), nm.to_string_lossy().into_owned());
-    }
-    env.insert(
-        "ASSERTLEDGER_VITEST_META_FILE".to_string(),
-        meta_path.to_string_lossy().into_owned(),
-    );
-    if resolved_exec != "node" {
-        let import_flag = format!("--import={preload_url}");
-        let next_opts = match env.get("NODE_OPTIONS") {
-            Some(existing) if !existing.trim().is_empty() => format!("{existing} {import_flag}"),
-            _ => import_flag,
+    let canonical_workspace =
+        engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let is_container = container_backend.is_some();
+
+    let (
+        resolved_exec,
+        proc_res,
+        container_report_bytes,
+        container_meta_bytes,
+        local_report_path,
+        local_meta_path,
+    ) = if let Some(backend) = container_backend {
+        const VITEST_REPORT_NAME: &str = "vitest-report.json";
+        const VITEST_META_NAME: &str = "vitest-meta.json";
+        const VITEST_REPORTER_ASSET: &str = "assertledger-vitest-reporter.mjs";
+        const VITEST_PRELOAD_ASSET: &str = "assertledger-vitest-preload.mjs";
+
+        let mut args = vec![
+            "run".to_string(),
+            "--reporter=json".to_string(),
+            format!("--reporter={CONTAINER_ASSET_DIRECTORY}/{VITEST_REPORTER_ASSET}"),
+            format!("--outputFile={CONTAINER_OUT_DIR}/{VITEST_REPORT_NAME}"),
+        ];
+        if let Some(ref cfg) = safe_cfg {
+            args.push("--config".to_string());
+            args.push(cfg.clone());
+        }
+        args.extend(normalized_test_files.iter().cloned());
+
+        let mut env = IndexMap::new();
+        let declared_env_names: HashSet<&str> = backend
+            .isolation
+            .environment
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for (k, v) in [
+            ("HOME", "/tmp"),
+            ("TMPDIR", "/tmp"),
+            ("XDG_CACHE_HOME", "/tmp/.cache"),
+        ] {
+            if !declared_env_names.contains(k) {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+        env.insert(
+            "ASSERTLEDGER_VITEST_META_FILE".to_string(),
+            format!("{CONTAINER_OUT_DIR}/{VITEST_META_NAME}"),
+        );
+        env.insert(
+            "NODE_OPTIONS".to_string(),
+            format!("--import=file://{CONTAINER_ASSET_DIRECTORY}/{VITEST_PRELOAD_ASSET}"),
+        );
+        env.insert("CI".to_string(), "true".to_string());
+        env.insert("NO_COLOR".to_string(), "1".to_string());
+
+        let exec = ContainerExecution {
+            workspace: workspace.to_string_lossy().into_owned(),
+            reporter_source: None,
+            assets: vec![
+                ContainerAsset {
+                    name: VITEST_REPORTER_ASSET.to_string(),
+                    content: VITEST_META_REPORTER_SOURCE.to_string(),
+                },
+                ContainerAsset {
+                    name: VITEST_PRELOAD_ASSET.to_string(),
+                    content: VITEST_FREEZE_PRELOAD_SOURCE.to_string(),
+                },
+            ],
+            executable: adapter_exec.to_string(),
+            args,
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+            result_files: vec![VITEST_REPORT_NAME.to_string(), VITEST_META_NAME.to_string()],
         };
-        env.insert("NODE_OPTIONS".to_string(), next_opts);
-    }
-    env.insert("CI".to_string(), "true".to_string());
-    env.insert("NO_COLOR".to_string(), "1".to_string());
+        let mut exec_res =
+            run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+        let report_opt = exec_res.results.remove(VITEST_REPORT_NAME);
+        let meta_opt = exec_res.results.remove(VITEST_META_NAME);
+        (
+            adapter_exec.to_string(),
+            exec_res.process,
+            report_opt,
+            meta_opt,
+            None,
+            None,
+        )
+    } else {
+        let report_path = run_dir.join("vitest-report.json");
+        let meta_path = run_dir.join("vitest-meta.json");
+        let reporter_path = run_dir.join("assertledger-vitest-reporter.mjs");
+        let preload_path = run_dir.join("assertledger-vitest-preload.mjs");
+        let _ = std::fs::remove_file(&report_path);
+        let _ = std::fs::remove_file(&meta_path);
+        std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
+        std::fs::write(&preload_path, VITEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
 
-    let proc_res: ProcessResult = run_process(ProcessInput {
-        executable: resolved_exec.clone(),
-        args,
-        cwd: canonical_workspace.to_string_lossy().into_owned(),
-        environment: env,
-        timeout_ms,
-        maximum_output_bytes: max_output_bytes,
-    })
-    .await?;
+        let preload_url = path_to_file_url(&preload_path);
+
+        // Shell-free local Vitest resolution on Windows/macOS/Linux:
+        // Locate `node_modules` (direct repo or monorepo workspace root) and link it into the isolated
+        // campaign workspace for the duration of the run so ESM `vitest.config.ts`, Vite/esbuild, and
+        // pnpm's `.pnpm` symlink graph resolve cleanly without needing `includeDependencies: true`.
+        let repo_node_modules = find_vitest_node_modules(repo_root);
+        let _mounted_node_modules = repo_node_modules
+            .as_deref()
+            .map(|nm| mount_vitest_node_modules(repo_root, nm, &canonical_workspace));
+        let local_vitest_mjs = repo_node_modules
+            .as_deref()
+            .map(|nm| nm.join("vitest").join("vitest.mjs"));
+        let (resolved_exec, mut args) =
+            if adapter_exec == "vitest" && local_vitest_mjs.as_deref().is_some_and(Path::is_file) {
+                let vitest_mjs = local_vitest_mjs.as_deref().unwrap_or_else(|| Path::new(""));
+                (
+                    "node".to_string(),
+                    vec![
+                        "--import".to_string(),
+                        preload_url.clone(),
+                        vitest_mjs.to_string_lossy().into_owned(),
+                    ],
+                )
+            } else {
+                (adapter_exec.to_string(), Vec::new())
+            };
+
+        args.push("run".to_string());
+        args.push("--reporter=json".to_string());
+        args.push(format!("--reporter={}", reporter_path.display()));
+        args.push(format!("--outputFile={}", report_path.display()));
+        if let Some(ref cfg) = safe_cfg {
+            args.push("--config".to_string());
+            args.push(cfg.clone());
+        }
+        args.extend(normalized_test_files.iter().cloned());
+
+        let mut env = env_map.clone();
+        if let Some(ref nm) = repo_node_modules
+            && !env.contains_key("NODE_PATH")
+        {
+            env.insert("NODE_PATH".to_string(), nm.to_string_lossy().into_owned());
+        }
+        env.insert(
+            "ASSERTLEDGER_VITEST_META_FILE".to_string(),
+            meta_path.to_string_lossy().into_owned(),
+        );
+        if resolved_exec != "node" {
+            let import_flag = format!("--import={preload_url}");
+            let next_opts = match env.get("NODE_OPTIONS") {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{existing} {import_flag}")
+                }
+                _ => import_flag,
+            };
+            env.insert("NODE_OPTIONS".to_string(), next_opts);
+        }
+        env.insert("CI".to_string(), "true".to_string());
+        env.insert("NO_COLOR".to_string(), "1".to_string());
+
+        let proc_res: ProcessResult = run_process(ProcessInput {
+            executable: resolved_exec.clone(),
+            args,
+            cwd: canonical_workspace.to_string_lossy().into_owned(),
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+        })
+        .await?;
+        (
+            resolved_exec,
+            proc_res,
+            None,
+            None,
+            Some(report_path),
+            Some(meta_path),
+        )
+    };
 
     if proc_res.outcome == ProcessOutcome::Timeout {
         return Ok(VitestVerifyOutcome {
@@ -1027,7 +1193,13 @@ pub async fn execute_vitest_observation(
         });
     }
 
-    let report_bytes = match std::fs::read(&report_path) {
+    let report_read_res: Result<Vec<u8>, String> = if is_container {
+        container_report_bytes.ok_or_else(|| "missing container Vitest JSON report".to_string())
+    } else {
+        std::fs::read(local_report_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let report_bytes = match report_read_res {
         Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
         Ok(b) => {
             return Ok(infra_with_diag(
@@ -1072,13 +1244,26 @@ pub async fn execute_vitest_observation(
         }
     };
 
+    let report_workspace: &Path = if is_container {
+        Path::new(CONTAINER_WORKSPACE)
+    } else {
+        &canonical_workspace
+    };
+    let case_insensitive = !is_container && cfg!(windows);
+
     // Fail-closed: require our controlled custom reporter to have executed and recorded
     // structured runner-level error and stack-frame provenance.
-    let meta = match std::fs::read(&meta_path) {
+    let meta_read_res: Result<Vec<u8>, String> = if is_container {
+        container_meta_bytes.ok_or_else(|| "missing container Vitest meta report".to_string())
+    } else {
+        std::fs::read(local_meta_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let meta = match meta_read_res {
         Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => {
             match serde_json::from_slice::<Value>(&b)
                 .ok()
-                .and_then(|v| parse_reporter_meta(&v, &canonical_workspace))
+                .and_then(|v| parse_reporter_meta_with_case(&v, report_workspace, case_insensitive))
             {
                 Some(m) => m,
                 None => {
@@ -1103,23 +1288,26 @@ pub async fn execute_vitest_observation(
             let path = f.get("path").and_then(Value::as_str)?;
             let content = f.get("content").and_then(Value::as_str)?;
             Some((
-                canonical_rel_key(path, &canonical_workspace),
+                canonical_rel_key_with_case(path, report_workspace, case_insensitive),
                 content.to_string(),
             ))
         })
         .collect();
 
-    classify_vitest_report(
+    classify_vitest_report_with_case(
         &report,
         &meta,
         &cand_rel_paths,
         &cand_sources,
         has_candidate,
         &canonical_workspace,
+        report_workspace,
+        case_insensitive,
         &proc_res,
     )
 }
 
+#[cfg(test)]
 fn classify_vitest_report(
     report: &Value,
     meta: &ReporterMeta,
@@ -1127,6 +1315,31 @@ fn classify_vitest_report(
     cand_sources: &HashMap<String, String>,
     has_candidate: bool,
     workspace: &Path,
+    proc_res: &ProcessResult,
+) -> Result<VitestVerifyOutcome, String> {
+    classify_vitest_report_with_case(
+        report,
+        meta,
+        cand_rel_paths,
+        cand_sources,
+        has_candidate,
+        workspace,
+        workspace,
+        cfg!(windows),
+        proc_res,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_vitest_report_with_case(
+    report: &Value,
+    meta: &ReporterMeta,
+    cand_rel_paths: &[String],
+    cand_sources: &HashMap<String, String>,
+    has_candidate: bool,
+    disk_workspace: &Path,
+    report_workspace: &Path,
+    case_insensitive: bool,
     proc_res: &ProcessResult,
 ) -> Result<VitestVerifyOutcome, String> {
     // Fail-closed: signal termination or missing exit code is ALWAYS a process crash,
@@ -1176,7 +1389,7 @@ fn classify_vitest_report(
         .map(|p| {
             let clean = p.replace('\\', "/");
             let clean = clean.trim_start_matches("./");
-            if cfg!(windows) {
+            if case_insensitive {
                 clean.to_ascii_lowercase()
             } else {
                 clean.to_string()
@@ -1185,7 +1398,7 @@ fn classify_vitest_report(
         .collect();
 
     let assertion_api_shadowed =
-        has_candidate && workspace_shadows_js_assertion_api(workspace, cand_sources);
+        has_candidate && workspace_shadows_js_assertion_api(disk_workspace, cand_sources);
 
     let mut tests_discovered = 0u64;
     let mut candidate_tests_discovered = 0u64;
@@ -1199,7 +1412,7 @@ fn classify_vitest_report(
 
     for suite in test_results {
         let raw_name = suite.get("name").and_then(Value::as_str).unwrap_or("");
-        let suite_key = canonical_rel_key(raw_name, workspace);
+        let suite_key = canonical_rel_key_with_case(raw_name, report_workspace, case_insensitive);
         if !suite_key.is_empty() {
             observed_files.insert(suite_key.clone());
         }

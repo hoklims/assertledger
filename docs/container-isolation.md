@@ -10,14 +10,40 @@ and v2, remains explicitly `UNSANDBOXED`, and still requires external authorizat
 Container isolation is a containment layer around an execution, not a proof that a campaign is
 correct. The daemon, its host kernel, the image and the AssertLedger engine remain trusted.
 
-In v4 the `bun-test-designated` adapter runs in this backend, and in v6 the native `bun-test`
-adapter (including `assertledger check`) also runs directly inside the hardened container backend:
-its preload and assertion helper are uploaded read-only (`0444`, root-owned) beside the reporter,
-and the image provides `bun` (for example a digest-pinned `oven/bun` image). On Windows, the native
-WSL2 engine is selected with
+In v4 the `bun-test-designated` adapter runs in this backend, and in v6 all four native adapters
+(`node-test`, `bun-test`, `vitest`, and `cargo-test`) run directly inside the hardened container
+backend (both `assertledger verify` and `assertledger check`):
+
+- **`node-test` / `bun-test` / `vitest`**: AssertLedger uploads its reporter/preload assets
+  read-only (`0444`, root-owned) under `/assertledger/reporter/` and reads bounded output files back
+  from `/assertledger/out/`. Host `node_modules` is never mounted into the container; provide
+  Linux dependencies inside the pinned image (for example via `NODE_PATH`) or in the Linux snapshot.
+- **`cargo-test`**: Every `rustc`, `cargo metadata`, `cargo tree`, and `cargo test` invocation runs
+  inside the container with `CARGO_NET_OFFLINE=true` and `CARGO_TARGET_DIR=/assertledger/target`
+  (zero host `cargo` execution). Projects with external crates.io dependencies should either vendor
+  dependencies (`cargo vendor`) or pre-populate `CARGO_HOME` in the pinned image.
+
+On Windows, the native WSL2 engine is selected with
 `--container-runtime '["wsl.exe","-d","Ubuntu","--exec","docker"]'` (or via the operator
 environment variable `ASSERTLEDGER_CONTAINER_RUNTIME`). See the
 [v4 migration guide](migration-verification-v4.md).
+
+## Ready-to-use image recipes
+
+Because containers execute with `--network=none` and `--pull=never`, build or pull your Linux image
+first and pin it by `@sha256:DIGEST` (using `docker image inspect <tag> --format '{{.Id}}'` or
+`{{index .RepoDigests 0}}`):
+
+- **Node.js (`node:test`)**: `docker pull node:22-slim`
+- **Bun (`bun:test`)**: `docker pull oven/bun:1-slim`
+- **Rust (`cargo-test`)**: `docker pull rust:1-slim` (for projects with external crates, run
+  `cargo fetch --locked` in a Dockerfile layer so `$CARGO_HOME` is populated offline)
+- **Vitest (`vitest`)**:
+  ```dockerfile
+  FROM node@sha256:<DIGEST>
+  RUN npm install -g vitest@3.2.4
+  ENV NODE_PATH=/usr/local/lib/node_modules
+  ```
 
 ## Check container readiness first
 
@@ -170,8 +196,9 @@ accept only v1 manifests. The v1 request and manifest contracts are unchanged.
 
 ## Real-daemon CI verification
 
-The `Container CI / ubuntu-latest` job in `.github/workflows/ci.yml` pulls digest-pinned Linux
-`node` and `oven/bun` images, verifies `assertledger doctor --container`, executes end-to-end
-`assertledger check` and `assertledger replay` campaigns for both `node:test` and `bun:test`
-without `--allow-unsafe-execution`, verifies read-only root filesystem and zero host-environment
-leakage, and confirms zero leftover containers labeled `assertledger.execution`.
+The `Container CI / ubuntu-latest` job in `.github/workflows/ci.yml` exercises digest-pinned Linux
+`node`, `oven/bun`, `vitest`, and `rust` images against a real Docker Engine daemon, verifies
+`assertledger doctor --container`, executes end-to-end `assertledger check` and
+`assertledger replay` campaigns for all four adapters (`node:test`, `bun:test`, `vitest`, and
+`cargo-test`) without `--allow-unsafe-execution`, verifies read-only root filesystem and zero
+host-environment leakage, and confirms zero leftover containers labeled `assertledger.execution`.

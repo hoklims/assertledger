@@ -117,11 +117,6 @@ pub(super) fn emit_check_error(
             "Refused to write proof artifacts through a symlink or reparse point.",
             "Point '--out' to a regular directory inside the repository.",
         ),
-        "GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED"
-        | "GIT_REGRESSION_VITEST_CONTAINER_UNSUPPORTED" => (
-            "Container isolation is not supported directly for cargo-test/vitest inside 'assertledger check' yet.",
-            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a supported adapter.",
-        ),
         "GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED" => (
             "'assertledger check' requires a self-contained Git snapshot without runtime package.json dependencies.",
             "Run 'assertledger verify' with a verification-request-v3/v5 JSON (using repository.include for monorepo packages) instead.",
