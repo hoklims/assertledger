@@ -1564,6 +1564,35 @@ async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
             !unicode_files.contains(&"é.js"),
             "non-ASCII case variant é.js must not be restored for deleted tracked É.js: {unicode_files:?}"
         );
+
+        // With `core.ignorecase=true`, `.gitignore` rule `cache/` must also exclude untracked
+        // differently-cased `CACHE/generated.js`.
+        std::fs::write(ic_repo.join(".gitignore"), "generated/\né.js\ncache/\n").unwrap();
+        std::fs::create_dir_all(ic_repo.join("CACHE")).unwrap();
+        std::fs::write(
+            ic_repo.join("CACHE/generated.js"),
+            "export const ignored = true;\n",
+        )
+        .unwrap();
+        let ic_cache_audit = audit_repository(
+            &ic_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("audit with core.ignorecase=true and CACHE/generated.js");
+        let ic_cache_files: Vec<&str> = ic_cache_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(
+            !ic_cache_files.contains(&"CACHE/generated.js"),
+            "cache/ must ignore untracked CACHE/generated.js when core.ignorecase=true: {ic_cache_files:?}"
+        );
         let _ = std::fs::remove_dir_all(&ic_repo);
     }
 

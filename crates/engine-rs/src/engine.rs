@@ -615,6 +615,7 @@ fn walk_files_gitignore_aware_with_tracked(
     let mut spellings: HashMap<String, String> = HashMap::new();
     let mut total_bytes = 0u64;
 
+    let core_ignorecase = git_config_core_ignorecase(root);
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -624,6 +625,7 @@ fn walk_files_gitignore_aware_with_tracked(
         .git_global(false)
         .parents(false)
         .require_git(true)
+        .ignore_case_insensitive(core_ignorecase)
         .follow_links(false)
         .same_file_system(false)
         .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
@@ -805,7 +807,6 @@ fn walk_files_gitignore_aware_with_tracked(
     // patterns (per `docs/repository-audit.md`: ignore rules apply only to untracked files,
     // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
     {
-        let core_ignorecase = git_config_core_ignorecase(root);
         let mut seen_files: HashSet<String> = files.iter().cloned().collect();
         for raw_rel in tracked_paths {
             if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
