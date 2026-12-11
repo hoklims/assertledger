@@ -1243,3 +1243,113 @@ async fn audit_retains_git_tracked_files_matching_gitignore_while_excluding_untr
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[tokio::test]
+async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
+    let repo = temp_dir("non-regular-ignore");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::create_dir_all(repo.join("sub/.assertledgerignore")).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(repo.join("src/index.js"), "export const x = 1;\n").unwrap();
+    std::fs::write(repo.join("untracked.log"), "debug\n").unwrap();
+    std::fs::write(repo.join("sub/helper.js"), "export const y = 2;\n").unwrap();
+    run_git(&["add", "src/index.js", ".gitignore"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let repo_str = repo.to_string_lossy().into_owned();
+    // Nested non-regular ignore entry (`sub/.assertledgerignore` directory) must trigger safe
+    // fallback to disk `walk_files` instead of opening non-regular ignore files.
+    let audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("nested non-regular ignore file must remain auditable");
+    let paths: Vec<&str> = audit["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        paths.contains(&"untracked.log"),
+        "non-regular nested ignore file must fall back to full disk walk; got {paths:?}"
+    );
+    assert!(paths.contains(&"src/index.js"));
+    assert!(paths.contains(&"sub/helper.js"));
+
+    // Root non-regular ignore entry (`/.assertledgerignore` directory) must also fall back cleanly.
+    std::fs::remove_dir_all(repo.join("sub/.assertledgerignore")).unwrap();
+    std::fs::create_dir_all(repo.join(".assertledgerignore")).unwrap();
+    let root_audit = audit_repository(
+        &repo_str,
+        &RepositoryAuditOptions {
+            no_git: false,
+            excludes: None,
+        },
+    )
+    .await
+    .expect("root non-regular ignore file must remain auditable");
+    let root_paths: Vec<&str> = root_audit["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+        .collect();
+    assert!(
+        root_paths.contains(&"untracked.log"),
+        "non-regular root ignore file must fall back to full disk walk; got {root_paths:?}"
+    );
+
+    // On Unix, verify a real FIFO named `.gitignore` or nested `sub/.gitignore` never blocks.
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_dir_all(repo.join(".assertledgerignore"));
+        let _ = std::fs::remove_file(repo.join(".gitignore"));
+        let fifo_out = std::process::Command::new("mkfifo")
+            .arg(repo.join(".gitignore"))
+            .output()
+            .expect("spawn mkfifo");
+        assert!(fifo_out.status.success(), "mkfifo failed");
+        let fifo_audit = audit_repository(
+            &repo_str,
+            &RepositoryAuditOptions {
+                no_git: false,
+                excludes: None,
+            },
+        )
+        .await
+        .expect("FIFO .gitignore must never hang audit");
+        let fifo_paths: Vec<&str> = fifo_audit["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("path").and_then(|p| p.as_str()))
+            .collect();
+        assert!(fifo_paths.contains(&"src/index.js"));
+    }
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

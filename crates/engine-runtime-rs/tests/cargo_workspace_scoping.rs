@@ -1803,3 +1803,219 @@ async fn nested_manifest_in_direct_tests_root_keeps_member_unscoped() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn build_script_generated_test_in_sibling_package_is_never_skipped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-build-rs-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/generated_pkg/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/literal\", \"crates/generated_pkg\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/Cargo.toml"),
+        "[package]\nname = \"literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    // Package with a `build.rs` that writes `src/gen_test.rs` at build time (referenced via a
+    // plain `mod gen_test;` without any macro call in `src/lib.rs`).
+    std::fs::write(
+        dir.join("crates/generated_pkg/Cargo.toml"),
+        "[package]\nname = \"generated_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/generated_pkg/build.rs"),
+        "fn main() {\n    let out = std::path::Path::new(\"src/gen_test.rs\");\n    std::fs::write(out, \"#[test]\\nfn base_smoke() { assert_eq!(1, 2); }\\n\").unwrap();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/generated_pkg/src/lib.rs"),
+        "#[cfg(test)]\nmod gen_test;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("build.rs generated test observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "failing build.rs-generated test in sibling package must never be skipped; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn required_features_target_in_candidate_package_is_not_forced_in_pass1() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-req-feat-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg/bin")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg/Cargo.toml"),
+        "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n\n[[bin]]\nname = \"tool\"\npath = \"bin/tool.rs\"\nrequired-features = [\"extra\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/pkg/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(
+        dir.join("crates/pkg/bin/tool.rs"),
+        "fn main() {}\n#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg/tests/base.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    let cand_content = "#[test]\nfn detects_cand() { assert_eq!(1, 2); }\n";
+    std::fs::write(dir.join("crates/pkg/tests/regression.rs"), cand_content).unwrap();
+
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+    let cand_files = vec![serde_json::json!({
+        "path": "crates/pkg/tests/regression.rs",
+        "content": cand_content,
+    })];
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("required-features observation");
+
+    assert_eq!(
+        obs.outcome, "ASSERTION_FAILURE",
+        "Pass 1 must not force --bin tool when feature `extra` is inactive; diag={:?}",
+        obs.diagnostic
+    );
+    assert!(obs.attributed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

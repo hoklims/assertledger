@@ -155,16 +155,31 @@ fn portable_rel_from_root(root: &Path, path: &Path) -> Option<String> {
     }
 }
 
-fn dir_has_symlink_ignore_file(dir: &Path) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirIgnoreFilesStatus {
+    Ok,
+    Symlink,
+    NonRegular,
+}
+
+fn inspect_dir_ignore_files(dir: &Path) -> DirIgnoreFilesStatus {
+    let mut saw_non_regular = false;
     for ignore_name in [".gitignore", ".assertledgerignore"] {
         let candidate = dir.join(ignore_name);
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
-            && crate::scan::is_symlink_or_reparse_dir(&meta)
-        {
-            return true;
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
+            if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                return DirIgnoreFilesStatus::Symlink;
+            }
+            if !meta.file_type().is_file() {
+                saw_non_regular = true;
+            }
         }
     }
-    false
+    if saw_non_regular {
+        DirIgnoreFilesStatus::NonRegular
+    } else {
+        DirIgnoreFilesStatus::Ok
+    }
 }
 
 fn git_info_exclude_is_safe_real_tree(root: &Path) -> bool {
@@ -421,13 +436,19 @@ fn walk_files_gitignore_aware_with_tracked(
     collect_links: bool,
     tracked_paths: &[String],
 ) -> Result<RepositoryInventory, String> {
-    // Reject symlinked root ignore files before `ignore::WalkBuilder` can open them.
-    let root_gitignore_symlink = std::fs::symlink_metadata(root.join(".gitignore"))
-        .is_ok_and(|m| crate::scan::is_symlink_or_reparse_dir(&m));
-    let root_al_ignore_symlink = std::fs::symlink_metadata(root.join(".assertledgerignore"))
-        .is_ok_and(|m| crate::scan::is_symlink_or_reparse_dir(&m));
-    if !collect_links && (root_gitignore_symlink || root_al_ignore_symlink) {
-        return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+    // Reject symlinked or non-regular (e.g. FIFO/socket/dir) root ignore files before
+    // `ignore::WalkBuilder` can open them (opening a Unix FIFO would block indefinitely).
+    match inspect_dir_ignore_files(root) {
+        DirIgnoreFilesStatus::Ok => {}
+        DirIgnoreFilesStatus::Symlink => {
+            if !collect_links {
+                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+            }
+            return walk_files(root, excludes, collect_links, None);
+        }
+        DirIgnoreFilesStatus::NonRegular => {
+            return walk_files(root, excludes, collect_links, None);
+        }
     }
 
     let mut files = Vec::new();
@@ -440,7 +461,7 @@ fn walk_files_gitignore_aware_with_tracked(
     builder
         .hidden(false)
         .ignore(false)
-        .git_ignore(!root_gitignore_symlink)
+        .git_ignore(true)
         .git_exclude(true)
         .git_global(false)
         .parents(false)
@@ -448,22 +469,25 @@ fn walk_files_gitignore_aware_with_tracked(
         .follow_links(false)
         .same_file_system(false)
         .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
-    if !root_al_ignore_symlink {
-        builder.add_custom_ignore_filename(".assertledgerignore");
-    }
+    builder.add_custom_ignore_filename(".assertledgerignore");
 
     let excludes_owned = excludes.clone();
     let root_owned = root.to_path_buf();
     let fatal_err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fallback_to_disk: Arc<std::sync::atomic::AtomicBool> =
+        Arc::new(std::sync::atomic::AtomicBool::new(false));
     let collected_links: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let fatal_cb = Arc::clone(&fatal_err);
+    let fallback_cb = Arc::clone(&fallback_to_disk);
     let links_cb = Arc::clone(&collected_links);
 
     let walker = builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
-        if fatal_cb.lock().ok().is_some_and(|g| g.is_some()) {
+        if fatal_cb.lock().ok().is_some_and(|g| g.is_some())
+            || fallback_cb.load(std::sync::atomic::Ordering::Acquire)
+        {
             return false;
         }
         let path = entry.path();
@@ -511,13 +535,26 @@ fn walk_files_gitignore_aware_with_tracked(
             }
             return false;
         }
-        if meta.file_type().is_dir() && !collect_links && dir_has_symlink_ignore_file(path) {
-            if let Ok(mut guard) = fatal_cb.lock()
-                && guard.is_none()
-            {
-                *guard = Some("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+        if meta.file_type().is_dir() {
+            match inspect_dir_ignore_files(path) {
+                DirIgnoreFilesStatus::Ok => {}
+                DirIgnoreFilesStatus::Symlink => {
+                    if !collect_links {
+                        if let Ok(mut guard) = fatal_cb.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                        }
+                    } else {
+                        fallback_cb.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return false;
+                }
+                DirIgnoreFilesStatus::NonRegular => {
+                    fallback_cb.store(true, std::sync::atomic::Ordering::Release);
+                    return false;
+                }
             }
-            return false;
         }
         true
     });
@@ -525,6 +562,9 @@ fn walk_files_gitignore_aware_with_tracked(
     for result in walker.build() {
         if let Some(err) = fatal_err.lock().ok().and_then(|mut g| g.take()) {
             return Err(err);
+        }
+        if fallback_to_disk.load(std::sync::atomic::Ordering::Acquire) {
+            return walk_files(root, excludes, collect_links, None);
         }
         match result {
             Ok(entry) => {
@@ -586,6 +626,9 @@ fn walk_files_gitignore_aware_with_tracked(
     }
     if let Some(err) = fatal_err.lock().ok().and_then(|mut g| g.take()) {
         return Err(err);
+    }
+    if fallback_to_disk.load(std::sync::atomic::Ordering::Acquire) {
+        return walk_files(root, excludes, collect_links, None);
     }
     if collect_links && let Ok(mut guard) = collected_links.lock() {
         for link in guard.drain(..) {

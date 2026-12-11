@@ -817,9 +817,32 @@ async fn resolve_cargo_workspace_members(
             let mut testable_crate_roots: Vec<CargoTargetKind> = Vec::new();
             if let Some(targets) = pkg.get("targets").and_then(Value::as_array) {
                 for target in targets {
+                    let kinds: Vec<&str> = target
+                        .get("kind")
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    // Packages with a build script (`build.rs` / `custom-build`) can emit
+                    // generated `#[test]` files into `OUT_DIR` at compile time, so keep the
+                    // package unscoped in Pass 1.
+                    if kinds.contains(&"custom-build") {
+                        external_target_pkgs.insert(name.to_string());
+                        continue;
+                    }
                     let is_testable = target.get("test") != Some(&Value::Bool(false));
                     if is_testable && target.get("harness") == Some(&Value::Bool(false)) {
                         external_target_pkgs.insert(name.to_string());
+                    }
+                    let has_required_features = target
+                        .get("required-features")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                    if is_testable && has_required_features {
+                        // Explicitly passing `--bin <name>` or `--test <name>` for a target with
+                        // `required-features` fails when those features are inactive; keep the
+                        // package target-unrestricted in Pass 1 so Cargo gates targets natively.
+                        external_target_pkgs.insert(name.to_string());
+                        continue;
                     }
                     let Some(src_path) = target.get("src_path").and_then(Value::as_str) else {
                         continue;
@@ -843,11 +866,6 @@ async fn resolve_cargo_workspace_members(
                     if is_testable && target_unreachable_by_rs_walk {
                         external_target_pkgs.insert(name.to_string());
                     }
-                    let kinds: Vec<&str> = target
-                        .get("kind")
-                        .and_then(Value::as_array)
-                        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                        .unwrap_or_default();
                     let is_lib_target = kinds.iter().any(|k| {
                         matches!(
                             *k,
