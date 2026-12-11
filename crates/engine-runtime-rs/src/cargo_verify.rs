@@ -607,6 +607,28 @@ fn extra_args_has_package_scope(extra_args: &[String]) -> bool {
     })
 }
 
+fn extra_args_has_target_scope(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--lib"
+                | "--bins"
+                | "--bin"
+                | "--examples"
+                | "--example"
+                | "--tests"
+                | "--test"
+                | "--benches"
+                | "--bench"
+                | "--all-targets"
+                | "--doc"
+        ) || arg.starts_with("--bin=")
+            || arg.starts_with("--example=")
+            || arg.starts_with("--test=")
+            || arg.starts_with("--bench=")
+    })
+}
+
 struct CargoWorkspaceMetadata {
     /// All workspace members (`workspace_members`) — used for Pass 2 candidate package resolution
     /// and when an explicit `-p <pkg>` is supplied.
@@ -5167,29 +5189,29 @@ fn discover_baseline_targets_and_tests(
                 // If we know the authoritative Cargo workspace members, skip descending into any
                 // nested crate directory (one with its own `Cargo.toml`): nested workspace members
                 // are already seeded directly in `stack`, and non-member crates must not pollute
-                // discovery. However, a directory with `Cargo.toml` inside an enclosing member's
-                // `src/` or `tests/` subtree (or containing `mod.rs`) can still be compiled as an
-                // ordinary Rust module by the enclosing member, so mark the enclosing member
-                // unscoped before skipping.
+                // discovery. However, any non-member directory containing `Cargo.toml` inside an
+                // enclosing workspace member (e.g. `<member>/tests/Cargo.toml`,
+                // `<member>/src/Cargo.toml`, or `<member>/src/embedded/Cargo.toml`) can still hold
+                // tests or modules compiled by the enclosing member, so mark the enclosing member
+                // unscoped unconditionally before skipping.
                 if let Some(members) = workspace_members {
                     let sub_manifest = path.join("Cargo.toml");
                     if std::fs::symlink_metadata(&sub_manifest)
                         .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
                     {
-                        if let Ok(parent_rel) = dir.strip_prefix(workspace) {
-                            let parent_norm = parent_rel.to_string_lossy().replace('\\', "/");
-                            let inside_src_or_tests = parent_norm
-                                .split('/')
-                                .any(|seg| matches!(seg, "src" | "tests"));
-                            let has_mod_rs = std::fs::symlink_metadata(path.join("mod.rs"))
-                                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
-                            if (inside_src_or_tests || has_mod_rs)
-                                && let Some(enclosing_pkg) = resolve_workspace_package_name(
-                                    workspace,
-                                    &format!("{parent_norm}/__probe"),
-                                    Some(members),
-                                )
-                            {
+                        let canon_sub = engine_rs::common::node_realpath(&path)
+                            .unwrap_or_else(|_| path.clone());
+                        let is_workspace_member = workspace_meta
+                            .is_some_and(|meta| meta.members.contains_key(&canon_sub));
+                        if !is_workspace_member {
+                            let canon_parent = engine_rs::common::node_realpath(&dir)
+                                .unwrap_or_else(|_| dir.clone());
+                            let enclosing = members
+                                .iter()
+                                .filter(|(m_dir, _)| canon_parent.starts_with(m_dir))
+                                .max_by_key(|(m_dir, _)| m_dir.components().count())
+                                .map(|(_, name)| name.clone());
+                            if let Some(enclosing_pkg) = enclosing {
                                 unscoped_pkgs.insert(enclosing_pkg);
                             }
                         }
@@ -5460,8 +5482,9 @@ pub async fn execute_cargo_test_observation(
     // and `--skip` candidate tests, and Pass 2 builds only the candidate crate(s) and matches
     // panic locations strictly against the executed target's canonical source files.
     let has_extra_pkg_scope = extra_args_has_package_scope(cfg.extra_args);
-    let auto_scope_pkg = cfg.package.is_none() && !has_extra_pkg_scope;
-    let workspace_meta = if !has_extra_pkg_scope {
+    let has_extra_target_scope = extra_args_has_target_scope(cfg.extra_args);
+    let auto_scope_pkg = cfg.package.is_none() && !has_extra_pkg_scope && !has_extra_target_scope;
+    let workspace_meta = if !has_extra_pkg_scope && !has_extra_target_scope {
         resolve_cargo_workspace_members(cfg, &cwd, &env, timeout_ms).await
     } else {
         None
@@ -5504,7 +5527,9 @@ pub async fn execute_cargo_test_observation(
         HashSet::new()
     };
     let mut scoped_base_targets_by_pkg: BTreeMap<Option<String>, Vec<CargoTargetKind>> =
-        if let Some(explicit_pkg) = cfg.package {
+        if has_extra_pkg_scope || has_extra_target_scope {
+            BTreeMap::new()
+        } else if let Some(explicit_pkg) = cfg.package {
             let mut filtered = BTreeMap::new();
             let cand_in_explicit_pkg =
                 has_candidate && cand_pkgs.contains(&Some(explicit_pkg.to_string()));
@@ -5517,8 +5542,6 @@ pub async fn execute_cargo_test_observation(
                 filtered.insert(None, targets.clone());
             }
             filtered
-        } else if has_extra_pkg_scope {
-            BTreeMap::new()
         } else {
             let mut map = discovered_base.targets_by_pkg.clone();
             // For any package that contains no candidate file (including all control runs),

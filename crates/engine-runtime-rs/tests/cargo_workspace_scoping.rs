@@ -1592,3 +1592,214 @@ async fn cross_package_candidate_same_name_does_not_skip_other_package_baseline(
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn explicit_examples_extra_arg_never_skips_sibling_example_target() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-examples-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_a/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_a/examples")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_b/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_b/examples")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_a\", \"crates/pkg_b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_a/Cargo.toml"),
+        "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_a/src/lib.rs"),
+        "#[test]\nfn smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_a/examples/demo_a.rs"),
+        "fn main() {}\n#[test]\nfn smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_b/Cargo.toml"),
+        "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/pkg_b/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_b/examples/demo_b.rs"),
+        "fn main() {}\n#[test]\nfn smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["smoke".to_string()];
+    let extra_args = vec!["--examples".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &extra_args,
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("explicit --examples observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "explicit --examples must run failing example in pkg_b; diag={:?}",
+        obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn nested_manifest_in_direct_tests_root_keeps_member_unscoped() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-direct-tests-toml-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/literal/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/hidden/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/hidden/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/literal\", \"crates/hidden\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/Cargo.toml"),
+        "[package]\nname = \"literal\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/literal/src/lib.rs"),
+        "#[test]\nfn base_smoke() { assert!(true); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/hidden/Cargo.toml"),
+        "[package]\nname = \"hidden\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/hidden/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    // Stray `Cargo.toml` placed directly inside `crates/hidden/tests/` must still keep `hidden`
+    // unscoped so Cargo executes `crates/hidden/tests/base.rs`.
+    std::fs::write(
+        dir.join("crates/hidden/tests/Cargo.toml"),
+        "[package]\nname = \"decoy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/hidden/tests/base.rs"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &[],
+        false,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("direct tests root manifest observation");
+
+    assert_ne!(
+        obs.outcome, "PASS",
+        "stray Cargo.toml in direct tests/ root must not hide failing test in hidden; diag={:?}",
+        obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(obs.tests_discovered, 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
