@@ -10,20 +10,39 @@ and v2, remains explicitly `UNSANDBOXED`, and still requires external authorizat
 Container isolation is a containment layer around an execution, not a proof that a campaign is
 correct. The daemon, its host kernel, the image and the AssertLedger engine remain trusted.
 
-In v4 the `bun-test-designated` adapter also runs in this backend: the Bun driver, preload and
-assertion helper are uploaded read-only beside the reporter, and the image must provide the pinned
-Bun version. On Windows, the native WSL2 engine is selected with
-`--container-runtime '["wsl.exe","-d","Ubuntu","--exec","docker"]'`. See the
+In v4 the `bun-test-designated` adapter runs in this backend, and in v6 the native `bun-test`
+adapter (including `assertledger check`) also runs directly inside the hardened container backend:
+its preload and assertion helper are uploaded read-only (`0444`, root-owned) beside the reporter,
+and the image provides `bun` (for example a digest-pinned `oven/bun` image). On Windows, the native
+WSL2 engine is selected with
+`--container-runtime '["wsl.exe","-d","Ubuntu","--exec","docker"]'` (or via the operator
+environment variable `ASSERTLEDGER_CONTAINER_RUNTIME`). See the
 [v4 migration guide](migration-verification-v4.md).
+
+## Check container readiness first
+
+Before running a campaign, verify your runtime and (optionally) pinned image without executing any
+repository code or passing `--allow-unsafe-execution`:
+
+```sh
+assertledger doctor --container
+assertledger doctor --container --container-image node@sha256:DIGEST --json
+```
 
 ## Select the backend
 
-The Git workflow selects the backend explicitly. Without `--container-image` or
-`--allow-unsafe-execution`, `check` stops before reading the repository and names both options:
+The Git workflow selects the backend explicitly. Without `--container-image` (or the operator
+environment variable `ASSERTLEDGER_CONTAINER_IMAGE`) or `--allow-unsafe-execution`, `check` stops
+before reading the repository and names both options:
 
 ```sh
 assertledger check . --before BEFORE --after AFTER --neutral NEUTRAL --neutral-reason "explicit control reason" --test tests/regression.test.js --base-test tests/base.test.js --out .assertledger/evidence --container-image node@sha256:DIGEST
 ```
+
+Operators may also set `ASSERTLEDGER_CONTAINER_IMAGE`, `ASSERTLEDGER_CONTAINER_RUNTIME`, and
+`ASSERTLEDGER_CONTAINER_TRANSPORT` in their shell environment so `check` and `verify` default to
+isolated container execution without repeating flags. Repository files (`assertledger.config.json`)
+are never trusted to set the container runtime or image.
 
 `verify` runs a v2 request whose `isolation.kind` is `container` without
 `--allow-unsafe-execution`:
@@ -141,22 +160,18 @@ accept only v1 manifests. The v1 request and manifest contracts are unchanged.
   adapter needs.
 - An interrupted AssertLedger process can leave a labeled container. Remove it with
   `docker ps --all --filter label=assertledger.execution` followed by `docker rm --force --volumes`.
-- Only Linux daemons are supported. The host side is platform-neutral Node.js: CI runs the backend
-  selection, diagnostic, archive and cleanup tests against a fake runtime on Linux, Windows and
-  macOS. The hostile scenario suite runs against real Docker Engine on Linux in CI and was run
-  locally against Docker Engine in WSL on Windows. GitHub-hosted Windows and macOS runners provide
-  no Linux daemon, so no real daemon is exercised from a macOS host.
+- Only Linux daemons are supported. The host side is the standalone Rust binary: CI runs the
+  backend selection, diagnostic, archive, `bun-test` container, and CLI tests against a fake
+  runtime on Linux, Windows and macOS (`crates/engine-runtime-rs/tests/container_isolation.rs`,
+  `crates/app/tests/container_cli.rs`), and the `Container CI / ubuntu-latest` workflow job exercises
+  a real Docker Engine daemon end-to-end (`doctor --container`, `node:test`, `bun:test`, containment
+  checks, `replay`, and zero-leak verification). GitHub-hosted Windows and macOS runners provide no
+  Linux daemon, so real-daemon CI runs on `ubuntu-latest`.
 
-## Real-daemon test suite
+## Real-daemon CI verification
 
-`tests/container-isolation-docker.test.ts` runs hostile scenarios against a real daemon: network
-egress, root file system writes, host paths, environment leakage, privileges, temporary storage
-and process count, a detached descendant after timeout, a result link, a memory limit, an absent
-image and an end-to-end `check`. It is skipped unless both variables below are set, and
-`ASSERTLEDGER_REQUIRE_CONTAINER_TESTS=1` turns a missing configuration into a failure:
-
-```sh
-ASSERTLEDGER_CONTAINER_RUNTIME='["docker"]' ASSERTLEDGER_CONTAINER_IMAGE='node@sha256:DIGEST' pnpm test
-```
-
-The suite never pulls; provide the image first.
+The `Container CI / ubuntu-latest` job in `.github/workflows/ci.yml` pulls digest-pinned Linux
+`node` and `oven/bun` images, verifies `assertledger doctor --container`, executes end-to-end
+`assertledger check` and `assertledger replay` campaigns for both `node:test` and `bun:test`
+without `--allow-unsafe-execution`, verifies read-only root filesystem and zero host-environment
+leakage, and confirms zero leftover containers labeled `assertledger.execution`.

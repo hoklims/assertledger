@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bun_verify::execute_bun_test_observation;
+use crate::bun_verify::execute_bun_test_observation_with_backend;
 use crate::cargo_verify::{CargoVerifyConfig, execute_cargo_test_observation};
 use crate::container::{
     ContainerBackend, ContainerExecution, prepare_container_backend, run_container_execution,
@@ -1228,6 +1228,7 @@ async fn execute_single_observation(
                 timeout_ms,
                 maximum_output_bytes: max_output_bytes,
                 result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+                result_files: Vec::new(),
             };
             let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
             let parsed = res
@@ -1400,30 +1401,7 @@ async fn execute_single_observation(
     }
 
     if adapter_kind == "bun-test" {
-        if container_backend.is_some() {
-            let empty_digest = sha256_bytes(&[]);
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "INFRA_ERROR".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: 0,
-                    exit_code: None,
-                    stdout_digest: empty_digest.clone(),
-                    stderr_digest: empty_digest,
-                },
-                Some(
-                    "bun-test does not support container isolation directly; use trusted-local or windows-native isolation"
-                        .to_string(),
-                ),
-            ));
-        }
-        let bun_res = execute_bun_test_observation(
+        let bun_res = execute_bun_test_observation_with_backend(
             adapter_exec,
             base_test_files,
             &cand_rel_paths,
@@ -1433,6 +1411,7 @@ async fn execute_single_observation(
             env_map,
             timeout_ms,
             max_output_bytes,
+            container_backend,
         )
         .await?;
         return Ok((
@@ -1596,6 +1575,7 @@ async fn execute_single_observation(
                 timeout_ms,
                 maximum_output_bytes: max_output_bytes,
                 result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+                result_files: Vec::new(),
             };
             let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
             let parsed = res

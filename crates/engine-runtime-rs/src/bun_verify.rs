@@ -13,9 +13,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::container::{ContainerBackend, ContainerExecution, run_container_execution};
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
 use engine_rs::adapters::runtime_facts::{
     RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
+};
+use engine_rs::container::{
+    CONTAINER_ASSET_DIRECTORY, CONTAINER_OUT_DIR, CONTAINER_WORKSPACE, ContainerAsset,
 };
 use indexmap::IndexMap;
 use serde_json::Value;
@@ -689,6 +693,36 @@ fn detect_bun_operational_or_collection_error(stderr: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Normalizes a POSIX path reported inside a Linux container against `container_root`
+/// (e.g. `/assertledger/repository/tests/reg.test.ts` -> `tests/reg.test.ts`), preserving
+/// Linux case sensitivity regardless of the host OS and rejecting paths escaping the root.
+fn normalize_container_path_key(raw_file: &str, container_root: &str) -> Option<String> {
+    if !raw_file.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in raw_file.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            part => stack.push(part),
+        }
+    }
+    let root_segs: Vec<&str> = container_root
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if root_segs.is_empty() || stack.len() <= root_segs.len() {
+        return None;
+    }
+    if stack[..root_segs.len()] != root_segs[..] {
+        return None;
+    }
+    Some(stack[root_segs.len()..].join("/"))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_bun_test_observation(
     adapter_exec: &str,
@@ -700,6 +734,34 @@ pub async fn execute_bun_test_observation(
     env_map: &IndexMap<String, String>,
     timeout_ms: u64,
     max_output_bytes: usize,
+) -> Result<BunVerifyOutcome, String> {
+    execute_bun_test_observation_with_backend(
+        adapter_exec,
+        base_test_files,
+        cand_rel_paths,
+        has_candidate,
+        workspace,
+        run_dir,
+        env_map,
+        timeout_ms,
+        max_output_bytes,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_bun_test_observation_with_backend(
+    adapter_exec: &str,
+    base_test_files: &[String],
+    cand_rel_paths: &[String],
+    has_candidate: bool,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
 ) -> Result<BunVerifyOutcome, String> {
     let mut test_files: Vec<String> = base_test_files.to_vec();
     for p in cand_rel_paths {
@@ -721,61 +783,140 @@ pub async fn execute_bun_test_observation(
         });
     }
 
-    let preload_path = run_dir.join("bun-preload.mjs");
-    let assertions_path = run_dir.join("bun-assertions.mjs");
-    let events_path = run_dir.join("bun-events.jsonl");
-    let junit_path = run_dir.join("bun-junit.xml");
-    std::fs::write(&assertions_path, engine_rs::assets::BUN_ASSERTIONS_MJS)
-        .map_err(|e| format!("BUN_ASSERTIONS_WRITE_FAILED: {e}"))?;
-    std::fs::write(&preload_path, BUN_VERIFY_PRELOAD_MJS)
-        .map_err(|e| format!("BUN_PRELOAD_WRITE_FAILED: {e}"))?;
-    let _ = std::fs::remove_file(&events_path);
-    let _ = std::fs::remove_file(&junit_path);
-
     let hmac_key = generate_hmac_key();
     let hmac_key_hex = hex_encode(&hmac_key);
 
     let canonical_workspace =
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
 
-    let mut env = env_map.clone();
-    env.insert(
-        "ASSERTLEDGER_BUN_ROOT".to_string(),
-        canonical_workspace.to_string_lossy().into_owned(),
-    );
-    env.insert(
-        "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
-        events_path.to_string_lossy().into_owned(),
-    );
-    env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
-
-    let mut args = vec![
-        "test".to_string(),
-        "--max-concurrency=1".to_string(),
-        "--retry=0".to_string(),
-        "--preload".to_string(),
-        preload_path.to_string_lossy().into_owned(),
-        "--reporter=junit".to_string(),
-        format!("--reporter-outfile={}", junit_path.display()),
-    ];
-    for file in &test_files {
-        let normalized = file.replace('\\', "/");
-        if normalized.starts_with("./") {
-            args.push(normalized);
-        } else {
-            args.push(format!("./{normalized}"));
+    let is_container = container_backend.is_some();
+    let (
+        proc_res,
+        container_junit_bytes,
+        container_events_bytes,
+        local_junit_path,
+        local_events_path,
+    ) = if let Some(backend) = container_backend {
+        const BUN_JUNIT_NAME: &str = "bun-junit.xml";
+        const BUN_EVENTS_NAME: &str = "bun-events.jsonl";
+        let mut env = IndexMap::new();
+        let declared_env_names: HashSet<&str> = backend
+            .isolation
+            .environment
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for (k, v) in [("HOME", "/tmp"), ("TMPDIR", "/tmp"), ("BUN_TMPDIR", "/tmp")] {
+            if !declared_env_names.contains(k) {
+                env.insert(k.to_string(), v.to_string());
+            }
         }
-    }
+        env.insert(
+            "ASSERTLEDGER_BUN_ROOT".to_string(),
+            CONTAINER_WORKSPACE.to_string(),
+        );
+        env.insert(
+            "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
+            format!("{CONTAINER_OUT_DIR}/{BUN_EVENTS_NAME}"),
+        );
+        env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
 
-    let proc_res: ProcessResult = run_process(ProcessInput {
-        executable: adapter_exec.to_string(),
-        args,
-        cwd: canonical_workspace.to_string_lossy().into_owned(),
-        environment: env,
-        timeout_ms,
-        maximum_output_bytes: max_output_bytes,
-    })
-    .await?;
+        let mut args = vec![
+            "test".to_string(),
+            "--max-concurrency=1".to_string(),
+            "--retry=0".to_string(),
+            "--preload".to_string(),
+            format!("{CONTAINER_ASSET_DIRECTORY}/bun-preload.mjs"),
+            "--reporter=junit".to_string(),
+            format!("--reporter-outfile={CONTAINER_OUT_DIR}/{BUN_JUNIT_NAME}"),
+        ];
+        for file in &test_files {
+            let normalized = file.replace('\\', "/");
+            if normalized.starts_with("./") {
+                args.push(normalized);
+            } else {
+                args.push(format!("./{normalized}"));
+            }
+        }
+
+        let exec = ContainerExecution {
+            workspace: workspace.to_string_lossy().into_owned(),
+            reporter_source: None,
+            assets: vec![
+                ContainerAsset {
+                    name: "bun-preload.mjs".to_string(),
+                    content: BUN_VERIFY_PRELOAD_MJS.to_string(),
+                },
+                ContainerAsset {
+                    name: "bun-assertions.mjs".to_string(),
+                    content: engine_rs::assets::BUN_ASSERTIONS_MJS.to_string(),
+                },
+            ],
+            executable: adapter_exec.to_string(),
+            args,
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+            result_files: vec![BUN_JUNIT_NAME.to_string(), BUN_EVENTS_NAME.to_string()],
+        };
+        let mut exec_res =
+            run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+        let junit_opt = exec_res.results.remove(BUN_JUNIT_NAME);
+        let events_opt = exec_res.results.remove(BUN_EVENTS_NAME);
+        (exec_res.process, junit_opt, events_opt, None, None)
+    } else {
+        let preload_path = run_dir.join("bun-preload.mjs");
+        let assertions_path = run_dir.join("bun-assertions.mjs");
+        let events_path = run_dir.join("bun-events.jsonl");
+        let junit_path = run_dir.join("bun-junit.xml");
+        std::fs::write(&assertions_path, engine_rs::assets::BUN_ASSERTIONS_MJS)
+            .map_err(|e| format!("BUN_ASSERTIONS_WRITE_FAILED: {e}"))?;
+        std::fs::write(&preload_path, BUN_VERIFY_PRELOAD_MJS)
+            .map_err(|e| format!("BUN_PRELOAD_WRITE_FAILED: {e}"))?;
+        let _ = std::fs::remove_file(&events_path);
+        let _ = std::fs::remove_file(&junit_path);
+
+        let mut env = env_map.clone();
+        env.insert(
+            "ASSERTLEDGER_BUN_ROOT".to_string(),
+            canonical_workspace.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
+            events_path.to_string_lossy().into_owned(),
+        );
+        env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
+
+        let mut args = vec![
+            "test".to_string(),
+            "--max-concurrency=1".to_string(),
+            "--retry=0".to_string(),
+            "--preload".to_string(),
+            preload_path.to_string_lossy().into_owned(),
+            "--reporter=junit".to_string(),
+            format!("--reporter-outfile={}", junit_path.display()),
+        ];
+        for file in &test_files {
+            let normalized = file.replace('\\', "/");
+            if normalized.starts_with("./") {
+                args.push(normalized);
+            } else {
+                args.push(format!("./{normalized}"));
+            }
+        }
+
+        let proc_res: ProcessResult = run_process(ProcessInput {
+            executable: adapter_exec.to_string(),
+            args,
+            cwd: canonical_workspace.to_string_lossy().into_owned(),
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+        })
+        .await?;
+        (proc_res, None, None, Some(junit_path), Some(events_path))
+    };
 
     if proc_res.outcome == ProcessOutcome::Timeout {
         return Ok(BunVerifyOutcome {
@@ -813,7 +954,13 @@ pub async fn execute_bun_test_observation(
     }
 
     // Read JUnit XML report
-    let junit_bytes = match std::fs::read(&junit_path) {
+    let junit_read_res: Result<Vec<u8>, String> = if is_container {
+        container_junit_bytes.ok_or_else(|| "missing container JUnit archive".to_string())
+    } else {
+        std::fs::read(local_junit_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let junit_bytes = match junit_read_res {
         Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
         Ok(b) => {
             return Ok(BunVerifyOutcome {
@@ -902,7 +1049,13 @@ pub async fn execute_bun_test_observation(
     }
 
     // Read & verify HMAC-signed preload events
-    let events_bytes = match std::fs::read(&events_path) {
+    let events_read_res: Result<Vec<u8>, String> = if is_container {
+        container_events_bytes.ok_or_else(|| "missing container preload events archive".to_string())
+    } else {
+        std::fs::read(local_events_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let events_bytes = match events_read_res {
         Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
         Ok(b) => {
             return Ok(BunVerifyOutcome {
@@ -1006,6 +1159,8 @@ pub async fn execute_bun_test_observation(
                 let raw_file = event_val.get("file").and_then(Value::as_str).unwrap_or("");
                 let rel_key = if raw_file.is_empty() {
                     String::new()
+                } else if is_container {
+                    normalize_container_path_key(raw_file, CONTAINER_WORKSPACE).unwrap_or_default()
                 } else {
                     normalize_path_key(Path::new(raw_file), &canonical_workspace)
                         .unwrap_or_default()
@@ -1085,7 +1240,7 @@ pub async fn execute_bun_test_observation(
         .map(|p| {
             let clean = p.replace('\\', "/");
             let clean = clean.trim_start_matches("./");
-            if cfg!(windows) {
+            if !is_container && cfg!(windows) {
                 clean.to_ascii_lowercase()
             } else {
                 clean.to_string()

@@ -2581,9 +2581,6 @@ async fn qualify(
         if !is_vitest && !is_bun_test && (test.ends_with(".jsx") || test.ends_with(".tsx")) {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }
-        if is_bun_test && is_container {
-            return Err("GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED".to_string());
-        }
         if is_cargo_test && is_container {
             return Err("GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED".to_string());
         }
@@ -2681,7 +2678,7 @@ async fn qualify(
             .or_else(|| inferred_cargo_package.clone());
         let limits = ContainerLimits::default();
         let request = json!({
-            "schemaVersion": if is_cargo_test || is_vitest { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
+            "schemaVersion": if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
             "repository": {
                 "root": snapshot.to_string_lossy(),
                 "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],

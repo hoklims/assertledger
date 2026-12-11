@@ -117,11 +117,10 @@ pub(super) fn emit_check_error(
             "Refused to write proof artifacts through a symlink or reparse point.",
             "Point '--out' to a regular directory inside the repository.",
         ),
-        "GIT_REGRESSION_BUN_CONTAINER_UNSUPPORTED"
-        | "GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED"
+        "GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED"
         | "GIT_REGRESSION_VITEST_CONTAINER_UNSUPPORTED" => (
-            "Container isolation is not supported directly for bun-test/cargo-test/vitest inside 'assertledger check'.",
-            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a v6 verification request.",
+            "Container isolation is not supported directly for cargo-test/vitest inside 'assertledger check' yet.",
+            "Re-run with '--allow-unsafe-execution' on trusted local code, or use 'assertledger verify' with a supported adapter.",
         ),
         "GIT_RUNTIME_DEPENDENCIES_UNSUPPORTED" => (
             "'assertledger check' requires a self-contained Git snapshot without runtime package.json dependencies.",
@@ -155,10 +154,36 @@ pub(super) fn emit_check_error(
             "One or more control worlds failed to discover and pass the baseline tests (see the diagnostic detail in reasonCode).",
             "Check the reported world/outcome (for slow Rust builds increase '--timeout-ms', or verify '--base-test' passes on all three revisions).",
         ),
-        _ => (
-            "Git regression check failed with the reported reason code.",
-            "Inspect the reasonCode and arguments, or use 'assertledger verify' for custom multi-package campaigns.",
-        ),
+        other => {
+            if let Some(entry) = contracts_rs::diagnostic_catalogue::lookup_diagnostic(other) {
+                let mut next = entry.next_action.to_string();
+                if matches!(
+                    other,
+                    "CONTAINER_RUNTIME_NOT_FOUND" | "CONTAINER_RUNTIME_UNAVAILABLE"
+                ) {
+                    next.push_str(
+                        " Run 'assertledger doctor --container' to inspect container readiness (on Windows with WSL2 Docker, pass --container-runtime '[\"wsl.exe\",\"-d\",\"Ubuntu\",\"--exec\",\"docker\"]' or set ASSERTLEDGER_CONTAINER_RUNTIME).",
+                    );
+                }
+                let payload = json!({
+                    "schemaVersion": "1.0.0",
+                    "status": "ERROR",
+                    "reasonCode": cleaned,
+                    "explanation": entry.explanation,
+                    "nextAction": next,
+                });
+                let _ = write_json_value(stdout, &payload);
+                return if is_validation_error_code(cleaned) {
+                    ExitCode::from(4)
+                } else {
+                    ExitCode::from(5)
+                };
+            }
+            (
+                "Git regression check failed with the reported reason code.",
+                "Inspect the reasonCode and arguments, or use 'assertledger verify' for custom multi-package campaigns.",
+            )
+        }
     };
     let payload = json!({
         "schemaVersion": "1.0.0",

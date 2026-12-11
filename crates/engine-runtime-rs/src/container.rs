@@ -9,11 +9,12 @@ use crate::process::{
 };
 use engine_rs::common::{compare_ordinal, is_safe_integer, sha256_hex};
 use engine_rs::container::{
-    CONTAINER_RESULT_FILE, CONTAINER_ROOT, CONTAINER_WORKSPACE, CachedUploadArchive,
-    ContainerAsset, ContainerBackendRecord, ContainerControlsRecord, ContainerImageRecord,
-    ContainerIsolation, ContainerRuntimeRecord, ContainerUploadArchives,
+    CONTAINER_OUT_DIR, CONTAINER_RESULT_FILE, CONTAINER_ROOT, CONTAINER_WORKSPACE,
+    CachedUploadArchive, ContainerAsset, ContainerBackendRecord, ContainerControlsRecord,
+    ContainerImageRecord, ContainerIsolation, ContainerRuntimeRecord, ContainerUploadArchives,
     build_compressed_upload_archive, parse_container_runtime_command,
-    read_container_result_archive,
+    read_container_named_file_archive, read_container_result_archive,
+    validate_container_output_file_name,
 };
 use engine_rs::js;
 use engine_rs::runtime_trace::{RuntimeTraceContext, trace_operation, with_runtime_trace};
@@ -55,12 +56,26 @@ pub struct ContainerExecution {
     pub timeout_ms: u64,
     pub maximum_output_bytes: usize,
     pub result_maximum_bytes: Option<usize>,
+    /// Optional list of single-segment filenames under `/assertledger/out/` to extract back
+    /// individually via bounded `cp` archives. When empty, falls back to the legacy single
+    /// `/assertledger/out/result.json` file.
+    pub result_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ContainerExecutionResult {
     pub process: ProcessResult,
     pub result: Option<Vec<u8>>,
+    pub results: HashMap<String, Vec<u8>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ContainerRuntimeProbe {
+    pub runtime_command: Vec<String>,
+    pub runtime: ContainerRuntimeRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<ContainerImageRecord>,
 }
 
 fn bounded_string(value: Option<&Value>, max_len: usize, min_len: usize) -> Option<&str> {
@@ -199,16 +214,12 @@ async fn run_runtime_cmd(
     Ok(result)
 }
 
-pub async fn prepare_container_backend(
-    command: &[String],
-    isolation: ContainerIsolation,
+async fn probe_runtime_record(
+    validated_cmd: &[String],
     working_directory: &str,
-) -> Result<ContainerBackend, String> {
-    let cmd_val = Value::Array(command.iter().map(|s| Value::String(s.clone())).collect());
-    let validated_cmd = parse_container_runtime_command(&cmd_val)?;
-
+) -> Result<ContainerRuntimeRecord, String> {
     let version = run_runtime_cmd(
-        &validated_cmd,
+        validated_cmd,
         working_directory,
         None,
         None,
@@ -246,7 +257,7 @@ pub async fn prepare_container_backend(
     }
 
     let info_res = run_runtime_cmd(
-        &validated_cmd,
+        validated_cmd,
         working_directory,
         None,
         None,
@@ -281,8 +292,31 @@ pub async fn prepare_container_backend(
         security_options.push(s.to_string());
     }
 
+    Ok(ContainerRuntimeRecord {
+        client_version,
+        server_version,
+        server_os: "linux".to_string(),
+        server_architecture: server_arch,
+        cgroup_version,
+        security_options,
+    })
+}
+
+async fn inspect_pinned_image(
+    validated_cmd: &[String],
+    image_ref: &str,
+    working_directory: &str,
+) -> Result<ContainerImageRecord, String> {
+    let sha_re = re_sha256_prefixed()?;
+    let Some((_, digest)) = image_ref.rsplit_once('@') else {
+        return Err("CONTAINER_IMAGE_REFERENCE_INVALID".to_string());
+    };
+    if image_ref.starts_with('-') || !sha_re.is_match(digest) {
+        return Err("CONTAINER_IMAGE_REFERENCE_INVALID".to_string());
+    }
+
     let inspected = run_runtime_cmd(
-        &validated_cmd,
+        validated_cmd,
         working_directory,
         None,
         None,
@@ -290,7 +324,7 @@ pub async fn prepare_container_backend(
             "image".to_string(),
             "inspect".to_string(),
             "--format={{json .}}".to_string(),
-            isolation.image.clone(),
+            image_ref.to_string(),
         ],
         CONTROL_TIMEOUT_MS,
         CONTROL_OUTPUT_BYTES,
@@ -307,11 +341,6 @@ pub async fn prepare_container_backend(
     if image.get("Os").and_then(Value::as_str) != Some("linux") {
         return Err("CONTAINER_IMAGE_PLATFORM_UNSUPPORTED".to_string());
     }
-    let digest = isolation
-        .image
-        .rsplit_once('@')
-        .map(|(_, d)| d)
-        .unwrap_or("");
     let image_id = image
         .get("Id")
         .and_then(Value::as_str)
@@ -320,7 +349,6 @@ pub async fn prepare_container_backend(
     let architecture = bounded_string(image.get("Architecture"), 64, 1)
         .ok_or_else(|| "CONTAINER_IMAGE_DIGEST_MISMATCH".to_string())?
         .to_string();
-    let sha_re = re_sha256_prefixed()?;
     let repo_digests = image.get("RepoDigests").and_then(Value::as_array);
     let matches_digest = image_id == digest
         || repo_digests.is_some_and(|arr| {
@@ -333,23 +361,50 @@ pub async fn prepare_container_backend(
         return Err("CONTAINER_IMAGE_DIGEST_MISMATCH".to_string());
     }
 
+    Ok(ContainerImageRecord {
+        reference: image_ref.to_string(),
+        id: image_id,
+        os: "linux".to_string(),
+        architecture,
+    })
+}
+
+/// Probes the operator-configured container runtime (and optional digest-pinned image)
+/// without creating any container or executing repository code.
+pub async fn probe_container_runtime(
+    command: &[String],
+    image_ref: Option<&str>,
+    working_directory: &str,
+) -> Result<ContainerRuntimeProbe, String> {
+    let cmd_val = Value::Array(command.iter().map(|s| Value::String(s.clone())).collect());
+    let validated_cmd = parse_container_runtime_command(&cmd_val)?;
+    let runtime = probe_runtime_record(&validated_cmd, working_directory).await?;
+    let image = match image_ref {
+        Some(img) => Some(inspect_pinned_image(&validated_cmd, img, working_directory).await?),
+        None => None,
+    };
+    Ok(ContainerRuntimeProbe {
+        runtime_command: validated_cmd,
+        runtime,
+        image,
+    })
+}
+
+pub async fn prepare_container_backend(
+    command: &[String],
+    isolation: ContainerIsolation,
+    working_directory: &str,
+) -> Result<ContainerBackend, String> {
+    let cmd_val = Value::Array(command.iter().map(|s| Value::String(s.clone())).collect());
+    let validated_cmd = parse_container_runtime_command(&cmd_val)?;
+    let runtime = probe_runtime_record(&validated_cmd, working_directory).await?;
+    let image = inspect_pinned_image(&validated_cmd, &isolation.image, working_directory).await?;
+
     let record = ContainerBackendRecord {
         kind: "container".to_string(),
         level: "CONTAINER".to_string(),
-        image: ContainerImageRecord {
-            reference: isolation.image.clone(),
-            id: image_id,
-            os: "linux".to_string(),
-            architecture,
-        },
-        runtime: ContainerRuntimeRecord {
-            client_version,
-            server_version,
-            server_os: "linux".to_string(),
-            server_architecture: server_arch,
-            cgroup_version,
-            security_options,
-        },
+        image,
+        runtime,
         controls: ContainerControlsRecord {
             network: "none".to_string(),
             root_filesystem: "read-only".to_string(),
@@ -410,6 +465,17 @@ async fn run_single_container_execution(
     execution: &ContainerExecution,
     working_directory: &str,
 ) -> Result<ContainerExecutionResult, String> {
+    if execution.result_files.len() > 16 {
+        return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
+    }
+    let mut seen_result_files =
+        std::collections::HashSet::with_capacity(execution.result_files.len());
+    for file_name in &execution.result_files {
+        validate_container_output_file_name(file_name)?;
+        if !seen_result_files.insert(file_name.as_str()) {
+            return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
+        }
+    }
     let limits = &backend.isolation.limits;
     let seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = format!("assertledger-{}-{seq}", std::process::id());
@@ -477,6 +543,7 @@ async fn run_single_container_execution(
         Ok(ref c) if c.process.outcome != ProcessOutcome::Pass => Ok(ContainerExecutionResult {
             process: infrastructure_failure(Some(c)),
             result: None,
+            results: HashMap::new(),
         }),
         Ok(_) => {
             created_ok = true;
@@ -506,6 +573,7 @@ async fn run_single_container_execution(
                             Ok(ContainerExecutionResult {
                                 process: infrastructure_failure(Some(u)),
                                 result: None,
+                                results: HashMap::new(),
                             })
                         }
                         Ok(_) => {
@@ -657,6 +725,7 @@ async fn start_and_collect(
         return Ok(ContainerExecutionResult {
             process: p,
             result: None,
+            results: HashMap::new(),
         });
     }
 
@@ -709,6 +778,44 @@ async fn start_and_collect(
                 return Ok(ContainerExecutionResult {
                     process: proc_res,
                     result: None,
+                    results: HashMap::new(),
+                });
+            }
+            if !execution.result_files.is_empty() {
+                let mut results = HashMap::with_capacity(execution.result_files.len());
+                for file_name in &execution.result_files {
+                    let copied = run_runtime_cmd(
+                        command,
+                        working_directory,
+                        ctrl,
+                        Some(trace_ctx),
+                        &[
+                            "cp".to_string(),
+                            format!("{name}:{CONTAINER_OUT_DIR}/{file_name}"),
+                            "-".to_string(),
+                        ],
+                        CONTROL_TIMEOUT_MS,
+                        max_bytes.saturating_add(RESULT_ARCHIVE_OVERHEAD_BYTES),
+                        None,
+                        None,
+                    )
+                    .await?;
+                    if copied.process.outcome == ProcessOutcome::Pass
+                        && !copied.process.stdout.truncated
+                        && let Some(bytes) = read_container_named_file_archive(
+                            &copied.stdout_bytes,
+                            file_name,
+                            max_bytes,
+                        )
+                    {
+                        results.insert(file_name.clone(), bytes);
+                    }
+                }
+                let legacy_result = results.get("result.json").cloned();
+                return Ok(ContainerExecutionResult {
+                    process: proc_res,
+                    result: legacy_result,
+                    results,
                 });
             }
             let copied = run_runtime_cmd(
@@ -737,6 +844,7 @@ async fn start_and_collect(
             Ok(ContainerExecutionResult {
                 process: proc_res,
                 result,
+                results: HashMap::new(),
             })
         }
         other => {
@@ -759,6 +867,7 @@ async fn start_and_collect(
             Ok(ContainerExecutionResult {
                 process: infrastructure_failure(Some(&run)),
                 result: None,
+                results: HashMap::new(),
             })
         }
     }

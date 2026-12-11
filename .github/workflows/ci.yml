@@ -264,3 +264,164 @@ jobs:
           assert stderr_text == "", f"expected empty stderr from MCP server, got: {stderr_text!r}"
           print("MCP stdio smoke check passed (37 read-only tools, empty stderr).")
           PY
+
+  container-docker:
+    name: Container CI / ubuntu-latest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+      - name: Build assertledger binary
+        run: cargo build --bin assertledger
+      - name: Pull pinned Node and Bun images
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull node:22-slim
+          docker pull oven/bun:1-slim
+          NODE_IMG="$(docker image inspect node:22-slim --format '{{index .RepoDigests 0}}')"
+          BUN_IMG="$(docker image inspect oven/bun:1-slim --format '{{index .RepoDigests 0}}')"
+          echo "NODE_IMG=${NODE_IMG}" >> "${GITHUB_ENV}"
+          echo "BUN_IMG=${BUN_IMG}" >> "${GITHUB_ENV}"
+          echo "Resolved NODE_IMG=${NODE_IMG}"
+          echo "Resolved BUN_IMG=${BUN_IMG}"
+      - name: Live Docker container isolation suite (doctor, node:test, bun:test, hostile controls)
+        shell: bash
+        env:
+          ASSERTLEDGER_HOST_SECRET: "top-secret-must-never-leak"
+        run: |
+          set -euo pipefail
+          BIN="${PWD}/target/debug/assertledger"
+          test -x "${BIN}"
+
+          # 1. Container readiness check via `doctor --container` (no --allow-unsafe-execution)
+          "${BIN}" doctor --container --container-image "${NODE_IMG}" --json | jq -e '
+            .status == "READY"
+            and .runtime.serverOs == "linux"
+            and .image.os == "linux"
+          ' > /dev/null
+          "${BIN}" doctor --container --container-image "${BUN_IMG}" --json | jq -e '
+            .status == "READY"
+            and .image.os == "linux"
+          ' > /dev/null
+
+          # 2. End-to-end `assertledger check` in container for node:test + replay
+          NODE_REPO="${RUNNER_TEMP}/node-container-repo"
+          rm -rf "${NODE_REPO}"
+          mkdir -p "${NODE_REPO}/src" "${NODE_REPO}/tests"
+          git -C "${NODE_REPO}" init -q
+          git -C "${NODE_REPO}" config user.name "CI"
+          git -C "${NODE_REPO}" config user.email "ci@assertledger.local"
+          git -C "${NODE_REPO}" config commit.gpgsign false
+          printf '{"name":"node-ci","type":"module"}\n' > "${NODE_REPO}/package.json"
+          printf 'export function add(a, b) { return a - b; }\n' > "${NODE_REPO}/src/calc.js"
+          cat > "${NODE_REPO}/tests/base.test.js" <<'EOF'
+          import test from "node:test";
+          import assert from "node:assert/strict";
+          test("base passes", () => { assert.equal(2 + 2, 4); });
+          EOF
+          git -C "${NODE_REPO}" add -A
+          git -C "${NODE_REPO}" commit -q -m "bug"
+          BEFORE_NODE="$(git -C "${NODE_REPO}" rev-parse HEAD)"
+
+          printf 'export function add(a, b) { return a + b; }\n' > "${NODE_REPO}/src/calc.js"
+          cat > "${NODE_REPO}/tests/regression.test.js" <<'EOF'
+          import test from "node:test";
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          import { add } from "../src/calc.js";
+
+          test("regression catches bug and verifies container containment", () => {
+            assert.equal(process.env.ASSERTLEDGER_HOST_SECRET, undefined);
+            assert.throws(() => fs.writeFileSync("/assertledger-ro-probe", "nope"));
+            assert.equal(add(2, 3), 5);
+          });
+          EOF
+          git -C "${NODE_REPO}" add -A
+          git -C "${NODE_REPO}" commit -q -m "fix"
+          AFTER_NODE="$(git -C "${NODE_REPO}" rev-parse HEAD)"
+
+          "${BIN}" check "${NODE_REPO}" \
+            --before "${BEFORE_NODE}" \
+            --after "${AFTER_NODE}" \
+            --neutral "${AFTER_NODE}" \
+            --neutral-reason "fixed head" \
+            --test tests/regression.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out \
+            --overwrite \
+            --container-image "${NODE_IMG}" \
+            --json > "${RUNNER_TEMP}/node-manifest.json"
+          jq -e '
+            .decision.status == "VERIFIED"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+            and .evidenceContext.execution.backend.kind == "container"
+            and .evidenceContext.execution.backend.controls.network == "none"
+            and .evidenceContext.execution.backend.controls.rootFilesystem == "read-only"
+          ' "${RUNNER_TEMP}/node-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/node-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 3. End-to-end `assertledger check` in container for bun:test via ASSERTLEDGER_CONTAINER_IMAGE + replay
+          BUN_REPO="${RUNNER_TEMP}/bun-container-repo"
+          rm -rf "${BUN_REPO}"
+          mkdir -p "${BUN_REPO}/src" "${BUN_REPO}/tests"
+          git -C "${BUN_REPO}" init -q
+          git -C "${BUN_REPO}" config user.name "CI"
+          git -C "${BUN_REPO}" config user.email "ci@assertledger.local"
+          git -C "${BUN_REPO}" config commit.gpgsign false
+          printf '{"name":"bun-ci","type":"module"}\n' > "${BUN_REPO}/package.json"
+          printf 'export function multiply(a, b) { return a + b; }\n' > "${BUN_REPO}/src/math.ts"
+          cat > "${BUN_REPO}/tests/base.test.ts" <<'EOF'
+          import { test, expect } from "bun:test";
+          test("base passes", () => { expect(1 + 1).toBe(2); });
+          EOF
+          git -C "${BUN_REPO}" add -A
+          git -C "${BUN_REPO}" commit -q -m "bug"
+          BEFORE_BUN="$(git -C "${BUN_REPO}" rev-parse HEAD)"
+
+          printf 'export function multiply(a, b) { return a * b; }\n' > "${BUN_REPO}/src/math.ts"
+          cat > "${BUN_REPO}/tests/regression.test.ts" <<'EOF'
+          import { test, expect } from "bun:test";
+          import fs from "node:fs";
+          import { multiply } from "../src/math.ts";
+
+          test("regression catches bug inside isolated bun container", () => {
+            expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();
+            expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
+            expect(multiply(3, 4)).toBe(12);
+          });
+          EOF
+          git -C "${BUN_REPO}" add -A
+          git -C "${BUN_REPO}" commit -q -m "fix"
+          AFTER_BUN="$(git -C "${BUN_REPO}" rev-parse HEAD)"
+
+          ASSERTLEDGER_CONTAINER_IMAGE="${BUN_IMG}" "${BIN}" check "${BUN_REPO}" \
+            --before "${BEFORE_BUN}" \
+            --after "${AFTER_BUN}" \
+            --neutral "${AFTER_BUN}" \
+            --neutral-reason "fixed head" \
+            --test tests/regression.test.ts \
+            --base-test tests/base.test.ts \
+            --out .assertledger/out \
+            --overwrite \
+            --json > "${RUNNER_TEMP}/bun-manifest.json"
+          jq -e '
+            .schemaVersion == "6.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "bun-test"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+            and .evidenceContext.execution.backend.kind == "container"
+          ' "${RUNNER_TEMP}/bun-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/bun-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 4. Verify zero leaked containers labeled assertledger.execution
+          LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
+          test -z "${LEFTOVER}"
+          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, replay, zero leaks)."
