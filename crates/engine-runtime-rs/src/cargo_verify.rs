@@ -5210,7 +5210,7 @@ fn discover_baseline_targets_and_tests(
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
         let canon_dir = engine_rs::common::node_realpath(&dir).unwrap_or_else(|_| dir.clone());
-        if !visited_dirs.insert(canon_dir) {
+        if !visited_dirs.insert(canon_dir.clone()) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -5221,11 +5221,37 @@ fn discover_baseline_targets_and_tests(
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if matches!(
+            let is_pruned_name = matches!(
                 name_str.as_ref(),
                 ".git" | "node_modules" | ".assertledger" | ".testforge"
-            ) || is_cargo_build_output_dir(&path)
-            {
+            );
+            let is_build_dir = !is_pruned_name && is_cargo_build_output_dir(&path);
+            if is_pruned_name || is_build_dir {
+                // A Rust crate can legitimately declare `mod node_modules;` or `mod target;`
+                // inside its source tree (or place a decoy `CACHEDIR.TAG` beside `mod.rs`).
+                // Mark the enclosing workspace member unscoped before pruning so Pass 1 never
+                // skips hidden baseline tests beneath a pruned directory.
+                let inside_src_or_tests = dir.strip_prefix(workspace).ok().is_some_and(|rel| {
+                    rel.components().any(|c| {
+                        matches!(c.as_os_str().to_string_lossy().as_ref(), "src" | "tests")
+                    })
+                });
+                let has_mod_rs = std::fs::symlink_metadata(path.join("mod.rs"))
+                    .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+                if name_str.as_ref() == "node_modules" || inside_src_or_tests || has_mod_rs {
+                    if let Some(members) = workspace_members {
+                        let enclosing = members
+                            .iter()
+                            .filter(|(m_dir, _)| canon_dir.starts_with(m_dir))
+                            .max_by_key(|(m_dir, _)| m_dir.components().count())
+                            .map(|(_, pkg)| pkg.clone());
+                        if let Some(enclosing_pkg) = enclosing {
+                            unscoped_pkgs.insert(enclosing_pkg);
+                        }
+                    } else {
+                        has_unscoped_generated_tests = true;
+                    }
+                }
                 continue;
             }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {

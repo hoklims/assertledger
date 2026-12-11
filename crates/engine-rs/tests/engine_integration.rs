@@ -1373,7 +1373,7 @@ async fn audit_falls_back_cleanly_on_non_regular_ignore_files() {
         run_case_git(&["config", "core.ignorecase", "true"]);
         std::fs::write(case_repo.join(".gitignore"), "generated/\n").unwrap();
         std::fs::write(case_repo.join("Generated/file.js"), "export const v = 1;\n").unwrap();
-        run_case_git(&["add", ".gitignore", "Generated/file.js"]);
+        run_case_git(&["add", "-f", ".gitignore", "Generated/file.js"]);
         run_case_git(&["commit", "-q", "-m", "init"]);
         std::fs::rename(case_repo.join("Generated"), case_repo.join("generated")).unwrap();
 
