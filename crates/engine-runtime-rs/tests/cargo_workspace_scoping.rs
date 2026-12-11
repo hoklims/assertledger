@@ -2019,3 +2019,219 @@ async fn required_features_target_in_candidate_package_is_not_forced_in_pass1() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn explicit_test_target_retains_non_candidate_packages_in_pass1() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-test-target-noncand-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg_a/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_a/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_b/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg_b/tests")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/broken_unused/src")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg_a\", \"crates/pkg_b\", \"crates/broken_unused\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_a/Cargo.toml"),
+        "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/pkg_a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_a/tests/base.rs"),
+        "#[test]\nfn base_smoke() { assert_eq!(1, 2); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg_b/Cargo.toml"),
+        "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("crates/pkg_b/src/lib.rs"), "pub fn b() {}\n").unwrap();
+    let cand_content = "#[test]\nfn base_smoke() { assert!(true); }\n#[test]\nfn detects_cand() { assert_eq!(2, 3); }\n";
+    std::fs::write(dir.join("crates/pkg_b/tests/base.rs"), cand_content).unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/Cargo.toml"),
+        "[package]\nname = \"broken_unused\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/broken_unused/src/lib.rs"),
+        "const _BROKEN: usize = \"must_not_compile\";\n",
+    )
+    .unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_smoke".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: Some("base"),
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+    let cand_files = vec![serde_json::json!({
+        "path": "crates/pkg_b/tests/base.rs",
+        "content": cand_content,
+    })];
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("explicit test_target observation");
+
+    assert_eq!(
+        obs.outcome, "PROCESS_CRASH",
+        "non-candidate baseline failure in pkg_a must normalize to unattributed PROCESS_CRASH; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(
+        obs.candidate_tests_discovered, 2,
+        "candidate tests in pkg_b/tests/base.rs must be discovered; diag={:?}",
+        obs.diagnostic
+    );
+    assert!(
+        !obs.attributed,
+        "explicit test_target=\"base\" must still execute pkg_a's failing tests/base.rs::base_smoke; outcome={} diag={:?}",
+        obs.outcome, obs.diagnostic
+    );
+    assert_ne!(
+        obs.outcome, "COMPILE_FAILURE",
+        "unrelated broken_unused must still not be built; diag={:?}",
+        obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unscoped_macro_package_refuses_candidate_skip_in_pass1() {
+    let dir = std::env::temp_dir().join(format!(
+        "al-cargo-ws-unscoped-skip-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("crates/pkg/src")).unwrap();
+    std::fs::create_dir_all(dir.join("crates/pkg/tests")).unwrap();
+
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("crates/pkg/Cargo.toml"),
+        "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    // Package contains both a literal passing baseline (`base_literal`) and a parameterized
+    // macro-generated failing baseline (`generated::base_x`) that static extraction cannot see
+    // and whose name contains the candidate test name `base_x`.
+    std::fs::write(
+        dir.join("crates/pkg/src/lib.rs"),
+        "macro_rules! gen_base {\n    ($name:ident) => {\n        mod generated {\n            #[test]\n            fn $name() { assert_eq!(1, 2); }\n        }\n    };\n}\ngen_base!(base_x);\n#[test]\nfn base_literal() { assert!(true); }\n",
+    )
+    .unwrap();
+    let cand_content = "#[test]\nfn base_x() { assert_eq!(2, 3); }\n";
+    std::fs::write(dir.join("crates/pkg/tests/regression.rs"), cand_content).unwrap();
+
+    let run_dir = dir.join("_run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let mut env_map = IndexMap::new();
+    for key in [
+        "PATH",
+        "Path",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+    let base_tests = vec!["base_".to_string()];
+    let cfg = CargoVerifyConfig {
+        executable: "cargo",
+        base_tests: &base_tests,
+        package: None,
+        test_target: None,
+        extra_args: &[],
+        shared_target_dir: None,
+    };
+    let cand_files = vec![serde_json::json!({
+        "path": "crates/pkg/tests/regression.rs",
+        "content": cand_content,
+    })];
+
+    let obs = execute_cargo_test_observation(
+        &cfg,
+        &cand_files,
+        true,
+        &dir,
+        &run_dir,
+        &env_map,
+        60_000,
+        256 * 1024,
+    )
+    .await
+    .expect("unscoped macro skip refusal observation");
+
+    assert_eq!(
+        obs.outcome, "PROCESS_CRASH",
+        "unskipped generated::base_x baseline failure must normalize to unattributed PROCESS_CRASH; diag={:?}",
+        obs.diagnostic
+    );
+    assert_eq!(
+        obs.candidate_tests_discovered, 1,
+        "candidate test base_x must be discovered; diag={:?}",
+        obs.diagnostic
+    );
+    assert!(
+        !obs.attributed,
+        "Pass 1 must not emit --skip base_x for unscoped macro package and hide generated::base_x; outcome={} diag={:?}",
+        obs.outcome, obs.diagnostic
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

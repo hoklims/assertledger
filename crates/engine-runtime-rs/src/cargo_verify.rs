@@ -5732,11 +5732,23 @@ pub async fn execute_cargo_test_observation(
                 && auto_scope_pkg
                 && discovered_base.unscoped_pkgs.is_empty()
             {
-                scoped_base_targets_by_pkg
+                // Derive eligibility from `discovered_base.targets_by_pkg` (before non-candidate
+                // target lists are cleared for unrestricted `-p <pkg>` Pass 1 runs) so non-candidate
+                // packages containing `expected_target` are never omitted.
+                let matching: Vec<&Option<String>> = discovered_base
+                    .targets_by_pkg
                     .iter()
                     .filter(|(_, targets)| targets.contains(&expected_target))
-                    .map(|(pkg, _)| pkg.iter().cloned().collect())
-                    .collect()
+                    .map(|(pkg, _)| pkg)
+                    .collect();
+                if matching.iter().any(|pkg| pkg.is_none()) {
+                    Vec::new()
+                } else {
+                    matching
+                        .into_iter()
+                        .filter_map(|pkg| pkg.as_ref().map(|p| vec![p.clone()]))
+                        .collect()
+                }
             } else {
                 Vec::new()
             };
@@ -5831,20 +5843,29 @@ pub async fn execute_cargo_test_observation(
         } else {
             Vec::new()
         };
+        let invocation_has_unscoped = !all_base_filters_discovered
+            || discovered_base.truncated
+            || discovered_base.has_unscoped_generated_tests
+            || (effective_base_pkgs.is_empty() && !discovered_base.unscoped_pkgs.is_empty())
+            || effective_base_pkgs
+                .iter()
+                .any(|p| discovered_base.unscoped_pkgs.contains(*p));
         let mut invocation_skips: Vec<String> = Vec::new();
-        for (cand_pkg, cand_target, qname) in &cand_skip_entries {
-            if !pkg_overlaps_invocation(cand_pkg, &effective_base_pkgs)
-                || !target_overlaps_invocation(cand_target, &base_targets)
-            {
-                continue;
-            }
-            let collides_with_base = discovered_base.all_pairs.iter().any(|(bp, bt, bq)| {
-                pkg_overlaps_invocation(bp, &effective_base_pkgs)
-                    && target_overlaps_invocation(bt, &base_targets)
-                    && bq.contains(qname.as_str())
-            });
-            if !collides_with_base && !invocation_skips.contains(qname) {
-                invocation_skips.push(qname.clone());
+        if !invocation_has_unscoped {
+            for (cand_pkg, cand_target, qname) in &cand_skip_entries {
+                if !pkg_overlaps_invocation(cand_pkg, &effective_base_pkgs)
+                    || !target_overlaps_invocation(cand_target, &base_targets)
+                {
+                    continue;
+                }
+                let collides_with_base = discovered_base.all_pairs.iter().any(|(bp, bt, bq)| {
+                    pkg_overlaps_invocation(bp, &effective_base_pkgs)
+                        && target_overlaps_invocation(bt, &base_targets)
+                        && bq.contains(qname.as_str())
+                });
+                if !collides_with_base && !invocation_skips.contains(qname) {
+                    invocation_skips.push(qname.clone());
+                }
             }
         }
         invocation_skips.sort();
