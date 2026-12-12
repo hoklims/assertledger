@@ -38,6 +38,9 @@ pub struct CargoVerifyConfig<'a> {
     /// Optional campaign-scoped `CARGO_TARGET_DIR` (keyed by `Cargo.lock` + `rustc -Vv`)
     /// so external dependencies compile once per campaign instead of once per run.
     pub shared_target_dir: Option<&'a Path>,
+    /// Optional precomputed campaign-wide `PreRunCargoWorkspaceFacts` (safe whenever no world
+    /// or candidate overlay mutates `Cargo.toml`/`Cargo.lock`/`build.rs`/`.cargo/config*`).
+    pub precomputed_workspace_facts: Option<&'a PreRunCargoWorkspaceFacts>,
 }
 
 #[derive(Debug, Clone)]
@@ -823,7 +826,10 @@ fn parse_panic_header_line(line: &str) -> Option<(&str, &str, usize, usize)> {
 /// Extracts the workspace-relative parent directory of `--manifest-path <path>` or
 /// `--manifest-path=<path>` from `extra_args` (e.g. `core/Cargo.toml` -> `Some("core")`,
 /// `Cargo.toml` -> `None`). Rejects path traversal (`..`) and paths outside `workspace`.
-fn extract_manifest_dir_from_extra_args(extra_args: &[String], workspace: &Path) -> Option<String> {
+pub(crate) fn extract_manifest_dir_from_extra_args(
+    extra_args: &[String],
+    workspace: &Path,
+) -> Option<String> {
     let mut raw_manifest: Option<&str> = None;
     let mut i = 0usize;
     while i < extra_args.len() {
@@ -1425,10 +1431,13 @@ fn source_shadows_rust_assertion_macro_scoped(source: &str, is_candidate: bool) 
             i = j + 1;
             continue;
         }
-        // Any stray `as <RESERVED|std|core>` outside a `use` tree (e.g. `extern crate foo as std;`)
+        // Any stray `as <RESERVED|std|core>` outside a `use` tree (e.g. `extern crate foo as std;`),
+        // while allowing standard Rust type casts to qualified stdlib paths such as
+        // `expr as std::sync::Arc<dyn Trait>` or `ptr as core::ffi::c_void`.
         if tok == "as"
             && let Some(next) = tokens.get(i + 1)
             && (RESERVED.contains(next) || matches!(*next, "std" | "core"))
+            && tokens.get(i + 2) != Some(&"::")
         {
             return true;
         }
@@ -1441,8 +1450,17 @@ fn source_shadows_rust_assertion_macro(source: &str) -> bool {
     source_shadows_rust_assertion_macro_scoped(source, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn workspace_shadows_rust_assertion_macro(
     workspace: &Path,
+    cand_sources: &[(String, String)],
+) -> bool {
+    workspace_shadows_rust_assertion_macro_in_roots(workspace, None, cand_sources)
+}
+
+fn workspace_shadows_rust_assertion_macro_in_roots(
+    workspace: &Path,
+    scoped_roots: Option<&[std::path::PathBuf]>,
     cand_sources: &[(String, String)],
 ) -> bool {
     if cand_sources
@@ -1452,8 +1470,14 @@ fn workspace_shadows_rust_assertion_macro(
         return true;
     }
     // Also inspect workspace `.rs` files (skipping `target/` and `.git/`) to catch
-    // crate-level `#[macro_export] macro_rules! assert` shadowing.
-    let mut stack = vec![workspace.to_path_buf()];
+    // crate-level `#[macro_export] macro_rules! assert` shadowing. When Cargo metadata
+    // resolves the exact targeted package(s) and their local workspace dependency closure,
+    // scan ONLY those package roots so unrelated sibling workspace members cannot trigger
+    // false positives or slow down verification.
+    let mut stack: Vec<std::path::PathBuf> = match scoped_roots {
+        Some(roots) if !roots.is_empty() => roots.to_vec(),
+        _ => vec![workspace.to_path_buf()],
+    };
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -2640,7 +2664,7 @@ fn normalize_ws_rel_key(p: &str) -> String {
 /// package counts collected BEFORE running `cargo test` so hostile candidate code cannot defeat
 /// relative-frame disambiguation by deleting colliding source files or lockfiles at runtime.
 #[derive(Debug, Default, Clone)]
-struct PreRunCargoWorkspaceFacts {
+pub struct PreRunCargoWorkspaceFacts {
     pre_existing_rs_rel_paths: HashSet<String>,
     manifests: HashMap<String, ParsedCargoManifestInfo>,
     crate_name_owners: HashMap<String, HashSet<String>>,
@@ -2655,6 +2679,11 @@ struct PreRunCargoWorkspaceFacts {
     /// dev dependencies). Used to prove whether an external crate in a mixed-crate trait impl
     /// (`<member::Local as external::Check>::check`) could possibly depend on the candidate crate.
     dep_crates_depending_on_pkg: HashMap<String, HashSet<String>>,
+    /// Per-workspace-package transitive local workspace relative directory closure (relative to
+    /// workspace root, `""` for the workspace root itself). Used to scope assertion-macro shadow
+    /// scanning strictly to the packages that can actually compile into a `-p <pkg>` run while
+    /// keeping `PreRunCargoWorkspaceFacts` 100% workspace-path-independent across runs.
+    workspace_pkg_closure_rel_dirs: HashMap<String, Vec<String>>,
     cargo_lock_max_counts: HashMap<String, usize>,
     has_external_path_dep: bool,
     has_non_local_dep: bool,
@@ -2776,6 +2805,8 @@ fn apply_cargo_metadata_json(
     let mut pkg_id_to_linkable: HashMap<String, HashSet<String>> = HashMap::new();
     let mut proc_macro_pkg_ids: HashSet<String> = HashSet::new();
     let mut ws_manifest_to_pkg_id: HashMap<String, String> = HashMap::new();
+    let mut ws_pkg_id_to_rel_dir: HashMap<String, String> = HashMap::new();
+    let mut ws_pkg_name_to_id: HashMap<String, String> = HashMap::new();
     for pkg in packages {
         let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
             return false;
@@ -2797,6 +2828,24 @@ fn apply_cargo_metadata_json(
         let is_workspace_manifest = facts.manifests.contains_key(&owner_key);
         if is_workspace_manifest {
             ws_manifest_to_pkg_id.insert(owner_key.clone(), pkg_id.to_string());
+            if let Some(pkg_dir) = canon_mp.parent() {
+                let rel_dir = pkg_dir
+                    .strip_prefix(&canon_ws)
+                    .or_else(|_| {
+                        mp_path
+                            .parent()
+                            .and_then(|p| p.strip_prefix(workspace).ok())
+                            .ok_or(())
+                    })
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                ws_pkg_id_to_rel_dir.insert(pkg_id.to_string(), rel_dir);
+            }
+            if let Some(raw_pkg_name) = pkg.get("name").and_then(Value::as_str)
+                && !raw_pkg_name.is_empty()
+            {
+                ws_pkg_name_to_id.insert(raw_pkg_name.to_string(), pkg_id.to_string());
+            }
         }
         let Some(targets) = pkg.get("targets").and_then(Value::as_array) else {
             return false;
@@ -2876,6 +2925,7 @@ fn apply_cargo_metadata_json(
         // into the test executable.
         let mut adj_normal: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut adj_dev: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut adj_all: HashMap<&str, Vec<&str>> = HashMap::new();
         for node in nodes {
             let Some(id) = node.get("id").and_then(Value::as_str) else {
                 return false;
@@ -2883,10 +2933,12 @@ fn apply_cargo_metadata_json(
             if let Some(detailed_deps) = node.get("deps").and_then(Value::as_array) {
                 let mut normal_edges = Vec::new();
                 let mut dev_edges = Vec::new();
+                let mut all_edges = Vec::new();
                 for dep in detailed_deps {
                     let Some(pkg_id) = dep.get("pkg").and_then(Value::as_str) else {
                         continue;
                     };
+                    all_edges.push(pkg_id);
                     let kinds = dep.get("dep_kinds").and_then(Value::as_array);
                     let (is_normal, is_dev) = match kinds {
                         None => (true, false),
@@ -2912,12 +2964,14 @@ fn apply_cargo_metadata_json(
                 }
                 adj_normal.insert(id, normal_edges);
                 adj_dev.insert(id, dev_edges);
+                adj_all.insert(id, all_edges);
             } else {
                 let deps: Vec<&str> = node
                     .get("dependencies")
                     .and_then(Value::as_array)
                     .map(|arr| arr.iter().filter_map(Value::as_str).collect())
                     .unwrap_or_default();
+                adj_all.insert(id, deps.clone());
                 adj_normal.insert(id, deps);
             }
         }
@@ -3000,6 +3054,34 @@ fn apply_cargo_metadata_json(
             reverse_dep_map.insert(manifest_rel.clone(), dependents);
         }
         facts.dep_crates_depending_on_pkg = reverse_dep_map;
+        let mut closure_rel_dirs: HashMap<String, Vec<String>> = HashMap::new();
+        for (pkg_name, root_pkg_id) in &ws_pkg_name_to_id {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+            visited.insert(root_pkg_id.as_str());
+            queue.push_back(root_pkg_id.as_str());
+            let mut dirs: Vec<String> = Vec::new();
+            let mut seen_dirs: HashSet<String> = HashSet::new();
+            while let Some(cur) = queue.pop_front() {
+                if let Some(dir) = ws_pkg_id_to_rel_dir.get(cur)
+                    && seen_dirs.insert(dir.clone())
+                {
+                    dirs.push(dir.clone());
+                }
+                if let Some(neighbors) = adj_all.get(cur) {
+                    for &dep_id in neighbors {
+                        if visited.insert(dep_id) {
+                            queue.push_back(dep_id);
+                        }
+                    }
+                }
+            }
+            if !dirs.is_empty() {
+                dirs.sort();
+                closure_rel_dirs.insert(pkg_name.clone(), dirs);
+            }
+        }
+        facts.workspace_pkg_closure_rel_dirs = closure_rel_dirs;
     }
     true
 }
@@ -4236,9 +4318,14 @@ fn discover_baseline_targets_and_tests(
     workspace: &Path,
     base_tests: &[String],
     cand_rel_paths: &HashSet<String>,
-) -> (Vec<CargoTargetKind>, HashSet<(CargoTargetKind, String)>) {
+) -> (
+    Vec<CargoTargetKind>,
+    HashSet<(CargoTargetKind, String)>,
+    bool,
+) {
     let mut targets: Vec<CargoTargetKind> = Vec::new();
     let mut base_pairs: HashSet<(CargoTargetKind, String)> = HashSet::new();
+    let mut truncated = false;
     let mut stack = vec![workspace.to_path_buf()];
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
@@ -4265,6 +4352,7 @@ fn discover_baseline_targets_and_tests(
             } else if ft.is_file() && name_str.ends_with(".rs") {
                 inspected += 1;
                 if inspected > 4096 {
+                    truncated = true;
                     break;
                 }
                 let Ok(rel) = path.strip_prefix(workspace) else {
@@ -4307,11 +4395,92 @@ fn discover_baseline_targets_and_tests(
             }
         }
         if inspected > 512 {
+            truncated = true;
             break;
         }
     }
     targets.sort();
-    (targets, base_pairs)
+    (targets, base_pairs, truncated)
+}
+
+/// Resolves the exact local workspace package directories to scan for assertion-macro shadowing
+/// when `cargo test` is explicitly scoped to package(s) (`cfg.package` or `-p`/`--package`) and
+/// authoritative `cargo metadata` is available. Returns `None` (falling back to a full workspace
+/// scan) whenever `--workspace`/`--all` is requested or any package cannot be resolved cleanly.
+fn resolve_shadow_scan_roots(
+    cfg: &CargoVerifyConfig<'_>,
+    workspace: &Path,
+    facts: Option<&PreRunCargoWorkspaceFacts>,
+) -> Option<Vec<std::path::PathBuf>> {
+    let facts = facts?;
+    if !facts.metadata_verified || facts.scan_truncated {
+        return None;
+    }
+    let mut selected_pkgs: Vec<String> = Vec::new();
+    if let Some(pkg) = cfg.package {
+        selected_pkgs.push(pkg.to_string());
+    }
+    let mut idx = 0usize;
+    while idx < cfg.extra_args.len() {
+        let arg = cfg.extra_args[idx].as_str();
+        if matches!(arg, "--workspace" | "--all") {
+            return None;
+        }
+        if matches!(arg, "-p" | "--package") {
+            if let Some(val) = cfg.extra_args.get(idx + 1) {
+                selected_pkgs.push(val.clone());
+                idx += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--package=") {
+            selected_pkgs.push(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("-p")
+            && !val.is_empty()
+        {
+            selected_pkgs.push(val.to_string());
+        }
+        idx += 1;
+    }
+    if selected_pkgs.is_empty() {
+        return None;
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen: HashSet<std::path::PathBuf> = HashSet::new();
+    for pkg in &selected_pkgs {
+        // Strip optional `@version` spec in Cargo package selectors (e.g. `foo@1.0.0`).
+        let pkg_name = pkg.split('@').next().unwrap_or(pkg.as_str());
+        let pkg_rel_dirs = facts.workspace_pkg_closure_rel_dirs.get(pkg_name)?;
+        for rel in pkg_rel_dirs {
+            let abs = if rel.is_empty() {
+                workspace.to_path_buf()
+            } else {
+                workspace.join(rel)
+            };
+            if seen.insert(abs.clone()) {
+                roots.push(abs);
+            }
+        }
+    }
+    if roots.is_empty() { None } else { Some(roots) }
+}
+
+/// Precomputes campaign-wide `PreRunCargoWorkspaceFacts` once against the frozen snapshot
+/// directory when no world/candidate overlay mutates Cargo manifests, lockfiles, or build scripts.
+pub(crate) async fn precompute_cargo_workspace_facts(
+    cfg: &CargoVerifyConfig<'_>,
+    snapshot_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+) -> PreRunCargoWorkspaceFacts {
+    let canonical = engine_rs::common::node_realpath(snapshot_dir)
+        .unwrap_or_else(|_| snapshot_dir.to_path_buf());
+    let cwd = canonical.to_string_lossy().into_owned();
+    let mut facts = collect_pre_run_cargo_workspace_facts(&canonical);
+    augment_pre_run_facts_with_cargo_metadata(
+        &mut facts, cfg, &canonical, &cwd, env_map, timeout_ms,
+    )
+    .await;
+    facts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4361,22 +4530,27 @@ pub async fn execute_cargo_test_observation(
         engine_rs::common::node_realpath(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let cwd = canonical_workspace.to_string_lossy().into_owned();
     let manifest_dir = extract_manifest_dir_from_extra_args(cfg.extra_args, &canonical_workspace);
-    let mut pre_run_facts = if has_candidate {
-        Some(collect_pre_run_cargo_workspace_facts(&canonical_workspace))
+    let owned_pre_run_facts: Option<PreRunCargoWorkspaceFacts>;
+    let pre_run_facts: Option<&PreRunCargoWorkspaceFacts> = if has_candidate {
+        if let Some(pre) = cfg.precomputed_workspace_facts {
+            Some(pre)
+        } else {
+            let mut facts = collect_pre_run_cargo_workspace_facts(&canonical_workspace);
+            augment_pre_run_facts_with_cargo_metadata(
+                &mut facts,
+                cfg,
+                &canonical_workspace,
+                &cwd,
+                &env,
+                timeout_ms,
+            )
+            .await;
+            owned_pre_run_facts = Some(facts);
+            owned_pre_run_facts.as_ref()
+        }
     } else {
         None
     };
-    if let Some(facts) = pre_run_facts.as_mut() {
-        augment_pre_run_facts_with_cargo_metadata(
-            facts,
-            cfg,
-            &canonical_workspace,
-            &cwd,
-            &env,
-            timeout_ms,
-        )
-        .await;
-    }
 
     #[derive(Default)]
     struct CandidateTargetGroup {
@@ -4404,11 +4578,15 @@ pub async fn execute_cargo_test_observation(
             }
         }
     }
-    let (discovered_base_targets, baseline_target_tests) = if has_candidate {
-        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
-    } else {
-        (Vec::new(), HashSet::new())
-    };
+    let (discovered_base_targets, baseline_target_tests, base_discovery_truncated) =
+        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set);
+    let all_base_filters_discovered = !base_discovery_truncated
+        && !discovered_base_targets.is_empty()
+        && cfg.base_tests.iter().all(|f| {
+            baseline_target_tests
+                .iter()
+                .any(|(_, qname)| qname.contains(f.as_str()))
+        });
     if has_candidate {
         for f in cand_files {
             let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
@@ -4474,7 +4652,8 @@ pub async fn execute_cargo_test_observation(
         }
         base_args.push("--test".to_string());
         base_args.push(target.to_string());
-    } else if has_candidate && !discovered_base_targets.is_empty() {
+    } else if !discovered_base_targets.is_empty() && (has_candidate || all_base_filters_discovered)
+    {
         for base_target in &discovered_base_targets {
             match base_target {
                 CargoTargetKind::Integration(stem) => {
@@ -4639,8 +4818,12 @@ pub async fn execute_cargo_test_observation(
     let mut macro_shadowed = false;
 
     if has_candidate {
-        macro_shadowed =
-            workspace_shadows_rust_assertion_macro(&canonical_workspace, &cand_sources);
+        let shadow_scan_roots = resolve_shadow_scan_roots(cfg, &canonical_workspace, pre_run_facts);
+        macro_shadowed = workspace_shadows_rust_assertion_macro_in_roots(
+            &canonical_workspace,
+            shadow_scan_roots.as_deref(),
+            &cand_sources,
+        );
         for (
             target_kind,
             CandidateTargetGroup {
@@ -4820,7 +5003,7 @@ pub async fn execute_cargo_test_observation(
                             macro_shadowed,
                             Some(&canonical_workspace),
                             manifest_dir.as_deref(),
-                            pre_run_facts.as_ref(),
+                            pre_run_facts,
                         )
                     {
                         candidate_owned_failures += 1;
@@ -5879,7 +6062,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         )
         .expect("write regression.rs");
         let cand_set: HashSet<String> = ["tests/regression.rs".to_string()].into_iter().collect();
-        let (base_targets, base_pairs) =
+        let (base_targets, base_pairs, _) =
             discover_baseline_targets_and_tests(&bin_only_dir, &["smoke".to_string()], &cand_set);
         assert_eq!(
             base_targets,
@@ -6984,6 +7167,79 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
             "source package `crates/target` MUST attribute `./src/lib.rs` frames cleanly"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_scan_allows_qualified_stdlib_casts_and_scopes_to_package_roots() {
+        // Qualified stdlib/core type casts (`expr as std::...`, `ptr as core::...`) MUST NOT
+        // trigger false-positive macroShadowed, while `extern crate evil as std;` MUST remain blocked.
+        assert!(
+            !source_shadows_rust_assertion_macro(
+                "fn wrap(x: std::sync::Arc<u32>) -> std::sync::Arc<dyn Send> { x as std::sync::Arc<dyn Send> }\n"
+            ),
+            "qualified `as std::...` type cast must not trigger false-positive shadow detection"
+        );
+        assert!(
+            !source_shadows_rust_assertion_macro(
+                "fn raw(p: *const u8) -> *const core::ffi::c_void { p as core::ffi::c_void }\n"
+            ),
+            "qualified `as core::...` type cast must not trigger false-positive shadow detection"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro("extern crate evil as std;\n"),
+            "`extern crate evil as std;` must remain blocked"
+        );
+        assert!(
+            source_shadows_rust_assertion_macro("extern crate evil as core;\n"),
+            "`extern crate evil as core;` must remain blocked"
+        );
+
+        // Scoped workspace scan: an unrelated sibling workspace member calling `set_hook`
+        // must NOT poison a clean targeted package, while `set_hook` inside the targeted
+        // package's own root MUST still be rejected.
+        let dir =
+            std::env::temp_dir().join(format!("assertledger-shadow-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let solver_dir = dir.join("crates/solver");
+        let cli_dir = dir.join("crates/cli");
+        std::fs::create_dir_all(solver_dir.join("src")).unwrap();
+        std::fs::create_dir_all(cli_dir.join("src")).unwrap();
+        std::fs::write(
+            solver_dir.join("src/lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cli_dir.join("src/main.rs"),
+            "fn main() { std::panic::set_hook(Box::new(|_| {})); }\n",
+        )
+        .unwrap();
+
+        let cand = vec![(
+            "crates/solver/tests/reg.rs".to_string(),
+            "#[test] fn t() { assert!(true); }\n".to_string(),
+        )];
+        assert!(
+            workspace_shadows_rust_assertion_macro(&dir, &cand),
+            "unscoped workspace scan must still catch set_hook across the workspace"
+        );
+        assert!(
+            !workspace_shadows_rust_assertion_macro_in_roots(
+                &dir,
+                Some(std::slice::from_ref(&solver_dir)),
+                &cand,
+            ),
+            "scoped scan on solver must not be poisoned by unrelated sibling cli crate"
+        );
+        assert!(
+            workspace_shadows_rust_assertion_macro_in_roots(
+                &dir,
+                Some(&[solver_dir.clone(), cli_dir.clone()]),
+                &cand,
+            ),
+            "scoped scan including a dependency with set_hook must still reject"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
