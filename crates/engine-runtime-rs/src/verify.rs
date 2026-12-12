@@ -1258,9 +1258,9 @@ pub async fn verify_campaign_with_diagnostics(
             shared_target_dir: None,
             precomputed_workspace_facts: None,
         };
-        Some(Arc::new(
-            precompute_cargo_workspace_facts(&pre_cfg, &snapshot_dir, &env_map, timeout_ms).await,
-        ))
+        precompute_cargo_workspace_facts(&pre_cfg, &snapshot_dir, &env_map, timeout_ms)
+            .await
+            .map(Arc::new)
     } else {
         None
     };

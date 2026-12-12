@@ -4506,12 +4506,14 @@ fn resolve_shadow_scan_roots(
 
 /// Precomputes campaign-wide `PreRunCargoWorkspaceFacts` once against the frozen snapshot
 /// directory when no world/candidate overlay mutates Cargo manifests, lockfiles, or build scripts.
+/// Returns `None` if `cargo metadata --offline` did not verify (e.g. cold registry cache before
+/// the first `cargo test` run) so per-observation metadata resolution can retry cleanly.
 pub(crate) async fn precompute_cargo_workspace_facts(
     cfg: &CargoVerifyConfig<'_>,
     snapshot_dir: &Path,
     env_map: &IndexMap<String, String>,
     timeout_ms: u64,
-) -> PreRunCargoWorkspaceFacts {
+) -> Option<PreRunCargoWorkspaceFacts> {
     let canonical = engine_rs::common::node_realpath(snapshot_dir)
         .unwrap_or_else(|_| snapshot_dir.to_path_buf());
     let cwd = canonical.to_string_lossy().into_owned();
@@ -4520,7 +4522,7 @@ pub(crate) async fn precompute_cargo_workspace_facts(
         &mut facts, cfg, &canonical, &cwd, env_map, timeout_ms,
     )
     .await;
-    facts
+    facts.metadata_verified.then_some(facts)
 }
 
 #[allow(clippy::too_many_arguments)]
