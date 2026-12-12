@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use crate::bun_verify::execute_bun_test_observation_with_backend;
-use crate::cargo_verify::{CargoVerifyConfig, execute_cargo_test_observation};
+use crate::cargo_verify::{
+    CargoVerifyConfig, PreRunCargoWorkspaceFacts, execute_cargo_test_observation,
+    extract_manifest_dir_from_extra_args, precompute_cargo_workspace_facts,
+};
 use crate::container::{
     ContainerBackend, ContainerExecution, prepare_container_backend, run_container_execution,
 };
@@ -82,6 +85,16 @@ fn environment_from_allowlist(allowlist: &[String]) -> IndexMap<String, String> 
     env
 }
 
+const IN_MEMORY_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const WORKSPACE_WRITE_THREADS: usize = 4;
+struct SnapshotEntry {
+    rel: String,
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    mode: u32,
+}
+type SnapshotBuffers = Vec<SnapshotEntry>;
+
 fn copy_repository_files(
     src: &Path,
     dst: &Path,
@@ -89,18 +102,122 @@ fn copy_repository_files(
     skip_paths: Option<&HashSet<String>>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dst.to_path_buf());
     for rel in files {
         if skip_paths.is_some_and(|skip| skip.contains(rel)) {
             continue;
         }
         let from = src.join(rel);
         let to = dst.join(rel);
-        if let Some(parent) = to.parent() {
+        if let Some(parent) = to.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Loads all frozen snapshot files into memory once when total snapshot size is within
+/// `IN_MEMORY_SNAPSHOT_MAX_BYTES`, enabling fast parallel materialization of independent,
+/// writable run workspaces without sharing inodes with `snapshot_dir`.
+fn load_snapshot_buffers(
+    snapshot_dir: &Path,
+    files: &[String],
+    total_bytes: u64,
+) -> Option<SnapshotBuffers> {
+    if total_bytes > IN_MEMORY_SNAPSHOT_MAX_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(files.len());
+    let mut loaded: u64 = 0;
+    for rel in files {
+        let path = snapshot_dir.join(rel);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path).ok()?.permissions().mode()
+        };
+        let bytes = std::fs::read(&path).ok()?;
+        loaded = loaded.saturating_add(bytes.len() as u64);
+        if loaded > IN_MEMORY_SNAPSHOT_MAX_BYTES {
+            return None;
+        }
+        out.push(SnapshotEntry {
+            rel: rel.clone(),
+            bytes,
+            #[cfg(unix)]
+            mode,
+        });
+    }
+    Some(out)
+}
+
+fn write_materialized_entry(to: &Path, entry: &SnapshotEntry) -> Result<(), String> {
+    std::fs::write(to, &entry.bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(entry.mode))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Materializes independent, writable copies of all non-skipped snapshot files into `dst`.
+/// Uses `std::fs::write` from in-memory snapshot buffers across a small thread pool (avoiding
+/// Windows `CopyFileExW` ACL/metadata copy overhead and repeated snapshot reads while never
+/// sharing inodes with the frozen snapshot and preserving Unix file modes).
+fn materialize_snapshot_buffers(
+    buffers: &[SnapshotEntry],
+    dst: &Path,
+    skip_paths: Option<&HashSet<String>>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dst.to_path_buf());
+    let mut to_write: Vec<(PathBuf, &SnapshotEntry)> = Vec::with_capacity(buffers.len());
+    for entry in buffers {
+        if skip_paths.is_some_and(|skip| skip.contains(&entry.rel)) {
+            continue;
+        }
+        let to = dst.join(&entry.rel);
+        if let Some(parent) = to.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        to_write.push((to, entry));
+    }
+    if to_write.len() < 32 {
+        for (to, entry) in to_write {
+            write_materialized_entry(&to, entry)?;
+        }
+        return Ok(());
+    }
+    let workers = WORKSPACE_WRITE_THREADS.min(to_write.len());
+    let chunk_size = to_write.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in to_write.chunks(chunk_size) {
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                for (to, entry) in chunk {
+                    write_materialized_entry(to, entry)?;
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err("WORKSPACE_MATERIALIZE_THREAD_PANICKED".to_string()),
+            }
+        }
+        Ok(())
+    })
 }
 
 fn resolve_campaign_concurrency_with_override(
@@ -146,6 +263,389 @@ const VERIFY_DEFAULT_HEAVY_EXCLUDES: &[&str] = &[
     ".venv",
     "target",
 ];
+
+fn cargo_persistent_cache_disabled() -> bool {
+    std::env::var("ASSERTLEDGER_CARGO_CACHE")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "disable" | "disabled"
+            )
+        })
+}
+
+fn resolve_cargo_persistent_cache_root() -> Option<PathBuf> {
+    if cargo_persistent_cache_disabled() {
+        return None;
+    }
+    if let Ok(custom) = std::env::var("ASSERTLEDGER_CARGO_CACHE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(local)
+                    .join("AssertLedger")
+                    .join("cargo-cache"),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("assertledger").join("cargo-cache"));
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(home)
+                    .join(".cache")
+                    .join("assertledger")
+                    .join("cargo-cache"),
+            );
+        }
+    }
+    Some(std::env::temp_dir().join("assertledger-cargo-cache"))
+}
+
+fn overlay_mutates_cargo_build_inputs(worlds: &[Value], candidates: &[Value]) -> bool {
+    for owner in worlds.iter().chain(candidates.iter()) {
+        let Some(files) = owner.get("files").and_then(Value::as_array) else {
+            continue;
+        };
+        for f in files {
+            let Some(raw) = f.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let norm = raw.replace('\\', "/").to_ascii_lowercase();
+            let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
+            if matches!(file_name, "cargo.toml" | "cargo.lock" | "build.rs")
+                || norm.ends_with("/.cargo/config")
+                || norm.ends_with("/.cargo/config.toml")
+                || norm == ".cargo/config"
+                || norm == ".cargo/config.toml"
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_raw_manifest_path_arg(extra_args: &[String]) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--manifest-path" {
+            if let Some(val) = extra_args.get(i + 1) {
+                found = Some(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
+            found = Some(val.to_string());
+        }
+        i += 1;
+    }
+    found
+}
+
+fn read_cargo_lock_for_root(root: &Path, extra_args: &[String]) -> Option<Vec<u8>> {
+    let lock_path = match extract_manifest_dir_from_extra_args(extra_args, root) {
+        Some(dir) => root.join(dir).join("Cargo.lock"),
+        None => root.join("Cargo.lock"),
+    };
+    let meta = std::fs::symlink_metadata(&lock_path).ok()?;
+    if engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+        || !meta.file_type().is_file()
+        || meta.len() > 16 * 1024 * 1024
+    {
+        return None;
+    }
+    std::fs::read(&lock_path).ok()
+}
+
+fn compute_persistent_cargo_cache_key(
+    lock_bytes: &[u8],
+    rustc_vv: &str,
+    cargo_package: Option<&str>,
+    cargo_extra_args: &[String],
+    env_map: &IndexMap<String, String>,
+) -> String {
+    let mut buf = Vec::with_capacity(lock_bytes.len() + rustc_vv.len() + 256);
+    buf.extend_from_slice(b"assertledger-cargo-cache/v1\0");
+    buf.extend_from_slice(lock_bytes);
+    buf.push(0);
+    buf.extend_from_slice(rustc_vv.as_bytes());
+    buf.push(0);
+    if let Some(pkg) = cargo_package {
+        buf.extend_from_slice(pkg.as_bytes());
+    }
+    buf.push(0);
+    for arg in cargo_extra_args {
+        buf.extend_from_slice(arg.as_bytes());
+        buf.push(0);
+    }
+    for env_key in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "RUSTC_WRAPPER",
+        "RUSTC",
+        "CC",
+        "CXX",
+        "CFLAGS",
+    ] {
+        if let Some(val) = env_map.get(env_key) {
+            buf.extend_from_slice(env_key.as_bytes());
+            buf.push(b'=');
+            buf.extend_from_slice(val.as_bytes());
+            buf.push(0);
+        }
+    }
+    let digest = sha256_bytes(&buf);
+    digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&digest)
+        .chars()
+        .take(24)
+        .collect()
+}
+
+async fn resolve_workspace_member_packages(
+    executable: &str,
+    snapshot_dir: &Path,
+    manifest_path_arg: Option<&str>,
+    env_map: &IndexMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut args = vec![
+        "metadata".to_string(),
+        "--no-deps".to_string(),
+        "--format-version".to_string(),
+        "1".to_string(),
+        "--offline".to_string(),
+    ];
+    if let Some(mp) = manifest_path_arg {
+        args.push("--manifest-path".to_string());
+        args.push(mp.to_string());
+    }
+    let proc = run_process(ProcessInput {
+        executable: executable.to_string(),
+        args,
+        cwd: snapshot_dir.to_string_lossy().into_owned(),
+        environment: env_map.clone(),
+        timeout_ms: 15_000,
+        maximum_output_bytes: 16 * 1024 * 1024,
+    })
+    .await
+    .ok()?;
+    if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) || proc.stdout.truncated {
+        return None;
+    }
+    let json: Value = serde_json::from_str(&proc.stdout.text).ok()?;
+    let packages = json.get("packages")?.as_array()?;
+    let mut names: Vec<String> = Vec::new();
+    for pkg in packages {
+        if let Some(name) = pkg.get("name").and_then(Value::as_str)
+            && !name.is_empty()
+            && !names.iter().any(|existing| existing == name)
+        {
+            names.push(name.to_string());
+        }
+    }
+    if names.is_empty() {
+        None
+    } else {
+        names.sort();
+        Some(names)
+    }
+}
+
+/// Extracts the effective `cargo clean` profile/target scope flags from `cargo_extra_args` and
+/// `env_map` so workspace-artifact purging targets the exact profile and target triple compiled by
+/// `cargo test`. Returns `None` (disabling persistent cache reuse fail-closed) whenever `--config`
+/// overrides are passed, since arbitrary `--config` flags may alter profile/target directories.
+fn extract_cargo_clean_scope_args(
+    extra_args: &[String],
+    env_map: &IndexMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut clean_args: Vec<String> = Vec::new();
+    let mut has_explicit_target = false;
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--config" || arg.starts_with("--config=") {
+            return None;
+        }
+        if arg == "--release" || arg == "-r" {
+            clean_args.push("--release".to_string());
+        } else if arg == "--profile" {
+            let val = extra_args.get(i + 1)?;
+            clean_args.push("--profile".to_string());
+            clean_args.push(val.clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            if val.is_empty() {
+                return None;
+            }
+            clean_args.push("--profile".to_string());
+            clean_args.push(val.to_string());
+        } else if arg == "--target" {
+            let val = extra_args.get(i + 1)?;
+            clean_args.push("--target".to_string());
+            clean_args.push(val.clone());
+            has_explicit_target = true;
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--target=") {
+            if val.is_empty() {
+                return None;
+            }
+            clean_args.push("--target".to_string());
+            clean_args.push(val.to_string());
+            has_explicit_target = true;
+        }
+        i += 1;
+    }
+    if !has_explicit_target
+        && let Some(triple) = env_map.get("CARGO_BUILD_TARGET")
+        && !triple.trim().is_empty()
+    {
+        clean_args.push("--target".to_string());
+        clean_args.push(triple.trim().to_string());
+    }
+    Some(clean_args)
+}
+
+fn repository_contains_cargo_config(files: &[String]) -> bool {
+    files.iter().any(|rel| {
+        let norm = rel.replace('\\', "/").to_ascii_lowercase();
+        norm == ".cargo/config"
+            || norm == ".cargo/config.toml"
+            || norm.ends_with("/.cargo/config")
+            || norm.ends_with("/.cargo/config.toml")
+    })
+}
+
+/// Acquires a non-blocking, OS-kernel-enforced exclusive lock on `lock_path`.
+/// The lock stays held for the exact lifetime of the returned `File` (regardless of how long an
+/// observation runs) and is automatically released by the OS on drop or unexpected process crash.
+fn try_acquire_slot_lock_file(lock_path: &Path) -> Option<std::fs::File> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+struct CargoPersistentCachePool {
+    slot_dirs: Vec<PathBuf>,
+    free_slots: Arc<std::sync::Mutex<Vec<usize>>>,
+    workspace_packages: Vec<String>,
+    manifest_path_arg: Option<String>,
+    clean_scope_args: Vec<String>,
+    executable: String,
+}
+
+struct CargoSlotLease {
+    slot_idx: usize,
+    target_dir: PathBuf,
+    /// Held open for the duration of the lease so the OS kernel enforces exclusive ownership;
+    /// never unlinked on drop so concurrent contenders cannot race on lock file creation.
+    _lock_handle: std::fs::File,
+    free_slots: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl Drop for CargoSlotLease {
+    fn drop(&mut self) {
+        if let Ok(mut free) = self.free_slots.lock() {
+            free.push(self.slot_idx);
+        }
+    }
+}
+
+impl CargoPersistentCachePool {
+    fn try_lease_slot(&self, preferred_slot: Option<usize>) -> Option<CargoSlotLease> {
+        let mut free = self.free_slots.lock().ok()?;
+        let pick_pos = if let Some(pref) = preferred_slot {
+            free.iter().position(|&idx| idx == pref)
+        } else if !free.is_empty() {
+            Some(0)
+        } else {
+            None
+        }?;
+        let slot_idx = free.remove(pick_pos);
+        drop(free);
+        let target_dir = self.slot_dirs[slot_idx].clone();
+        let lock_path = target_dir.with_extension("lock");
+        let Some(lock_handle) = try_acquire_slot_lock_file(&lock_path) else {
+            if let Ok(mut free_back) = self.free_slots.lock() {
+                free_back.push(slot_idx);
+            }
+            return None;
+        };
+        let _ = std::fs::create_dir_all(&target_dir);
+        Some(CargoSlotLease {
+            slot_idx,
+            target_dir,
+            _lock_handle: lock_handle,
+            free_slots: Arc::clone(&self.free_slots),
+        })
+    }
+
+    async fn clean_workspace_packages(
+        &self,
+        target_dir: &Path,
+        cwd: &Path,
+        env_map: &IndexMap<String, String>,
+    ) -> bool {
+        let mut args = vec!["clean".to_string()];
+        if let Some(mp) = self.manifest_path_arg.as_deref() {
+            args.push("--manifest-path".to_string());
+            args.push(mp.to_string());
+        }
+        args.extend(self.clean_scope_args.iter().cloned());
+        for pkg in &self.workspace_packages {
+            args.push("-p".to_string());
+            args.push(pkg.clone());
+        }
+        let mut env = env_map.clone();
+        env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            target_dir.to_string_lossy().into_owned(),
+        );
+        run_process(ProcessInput {
+            executable: self.executable.clone(),
+            args,
+            cwd: cwd.to_string_lossy().into_owned(),
+            environment: env,
+            timeout_ms: 60_000,
+            maximum_output_bytes: 256 * 1024,
+        })
+        .await
+        .ok()
+        .is_some_and(|r| r.outcome == ProcessOutcome::Pass && r.exit_code == Some(0))
+    }
+}
 
 fn path_matches_include(rel: &str, includes: &[String]) -> bool {
     let norm = rel.replace('\\', "/");
@@ -589,17 +1089,20 @@ pub async fn verify_campaign_with_diagnostics(
     // repository digest from that frozen snapshot so concurrent edits to the live working
     // tree can never invalidate the digest or diverge across runs.
     let snapshot_dir = campaign_root.join("snapshot");
-    let snapshot_init = (|| -> Result<String, String> {
+    let snapshot_init = (|| -> Result<(String, Option<SnapshotBuffers>), String> {
         copy_repository_files(&root, &snapshot_dir, &inventory.files, None)?;
-        repository_inventory_digest(&snapshot_dir, &inventory.files)
+        let digest = repository_inventory_digest(&snapshot_dir, &inventory.files)?;
+        let buffers = load_snapshot_buffers(&snapshot_dir, &inventory.files, inventory.total_bytes);
+        Ok((digest, buffers))
     })();
-    let repo_digest = match snapshot_init {
-        Ok(digest) => digest,
+    let (repo_digest, snapshot_buffers) = match snapshot_init {
+        Ok(res) => res,
         Err(err) => {
             let _ = std::fs::remove_dir_all(&campaign_root);
             return Err(err);
         }
     };
+    let snapshot_buffers = snapshot_buffers.map(Arc::new);
 
     struct RunSpec {
         slot_index: usize,
@@ -664,21 +1167,23 @@ pub async fn verify_campaign_with_diagnostics(
     }
 
     let env_map = Arc::new(environment_from_allowlist(&allowlist));
-    // Isolate Cargo target directories strictly per `(world_id, candidate_id)` pair so attempts
-    // `1..=N` of the exact same world+candidate workspace reuse compiled artifacts while ZERO
-    // artifacts can ever cross between different worlds (REFERENCE/TARGET/NEUTRAL) or candidates.
-    let cargo_target_cache_key: Option<String> =
+    let concurrency = resolve_campaign_concurrency(container_backend.is_some(), adapter_kind);
+    // Isolate Cargo target directories strictly across worlds/candidates while reusing compiled
+    // external dependencies across worlds and campaigns via a lockfile-keyed persistent slot pool.
+    // Whenever a persistent slot is reused, ALL local workspace member packages are purged via
+    // `cargo clean -p <ws_pkg>` before running Cargo so ZERO workspace artifacts can ever leak
+    // between worlds (REFERENCE/TARGET/NEUTRAL) or candidates. If `Cargo.lock` is absent, any
+    // world/candidate mutates Cargo manifests/build scripts, or metadata/clean fails, we fail
+    // closed to per-(world, candidate) directories inside `campaign_root`.
+    let cargo_lock_bytes: Option<Vec<u8>> =
         if adapter_kind == "cargo-test" && container_backend.is_none() {
-            let lock_bytes = std::fs::symlink_metadata(root.join("Cargo.lock"))
-                .ok()
-                .filter(|m| {
-                    !engine_rs::scan::is_symlink_or_reparse_dir(m)
-                        && m.file_type().is_file()
-                        && m.len() <= 16 * 1024 * 1024
-                })
-                .and_then(|_| std::fs::read(root.join("Cargo.lock")).ok())
-                .unwrap_or_default();
-            let rustc_vv = run_process(ProcessInput {
+            read_cargo_lock_for_root(&root, &cargo_extra_args)
+        } else {
+            None
+        };
+    let cargo_rustc_vv: Option<String> =
+        if adapter_kind == "cargo-test" && container_backend.is_none() {
+            run_process(ProcessInput {
                 executable: "rustc".to_string(),
                 args: vec!["-Vv".to_string()],
                 cwd: root.to_string_lossy().into_owned(),
@@ -690,22 +1195,97 @@ pub async fn verify_campaign_with_diagnostics(
             .ok()
             .filter(|r| r.outcome == ProcessOutcome::Pass)
             .map(|r| r.stdout.text)
-            .unwrap_or_default();
-            let mut key_buf = Vec::with_capacity(lock_bytes.len() + rustc_vv.len() + 1);
-            key_buf.extend_from_slice(&lock_bytes);
-            key_buf.push(0);
-            key_buf.extend_from_slice(rustc_vv.as_bytes());
-            let key_hash = sha256_bytes(&key_buf);
-            let short_key = key_hash
-                .strip_prefix("sha256:")
-                .unwrap_or(&key_hash)
-                .chars()
-                .take(16)
-                .collect::<String>();
-            Some(short_key)
         } else {
             None
         };
+    let cargo_manifest_path_arg = extract_raw_manifest_path_arg(&cargo_extra_args);
+    let cargo_overlays_clean = !overlay_mutates_cargo_build_inputs(&worlds, &candidates);
+    let cargo_has_repo_config = repository_contains_cargo_config(&inventory.files);
+    let cargo_clean_scope_args = extract_cargo_clean_scope_args(&cargo_extra_args, &env_map);
+    let cargo_persistent_pool: Option<Arc<CargoPersistentCachePool>> = if adapter_kind
+        == "cargo-test"
+        && container_backend.is_none()
+        && cargo_overlays_clean
+        && !cargo_has_repo_config
+        && let Some(clean_scope_args) = cargo_clean_scope_args
+        && let Some(cache_root) = resolve_cargo_persistent_cache_root()
+        && let Some(ref lock_bytes) = cargo_lock_bytes
+        && let Some(ref rustc_vv) = cargo_rustc_vv
+        && let Some(workspace_packages) = resolve_workspace_member_packages(
+            adapter_exec,
+            &snapshot_dir,
+            cargo_manifest_path_arg.as_deref(),
+            &env_map,
+        )
+        .await
+    {
+        let key = compute_persistent_cargo_cache_key(
+            lock_bytes,
+            rustc_vv,
+            cargo_package.as_deref(),
+            &cargo_extra_args,
+            &env_map,
+        );
+        let bucket = cache_root.join(&key);
+        let slot_count = concurrency.max(1);
+        let slot_dirs: Vec<PathBuf> = (0..slot_count)
+            .map(|i| bucket.join(format!("slot-{i}")))
+            .collect();
+        let free_slots = Arc::new(std::sync::Mutex::new((0..slot_count).collect()));
+        Some(Arc::new(CargoPersistentCachePool {
+            slot_dirs,
+            free_slots,
+            workspace_packages,
+            manifest_path_arg: cargo_manifest_path_arg.clone(),
+            clean_scope_args,
+            executable: adapter_exec.to_string(),
+        }))
+    } else {
+        None
+    };
+    let cargo_precomputed_facts: Option<Arc<PreRunCargoWorkspaceFacts>> = if adapter_kind
+        == "cargo-test"
+        && container_backend.is_none()
+        && cargo_overlays_clean
+        && !candidates.is_empty()
+    {
+        let pre_cfg = CargoVerifyConfig {
+            executable: adapter_exec,
+            base_tests: &cargo_base_tests,
+            package: cargo_package.as_deref(),
+            test_target: cargo_test_target.as_deref(),
+            extra_args: &cargo_extra_args,
+            shared_target_dir: None,
+            precomputed_workspace_facts: None,
+        };
+        precompute_cargo_workspace_facts(&pre_cfg, &snapshot_dir, &env_map, timeout_ms)
+            .await
+            .map(Arc::new)
+    } else {
+        None
+    };
+
+    let cargo_target_cache_key: Option<String> = if adapter_kind == "cargo-test"
+        && container_backend.is_none()
+        && cargo_persistent_pool.is_none()
+    {
+        let lock_bytes = cargo_lock_bytes.as_deref().unwrap_or(&[]);
+        let rustc_vv = cargo_rustc_vv.as_deref().unwrap_or("");
+        let mut key_buf = Vec::with_capacity(lock_bytes.len() + rustc_vv.len() + 1);
+        key_buf.extend_from_slice(lock_bytes);
+        key_buf.push(0);
+        key_buf.extend_from_slice(rustc_vv.as_bytes());
+        let key_hash = sha256_bytes(&key_buf);
+        let short_key = key_hash
+            .strip_prefix("sha256:")
+            .unwrap_or(&key_hash)
+            .chars()
+            .take(16)
+            .collect::<String>();
+        Some(short_key)
+    } else {
+        None
+    };
     type CargoPairKey = (String, Option<String>);
     type CargoPairTarget = (Arc<PathBuf>, Arc<tokio::sync::Mutex<()>>);
     let mut cargo_pair_targets: HashMap<CargoPairKey, CargoPairTarget> = HashMap::new();
@@ -751,12 +1331,15 @@ pub async fn verify_campaign_with_diagnostics(
     let cargo_extra_args_owned = Arc::new(cargo_extra_args);
     let vitest_config_owned = Arc::new(vitest_config);
     let container_backend_arc = container_backend.map(Arc::new);
-    let concurrency = resolve_campaign_concurrency(container_backend_arc.is_some(), adapter_kind);
     let semaphore = Arc::new(Semaphore::new(concurrency));
 
     type ObservationSlot = (ObservationRecord, Option<String>);
     let total_runs = run_specs.len();
     let mut ordered_slots: Vec<Option<ObservationSlot>> = vec![None; total_runs];
+    let show_progress = std::io::stderr().is_terminal();
+    let mut completed_runs = 0usize;
+    let mut exec_err: Option<String> = None;
+
     let mut join_set: JoinSet<(usize, Result<ObservationSlot, String>)> = JoinSet::new();
 
     for spec in run_specs {
@@ -764,6 +1347,7 @@ pub async fn verify_campaign_with_diagnostics(
         let campaign_root_clone: PathBuf = campaign_root.clone();
         let repo_root_clone = Arc::clone(&vitest_root_arc);
         let snapshot_dir_clone = Arc::clone(&snapshot_dir);
+        let snapshot_buffers_clone = snapshot_buffers.as_ref().map(Arc::clone);
         let inventory_files_clone = Arc::clone(&inventory_files);
         let env_map_clone = Arc::clone(&env_map);
         let adapter_kind_clone = Arc::clone(&adapter_kind_owned);
@@ -774,6 +1358,8 @@ pub async fn verify_campaign_with_diagnostics(
         let cargo_package_clone = Arc::clone(&cargo_package_owned);
         let cargo_test_target_clone = Arc::clone(&cargo_test_target_owned);
         let cargo_extra_args_clone = Arc::clone(&cargo_extra_args_owned);
+        let cargo_persistent_pool_clone = cargo_persistent_pool.as_ref().map(Arc::clone);
+        let cargo_precomputed_facts_clone = cargo_precomputed_facts.as_ref().map(Arc::clone);
         let cargo_pair_target = cargo_pair_targets
             .get(&(spec.world_id.clone(), spec.candidate_id.clone()))
             .map(|(dir, lock)| (Arc::clone(dir), Arc::clone(lock)));
@@ -792,60 +1378,116 @@ pub async fn verify_campaign_with_diagnostics(
             };
             let run_dir = campaign_root_clone.join(format!("run-{:04}", spec.run_counter));
             let ws = run_dir.join("workspace");
-            let skip_paths = collect_overlay_paths(&spec.world_files, &spec.cand_files);
-            let prep = copy_repository_files(
-                &snapshot_dir_clone,
-                &ws,
-                &inventory_files_clone,
-                Some(&skip_paths),
-            )
-            .and_then(|()| apply_overlay_files(&ws, &spec.world_files))
-            .and_then(|()| apply_overlay_files(&ws, &spec.cand_files));
+            let ws_for_prep = ws.clone();
+            let snap_for_prep = Arc::clone(&snapshot_dir_clone);
+            let inv_for_prep = Arc::clone(&inventory_files_clone);
+            let wfiles_for_prep = spec.world_files.clone();
+            let cfiles_for_prep = spec.cand_files.clone();
+            let prep = tokio::task::spawn_blocking(move || {
+                let skip_paths = collect_overlay_paths(&wfiles_for_prep, &cfiles_for_prep);
+                let mat = if let Some(ref bufs) = snapshot_buffers_clone {
+                    materialize_snapshot_buffers(bufs, &ws_for_prep, Some(&skip_paths))
+                } else {
+                    copy_repository_files(
+                        &snap_for_prep,
+                        &ws_for_prep,
+                        &inv_for_prep,
+                        Some(&skip_paths),
+                    )
+                };
+                mat.and_then(|()| apply_overlay_files(&ws_for_prep, &wfiles_for_prep))
+                    .and_then(|()| apply_overlay_files(&ws_for_prep, &cfiles_for_prep))
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("WORKSPACE_PREP_JOIN_FAILED: {e}")));
 
             let outcome = match prep {
                 Ok(()) => {
-                    let _pair_guard = match cargo_pair_target.as_ref() {
-                        Some((_, lock)) => Some(lock.lock().await),
-                        None => None,
-                    };
-                    let pair_target_path = cargo_pair_target.as_ref().map(|(dir, _)| dir.as_path());
-                    execute_single_observation(
-                        &spec.run_id,
-                        &spec.world_id,
-                        spec.candidate_id.as_deref(),
-                        spec.attempt,
-                        adapter_kind_clone.as_str(),
-                        adapter_exec_clone.as_str(),
-                        &adapter_args_clone,
-                        &base_test_files_clone,
-                        &cargo_base_tests_clone,
-                        cargo_package_clone.as_deref(),
-                        cargo_test_target_clone.as_deref(),
-                        &cargo_extra_args_clone,
-                        pair_target_path,
-                        vitest_config_clone.as_deref(),
-                        &spec.cand_files,
-                        &repo_root_clone,
-                        &ws,
-                        &run_dir,
-                        &env_map_clone,
-                        timeout_ms,
-                        max_output_bytes,
-                        container_backend_clone.as_deref(),
-                    )
-                    .await
+                    if let Some(ref pool) = cargo_persistent_pool_clone {
+                        let lease = pool.try_lease_slot(None);
+                        let target_dir_opt = match lease.as_ref() {
+                            Some(l)
+                                if pool
+                                    .clean_workspace_packages(&l.target_dir, &ws, &env_map_clone)
+                                    .await =>
+                            {
+                                Some(l.target_dir.as_path())
+                            }
+                            _ => None,
+                        };
+                        execute_single_observation(
+                            &spec.run_id,
+                            &spec.world_id,
+                            spec.candidate_id.as_deref(),
+                            spec.attempt,
+                            adapter_kind_clone.as_str(),
+                            adapter_exec_clone.as_str(),
+                            &adapter_args_clone,
+                            &base_test_files_clone,
+                            &cargo_base_tests_clone,
+                            cargo_package_clone.as_deref(),
+                            cargo_test_target_clone.as_deref(),
+                            &cargo_extra_args_clone,
+                            target_dir_opt,
+                            cargo_precomputed_facts_clone.as_deref(),
+                            vitest_config_clone.as_deref(),
+                            &spec.cand_files,
+                            &repo_root_clone,
+                            &ws,
+                            &run_dir,
+                            &env_map_clone,
+                            timeout_ms,
+                            max_output_bytes,
+                            container_backend_clone.as_deref(),
+                        )
+                        .await
+                    } else {
+                        let _pair_guard = match cargo_pair_target.as_ref() {
+                            Some((_, lock)) => Some(lock.lock().await),
+                            None => None,
+                        };
+                        let pair_target_path =
+                            cargo_pair_target.as_ref().map(|(dir, _)| dir.as_path());
+                        execute_single_observation(
+                            &spec.run_id,
+                            &spec.world_id,
+                            spec.candidate_id.as_deref(),
+                            spec.attempt,
+                            adapter_kind_clone.as_str(),
+                            adapter_exec_clone.as_str(),
+                            &adapter_args_clone,
+                            &base_test_files_clone,
+                            &cargo_base_tests_clone,
+                            cargo_package_clone.as_deref(),
+                            cargo_test_target_clone.as_deref(),
+                            &cargo_extra_args_clone,
+                            pair_target_path,
+                            cargo_precomputed_facts_clone.as_deref(),
+                            vitest_config_clone.as_deref(),
+                            &spec.cand_files,
+                            &repo_root_clone,
+                            &ws,
+                            &run_dir,
+                            &env_map_clone,
+                            timeout_ms,
+                            max_output_bytes,
+                            container_backend_clone.as_deref(),
+                        )
+                        .await
+                    }
                 }
                 Err(err) => Err(err),
             };
             // Reclaim per-run temporary workspace immediately so peak disk stays O(concurrency).
-            let _ = std::fs::remove_dir_all(&run_dir);
+            let run_dir_cleanup = run_dir;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(&run_dir_cleanup);
+            })
+            .await;
             (spec.slot_index, outcome)
         });
     }
 
-    let show_progress = std::io::stderr().is_terminal();
-    let mut completed_runs = 0usize;
-    let mut exec_err: Option<String> = None;
     while let Some(joined) = join_set.join_next().await {
         match joined {
             Ok((slot_idx, Ok(obs))) => {
@@ -1175,6 +1817,7 @@ async fn execute_single_observation(
     cargo_test_target: Option<&str>,
     cargo_extra_args: &[String],
     cargo_shared_target_dir: Option<&Path>,
+    cargo_precomputed_facts: Option<&PreRunCargoWorkspaceFacts>,
     vitest_config: Option<&str>,
     cand_files: &[Value],
     repo_root: &Path,
@@ -1464,6 +2107,7 @@ async fn execute_single_observation(
             test_target: cargo_test_target,
             extra_args: cargo_extra_args,
             shared_target_dir: cargo_shared_target_dir,
+            precomputed_workspace_facts: cargo_precomputed_facts,
         };
         let cargo_res = execute_cargo_test_observation(
             &cfg,
@@ -2156,5 +2800,172 @@ process.exit(code);
             HARD_MAX_CONCURRENCY
         );
         assert!(resolve_campaign_concurrency_with_override(false, "node-test", None) >= 1);
+    }
+
+    #[test]
+    fn persistent_cargo_cache_safety_gates_and_slot_locks() {
+        // 1. Overlays touching Cargo.toml / Cargo.lock / build.rs / .cargo/config* must opt out.
+        let clean_world = vec![json!({
+            "files": [{"path": "rust/crates/solver/src/lib.rs", "content": ""}]
+        })];
+        let manifest_world = vec![json!({
+            "files": [{"path": "rust/crates/solver/Cargo.toml", "content": ""}]
+        })];
+        let build_rs_cand = vec![json!({
+            "files": [{"path": "build.rs", "content": ""}]
+        })];
+        let cargo_cfg_world = vec![json!({
+            "files": [{"path": ".cargo/config.toml", "content": ""}]
+        })];
+        assert!(!overlay_mutates_cargo_build_inputs(&clean_world, &[]));
+        assert!(overlay_mutates_cargo_build_inputs(&manifest_world, &[]));
+        assert!(overlay_mutates_cargo_build_inputs(
+            &clean_world,
+            &build_rs_cand
+        ));
+        assert!(overlay_mutates_cargo_build_inputs(&cargo_cfg_world, &[]));
+
+        // 2. Cache key must be deterministic and sensitive to lockfile, rustc, package, and flags.
+        let empty_env = IndexMap::new();
+        let k1 = compute_persistent_cargo_cache_key(
+            b"lock-a",
+            "rustc 1.85.0",
+            Some("rtm-solver"),
+            &["--manifest-path".into(), "rust/Cargo.toml".into()],
+            &empty_env,
+        );
+        let k2 = compute_persistent_cargo_cache_key(
+            b"lock-a",
+            "rustc 1.85.0",
+            Some("rtm-solver"),
+            &["--manifest-path".into(), "rust/Cargo.toml".into()],
+            &empty_env,
+        );
+        let k_diff_lock = compute_persistent_cargo_cache_key(
+            b"lock-b",
+            "rustc 1.85.0",
+            Some("rtm-solver"),
+            &["--manifest-path".into(), "rust/Cargo.toml".into()],
+            &empty_env,
+        );
+        let k_diff_pkg = compute_persistent_cargo_cache_key(
+            b"lock-a",
+            "rustc 1.85.0",
+            Some("rtm-core"),
+            &["--manifest-path".into(), "rust/Cargo.toml".into()],
+            &empty_env,
+        );
+        assert_eq!(k1, k2);
+        assert_eq!(k1.len(), 24);
+        assert_ne!(k1, k_diff_lock);
+        assert_ne!(k1, k_diff_pkg);
+
+        // 3. OS-held slot lock excludes concurrent acquisition and releases cleanly on drop.
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-slot-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = CargoPersistentCachePool {
+            slot_dirs: vec![dir.join("slot-0")],
+            free_slots: Arc::new(std::sync::Mutex::new(vec![0])),
+            workspace_packages: vec!["demo".into()],
+            manifest_path_arg: None,
+            clean_scope_args: Vec::new(),
+            executable: "cargo".into(),
+        };
+        let lock_path = dir.join("slot-0").with_extension("lock");
+        let lease = pool.try_lease_slot(Some(0)).expect("first lease succeeds");
+        assert!(
+            pool.try_lease_slot(Some(0)).is_none(),
+            "slot already leased must not be double-leased"
+        );
+        // Simulate a second process attempting to acquire the OS file lock while held.
+        assert!(
+            try_acquire_slot_lock_file(&lock_path).is_none(),
+            "OS-held exclusive slot lock must block second contender"
+        );
+        drop(lease);
+        let lease2 = pool
+            .try_lease_slot(Some(0))
+            .expect("re-lease after drop succeeds");
+        drop(lease2);
+
+        // 4. Clean scope args must forward --release / --profile / --target / CARGO_BUILD_TARGET
+        //    and fail closed (None) on --config overrides.
+        let env_with_target = IndexMap::from([(
+            "CARGO_BUILD_TARGET".to_string(),
+            "x86_64-unknown-linux-gnu".to_string(),
+        )]);
+        assert_eq!(
+            extract_cargo_clean_scope_args(
+                &["--release".into(), "--profile=bench".into()],
+                &env_with_target,
+            ),
+            Some(vec![
+                "--release".into(),
+                "--profile".into(),
+                "bench".into(),
+                "--target".into(),
+                "x86_64-unknown-linux-gnu".into(),
+            ])
+        );
+        assert_eq!(
+            extract_cargo_clean_scope_args(
+                &["--target".into(), "aarch64-apple-darwin".into()],
+                &env_with_target,
+            ),
+            Some(vec!["--target".into(), "aarch64-apple-darwin".into()])
+        );
+        assert_eq!(
+            extract_cargo_clean_scope_args(
+                &[
+                    "--config".into(),
+                    "build.target=\"wasm32-unknown-unknown\"".into()
+                ],
+                &empty_env,
+            ),
+            None
+        );
+        assert!(repository_contains_cargo_config(&[
+            ".cargo/config.toml".into()
+        ]));
+        assert!(!repository_contains_cargo_config(&["src/lib.rs".into()]));
+
+        // 5. Materialized workspaces must be independent writable copies (mutating ws never mutates snapshot)
+        //    and preserve Unix executable permissions.
+        let snap = dir.join("snap");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("fixture.txt"), "original").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                snap.join("fixture.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let files = vec!["fixture.txt".to_string()];
+        let bufs = load_snapshot_buffers(&snap, &files, 8).expect("load buffers");
+        materialize_snapshot_buffers(&bufs, &ws, None).expect("materialize");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(ws.join("fixture.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "Unix executable permission must be preserved");
+        }
+        std::fs::write(ws.join("fixture.txt"), "mutated-by-test").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(snap.join("fixture.txt")).unwrap(),
+            "original",
+            "mutating materialized run workspace must never alter frozen snapshot"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
