@@ -23,7 +23,7 @@ version-rs = { path = "../version-rs" }
 
 [dev-dependencies]
 base64 = "0.22"
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
+ed25519-dalek = { version = "3", features = ["pkcs8"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints.clippy]
