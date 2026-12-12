@@ -11,7 +11,7 @@ description = "Pure deterministic evidence, verdict, digest, and qualification l
 [dependencies]
 base64 = "0.22"
 contracts-rs = { path = "../contracts-rs" }
-ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
 indexmap = { version = "2", features = ["serde"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
