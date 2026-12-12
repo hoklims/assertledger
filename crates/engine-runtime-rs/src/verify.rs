@@ -87,7 +87,13 @@ fn environment_from_allowlist(allowlist: &[String]) -> IndexMap<String, String> 
 
 const IN_MEMORY_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const WORKSPACE_WRITE_THREADS: usize = 4;
-type SnapshotBuffers = Vec<(String, Vec<u8>)>;
+struct SnapshotEntry {
+    rel: String,
+    bytes: Vec<u8>,
+    #[cfg(unix)]
+    mode: u32,
+}
+type SnapshotBuffers = Vec<SnapshotEntry>;
 
 fn copy_repository_files(
     src: &Path,
@@ -121,51 +127,73 @@ fn load_snapshot_buffers(
     snapshot_dir: &Path,
     files: &[String],
     total_bytes: u64,
-) -> Option<Vec<(String, Vec<u8>)>> {
+) -> Option<SnapshotBuffers> {
     if total_bytes > IN_MEMORY_SNAPSHOT_MAX_BYTES {
         return None;
     }
     let mut out = Vec::with_capacity(files.len());
     let mut loaded: u64 = 0;
     for rel in files {
-        let bytes = std::fs::read(snapshot_dir.join(rel)).ok()?;
+        let path = snapshot_dir.join(rel);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&path).ok()?.permissions().mode()
+        };
+        let bytes = std::fs::read(&path).ok()?;
         loaded = loaded.saturating_add(bytes.len() as u64);
         if loaded > IN_MEMORY_SNAPSHOT_MAX_BYTES {
             return None;
         }
-        out.push((rel.clone(), bytes));
+        out.push(SnapshotEntry {
+            rel: rel.clone(),
+            bytes,
+            #[cfg(unix)]
+            mode,
+        });
     }
     Some(out)
+}
+
+fn write_materialized_entry(to: &Path, entry: &SnapshotEntry) -> Result<(), String> {
+    std::fs::write(to, &entry.bytes).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(to, std::fs::Permissions::from_mode(entry.mode))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Materializes independent, writable copies of all non-skipped snapshot files into `dst`.
 /// Uses `std::fs::write` from in-memory snapshot buffers across a small thread pool (avoiding
 /// Windows `CopyFileExW` ACL/metadata copy overhead and repeated snapshot reads while never
-/// sharing inodes with the frozen snapshot).
+/// sharing inodes with the frozen snapshot and preserving Unix file modes).
 fn materialize_snapshot_buffers(
-    buffers: &[(String, Vec<u8>)],
+    buffers: &[SnapshotEntry],
     dst: &Path,
     skip_paths: Option<&HashSet<String>>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
     created_dirs.insert(dst.to_path_buf());
-    let mut to_write: Vec<(PathBuf, &[u8])> = Vec::with_capacity(buffers.len());
-    for (rel, bytes) in buffers {
-        if skip_paths.is_some_and(|skip| skip.contains(rel)) {
+    let mut to_write: Vec<(PathBuf, &SnapshotEntry)> = Vec::with_capacity(buffers.len());
+    for entry in buffers {
+        if skip_paths.is_some_and(|skip| skip.contains(&entry.rel)) {
             continue;
         }
-        let to = dst.join(rel);
+        let to = dst.join(&entry.rel);
         if let Some(parent) = to.parent()
             && created_dirs.insert(parent.to_path_buf())
         {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        to_write.push((to, bytes.as_slice()));
+        to_write.push((to, entry));
     }
     if to_write.len() < 32 {
-        for (to, bytes) in to_write {
-            std::fs::write(&to, bytes).map_err(|e| e.to_string())?;
+        for (to, entry) in to_write {
+            write_materialized_entry(&to, entry)?;
         }
         return Ok(());
     }
@@ -175,8 +203,8 @@ fn materialize_snapshot_buffers(
         let mut handles = Vec::with_capacity(workers);
         for chunk in to_write.chunks(chunk_size) {
             handles.push(scope.spawn(move || -> Result<(), String> {
-                for (to, bytes) in chunk {
-                    std::fs::write(to, bytes).map_err(|e| e.to_string())?;
+                for (to, entry) in chunk {
+                    write_materialized_entry(to, entry)?;
                 }
                 Ok(())
             }));
@@ -2904,14 +2932,34 @@ process.exit(code);
         ]));
         assert!(!repository_contains_cargo_config(&["src/lib.rs".into()]));
 
-        // 5. Materialized workspaces must be independent writable copies (mutating ws never mutates snapshot).
+        // 5. Materialized workspaces must be independent writable copies (mutating ws never mutates snapshot)
+        //    and preserve Unix executable permissions.
         let snap = dir.join("snap");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&snap).unwrap();
         std::fs::write(snap.join("fixture.txt"), "original").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                snap.join("fixture.txt"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
         let files = vec!["fixture.txt".to_string()];
         let bufs = load_snapshot_buffers(&snap, &files, 8).expect("load buffers");
         materialize_snapshot_buffers(&bufs, &ws, None).expect("materialize");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(ws.join("fixture.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755, "Unix executable permission must be preserved");
+        }
         std::fs::write(ws.join("fixture.txt"), "mutated-by-test").unwrap();
         assert_eq!(
             std::fs::read_to_string(snap.join("fixture.txt")).unwrap(),
