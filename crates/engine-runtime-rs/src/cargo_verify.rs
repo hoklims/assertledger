@@ -2847,6 +2847,7 @@ fn apply_cargo_metadata_json(
     let mut ws_manifest_to_pkg_id: HashMap<String, String> = HashMap::new();
     let mut ws_pkg_id_to_rel_dir: HashMap<String, String> = HashMap::new();
     let mut ws_pkg_name_to_id: HashMap<String, String> = HashMap::new();
+    let mut ws_pkg_ids_with_external_target_src: HashSet<String> = HashSet::new();
     for pkg in packages {
         let Some(pkg_id) = pkg.get("id").and_then(Value::as_str) else {
             return false;
@@ -2892,7 +2893,23 @@ fn apply_cargo_metadata_json(
         };
         let mut pkg_has_runtime_lib = false;
         let mut pkg_has_proc_macro = false;
+        let canon_pkg_dir = canon_mp.parent();
         for target in targets {
+            if is_workspace_manifest {
+                let target_within_pkg_dir = target
+                    .get("src_path")
+                    .and_then(Value::as_str)
+                    .zip(canon_pkg_dir)
+                    .is_some_and(|(src_str, pkg_dir)| {
+                        let src_path = Path::new(src_str);
+                        let canon_src = engine_rs::common::node_realpath(src_path)
+                            .unwrap_or_else(|_| src_path.to_path_buf());
+                        canon_src.starts_with(pkg_dir)
+                    });
+                if !target_within_pkg_dir {
+                    ws_pkg_ids_with_external_target_src.insert(pkg_id.to_string());
+                }
+            }
             let Some(tname) = target.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -3102,7 +3119,12 @@ fn apply_cargo_metadata_json(
             queue.push_back(root_pkg_id.as_str());
             let mut dirs: Vec<String> = Vec::new();
             let mut seen_dirs: HashSet<String> = HashSet::new();
+            let mut has_external_target_src = false;
             while let Some(cur) = queue.pop_front() {
+                if ws_pkg_ids_with_external_target_src.contains(cur) {
+                    has_external_target_src = true;
+                    break;
+                }
                 if let Some(dir) = ws_pkg_id_to_rel_dir.get(cur)
                     && seen_dirs.insert(dir.clone())
                 {
@@ -3116,7 +3138,7 @@ fn apply_cargo_metadata_json(
                     }
                 }
             }
-            if !dirs.is_empty() {
+            if !has_external_target_src && !dirs.is_empty() {
                 dirs.sort();
                 closure_rel_dirs.insert(pkg_name.clone(), dirs);
             }
