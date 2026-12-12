@@ -85,12 +85,15 @@ fn environment_from_allowlist(allowlist: &[String]) -> IndexMap<String, String> 
     env
 }
 
+const IN_MEMORY_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const WORKSPACE_WRITE_THREADS: usize = 4;
+type SnapshotBuffers = Vec<(String, Vec<u8>)>;
+
 fn copy_repository_files(
     src: &Path,
     dst: &Path,
     files: &[String],
     skip_paths: Option<&HashSet<String>>,
-    prefer_hard_link: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     let mut created_dirs: HashSet<PathBuf> = HashSet::new();
@@ -106,73 +109,87 @@ fn copy_repository_files(
         {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        if prefer_hard_link && std::fs::hard_link(&from, &to).is_ok() {
-            continue;
-        }
         std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-fn mark_snapshot_files_readonly(snapshot_dir: &Path, files: &[String]) {
-    for rel in files {
-        let p = snapshot_dir.join(rel);
-        if let Ok(meta) = std::fs::metadata(&p) {
-            let mut perms = meta.permissions();
-            if !perms.readonly() {
-                perms.set_readonly(true);
-                let _ = std::fs::set_permissions(&p, perms);
-            }
-        }
+/// Loads all frozen snapshot files into memory once when total snapshot size is within
+/// `IN_MEMORY_SNAPSHOT_MAX_BYTES`, enabling fast parallel materialization of independent,
+/// writable run workspaces without sharing inodes with `snapshot_dir`.
+fn load_snapshot_buffers(
+    snapshot_dir: &Path,
+    files: &[String],
+    total_bytes: u64,
+) -> Option<Vec<(String, Vec<u8>)>> {
+    if total_bytes > IN_MEMORY_SNAPSHOT_MAX_BYTES {
+        return None;
     }
+    let mut out = Vec::with_capacity(files.len());
+    let mut loaded: u64 = 0;
+    for rel in files {
+        let bytes = std::fs::read(snapshot_dir.join(rel)).ok()?;
+        loaded = loaded.saturating_add(bytes.len() as u64);
+        if loaded > IN_MEMORY_SNAPSHOT_MAX_BYTES {
+            return None;
+        }
+        out.push((rel.clone(), bytes));
+    }
+    Some(out)
 }
 
-fn remove_dir_all_clearing_readonly(dir: &Path) {
-    if std::fs::remove_dir_all(dir).is_ok() {
-        return;
-    }
-    // On Windows (and some Unix mounts), read-only hard-linked snapshot files must have their
-    // read-only bit cleared before deletion.
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
+/// Materializes independent, writable copies of all non-skipped snapshot files into `dst`.
+/// Uses `std::fs::write` from in-memory snapshot buffers across a small thread pool (avoiding
+/// Windows `CopyFileExW` ACL/metadata copy overhead and repeated snapshot reads while never
+/// sharing inodes with the frozen snapshot).
+fn materialize_snapshot_buffers(
+    buffers: &[(String, Vec<u8>)],
+    dst: &Path,
+    skip_paths: Option<&HashSet<String>>,
+) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    created_dirs.insert(dst.to_path_buf());
+    let mut to_write: Vec<(PathBuf, &[u8])> = Vec::with_capacity(buffers.len());
+    for (rel, bytes) in buffers {
+        if skip_paths.is_some_and(|skip| skip.contains(rel)) {
             continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                stack.push(path);
-            } else if let Ok(meta) = std::fs::metadata(&path) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = meta.permissions().mode();
-                    if mode & 0o200 == 0 {
-                        let _ = std::fs::set_permissions(
-                            &path,
-                            std::fs::Permissions::from_mode(mode | 0o200),
-                        );
-                    }
+        }
+        let to = dst.join(rel);
+        if let Some(parent) = to.parent()
+            && created_dirs.insert(parent.to_path_buf())
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        to_write.push((to, bytes.as_slice()));
+    }
+    if to_write.len() < 32 {
+        for (to, bytes) in to_write {
+            std::fs::write(&to, bytes).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let workers = WORKSPACE_WRITE_THREADS.min(to_write.len());
+    let chunk_size = to_write.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for chunk in to_write.chunks(chunk_size) {
+            handles.push(scope.spawn(move || -> Result<(), String> {
+                for (to, bytes) in chunk {
+                    std::fs::write(to, bytes).map_err(|e| e.to_string())?;
                 }
-                #[cfg(not(unix))]
-                {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        #[allow(clippy::permissions_set_readonly_false)]
-                        perms.set_readonly(false);
-                        let _ = std::fs::set_permissions(&path, perms);
-                    }
-                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err("WORKSPACE_MATERIALIZE_THREAD_PANICKED".to_string()),
             }
         }
-    }
-    let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    })
 }
 
 fn resolve_campaign_concurrency_with_override(
@@ -218,8 +235,6 @@ const VERIFY_DEFAULT_HEAVY_EXCLUDES: &[&str] = &[
     ".venv",
     "target",
 ];
-
-const CARGO_SLOT_LOCK_STALE_SECS: u64 = 15 * 60;
 
 fn cargo_persistent_cache_disabled() -> bool {
     std::env::var("ASSERTLEDGER_CARGO_CACHE")
@@ -429,36 +444,89 @@ async fn resolve_workspace_member_packages(
     }
 }
 
-fn try_acquire_slot_lock_file(lock_path: &Path) -> bool {
+/// Extracts the effective `cargo clean` profile/target scope flags from `cargo_extra_args` and
+/// `env_map` so workspace-artifact purging targets the exact profile and target triple compiled by
+/// `cargo test`. Returns `None` (disabling persistent cache reuse fail-closed) whenever `--config`
+/// overrides are passed, since arbitrary `--config` flags may alter profile/target directories.
+fn extract_cargo_clean_scope_args(
+    extra_args: &[String],
+    env_map: &IndexMap<String, String>,
+) -> Option<Vec<String>> {
+    let mut clean_args: Vec<String> = Vec::new();
+    let mut has_explicit_target = false;
+    let mut i = 0usize;
+    while i < extra_args.len() {
+        let arg = extra_args[i].as_str();
+        if arg == "--config" || arg.starts_with("--config=") {
+            return None;
+        }
+        if arg == "--release" || arg == "-r" {
+            clean_args.push("--release".to_string());
+        } else if arg == "--profile" {
+            let val = extra_args.get(i + 1)?;
+            clean_args.push("--profile".to_string());
+            clean_args.push(val.clone());
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            if val.is_empty() {
+                return None;
+            }
+            clean_args.push("--profile".to_string());
+            clean_args.push(val.to_string());
+        } else if arg == "--target" {
+            let val = extra_args.get(i + 1)?;
+            clean_args.push("--target".to_string());
+            clean_args.push(val.clone());
+            has_explicit_target = true;
+            i += 2;
+            continue;
+        } else if let Some(val) = arg.strip_prefix("--target=") {
+            if val.is_empty() {
+                return None;
+            }
+            clean_args.push("--target".to_string());
+            clean_args.push(val.to_string());
+            has_explicit_target = true;
+        }
+        i += 1;
+    }
+    if !has_explicit_target
+        && let Some(triple) = env_map.get("CARGO_BUILD_TARGET")
+        && !triple.trim().is_empty()
+    {
+        clean_args.push("--target".to_string());
+        clean_args.push(triple.trim().to_string());
+    }
+    Some(clean_args)
+}
+
+fn repository_contains_cargo_config(files: &[String]) -> bool {
+    files.iter().any(|rel| {
+        let norm = rel.replace('\\', "/").to_ascii_lowercase();
+        norm == ".cargo/config"
+            || norm == ".cargo/config.toml"
+            || norm.ends_with("/.cargo/config")
+            || norm.ends_with("/.cargo/config.toml")
+    })
+}
+
+/// Acquires a non-blocking, OS-kernel-enforced exclusive lock on `lock_path`.
+/// The lock stays held for the exact lifetime of the returned `File` (regardless of how long an
+/// observation runs) and is automatically released by the OS on drop or unexpected process crash.
+fn try_acquire_slot_lock_file(lock_path: &Path) -> Option<std::fs::File> {
     if let Some(parent) = lock_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    for attempt in 0..2 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "{}", std::process::id());
-                return true;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                let is_stale = std::fs::metadata(lock_path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
-                    .is_some_and(|age| age.as_secs() > CARGO_SLOT_LOCK_STALE_SECS);
-                if is_stale {
-                    let _ = std::fs::remove_file(lock_path);
-                    continue;
-                }
-                return false;
-            }
-            Err(_) => return false,
-        }
-    }
-    false
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
 }
 
 struct CargoPersistentCachePool {
@@ -466,19 +534,21 @@ struct CargoPersistentCachePool {
     free_slots: Arc<std::sync::Mutex<Vec<usize>>>,
     workspace_packages: Vec<String>,
     manifest_path_arg: Option<String>,
+    clean_scope_args: Vec<String>,
     executable: String,
 }
 
 struct CargoSlotLease {
     slot_idx: usize,
     target_dir: PathBuf,
-    lock_file: PathBuf,
+    /// Held open for the duration of the lease so the OS kernel enforces exclusive ownership;
+    /// never unlinked on drop so concurrent contenders cannot race on lock file creation.
+    _lock_handle: std::fs::File,
     free_slots: Arc<std::sync::Mutex<Vec<usize>>>,
 }
 
 impl Drop for CargoSlotLease {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.lock_file);
         if let Ok(mut free) = self.free_slots.lock() {
             free.push(self.slot_idx);
         }
@@ -498,18 +568,18 @@ impl CargoPersistentCachePool {
         let slot_idx = free.remove(pick_pos);
         drop(free);
         let target_dir = self.slot_dirs[slot_idx].clone();
-        let lock_file = target_dir.with_extension("lock");
-        if !try_acquire_slot_lock_file(&lock_file) {
+        let lock_path = target_dir.with_extension("lock");
+        let Some(lock_handle) = try_acquire_slot_lock_file(&lock_path) else {
             if let Ok(mut free_back) = self.free_slots.lock() {
                 free_back.push(slot_idx);
             }
             return None;
-        }
+        };
         let _ = std::fs::create_dir_all(&target_dir);
         Some(CargoSlotLease {
             slot_idx,
             target_dir,
-            lock_file,
+            _lock_handle: lock_handle,
             free_slots: Arc::clone(&self.free_slots),
         })
     }
@@ -525,6 +595,7 @@ impl CargoPersistentCachePool {
             args.push("--manifest-path".to_string());
             args.push(mp.to_string());
         }
+        args.extend(self.clean_scope_args.iter().cloned());
         for pkg in &self.workspace_packages {
             args.push("-p".to_string());
             args.push(pkg.clone());
@@ -990,22 +1061,20 @@ pub async fn verify_campaign_with_diagnostics(
     // repository digest from that frozen snapshot so concurrent edits to the live working
     // tree can never invalidate the digest or diverge across runs.
     let snapshot_dir = campaign_root.join("snapshot");
-    let use_readonly_hardlink_ws = adapter_kind == "cargo-test" && container_backend.is_none();
-    let snapshot_init = (|| -> Result<String, String> {
-        copy_repository_files(&root, &snapshot_dir, &inventory.files, None, false)?;
+    let snapshot_init = (|| -> Result<(String, Option<SnapshotBuffers>), String> {
+        copy_repository_files(&root, &snapshot_dir, &inventory.files, None)?;
         let digest = repository_inventory_digest(&snapshot_dir, &inventory.files)?;
-        if use_readonly_hardlink_ws {
-            mark_snapshot_files_readonly(&snapshot_dir, &inventory.files);
-        }
-        Ok(digest)
+        let buffers = load_snapshot_buffers(&snapshot_dir, &inventory.files, inventory.total_bytes);
+        Ok((digest, buffers))
     })();
-    let repo_digest = match snapshot_init {
-        Ok(digest) => digest,
+    let (repo_digest, snapshot_buffers) = match snapshot_init {
+        Ok(res) => res,
         Err(err) => {
-            remove_dir_all_clearing_readonly(&campaign_root);
+            let _ = std::fs::remove_dir_all(&campaign_root);
             return Err(err);
         }
     };
+    let snapshot_buffers = snapshot_buffers.map(Arc::new);
 
     struct RunSpec {
         slot_index: usize,
@@ -1103,10 +1172,14 @@ pub async fn verify_campaign_with_diagnostics(
         };
     let cargo_manifest_path_arg = extract_raw_manifest_path_arg(&cargo_extra_args);
     let cargo_overlays_clean = !overlay_mutates_cargo_build_inputs(&worlds, &candidates);
+    let cargo_has_repo_config = repository_contains_cargo_config(&inventory.files);
+    let cargo_clean_scope_args = extract_cargo_clean_scope_args(&cargo_extra_args, &env_map);
     let cargo_persistent_pool: Option<Arc<CargoPersistentCachePool>> = if adapter_kind
         == "cargo-test"
         && container_backend.is_none()
         && cargo_overlays_clean
+        && !cargo_has_repo_config
+        && let Some(clean_scope_args) = cargo_clean_scope_args
         && let Some(cache_root) = resolve_cargo_persistent_cache_root()
         && let Some(ref lock_bytes) = cargo_lock_bytes
         && let Some(ref rustc_vv) = cargo_rustc_vv
@@ -1136,6 +1209,7 @@ pub async fn verify_campaign_with_diagnostics(
             free_slots,
             workspace_packages,
             manifest_path_arg: cargo_manifest_path_arg.clone(),
+            clean_scope_args,
             executable: adapter_exec.to_string(),
         }))
     } else {
@@ -1245,6 +1319,7 @@ pub async fn verify_campaign_with_diagnostics(
         let campaign_root_clone: PathBuf = campaign_root.clone();
         let repo_root_clone = Arc::clone(&vitest_root_arc);
         let snapshot_dir_clone = Arc::clone(&snapshot_dir);
+        let snapshot_buffers_clone = snapshot_buffers.as_ref().map(Arc::clone);
         let inventory_files_clone = Arc::clone(&inventory_files);
         let env_map_clone = Arc::clone(&env_map);
         let adapter_kind_clone = Arc::clone(&adapter_kind_owned);
@@ -1282,15 +1357,18 @@ pub async fn verify_campaign_with_diagnostics(
             let cfiles_for_prep = spec.cand_files.clone();
             let prep = tokio::task::spawn_blocking(move || {
                 let skip_paths = collect_overlay_paths(&wfiles_for_prep, &cfiles_for_prep);
-                copy_repository_files(
-                    &snap_for_prep,
-                    &ws_for_prep,
-                    &inv_for_prep,
-                    Some(&skip_paths),
-                    use_readonly_hardlink_ws,
-                )
-                .and_then(|()| apply_overlay_files(&ws_for_prep, &wfiles_for_prep))
-                .and_then(|()| apply_overlay_files(&ws_for_prep, &cfiles_for_prep))
+                let mat = if let Some(ref bufs) = snapshot_buffers_clone {
+                    materialize_snapshot_buffers(bufs, &ws_for_prep, Some(&skip_paths))
+                } else {
+                    copy_repository_files(
+                        &snap_for_prep,
+                        &ws_for_prep,
+                        &inv_for_prep,
+                        Some(&skip_paths),
+                    )
+                };
+                mat.and_then(|()| apply_overlay_files(&ws_for_prep, &wfiles_for_prep))
+                    .and_then(|()| apply_overlay_files(&ws_for_prep, &cfiles_for_prep))
             })
             .await
             .unwrap_or_else(|e| Err(format!("WORKSPACE_PREP_JOIN_FAILED: {e}")));
@@ -1375,7 +1453,7 @@ pub async fn verify_campaign_with_diagnostics(
             // Reclaim per-run temporary workspace immediately so peak disk stays O(concurrency).
             let run_dir_cleanup = run_dir;
             let _ = tokio::task::spawn_blocking(move || {
-                remove_dir_all_clearing_readonly(&run_dir_cleanup);
+                let _ = std::fs::remove_dir_all(&run_dir_cleanup);
             })
             .await;
             (spec.slot_index, outcome)
@@ -1410,7 +1488,7 @@ pub async fn verify_campaign_with_diagnostics(
         }
     }
 
-    remove_dir_all_clearing_readonly(&campaign_root);
+    let _ = std::fs::remove_dir_all(&campaign_root);
     if let Some(err) = exec_err {
         return Err(err);
     }
@@ -2754,7 +2832,7 @@ process.exit(code);
         assert_ne!(k1, k_diff_lock);
         assert_ne!(k1, k_diff_pkg);
 
-        // 3. Cross-process slot lock excludes concurrent acquisition and releases cleanly on drop.
+        // 3. OS-held slot lock excludes concurrent acquisition and releases cleanly on drop.
         let dir = std::env::temp_dir().join(format!(
             "assertledger-slot-lock-test-{}",
             std::process::id()
@@ -2765,25 +2843,81 @@ process.exit(code);
             free_slots: Arc::new(std::sync::Mutex::new(vec![0])),
             workspace_packages: vec!["demo".into()],
             manifest_path_arg: None,
+            clean_scope_args: Vec::new(),
             executable: "cargo".into(),
         };
+        let lock_path = dir.join("slot-0").with_extension("lock");
         let lease = pool.try_lease_slot(Some(0)).expect("first lease succeeds");
         assert!(
             pool.try_lease_slot(Some(0)).is_none(),
             "slot already leased must not be double-leased"
         );
-        // Simulate a second process checking the same lock file while lease is held.
+        // Simulate a second process attempting to acquire the OS file lock while held.
         assert!(
-            !try_acquire_slot_lock_file(&lease.lock_file),
-            "live cross-process lock file must block second process"
+            try_acquire_slot_lock_file(&lock_path).is_none(),
+            "OS-held exclusive slot lock must block second contender"
         );
-        let lock_path = lease.lock_file.clone();
         drop(lease);
-        assert!(!lock_path.exists(), "lock file must be removed on drop");
         let lease2 = pool
             .try_lease_slot(Some(0))
             .expect("re-lease after drop succeeds");
         drop(lease2);
+
+        // 4. Clean scope args must forward --release / --profile / --target / CARGO_BUILD_TARGET
+        //    and fail closed (None) on --config overrides.
+        let env_with_target = IndexMap::from([(
+            "CARGO_BUILD_TARGET".to_string(),
+            "x86_64-unknown-linux-gnu".to_string(),
+        )]);
+        assert_eq!(
+            extract_cargo_clean_scope_args(
+                &["--release".into(), "--profile=bench".into()],
+                &env_with_target,
+            ),
+            Some(vec![
+                "--release".into(),
+                "--profile".into(),
+                "bench".into(),
+                "--target".into(),
+                "x86_64-unknown-linux-gnu".into(),
+            ])
+        );
+        assert_eq!(
+            extract_cargo_clean_scope_args(
+                &["--target".into(), "aarch64-apple-darwin".into()],
+                &env_with_target,
+            ),
+            Some(vec!["--target".into(), "aarch64-apple-darwin".into()])
+        );
+        assert_eq!(
+            extract_cargo_clean_scope_args(
+                &[
+                    "--config".into(),
+                    "build.target=\"wasm32-unknown-unknown\"".into()
+                ],
+                &empty_env,
+            ),
+            None
+        );
+        assert!(repository_contains_cargo_config(&[
+            ".cargo/config.toml".into()
+        ]));
+        assert!(!repository_contains_cargo_config(&["src/lib.rs".into()]));
+
+        // 5. Materialized workspaces must be independent writable copies (mutating ws never mutates snapshot).
+        let snap = dir.join("snap");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::write(snap.join("fixture.txt"), "original").unwrap();
+        let files = vec!["fixture.txt".to_string()];
+        let bufs = load_snapshot_buffers(&snap, &files, 8).expect("load buffers");
+        materialize_snapshot_buffers(&bufs, &ws, None).expect("materialize");
+        std::fs::write(ws.join("fixture.txt"), "mutated-by-test").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(snap.join("fixture.txt")).unwrap(),
+            "original",
+            "mutating materialized run workspace must never alter frozen snapshot"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1458,26 +1458,34 @@ fn workspace_shadows_rust_assertion_macro(
     workspace_shadows_rust_assertion_macro_in_roots(workspace, None, cand_sources)
 }
 
-fn workspace_shadows_rust_assertion_macro_in_roots(
-    workspace: &Path,
-    scoped_roots: Option<&[std::path::PathBuf]>,
-    cand_sources: &[(String, String)],
-) -> bool {
-    if cand_sources
-        .iter()
-        .any(|(_, content)| source_shadows_rust_assertion_macro_scoped(content, true))
-    {
-        return true;
+fn tokens_reference_external_source_file(tokens: &[&str]) -> bool {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        // `include!(...)` can pull arbitrary workspace `.rs` source outside the package directory.
+        if tok == "include" && tokens.get(i + 1) == Some(&"!") {
+            return true;
+        }
+        // `#[path = "..."]` can mount an external `.rs` file outside the package directory.
+        if tok == "#" && tokens.get(i + 1) == Some(&"[") {
+            let mut j = i + 2;
+            while j < tokens.len() && tokens[j] != "]" {
+                if tokens[j] == "path" && tokens.get(j + 1) == Some(&"=") {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+        i += 1;
     }
-    // Also inspect workspace `.rs` files (skipping `target/` and `.git/`) to catch
-    // crate-level `#[macro_export] macro_rules! assert` shadowing. When Cargo metadata
-    // resolves the exact targeted package(s) and their local workspace dependency closure,
-    // scan ONLY those package roots so unrelated sibling workspace members cannot trigger
-    // false positives or slow down verification.
-    let mut stack: Vec<std::path::PathBuf> = match scoped_roots {
-        Some(roots) if !roots.is_empty() => roots.to_vec(),
-        _ => vec![workspace.to_path_buf()],
-    };
+    false
+}
+
+fn scan_rust_dirs_for_shadowing(
+    roots: &[std::path::PathBuf],
+    fail_on_external_include: bool,
+) -> Result<bool, ()> {
+    let mut stack: Vec<std::path::PathBuf> = roots.to_vec();
     let mut inspected = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1502,24 +1510,56 @@ fn workspace_shadows_rust_assertion_macro_in_roots(
             } else if ft.is_file() && name_str.ends_with(".rs") {
                 inspected += 1;
                 if inspected > 4096 {
-                    return true;
+                    return Ok(true);
                 }
                 if let Ok(text) = std::fs::read_to_string(&path) {
                     if source_shadows_rust_assertion_macro(&text) {
-                        return true;
+                        return Ok(true);
                     }
-                    if is_core_module_file(&path) {
-                        let raw_tokens = tokenize_rust_for_shadow_scan(&text);
-                        let tok_refs: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
-                        if tokens_contain_pub_glob_reexport_or_macro_escape(&tok_refs) {
-                            return true;
-                        }
+                    let raw_tokens = tokenize_rust_for_shadow_scan(&text);
+                    let tok_refs: Vec<&str> = raw_tokens.iter().map(String::as_str).collect();
+                    if is_core_module_file(&path)
+                        && tokens_contain_pub_glob_reexport_or_macro_escape(&tok_refs)
+                    {
+                        return Ok(true);
+                    }
+                    if fail_on_external_include && tokens_reference_external_source_file(&tok_refs)
+                    {
+                        // A scoped package uses `#[path = ...]` or `include!(...)`, which could
+                        // compile shared workspace source outside the package directory. Signal
+                        // the caller to fall back to a full-workspace scan (fail-closed).
+                        return Err(());
                     }
                 }
             }
         }
     }
-    false
+    Ok(false)
+}
+
+fn workspace_shadows_rust_assertion_macro_in_roots(
+    workspace: &Path,
+    scoped_roots: Option<&[std::path::PathBuf]>,
+    cand_sources: &[(String, String)],
+) -> bool {
+    if cand_sources
+        .iter()
+        .any(|(_, content)| source_shadows_rust_assertion_macro_scoped(content, true))
+    {
+        return true;
+    }
+    // Also inspect workspace `.rs` files (skipping `target/` and `.git/`) to catch
+    // crate-level `#[macro_export] macro_rules! assert` shadowing. When Cargo metadata
+    // resolves the exact targeted package(s) and their local workspace dependency closure,
+    // scan ONLY those package roots — and automatically fall back to a full-workspace scan
+    // if any file in those roots uses `#[path = ...]` or `include!(...)`.
+    if let Some(roots) = scoped_roots
+        && !roots.is_empty()
+        && let Ok(shadowed) = scan_rust_dirs_for_shadowing(roots, true)
+    {
+        return shadowed;
+    }
+    scan_rust_dirs_for_shadowing(&[workspace.to_path_buf()], false).unwrap_or(true)
 }
 
 fn parse_backtrace_frame_symbol(line: &str) -> Option<&str> {
@@ -4578,15 +4618,11 @@ pub async fn execute_cargo_test_observation(
             }
         }
     }
-    let (discovered_base_targets, baseline_target_tests, base_discovery_truncated) =
-        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set);
-    let all_base_filters_discovered = !base_discovery_truncated
-        && !discovered_base_targets.is_empty()
-        && cfg.base_tests.iter().all(|f| {
-            baseline_target_tests
-                .iter()
-                .any(|(_, qname)| qname.contains(f.as_str()))
-        });
+    let (discovered_base_targets, baseline_target_tests, _) = if has_candidate {
+        discover_baseline_targets_and_tests(&canonical_workspace, cfg.base_tests, &cand_rel_set)
+    } else {
+        (Vec::new(), HashSet::new(), false)
+    };
     if has_candidate {
         for f in cand_files {
             let Some(rel_path) = f.get("path").and_then(Value::as_str) else {
@@ -4652,8 +4688,7 @@ pub async fn execute_cargo_test_observation(
         }
         base_args.push("--test".to_string());
         base_args.push(target.to_string());
-    } else if !discovered_base_targets.is_empty() && (has_candidate || all_base_filters_discovered)
-    {
+    } else if has_candidate && !discovered_base_targets.is_empty() {
         for base_target in &discovered_base_targets {
             match base_target {
                 CargoTargetKind::Integration(stem) => {
@@ -7239,6 +7274,35 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
                 &cand,
             ),
             "scoped scan including a dependency with set_hook must still reject"
+        );
+
+        // If the scoped crate uses `#[path = ...]` or `include!(...)` to pull in shared workspace
+        // source outside its package directory, the scanner MUST fall back to a full workspace scan.
+        std::fs::write(
+            solver_dir.join("src/lib.rs"),
+            "#[path = \"../../cli/src/main.rs\"] mod shared;\npub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
+        assert!(
+            workspace_shadows_rust_assertion_macro_in_roots(
+                &dir,
+                Some(std::slice::from_ref(&solver_dir)),
+                &cand,
+            ),
+            "scoped crate with #[path = ...] must fall back to full workspace scan and reject"
+        );
+        std::fs::write(
+            solver_dir.join("src/lib.rs"),
+            "include!(\"../../cli/src/main.rs\");\npub fn ok() -> bool { true }\n",
+        )
+        .unwrap();
+        assert!(
+            workspace_shadows_rust_assertion_macro_in_roots(
+                &dir,
+                Some(std::slice::from_ref(&solver_dir)),
+                &cand,
+            ),
+            "scoped crate with include!(...) must fall back to full workspace scan and reject"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
