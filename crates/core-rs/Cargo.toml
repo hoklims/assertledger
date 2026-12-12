@@ -9,7 +9,7 @@ publish = false
 description = "Pure deterministic evidence, verdict, digest, and qualification logic for AssertLedger"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 contracts-rs = { path = "../contracts-rs" }
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem"] }
 indexmap = { version = "2", features = ["serde"] }

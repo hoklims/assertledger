@@ -9,7 +9,7 @@ publish = false
 description = "Agentic corpus evaluation and provenance replay for AssertLedger"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 core-rs = { path = "../core-rs" }
 ed25519-dalek = { version = "2", features = ["pkcs8"] }
 serde = { version = "1", features = ["derive"] }
