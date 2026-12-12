@@ -3295,7 +3295,7 @@ async fn resolve_effective_cargo_target_triple(
     container_backend: Option<&ContainerBackend>,
     workspace: &Path,
     run_dir: &Path,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let mut idx = 0usize;
     while idx < cfg.extra_args.len() {
         let arg = &cfg.extra_args[idx];
@@ -3303,12 +3303,12 @@ async fn resolve_effective_cargo_target_triple(
             if let Some(val) = cfg.extra_args.get(idx + 1)
                 && is_safe_cargo_value(val)
             {
-                return Some(val.clone());
+                return Ok(Some(val.clone()));
             }
         } else if let Some(val) = arg.strip_prefix("--target=")
             && is_safe_cargo_value(val)
         {
-            return Some(val.to_string());
+            return Ok(Some(val.to_string()));
         }
         idx += 1;
     }
@@ -3317,21 +3317,38 @@ async fn resolve_effective_cargo_target_triple(
     if let Some(cli_cfg_target) =
         read_cli_config_build_target(cfg.extra_args, Path::new(cwd), container_backend.is_some())
     {
-        return Some(cli_cfg_target);
+        return Ok(Some(cli_cfg_target));
     }
+    // In container mode, merge `isolation.environment` under `env` using the exact same
+    // precedence as `run_container_execution` so declared `CARGO_BUILD_TARGET` / `RUSTC`
+    // values are honored during platform resolution.
+    let effective_env = if let Some(backend) = container_backend {
+        let mut merged = IndexMap::new();
+        for entry in &backend.isolation.environment {
+            merged.insert(entry.name.clone(), entry.value.clone());
+        }
+        for (k, v) in env {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
+    } else {
+        env.clone()
+    };
     // Cargo discovers `.cargo/config.toml` starting from the execution directory (`cwd`), NOT
     // from `--manifest-path`'s directory.
-    if let Some(configured) =
-        read_configured_cargo_build_target(Path::new(cwd), env, container_backend.is_some())
-    {
-        return Some(configured);
+    if let Some(configured) = read_configured_cargo_build_target(
+        Path::new(cwd),
+        &effective_env,
+        container_backend.is_some(),
+    ) {
+        return Ok(Some(configured));
     }
-    let rustc_exe = env
+    let rustc_exe = effective_env
         .get("RUSTC")
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| "rustc".to_string());
-    let proc = run_cargo_exec(
+    let proc = match run_cargo_exec(
         ProcessInput {
             executable: rustc_exe,
             args: vec!["-vV".to_string()],
@@ -3345,17 +3362,22 @@ async fn resolve_effective_cargo_target_triple(
         run_dir,
     )
     .await
-    .ok()?;
+    {
+        Ok(proc) => proc,
+        Err(err) if err.contains("CONTAINER_CLEANUP_FAILED") => return Err(err),
+        Err(_) => return Ok(None),
+    };
     if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) {
-        return None;
+        return Ok(None);
     }
-    proc.stdout
+    Ok(proc
+        .stdout
         .text
         .lines()
         .find_map(|line| line.trim().strip_prefix("host:"))
         .map(str::trim)
         .filter(|triple| !triple.is_empty() && is_safe_cargo_value(triple))
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 /// Unconditionally resolves exact rustc target names across the offline dependency graph via
@@ -3375,10 +3397,10 @@ async fn augment_pre_run_facts_with_cargo_metadata(
     timeout_ms: u64,
     container_backend: Option<&ContainerBackend>,
     run_dir: &Path,
-) {
+) -> Result<(), String> {
     facts.require_metadata = true;
     if facts.scan_truncated {
-        return;
+        return Ok(());
     }
     let effective_triple = resolve_effective_cargo_target_triple(
         cfg,
@@ -3388,7 +3410,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         canonical_workspace,
         run_dir,
     )
-    .await;
+    .await?;
     let mut args = vec![
         "metadata".to_string(),
         "--format-version".to_string(),
@@ -3403,7 +3425,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
     while idx < cfg.extra_args.len() {
         let arg = &cfg.extra_args[idx];
         if !is_safe_cargo_arg(arg) {
-            return;
+            return Ok(());
         }
         if matches!(
             arg.as_str(),
@@ -3431,7 +3453,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         idx += 1;
     }
     let meta_timeout = timeout_ms.clamp(2_000, 30_000);
-    let Ok(proc) = run_cargo_exec(
+    let proc = match run_cargo_exec(
         ProcessInput {
             executable: cfg.executable.to_string(),
             args,
@@ -3445,14 +3467,16 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         run_dir,
     )
     .await
-    else {
-        return;
+    {
+        Ok(proc) => proc,
+        Err(err) if err.contains("CONTAINER_CLEANUP_FAILED") => return Err(err),
+        Err(_) => return Ok(()),
     };
     if proc.outcome != ProcessOutcome::Pass || proc.exit_code != Some(0) || proc.stdout.truncated {
-        return;
+        return Ok(());
     }
     let Ok(json) = serde_json::from_str::<Value>(&proc.stdout.text) else {
-        return;
+        return Ok(());
     };
     if apply_cargo_metadata_json(facts, attribution_workspace, &json) {
         facts.metadata_verified = true;
@@ -3476,7 +3500,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         }
         if let Some(pkg) = cfg.package {
             if !is_safe_cargo_value(pkg) {
-                return;
+                return Ok(());
             }
             tree_args.push("-p".to_string());
             tree_args.push(pkg.to_string());
@@ -3485,7 +3509,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
         while tidx < cfg.extra_args.len() {
             let arg = &cfg.extra_args[tidx];
             if !is_safe_cargo_arg(arg) {
-                return;
+                return Ok(());
             }
             if arg == "--all" {
                 tree_args.push("--workspace".to_string());
@@ -3526,7 +3550,7 @@ async fn augment_pre_run_facts_with_cargo_metadata(
             }
             tidx += 1;
         }
-        if let Ok(tree_proc) = run_cargo_exec(
+        match run_cargo_exec(
             ProcessInput {
                 executable: cfg.executable.to_string(),
                 args: tree_args,
@@ -3540,13 +3564,19 @@ async fn augment_pre_run_facts_with_cargo_metadata(
             run_dir,
         )
         .await
-            && tree_proc.outcome == ProcessOutcome::Pass
-            && tree_proc.exit_code == Some(0)
-            && !tree_proc.stdout.truncated
         {
-            apply_cargo_tree_output(facts, attribution_workspace, &tree_proc.stdout.text);
+            Ok(tree_proc)
+                if tree_proc.outcome == ProcessOutcome::Pass
+                    && tree_proc.exit_code == Some(0)
+                    && !tree_proc.stdout.truncated =>
+            {
+                apply_cargo_tree_output(facts, attribution_workspace, &tree_proc.stdout.text);
+            }
+            Err(err) if err.contains("CONTAINER_CLEANUP_FAILED") => return Err(err),
+            _ => {}
         }
     }
+    Ok(())
 }
 
 /// Parses `cargo tree --offline --prefix depth --format "{p} || {lib}"` output and refines
@@ -4645,7 +4675,7 @@ pub async fn execute_cargo_test_observation_with_backend(
             container_backend,
             run_dir,
         )
-        .await;
+        .await?;
     }
 
     #[derive(Default)]

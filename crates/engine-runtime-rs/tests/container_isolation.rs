@@ -243,7 +243,7 @@ if (cmd === "cp") {{
     const chunks = [];
     for await (const chunk of process.stdin) chunks.push(chunk);
     const files = parseTarGz(Buffer.concat(chunks));
-    if (MODE === "cargo" || MODE === "cargo-workspace" || MODE === "cargo-reject-host-config") {{
+    if (MODE.startsWith("cargo")) {{
       const rep = files.get("repository/Cargo.toml");
       if (!rep) {{
         process.stderr.write("missing Cargo.toml in upload\n");
@@ -356,7 +356,7 @@ if (cmd === "start") {{
     process.exit(exitCode);
   }}
 
-  if (MODE === "cargo" || MODE === "cargo-workspace" || MODE === "cargo-reject-host-config") {{
+  if (MODE.startsWith("cargo")) {{
     const cargs = state.containerArgs || [];
     const sub = cargs[0] || "";
     if (sub === "test" && (state.env.CARGO_TARGET_DIR !== "/assertledger/out/cargo-target" || state.env.CARGO_NET_OFFLINE !== "true")) {{
@@ -367,6 +367,9 @@ if (cmd === "start") {{
     if (sub === "-vV") {{
       process.stdout.write("rustc 1.85.0\nhost: x86_64-unknown-linux-gnu\n");
     }} else if (sub === "metadata") {{
+      if (MODE === "cargo-env-target") {{
+        fs.writeFileSync(path.join(STATE_DIR, "metadata-args.txt"), cargs.join(" "), "utf8");
+      }}
       if (MODE === "cargo-reject-host-config") {{
         fs.writeFileSync(path.join(STATE_DIR, "metadata-ran.flag"), cargs.join(" "), "utf8");
         if (cargs.includes("sparc64-unknown-hostleak")) {{
@@ -415,6 +418,9 @@ if (cmd === "start") {{
         }}));
       }}
     }} else if (sub === "tree") {{
+      if (MODE === "cargo-env-target") {{
+        fs.writeFileSync(path.join(STATE_DIR, "tree-args.txt"), cargs.join(" "), "utf8");
+      }}
       if (MODE === "cargo-workspace") {{
         process.stdout.write("0member_pkg v0.1.0 (/assertledger/repository/crates/member_pkg) || member_pkg\n");
       }} else {{
@@ -531,6 +537,17 @@ if (cmd === "inspect") {{
 }}
 
 if (cmd === "rm" || cmd === "kill") {{
+  if (cmd === "rm" && MODE === "cargo-metadata-cleanup-fail") {{
+    const name = args[args.length - 1];
+    const sf = path.join(STATE_DIR, name + ".json");
+    if (fs.existsSync(sf)) {{
+      const st = JSON.parse(fs.readFileSync(sf, "utf8"));
+      if ((st.containerArgs || [])[0] === "metadata") {{
+        process.stderr.write("simulated cleanup failure on metadata probe container\n");
+        process.exit(1);
+      }}
+    }}
+  }}
   process.exit(0);
 }}
 
@@ -1246,6 +1263,173 @@ async fn cargo_workspace_non_default_member_infers_package_inside_container() {
     assert_eq!(manifest["isolation"]["level"], "CONTAINER");
     let replay = replay_evidence_manifest(&manifest);
     assert!(replay.valid, "replay failed: {replay:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cargo_container_honors_isolation_env_build_target_and_aborts_on_probe_cleanup_failure() {
+    let dir = temp_dir("cargo-env-target-and-cleanup");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    write_file(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo,
+        "src/lib.rs",
+        "pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    write_file(
+        &repo,
+        "tests/base.rs",
+        "#[test]\nfn base_double() {\n    assert_eq!(demo_crate::double(4), 8);\n}\n",
+    );
+
+    let request = json!({
+        "schemaVersion": "6.0.0",
+        "repository": {
+            "root": repo.to_string_lossy(),
+            "exclude": [".git", "target", ".assertledger"],
+            "includeDependencies": false,
+            "git": "excluded",
+            "snapshot": "repository",
+            "include": []
+        },
+        "adapter": {
+            "kind": "cargo-test",
+            "executable": "cargo",
+            "baseTests": ["tests/base.rs"]
+        },
+        "isolation": {
+            "kind": "container",
+            "image": PINNED_IMAGE,
+            "environment": [
+                { "name": "TZ", "value": "UTC" },
+                { "name": "CARGO_BUILD_TARGET", "value": "x86_64-unknown-linux-musl" }
+            ],
+            "limits": {
+                "memoryBytes": 1073741824,
+                "cpuMillicores": 2000,
+                "pids": 256,
+                "temporaryDirectoryBytes": 67108864
+            }
+        },
+        "candidateRoots": ["tests/regression.rs"],
+        "budgets": {
+            "maximumCandidates": 1,
+            "maximumWorlds": 3,
+            "maximumExecutions": 12,
+            "maximumRepositoryFiles": 1000,
+            "maximumRepositoryBytes": 10485760,
+            "maximumWorldOverlayBytes": 1048576,
+            "maximumCandidateBytes": 1048576,
+            "maximumTotalCandidateBytes": 1048576,
+            "timeoutMsPerExecution": 30000,
+            "maximumOutputBytes": 65536
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 2,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            {
+                "id": "fixed",
+                "kind": "REFERENCE",
+                "required": true,
+                "weight": 0,
+                "provenance": "fixed reference",
+                "files": []
+            },
+            {
+                "id": "bug",
+                "kind": "TARGET",
+                "required": true,
+                "weight": 1,
+                "provenance": "known bug target",
+                "files": [{
+                    "path": "src/lib.rs",
+                    "content": "pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a - b }\n"
+                }]
+            },
+            {
+                "id": "neutral",
+                "kind": "NEUTRAL",
+                "required": true,
+                "weight": 0,
+                "provenance": "neutral control",
+                "files": []
+            }
+        ],
+        "candidates": [
+            {
+                "id": "cand-1",
+                "files": [{
+                    "path": "tests/regression.rs",
+                    "content": "#[test]\nfn reg_add() {\n    assert_eq!(demo_crate::add(2, 3), 5);\n}\n"
+                }]
+            }
+        ]
+    });
+
+    // Part A: declared isolation.environment CARGO_BUILD_TARGET must flow into metadata & tree probes.
+    let fake_docker_env =
+        write_fake_docker_script(&dir.join("docker-env-target"), "cargo-env-target");
+    let opts_env = VerifyCampaignOptions {
+        container_runtime_command: Some(vec![
+            "node".to_string(),
+            fake_docker_env.to_string_lossy().into_owned(),
+        ]),
+        container_transport: Some("cli".to_string()),
+        vitest_dependency_root: None,
+    };
+    let (manifest, diags) = verify_campaign_with_diagnostics(request.clone(), &opts_env)
+        .await
+        .expect("cargo-test container campaign with declared CARGO_BUILD_TARGET should succeed");
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(manifest["decision"]["status"], "VERIFIED");
+    let env_state = dir.join("docker-env-target").join("fake-state");
+    let meta_args = std::fs::read_to_string(env_state.join("metadata-args.txt"))
+        .expect("metadata probe args recorded");
+    assert!(
+        meta_args.contains("--filter-platform x86_64-unknown-linux-musl"),
+        "expected cargo metadata to honor declared isolation.environment CARGO_BUILD_TARGET, got: {meta_args}"
+    );
+    let tree_args =
+        std::fs::read_to_string(env_state.join("tree-args.txt")).expect("tree probe args recorded");
+    assert!(
+        tree_args.contains("--target x86_64-unknown-linux-musl"),
+        "expected cargo tree to honor declared isolation.environment CARGO_BUILD_TARGET, got: {tree_args}"
+    );
+    let replay = replay_evidence_manifest(&manifest);
+    assert!(replay.valid, "replay failed: {replay:?}");
+
+    // Part B: cleanup failure on a pre-run cargo metadata probe MUST abort fail-closed.
+    let fake_docker_cleanup = write_fake_docker_script(
+        &dir.join("docker-cleanup-fail"),
+        "cargo-metadata-cleanup-fail",
+    );
+    let opts_cleanup = VerifyCampaignOptions {
+        container_runtime_command: Some(vec![
+            "node".to_string(),
+            fake_docker_cleanup.to_string_lossy().into_owned(),
+        ]),
+        container_transport: Some("cli".to_string()),
+        vitest_dependency_root: None,
+    };
+    let err = verify_campaign_with_diagnostics(request, &opts_cleanup)
+        .await
+        .expect_err("metadata probe CONTAINER_CLEANUP_FAILED must abort campaign fail-closed");
+    assert!(
+        err.contains("CONTAINER_CLEANUP_FAILED"),
+        "expected CONTAINER_CLEANUP_FAILED, got: {err}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
