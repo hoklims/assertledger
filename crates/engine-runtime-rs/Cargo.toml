@@ -18,7 +18,7 @@ indexmap = { version = "2", features = ["serde"] }
 oxc_allocator = "0.158.0"
 oxc_ast = "0.158.0"
 oxc_ast_visit = "0.158.0"
-oxc_parser = { version = "0.158.0", default-features = false }
+oxc_parser = { version = "0.162.0", default-features = false }
 oxc_semantic = { version = "0.158.0", default-features = false }
 oxc_span = "0.158.0"
 oxc_syntax = "0.158.0"
