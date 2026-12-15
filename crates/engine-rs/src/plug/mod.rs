@@ -619,6 +619,24 @@ fn is_existing_assertledger_skill(content: &str) -> bool {
             .any(|line| line.trim() == "name: assertledger")
 }
 
+fn normalize_crlf_to_lf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !bytes.windows(2).any(|w| w == b"\r\n") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn plan_managed_text_file(
     root: &Path,
     rel_path: &str,
@@ -663,7 +681,14 @@ fn plan_managed_text_file(
                 });
             }
             let existing = fs::read(&full).map_err(|e| e.to_string())?;
-            if existing == desired_content.as_bytes() {
+            let matches_desired = if executable {
+                // Executable shell hooks (e.g. `.git/hooks/pre-push`) require strict LF so
+                // POSIX shells never fail on `#!/bin/sh\r\n`.
+                existing == desired_content.as_bytes()
+            } else {
+                normalize_crlf_to_lf(&existing).as_ref() == desired_content.as_bytes()
+            };
+            if matches_desired {
                 let created = prev_lock
                     .get(rel_path)
                     .map(|e| e.created_by_assertledger)
@@ -1362,12 +1387,17 @@ where
                 current_bytes,
                 created_by_assertledger,
             } => {
+                let digest_bytes = if kind == "git-pre-push-hook" {
+                    std::borrow::Cow::Borrowed(current_bytes.as_slice())
+                } else {
+                    normalize_crlf_to_lf(current_bytes)
+                };
                 merged_entries.insert(
                     rel_path.clone(),
                     PlugLockEntry {
                         path: rel_path.clone(),
                         kind: kind.clone(),
-                        sha256: sha256_bytes(current_bytes),
+                        sha256: sha256_bytes(digest_bytes.as_ref()),
                         created_by_assertledger: *created_by_assertledger,
                     },
                 );
@@ -2077,7 +2107,11 @@ pub fn unplug_repository(
                 }
                 let current_bytes = fs::read(&full).map_err(|e| e.to_string())?;
                 let current_hash = sha256_bytes(&current_bytes);
-                if current_hash != entry.sha256 {
+                let hash_matches = current_hash == entry.sha256
+                    || (entry.kind != "git-pre-push-hook"
+                        && sha256_bytes(normalize_crlf_to_lf(&current_bytes).as_ref())
+                            == entry.sha256);
+                if !hash_matches {
                     plans.push(PlannedUnplug::PreservedUserModified {
                         entry,
                         detail: "file modified by user (SHA-256 differs from plug.lock.json)"
@@ -2414,5 +2448,92 @@ mod unit_tests {
         assert!(!root.join(".assertledger").exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod crlf_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempRepo(PathBuf);
+
+    impl TempRepo {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("al-plug-crlf-{label}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join(".git").join("hooks")).expect("create .git/hooks");
+            fs::create_dir_all(dir.join(".github").join("prompts"))
+                .expect("create .github/prompts");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempRepo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn managed_text_files_checked_out_with_crlf_stay_unchanged_and_unplug_cleanly() {
+        let repo = TempRepo::new("prompt");
+        let installed = plug_repository_with_gate(&repo.0, HarnessSelection::All, true, true)
+            .expect("plug install --gate");
+        assert_eq!(installed.status, "WRITTEN");
+
+        // Simulate `git checkout` on Windows with `core.autocrlf=true` converting LF -> CRLF.
+        let prompt_path = repo.0.join(".github/prompts/assertledger.prompt.md");
+        let lf_content = fs::read_to_string(&prompt_path).expect("read prompt");
+        assert!(!lf_content.contains("\r\n"));
+        let crlf_content = lf_content.replace('\n', "\r\n");
+        fs::write(&prompt_path, crlf_content.as_bytes()).expect("write CRLF prompt");
+
+        // Dry-run status check must report UNCHANGED (not DRY_RUN).
+        let check = plug_repository_with_gate(&repo.0, HarnessSelection::All, false, true)
+            .expect("plug status dry-run");
+        assert_eq!(
+            check.status, "UNCHANGED",
+            "CRLF line endings on committed prompt file should not trigger DRY_RUN: {:?}",
+            check.actions
+        );
+
+        // Unplug must recognize the CRLF file as unmodified and remove it cleanly.
+        let removed =
+            unplug_repository(&repo.0, HarnessSelection::All, true).expect("unplug --write");
+        assert_eq!(removed.status, "REMOVED");
+        assert!(
+            !prompt_path.exists(),
+            "CRLF-checked-out managed prompt file should be cleanly deleted on unplug"
+        );
+    }
+
+    #[test]
+    fn executable_git_hook_still_enforces_strict_lf() {
+        let repo = TempRepo::new("hook");
+        let installed = plug_repository_with_gate(&repo.0, HarnessSelection::All, true, true)
+            .expect("plug install --gate");
+        assert_eq!(installed.status, "WRITTEN");
+
+        let hook_path = repo.0.join(".git/hooks/pre-push");
+        let lf_hook = fs::read_to_string(&hook_path).expect("read pre-push hook");
+        fs::write(&hook_path, lf_hook.replace('\n', "\r\n").as_bytes()).expect("write CRLF hook");
+
+        let check = plug_repository_with_gate(&repo.0, HarnessSelection::All, false, true)
+            .expect("plug dry-run after CRLF hook");
+        assert_eq!(
+            check.status, "DRY_RUN",
+            "executable git hook with CRLF must still be flagged for UPDATE back to LF"
+        );
+        assert!(
+            check
+                .actions
+                .iter()
+                .any(|a| a.path == ".git/hooks/pre-push" && a.action == "UPDATE")
+        );
     }
 }
