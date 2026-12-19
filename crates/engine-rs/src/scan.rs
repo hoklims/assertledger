@@ -1445,6 +1445,237 @@ pub struct AuthoritativeFrameworkResolution {
     pub secondary_frameworks: Vec<String>,
 }
 
+fn split_shell_command_segments(script: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_tokens: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = script.chars().peekable();
+
+    let flush_word = |tokens: &mut Vec<String>, word: &mut String, active: &mut bool| {
+        if *active {
+            tokens.push(std::mem::take(word));
+            *active = false;
+        }
+    };
+    let flush_segment = |segments: &mut Vec<Vec<String>>, tokens: &mut Vec<String>| {
+        if !tokens.is_empty() {
+            segments.push(std::mem::take(tokens));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current_word.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\'
+                && let Some(&next) = chars.peek()
+                && matches!(next, '"' | '\\' | '$' | '`')
+            {
+                current_word.push(chars.next().unwrap_or(ch));
+            } else {
+                current_word.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current_word.push(next);
+                    in_word = true;
+                }
+            }
+            ';' | '\n' | '\r' => {
+                flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                flush_segment(&mut segments, &mut current_tokens);
+            }
+            '&' | '|' => {
+                flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                if chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                flush_segment(&mut segments, &mut current_tokens);
+            }
+            c if c.is_whitespace() => {
+                flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+            }
+            other => {
+                current_word.push(other);
+                in_word = true;
+            }
+        }
+    }
+    flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+    flush_segment(&mut segments, &mut current_tokens);
+    segments
+}
+
+fn is_shell_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn normalized_command_name(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+fn skip_wrapper_flags(tokens: &[String], mut idx: usize, value_flags: &[&str]) -> usize {
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            return idx + 1;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            break;
+        }
+        if !tok.contains('=') && value_flags.contains(&tok) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+fn segment_invokes_competing_test_runner(tokens: &[String]) -> bool {
+    let mut idx = 0;
+    loop {
+        while idx < tokens.len() && is_shell_env_assignment(&tokens[idx]) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return false;
+        }
+
+        let cmd = normalized_command_name(&tokens[idx]);
+        match cmd.as_str() {
+            "env" | "cross-env" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, &["-u", "--unset", "-C", "--chdir"]);
+                continue;
+            }
+            "npx" | "bunx" | "pnpx" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, &["-p", "--package", "-c", "--call"]);
+                continue;
+            }
+            "bun" => {
+                let next_idx = skip_wrapper_flags(
+                    tokens,
+                    idx + 1,
+                    &["--cwd", "--env-file", "-c", "--config", "-r", "--preload"],
+                );
+                let Some(sub) = tokens.get(next_idx) else {
+                    return false;
+                };
+                match normalized_command_name(sub).as_str() {
+                    "x" => {
+                        idx = skip_wrapper_flags(tokens, next_idx + 1, &["-p", "--package"]);
+                        continue;
+                    }
+                    "run" => {
+                        idx = skip_wrapper_flags(
+                            tokens,
+                            next_idx + 1,
+                            &["--cwd", "--filter", "--env-file", "-c", "--config"],
+                        );
+                        continue;
+                    }
+                    "vitest" | "jest" | "pytest" | "py.test" => return true,
+                    _ => return false,
+                }
+            }
+            "npm" | "pnpm" | "yarn" => {
+                let next_idx = skip_wrapper_flags(
+                    tokens,
+                    idx + 1,
+                    &["--cwd", "-C", "--dir", "--filter", "--prefix"],
+                );
+                let Some(sub) = tokens.get(next_idx) else {
+                    return false;
+                };
+                match normalized_command_name(sub).as_str() {
+                    "exec" | "dlx" | "run" => {
+                        idx = skip_wrapper_flags(
+                            tokens,
+                            next_idx + 1,
+                            &["--cwd", "-C", "--dir", "--filter", "--prefix"],
+                        );
+                        continue;
+                    }
+                    "vitest" | "jest" | "pytest" | "py.test" => return true,
+                    _ => return false,
+                }
+            }
+            "uv" | "poetry" => {
+                let next_idx = skip_wrapper_flags(tokens, idx + 1, &["--directory", "-C"]);
+                if tokens
+                    .get(next_idx)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("run"))
+                {
+                    idx = skip_wrapper_flags(tokens, next_idx + 1, &["--with", "--python", "-p"]);
+                    continue;
+                }
+                return false;
+            }
+            "vitest" | "jest" | "pytest" | "py.test" => return true,
+            "node" => {
+                return tokens[idx + 1..]
+                    .iter()
+                    .take_while(|t| t.as_str() != "--")
+                    .any(|t| {
+                        let low = t.to_ascii_lowercase();
+                        low == "--test" || low.starts_with("--test=")
+                    });
+            }
+            "python" | "python3" | "py" => {
+                let rest = &tokens[idx + 1..];
+                return rest.windows(2).any(|w| {
+                    w[0] == "-m"
+                        && matches!(w[1].to_ascii_lowercase().as_str(), "pytest" | "unittest")
+                });
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn script_invokes_competing_test_runner(script: &str) -> bool {
+    split_shell_command_segments(script)
+        .iter()
+        .any(|seg| segment_invokes_competing_test_runner(seg))
+}
+
 /// Resolves the primary JS/TS test framework to `bun:test` when multiple JS/TS frameworks
 /// are detected across a monorepo and the root `package.json` establishes unambiguous Bun
 /// runner authority:
@@ -1453,7 +1684,7 @@ pub struct AuthoritativeFrameworkResolution {
 /// - Root `package.json` declares `"packageManager": "bun@..."` (or `"bun"`), OR declares
 ///   `"engines": { "bun": "..." }` alongside root `bun.lock`, `bun.lockb`, or `bunfig.toml`.
 /// - Root `scripts.test` (if present) does NOT explicitly invoke a competing primary runner
-///   (`vitest`, `jest`, `node --test`, or `pytest`).
+///   (`vitest`, `jest`, `node ... --test`, or `pytest`).
 ///
 /// Returns `None` (preserving strict fail-closed `CONFLICT`) whenever any condition is unmet,
 /// such as mixed non-JS frameworks (`pytest` + `bun:test`), non-Bun package managers, or a
@@ -1497,15 +1728,9 @@ pub fn resolve_authoritative_bun_framework(
         .and_then(serde_json::Value::as_object)
         .and_then(|scripts| scripts.get("test"))
         .and_then(serde_json::Value::as_str)
+        && script_invokes_competing_test_runner(script)
     {
-        let lower = script.to_ascii_lowercase();
-        if lower.contains("vitest")
-            || lower.contains("jest")
-            || lower.contains("node --test")
-            || lower.contains("pytest")
-        {
-            return None;
-        }
+        return None;
     }
 
     let secondary_frameworks: Vec<String> = detected_frameworks
@@ -2035,37 +2260,66 @@ mod tests {
             .is_none()
         );
 
-        // 3. Conflicting root scripts.test (`vitest run` or `node --test`) MUST stay fail-closed.
-        let pkg_vitest_script = parse_obj(
-            r#"{
-                "name": "acme-monorepo",
-                "packageManager": "bun@1.4.4",
-                "scripts": { "test": "vitest run" }
-            }"#,
-        );
-        assert!(
-            resolve_authoritative_bun_framework(
-                &fw_set(&["bun:test", "vitest"]),
-                Some(&pkg_vitest_script),
-                true,
-            )
-            .is_none()
-        );
-        let pkg_node_script = parse_obj(
-            r#"{
-                "name": "acme-monorepo",
-                "packageManager": "bun@1.4.4",
-                "scripts": { "test": "node --test" }
-            }"#,
-        );
-        assert!(
-            resolve_authoritative_bun_framework(
-                &fw_set(&["bun:test", "node:test"]),
-                Some(&pkg_node_script),
-                true,
-            )
-            .is_none()
-        );
+        // 3. Conflicting root scripts.test (regardless of flag ordering, whitespace, env prefixes,
+        //    or shell chains) MUST stay fail-closed.
+        for conflicting_script in [
+            "vitest run",
+            "bunx vitest run",
+            "bun run --bun vitest",
+            "jest --ci",
+            "node --test",
+            "node --no-warnings --test",
+            "node   --test",
+            "NODE_ENV=test node --no-warnings --import tsx --test tests/",
+            "cross-env NODE_ENV=test node --no-warnings --test",
+            "bun test && node --no-warnings --test",
+            "bun test; vitest run",
+            "python -m pytest",
+        ] {
+            let pkg_conflict = parse_obj(&format!(
+                r#"{{
+                    "name": "acme-monorepo",
+                    "packageManager": "bun@1.4.4",
+                    "scripts": {{ "test": "{conflicting_script}" }}
+                }}"#
+            ));
+            assert!(
+                resolve_authoritative_bun_framework(
+                    &fw_set(&["bun:test", "node:test", "vitest"]),
+                    Some(&pkg_conflict),
+                    true,
+                )
+                .is_none(),
+                "expected fail-closed CONFLICT for competing root script: {conflicting_script}"
+            );
+        }
+
+        // Non-competing Bun scripts (including env prefixes, `bun run`, or test-name filters)
+        // MUST still resolve cleanly to `bun:test`.
+        for bun_script in [
+            "bun test",
+            "NODE_ENV=test bun test --bail",
+            "bun run test:unit",
+            "bun run --cwd packages/core test",
+            "bun test --test-name-pattern vitest",
+        ] {
+            let pkg_bun = parse_obj(&format!(
+                r#"{{
+                    "name": "acme-monorepo",
+                    "packageManager": "bun@1.4.4",
+                    "scripts": {{ "test": "{bun_script}" }}
+                }}"#
+            ));
+            assert!(
+                resolve_authoritative_bun_framework(
+                    &fw_set(&["bun:test", "node:test", "vitest"]),
+                    Some(&pkg_bun),
+                    true,
+                )
+                .is_some(),
+                "expected bun:test authority for Bun root script: {bun_script}"
+            );
+        }
 
         // 4. Non-Bun package managers and mixed-language repos (pytest + bun:test) MUST stay fail-closed.
         let pkg_pnpm = parse_obj(r#"{"name":"acme","packageManager":"pnpm@9.0.0"}"#);

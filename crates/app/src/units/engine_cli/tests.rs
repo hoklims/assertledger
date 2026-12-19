@@ -1402,7 +1402,40 @@ fn bun_monorepo_root_authority_resolves_primary_framework_and_keeps_ambiguous_re
     assert_eq!(poly_res["status"], "CONFLICT");
     assert_eq!(poly_res["reasonCodes"], json!(["FRAMEWORK_AMBIGUOUS"]));
 
+    // 4. Bun-managed repo whose root `scripts.test` explicitly runs `node --no-warnings --test`
+    //    MUST stay fail-closed CONFLICT even though `packageManager` is `bun@1.4.4`.
+    let node_flags_repo = temp_cli_dir("acme-bun-node-flags-conflict");
+    fs::create_dir_all(node_flags_repo.join("tests")).unwrap();
+    fs::write(
+        node_flags_repo.join("package.json"),
+        r#"{"name":"acme-node-flags","packageManager":"bun@1.4.4","scripts":{"test":"node --no-warnings --test"}}"#,
+    )
+    .unwrap();
+    fs::write(node_flags_repo.join("bun.lock"), "").unwrap();
+    fs::write(
+        node_flags_repo.join("tests/bun.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('bun', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    fs::write(
+        node_flags_repo.join("tests/node.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('node', () => assert.equal(1, 1));\n",
+    )
+    .unwrap();
+    let (node_flags_res, _) = initialize_repository_cli(
+        &node_flags_repo.to_string_lossy(),
+        &doctor_opts,
+        &mut Vec::new(),
+    )
+    .expect("node flags doctor");
+    assert_eq!(node_flags_res["status"], "CONFLICT", "res={node_flags_res}");
+    assert_eq!(
+        node_flags_res["reasonCodes"],
+        json!(["FRAMEWORK_AMBIGUOUS"])
+    );
+
     let _ = fs::remove_dir_all(&repo);
     let _ = fs::remove_dir_all(&pnpm_repo);
     let _ = fs::remove_dir_all(&poly_repo);
+    let _ = fs::remove_dir_all(&node_flags_repo);
 }
