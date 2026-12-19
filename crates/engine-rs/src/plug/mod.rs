@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use crate::common::{node_realpath, sha256_bytes};
 
 pub const PLUG_LOCK_REL_PATH: &str = ".assertledger/plug.lock.json";
+pub const PORTABLE_SKILLS_DIR_REL: &str = ".agents/skills";
 pub const SKILL_REL_PATH: &str = ".agents/skills/assertledger/SKILL.md";
 pub const CLAUDE_SKILL_REL_PATH: &str = ".claude/skills/assertledger/SKILL.md";
 pub const CURSOR_SKILL_REL_PATH: &str = ".cursor/skills/assertledger/SKILL.md";
@@ -28,6 +29,7 @@ pub const VSCODE_PROMPT_REL_PATH: &str = ".github/prompts/assertledger.prompt.md
 pub const SKILL_MARKER: &str = "<!-- assertledger-managed-skill -->";
 pub const GIT_HOOK_REL_PATH: &str = ".git/hooks/pre-push";
 pub const GIT_HOOK_MARKER: &str = "# assertledger-managed-hook";
+const MAX_GIT_TEXT_SYMLINK_BYTES: u64 = 512;
 
 const CLAUDE_HOOK_COMMAND: &str = "assertledger hook claude-code";
 const CLAUDE_HOOK_GATE_COMMAND: &str = "assertledger hook claude-code --strict";
@@ -352,7 +354,7 @@ fn is_allowed_managed_path(rel_path: &str) -> bool {
     )
 }
 
-fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String> {
+fn validate_safe_rel_path(rel_path: &str) -> Result<Vec<String>, String> {
     if rel_path.is_empty()
         || rel_path.contains('\\')
         || rel_path.contains('\0')
@@ -363,8 +365,7 @@ fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String
         return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
     }
     let parsed_rel = Path::new(rel_path);
-    let mut cur = root.to_path_buf();
-    let mut component_count = 0usize;
+    let mut segments = Vec::new();
     for comp in parsed_rel.components() {
         let Component::Normal(segment) = comp else {
             return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
@@ -373,20 +374,187 @@ fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String
         if seg_str.is_empty() || seg_str == "." || seg_str == ".." {
             return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
         }
-        component_count += 1;
-        cur.push(segment);
+        segments.push(seg_str.into_owned());
+    }
+    if segments.is_empty() {
+        return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
+    }
+    Ok(segments)
+}
+
+/// Lexically resolves a relative symlink target from `ancestor_rel`'s parent directory
+/// without escaping `repo_root`.
+fn resolve_rel_symlink_target(ancestor_rel: &str, raw_target: &str) -> Option<String> {
+    if raw_target.is_empty()
+        || raw_target.contains('\0')
+        || raw_target.contains(':')
+        || raw_target.starts_with('/')
+        || raw_target.starts_with('\\')
+    {
+        return None;
+    }
+    let normalized = raw_target.replace('\\', "/");
+    let trimmed = normalized.strip_suffix('/').unwrap_or(&normalized);
+    if trimmed.is_empty() || trimmed.contains("//") {
+        return None;
+    }
+
+    let mut stack: Vec<&str> = ancestor_rel.split('/').collect();
+    stack.pop()?; // Resolve relative to the symlink's parent directory.
+
+    for segment in trimmed.split('/') {
+        match segment {
+            "" => return None,
+            "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            normal => stack.push(normal),
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
+fn os_symlink_resolves_to_agents_skills(root: &Path, cur: &Path, ancestor_rel: &str) -> bool {
+    if let Ok(target) = fs::read_link(cur)
+        && target.is_relative()
+        && let Some(target_str) = target.to_str()
+        && resolve_rel_symlink_target(ancestor_rel, target_str).as_deref()
+            == Some(PORTABLE_SKILLS_DIR_REL)
+    {
+        return true;
+    }
+    if let (Ok(resolved_cur), Ok(resolved_agents)) = (
+        node_realpath(cur),
+        node_realpath(&root.join(PORTABLE_SKILLS_DIR_REL)),
+    ) {
+        return resolved_cur == resolved_agents;
+    }
+    false
+}
+
+/// Detects a Git text-file symlink (checked out on Windows when `core.symlinks = false`)
+/// whose single-line relative path resolves strictly inside `root` to `.agents/skills`.
+fn is_git_text_symlink_to_agents_skills(
+    root: &Path,
+    cur: &Path,
+    ancestor_rel: &str,
+    file_len: u64,
+) -> bool {
+    if file_len == 0 || file_len > MAX_GIT_TEXT_SYMLINK_BYTES {
+        return false;
+    }
+    let Ok(bytes) = fs::read(cur) else {
+        return false;
+    };
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_GIT_TEXT_SYMLINK_BYTES || bytes.contains(&0) {
+        return false;
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    let line = raw
+        .strip_suffix('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .unwrap_or(raw);
+    if line.is_empty() || line.contains('\n') || line.contains('\r') || line.trim() != line {
+        return false;
+    }
+    if resolve_rel_symlink_target(ancestor_rel, line).as_deref() != Some(PORTABLE_SKILLS_DIR_REL) {
+        return false;
+    }
+    // Verify `.agents/skills` (or `.agents` if not yet created) is not itself blocked by a file/symlink.
+    match fs::symlink_metadata(root.join(PORTABLE_SKILLS_DIR_REL)) {
+        Ok(meta) => meta.file_type().is_dir() && !crate::scan::is_symlink_or_reparse_dir(&meta),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(root.join(".agents")) {
+                Ok(meta) => {
+                    meta.file_type().is_dir() && !crate::scan::is_symlink_or_reparse_dir(&meta)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParentCheck {
+    Ok,
+    SymlinkOrJunction {
+        ancestor_rel: String,
+        links_to_agents_skills: bool,
+    },
+    GitTextSymlinkToAgentsSkills {
+        ancestor_rel: String,
+    },
+    NonDirectory {
+        ancestor_rel: String,
+    },
+}
+
+fn inspect_parent_components(root: &Path, rel_path: &str) -> Result<ParentCheck, String> {
+    let segments = validate_safe_rel_path(rel_path)?;
+    let mut cur = root.to_path_buf();
+    let parent_count = segments.len().saturating_sub(1);
+    for idx in 0..parent_count {
+        cur.push(&segments[idx]);
+        let cur_rel = segments[..=idx].join("/");
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if crate::scan::is_symlink_or_reparse_dir(&meta) {
-                    return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+                    let links_to_agents_skills =
+                        os_symlink_resolves_to_agents_skills(root, &cur, &cur_rel);
+                    return Ok(ParentCheck::SymlinkOrJunction {
+                        ancestor_rel: cur_rel,
+                        links_to_agents_skills,
+                    });
+                }
+                if !meta.file_type().is_dir() {
+                    if meta.file_type().is_file()
+                        && is_git_text_symlink_to_agents_skills(root, &cur, &cur_rel, meta.len())
+                    {
+                        return Ok(ParentCheck::GitTextSymlinkToAgentsSkills {
+                            ancestor_rel: cur_rel,
+                        });
+                    }
+                    return Ok(ParentCheck::NonDirectory {
+                        ancestor_rel: cur_rel,
+                    });
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => return Err(err.to_string()),
         }
     }
-    if component_count == 0 {
-        return Err(format!("PLUG_PATH_UNSAFE: {rel_path}"));
+    Ok(ParentCheck::Ok)
+}
+
+fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String> {
+    let segments = validate_safe_rel_path(rel_path)?;
+    let mut cur = root.to_path_buf();
+    let last_idx = segments.len() - 1;
+    for (idx, segment) in segments.iter().enumerate() {
+        cur.push(segment);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if crate::scan::is_symlink_or_reparse_dir(&meta) {
+                    return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+                }
+                if idx < last_idx && !meta.file_type().is_dir() {
+                    let ancestor_rel = segments[..=idx].join("/");
+                    return Err(format!(
+                        "PLUG_PARENT_NOT_DIRECTORY: {ancestor_rel} blocks {rel_path}"
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.to_string()),
+        }
     }
     Ok(())
 }
@@ -460,6 +628,20 @@ fn plan_managed_text_file(
     executable: bool,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
+    match inspect_parent_components(root, rel_path)? {
+        ParentCheck::Ok => {}
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            return Ok(PlannedWrite::Conflict {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+        }
+    }
     check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
     match fs::symlink_metadata(&full) {
@@ -530,17 +712,63 @@ fn plan_managed_text_file(
 /// Plans a harness-specific skill/prompt mirror (`.claude/skills/assertledger/SKILL.md`,
 /// `.cursor/skills/assertledger/SKILL.md`, `.github/prompts/assertledger.prompt.md`).
 ///
-/// Security invariant: NEVER writes through a symlink or Windows NTFS directory junction.
-/// In multi-agent repositories where `.claude/skills` or `.cursor/skills` is symlinked/junctioned
-/// (commonly to `.agents/skills` or a shared user-managed skills directory), gracefully preserves
-/// the link via `SkipExisting` instead of aborting the entire `install`/`plug` operation.
+/// Security invariant: NEVER writes through a symlink, Windows NTFS directory junction, or
+/// Git text-file symlink. In multi-agent repositories where `.claude/skills` or `.cursor/skills`
+/// links to `.agents/skills` (either via OS symlink/junction or Windows `core.symlinks=false`
+/// text-file symlink), gracefully preserves the link via `SkipExisting` when the portable skill
+/// at `.agents/skills/assertledger/SKILL.md` is planned or present. Any non-symlink regular file
+/// blocking a parent component produces an atomic pre-flight `Conflict`.
 fn plan_optional_skill_mirror(
     root: &Path,
     rel_path: &str,
     kind: &str,
     desired_content: &str,
+    portable_skill_available: bool,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
+    let is_agents_linked_skill = matches!(rel_path, CLAUDE_SKILL_REL_PATH | CURSOR_SKILL_REL_PATH);
+    match inspect_parent_components(root, rel_path)? {
+        ParentCheck::Ok => {}
+        ParentCheck::SymlinkOrJunction {
+            ancestor_rel,
+            links_to_agents_skills,
+        } => {
+            let detail = if links_to_agents_skills && portable_skill_available {
+                format!(
+                    "{ancestor_rel} links to {PORTABLE_SKILLS_DIR_REL}; skill is already exposed via {SKILL_REL_PATH}"
+                )
+            } else {
+                format!(
+                    "symlink/junction preserved untouched; portable skill managed at {SKILL_REL_PATH}"
+                )
+            };
+            return Ok(PlannedWrite::SkipExisting {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail,
+            });
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+            if is_agents_linked_skill && portable_skill_available =>
+        {
+            return Ok(PlannedWrite::SkipExisting {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!(
+                    "{ancestor_rel} links to {PORTABLE_SKILLS_DIR_REL}; skill is already exposed via {SKILL_REL_PATH}"
+                ),
+            });
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            return Ok(PlannedWrite::Conflict {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+        }
+    }
+
     match plan_managed_text_file(
         root,
         rel_path,
@@ -554,17 +782,25 @@ fn plan_optional_skill_mirror(
             rel_path,
             kind,
             detail,
-        }) if detail == "target exists and is not a regular file" => {
+        }) if detail == "target exists and is not a regular file"
+            && fs::symlink_metadata(root.join(&rel_path))
+                .map(|m| crate::scan::is_symlink_or_reparse_dir(&m))
+                .unwrap_or(false) =>
+        {
             Ok(PlannedWrite::SkipExisting {
                 rel_path,
                 kind,
-                detail: "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md".to_string(),
+                detail: format!(
+                    "symlink/junction preserved untouched; portable skill managed at {SKILL_REL_PATH}"
+                ),
             })
         }
         Err(err) if err.starts_with("PLUG_SYMLINK_REFUSED:") => Ok(PlannedWrite::SkipExisting {
             rel_path: rel_path.to_string(),
             kind: kind.to_string(),
-            detail: "symlink/junction preserved untouched; portable skill managed at .agents/skills/assertledger/SKILL.md".to_string(),
+            detail: format!(
+                "symlink/junction preserved untouched; portable skill managed at {SKILL_REL_PATH}"
+            ),
         }),
         other => other,
     }
@@ -578,6 +814,20 @@ fn plan_mcp_json_merge(
     desired_entry: Value,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
+    match inspect_parent_components(root, rel_path)? {
+        ParentCheck::Ok => {}
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            return Ok(PlannedWrite::Conflict {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+        }
+    }
     check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
     match fs::symlink_metadata(&full) {
@@ -698,6 +948,20 @@ fn plan_claude_settings_merge(
     } else {
         CLAUDE_HOOK_COMMAND
     };
+    match inspect_parent_components(root, rel_path)? {
+        ParentCheck::Ok => {}
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            return Ok(PlannedWrite::Conflict {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+        }
+    }
     check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
 
@@ -837,6 +1101,20 @@ fn plan_cursor_hooks_merge(
     } else {
         CURSOR_HOOK_COMMAND
     };
+    match inspect_parent_components(root, rel_path)? {
+        ParentCheck::Ok => {}
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            return Ok(PlannedWrite::Conflict {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+        }
+    }
     check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
 
@@ -942,6 +1220,195 @@ fn plan_cursor_hooks_merge(
             })
         }
     }
+}
+
+struct RollbackEntry {
+    full_path: std::path::PathBuf,
+    prior_bytes: Option<Vec<u8>>,
+    #[cfg(unix)]
+    prior_permissions: Option<fs::Permissions>,
+    created_dirs: Vec<std::path::PathBuf>,
+}
+
+/// Transactional write journal for `plug --write`.
+/// Restores modified files and deletes newly created files/directories if any write fails.
+struct WriteRollbackJournal {
+    entries: Vec<RollbackEntry>,
+}
+
+impl WriteRollbackJournal {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn write_with<F>(
+        &mut self,
+        root: &Path,
+        rel_path: &str,
+        bytes: &[u8],
+        executable: bool,
+        writer: &mut F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&Path, &str, &[u8], bool) -> Result<(), String>,
+    {
+        let full_path = root.join(rel_path);
+        let prior_bytes = match fs::symlink_metadata(&full_path) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+                Some(fs::read(&full_path).map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
+        #[cfg(unix)]
+        let prior_permissions = match fs::symlink_metadata(&full_path) {
+            Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {
+                Some(meta.permissions())
+            }
+            _ => None,
+        };
+
+        let mut created_dirs = Vec::new();
+        if let Some(parent) = full_path.parent() {
+            let mut cur = parent.to_path_buf();
+            while cur != root && cur.starts_with(root) {
+                if cur.exists() {
+                    break;
+                }
+                created_dirs.push(cur.clone());
+                let Some(next) = cur.parent() else {
+                    break;
+                };
+                cur = next.to_path_buf();
+            }
+        }
+
+        // Record before writing so even a partial write or created parent dir is cleaned up on error.
+        self.entries.push(RollbackEntry {
+            full_path,
+            prior_bytes,
+            #[cfg(unix)]
+            prior_permissions,
+            created_dirs,
+        });
+
+        writer(root, rel_path, bytes, executable)
+    }
+
+    fn rollback(self) {
+        for entry in self.entries.into_iter().rev() {
+            match entry.prior_bytes {
+                Some(orig) => {
+                    let _ = fs::write(&entry.full_path, orig);
+                    #[cfg(unix)]
+                    if let Some(perms) = entry.prior_permissions {
+                        let _ = fs::set_permissions(&entry.full_path, perms);
+                    }
+                }
+                None => {
+                    let _ = fs::remove_file(&entry.full_path);
+                    for dir in entry.created_dirs {
+                        let _ = fs::remove_dir(&dir);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_planned_writes_transactional<F>(
+    root: &Path,
+    planned: &[PlannedWrite],
+    prev_lock_map: BTreeMap<String, PlugLockEntry>,
+    lock_harnesses: BTreeSet<String>,
+    mut writer: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&Path, &str, &[u8], bool) -> Result<(), String>,
+{
+    let mut merged_entries: BTreeMap<String, PlugLockEntry> = prev_lock_map;
+    let mut journal = WriteRollbackJournal::new();
+
+    for item in planned {
+        match item {
+            PlannedWrite::Write {
+                rel_path,
+                kind,
+                content,
+                executable,
+                created_by_assertledger,
+                ..
+            } => {
+                if let Err(err) =
+                    journal.write_with(root, rel_path, content, *executable, &mut writer)
+                {
+                    journal.rollback();
+                    return Err(err);
+                }
+                merged_entries.insert(
+                    rel_path.clone(),
+                    PlugLockEntry {
+                        path: rel_path.clone(),
+                        kind: kind.clone(),
+                        sha256: sha256_bytes(content),
+                        created_by_assertledger: *created_by_assertledger,
+                    },
+                );
+            }
+            PlannedWrite::Unchanged {
+                rel_path,
+                kind,
+                current_bytes,
+                created_by_assertledger,
+            } => {
+                merged_entries.insert(
+                    rel_path.clone(),
+                    PlugLockEntry {
+                        path: rel_path.clone(),
+                        kind: kind.clone(),
+                        sha256: sha256_bytes(current_bytes),
+                        created_by_assertledger: *created_by_assertledger,
+                    },
+                );
+            }
+            PlannedWrite::AlreadyInstalledExternal { .. }
+            | PlannedWrite::SkipExisting { .. }
+            | PlannedWrite::Conflict { .. } => {}
+        }
+    }
+
+    let final_gate =
+        has_active_blocking_hook_on_disk(root, merged_entries.keys().map(String::as_str));
+
+    let lock_file = PlugLockFile {
+        schema_version: "1.0.0".to_string(),
+        gate: final_gate,
+        harnesses: lock_harnesses.into_iter().collect(),
+        entries: merged_entries.into_values().collect(),
+    };
+    let lock_json = match serde_json::to_value(&lock_file)
+        .map_err(|e| e.to_string())
+        .and_then(|v| format_pretty_json(&v))
+    {
+        Ok(json_str) => json_str,
+        Err(err) => {
+            journal.rollback();
+            return Err(err);
+        }
+    };
+    if let Err(err) = journal.write_with(
+        root,
+        PLUG_LOCK_REL_PATH,
+        lock_json.as_bytes(),
+        false,
+        &mut writer,
+    ) {
+        journal.rollback();
+        return Err(err);
+    }
+
+    Ok(final_gate)
 }
 
 fn write_file_safe(
@@ -1083,7 +1550,29 @@ fn plug_repository_internal(
     let harness_set: BTreeSet<Harness> = harnesses.iter().copied().collect();
     let harness_names: Vec<String> = harnesses.iter().map(|h| h.as_str().to_string()).collect();
 
-    let prev_lock_map: BTreeMap<String, PlugLockEntry> = read_existing_lock(root)?
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+
+    // 0. Pre-flight check on `.assertledger/plug.lock.json` parent directory before reading lock.
+    let existing_lock = match inspect_parent_components(root, PLUG_LOCK_REL_PATH)? {
+        ParentCheck::Ok => read_existing_lock(root)?,
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {PLUG_LOCK_REL_PATH}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            planned.push(PlannedWrite::Conflict {
+                rel_path: PLUG_LOCK_REL_PATH.to_string(),
+                kind: "plug-lock".to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+            None
+        }
+    };
+    let existing_lock_harnesses: Vec<String> = existing_lock
+        .as_ref()
+        .map(|lock| lock.harnesses.clone())
+        .unwrap_or_default();
+    let prev_lock_map: BTreeMap<String, PlugLockEntry> = existing_lock
         .map(|lock| {
             lock.entries
                 .into_iter()
@@ -1092,10 +1581,8 @@ fn plug_repository_internal(
         })
         .unwrap_or_default();
 
-    let mut planned: Vec<PlannedWrite> = Vec::new();
-
     // 1. Always manage portable skill `.agents/skills/assertledger/SKILL.md`.
-    planned.push(plan_managed_text_file(
+    let portable_skill_plan = plan_managed_text_file(
         root,
         SKILL_REL_PATH,
         "skill",
@@ -1103,7 +1590,9 @@ fn plug_repository_internal(
         &portable_skill_content(),
         false,
         &prev_lock_map,
-    )?);
+    )?;
+    let portable_skill_available = !matches!(portable_skill_plan, PlannedWrite::Conflict { .. });
+    planned.push(portable_skill_plan);
 
     // 2. Project-level read-only `.mcp.json` when applicable.
     let include_root_mcp = include_root_mcp_always
@@ -1136,6 +1625,7 @@ fn plug_repository_internal(
             CURSOR_SKILL_REL_PATH,
             "cursor-skill",
             &portable_skill_content(),
+            portable_skill_available,
             &prev_lock_map,
         )?);
         planned.push(plan_cursor_hooks_merge(root, gate, &prev_lock_map)?);
@@ -1156,6 +1646,7 @@ fn plug_repository_internal(
             VSCODE_PROMPT_REL_PATH,
             "vscode-prompt",
             &vscode_prompt_content(),
+            portable_skill_available,
             &prev_lock_map,
         )?);
     }
@@ -1167,6 +1658,7 @@ fn plug_repository_internal(
             CLAUDE_SKILL_REL_PATH,
             "claude-skill",
             &portable_skill_content(),
+            portable_skill_available,
             &prev_lock_map,
         )?);
         planned.push(plan_claude_settings_merge(root, gate, &prev_lock_map)?);
@@ -1371,70 +1863,19 @@ fn plug_repository_internal(
         });
     }
 
-    // Apply all writes and build updated ownership lockfile.
-    let mut merged_entries: BTreeMap<String, PlugLockEntry> = prev_lock_map;
-    let mut lock_harnesses: BTreeSet<String> = read_existing_lock(root)?
-        .map(|l| l.harnesses.into_iter().collect())
-        .unwrap_or_default();
+    // Apply all writes transactionally and build updated ownership lockfile.
+    let mut lock_harnesses: BTreeSet<String> = existing_lock_harnesses.into_iter().collect();
     for h in &harness_names {
         lock_harnesses.insert(h.clone());
     }
 
-    for item in &planned {
-        match item {
-            PlannedWrite::Write {
-                rel_path,
-                kind,
-                content,
-                executable,
-                created_by_assertledger,
-                ..
-            } => {
-                write_file_safe(root, rel_path, content, *executable)?;
-                merged_entries.insert(
-                    rel_path.clone(),
-                    PlugLockEntry {
-                        path: rel_path.clone(),
-                        kind: kind.clone(),
-                        sha256: sha256_bytes(content),
-                        created_by_assertledger: *created_by_assertledger,
-                    },
-                );
-            }
-            PlannedWrite::Unchanged {
-                rel_path,
-                kind,
-                current_bytes,
-                created_by_assertledger,
-            } => {
-                merged_entries.insert(
-                    rel_path.clone(),
-                    PlugLockEntry {
-                        path: rel_path.clone(),
-                        kind: kind.clone(),
-                        sha256: sha256_bytes(current_bytes),
-                        created_by_assertledger: *created_by_assertledger,
-                    },
-                );
-            }
-            PlannedWrite::AlreadyInstalledExternal { .. }
-            | PlannedWrite::SkipExisting { .. }
-            | PlannedWrite::Conflict { .. } => {}
-        }
-    }
-
-    let final_gate =
-        has_active_blocking_hook_on_disk(root, merged_entries.keys().map(String::as_str));
-
-    let lock_file = PlugLockFile {
-        schema_version: "1.0.0".to_string(),
-        gate: final_gate,
-        harnesses: lock_harnesses.into_iter().collect(),
-        entries: merged_entries.into_values().collect(),
-    };
-    let lock_json =
-        format_pretty_json(&serde_json::to_value(&lock_file).map_err(|e| e.to_string())?)?;
-    write_file_safe(root, PLUG_LOCK_REL_PATH, lock_json.as_bytes(), false)?;
+    let final_gate = apply_planned_writes_transactional(
+        root,
+        &planned,
+        prev_lock_map,
+        lock_harnesses,
+        write_file_safe,
+    )?;
 
     Ok(PlugResult {
         schema_version: "1.0.0".to_string(),
@@ -1787,4 +2228,191 @@ pub fn unplug_repository(
         conflicts,
         lock_path: lock_full,
     })
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let seq = UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-plug-unit-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp dir");
+        dir
+    }
+
+    #[test]
+    fn resolve_rel_symlink_target_handles_valid_and_rejects_unsafe_paths() {
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", "../.agents/skills").as_deref(),
+            Some(".agents/skills")
+        );
+        assert_eq!(
+            resolve_rel_symlink_target(".claude/skills", r"..\.agents\skills").as_deref(),
+            Some(".agents/skills")
+        );
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", "../.agents/skills/").as_deref(),
+            Some(".agents/skills")
+        );
+        // Must reject root escapes, absolute paths, drive letters, double slashes, and NUL bytes.
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", "../../.agents/skills"),
+            None
+        );
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", "/etc/passwd"),
+            None
+        );
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", r"C:\.agents\skills"),
+            None
+        );
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", "..//.agents/skills"),
+            None
+        );
+        assert_eq!(
+            resolve_rel_symlink_target(".cursor/skills", "../.agents\0/skills"),
+            None
+        );
+    }
+
+    #[test]
+    fn git_text_symlink_detector_accepts_exact_links_and_rejects_ordinary_files() {
+        let root = temp_dir("text-symlink");
+        fs::create_dir_all(root.join(".agents/skills")).unwrap();
+        fs::create_dir_all(root.join(".cursor")).unwrap();
+        let link = root.join(".cursor/skills");
+
+        for valid in [
+            "../.agents/skills",
+            "../.agents/skills\n",
+            "..\\.agents\\skills\r\n",
+        ] {
+            fs::write(&link, valid).unwrap();
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(
+                is_git_text_symlink_to_agents_skills(&root, &link, ".cursor/skills", meta.len()),
+                "expected valid Git text symlink for {valid:?}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "../.agents/skills\nextra line\n",
+            " ../.agents/skills ",
+            "../other/skills",
+            "just a user note",
+            "../.agents/skills\0",
+        ] {
+            fs::write(&link, invalid).unwrap();
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(
+                !is_git_text_symlink_to_agents_skills(&root, &link, ".cursor/skills", meta.len()),
+                "must NOT misclassify ordinary file as Git text symlink: {invalid:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transactional_apply_rolls_back_all_writes_on_mid_apply_or_lock_failure() {
+        let root = temp_dir("rollback");
+        fs::create_dir_all(root.join(".cursor")).unwrap();
+        let original_mcp = "{\n  \"mcpServers\": {\n    \"existing\": { \"command\": \"demo\", \"args\": [] }\n  }\n}\n";
+        fs::write(root.join(".mcp.json"), original_mcp).unwrap();
+
+        let planned = vec![
+            PlannedWrite::Write {
+                rel_path: SKILL_REL_PATH.to_string(),
+                kind: "skill".to_string(),
+                action: "CREATE".to_string(),
+                content: b"new skill\n".to_vec(),
+                executable: false,
+                created_by_assertledger: true,
+            },
+            PlannedWrite::Write {
+                rel_path: ".mcp.json".to_string(),
+                kind: "mcp-server".to_string(),
+                action: "MERGE".to_string(),
+                content: b"{\"mcpServers\":{\"mutated\":true}}\n".to_vec(),
+                executable: false,
+                created_by_assertledger: false,
+            },
+            PlannedWrite::Write {
+                rel_path: ".cursor/mcp.json".to_string(),
+                kind: "cursor-mcp-server".to_string(),
+                action: "CREATE".to_string(),
+                content: b"{\"mcpServers\":{}}\n".to_vec(),
+                executable: false,
+                created_by_assertledger: true,
+            },
+        ];
+
+        // Case 1: Fail on third file write -> skill must be removed, .mcp.json restored, pre-existing .cursor preserved.
+        let err = apply_planned_writes_transactional(
+            &root,
+            &planned,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            |r, rel, bytes, exec| {
+                if rel == ".cursor/mcp.json" {
+                    return Err("SIMULATED_IO_ERROR".to_string());
+                }
+                write_file_safe(r, rel, bytes, exec)
+            },
+        )
+        .expect_err("simulated mid-apply error must propagate");
+        assert_eq!(err, "SIMULATED_IO_ERROR");
+        assert!(!root.join(SKILL_REL_PATH).exists());
+        assert!(
+            !root.join(".agents").exists(),
+            "newly created empty dirs must be cleaned up on rollback"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            original_mcp,
+            "modified existing file must be restored verbatim"
+        );
+        assert!(
+            root.join(".cursor").is_dir(),
+            "pre-existing .cursor directory must NOT be deleted on rollback"
+        );
+        assert!(!root.join(PLUG_LOCK_REL_PATH).exists());
+
+        // Case 2: Fail on final lockfile write -> ALL planned writes must also be rolled back.
+        let lock_err = apply_planned_writes_transactional(
+            &root,
+            &planned,
+            BTreeMap::new(),
+            BTreeSet::new(),
+            |r, rel, bytes, exec| {
+                if rel == PLUG_LOCK_REL_PATH {
+                    return Err("SIMULATED_LOCK_WRITE_ERROR".to_string());
+                }
+                write_file_safe(r, rel, bytes, exec)
+            },
+        )
+        .expect_err("simulated lockfile write error must propagate");
+        assert_eq!(lock_err, "SIMULATED_LOCK_WRITE_ERROR");
+        assert!(!root.join(SKILL_REL_PATH).exists());
+        assert!(!root.join(".cursor/mcp.json").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".mcp.json")).unwrap(),
+            original_mcp
+        );
+        assert!(!root.join(PLUG_LOCK_REL_PATH).exists());
+        assert!(!root.join(".assertledger").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -501,6 +501,7 @@ pub fn static_doctor_repository(
         }
     }
 
+    let mut test_specifiers: HashMap<String, Vec<String>> = HashMap::new();
     for (file, content) in &contents {
         if init_evidence_kind(file) != Some("TEST_SOURCE")
             && file != "pyproject.toml"
@@ -515,20 +516,37 @@ pub fn static_doctor_repository(
         );
         if is_js {
             if let Ok(specs) = init_javascript_module_specifiers(content, file) {
-                if specs.iter().any(|s| s == "node:test") {
+                let relevant: Vec<String> = specs
+                    .into_iter()
+                    .filter(|s| {
+                        s == "node:test"
+                            || s == "bun:test"
+                            || s == "vitest"
+                            || s.starts_with("@vitest/")
+                            || s == "jest"
+                            || s.starts_with("@jest/")
+                    })
+                    .collect();
+                if relevant.iter().any(|s| s == "node:test") {
                     record_fw("node:test", file);
                 }
-                if specs
+                if relevant
                     .iter()
                     .any(|s| s == "vitest" || s.starts_with("@vitest/"))
                 {
                     record_fw("vitest", file);
                 }
-                if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
+                if relevant
+                    .iter()
+                    .any(|s| s == "jest" || s.starts_with("@jest/"))
+                {
                     record_fw("jest", file);
                 }
-                if specs.iter().any(|s| s == "bun:test") {
+                if relevant.iter().any(|s| s == "bun:test") {
                     record_fw("bun:test", file);
+                }
+                if !relevant.is_empty() {
+                    test_specifiers.insert(file.clone(), relevant);
                 }
             }
         } else if lower.ends_with(".py") {
@@ -569,6 +587,15 @@ pub fn static_doctor_repository(
         record_fw("pytest", "pyproject.toml");
     }
 
+    let has_bun_lock_or_config = in_scope_files
+        .iter()
+        .any(|f| matches!(f.as_str(), "bun.lock" | "bun.lockb" | "bunfig.toml"));
+    let bun_authority = engine_rs::scan::resolve_authoritative_bun_framework(
+        &framework_facts,
+        package_doc.as_ref(),
+        has_bun_lock_or_config,
+    );
+
     let framework_override = options
         .framework
         .clone()
@@ -590,7 +617,13 @@ pub fn static_doctor_repository(
         ));
     }
 
-    if (framework_facts.len() > 1 && framework_override.is_none())
+    let resolved_by_root_authority = bun_authority.as_ref().is_some_and(|res| {
+        framework_override
+            .as_deref()
+            .is_none_or(|fw| fw == res.framework)
+    });
+
+    if (framework_facts.len() > 1 && framework_override.is_none() && !resolved_by_root_authority)
         || (framework_override.is_some()
             && !framework_facts.is_empty()
             && framework_override
@@ -623,7 +656,15 @@ pub fn static_doctor_repository(
         return Ok(res);
     }
 
-    let framework = framework_override.or_else(|| framework_facts.iter().next().cloned());
+    let framework = framework_override
+        .or_else(|| {
+            if resolved_by_root_authority {
+                bun_authority.as_ref().map(|r| r.framework.to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| framework_facts.iter().next().cloned());
     let Some(framework) = framework else {
         let mut det = init_empty_detections(&["FRAMEWORK_UNDETECTED"]);
         if let Some(obj) = det.as_object_mut() {
@@ -768,14 +809,11 @@ pub fn static_doctor_repository(
                 if !init_bun_test_source(f) {
                     return false;
                 }
-                let content = contents.get(*f).map(String::as_str).unwrap_or("");
-                init_javascript_module_specifiers(content, f)
-                    .map(|specs| {
-                        specs
-                            .iter()
-                            .any(|s| matches!(s.as_str(), "bun:test" | "vitest" | "@jest/globals"))
-                    })
-                    .unwrap_or(false)
+                test_specifiers.get(*f).is_some_and(|specs| {
+                    specs
+                        .iter()
+                        .any(|s| matches!(s.as_str(), "bun:test" | "vitest" | "@jest/globals"))
+                })
             })
             .cloned()
             .collect();
@@ -790,6 +828,9 @@ pub fn static_doctor_repository(
     }
 
     let mut reason_codes: Vec<String> = Vec::new();
+    if resolved_by_root_authority {
+        reason_codes.push(engine_rs::scan::FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY.to_string());
+    }
     if adapter.is_none() {
         let code = if framework == "node:test" || framework == "bun:test" {
             "BASE_TEST_FILES_UNAVAILABLE"
@@ -800,6 +841,7 @@ pub fn static_doctor_repository(
     }
     reason_codes.extend(link_reason_codes);
     reason_codes.sort_by(|a, b| compare_ordinal(a, b));
+    reason_codes.dedup();
 
     let detections = json!({
         "packageManager": package_manager,
@@ -987,4 +1029,94 @@ pub fn static_doctor_repository(
         "requiredOperatorInputs": ["worlds", "candidates"],
         "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_repo(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-mcp-static-doctor-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir temp repo");
+        dir
+    }
+
+    #[test]
+    fn static_doctor_resolves_bun_monorepo_authority_and_preserves_conflicts() {
+        let repo = temp_repo("acme-bun-monorepo");
+        fs::create_dir_all(repo.join("packages/core/src")).unwrap();
+        fs::create_dir_all(repo.join("packages/web/src")).unwrap();
+        fs::create_dir_all(repo.join("scripts")).unwrap();
+        fs::write(
+            repo.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "acme-monorepo",
+                "packageManager": "bun@1.4.4",
+                "engines": { "bun": "1.4.4" },
+                "devDependencies": { "vitest": "^3.0.0" },
+                "scripts": { "test": "bun test" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(repo.join("bun.lock"), "").unwrap();
+        fs::write(
+            repo.join("packages/core/src/core.test.ts"),
+            "import { test, expect } from 'bun:test';\ntest('core', () => expect(1).toBe(1));\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("packages/web/src/web.test.ts"),
+            "import { test, expect } from 'vitest';\ntest('web', () => expect(1).toBe(1));\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("scripts/check.test.mjs"),
+            "import test from 'node:test';\ntest('check', () => {});\n",
+        )
+        .unwrap();
+
+        let res =
+            static_doctor_repository(&repo.to_string_lossy(), &StaticDoctorOptions::default())
+                .expect("mcp static doctor ok");
+        assert_eq!(res["status"], "WOULD_CREATE", "res={res}");
+        assert_eq!(res["detections"]["framework"], "bun:test");
+        assert_eq!(res["detections"]["adapterRecommendation"], "bun-test");
+        assert_eq!(
+            res["reasonCodes"],
+            json!(["FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY"])
+        );
+        assert!(
+            contracts_rs::parsers::repository::parse_versioned_repository_init_result(&res).is_ok(),
+            "MCP static doctor result must stay strictly schema-valid: {res}"
+        );
+
+        // Conflicting root scripts.test (`vitest run`) must remain CONFLICT.
+        fs::write(
+            repo.join("package.json"),
+            serde_json::to_string_pretty(&json!({
+                "name": "acme-monorepo",
+                "packageManager": "bun@1.4.4",
+                "devDependencies": { "vitest": "^3.0.0" },
+                "scripts": { "test": "vitest run" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let conflict =
+            static_doctor_repository(&repo.to_string_lossy(), &StaticDoctorOptions::default())
+                .expect("mcp conflict");
+        assert_eq!(conflict["status"], "CONFLICT");
+        assert_eq!(conflict["reasonCodes"], json!(["FRAMEWORK_AMBIGUOUS"]));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
 }

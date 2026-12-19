@@ -1266,3 +1266,176 @@ fn v3_11_check_dry_run_json_errors_proximity_base_tests_audit_and_subpath_exclud
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn bun_monorepo_root_authority_resolves_primary_framework_and_keeps_ambiguous_repos_fail_closed() {
+    // 1. Synthetic Bun TypeScript monorepo with `packageManager: "bun@1.4.4"`, `engines.bun`,
+    //    `workspaces.catalog` + subpackage `vitest` test, helper `node:test`, and primary `bun:test`.
+    let repo = temp_cli_dir("acme-bun-monorepo");
+    fs::create_dir_all(repo.join("packages/core/src")).unwrap();
+    fs::create_dir_all(repo.join("packages/ui/src")).unwrap();
+    fs::create_dir_all(repo.join("scripts")).unwrap();
+    fs::write(
+        repo.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "acme-monorepo",
+            "private": true,
+            "packageManager": "bun@1.4.4",
+            "engines": { "bun": "1.4.4" },
+            "workspaces": {
+                "packages": ["packages/*"],
+                "catalog": { "vitest": "^3.0.0" }
+            },
+            "devDependencies": { "vitest": "^3.0.0" },
+            "scripts": { "test": "bun test" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(repo.join("bun.lock"), "").unwrap();
+    fs::write(
+        repo.join("packages/core/src/calc.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('add', () => expect(1 + 1).toBe(2));\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("packages/ui/src/widget.test.ts"),
+        "import { describe, it, expect } from 'vitest';\ndescribe('ui', () => it('ok', () => expect(true).toBe(true)));\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("scripts/helper.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('helper', () => assert.equal(2, 2));\n",
+    )
+    .unwrap();
+
+    let root_str = repo.to_string_lossy().into_owned();
+    let doctor_opts = CliInitOptions {
+        dry_run: true,
+        ..CliInitOptions::default()
+    };
+    let (doc_res, _) =
+        initialize_repository_cli(&root_str, &doctor_opts, &mut Vec::new()).expect("doctor ok");
+    assert_eq!(doc_res["status"], "WOULD_CREATE", "doc_res={doc_res}");
+    assert_eq!(doc_res["detections"]["packageManager"], "bun");
+    assert_eq!(doc_res["detections"]["framework"], "bun:test");
+    assert_eq!(doc_res["detections"]["adapterRecommendation"], "bun-test");
+    assert_eq!(
+        doc_res["reasonCodes"],
+        json!(["FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY"])
+    );
+    assert!(
+        contracts_rs::parsers::repository::parse_versioned_repository_init_result(&doc_res).is_ok(),
+        "Bun monorepo doctor result must be strictly schema-valid: {doc_res}"
+    );
+
+    // Init writes config + lockfile cleanly, and subsequent doctor returns UNCHANGED (no lock drift).
+    let init_opts = CliInitOptions {
+        dry_run: false,
+        ..CliInitOptions::default()
+    };
+    let (init_res, _) =
+        initialize_repository_cli(&root_str, &init_opts, &mut Vec::new()).expect("init ok");
+    assert_eq!(init_res["status"], "CREATED", "init_res={init_res}");
+    let (after_res, _) =
+        initialize_repository_cli(&root_str, &doctor_opts, &mut Vec::new()).expect("doctor 2");
+    assert_eq!(after_res["status"], "UNCHANGED", "after_res={after_res}");
+
+    // Explicit `--framework vitest` override is still respected!
+    let vitest_opts = CliInitOptions {
+        dry_run: true,
+        framework: Some("vitest".to_string()),
+        ..CliInitOptions::default()
+    };
+    let (vitest_res, _) =
+        initialize_repository_cli(&root_str, &vitest_opts, &mut Vec::new()).expect("vitest opt");
+    assert_eq!(vitest_res["detections"]["framework"], "vitest");
+    assert_eq!(vitest_res["detections"]["adapterRecommendation"], "vitest");
+
+    // 2. Genuinely ambiguous repo (pnpm + vitest + jest) MUST stay fail-closed CONFLICT.
+    let pnpm_repo = temp_cli_dir("acme-ambiguous-pnpm");
+    fs::create_dir_all(pnpm_repo.join("tests")).unwrap();
+    fs::write(
+        pnpm_repo.join("package.json"),
+        r#"{"name":"acme-pnpm","packageManager":"pnpm@9.0.0","devDependencies":{"vitest":"^3.0.0","jest":"^29.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(pnpm_repo.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(
+        pnpm_repo.join("tests/a.test.ts"),
+        "import { test, expect } from 'vitest';\ntest('a', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    fs::write(
+        pnpm_repo.join("tests/b.test.ts"),
+        "import { test, expect } from '@jest/globals';\ntest('b', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    let (pnpm_res, _) =
+        initialize_repository_cli(&pnpm_repo.to_string_lossy(), &doctor_opts, &mut Vec::new())
+            .expect("pnpm doctor");
+    assert_eq!(pnpm_res["status"], "CONFLICT");
+    assert_eq!(pnpm_res["reasonCodes"], json!(["FRAMEWORK_AMBIGUOUS"]));
+
+    // 3. Mixed-language repo (bun + bun:test + pytest) MUST stay fail-closed CONFLICT.
+    let poly_repo = temp_cli_dir("acme-polyglot-bun-py");
+    fs::create_dir_all(poly_repo.join("tests")).unwrap();
+    fs::write(
+        poly_repo.join("package.json"),
+        r#"{"name":"acme-poly","packageManager":"bun@1.4.4","scripts":{"test":"bun test"}}"#,
+    )
+    .unwrap();
+    fs::write(poly_repo.join("bun.lock"), "").unwrap();
+    fs::write(
+        poly_repo.join("tests/app.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    fs::write(
+        poly_repo.join("tests/test_py.py"),
+        "import pytest\ndef test_ok():\n    assert 1 == 1\n",
+    )
+    .unwrap();
+    let (poly_res, _) =
+        initialize_repository_cli(&poly_repo.to_string_lossy(), &doctor_opts, &mut Vec::new())
+            .expect("poly doctor");
+    assert_eq!(poly_res["status"], "CONFLICT");
+    assert_eq!(poly_res["reasonCodes"], json!(["FRAMEWORK_AMBIGUOUS"]));
+
+    // 4. Bun-managed repo whose root `scripts.test` explicitly runs `node --no-warnings --test`
+    //    MUST stay fail-closed CONFLICT even though `packageManager` is `bun@1.4.4`.
+    let node_flags_repo = temp_cli_dir("acme-bun-node-flags-conflict");
+    fs::create_dir_all(node_flags_repo.join("tests")).unwrap();
+    fs::write(
+        node_flags_repo.join("package.json"),
+        r#"{"name":"acme-node-flags","packageManager":"bun@1.4.4","scripts":{"test":"node --no-warnings --test"}}"#,
+    )
+    .unwrap();
+    fs::write(node_flags_repo.join("bun.lock"), "").unwrap();
+    fs::write(
+        node_flags_repo.join("tests/bun.test.ts"),
+        "import { test, expect } from 'bun:test';\ntest('bun', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    fs::write(
+        node_flags_repo.join("tests/node.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('node', () => assert.equal(1, 1));\n",
+    )
+    .unwrap();
+    let (node_flags_res, _) = initialize_repository_cli(
+        &node_flags_repo.to_string_lossy(),
+        &doctor_opts,
+        &mut Vec::new(),
+    )
+    .expect("node flags doctor");
+    assert_eq!(node_flags_res["status"], "CONFLICT", "res={node_flags_res}");
+    assert_eq!(
+        node_flags_res["reasonCodes"],
+        json!(["FRAMEWORK_AMBIGUOUS"])
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&pnpm_repo);
+    let _ = fs::remove_dir_all(&poly_repo);
+    let _ = fs::remove_dir_all(&node_flags_repo);
+}

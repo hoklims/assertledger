@@ -1632,6 +1632,52 @@ fn initialize_repository_cli(
         let ev_kind = init_evidence_kind(file);
         if ev_kind.is_some() || file == "package.json" || file == "pyproject.toml" {
             let full_path = root.join(file);
+            let is_manifest = ev_kind == Some("PACKAGE_MANIFEST")
+                || file == "package.json"
+                || file == "pyproject.toml";
+            let is_js_test = ev_kind == Some("TEST_SOURCE")
+                && matches!(
+                    Path::new(&file.to_ascii_lowercase())
+                        .extension()
+                        .and_then(|e| e.to_str()),
+                    Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
+                );
+
+            if is_js_test && options.max_test_source_bytes.is_none() {
+                // Single read for both SHA-256 digest and JS/TS import specifier scanning.
+                let bytes = match fs::read(&full_path) {
+                    Ok(b) => b,
+                    Err(e) if options.dry_run => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "Note: skipped unreadable evidence file during doctor scan: {file} ({e})"
+                        );
+                        unreadable_evidence.insert(file.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(format!("{file}: {e}")),
+                };
+                evidence_digests.insert(file.clone(), sha256_bytes(&bytes));
+                let text = String::from_utf8_lossy(&bytes);
+                if let Ok(specs) = init_javascript_module_specifiers(&text, file) {
+                    let relevant: Vec<String> = specs
+                        .into_iter()
+                        .filter(|s| {
+                            s == "node:test"
+                                || s == "bun:test"
+                                || s == "vitest"
+                                || s.starts_with("@vitest/")
+                                || s == "jest"
+                                || s.starts_with("@jest/")
+                        })
+                        .collect();
+                    if !relevant.is_empty() {
+                        test_specifiers.insert(file.clone(), relevant);
+                    }
+                }
+                continue;
+            }
+
             let digest = match sha256_file_streaming(&full_path) {
                 Ok(d) => d,
                 Err(e) if options.dry_run => {
@@ -1646,10 +1692,7 @@ fn initialize_repository_cli(
             };
             evidence_digests.insert(file.clone(), digest);
 
-            if ev_kind == Some("PACKAGE_MANIFEST")
-                || file == "package.json"
-                || file == "pyproject.toml"
-            {
+            if is_manifest {
                 let text = match read_bounded_utf8(&full_path, MAX_INIT_MANIFEST_BYTES) {
                     Ok(t) => t,
                     Err(_) if options.dry_run => {
@@ -1659,45 +1702,36 @@ fn initialize_repository_cli(
                     Err(e) => return Err(format!("{file}: {e}")),
                 };
                 manifest_contents.insert(file.clone(), text);
-            } else if ev_kind == Some("TEST_SOURCE") {
-                let lower = file.to_ascii_lowercase();
-                let is_js = matches!(
-                    Path::new(&lower).extension().and_then(|e| e.to_str()),
-                    Some("js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx")
-                );
-                if is_js {
-                    let read_res = match options.max_test_source_bytes {
-                        Some(limit) => read_bounded_utf8(&full_path, limit),
-                        None => {
-                            fs::read(&full_path).map(|b| String::from_utf8_lossy(&b).into_owned())
-                        }
-                    };
-                    let text = match read_res {
-                        Ok(t) => t,
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                            return Err(format!("{file}: {e}"));
-                        }
-                        Err(_) if options.dry_run => {
-                            unreadable_evidence.insert(file.clone());
-                            continue;
-                        }
-                        Err(e) => return Err(format!("{file}: {e}")),
-                    };
-                    if let Ok(specs) = init_javascript_module_specifiers(&text, file) {
-                        let relevant: Vec<String> = specs
-                            .into_iter()
-                            .filter(|s| {
-                                s == "node:test"
-                                    || s == "bun:test"
-                                    || s == "vitest"
-                                    || s.starts_with("@vitest/")
-                                    || s == "jest"
-                                    || s.starts_with("@jest/")
-                            })
-                            .collect();
-                        if !relevant.is_empty() {
-                            test_specifiers.insert(file.clone(), relevant);
-                        }
+            } else if is_js_test {
+                let read_res = match options.max_test_source_bytes {
+                    Some(limit) => read_bounded_utf8(&full_path, limit),
+                    None => fs::read(&full_path).map(|b| String::from_utf8_lossy(&b).into_owned()),
+                };
+                let text = match read_res {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                        return Err(format!("{file}: {e}"));
+                    }
+                    Err(_) if options.dry_run => {
+                        unreadable_evidence.insert(file.clone());
+                        continue;
+                    }
+                    Err(e) => return Err(format!("{file}: {e}")),
+                };
+                if let Ok(specs) = init_javascript_module_specifiers(&text, file) {
+                    let relevant: Vec<String> = specs
+                        .into_iter()
+                        .filter(|s| {
+                            s == "node:test"
+                                || s == "bun:test"
+                                || s == "vitest"
+                                || s.starts_with("@vitest/")
+                                || s == "jest"
+                                || s.starts_with("@jest/")
+                        })
+                        .collect();
+                    if !relevant.is_empty() {
+                        test_specifiers.insert(file.clone(), relevant);
                     }
                 }
             }
@@ -1913,6 +1947,15 @@ fn initialize_repository_cli(
         record_fw("cargo:test", "Cargo.toml");
     }
 
+    let has_bun_lock_or_config = in_scope_files
+        .iter()
+        .any(|f| matches!(f.as_str(), "bun.lock" | "bun.lockb" | "bunfig.toml"));
+    let bun_authority = engine_rs::scan::resolve_authoritative_bun_framework(
+        &framework_facts,
+        package_doc.as_ref(),
+        has_bun_lock_or_config,
+    );
+
     let framework_override = options
         .framework
         .clone()
@@ -1933,7 +1976,13 @@ fn initialize_repository_cli(
         ));
     }
 
-    if (framework_facts.len() > 1 && framework_override.is_none())
+    let resolved_by_root_authority = bun_authority.as_ref().is_some_and(|res| {
+        framework_override
+            .as_deref()
+            .is_none_or(|fw| fw == res.framework)
+    });
+
+    if (framework_facts.len() > 1 && framework_override.is_none() && !resolved_by_root_authority)
         || (framework_override.is_some()
             && !framework_facts.is_empty()
             && framework_override
@@ -1966,7 +2015,15 @@ fn initialize_repository_cli(
         return Ok((res, None));
     }
 
-    let framework = framework_override.or_else(|| framework_facts.iter().next().cloned());
+    let framework = framework_override
+        .or_else(|| {
+            if resolved_by_root_authority {
+                bun_authority.as_ref().map(|r| r.framework.to_string())
+            } else {
+                None
+            }
+        })
+        .or_else(|| framework_facts.iter().next().cloned());
     let Some(framework) = framework else {
         let mut det = init_empty_detections(&["FRAMEWORK_UNDETECTED"]);
         if let Some(obj) = det.as_object_mut() {
@@ -2270,6 +2327,9 @@ fn initialize_repository_cli(
     }
 
     let mut reason_codes: Vec<String> = Vec::new();
+    if resolved_by_root_authority {
+        reason_codes.push(engine_rs::scan::FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY.to_string());
+    }
     if adapter.is_none() {
         let code = if matches!(
             framework.as_str(),
@@ -2283,6 +2343,7 @@ fn initialize_repository_cli(
     }
     reason_codes.extend(link_reason_codes);
     reason_codes.sort_by(|a, b| compare_ordinal(a, b));
+    reason_codes.dedup();
 
     let detections = json!({
         "packageManager": package_manager,

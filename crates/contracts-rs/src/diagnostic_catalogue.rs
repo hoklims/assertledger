@@ -407,6 +407,12 @@ pub const CATALOGUE: &[DiagnosticCatalogueEntry] = &[
         severity: DiagnosticSeverity::Blocking,
     },
     DiagnosticCatalogueEntry {
+        code: "FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY",
+        explanation: "Multiple JS/TS test frameworks were detected, and root package.json Bun authority resolved the primary framework to bun:test while preserving visibility of secondary frameworks.",
+        next_action: "No action is required when bun:test is your intended primary runner; pass --framework to pin a secondary framework explicitly.",
+        severity: DiagnosticSeverity::Info,
+    },
+    DiagnosticCatalogueEntry {
         code: "FRAMEWORK_UNDETECTED",
         explanation: "No supported test framework was detected.",
         next_action: "Declare the intended runner with --framework or add its test imports, dependency or test script.",

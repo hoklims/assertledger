@@ -254,6 +254,13 @@ pub fn translate_reason_code(code: &str, lang: Lang) -> String {
             Some("multiple test frameworks detected in this repository")
         }
 
+        ("FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY", Lang::Fr) => Some(
+            "framework principal bun:test retenu via l'autorite racine package.json (frameworks secondaires presents)",
+        ),
+        ("FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY", Lang::En) => Some(
+            "primary framework bun:test resolved via root package.json Bun authority (secondary frameworks also detected)",
+        ),
+
         ("FRAMEWORK_UNDETECTED", Lang::Fr) => Some("aucun framework de test detecte"),
         ("FRAMEWORK_UNDETECTED", Lang::En) => Some("no test framework detected"),
 
