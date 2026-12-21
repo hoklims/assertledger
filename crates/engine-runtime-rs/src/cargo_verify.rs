@@ -4924,7 +4924,45 @@ pub async fn execute_cargo_test_observation_with_backend(
     struct CandidateTargetGroup {
         exact_names: Vec<String>,
         sources: Vec<(String, String)>,
-        source_test_names: Vec<Vec<String>>,
+        source_test_names: BTreeMap<String, Vec<String>>,
+    }
+
+    fn cargo_candidate_discovery_group_key(rel_path: &str) -> String {
+        let norm = rel_path.replace('\\', "/");
+        let (parent, file) = match norm.rsplit_once('/') {
+            Some((p, f)) => (p, f),
+            None => ("", norm.as_str()),
+        };
+        if let Some(stem) = file
+            .strip_prefix("__assertledger_inline_cand")
+            .and_then(|s| s.strip_suffix(".rs"))
+        {
+            // Keep distinct source files separate (e.g. `lib.rs` vs `main.rs` via `__file_<n>`
+            // or `<stem>`), while grouping multiple `#[cfg(...)]` inline modules extracted from
+            // the same host source file (`__<mod_idx>`).
+            let (before_file_tag, file_tag) = match stem.rsplit_once("__file_") {
+                Some((head, idx)) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
+                    (head, Some(idx))
+                }
+                _ => (stem, None),
+            };
+            let base_stem = match before_file_tag.rsplit_once("__") {
+                Some((head, idx)) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
+                    head
+                }
+                _ => before_file_tag,
+            };
+            let grouped_file = match file_tag {
+                Some(tag) => format!("__assertledger_inline_cand{base_stem}__file_{tag}.rs"),
+                None => format!("__assertledger_inline_cand{base_stem}.rs"),
+            };
+            return if parent.is_empty() {
+                grouped_file
+            } else {
+                format!("{parent}/{grouped_file}")
+            };
+        }
+        norm
     }
 
     // Pre-extract candidate target groups (with each target's own candidate source files) and
@@ -5014,7 +5052,11 @@ pub async fn execute_cargo_test_observation_with_backend(
                 if source_test_names.is_empty() {
                     return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
                 }
-                group.source_test_names.push(source_test_names);
+                group
+                    .source_test_names
+                    .entry(cargo_candidate_discovery_group_key(rel_path))
+                    .or_default()
+                    .extend(source_test_names);
             }
         }
         cand_skip_names.sort();
@@ -5368,7 +5410,7 @@ pub async fn execute_cargo_test_observation_with_backend(
                 });
             }
 
-            if source_test_names.iter().any(|names| {
+            if source_test_names.values().any(|names| {
                 !names.iter().any(|name| {
                     cand_parsed.passed.contains(name) || cand_parsed.failed.contains(name)
                 })

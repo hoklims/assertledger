@@ -643,3 +643,106 @@ fn standard_repo_missing_proof_message_is_unchanged_in_both_languages() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
     }
 }
+
+#[test]
+fn multiple_tests_reject_empty_js_candidate_file_instead_of_masking_it() {
+    let repo = Repo::new();
+    repo.write(
+        "package.json",
+        r#"{"name":"js-empty-cand","version":"1.0.0"}"#,
+    );
+    repo.write("calc.cjs", "exports.add = (a, b) => a - b;\n");
+    repo.write(
+        "tests/base.test.cjs",
+        "const {test} = require('node:test'); const assert = require('node:assert/strict'); test('base', () => assert.equal(1, 1));\n",
+    );
+    repo.commit();
+    repo.write("calc.cjs", "exports.add = (a, b) => a + b;\n");
+    repo.write(
+        "tests/real.test.cjs",
+        "const {test} = require('node:test'); const assert = require('node:assert/strict'); const {add} = require('../calc.cjs'); test('real', () => assert.equal(add(2, 3), 5));\n",
+    );
+    repo.write(
+        "tests/empty.test.cjs",
+        "const {test} = require('node:test'); void test;\n",
+    );
+    repo.commit();
+    let out = repo.check(
+        &["tests/real.test.cjs", "tests/empty.test.cjs"],
+        &["--allow-unsafe-execution", "--json"],
+    );
+    assert!(
+        !out.status.success(),
+        "empty JS candidate must not verify: {out:?}"
+    );
+    let json = output_json(&out);
+    assert_ne!(json["decision"]["status"], "VERIFIED", "{json}");
+}
+
+#[test]
+fn vitest_globals_baseline_remains_compatible_with_explicit_vitest_import() {
+    let repo = Repo::new();
+    repo.write(
+        "package.json",
+        r#"{"name":"vitest-globals","version":"1.0.0"}"#,
+    );
+    repo.write(
+        "src/calc.ts",
+        "export const add = (a: number, b: number) => a - b;\n",
+    );
+    repo.write(
+        "tests/base.test.ts",
+        "test('base uses vitest globals', () => { expect(1 + 1).toBe(2); });\n",
+    );
+    repo.commit();
+    repo.write(
+        "src/calc.ts",
+        "export const add = (a: number, b: number) => a + b;\n",
+    );
+    repo.write(
+        "tests/reg.test.ts",
+        "import { expect, test } from 'vitest';\nimport { add } from '../src/calc';\ntest('reg', () => { expect(add(2, 3)).toBe(5); });\n",
+    );
+    repo.commit();
+    let out = repo.check(
+        &["tests/reg.test.ts"],
+        &["--base-test", "tests/base.test.ts", "--dry-run", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "globals base + vitest test must be compatible: {out:?}"
+    );
+    let json = output_json(&out);
+    assert_eq!(json["adapter"], "vitest", "{json}");
+}
+
+#[test]
+fn inline_rust_mutually_exclusive_cfg_modules_still_verify() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"inline_cfg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write("src/lib.rs", "pub fn val() -> i32 { 0 }\n");
+    repo.write(
+        "tests/base.rs",
+        "#[test]\nfn base_passes() { assert_eq!(1 + 1, 2); }\n",
+    );
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        concat!(
+            "pub fn val() -> i32 { 42 }\n",
+            "#[cfg(unix)]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unix_val() { assert_eq!(super::val(), 42); }\n}\n",
+            "#[cfg(not(unix))]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn non_unix_val() { assert_eq!(super::val(), 42); }\n}\n",
+        ),
+    );
+    repo.commit();
+    let out = repo.check(&["src/lib.rs"], &["--allow-unsafe-execution", "--json"]);
+    assert!(
+        out.status.success(),
+        "mutually exclusive #[cfg] inline modules must verify: {out:?}"
+    );
+    let json = output_json(&out);
+    assert_eq!(json["decision"]["status"], "VERIFIED", "{json}");
+}

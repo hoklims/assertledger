@@ -1290,6 +1290,9 @@ pub async fn execute_bun_test_observation_with_backend(
     let missing_candidate_file = has_candidate
         && !cand_keys.is_empty()
         && cand_keys.iter().any(|k| !observed_files.contains(k));
+    if missing_candidate_file && cand_keys.len() > 1 {
+        candidate_tests_discovered = 0;
+    }
     let operational_collection_error =
         detect_bun_operational_or_collection_error(&proc_res.stderr.text)
             || (missing_candidate_file && proc_res.exit_code != Some(0));

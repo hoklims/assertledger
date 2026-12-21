@@ -1219,14 +1219,14 @@ pub fn validate_git_regression_base_test_paths(
     Ok(safe_base_tests)
 }
 
-/// Resolves a selected file's adapter, preferring its explicit imports to configuration.
-pub fn git_regression_test_adapter_kind(
+/// Returns a file's explicitly declared adapter when its extension or module imports
+/// identify a runner, or `None` when the file relies on implicit globals / repo config.
+fn explicit_git_regression_test_adapter_kind(
     path: &str,
     source: Option<&str>,
-    configured: Option<&str>,
-) -> &'static str {
+) -> Option<&'static str> {
     if path.ends_with(".rs") {
-        return "cargo-test";
+        return Some("cargo-test");
     }
     if let Some(source) = source
         && let Ok(specs) = engine_rs::test_closure::init_javascript_module_specifiers(source, path)
@@ -1237,16 +1237,46 @@ pub fn git_regression_test_adapter_kind(
             ("node:test", "node-test"),
         ] {
             if specs.iter().any(|s| s == specifier) {
-                return kind;
+                return Some(kind);
             }
         }
     }
+    None
+}
+
+fn default_git_regression_adapter_kind(configured: Option<&str>) -> &'static str {
     match configured {
         Some("vitest") => "vitest",
         Some("bun-test") => "bun-test",
         Some("cargo-test") => "cargo-test",
         _ => "node-test",
     }
+}
+
+/// Resolves a selected file's adapter, preferring its explicit imports to configuration.
+pub fn git_regression_test_adapter_kind(
+    path: &str,
+    source: Option<&str>,
+    configured: Option<&str>,
+) -> &'static str {
+    explicit_git_regression_test_adapter_kind(path, source)
+        .unwrap_or_else(|| default_git_regression_adapter_kind(configured))
+}
+
+fn resolve_git_regression_shared_adapter<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+    configured: Option<&str>,
+) -> Result<&'static str, String> {
+    let mut explicit_adapter: Option<&'static str> = None;
+    for (path, source) in files {
+        if let Some(kind) = explicit_git_regression_test_adapter_kind(path, Some(source)) {
+            if explicit_adapter.is_some_and(|first| first != kind) {
+                return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+            }
+            explicit_adapter = Some(kind);
+        }
+    }
+    Ok(explicit_adapter.unwrap_or_else(|| default_git_regression_adapter_kind(configured)))
 }
 
 /// Validates a multi-file plan against committed blobs, ignoring local edits to test files.
@@ -1281,7 +1311,7 @@ pub async fn detect_git_regression_adapters_at_revision(
         .as_ref()
         .and_then(|a| a.get("kind"))
         .and_then(Value::as_str);
-    let mut adapter = None;
+    let mut loaded: Vec<(String, String)> = Vec::with_capacity(tests.len() + base_tests.len());
     for path in tests.iter().chain(base_tests) {
         let entry = reference
             .entries
@@ -1292,13 +1322,12 @@ pub async fn detect_git_regression_adapters_at_revision(
             MAXIMUM_CANDIDATE_BYTES,
             "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
         )?;
-        let kind = git_regression_test_adapter_kind(path, Some(&source), configured_kind);
-        if adapter.is_some_and(|first| first != kind) {
-            return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
-        }
-        adapter = Some(kind);
+        loaded.push((path.clone(), source));
     }
-    Ok(adapter.unwrap_or("node-test"))
+    resolve_git_regression_shared_adapter(
+        loaded.iter().map(|(p, s)| (p.as_str(), s.as_str())),
+        configured_kind,
+    )
 }
 
 fn read_configured_git_regression_adapter(repository: &Path) -> Option<Value> {
@@ -2659,18 +2688,7 @@ async fn qualify(
         .and_then(|a| a.get("kind"))
         .and_then(Value::as_str)
         .map(String::from);
-    let candidate_content = &candidate_contents[0].1;
-    let adapter = git_regression_test_adapter_kind(
-        &test,
-        Some(candidate_content),
-        configured_adapter.as_deref(),
-    );
-    if candidate_contents.iter().any(|(path, content)| {
-        git_regression_test_adapter_kind(path, Some(content), configured_adapter.as_deref())
-            != adapter
-    }) {
-        return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
-    }
+    let mut base_contents: Vec<(String, String)> = Vec::with_capacity(base_tests.len());
     for path in &base_tests {
         let entry = reference
             .entries
@@ -2681,12 +2699,15 @@ async fn qualify(
             MAXIMUM_OVERLAY_BYTES,
             "GIT_WORLD_OVERLAY_UNSUPPORTED",
         )?;
-        if git_regression_test_adapter_kind(path, Some(&content), configured_adapter.as_deref())
-            != adapter
-        {
-            return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
-        }
+        base_contents.push((path.clone(), content));
     }
+    let adapter = resolve_git_regression_shared_adapter(
+        candidate_contents
+            .iter()
+            .chain(base_contents.iter())
+            .map(|(p, c)| (p.as_str(), c.as_str())),
+        configured_adapter.as_deref(),
+    )?;
     let is_vitest = adapter == "vitest";
     if !is_cargo_test {
         // Vitest apps routinely declare runtime `dependencies` (e.g. React, Zod); enforce
