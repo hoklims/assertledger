@@ -186,10 +186,10 @@ fn target_and_file_module_prefix(rel_path: &str) -> Option<(CargoTargetKind, Vec
     Some((CargoTargetKind::Lib, prefix))
 }
 
-fn resolve_inline_path_attr_module_prefix(
+fn resolve_inline_path_attr_host_and_prefix(
     workspace: &Path,
     rel_path: &str,
-) -> Option<(CargoTargetKind, Vec<String>)> {
+) -> Option<(String, CargoTargetKind, Vec<String>)> {
     let norm = rel_path.replace('\\', "/");
     let norm = norm.trim_start_matches("./");
     let (_, filename) = match norm.rsplit_once('/') {
@@ -294,6 +294,7 @@ fn resolve_inline_path_attr_module_prefix(
     };
 
     let (first_host, first_mod) = find_declaring_host(norm)?;
+    let declaring_host = first_host.clone();
     let mut suffix_mods = vec![first_mod];
     let mut cur_rel = first_host;
     let mut visited = HashSet::new();
@@ -312,7 +313,16 @@ fn resolve_inline_path_attr_module_prefix(
     let (kind, mut prefix) = target_and_file_module_prefix(&cur_rel)?;
     suffix_mods.reverse();
     prefix.extend(suffix_mods);
-    Some((kind, prefix))
+    Some((declaring_host, kind, prefix))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn resolve_inline_path_attr_module_prefix(
+    workspace: &Path,
+    rel_path: &str,
+) -> Option<(CargoTargetKind, Vec<String>)> {
+    resolve_inline_path_attr_host_and_prefix(workspace, rel_path)
+        .map(|(_, kind, prefix)| (kind, prefix))
 }
 
 fn decode_inline_rust_candidate_stem(stem: &str) -> Option<(Option<&str>, String)> {
@@ -4927,44 +4937,6 @@ pub async fn execute_cargo_test_observation_with_backend(
         source_test_names: BTreeMap<String, Vec<String>>,
     }
 
-    fn cargo_candidate_discovery_group_key(rel_path: &str) -> String {
-        let norm = rel_path.replace('\\', "/");
-        let (parent, file) = match norm.rsplit_once('/') {
-            Some((p, f)) => (p, f),
-            None => ("", norm.as_str()),
-        };
-        if let Some(stem) = file
-            .strip_prefix("__assertledger_inline_cand")
-            .and_then(|s| s.strip_suffix(".rs"))
-        {
-            // Keep distinct source files separate (e.g. `lib.rs` vs `main.rs` via `__file_<n>`
-            // or `<stem>`), while grouping multiple `#[cfg(...)]` inline modules extracted from
-            // the same host source file (`__<mod_idx>`).
-            let (before_file_tag, file_tag) = match stem.rsplit_once("__file_") {
-                Some((head, idx)) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
-                    (head, Some(idx))
-                }
-                _ => (stem, None),
-            };
-            let base_stem = match before_file_tag.rsplit_once("__") {
-                Some((head, idx)) if !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit()) => {
-                    head
-                }
-                _ => before_file_tag,
-            };
-            let grouped_file = match file_tag {
-                Some(tag) => format!("__assertledger_inline_cand{base_stem}__file_{tag}.rs"),
-                None => format!("__assertledger_inline_cand{base_stem}.rs"),
-            };
-            return if parent.is_empty() {
-                grouped_file
-            } else {
-                format!("{parent}/{grouped_file}")
-            };
-        }
-        norm
-    }
-
     // Pre-extract candidate target groups (with each target's own candidate source files) and
     // qualified test names so Pass 1 can explicitly `--skip` candidate tests and Pass 2 matches
     // panic locations strictly against the executed target's canonical source files.
@@ -5000,9 +4972,18 @@ pub async fn execute_cargo_test_observation_with_backend(
             };
             cand_sources.push((rel_path.to_string(), content.to_string()));
             let manifest_resolved = resolve_manifest_test_target(&canonical_workspace, rel_path);
+            let inline_resolved = if manifest_resolved.is_none() {
+                resolve_inline_path_attr_host_and_prefix(&canonical_workspace, rel_path)
+            } else {
+                None
+            };
+            let group_key = inline_resolved
+                .as_ref()
+                .map(|(host, _, _)| host.clone())
+                .unwrap_or_else(|| rel_path.replace('\\', "/"));
             let Some((mut target_kind, file_prefix)) = manifest_resolved
                 .clone()
-                .or_else(|| resolve_inline_path_attr_module_prefix(&canonical_workspace, rel_path))
+                .or_else(|| inline_resolved.map(|(_, kind, prefix)| (kind, prefix)))
                 .or_else(|| target_and_file_module_prefix(rel_path))
             else {
                 if !extract_rust_test_names(content).is_empty() {
@@ -5029,7 +5010,6 @@ pub async fn execute_cargo_test_observation_with_backend(
             group
                 .sources
                 .push((rel_path.to_string(), content.to_string()));
-            let group_key = cargo_candidate_discovery_group_key(rel_path);
             let mut source_test_names = Vec::new();
             for qname in qualified {
                 // Only exclude a candidate test if BOTH its Cargo target AND qualified name
