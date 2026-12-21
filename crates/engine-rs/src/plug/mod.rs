@@ -1387,17 +1387,12 @@ where
                 current_bytes,
                 created_by_assertledger,
             } => {
-                let digest_bytes = if kind == "git-pre-push-hook" {
-                    std::borrow::Cow::Borrowed(current_bytes.as_slice())
-                } else {
-                    normalize_crlf_to_lf(current_bytes)
-                };
                 merged_entries.insert(
                     rel_path.clone(),
                     PlugLockEntry {
                         path: rel_path.clone(),
                         kind: kind.clone(),
-                        sha256: sha256_bytes(digest_bytes.as_ref()),
+                        sha256: sha256_bytes(current_bytes),
                         created_by_assertledger: *created_by_assertledger,
                     },
                 );
@@ -2502,7 +2497,7 @@ mod crlf_tests {
             check.actions
         );
 
-        // Unplug must recognize the CRLF file as unmodified and remove it cleanly.
+        // Unplug must recognize the CRLF file as unmodified even when plug.lock.json holds the original LF digest.
         let removed =
             unplug_repository(&repo.0, HarnessSelection::All, true).expect("unplug --write");
         assert_eq!(removed.status, "REMOVED");
@@ -2510,6 +2505,40 @@ mod crlf_tests {
             !prompt_path.exists(),
             "CRLF-checked-out managed prompt file should be cleanly deleted on unplug"
         );
+    }
+
+    #[test]
+    fn unchanged_crlf_file_preserves_raw_byte_lockfile_digest() {
+        let repo = TempRepo::new("lock-compat");
+        let installed = plug_repository_with_gate(&repo.0, HarnessSelection::All, true, false)
+            .expect("plug install");
+        assert_eq!(installed.status, "WRITTEN");
+
+        let prompt_path = repo.0.join(".github/prompts/assertledger.prompt.md");
+        let lf_content = fs::read_to_string(&prompt_path).expect("read prompt");
+        let crlf_bytes = lf_content.replace('\n', "\r\n").into_bytes();
+        fs::write(&prompt_path, &crlf_bytes).expect("write CRLF prompt");
+
+        // Re-running plug --write (e.g. enabling --gate) leaves the CRLF prompt untouched and
+        // preserves raw-byte SHA-256 recording in plug.lock.json for compatibility with older clients.
+        let updated = plug_repository_with_gate(&repo.0, HarnessSelection::All, true, true)
+            .expect("plug --write --gate");
+        assert_eq!(updated.status, "WRITTEN");
+
+        let lock_text =
+            fs::read_to_string(repo.0.join(PLUG_LOCK_REL_PATH)).expect("read plug.lock.json");
+        let lock: PlugLockFile = serde_json::from_str(&lock_text).expect("parse plug.lock.json");
+        let prompt_entry = lock
+            .entries
+            .iter()
+            .find(|e| e.path == ".github/prompts/assertledger.prompt.md")
+            .expect("prompt lock entry");
+        assert_eq!(prompt_entry.sha256, sha256_bytes(&crlf_bytes));
+
+        let removed =
+            unplug_repository(&repo.0, HarnessSelection::All, true).expect("unplug --write");
+        assert_eq!(removed.status, "REMOVED");
+        assert!(!prompt_path.exists());
     }
 
     #[test]
