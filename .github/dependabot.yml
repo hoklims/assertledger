@@ -7,6 +7,9 @@ updates:
     groups:
       development-tooling:
         dependency-type: development
+      oxc:
+        patterns:
+          - "oxc_*"
   - package-ecosystem: github-actions
     directory: /
     schedule:
