@@ -5029,6 +5029,7 @@ pub async fn execute_cargo_test_observation_with_backend(
             group
                 .sources
                 .push((rel_path.to_string(), content.to_string()));
+            let group_key = cargo_candidate_discovery_group_key(rel_path);
             let mut source_test_names = Vec::new();
             for qname in qualified {
                 // Only exclude a candidate test if BOTH its Cargo target AND qualified name
@@ -5036,7 +5037,18 @@ pub async fn execute_cargo_test_observation_with_backend(
                 // because `tests/base.rs::smoke` is in `baseTests`!).
                 if !baseline_target_tests.contains(&(target_kind.clone(), qname.clone())) {
                     if group.exact_names.contains(&qname) {
-                        return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
+                        let same_host_group = group
+                            .source_test_names
+                            .get(&group_key)
+                            .is_some_and(|names| names.contains(&qname))
+                            || source_test_names.contains(&qname);
+                        if !same_host_group {
+                            return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
+                        }
+                        if !source_test_names.contains(&qname) {
+                            source_test_names.push(qname);
+                        }
+                        continue;
                     }
                     group.exact_names.push(qname.clone());
                     source_test_names.push(qname.clone());
@@ -5052,11 +5064,12 @@ pub async fn execute_cargo_test_observation_with_backend(
                 if source_test_names.is_empty() {
                     return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
                 }
-                group
-                    .source_test_names
-                    .entry(cargo_candidate_discovery_group_key(rel_path))
-                    .or_default()
-                    .extend(source_test_names);
+                let entry = group.source_test_names.entry(group_key).or_default();
+                for name in source_test_names {
+                    if !entry.contains(&name) {
+                        entry.push(name);
+                    }
+                }
             }
         }
         cand_skip_names.sort();

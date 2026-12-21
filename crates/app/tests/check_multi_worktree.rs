@@ -733,8 +733,8 @@ fn inline_rust_mutually_exclusive_cfg_modules_still_verify() {
         "src/lib.rs",
         concat!(
             "pub fn val() -> i32 { 42 }\n",
-            "#[cfg(unix)]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unix_val() { assert_eq!(super::val(), 42); }\n}\n",
-            "#[cfg(not(unix))]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn non_unix_val() { assert_eq!(super::val(), 42); }\n}\n",
+            "#[cfg(unix)]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn platform_val() { assert_eq!(super::val(), 42); }\n}\n",
+            "#[cfg(not(unix))]\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn platform_val() { assert_eq!(super::val(), 42); }\n}\n",
         ),
     );
     repo.commit();
