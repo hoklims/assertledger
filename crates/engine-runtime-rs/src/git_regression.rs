@@ -2,12 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::container::{ContainerExecution, prepare_container_backend, run_container_execution};
 use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
 use engine_rs::common::{
     assert_safe_relative_path, canonicalize, node_realpath, portable_path_key, sha256_canonical,
 };
 use engine_rs::container::{
-    ContainerLimits, parse_container_runtime_command, parse_container_transport,
+    CONTAINER_WORKSPACE, ContainerIsolation, ContainerLimits, DEFAULT_CONTAINER_RUNTIME_COMMAND,
+    parse_container_runtime_command, parse_container_transport,
 };
 use engine_rs::git_regression::{
     GitRegressionOptions, GitTreeEntry, batch_output_limit_for_testing, decode_git_text,
@@ -259,21 +261,55 @@ fn revision_manifest_matches_package(
         .is_some_and(|name| name == expected_package)
 }
 
+fn normalize_container_manifest_rel(manifest_path: &str) -> Option<String> {
+    if !manifest_path.starts_with('/') {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in manifest_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            part => stack.push(part),
+        }
+    }
+    let root_segs: Vec<&str> = CONTAINER_WORKSPACE
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if stack.len() <= root_segs.len() || stack[..root_segs.len()] != root_segs[..] {
+        return None;
+    }
+    let rel_segs = &stack[root_segs.len()..];
+    if rel_segs.last().copied() != Some("Cargo.toml") {
+        return None;
+    }
+    Some(rel_segs.join("/"))
+}
+
+type ResolvedContainerCfg = (String, Option<Vec<String>>, Option<String>);
+
+#[allow(clippy::too_many_arguments)]
 async fn infer_cargo_workspace_package(
     snapshot: &Path,
+    temp_root: &Path,
     reference: &ResolvedRevision,
     target: &ResolvedRevision,
     neutral: &ResolvedRevision,
     selected_paths: &[String],
-) -> Option<String> {
+    container_cfg: Option<&ResolvedContainerCfg>,
+    limits: &ContainerLimits,
+) -> Result<Option<String>, String> {
     if selected_paths.is_empty() {
-        return None;
+        return Ok(None);
     }
     if !reference.entries.contains_key("Cargo.toml")
         || !target.entries.contains_key("Cargo.toml")
         || !neutral.entries.contains_key("Cargo.toml")
     {
-        return None;
+        return Ok(None);
     }
     let cargo_toml_count = reference
         .entries
@@ -282,63 +318,121 @@ async fn infer_cargo_workspace_package(
         .take(2)
         .count();
     if cargo_toml_count < 2 {
-        return None;
+        return Ok(None);
     }
 
     // All selected test paths must share the exact same nearest `Cargo.toml` in `reference`.
     let mut shared_manifest: Option<String> = None;
     for path in selected_paths {
-        let nearest = nearest_manifest_in_revision(&reference.entries, path)?;
+        let Some(nearest) = nearest_manifest_in_revision(&reference.entries, path) else {
+            return Ok(None);
+        };
         match &shared_manifest {
             None => shared_manifest = Some(nearest),
             Some(prev) if prev == &nearest => {}
-            Some(_) => return None,
+            Some(_) => return Ok(None),
         }
     }
-    let shared_manifest = shared_manifest?;
+    let Some(shared_manifest) = shared_manifest else {
+        return Ok(None);
+    };
 
-    let mut env = IndexMap::new();
-    for key in CARGO_ENV_ALLOWLIST {
-        if let Ok(val) = std::env::var(key) {
-            env.insert((*key).to_string(), val);
+    let metadata_args = vec![
+        "metadata".to_string(),
+        "--no-deps".to_string(),
+        "--format-version".to_string(),
+        "1".to_string(),
+        "--offline".to_string(),
+    ];
+    let is_container = container_cfg.is_some();
+    let res = if let Some((image, rt_cmd, _)) = container_cfg {
+        let cmd: Vec<String> = rt_cmd.clone().unwrap_or_else(|| {
+            DEFAULT_CONTAINER_RUNTIME_COMMAND
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        });
+        let iso = ContainerIsolation {
+            kind: "container".to_string(),
+            image: image.clone(),
+            environment: Vec::new(),
+            limits: limits.clone(),
+        };
+        let cwd_str = temp_root.to_string_lossy().into_owned();
+        let Ok(backend) = prepare_container_backend(&cmd, iso, &cwd_str).await else {
+            return Ok(None);
+        };
+        let mut container_env = IndexMap::new();
+        container_env.insert("HOME".to_string(), "/tmp".to_string());
+        container_env.insert("TMPDIR".to_string(), "/tmp".to_string());
+        container_env.insert("CARGO_NET_OFFLINE".to_string(), "true".to_string());
+        let exec = ContainerExecution {
+            workspace: snapshot.to_string_lossy().into_owned(),
+            reporter_source: None,
+            assets: Vec::new(),
+            executable: "cargo".to_string(),
+            args: metadata_args,
+            environment: container_env,
+            timeout_ms: CARGO_METADATA_TIMEOUT_MS,
+            maximum_output_bytes: CARGO_METADATA_MAX_OUTPUT_BYTES,
+            result_maximum_bytes: None,
+            result_files: Vec::new(),
+        };
+        match run_container_execution(&backend, &exec, &cwd_str).await {
+            Ok(r) => r.process,
+            Err(e) if e == "CONTAINER_CLEANUP_FAILED" => return Err(e),
+            Err(_) => return Ok(None),
         }
-    }
-    let res = crate::process::run_process(crate::process::ProcessInput {
-        executable: "cargo".to_string(),
-        args: vec![
-            "metadata".to_string(),
-            "--no-deps".to_string(),
-            "--format-version".to_string(),
-            "1".to_string(),
-            "--offline".to_string(),
-        ],
-        cwd: snapshot.to_string_lossy().into_owned(),
-        environment: env,
-        timeout_ms: CARGO_METADATA_TIMEOUT_MS,
-        maximum_output_bytes: CARGO_METADATA_MAX_OUTPUT_BYTES,
-    })
-    .await
-    .ok()?;
+    } else {
+        let mut env = IndexMap::new();
+        for key in CARGO_ENV_ALLOWLIST {
+            if let Ok(val) = std::env::var(key) {
+                env.insert((*key).to_string(), val);
+            }
+        }
+        let Ok(r) = crate::process::run_process(crate::process::ProcessInput {
+            executable: "cargo".to_string(),
+            args: metadata_args,
+            cwd: snapshot.to_string_lossy().into_owned(),
+            environment: env,
+            timeout_ms: CARGO_METADATA_TIMEOUT_MS,
+            maximum_output_bytes: CARGO_METADATA_MAX_OUTPUT_BYTES,
+        })
+        .await
+        else {
+            return Ok(None);
+        };
+        r
+    };
     if res.outcome != crate::process::ProcessOutcome::Pass
         || res.exit_code != Some(0)
         || res.stdout.truncated
     {
-        return None;
+        return Ok(None);
     }
 
-    let meta: Value = serde_json::from_str(&res.stdout.text).ok()?;
-    let member_ids: HashSet<&str> = meta
-        .get("workspace_members")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let Ok(meta) = serde_json::from_str::<Value>(&res.stdout.text) else {
+        return Ok(None);
+    };
+    let Some(member_arr) = meta.get("workspace_members").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let member_ids: HashSet<&str> = member_arr.iter().filter_map(Value::as_str).collect();
     if member_ids.len() < 2 {
-        return None;
+        return Ok(None);
     }
 
-    let snapshot_canon = std::fs::canonicalize(snapshot).ok()?;
-    let packages = meta.get("packages").and_then(Value::as_array)?;
+    let snapshot_canon = if is_container {
+        None
+    } else {
+        match std::fs::canonicalize(snapshot) {
+            Ok(p) => Some(p),
+            Err(_) => return Ok(None),
+        }
+    };
+    let Some(packages) = meta.get("packages").and_then(Value::as_array) else {
+        return Ok(None);
+    };
     let mut member_by_manifest: HashMap<String, String> = HashMap::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     for pkg in packages {
@@ -348,42 +442,62 @@ async fn infer_cargo_workspace_package(
         if !member_ids.contains(id) {
             continue;
         }
-        let name = pkg.get("name").and_then(Value::as_str)?;
-        let manifest_path = pkg.get("manifest_path").and_then(Value::as_str)?;
+        let (Some(name), Some(manifest_path)) = (
+            pkg.get("name").and_then(Value::as_str),
+            pkg.get("manifest_path").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
         if !is_safe_cargo_package_name(name) || !seen_names.insert(name.to_string()) {
-            return None;
+            return Ok(None);
         }
-        let manifest_canon = std::fs::canonicalize(Path::new(manifest_path)).ok()?;
-        if manifest_canon.file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
-            return None;
-        }
-        let rel = manifest_canon.strip_prefix(&snapshot_canon).ok()?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_str = if is_container {
+            let Some(rel) = normalize_container_manifest_rel(manifest_path) else {
+                return Ok(None);
+            };
+            rel
+        } else {
+            let Ok(manifest_canon) = std::fs::canonicalize(Path::new(manifest_path)) else {
+                return Ok(None);
+            };
+            if manifest_canon.file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
+                return Ok(None);
+            }
+            let Some(ref sc) = snapshot_canon else {
+                return Ok(None);
+            };
+            let Ok(rel) = manifest_canon.strip_prefix(sc) else {
+                return Ok(None);
+            };
+            rel.to_string_lossy().replace('\\', "/")
+        };
         member_by_manifest.insert(rel_str, name.to_string());
     }
 
-    let inferred_pkg = member_by_manifest.get(&shared_manifest)?.clone();
+    let Some(inferred_pkg) = member_by_manifest.get(&shared_manifest).cloned() else {
+        return Ok(None);
+    };
     if !revision_manifest_matches_package(reference, target, &shared_manifest, &inferred_pkg)
         || !revision_manifest_matches_package(reference, neutral, &shared_manifest, &inferred_pkg)
     {
-        return None;
+        return Ok(None);
     }
     for path in selected_paths {
         if target.entries.contains_key(path)
             && nearest_manifest_in_revision(&target.entries, path).as_deref()
                 != Some(shared_manifest.as_str())
         {
-            return None;
+            return Ok(None);
         }
         if neutral.entries.contains_key(path)
             && nearest_manifest_in_revision(&neutral.entries, path).as_deref()
                 != Some(shared_manifest.as_str())
         {
-            return None;
+            return Ok(None);
         }
     }
 
-    Some(inferred_pkg)
+    Ok(Some(inferred_pkg))
 }
 
 /// Result of checking whether a Git repository's working tree has uncommitted tracked or staged
@@ -2581,12 +2695,6 @@ async fn qualify(
         if !is_vitest && !is_bun_test && (test.ends_with(".jsx") || test.ends_with(".tsx")) {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }
-        if is_cargo_test && is_container {
-            return Err("GIT_REGRESSION_CARGO_CONTAINER_UNSUPPORTED".to_string());
-        }
-        if is_vitest && is_container {
-            return Err("GIT_REGRESSION_VITEST_CONTAINER_UNSUPPORTED".to_string());
-        }
         let mut cargo_base_test_names: Vec<String> = Vec::new();
         if is_cargo_test {
             for bt in &base_tests {
@@ -2658,6 +2766,12 @@ async fn qualify(
                     vec![json!({ "path": test, "content": candidate_content })],
                 )
             };
+        let mut limits = ContainerLimits::default();
+        if is_cargo_test {
+            limits.memory_bytes = 2_147_483_648;
+            limits.temporary_directory_bytes = 268_435_456;
+            limits.pids = 512;
+        }
         let inferred_cargo_package: Option<String> = if is_cargo_test
             && configured_cargo_package.is_none()
             && configured_cargo_test_target.is_none()
@@ -2668,15 +2782,23 @@ async fn qualify(
             selected_paths.push(test.clone());
             selected_paths.extend(effective_candidate_roots.iter().cloned());
             selected_paths.extend(base_tests.iter().cloned());
-            infer_cargo_workspace_package(&snapshot, reference, target, neutral, &selected_paths)
-                .await
+            infer_cargo_workspace_package(
+                &snapshot,
+                &temp_root,
+                reference,
+                target,
+                neutral,
+                &selected_paths,
+                container_cfg.as_ref(),
+                &limits,
+            )
+            .await?
         } else {
             None
         };
         let effective_cargo_package = configured_cargo_package
             .clone()
             .or_else(|| inferred_cargo_package.clone());
-        let limits = ContainerLimits::default();
         let request = json!({
             "schemaVersion": if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
             "repository": {
