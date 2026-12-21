@@ -3917,8 +3917,7 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
             } else {
                 None
             };
-            let detected_adapter =
-                detect_check_adapter_kind(Path::new(&parsed.repository), &parsed.test);
+            let detected_adapter = parsed.adapter;
             if parsed.dry_run {
                 if let Some(ref raw) = effective_container_runtime
                     && let Err(code) = parse_container_runtime_command(&Value::String(raw.clone()))
@@ -3949,6 +3948,7 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                     "neutral": parsed.neutral,
                     "neutralReason": parsed.neutral_reason,
                     "test": parsed.test,
+                    "tests": std::iter::once(&parsed.test).chain(parsed.extra_tests.iter()).collect::<Vec<_>>(),
                     "testAutoSelected": parsed.test_auto_selected,
                     "baseTests": parsed.base_tests,
                     "out": parsed.out,
@@ -3983,7 +3983,9 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                     let rendered = brief::render_check_dry_run_brief(&plan, lang);
                     let _ = stdout.write_all(rendered.as_bytes());
                 } else {
-                    let rendered = render_check_dry_run_human(&plan, use_color);
+                    let mut display_plan = plan.clone();
+                    display_plan["test"] = json!(brief::check_test_display(&plan));
+                    let rendered = render_check_dry_run_human(&display_plan, use_color);
                     let _ = stdout.write_all(rendered.as_bytes());
                 }
                 return Some(ExitCode::SUCCESS);
@@ -4025,6 +4027,7 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                     }),
                 };
                 let exec_opts = GitRegressionExecOptions {
+                    extra_tests: parsed.extra_tests,
                     overwrite: parsed.overwrite,
                     sync_last_manifest: true,
                     timeout_ms: parsed.timeout_ms,
@@ -4100,6 +4103,7 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 container: None,
             };
             let exec_opts = GitRegressionExecOptions {
+                extra_tests: parsed.extra_tests,
                 overwrite: parsed.overwrite,
                 sync_last_manifest: true,
                 timeout_ms: parsed.timeout_ms,

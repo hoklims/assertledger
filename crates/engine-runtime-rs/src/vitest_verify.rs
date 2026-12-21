@@ -1408,6 +1408,7 @@ fn classify_vitest_report_with_case(
     let mut candidate_collection_failure_count = if has_unhandled { 1.0 } else { 0.0 };
     let mut non_candidate_failure_count = 0u64;
     let mut observed_files: HashSet<String> = HashSet::new();
+    let mut discovered_cand_files: HashSet<String> = HashSet::new();
     let mut attribution_diag: Option<String> = None;
 
     for suite in test_results {
@@ -1462,6 +1463,7 @@ fn classify_vitest_report_with_case(
             tests_discovered += 1;
             if is_cand {
                 candidate_tests_discovered += 1;
+                discovered_cand_files.insert(suite_key.clone());
             }
             if status == "failed" {
                 let messages: Vec<String> = test_case
@@ -1586,6 +1588,13 @@ fn classify_vitest_report_with_case(
                 proc_res.exit_code
             ),
         ));
+    }
+
+    if has_candidate
+        && cand_keys.len() > 1
+        && cand_keys.iter().any(|k| !discovered_cand_files.contains(k))
+    {
+        candidate_tests_discovered = 0;
     }
 
     let candidate_failures_all_assertions =

@@ -25,8 +25,8 @@ use engine_rs::common::{
     sha256_bytes, sha256_canonical,
 };
 use engine_rs::container::{
-    CONTAINER_REPORTER_FILE, CONTAINER_RESULT_FILE, ContainerAsset, ContainerIsolation,
-    DEFAULT_CONTAINER_RUNTIME_COMMAND,
+    CONTAINER_ASSET_DIRECTORY, CONTAINER_OUT_DIR, CONTAINER_REPORTER_FILE, CONTAINER_RESULT_FILE,
+    ContainerAsset, ContainerIsolation, DEFAULT_CONTAINER_RUNTIME_COMMAND,
 };
 use engine_rs::engine::{effective_excludes, repository_inventory_digest, walk_files};
 use indexmap::IndexMap;
@@ -1835,6 +1835,56 @@ async fn execute_single_observation(
         .collect();
 
     if adapter_kind == "node-test" {
+        const NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET: &str = "assertledger-node-discovery.mjs";
+        const NODE_CANDIDATE_DISCOVERY_REPORT_NAME: &str = "assertledger-node-discovery.json";
+        const NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE: &str = r#"
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+function normalizeFile(value) {
+  if (typeof value !== "string" || value.length === 0) return undefined;
+  let file = value;
+  if (file.startsWith("file:")) {
+    try {
+      file = fileURLToPath(file);
+    } catch {
+      return undefined;
+    }
+  }
+  const normalized = path.normalize(path.resolve(file));
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+const candidateFiles = new Set(
+  JSON.parse(process.env.TESTFORGE_NODE_CANDIDATE_FILES ?? "[]")
+    .map(normalizeFile)
+    .filter((file) => file !== undefined),
+);
+
+export default async function* assertledgerDiscoveryReporter(source) {
+  const discovered = new Set();
+  for await (const event of source) {
+    const data = event && typeof event === "object" ? event.data : undefined;
+    const file = normalizeFile(data?.file);
+    const fileWrapper = file !== undefined && normalizeFile(data?.name) === file;
+    if (
+      event?.type === "test:dequeue" &&
+      data?.type === "test" &&
+      !fileWrapper &&
+      file !== undefined &&
+      candidateFiles.has(file)
+    ) {
+      discovered.add(file);
+    }
+  }
+  yield JSON.stringify({
+    expectedCandidateFileCount: candidateFiles.size,
+    discoveredCandidateFileCount: discovered.size,
+  }) + "\n";
+}
+"#;
+
+        let check_all_candidate_files = has_candidate && cand_rel_paths.len() > 1;
         let mut test_files: Vec<String> = base_test_files.to_vec();
         for p in &cand_rel_paths {
             if !test_files.contains(p) {
@@ -1842,9 +1892,11 @@ async fn execute_single_observation(
             }
         }
 
-        let (proc_res, report_value): (ProcessResult, Option<Value>) = if let Some(backend) =
-            container_backend
-        {
+        let (proc_res, report_value, discovery_value): (
+            ProcessResult,
+            Option<Value>,
+            Option<Value>,
+        ) = if let Some(backend) = container_backend {
             let mut env = IndexMap::new();
             let container_cands: Vec<String> = cand_rel_paths
                 .iter()
@@ -1858,27 +1910,47 @@ async fn execute_single_observation(
                 "--test".to_string(),
                 format!("--test-reporter=file://{CONTAINER_REPORTER_FILE}"),
                 format!("--test-reporter-destination={CONTAINER_RESULT_FILE}"),
-                "--".to_string(),
             ];
+            let mut assets = Vec::<ContainerAsset>::new();
+            let mut result_files = Vec::<String>::new();
+            if check_all_candidate_files {
+                args.push(format!(
+                        "--test-reporter=file://{CONTAINER_ASSET_DIRECTORY}/{NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET}"
+                    ));
+                args.push(format!(
+                        "--test-reporter-destination={CONTAINER_OUT_DIR}/{NODE_CANDIDATE_DISCOVERY_REPORT_NAME}"
+                    ));
+                assets.push(ContainerAsset {
+                    name: NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET.to_string(),
+                    content: NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE.to_string(),
+                });
+                result_files.push(NODE_CANDIDATE_DISCOVERY_REPORT_NAME.to_string());
+            }
+            args.push("--".to_string());
             args.extend(test_files);
             let exec = ContainerExecution {
                 workspace: workspace.to_string_lossy().into_owned(),
                 reporter_source: Some(NODE_TEST_REPORTER_SOURCE.to_string()),
-                assets: Vec::<ContainerAsset>::new(),
+                assets,
                 executable: adapter_exec.to_string(),
                 args,
                 environment: env,
                 timeout_ms,
                 maximum_output_bytes: max_output_bytes,
                 result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
-                result_files: Vec::new(),
+                result_files,
             };
-            let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+            let mut res =
+                run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
             let parsed = res
                 .result
                 .as_deref()
                 .and_then(|b| serde_json::from_slice::<Value>(b).ok());
-            (res.process, parsed)
+            let discovery = res
+                .results
+                .remove(NODE_CANDIDATE_DISCOVERY_REPORT_NAME)
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            (res.process, parsed, discovery)
         } else {
             let reporter_path = run_dir.join("reporter.mjs");
             let report_path = run_dir.join("report.json");
@@ -1899,8 +1971,25 @@ async fn execute_single_observation(
                 "--test".to_string(),
                 format!("--test-reporter={reporter_url}"),
                 format!("--test-reporter-destination={}", report_path.display()),
-                "--".to_string(),
             ];
+            let discovery_report_path = if check_all_candidate_files {
+                let disc_reporter = run_dir.join("discovery-reporter.mjs");
+                let disc_report = run_dir.join("discovery-report.json");
+                std::fs::write(&disc_reporter, NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE)
+                    .map_err(|e| e.to_string())?;
+                let disc_url = Url::from_file_path(&disc_reporter)
+                    .map_err(|_| "INVALID_REPORTER_URL".to_string())?
+                    .to_string();
+                args.push(format!("--test-reporter={disc_url}"));
+                args.push(format!(
+                    "--test-reporter-destination={}",
+                    disc_report.display()
+                ));
+                Some(disc_report)
+            } else {
+                None
+            };
+            args.push("--".to_string());
             args.extend(test_files);
             let proc_res = run_process(ProcessInput {
                 executable: adapter_exec.to_string(),
@@ -1915,7 +2004,13 @@ async fn execute_single_observation(
                 .ok()
                 .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            (proc_res, parsed)
+            let discovery = discovery_report_path.and_then(|p| {
+                std::fs::read(&p)
+                    .ok()
+                    .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            });
+            (proc_res, parsed, discovery)
         };
 
         if proc_res.outcome == ProcessOutcome::Timeout {
@@ -1964,13 +2059,30 @@ async fn execute_single_observation(
         }
 
         let doc = parse_reporter_document(report_value.as_ref());
+        let missing_selected_candidate_file = check_all_candidate_files
+            && !discovery_value.as_ref().is_some_and(|v| {
+                let expected = v
+                    .get("expectedCandidateFileCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let discovered = v
+                    .get("discoveredCandidateFileCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                expected == cand_rel_paths.len() as u64 && discovered == expected
+            });
+        let effective_candidate_tests_discovered = if missing_selected_candidate_file {
+            0
+        } else {
+            doc.as_ref().map_or(0, |d| d.candidate_tests_discovered)
+        };
         let facts = match &doc {
             Some(d) => RuntimeFacts {
                 facts_version: RUNTIME_FACTS_VERSION.to_string(),
                 report_valid: true,
                 has_candidate,
                 process_exited_zero: proc_res.exit_code == Some(0),
-                candidate_tests_discovered: d.candidate_tests_discovered as f64,
+                candidate_tests_discovered: effective_candidate_tests_discovered as f64,
                 non_candidate_failure_count: d.non_candidate_failure_count as f64,
                 candidate_collection_failure_count: 0.0,
                 candidate_compile_failure_count: d.candidate_syntax_failure_count as f64,
@@ -2030,9 +2142,7 @@ async fn execute_single_observation(
                 attempt,
                 outcome: normalized.outcome.as_str().to_string(),
                 tests_discovered: doc.as_ref().map_or(0, |d| d.tests_discovered),
-                candidate_tests_discovered: doc
-                    .as_ref()
-                    .map_or(0, |d| d.candidate_tests_discovered),
+                candidate_tests_discovered: effective_candidate_tests_discovered,
                 attributed: normalized.attributed,
                 duration_ms: proc_res.duration_ms,
                 exit_code: non_negative_exit_code(proc_res.exit_code),

@@ -13,6 +13,8 @@ pub(super) struct ParsedCheckArgs {
     pub(super) neutral: String,
     pub(super) neutral_reason: String,
     pub(super) test: String,
+    pub(super) extra_tests: Vec<String>,
+    pub(super) adapter: &'static str,
     pub(super) test_auto_selected: bool,
     pub(super) base_tests: Vec<String>,
     pub(super) auto_base_tests_total: Option<usize>,
@@ -65,6 +67,9 @@ pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &
         if specs.iter().any(|spec| spec == "bun:test") {
             return "bun-test";
         }
+        if specs.iter().any(|spec| spec == "node:test") {
+            return "node-test";
+        }
     }
     if let Ok(raw) = fs::read_to_string(repository.join(INIT_CONFIG_FILE))
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
@@ -103,7 +108,7 @@ pub(super) fn emit_check_error(
         ),
         other if other.starts_with("GIT_REGRESSION_TEST_AMBIGUOUS") => (
             "Multiple regression test files changed between --before and --after; AssertLedger refuses to guess silently.",
-            "Re-run with '--test <path>' naming one of the listed candidate test files.",
+            "Re-run with one or more '--test <path>' flags naming the listed candidate test files.",
         ),
         "GIT_REGRESSION_OUTPUT_EXISTS" => (
             "Output directory already exists.",
@@ -197,10 +202,17 @@ pub(super) fn emit_check_error(
 
 pub(super) fn detect_configured_base_tests(
     repository: &Path,
-    regression_test: &str,
+    regression_tests: &[String],
     git_refs: Option<&[&str]>,
+    selected_adapter: Option<&str>,
 ) -> (Vec<String>, usize) {
-    let normalized_target = regression_test.replace('\\', "/");
+    let normalized_target = regression_tests[0].clone();
+    let selected_keys: HashSet<String> = regression_tests
+        .iter()
+        .filter_map(|p| portable_path_key(p).ok())
+        .collect();
+    let is_selected =
+        |path: &str| portable_path_key(path).is_ok_and(|key| selected_keys.contains(&key));
     let target_ext = normalized_target
         .rsplit_once('.')
         .map(|(_, ext)| ext)
@@ -228,7 +240,7 @@ pub(super) fn detect_configured_base_tests(
                 .map(|entry| entry.trim().replace('\\', "/"))
                 .filter(|entry| {
                     !entry.is_empty()
-                        && entry != &normalized_target
+                        && !is_selected(entry)
                         && is_supported_check_test_extension(entry)
                 })
                 .collect();
@@ -307,7 +319,7 @@ pub(super) fn detect_configured_base_tests(
                             continue;
                         };
                         let rel = rel_path.to_string_lossy().replace('\\', "/");
-                        if rel == normalized_target {
+                        if is_selected(&rel) {
                             continue;
                         }
                         if let Ok(src) = read_bounded_utf8(&path, 262_144)
@@ -342,12 +354,13 @@ pub(super) fn detect_configured_base_tests(
     // the candidate inspection budget.
     let common_git_files =
         git_refs.and_then(|refs| list_common_unchanged_git_files(repository, refs));
-    let target_adapter = detect_check_adapter_kind(repository, &normalized_target);
+    let target_adapter = selected_adapter
+        .unwrap_or_else(|| detect_check_adapter_kind(repository, &normalized_target));
     let mut candidate_rel_paths: Vec<String> = Vec::new();
     let mut rust_src_fallback_paths: Vec<String> = Vec::new();
     if let Some(ref allowed) = common_git_files {
         for rel in allowed {
-            if rel != &normalized_target {
+            if !is_selected(rel) {
                 if is_auto_discoverable_regression_test_path(rel) {
                     candidate_rel_paths.push(rel.clone());
                 } else if target_adapter == "cargo-test"
@@ -396,7 +409,7 @@ pub(super) fn detect_configured_base_tests(
                     && let Ok(rel_path) = path.strip_prefix(repository)
                 {
                     let rel = rel_path.to_string_lossy().replace('\\', "/");
-                    if rel != normalized_target && is_auto_discoverable_regression_test_path(&rel) {
+                    if !is_selected(&rel) && is_auto_discoverable_regression_test_path(&rel) {
                         candidate_rel_paths.push(rel);
                     }
                 }
@@ -610,8 +623,9 @@ pub(super) fn parse_check_arguments(
     let after = at_most_one("--after")?;
     let neutral = exactly_one("--neutral")?;
     let neutral_reason = exactly_one("--neutral-reason")?;
-    let (test, test_auto_selected) = match at_most_one("--test")? {
-        Some(explicit) => (explicit, false),
+    let mut explicit_tests = values.get("--test").cloned().unwrap_or_default();
+    let (test, test_auto_selected) = match explicit_tests.first() {
+        Some(explicit) => (explicit.clone(), false),
         None => {
             let effective_after = after.as_deref().unwrap_or("HEAD");
             match discover_changed_regression_tests(&resolved_repo, &before, effective_after) {
@@ -626,16 +640,37 @@ pub(super) fn parse_check_arguments(
             }
         }
     };
-    if !is_supported_check_test_extension(&test) {
-        return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
-    }
+    let extra_tests = if explicit_tests.is_empty() {
+        Vec::new()
+    } else {
+        explicit_tests.drain(1..).collect()
+    };
+    let tests =
+        engine_runtime_rs::git_regression::validate_git_regression_test_paths(&test, &extra_tests)?;
+    let test = tests[0].clone();
+    let extra_tests = tests[1..].to_vec();
+    let selected_adapter = if extra_tests.is_empty() {
+        None
+    } else {
+        Some(
+            block_on_future(
+                engine_runtime_rs::git_regression::detect_git_regression_adapters_at_revision(
+                    &resolved_repo,
+                    after.as_deref().unwrap_or("HEAD"),
+                    &tests,
+                    &[],
+                ),
+            )
+            .ok_or_else(|| "GIT_DIFF_DISCOVERY_FAILED".to_string())??,
+        )
+    };
     let (base_tests, auto_base_tests_total) = match values.get("--base-test") {
         Some(explicit) if !explicit.is_empty() => (explicit.clone(), None),
         _ => {
             let effective_after = after.as_deref().unwrap_or("HEAD");
             let refs = [before.as_str(), effective_after, neutral.as_str()];
             let (detected, total) =
-                detect_configured_base_tests(&resolved_repo, &test, Some(&refs));
+                detect_configured_base_tests(&resolved_repo, &tests, Some(&refs), selected_adapter);
             if detected.is_empty() {
                 return Err("MISSING_BASE_TEST".to_string());
             }
@@ -646,6 +681,30 @@ pub(super) fn parse_check_arguments(
             };
             (detected, note)
         }
+    };
+    let base_tests = engine_runtime_rs::git_regression::validate_git_regression_base_test_paths(
+        &tests,
+        &base_tests,
+    )?;
+    let adapter = if extra_tests.is_empty() && !resolved_repo.join(".git").exists() {
+        let adapter = detect_check_adapter_kind(&resolved_repo, &test);
+        if base_tests
+            .iter()
+            .any(|path| detect_check_adapter_kind(&resolved_repo, path) != adapter)
+        {
+            return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+        }
+        adapter
+    } else {
+        block_on_future(
+            engine_runtime_rs::git_regression::detect_git_regression_adapters_at_revision(
+                &resolved_repo,
+                after.as_deref().unwrap_or("HEAD"),
+                &tests,
+                &base_tests,
+            ),
+        )
+        .ok_or_else(|| "GIT_DIFF_DISCOVERY_FAILED".to_string())??
     };
     let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
     let overwrite = argv.iter().any(|a| a == "--overwrite");
@@ -674,6 +733,8 @@ pub(super) fn parse_check_arguments(
         neutral,
         neutral_reason,
         test,
+        extra_tests,
+        adapter,
         test_auto_selected,
         base_tests,
         auto_base_tests_total,
