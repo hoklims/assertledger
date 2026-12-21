@@ -4620,6 +4620,7 @@ pub async fn execute_cargo_test_observation(
     struct CandidateTargetGroup {
         exact_names: Vec<String>,
         sources: Vec<(String, String)>,
+        source_test_names: Vec<Vec<String>>,
     }
 
     // Pre-extract candidate target groups (with each target's own candidate source files) and
@@ -4662,6 +4663,9 @@ pub async fn execute_cargo_test_observation(
                 .or_else(|| resolve_inline_path_attr_module_prefix(&canonical_workspace, rel_path))
                 .or_else(|| target_and_file_module_prefix(rel_path))
             else {
+                if !extract_rust_test_names(content).is_empty() {
+                    return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
+                }
                 continue;
             };
             if manifest_resolved.is_none()
@@ -4683,14 +4687,17 @@ pub async fn execute_cargo_test_observation(
             group
                 .sources
                 .push((rel_path.to_string(), content.to_string()));
+            let mut source_test_names = Vec::new();
             for qname in qualified {
                 // Only exclude a candidate test if BOTH its Cargo target AND qualified name
                 // already belong to the baseline (never drop `tests/regression.rs::smoke` just
                 // because `tests/base.rs::smoke` is in `baseTests`!).
                 if !baseline_target_tests.contains(&(target_kind.clone(), qname.clone())) {
-                    if !group.exact_names.contains(&qname) {
-                        group.exact_names.push(qname.clone());
+                    if group.exact_names.contains(&qname) {
+                        return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
                     }
+                    group.exact_names.push(qname.clone());
+                    source_test_names.push(qname.clone());
                     // Skip candidate tests in Pass 1 whenever `--skip <qname>` cannot suppress any base filter.
                     if !cfg.base_tests.iter().any(|b| b.contains(&qname))
                         && !cand_skip_names.contains(&qname)
@@ -4698,6 +4705,12 @@ pub async fn execute_cargo_test_observation(
                         cand_skip_names.push(qname);
                     }
                 }
+            }
+            if !extract_rust_test_names(content).is_empty() {
+                if source_test_names.is_empty() {
+                    return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
+                }
+                group.source_test_names.push(source_test_names);
             }
         }
         cand_skip_names.sort();
@@ -4888,6 +4901,7 @@ pub async fn execute_cargo_test_observation(
             CandidateTargetGroup {
                 mut exact_names,
                 sources: target_sources,
+                source_test_names,
             },
         ) in target_groups
         {
@@ -5044,6 +5058,13 @@ pub async fn execute_cargo_test_observation(
                 });
             }
 
+            if source_test_names.iter().any(|names| {
+                !names.iter().any(|name| {
+                    cand_parsed.passed.contains(name) || cand_parsed.failed.contains(name)
+                })
+            }) {
+                return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
+            }
             let exact_set: HashSet<&str> = exact_names.iter().map(String::as_str).collect();
             for name in &cand_parsed.passed {
                 if exact_set.contains(name.as_str()) {

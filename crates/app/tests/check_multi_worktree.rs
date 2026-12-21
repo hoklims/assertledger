@@ -228,6 +228,94 @@ fn multiple_tests_validate_paths_duplicates_adapter_and_baseline_overlap() {
 }
 
 #[test]
+fn multiple_tests_reject_adapter_mismatch_with_base_tests() {
+    let repo = js_repo();
+    repo.write("tests/vitest.test.js", "import { test } from 'vitest';\n");
+    repo.write("tests/bun.test.js", "import { test } from 'bun:test';\n");
+    repo.commit();
+    for tests in [JS_TESTS.to_vec(), vec![JS_TESTS[0]]] {
+        for base in ["tests/vitest.test.js", "tests/bun.test.js"] {
+            for mode in ["--dry-run", "--allow-unsafe-execution"] {
+                let out = repo.check(&tests, &[mode, "--json", "--base-test", base]);
+                assert!(!out.status.success(), "accepted mixed adapters: {out:?}");
+                assert_eq!(
+                    output_json(&out)["reasonCode"],
+                    "GIT_REGRESSION_TEST_ADAPTER_MISMATCH",
+                    "{out:?}"
+                );
+                assert!(!repo.0.join(".assertledger/check-evidence").exists());
+            }
+        }
+    }
+    repo.write(
+        "assertledger.config.json",
+        r#"{"adapter":{"kind":"vitest"}}"#,
+    );
+    let out = repo.check(
+        &JS_TESTS[..1],
+        &["--dry-run", "--json", "--base-test", "tests/vitest.test.js"],
+    );
+    assert!(
+        !out.status.success(),
+        "configuration masked Node imports: {out:?}"
+    );
+    assert_eq!(
+        output_json(&out)["reasonCode"],
+        "GIT_REGRESSION_TEST_ADAPTER_MISMATCH"
+    );
+    repo.write(
+        "tests/vitest.test.js",
+        "const {test} = require('node:test'); test('local edit', () => {});\n",
+    );
+    let out = repo.check(
+        &JS_TESTS[..1],
+        &["--dry-run", "--json", "--base-test", "tests/vitest.test.js"],
+    );
+    assert!(
+        !out.status.success(),
+        "dirty baseline masked committed adapters: {out:?}"
+    );
+    assert_eq!(
+        output_json(&out)["reasonCode"],
+        "GIT_REGRESSION_TEST_ADAPTER_MISMATCH"
+    );
+    let runtime_repo = js_repo();
+    runtime_repo.write("tests/base.test.js", "import { test } from 'vitest';\n");
+    runtime_repo.write(
+        "calc.cjs",
+        "exports.first = () => 1; exports.second = () => 0;\n",
+    );
+    runtime_repo.commit();
+    runtime_repo.write(
+        "calc.cjs",
+        "exports.first = () => 1; exports.second = () => 2;\n",
+    );
+    runtime_repo.commit();
+    let options = engine_rs::git_regression::GitRegressionOptions {
+        repository: runtime_repo.0.to_string_lossy().into_owned(),
+        before: "HEAD~1".to_string(),
+        after: Some("HEAD".to_string()),
+        neutral: "HEAD".to_string(),
+        neutral_reason: "fixed control".to_string(),
+        test: JS_TESTS[0].to_string(),
+        base_tests: vec!["tests/base.test.js".to_string()],
+        out: ".assertledger/runtime-evidence".to_string(),
+        allow_unsafe_execution: true,
+        container: None,
+    };
+    let result = tokio::runtime::Runtime::new().unwrap().block_on(
+        engine_runtime_rs::git_regression::qualify_git_regression(&options),
+    );
+    assert_eq!(result.unwrap_err(), "GIT_REGRESSION_TEST_ADAPTER_MISMATCH");
+    assert!(
+        !runtime_repo
+            .0
+            .join(".assertledger/runtime-evidence")
+            .exists()
+    );
+}
+
+#[test]
 fn multiple_changed_tests_remain_ambiguous_without_explicit_selection() {
     let repo = js_repo();
     let out = repo.check(&[], &["--dry-run", "--json"]);
@@ -387,6 +475,80 @@ fn multiple_tests_execute_both_rust_integration_files_in_three_worlds() {
 fn multiple_tests_execute_both_rust_inline_modules_in_three_worlds() {
     let (repo, tests, roots) = rust_repo(true);
     assert_campaign(&repo, &tests, &roots);
+}
+
+#[test]
+fn multiple_tests_reject_unexecuted_rust_files_instead_of_masking_them() {
+    for (path, source) in [
+        (
+            "tests/common.rs",
+            "#[test] fn unassigned() { assert!(false); }\n",
+        ),
+        ("tests/common.rs", "pub fn helper() {}\n"),
+        ("src/helper.rs", "pub fn helper() {}\n"),
+        (
+            "tests/first.rs",
+            "#[cfg(any())]\n#[test] fn disabled() { assert!(false); }\n",
+        ),
+        (
+            "tests/first.rs",
+            "#[test]\n#[ignore]\nfn ignored() { assert!(false); }\n",
+        ),
+    ] {
+        let (repo, _, _) = rust_repo(false);
+        repo.write(path, source);
+        repo.commit();
+        let out = repo.check(
+            &["tests/second.rs", path],
+            &[
+                "--before",
+                "HEAD~2",
+                "--base-test",
+                "tests/base.rs",
+                "--allow-unsafe-execution",
+                "--json",
+                "--timeout-ms",
+                "120000",
+            ],
+        );
+        assert!(!out.status.success(), "masked {path}: {out:?}");
+        assert_eq!(
+            output_json(&out)["reasonCode"],
+            "CARGO_CANDIDATE_TESTS_NOT_DISCOVERED",
+            "{path}: {out:?}"
+        );
+        assert!(
+            !repo
+                .0
+                .join(".assertledger/check-evidence/manifest.json")
+                .exists()
+        );
+    }
+}
+
+#[test]
+fn multiple_tests_execute_inline_lib_and_main_without_path_collision() {
+    let repo = Repo::new();
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"multi_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write("src/lib.rs", "pub fn value() -> i32 { 0 }\n");
+    repo.write("src/main.rs", "fn value() -> i32 { 0 }\nfn main() {}\n");
+    repo.write("tests/base.rs", "#[test] fn baseline() {}\n");
+    repo.commit();
+    for (path, main) in [("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n")] {
+        repo.write(path, &format!("pub fn value() -> i32 {{ 2 }}\n{main}#[cfg(test)] mod tests {{ #[test] fn regression() {{ assert_eq!(super::value(), 2); }} }}\n"));
+    }
+    repo.commit();
+    assert_campaign(
+        &repo,
+        &["src/lib.rs", "src/main.rs"],
+        &[
+            "src/__assertledger_inline_cand.rs",
+            "src/__assertledger_inline_cand__file_1.rs",
+        ],
+    );
 }
 
 #[test]

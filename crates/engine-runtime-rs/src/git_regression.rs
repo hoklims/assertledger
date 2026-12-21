@@ -1168,7 +1168,7 @@ pub async fn detect_git_regression_adapters_at_revision(
         .and_then(|a| a.get("kind"))
         .and_then(Value::as_str);
     let mut adapter = None;
-    for path in tests {
+    for path in tests.iter().chain(base_tests) {
         let entry = reference
             .entries
             .get(path)
@@ -1184,28 +1184,7 @@ pub async fn detect_git_regression_adapters_at_revision(
         }
         adapter = Some(kind);
     }
-    if tests.first().is_some_and(|p| p.ends_with(".rs")) {
-        return Ok("cargo-test");
-    }
-    let kinds: Vec<&str> = reference
-        .entries
-        .values()
-        .filter_map(|entry| {
-            let source = std::str::from_utf8(entry.bytes.as_deref()?).ok()?;
-            Some(git_regression_test_adapter_kind(
-                &entry.path,
-                Some(source),
-                None,
-            ))
-        })
-        .collect();
-    if configured_kind == Some("vitest") || kinds.contains(&"vitest") {
-        Ok("vitest")
-    } else if configured_kind == Some("bun-test") || kinds.contains(&"bun-test") {
-        Ok("bun-test")
-    } else {
-        Ok("node-test")
-    }
+    Ok(adapter.unwrap_or("node-test"))
 }
 
 fn read_configured_git_regression_adapter(repository: &Path) -> Option<Value> {
@@ -2447,7 +2426,7 @@ async fn qualify(
     }
     let mut inline_rust_plans = IndexMap::new();
     let mut generated_keys = HashSet::new();
-    for (test, candidate_content) in &candidate_contents {
+    for (file_index, (test, candidate_content)) in candidate_contents.iter().enumerate() {
         if is_cargo_test && is_rust_src_file(test) && target.entries.contains_key(test) {
             let extracted = split_inline_rust_cfg_test_mod(candidate_content)
                 .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
@@ -2500,8 +2479,17 @@ async fn qualify(
             let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
             let mut total_cand_bytes = 0usize;
             for (idx, module) in modules_to_stage.into_iter().enumerate() {
-                let (cand_raw, path_attr) = inline_rust_candidate_spec(test, idx, total_mods)
-                    .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+                let (mut cand_raw, mut path_attr) =
+                    inline_rust_candidate_spec(test, idx, total_mods)
+                        .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+                if generated_keys.contains(&portable_path_key(&cand_raw)?) {
+                    cand_raw =
+                        format!("{}__file_{file_index}.rs", cand_raw.trim_end_matches(".rs"));
+                    path_attr = format!(
+                        "{}__file_{file_index}.rs",
+                        path_attr.trim_end_matches(".rs")
+                    );
+                }
                 let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
                 let cand_key = portable_path_key(&candidate_path)?;
                 if !generated_keys.insert(cand_key.clone()) {
@@ -2569,22 +2557,23 @@ async fn qualify(
     }) {
         return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
     }
-    let imports_specifier = |source: &str, file: &str, target_spec: &str| {
-        engine_rs::test_closure::init_javascript_module_specifiers(source, file)
-            .ok()
-            .is_some_and(|specs| specs.iter().any(|spec| spec == target_spec))
-    };
-    let is_vitest = !is_cargo_test
-        && (imports_specifier(candidate_content, &test, "vitest")
-            || base_tests.iter().any(|bt| {
-                reference
-                    .entries
-                    .get(bt)
-                    .and_then(|e| e.bytes.as_deref())
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .is_some_and(|s| imports_specifier(s, bt, "vitest"))
-            })
-            || configured_adapter.as_deref() == Some("vitest"));
+    for path in &base_tests {
+        let entry = reference
+            .entries
+            .get(path)
+            .ok_or_else(|| "GIT_BASE_TESTS_NOT_DISCOVERED".to_string())?;
+        let content = require_utf8_entry(
+            entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        if git_regression_test_adapter_kind(path, Some(&content), configured_adapter.as_deref())
+            != adapter
+        {
+            return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+        }
+    }
+    let is_vitest = adapter == "vitest";
     if !is_cargo_test {
         // Vitest apps routinely declare runtime `dependencies` (e.g. React, Zod); enforce
         // package-identity consistency across revisions for all JS/TS adapters, and apply the
@@ -2603,6 +2592,9 @@ async fn qualify(
                 effective_candidate_files.push(json!({ "path": candidate_path, "content": body }));
             }
         } else {
+            if is_cargo_test && crate::cargo_verify::extract_rust_test_names(content).is_empty() {
+                return Err("CARGO_CANDIDATE_TESTS_NOT_DISCOVERED".to_string());
+            }
             total_candidate_bytes = total_candidate_bytes.saturating_add(content.len());
             effective_candidate_roots.push(path.clone());
             effective_candidate_files.push(json!({ "path": path, "content": content }));
@@ -2751,18 +2743,7 @@ async fn qualify(
                     .collect::<Vec<_>>()
             })
             .filter(|v| !v.is_empty());
-        let is_bun_test = !is_cargo_test
-            && !is_vitest
-            && (imports_specifier(candidate_content, &test, "bun:test")
-                || base_tests.iter().any(|bt| {
-                    reference
-                        .entries
-                        .get(bt)
-                        .and_then(|e| e.bytes.as_deref())
-                        .and_then(|b| std::str::from_utf8(b).ok())
-                        .is_some_and(|s| imports_specifier(s, bt, "bun:test"))
-                })
-                || configured_adapter.as_deref() == Some("bun-test"));
+        let is_bun_test = adapter == "bun-test";
         if !is_vitest && !is_bun_test && tests.iter().any(|p| p.ends_with(".jsx") || p.ends_with(".tsx")) {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }

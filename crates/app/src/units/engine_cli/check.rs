@@ -67,6 +67,9 @@ pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &
         if specs.iter().any(|spec| spec == "bun:test") {
             return "bun-test";
         }
+        if specs.iter().any(|spec| spec == "node:test") {
+            return "node-test";
+        }
     }
     if let Ok(raw) = fs::read_to_string(repository.join(INIT_CONFIG_FILE))
         && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
@@ -688,8 +691,15 @@ pub(super) fn parse_check_arguments(
         &tests,
         &base_tests,
     )?;
-    let adapter = if extra_tests.is_empty() {
-        detect_check_adapter_kind(&resolved_repo, &test)
+    let adapter = if extra_tests.is_empty() && !resolved_repo.join(".git").exists() {
+        let adapter = detect_check_adapter_kind(&resolved_repo, &test);
+        if base_tests
+            .iter()
+            .any(|path| detect_check_adapter_kind(&resolved_repo, path) != adapter)
+        {
+            return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+        }
+        adapter
     } else {
         block_on_future(
             engine_runtime_rs::git_regression::detect_git_regression_adapters_at_revision(
