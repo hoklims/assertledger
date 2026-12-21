@@ -797,3 +797,141 @@ fn plug_detects_git_worktree_head_oid_and_antigravity_agent_dir() {
     assert!(ext_details.full_gate_active);
     assert!(ext_details.effective_gate_active);
 }
+
+#[test]
+fn plug_and_unplug_handle_windows_git_text_file_symlinks_cleanly() {
+    use engine_rs::plug::{CLAUDE_SKILL_REL_PATH, CURSOR_SKILL_REL_PATH};
+
+    let repo = TempRepo::new("win-git-text-symlinks");
+    fs::create_dir_all(repo.path().join(".agents/skills")).unwrap();
+    fs::create_dir_all(repo.path().join(".claude")).unwrap();
+    fs::create_dir_all(repo.path().join(".cursor")).unwrap();
+
+    // Simulate Windows `core.symlinks = false` Git checkout where `.claude/skills` and
+    // `.cursor/skills` are regular plain-text files pointing to `../.agents/skills`.
+    let claude_link_bytes = "../.agents/skills";
+    let cursor_link_bytes = "..\\.agents\\skills\n";
+    fs::write(repo.path().join(".claude/skills"), claude_link_bytes).unwrap();
+    fs::write(repo.path().join(".cursor/skills"), cursor_link_bytes).unwrap();
+
+    // 1. Dry-run reports SKIP_EXISTING with clear link detail and zero conflicts.
+    let preview = plug_repository(repo.path(), HarnessSelection::Auto, false).expect("dry-run");
+    assert_eq!(preview.status, "DRY_RUN");
+    assert!(
+        preview.conflicts.is_empty(),
+        "conflicts={:?}",
+        preview.conflicts
+    );
+    for (skill_path, link_rel) in [
+        (CLAUDE_SKILL_REL_PATH, ".claude/skills"),
+        (CURSOR_SKILL_REL_PATH, ".cursor/skills"),
+    ] {
+        let item = preview
+            .actions
+            .iter()
+            .find(|a| a.path == skill_path)
+            .unwrap_or_else(|| panic!("missing action for {skill_path}: {:?}", preview.actions));
+        assert_eq!(item.action, "SKIP_EXISTING", "item={item:?}");
+        let detail = item.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains(link_rel) && detail.contains(SKILL_REL_PATH),
+            "expected clear link detail for {skill_path}, got: {detail}"
+        );
+    }
+    assert!(!repo.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+
+    // 2. Write succeeds cleanly, writes lockfile, and leaves text-symlink files byte-identical.
+    let written = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("plug write");
+    assert_eq!(written.status, "WRITTEN");
+    assert!(written.conflicts.is_empty());
+    assert!(repo.path().join(SKILL_REL_PATH).is_file());
+    assert!(repo.path().join(".mcp.json").is_file());
+    assert!(repo.path().join(".cursor/mcp.json").is_file());
+    assert!(repo.path().join(".claude/settings.json").is_file());
+    assert!(repo.path().join(".cursor/hooks.json").is_file());
+    assert!(repo.path().join(PLUG_LOCK_REL_PATH).is_file());
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".claude/skills")).unwrap(),
+        claude_link_bytes,
+        ".claude/skills text-symlink must remain untouched"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".cursor/skills")).unwrap(),
+        cursor_link_bytes,
+        ".cursor/skills text-symlink must remain untouched"
+    );
+
+    // 3. Second write is idempotent (UNCHANGED).
+    let again = plug_repository(repo.path(), HarnessSelection::Auto, true).expect("plug again");
+    assert_eq!(again.status, "UNCHANGED");
+    assert!(again.conflicts.is_empty());
+
+    // 4. Unplug restores cleanly while keeping text-symlink files intact.
+    let unplugged =
+        unplug_repository(repo.path(), HarnessSelection::Auto, true).expect("unplug write");
+    assert_eq!(unplugged.status, "REMOVED");
+    assert!(unplugged.conflicts.is_empty());
+    assert!(!repo.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo.path().join(".mcp.json").exists());
+    assert!(!repo.path().join(".cursor/mcp.json").exists());
+    assert!(!repo.path().join(".claude/settings.json").exists());
+    assert!(!repo.path().join(".cursor/hooks.json").exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".claude/skills")).unwrap(),
+        claude_link_bytes
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".cursor/skills")).unwrap(),
+        cursor_link_bytes
+    );
+}
+
+#[test]
+fn plug_preflight_conflicts_atomically_when_parent_component_is_blocking_regular_file() {
+    use engine_rs::plug::CURSOR_SKILL_REL_PATH;
+
+    // Case A: `.cursor/skills` is an ordinary regular file (NOT a symlink to `.agents/skills`).
+    let repo = TempRepo::new("blocking-cursor-skills-file");
+    fs::create_dir_all(repo.path().join(".cursor")).unwrap();
+    fs::create_dir_all(repo.path().join(".claude")).unwrap();
+    let blocking_content = "custom non-symlink notes\n";
+    fs::write(repo.path().join(".cursor/skills"), blocking_content).unwrap();
+    let initial_mcp = "{\n  \"mcpServers\": {\n    \"acme\": { \"command\": \"acme-mcp\", \"args\": [] }\n  }\n}\n";
+    fs::write(repo.path().join(".mcp.json"), initial_mcp).unwrap();
+
+    let res =
+        plug_repository(repo.path(), HarnessSelection::Auto, true).expect("preflight conflict");
+    assert_eq!(res.status, "CONFLICT");
+    assert!(
+        res.conflicts.contains(&CURSOR_SKILL_REL_PATH.to_string()),
+        "conflicts={:?}",
+        res.conflicts
+    );
+    // Atomic pre-flight invariant: ZERO files created or modified.
+    assert!(!repo.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo.path().join(".cursor/mcp.json").exists());
+    assert!(!repo.path().join(".cursor/hooks.json").exists());
+    assert!(!repo.path().join(".claude/settings.json").exists());
+    assert!(!repo.path().join(PLUG_LOCK_REL_PATH).exists());
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".mcp.json")).unwrap(),
+        initial_mcp,
+        "pre-existing .mcp.json must stay untouched when pre-flight conflicts"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.path().join(".cursor/skills")).unwrap(),
+        blocking_content
+    );
+
+    // Case B: `.assertledger` itself is a regular file blocking the lockfile parent.
+    let repo_lock = TempRepo::new("blocking-lock-parent");
+    fs::write(repo_lock.path().join(".assertledger"), "not a directory\n").unwrap();
+    let lock_res =
+        plug_repository(repo_lock.path(), HarnessSelection::Auto, true).expect("lock conflict");
+    assert_eq!(lock_res.status, "CONFLICT");
+    assert!(lock_res.conflicts.contains(&PLUG_LOCK_REL_PATH.to_string()));
+    assert!(!repo_lock.path().join(SKILL_REL_PATH).exists());
+    assert!(!repo_lock.path().join(".mcp.json").exists());
+}

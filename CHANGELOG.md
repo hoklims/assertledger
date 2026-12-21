@@ -1,5 +1,42 @@
 # Changelog
 
+## [3.16.0] - 2026-12-12
+
+AssertLedger v3.16.0 delivers major Cargo verification speedups (up to 9× faster on multi-crate
+Rust workspaces), fixes real-world Rust assertion-macro shadow false positives, adds Oxc AST
+guarding for Vitest, scopes Cargo workspace builds & `.gitignore` handling, and introduces
+`bun-test` container isolation:
+
+- **Persistent Cargo dependency cache pool & fast independent workspace materialization (`verify.rs`, `cargo_verify.rs`)**:
+  - Adds a lockfile-keyed persistent Cargo target slot pool (`%LOCALAPPDATA%\AssertLedger\cargo-cache`
+    on Windows, `$XDG_CACHE_HOME/assertledger/cargo-cache` / `~/.cache/assertledger/cargo-cache`
+    on Unix; overridable via `ASSERTLEDGER_CARGO_CACHE_DIR` or disabled via `ASSERTLEDGER_CARGO_CACHE=0`),
+    guarded by OS-kernel-held exclusive file locks (`File::try_lock`) with automatic fail-closed
+    workspace-member purging (`cargo clean -p <ws_pkg>`, forwarding `--release`/`--profile`/`--target`/
+    `CARGO_BUILD_TARGET`) before every observation and automatic fallback whenever `Cargo.lock` is
+    missing, `.cargo/config*` or `--config` is present, or any overlay mutates Cargo manifests,
+    lockfiles, build scripts, or `.cargo/config*`.
+  - Materializes independent, writable run workspaces via in-memory snapshot buffers written in
+    parallel (`std::fs::write`), slashing Windows workspace prep overhead while never sharing
+    inodes with the frozen campaign snapshot.
+  - Precomputes `PreRunCargoWorkspaceFacts` (`cargo metadata` + `cargo tree`) once per campaign
+    when overlays do not mutate Cargo build inputs.
+- **Rust `cargo-test` shadow-scanner false positive fixes (`cargo_verify.rs`)**:
+  - Allows standard qualified stdlib/core type casts (`expr as std::sync::Arc<...>`,
+    `ptr as core::ffi::c_void`) while keeping `extern crate evil as std;`, `use evil as std;`,
+    and reserved assertion-macro aliases strictly blocked.
+  - Scopes workspace assertion-macro shadow scanning to the targeted package(s) and their local
+    workspace dependency closure when Cargo metadata resolves `-p <pkg>` (automatically falling
+    back to a full-workspace scan whenever a scoped file uses `#[path = ...]` or `include!(...)`).
+- **Previously merged on `main` since `v3.15.2`**:
+  - **Vitest Oxc AST + semantic guard** (#166): replaces lexical scanning with Oxc AST + semantic
+    analysis.
+  - **Scoped Cargo workspace builds & `.gitignore` support** (#169): scopes `assertledger check`
+    to owning workspace packages and respects `.gitignore`, `.git/info/exclude`, and
+    `.assertledgerignore` in `audit`/`analyze`/`init`.
+  - **`bun-test` container isolation & `doctor --container`** (#170): adds fail-closed container
+    isolation for `bun-test` plus operator env defaults.
+
 ## [3.15.2] - 2026-12-07
 
 AssertLedger v3.15.2 resolves the two remaining real-world false negatives reported on

@@ -1834,17 +1834,41 @@ pub async fn initialize_repository(
     let declared = options.excludes.clone().unwrap_or_default();
     let eff = effective_excludes(&declared)?;
     let inv = walk_repository_inventory(&root, &eff, true, true)?;
-    let pkg_mgr = detect_package_manager(&inv.files);
+    let mut pkg_mgr = detect_package_manager(&inv.files);
 
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
+    let mut root_package_doc: Option<serde_json::Map<String, Value>> = None;
     for file in &inv.files {
         if let Ok(bytes) = std::fs::read(root.join(file)) {
             let text = String::from_utf8_lossy(&bytes);
+            if file == "package.json"
+                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text)
+            {
+                if pkg_mgr.is_none()
+                    && let Some(pm_str) = obj.get("packageManager").and_then(Value::as_str)
+                {
+                    let id = pm_str.split('@').next().unwrap_or("");
+                    pkg_mgr = match id {
+                        "pnpm" => Some("pnpm"),
+                        "bun" => Some("bun"),
+                        "yarn" => Some("yarn"),
+                        "npm" => Some("npm"),
+                        "uv" => Some("uv"),
+                        "poetry" => Some("poetry"),
+                        _ => None,
+                    };
+                }
+                root_package_doc = Some(obj);
+            }
             detect_framework_evidence(file, &text, &mut frameworks);
         }
     }
 
-    let fw_list: Vec<String> = frameworks.into_iter().collect();
+    let has_bun_lock_or_config = inv
+        .files
+        .iter()
+        .any(|f| matches!(f.as_str(), "bun.lock" | "bun.lockb" | "bunfig.toml"));
+    let fw_list: Vec<String> = frameworks.iter().cloned().collect();
     let (framework, adapter_rec, mut reason_codes) = match fw_list.len() {
         0 => (
             None,
@@ -1860,11 +1884,27 @@ pub async fn initialize_repository(
                 vec!["TEST_FRAMEWORK_UNSUPPORTED".to_string()],
             ),
         },
-        _ => (
-            None,
-            "unavailable",
-            vec!["MULTIPLE_TEST_FRAMEWORKS_DETECTED".to_string()],
-        ),
+        _ => {
+            if crate::scan::resolve_authoritative_bun_framework(
+                &frameworks,
+                root_package_doc.as_ref(),
+                has_bun_lock_or_config,
+            )
+            .is_some()
+            {
+                (
+                    Some("bun:test"),
+                    "bun-test",
+                    vec![crate::scan::FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY.to_string()],
+                )
+            } else {
+                (
+                    None,
+                    "unavailable",
+                    vec!["MULTIPLE_TEST_FRAMEWORKS_DETECTED".to_string()],
+                )
+            }
+        }
     };
 
     let test_command = match framework {

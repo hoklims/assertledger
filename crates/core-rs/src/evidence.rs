@@ -1367,6 +1367,10 @@ fn assess_candidate(input: &EvidenceInput, candidate: &Candidate) -> CandidateAs
         },
     });
 
+    // Once Discovery passes, Reference, Neutral and TargetStrength are evaluated together.
+    // Even for invalid or inconclusive candidates, killedTargetIds and targetWeightKilled
+    // remain diagnostic evidence covered by decisionDigest. Only CandidateStatus::Eligible
+    // candidates are considered by select_candidates_typed.
     let execution_inconclusive = all_runs
         .iter()
         .any(|run| is_inconclusive_outcome(&run.outcome));

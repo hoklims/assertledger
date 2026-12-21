@@ -1127,8 +1127,16 @@ pub fn inspect_repository_universal(
             return false;
         }
 
-        // Check symlink_metadata first so Windows NTFS junctions / reparse points are NEVER
-        // descended into (preventing `os error 5` / Access Denied).
+        // Fast path: regular non-symlink files do not need an extra symlink_metadata syscall.
+        if let Some(ft) = entry.file_type()
+            && ft.is_file()
+            && !ft.is_symlink()
+        {
+            return true;
+        }
+
+        // Check symlink_metadata for directories/symlinks so Windows NTFS junctions / reparse points
+        // are NEVER descended into (preventing `os error 5` / Access Denied).
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse_dir(&meta) {
@@ -1174,6 +1182,17 @@ pub fn inspect_repository_universal(
                 let Some(rel) = to_portable_rel(&root, path) else {
                     continue;
                 };
+                if let Some(ft) = entry.file_type()
+                    && ft.is_file()
+                    && !ft.is_symlink()
+                {
+                    if files.len() >= options.max_files {
+                        truncated = true;
+                        break;
+                    }
+                    files.push(rel);
+                    continue;
+                }
                 match fs::symlink_metadata(path) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
@@ -1415,6 +1434,316 @@ pub fn inspect_repository_universal(
     })
 }
 
+/// Informational reason code emitted when multiple JS/TS frameworks are detected and
+/// root `package.json` Bun authority unambiguously resolves the primary framework to `bun:test`.
+pub const FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY: &str = "FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY";
+
+/// Result of resolving a primary test framework via authoritative root manifest evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthoritativeFrameworkResolution {
+    pub framework: &'static str,
+    pub secondary_frameworks: Vec<String>,
+}
+
+fn split_shell_command_segments(script: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_tokens: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = script.chars().peekable();
+
+    let flush_word = |tokens: &mut Vec<String>, word: &mut String, active: &mut bool| {
+        if *active {
+            tokens.push(std::mem::take(word));
+            *active = false;
+        }
+    };
+    let flush_segment = |segments: &mut Vec<Vec<String>>, tokens: &mut Vec<String>| {
+        if !tokens.is_empty() {
+            segments.push(std::mem::take(tokens));
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current_word.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\'
+                && let Some(&next) = chars.peek()
+                && matches!(next, '"' | '\\' | '$' | '`')
+            {
+                current_word.push(chars.next().unwrap_or(ch));
+            } else {
+                current_word.push(ch);
+            }
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current_word.push(next);
+                    in_word = true;
+                }
+            }
+            ';' | '\n' | '\r' => {
+                flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                flush_segment(&mut segments, &mut current_tokens);
+            }
+            '&' | '|' => {
+                flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                if chars.peek() == Some(&ch) {
+                    let _ = chars.next();
+                }
+                flush_segment(&mut segments, &mut current_tokens);
+            }
+            c if c.is_whitespace() => {
+                flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+            }
+            other => {
+                current_word.push(other);
+                in_word = true;
+            }
+        }
+    }
+    flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+    flush_segment(&mut segments, &mut current_tokens);
+    segments
+}
+
+fn is_shell_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn normalized_command_name(token: &str) -> String {
+    let lower = token.to_ascii_lowercase();
+    let base = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(base)
+        .to_string()
+}
+
+fn skip_wrapper_flags(tokens: &[String], mut idx: usize, value_flags: &[&str]) -> usize {
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--" {
+            return idx + 1;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            break;
+        }
+        if !tok.contains('=') && value_flags.contains(&tok) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+    idx
+}
+
+fn segment_invokes_competing_test_runner(tokens: &[String]) -> bool {
+    let mut idx = 0;
+    loop {
+        while idx < tokens.len() && is_shell_env_assignment(&tokens[idx]) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return false;
+        }
+
+        let cmd = normalized_command_name(&tokens[idx]);
+        match cmd.as_str() {
+            "env" | "cross-env" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, &["-u", "--unset", "-C", "--chdir"]);
+                continue;
+            }
+            "npx" | "bunx" | "pnpx" => {
+                idx = skip_wrapper_flags(tokens, idx + 1, &["-p", "--package", "-c", "--call"]);
+                continue;
+            }
+            "bun" => {
+                let next_idx = skip_wrapper_flags(
+                    tokens,
+                    idx + 1,
+                    &["--cwd", "--env-file", "-c", "--config", "-r", "--preload"],
+                );
+                let Some(sub) = tokens.get(next_idx) else {
+                    return false;
+                };
+                match normalized_command_name(sub).as_str() {
+                    "x" => {
+                        idx = skip_wrapper_flags(tokens, next_idx + 1, &["-p", "--package"]);
+                        continue;
+                    }
+                    "run" => {
+                        idx = skip_wrapper_flags(
+                            tokens,
+                            next_idx + 1,
+                            &["--cwd", "--filter", "--env-file", "-c", "--config"],
+                        );
+                        continue;
+                    }
+                    "vitest" | "jest" | "pytest" | "py.test" => return true,
+                    _ => return false,
+                }
+            }
+            "npm" | "pnpm" | "yarn" => {
+                let next_idx = skip_wrapper_flags(
+                    tokens,
+                    idx + 1,
+                    &["--cwd", "-C", "--dir", "--filter", "--prefix"],
+                );
+                let Some(sub) = tokens.get(next_idx) else {
+                    return false;
+                };
+                match normalized_command_name(sub).as_str() {
+                    "exec" | "dlx" | "run" => {
+                        idx = skip_wrapper_flags(
+                            tokens,
+                            next_idx + 1,
+                            &["--cwd", "-C", "--dir", "--filter", "--prefix"],
+                        );
+                        continue;
+                    }
+                    "vitest" | "jest" | "pytest" | "py.test" => return true,
+                    _ => return false,
+                }
+            }
+            "uv" | "poetry" => {
+                let next_idx = skip_wrapper_flags(tokens, idx + 1, &["--directory", "-C"]);
+                if tokens
+                    .get(next_idx)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("run"))
+                {
+                    idx = skip_wrapper_flags(tokens, next_idx + 1, &["--with", "--python", "-p"]);
+                    continue;
+                }
+                return false;
+            }
+            "vitest" | "jest" | "pytest" | "py.test" => return true,
+            "node" => {
+                return tokens[idx + 1..]
+                    .iter()
+                    .take_while(|t| t.as_str() != "--")
+                    .any(|t| {
+                        let low = t.to_ascii_lowercase();
+                        low == "--test" || low.starts_with("--test=")
+                    });
+            }
+            "python" | "python3" | "py" => {
+                let rest = &tokens[idx + 1..];
+                return rest.windows(2).any(|w| {
+                    w[0] == "-m"
+                        && matches!(w[1].to_ascii_lowercase().as_str(), "pytest" | "unittest")
+                });
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn script_invokes_competing_test_runner(script: &str) -> bool {
+    split_shell_command_segments(script)
+        .iter()
+        .any(|seg| segment_invokes_competing_test_runner(seg))
+}
+
+/// Resolves the primary JS/TS test framework to `bun:test` when multiple JS/TS frameworks
+/// are detected across a monorepo and the root `package.json` establishes unambiguous Bun
+/// runner authority:
+/// - All detected frameworks are JS/TS (`bun:test`, `node:test`, `vitest`, `jest`),
+///   and `bun:test` is among them.
+/// - Root `package.json` declares `"packageManager": "bun@..."` (or `"bun"`), OR declares
+///   `"engines": { "bun": "..." }` alongside root `bun.lock`, `bun.lockb`, or `bunfig.toml`.
+/// - Root `scripts.test` (if present) does NOT explicitly invoke a competing primary runner
+///   (`vitest`, `jest`, `node ... --test`, or `pytest`).
+///
+/// Returns `None` (preserving strict fail-closed `CONFLICT`) whenever any condition is unmet,
+/// such as mixed non-JS frameworks (`pytest` + `bun:test`), non-Bun package managers, or a
+/// conflicting root test script.
+pub fn resolve_authoritative_bun_framework(
+    detected_frameworks: &BTreeSet<String>,
+    root_package_json: Option<&serde_json::Map<String, serde_json::Value>>,
+    has_bun_lock_or_config: bool,
+) -> Option<AuthoritativeFrameworkResolution> {
+    if detected_frameworks.len() <= 1 || !detected_frameworks.contains("bun:test") {
+        return None;
+    }
+    if !detected_frameworks
+        .iter()
+        .all(|fw| matches!(fw.as_str(), "bun:test" | "node:test" | "vitest" | "jest"))
+    {
+        return None;
+    }
+    let doc = root_package_json?;
+
+    let pm_is_bun = doc
+        .get("packageManager")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == "bun" || trimmed.starts_with("bun@")
+        });
+    let engines_bun = doc
+        .get("engines")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|engines| engines.get("bun"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty());
+
+    if !(pm_is_bun || (engines_bun && has_bun_lock_or_config)) {
+        return None;
+    }
+
+    if let Some(script) = doc
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|scripts| scripts.get("test"))
+        .and_then(serde_json::Value::as_str)
+        && script_invokes_competing_test_runner(script)
+    {
+        return None;
+    }
+
+    let secondary_frameworks: Vec<String> = detected_frameworks
+        .iter()
+        .filter(|fw| fw.as_str() != "bun:test")
+        .cloned()
+        .collect();
+    Some(AuthoritativeFrameworkResolution {
+        framework: "bun:test",
+        secondary_frameworks,
+    })
+}
+
 /// Resilient inventory result for `doctor` / dry-run initialization.
 #[derive(Debug, Clone)]
 pub struct ResilientDoctorInventory {
@@ -1473,6 +1802,14 @@ pub fn walk_files_resilient(
             return false;
         }
 
+        // Fast path: regular non-symlink files do not need an extra symlink_metadata syscall.
+        if let Some(ft) = entry.file_type()
+            && ft.is_file()
+            && !ft.is_symlink()
+        {
+            return true;
+        }
+
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse_dir(&meta) {
@@ -1514,6 +1851,13 @@ pub fn walk_files_resilient(
                     return Err("PORTABLE_PATH_COLLISION".to_string());
                 }
                 spellings.insert(key, rel.clone());
+                if let Some(ft) = entry.file_type()
+                    && ft.is_file()
+                    && !ft.is_symlink()
+                {
+                    files.push(rel);
+                    continue;
+                }
                 match fs::symlink_metadata(path) {
                     Ok(meta) => {
                         if meta.file_type().is_symlink() {
@@ -1855,5 +2199,154 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authoritative_bun_framework_resolution_handles_monorepo_and_stays_fail_closed() {
+        let parse_obj = |raw: &str| {
+            serde_json::from_str::<serde_json::Value>(raw)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone()
+        };
+        let fw_set = |items: &[&str]| -> BTreeSet<String> {
+            items.iter().map(|s| (*s).to_string()).collect()
+        };
+
+        // 1. Root `packageManager: "bun@1.4.4"` + `scripts.test: "bun test"` resolves bun:test cleanly.
+        let pkg_bun_pm = parse_obj(
+            r#"{
+                "name": "acme-monorepo",
+                "packageManager": "bun@1.4.4",
+                "engines": { "bun": "1.4.4" },
+                "scripts": { "test": "bun test" }
+            }"#,
+        );
+        let resolved = resolve_authoritative_bun_framework(
+            &fw_set(&["bun:test", "node:test", "vitest"]),
+            Some(&pkg_bun_pm),
+            true,
+        )
+        .expect("should resolve bun:test via root packageManager");
+        assert_eq!(resolved.framework, "bun:test");
+        assert_eq!(
+            resolved.secondary_frameworks,
+            vec!["node:test".to_string(), "vitest".to_string()]
+        );
+
+        // 2. Root `engines.bun` + `bun.lock`/`bunfig.toml` resolves bun:test even without packageManager.
+        let pkg_engines_only = parse_obj(
+            r#"{
+                "name": "acme-monorepo",
+                "engines": { "bun": ">=1.2.0" }
+            }"#,
+        );
+        assert!(
+            resolve_authoritative_bun_framework(
+                &fw_set(&["bun:test", "vitest"]),
+                Some(&pkg_engines_only),
+                true,
+            )
+            .is_some()
+        );
+        // Without bun.lock/bunfig.toml, engines.bun alone is NOT sufficient (fail-closed).
+        assert!(
+            resolve_authoritative_bun_framework(
+                &fw_set(&["bun:test", "vitest"]),
+                Some(&pkg_engines_only),
+                false,
+            )
+            .is_none()
+        );
+
+        // 3. Conflicting root scripts.test (regardless of flag ordering, whitespace, env prefixes,
+        //    or shell chains) MUST stay fail-closed.
+        for conflicting_script in [
+            "vitest run",
+            "bunx vitest run",
+            "bun run --bun vitest",
+            "jest --ci",
+            "node --test",
+            "node --no-warnings --test",
+            "node   --test",
+            "NODE_ENV=test node --no-warnings --import tsx --test tests/",
+            "cross-env NODE_ENV=test node --no-warnings --test",
+            "bun test && node --no-warnings --test",
+            "bun test; vitest run",
+            "python -m pytest",
+        ] {
+            let pkg_conflict = parse_obj(&format!(
+                r#"{{
+                    "name": "acme-monorepo",
+                    "packageManager": "bun@1.4.4",
+                    "scripts": {{ "test": "{conflicting_script}" }}
+                }}"#
+            ));
+            assert!(
+                resolve_authoritative_bun_framework(
+                    &fw_set(&["bun:test", "node:test", "vitest"]),
+                    Some(&pkg_conflict),
+                    true,
+                )
+                .is_none(),
+                "expected fail-closed CONFLICT for competing root script: {conflicting_script}"
+            );
+        }
+
+        // Non-competing Bun scripts (including env prefixes, `bun run`, or test-name filters)
+        // MUST still resolve cleanly to `bun:test`.
+        for bun_script in [
+            "bun test",
+            "NODE_ENV=test bun test --bail",
+            "bun run test:unit",
+            "bun run --cwd packages/core test",
+            "bun test --test-name-pattern vitest",
+        ] {
+            let pkg_bun = parse_obj(&format!(
+                r#"{{
+                    "name": "acme-monorepo",
+                    "packageManager": "bun@1.4.4",
+                    "scripts": {{ "test": "{bun_script}" }}
+                }}"#
+            ));
+            assert!(
+                resolve_authoritative_bun_framework(
+                    &fw_set(&["bun:test", "node:test", "vitest"]),
+                    Some(&pkg_bun),
+                    true,
+                )
+                .is_some(),
+                "expected bun:test authority for Bun root script: {bun_script}"
+            );
+        }
+
+        // 4. Non-Bun package managers and mixed-language repos (pytest + bun:test) MUST stay fail-closed.
+        let pkg_pnpm = parse_obj(r#"{"name":"acme","packageManager":"pnpm@9.0.0"}"#);
+        assert!(
+            resolve_authoritative_bun_framework(
+                &fw_set(&["vitest", "jest"]),
+                Some(&pkg_pnpm),
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            resolve_authoritative_bun_framework(
+                &fw_set(&["bun:test", "pytest"]),
+                Some(&pkg_bun_pm),
+                true,
+            )
+            .is_none()
+        );
+        // 5. Bun packageManager without `bun:test` in detected frameworks stays fail-closed.
+        assert!(
+            resolve_authoritative_bun_framework(
+                &fw_set(&["vitest", "jest"]),
+                Some(&pkg_bun_pm),
+                true,
+            )
+            .is_none()
+        );
     }
 }
