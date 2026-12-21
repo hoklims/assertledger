@@ -278,18 +278,46 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Build assertledger binary
         run: cargo build --bin assertledger
-      - name: Pull pinned Node and Bun images
+      - name: Pull pinned Node, Bun, and Rust images and build offline Vitest image
         shell: bash
         run: |
           set -euo pipefail
           docker pull node:22-slim
           docker pull oven/bun:1-slim
+          docker pull rust:1-slim
           NODE_IMG="$(docker image inspect node:22-slim --format '{{index .RepoDigests 0}}')"
           BUN_IMG="$(docker image inspect oven/bun:1-slim --format '{{index .RepoDigests 0}}')"
+          RUST_IMG="$(docker image inspect rust:1-slim --format '{{index .RepoDigests 0}}')"
+          VITEST_CTX="${RUNNER_TEMP}/vitest-image"
+          rm -rf "${VITEST_CTX}"
+          mkdir -p "${VITEST_CTX}"
+          cat > "${VITEST_CTX}/Dockerfile" <<EOF
+          FROM ${NODE_IMG}
+          RUN npm install -g vitest@3.2.4
+          ENV NODE_PATH=/usr/local/lib/node_modules
+          EOF
+          docker build -q -t 127.0.0.1:5000/assertledger-vitest-ci:local "${VITEST_CTX}"
+          docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
+          docker run -d --name assertledger-ci-registry -p 127.0.0.1:5000:5000 registry:2
+          trap 'docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 20); do
+            if curl -sf http://127.0.0.1:5000/v2/ >/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker push -q 127.0.0.1:5000/assertledger-vitest-ci:local
+          docker pull -q 127.0.0.1:5000/assertledger-vitest-ci:local
+          VITEST_IMG="$(docker image inspect 127.0.0.1:5000/assertledger-vitest-ci:local --format '{{index .RepoDigests 0}}')"
+          docker rm -f assertledger-ci-registry >/dev/null 2>&1 || true
           echo "NODE_IMG=${NODE_IMG}" >> "${GITHUB_ENV}"
           echo "BUN_IMG=${BUN_IMG}" >> "${GITHUB_ENV}"
+          echo "RUST_IMG=${RUST_IMG}" >> "${GITHUB_ENV}"
+          echo "VITEST_IMG=${VITEST_IMG}" >> "${GITHUB_ENV}"
           echo "Resolved NODE_IMG=${NODE_IMG}"
           echo "Resolved BUN_IMG=${BUN_IMG}"
+          echo "Resolved RUST_IMG=${RUST_IMG}"
+          echo "Resolved VITEST_IMG=${VITEST_IMG}"
       - name: Live Docker container isolation suite (doctor, node:test, bun:test, hostile controls)
         shell: bash
         env:
@@ -421,7 +449,119 @@ jobs:
           ' "${RUNNER_TEMP}/bun-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/bun-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
-          # 4. Verify zero leaked containers labeled assertledger.execution
+          # 4. End-to-end `assertledger check` in container for vitest + replay
+          VITEST_REPO="${RUNNER_TEMP}/vitest-container-repo"
+          rm -rf "${VITEST_REPO}"
+          mkdir -p "${VITEST_REPO}/src" "${VITEST_REPO}/tests"
+          git -C "${VITEST_REPO}" init -q
+          git -C "${VITEST_REPO}" config user.name "CI"
+          git -C "${VITEST_REPO}" config user.email "ci@assertledger.local"
+          git -C "${VITEST_REPO}" config commit.gpgsign false
+          printf '{"name":"vitest-ci","type":"module"}\n' > "${VITEST_REPO}/package.json"
+          printf 'export function subtract(a, b) { return a + b; }\n' > "${VITEST_REPO}/src/calc.js"
+          cat > "${VITEST_REPO}/tests/base.test.js" <<'EOF'
+          import { test, expect } from "vitest";
+          test("base passes", () => { expect(2 + 2).toBe(4); });
+          EOF
+          git -C "${VITEST_REPO}" add -A
+          git -C "${VITEST_REPO}" commit -q -m "bug"
+          BEFORE_VITEST="$(git -C "${VITEST_REPO}" rev-parse HEAD)"
+
+          printf 'export function subtract(a, b) { return a - b; }\n' > "${VITEST_REPO}/src/calc.js"
+          cat > "${VITEST_REPO}/tests/regression.test.js" <<'EOF'
+          import { test, expect } from "vitest";
+          import fs from "node:fs";
+          import { subtract } from "../src/calc.js";
+
+          test("regression catches bug inside isolated vitest container", () => {
+            expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();
+            expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
+            expect(subtract(10, 3)).toBe(7);
+          });
+          EOF
+          git -C "${VITEST_REPO}" add -A
+          git -C "${VITEST_REPO}" commit -q -m "fix"
+          AFTER_VITEST="$(git -C "${VITEST_REPO}" rev-parse HEAD)"
+
+          "${BIN}" check "${VITEST_REPO}" \
+            --before "${BEFORE_VITEST}" \
+            --after "${AFTER_VITEST}" \
+            --neutral "${AFTER_VITEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/regression.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out \
+            --overwrite \
+            --container-image "${VITEST_IMG}" \
+            --json > "${RUNNER_TEMP}/vitest-manifest.json"
+          jq -e '
+            .schemaVersion == "6.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "vitest"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+          ' "${RUNNER_TEMP}/vitest-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/vitest-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 5. End-to-end `assertledger check` in container for cargo-test + replay
+          CARGO_REPO="${RUNNER_TEMP}/cargo-container-repo"
+          rm -rf "${CARGO_REPO}"
+          mkdir -p "${CARGO_REPO}/src" "${CARGO_REPO}/tests"
+          git -C "${CARGO_REPO}" init -q
+          git -C "${CARGO_REPO}" config user.name "CI"
+          git -C "${CARGO_REPO}" config user.email "ci@assertledger.local"
+          git -C "${CARGO_REPO}" config commit.gpgsign false
+          cat > "${CARGO_REPO}/Cargo.toml" <<'EOF'
+          [package]
+          name = "cargo_ci_demo"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+          printf 'pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a - b }\n' > "${CARGO_REPO}/src/lib.rs"
+          cat > "${CARGO_REPO}/tests/base.rs" <<'EOF'
+          #[test]
+          fn base_double() {
+              assert_eq!(cargo_ci_demo::double(4), 8);
+          }
+          EOF
+          git -C "${CARGO_REPO}" add -A
+          git -C "${CARGO_REPO}" commit -q -m "bug"
+          BEFORE_CARGO="$(git -C "${CARGO_REPO}" rev-parse HEAD)"
+
+          printf 'pub fn double(x: i32) -> i32 { x * 2 }\npub fn add(a: i32, b: i32) -> i32 { a + b }\n' > "${CARGO_REPO}/src/lib.rs"
+          cat > "${CARGO_REPO}/tests/regression.rs" <<'EOF'
+          #[test]
+          fn reg_add() {
+              assert!(std::env::var("ASSERTLEDGER_HOST_SECRET").is_err());
+              assert!(std::fs::write("/assertledger-ro-probe", "nope").is_err());
+              assert_eq!(cargo_ci_demo::add(2, 3), 5);
+          }
+          EOF
+          git -C "${CARGO_REPO}" add -A
+          git -C "${CARGO_REPO}" commit -q -m "fix"
+          AFTER_CARGO="$(git -C "${CARGO_REPO}" rev-parse HEAD)"
+
+          "${BIN}" check "${CARGO_REPO}" \
+            --before "${BEFORE_CARGO}" \
+            --after "${AFTER_CARGO}" \
+            --neutral "${AFTER_CARGO}" \
+            --neutral-reason "fixed head" \
+            --test tests/regression.rs \
+            --base-test tests/base.rs \
+            --out .assertledger/out \
+            --overwrite \
+            --container-image "${RUST_IMG}" \
+            --json > "${RUNNER_TEMP}/cargo-manifest.json"
+          jq -e '
+            .schemaVersion == "6.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "cargo-test"
+            and .isolation.kind == "container"
+            and .isolation.level == "CONTAINER"
+          ' "${RUNNER_TEMP}/cargo-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/cargo-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 6. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
-          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, replay, zero leaks)."
+          echo "Live Docker container isolation suite passed (doctor, node:test, bun:test, vitest, cargo-test, replay, zero leaks)."
