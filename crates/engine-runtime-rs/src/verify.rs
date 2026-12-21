@@ -4,14 +4,14 @@
 
 use crate::bun_verify::execute_bun_test_observation_with_backend;
 use crate::cargo_verify::{
-    CargoVerifyConfig, PreRunCargoWorkspaceFacts, execute_cargo_test_observation,
+    CargoVerifyConfig, PreRunCargoWorkspaceFacts, execute_cargo_test_observation_with_backend,
     extract_manifest_dir_from_extra_args, precompute_cargo_workspace_facts,
 };
 use crate::container::{
     ContainerBackend, ContainerExecution, prepare_container_backend, run_container_execution,
 };
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
-use crate::vitest_verify::execute_vitest_observation;
+use crate::vitest_verify::execute_vitest_observation_with_backend;
 use core_rs::evidence::{decide_evidence, seal_manifest_artifact};
 use engine_rs::adapters::bun_test_profile::bun_test_adapter_profile;
 use engine_rs::adapters::node_test_profile::node_test_adapter_profile;
@@ -2077,29 +2077,6 @@ async fn execute_single_observation(
     }
 
     if adapter_kind == "cargo-test" {
-        if container_backend.is_some() {
-            let empty_digest = sha256_bytes(&[]);
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "INFRA_ERROR".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: 0,
-                    exit_code: None,
-                    stdout_digest: empty_digest.clone(),
-                    stderr_digest: empty_digest,
-                },
-                Some(
-                    "cargo-test does not support container isolation directly; use trusted-local or windows-native isolation"
-                        .to_string(),
-                ),
-            ));
-        }
         let cfg = CargoVerifyConfig {
             executable: adapter_exec,
             base_tests: cargo_base_tests,
@@ -2109,7 +2086,7 @@ async fn execute_single_observation(
             shared_target_dir: cargo_shared_target_dir,
             precomputed_workspace_facts: cargo_precomputed_facts,
         };
-        let cargo_res = execute_cargo_test_observation(
+        let cargo_res = execute_cargo_test_observation_with_backend(
             &cfg,
             cand_files,
             has_candidate,
@@ -2118,6 +2095,7 @@ async fn execute_single_observation(
             env_map,
             timeout_ms,
             max_output_bytes,
+            container_backend,
         )
         .await?;
         return Ok((
@@ -2140,30 +2118,7 @@ async fn execute_single_observation(
     }
 
     if adapter_kind == "vitest" {
-        if container_backend.is_some() {
-            let empty_digest = sha256_bytes(&[]);
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "INFRA_ERROR".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: 0,
-                    exit_code: None,
-                    stdout_digest: empty_digest.clone(),
-                    stderr_digest: empty_digest,
-                },
-                Some(
-                    "vitest does not support container isolation directly; use trusted-local or windows-native isolation"
-                        .to_string(),
-                ),
-            ));
-        }
-        let vitest_res = execute_vitest_observation(
+        let vitest_res = execute_vitest_observation_with_backend(
             adapter_exec,
             base_test_files,
             vitest_config,
@@ -2175,6 +2130,7 @@ async fn execute_single_observation(
             env_map,
             timeout_ms,
             max_output_bytes,
+            container_backend,
         )
         .await?;
         return Ok((
