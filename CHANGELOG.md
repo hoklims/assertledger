@@ -1,5 +1,43 @@
 # Changelog
 
+## [3.17.0] - 2026-12-21
+
+AssertLedger v3.17.0 completes Docker container isolation across all four native test adapters,
+adds repeatable `--test` support in `assertledger check` with multi-worktree `pre-push` guidance,
+hardens Windows `plug` handling (Git text-file symlinks and CRLF line endings), resolves Bun
+monorepo framework detection in `doctor`/`init`, and upgrades the Oxc JS/TS AST guard to `0.163.0`:
+
+- **Repeatable `--test` in `assertledger check` & multi-worktree `pre-push` guidance (#180)**:
+  - `assertledger check` now accepts repeatable `--test <path>` flags to verify multiple candidate
+    test files in a single campaign, while verifying per-file JS/TS test discovery across
+    `node-test`, `vitest`, and `bun-test` so empty candidate files cannot be masked by sibling files.
+  - Distinguishes explicit vs implicit runner inference in Git regression planning so Vitest
+    `globals: true` baselines remain compatible with explicit `vitest` imports while explicit
+    runner mismatches continue to fail closed.
+  - Groups mutually exclusive `#[cfg(...)]` inline Rust test modules by their exact declaring host
+    path so platform-conditional inline tests verify cleanly without filename-suffix ambiguity.
+  - Improves `pre-push` hook diagnostics with explicit multi-worktree guidance when a linked
+    worktree is dirty or out of sync.
+- **Container isolation for `vitest` & `cargo-test` + live Docker CI (#171)**:
+  - Extends fail-closed Docker container isolation to `vitest` and `cargo-test` alongside
+    `node-test` and `bun-test`, adds turnkey container image recipes, and exercises live container
+    execution in GitHub Actions Container CI.
+- **Windows `plug` reliability & Bun monorepo `doctor`/`init` authority (#177, #176, closes #175)**:
+  - Adds transactional pre-flight ancestor inspection (`WriteRollbackJournal`) and support for
+    Windows Git text-file skill symlinks (when `core.symlinks = false`) so `plug --write` never
+    leaves partial writes on conflict.
+  - Tolerates Windows CRLF line endings on non-executable managed text files during `plug` /
+    `plug verify` while preserving lockfile digest compatibility.
+  - Adds authoritative Bun monorepo framework resolution (`FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY`)
+    in `doctor`/`init` when a root Bun workspace also contains secondary test runners in catalogs
+    or helper scripts, staying fail-closed on genuinely ambiguous or polyglot repos.
+- **Core evidence-domain test hardening & dependency upgrades (#179, #181, #187)**:
+  - Expands `core-rs` evidence-domain regression tests beyond the finite Rattle model.
+  - Migrates the `js_guard` Oxc AST/semantic analyzer to `oxc_* 0.163.0` (`PropertyKey::is_computed()`,
+    `ArrayPatternElement`, `ObjectPropertyKind::MethodProperty` / `AstKind::ObjectMethodProperty`)
+    with full fail-closed anti-forgery parity, groups `oxc_*` updates in Dependabot, and refreshes
+    Rust (`serde`, `tokio`, `rmcp`, etc.) and GitHub Actions dependencies.
+
 ## [3.16.0] - 2026-12-12
 
 AssertLedger v3.16.0 delivers major Cargo verification speedups (up to 9× faster on multi-crate
