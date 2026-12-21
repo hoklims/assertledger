@@ -619,7 +619,7 @@ fn collect_binding_pattern_names(pat: &BindingPattern<'_>, out: &mut HashSet<Str
             }
         }
         BindingPattern::ArrayPattern(arr) => {
-            for elem in arr.elements.iter().flatten() {
+            for elem in arr.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                 collect_binding_pattern_names(elem, out);
             }
             if let Some(rest) = &arr.rest {
@@ -777,9 +777,13 @@ impl VueBindingCollector {
 
     fn collect_object_keys(&mut self, obj: &ObjectExpression<'_>) {
         for prop in &obj.properties {
-            if let ObjectPropertyKind::ObjectProperty(p) = prop
-                && !p.computed
-                && let Some(name) = vue_prop_key_name(&p.key)
+            let key = match prop {
+                ObjectPropertyKind::ObjectProperty(p) => &p.key,
+                ObjectPropertyKind::MethodProperty(m) => &m.key,
+                ObjectPropertyKind::SpreadProperty(_) => continue,
+            };
+            if !key.is_computed()
+                && let Some(name) = vue_prop_key_name(key)
             {
                 self.push_raw_name(&name);
             }
@@ -871,12 +875,12 @@ impl VueBindingCollector {
     fn collect_ts_signature_names(sigs: &[TSSignature<'_>], out: &mut Vec<String>) {
         for sig in sigs {
             match sig {
-                TSSignature::TSPropertySignature(p) if !p.computed => {
+                TSSignature::TSPropertySignature(p) if !p.key.is_computed() => {
                     if let Some(name) = vue_prop_key_name(&p.key) {
                         out.push(name);
                     }
                 }
-                TSSignature::TSMethodSignature(m) if !m.computed => {
+                TSSignature::TSMethodSignature(m) if !m.key.is_computed() => {
                     if let Some(name) = vue_prop_key_name(&m.key) {
                         out.push(name);
                     }
@@ -921,24 +925,41 @@ impl VueBindingCollector {
 
     fn collect_options_object(&mut self, obj: &ObjectExpression<'_>) {
         for prop in &obj.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                continue;
-            };
-            if p.computed {
-                continue;
-            }
-            let Some(key) = vue_prop_key_name(&p.key) else {
-                continue;
-            };
-            match key.as_str() {
-                "props" | "inject" => self.collect_string_array_or_object_keys(&p.value),
-                "computed" | "methods" => {
-                    if let Expression::ObjectExpression(inner) = unwrap_ts_and_parens_ws(&p.value) {
-                        self.collect_object_keys(inner);
+            match prop {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    if p.key.is_computed() {
+                        continue;
+                    }
+                    let Some(key) = vue_prop_key_name(&p.key) else {
+                        continue;
+                    };
+                    match key.as_str() {
+                        "props" | "inject" => self.collect_string_array_or_object_keys(&p.value),
+                        "computed" | "methods" => {
+                            if let Expression::ObjectExpression(inner) =
+                                unwrap_ts_and_parens_ws(&p.value)
+                            {
+                                self.collect_object_keys(inner);
+                            }
+                        }
+                        "data" | "setup" => self.collect_returned_object_keys_from_expr(&p.value),
+                        _ => {}
                     }
                 }
-                "data" | "setup" => self.collect_returned_object_keys_from_expr(&p.value),
-                _ => {}
+                ObjectPropertyKind::MethodProperty(m) => {
+                    if m.key.is_computed() {
+                        continue;
+                    }
+                    let Some(key) = vue_prop_key_name(&m.key) else {
+                        continue;
+                    };
+                    if matches!(key.as_str(), "data" | "setup")
+                        && let Some(body) = &m.value.body
+                    {
+                        self.collect_returned_object_keys_from_fn_body(body);
+                    }
+                }
+                ObjectPropertyKind::SpreadProperty(_) => {}
             }
         }
     }
@@ -1224,7 +1245,11 @@ fn collect_assignment_target_ident_names(target: &AssignmentTarget<'_>, out: &mu
             out.push(id.name.as_str().to_string());
         }
         AssignmentTarget::ArrayAssignmentTarget(arr) => {
-            for elem in arr.elements.iter().flatten() {
+            for elem in arr
+                .elements
+                .iter()
+                .filter_map(|e| e.as_assignment_target_maybe_default())
+            {
                 match elem {
                     AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => {
                         collect_assignment_target_ident_names(&d.binding, out);
@@ -4387,7 +4412,7 @@ fn rewrite_astro_define_vars_script(
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             continue;
         };
-        if p.computed || p.method || !matches!(p.kind, oxc_ast::ast::PropertyKind::Init) {
+        if p.key.is_computed() {
             continue;
         }
         let key_name = match &p.key {

@@ -2533,7 +2533,7 @@ impl<'a> PolicyCtx<'a> {
             }
             BindingPattern::ArrayPattern(arr) => {
                 arr.elements.iter().any(|e| {
-                    e.as_ref()
+                    e.as_binding_pattern()
                         .is_some_and(|el| Self::binding_pattern_contains_sym(el, sym_id))
                 }) || arr
                     .rest
@@ -2565,7 +2565,7 @@ impl<'a> PolicyCtx<'a> {
             }
             BindingPattern::ArrayPattern(arr) => {
                 arr.elements.iter().any(|e| {
-                    e.as_ref().is_some_and(|el| {
+                    e.as_binding_pattern().is_some_and(|el| {
                         self.binding_pattern_has_non_literal_default_for_sym(el, sym_id)
                     })
                 }) || arr.rest.as_ref().is_some_and(|r| {
@@ -3178,8 +3178,11 @@ impl<'a> PolicyCtx<'a> {
                 match self.nodes.kind(decl) {
                     AstKind::Function(_) => true,
                     AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|init| {
-                        self.resolve_binding_init_expr(&vd.id, init, sym)
-                            .is_some_and(|e| self.expr_resolves_to_callable_inner(e, depth + 1))
+                        self.resolve_binding_init_method(&vd.id, init, sym)
+                            .is_some()
+                            || self
+                                .resolve_binding_init_expr(&vd.id, init, sym)
+                                .is_some_and(|e| self.expr_resolves_to_callable_inner(e, depth + 1))
                     }),
                     _ => false,
                 }
@@ -3224,6 +3227,12 @@ impl<'a> PolicyCtx<'a> {
                         .as_deref()
                         .is_some_and(|b| self.fn_body_returns_callable(b, depth + 1)),
                     AstKind::VariableDeclarator(vd) => vd.init.as_ref().is_some_and(|init| {
+                        if let Some(f) = self.resolve_binding_init_method(&vd.id, init, sym) {
+                            return f
+                                .body
+                                .as_deref()
+                                .is_some_and(|b| self.fn_body_returns_callable(b, depth + 1));
+                        }
                         self.resolve_binding_init_expr(&vd.id, init, sym)
                             .is_some_and(|e| self.callee_expr_returns_callable(e, depth + 1))
                     }),
@@ -3585,19 +3594,31 @@ impl<'a> PolicyCtx<'a> {
                 self.expr_target_mutates_bind(&ts.expression, alias_syms, escaped_to_container)
             }
             AssignmentTarget::ArrayAssignmentTarget(arr) => {
-                arr.elements.iter().flatten().any(|el| {
-                    let inner = match el {
-                        oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
-                            d,
-                        ) => Some(&d.binding),
-                        other => other.as_assignment_target(),
-                    };
-                    inner.is_some_and(|at| {
-                        self.assignment_target_mutates_bind(at, alias_syms, escaped_to_container)
+                arr.elements
+                    .iter()
+                    .filter_map(|e| e.as_assignment_target_maybe_default())
+                    .any(|el| {
+                        let inner = match el {
+                            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                                d,
+                            ) => Some(&d.binding),
+                            other => other.as_assignment_target(),
+                        };
+                        inner.is_some_and(|at| {
+                            self.assignment_target_mutates_bind(
+                                at,
+                                alias_syms,
+                                escaped_to_container,
+                            )
+                        })
                     })
-                }) || arr.rest.as_ref().is_some_and(|r| {
-                    self.assignment_target_mutates_bind(&r.target, alias_syms, escaped_to_container)
-                })
+                    || arr.rest.as_ref().is_some_and(|r| {
+                        self.assignment_target_mutates_bind(
+                            &r.target,
+                            alias_syms,
+                            escaped_to_container,
+                        )
+                    })
             }
             AssignmentTarget::ObjectAssignmentTarget(obj) => {
                 obj.properties.iter().any(|prop| match prop {
@@ -3826,20 +3847,68 @@ impl<'a> PolicyCtx<'a> {
         prop_name: &str,
     ) -> Option<&'a Expression<'a>> {
         // Fail closed if the object literal contains any spread or computed property that could
-        // dynamically override `prop_name`, or if `prop_name` is duplicated or non-init (getter).
+        // dynamically override `prop_name`, or if `prop_name` is duplicated or non-init (method/getter/setter).
         let mut matched: Option<&'a Expression<'a>> = None;
         for p in &obj_expr.properties {
-            let ObjectPropertyKind::ObjectProperty(prop) = p else {
-                return None;
-            };
-            if prop.computed {
-                return None;
-            }
-            if static_property_key_name(&prop.key, self.source).as_deref() == Some(prop_name) {
-                if !matches!(prop.kind, oxc_ast::ast::PropertyKind::Init) || matched.is_some() {
-                    return None;
+            match p {
+                ObjectPropertyKind::SpreadProperty(_) => return None,
+                ObjectPropertyKind::MethodProperty(mp) => {
+                    if mp.key.is_computed()
+                        || static_property_key_name(&mp.key, self.source).as_deref()
+                            == Some(prop_name)
+                    {
+                        return None;
+                    }
                 }
-                matched = Some(&prop.value);
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    if prop.key.is_computed() {
+                        return None;
+                    }
+                    if static_property_key_name(&prop.key, self.source).as_deref()
+                        == Some(prop_name)
+                    {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        matched = Some(&prop.value);
+                    }
+                }
+            }
+        }
+        matched
+    }
+
+    fn object_literal_unique_method(
+        &self,
+        obj_expr: &'a oxc_ast::ast::ObjectExpression<'a>,
+        prop_name: &str,
+    ) -> Option<&'a oxc_ast::ast::Function<'a>> {
+        let mut matched: Option<&'a oxc_ast::ast::Function<'a>> = None;
+        for p in &obj_expr.properties {
+            match p {
+                ObjectPropertyKind::SpreadProperty(_) => return None,
+                ObjectPropertyKind::ObjectProperty(prop) => {
+                    if prop.key.is_computed()
+                        || static_property_key_name(&prop.key, self.source).as_deref()
+                            == Some(prop_name)
+                    {
+                        return None;
+                    }
+                }
+                ObjectPropertyKind::MethodProperty(mp) => {
+                    if mp.key.is_computed() {
+                        return None;
+                    }
+                    if static_property_key_name(&mp.key, self.source).as_deref() == Some(prop_name)
+                    {
+                        if !matches!(mp.kind, oxc_ast::ast::ObjectMethodKind::Method)
+                            || matched.is_some()
+                        {
+                            return None;
+                        }
+                        matched = Some(mp.value.as_ref());
+                    }
+                }
             }
         }
         matched
@@ -3879,7 +3948,7 @@ impl<'a> PolicyCtx<'a> {
         for el in &class.body.body {
             match el {
                 oxc_ast::ast::ClassElement::PropertyDefinition(p) if p.r#static => {
-                    if p.computed {
+                    if p.key.is_computed() {
                         return None;
                     }
                     if static_property_key_name(&p.key, self.source).as_deref() == Some(prop_name) {
@@ -3909,6 +3978,9 @@ impl<'a> PolicyCtx<'a> {
             }
             _ => return None,
         };
+        if let Some(obj_expr) = self.resolve_unmutated_object_expr(obj, 0) {
+            return self.object_literal_unique_method(obj_expr, &prop_name);
+        }
         let Expression::Identifier(id) = unwrap_ts_and_parens(obj) else {
             return None;
         };
@@ -3925,7 +3997,7 @@ impl<'a> PolicyCtx<'a> {
             if let oxc_ast::ast::ClassElement::MethodDefinition(md) = el
                 && md.r#static
             {
-                if md.computed {
+                if md.key.is_computed() {
                     return None;
                 }
                 if static_property_key_name(&md.key, self.source).as_deref()
@@ -3992,7 +4064,7 @@ impl<'a> PolicyCtx<'a> {
             BindingPattern::ObjectPattern(obj_pat) => {
                 let obj_expr = self.resolve_unmutated_object_expr(init, 0)?;
                 for prop in &obj_pat.properties {
-                    if prop.computed {
+                    if prop.key.is_computed() {
                         continue;
                     }
                     let Some(key) = static_property_key_name(&prop.key, self.source) else {
@@ -4010,11 +4082,64 @@ impl<'a> PolicyCtx<'a> {
             BindingPattern::ArrayPattern(arr_pat) => {
                 let arr_expr = self.resolve_unmutated_array_expr(init, 0)?;
                 for (idx, elem) in arr_pat.elements.iter().enumerate() {
-                    let Some(el_pat) = elem else {
+                    let Some(el_pat) = elem.as_binding_pattern() else {
                         continue;
                     };
                     if let Some(val) = Self::array_literal_elem_init(arr_expr, idx)
                         && let Some(found) = self.resolve_binding_init_expr(el_pat, val, target_sym)
+                    {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BindingPattern::AssignmentPattern(_) => None,
+        }
+    }
+
+    fn resolve_binding_init_method(
+        &self,
+        pat: &'a BindingPattern<'a>,
+        init: &'a Expression<'a>,
+        target_sym: SymbolId,
+    ) -> Option<&'a oxc_ast::ast::Function<'a>> {
+        match pat {
+            BindingPattern::BindingIdentifier(id) => (id.symbol_id.get() == Some(target_sym))
+                .then(|| self.resolve_unmutated_class_static_method(init))
+                .flatten(),
+            BindingPattern::ObjectPattern(obj_pat) => {
+                let obj_expr = self.resolve_unmutated_object_expr(init, 0)?;
+                for prop in &obj_pat.properties {
+                    if prop.key.is_computed() {
+                        continue;
+                    }
+                    let Some(key) = static_property_key_name(&prop.key, self.source) else {
+                        continue;
+                    };
+                    if let BindingPattern::BindingIdentifier(id) = &prop.value
+                        && id.symbol_id.get() == Some(target_sym)
+                        && let Some(func) = self.object_literal_unique_method(obj_expr, &key)
+                    {
+                        return Some(func);
+                    }
+                    if let Some(val) = self.object_literal_unique_prop_init(obj_expr, &key)
+                        && let Some(found) =
+                            self.resolve_binding_init_method(&prop.value, val, target_sym)
+                    {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            BindingPattern::ArrayPattern(arr_pat) => {
+                let arr_expr = self.resolve_unmutated_array_expr(init, 0)?;
+                for (idx, elem) in arr_pat.elements.iter().enumerate() {
+                    let Some(el_pat) = elem.as_binding_pattern() else {
+                        continue;
+                    };
+                    if let Some(val) = Self::array_literal_elem_init(arr_expr, idx)
+                        && let Some(found) =
+                            self.resolve_binding_init_method(el_pat, val, target_sym)
                     {
                         return Some(found);
                     }
@@ -4370,12 +4495,16 @@ impl<'a> PolicyCtx<'a> {
                     AstKind::Function(f) => collect_from_fn(f, &mut indices),
                     AstKind::VariableDeclarator(vd) => {
                         let init = vd.init.as_ref()?;
-                        let bound_expr = self.resolve_binding_init_expr(&vd.id, init, sym)?;
-                        return self.wrapper_forwarded_param_indices_inner(
-                            bound_expr,
-                            visited,
-                            depth + 1,
-                        );
+                        if let Some(f) = self.resolve_binding_init_method(&vd.id, init, sym) {
+                            collect_from_fn(f, &mut indices);
+                        } else {
+                            let bound_expr = self.resolve_binding_init_expr(&vd.id, init, sym)?;
+                            return self.wrapper_forwarded_param_indices_inner(
+                                bound_expr,
+                                visited,
+                                depth + 1,
+                            );
+                        }
                     }
                     _ => return None,
                 }
@@ -4490,6 +4619,10 @@ impl<'a> PolicyCtx<'a> {
                 let Some(init) = &vd.init else {
                     return false;
                 };
+                if let Some(func) = self.resolve_binding_init_method(&vd.id, init, sym) {
+                    self.register_test_callback_context_param(&func.params.items, ctx_param_idx);
+                    return true;
+                }
                 let Some(bound_expr) = self.resolve_binding_init_expr(&vd.id, init, sym) else {
                     return false;
                 };
@@ -4582,6 +4715,17 @@ impl<'a> PolicyCtx<'a> {
                 let Some(init) = &vd.init else {
                     return false;
                 };
+                if let Some(func) = self.resolve_binding_init_method(&vd.id, init, sym) {
+                    let forwarded = self.collect_unmodified_param_symbols(&func.params);
+                    return self.register_returned_callbacks_from_fn_body(
+                        func.body.as_deref(),
+                        Some(&forwarded),
+                        ctx_param_idx,
+                        callback_fn_syms,
+                        factory_call_syms,
+                        depth + 1,
+                    );
+                }
                 let Some(bound_expr) = self.resolve_binding_init_expr(&vd.id, init, sym) else {
                     return false;
                 };
@@ -5073,6 +5217,7 @@ impl<'a> PolicyCtx<'a> {
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
                     self.expr_carries_test_context(&op.value, depth + 1)
                 }
+                oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
                 oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                     self.expr_carries_test_context(&sp.argument, depth + 1)
                 }
@@ -5142,7 +5287,8 @@ impl<'a> PolicyCtx<'a> {
                     oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                         self.expr_is_test_context_inner(&sp.argument, depth + 1)
                     }
-                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_) => false,
+                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_)
+                    | oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
                 })
             }
             Expression::ConditionalExpression(c) => {
@@ -5253,12 +5399,20 @@ impl<'a> PolicyCtx<'a> {
                     match prop {
                         oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => return true,
                         oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                            if op.computed {
+                            if op.key.is_computed() {
                                 return true;
                             }
                             if static_property_key_name(&op.key, self.source).as_deref()
                                 == Some("expect")
                                 && self.value_may_be_real_expect(&op.value)
+                            {
+                                return true;
+                            }
+                        }
+                        oxc_ast::ast::ObjectPropertyKind::MethodProperty(mp) => {
+                            if mp.key.is_computed()
+                                || static_property_key_name(&mp.key, self.source).as_deref()
+                                    == Some("expect")
                             {
                                 return true;
                             }
@@ -5311,7 +5465,8 @@ impl<'a> PolicyCtx<'a> {
                     .is_none_or(|e| self.value_may_be_real_expect(e))
             }),
             Expression::ObjectExpression(obj) => obj.properties.iter().any(|p| match p {
-                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => true,
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_)
+                | oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => true,
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
                     self.value_may_be_real_expect(&op.value)
                 }
@@ -5342,7 +5497,7 @@ impl<'a> PolicyCtx<'a> {
         &self,
         bp: &oxc_ast::ast::BindingProperty<'_>,
     ) -> Option<String> {
-        if bp.computed {
+        if bp.key.is_computed() {
             bp.key
                 .as_expression()
                 .and_then(|e| static_string_literal(e, self.source))
@@ -5356,7 +5511,7 @@ impl<'a> PolicyCtx<'a> {
         &self,
         ap: &oxc_ast::ast::AssignmentTargetPropertyProperty<'_>,
     ) -> Option<String> {
-        if ap.computed {
+        if ap.name.is_computed() {
             ap.name
                 .as_expression()
                 .and_then(|e| static_string_literal(e, self.source))
@@ -5449,12 +5604,11 @@ impl<'a> PolicyCtx<'a> {
                     .is_some_and(|e| self.expr_has_proven_literal_provenance(e)),
             }),
             Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
-                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::SpreadProperty(_) | ObjectPropertyKind::MethodProperty(_) => {
+                    false
+                }
                 ObjectPropertyKind::ObjectProperty(p) => {
-                    !p.computed
-                        && !p.method
-                        && matches!(p.kind, oxc_ast::ast::PropertyKind::Init)
-                        && self.expr_has_proven_literal_provenance(&p.value)
+                    !p.key.is_computed() && self.expr_has_proven_literal_provenance(&p.value)
                 }
             }),
             Expression::CallExpression(call) if !call.optional => {
@@ -5757,6 +5911,7 @@ impl<'a> PolicyCtx<'a> {
                 ObjectPropertyKind::ObjectProperty(op) => {
                     self.expr_references_tainted_dom(&op.value)
                 }
+                ObjectPropertyKind::MethodProperty(_) => false,
                 ObjectPropertyKind::SpreadProperty(sp) => {
                     self.expr_references_tainted_dom(&sp.argument)
                 }
@@ -6233,9 +6388,11 @@ impl<'a> PolicyCtx<'a> {
                 .all(|e| self.expr_is_safe_non_evaluative_arg(e)),
             Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
                 ObjectPropertyKind::ObjectProperty(op) => {
-                    !op.computed && !op.method && self.expr_is_safe_non_evaluative_arg(&op.value)
+                    !op.key.is_computed() && self.expr_is_safe_non_evaluative_arg(&op.value)
                 }
-                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::MethodProperty(_) | ObjectPropertyKind::SpreadProperty(_) => {
+                    false
+                }
             }),
             _ => false,
         }
@@ -6666,12 +6823,11 @@ impl<'a> PolicyCtx<'a> {
                     .is_some_and(|e| self.expr_is_safe_stub_global_inline(e)),
             }),
             Expression::ObjectExpression(obj) => obj.properties.iter().all(|p| match p {
-                ObjectPropertyKind::SpreadProperty(_) => false,
+                ObjectPropertyKind::SpreadProperty(_) | ObjectPropertyKind::MethodProperty(_) => {
+                    false
+                }
                 ObjectPropertyKind::ObjectProperty(op) => {
-                    !op.computed
-                        && !op.method
-                        && matches!(op.kind, oxc_ast::ast::PropertyKind::Init)
-                        && self.expr_is_safe_stub_global_inline(&op.value)
+                    !op.key.is_computed() && self.expr_is_safe_stub_global_inline(&op.value)
                 }
             }),
             Expression::ArrowFunctionExpression(arrow) => self.arrow_is_pure_constant_stub(arrow),
@@ -7160,6 +7316,7 @@ impl<'a> PolicyCtx<'a> {
                             oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
                                 self.expr_carries_test_context(&op.value, 0)
                             }
+                            oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
                             oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                                 self.expr_carries_test_context(&sp.argument, 0)
                             }
@@ -7198,7 +7355,7 @@ impl<'a> PolicyCtx<'a> {
                     // Reject destructuring prototype/DOM-window/loader escape properties
                     // (e.g. `const { defaultView } = window.document`, `const { constructor } = []`,
                     // `const { ['con'+'structor']: F } = []`, and in candidates `const { [k]: v } = o`).
-                    if bp.computed {
+                    if bp.key.is_computed() {
                         if let Some(expr) = bp.key.as_expression() {
                             if self.is_candidate {
                                 if !self.candidate_computed_key_is_safe(expr) {
@@ -7275,7 +7432,7 @@ impl<'a> PolicyCtx<'a> {
                     }
                 }
                 AstKind::AssignmentTargetPropertyProperty(ap) => {
-                    if ap.computed {
+                    if ap.name.is_computed() {
                         if let Some(expr) = ap.name.as_expression() {
                             if self.is_candidate {
                                 if !self.candidate_computed_key_is_safe(expr) {
@@ -7519,7 +7676,7 @@ impl<'a> PolicyCtx<'a> {
                         && self.class_member_forges_error(
                             node_id,
                             &pd.key,
-                            pd.computed,
+                            pd.key.is_computed(),
                             pd.value.as_ref(),
                         )
                     {
@@ -7533,7 +7690,7 @@ impl<'a> PolicyCtx<'a> {
                         && self.class_member_forges_error(
                             node_id,
                             &ap.key,
-                            ap.computed,
+                            ap.key.is_computed(),
                             ap.value.as_ref(),
                         )
                     {
@@ -7546,7 +7703,12 @@ impl<'a> PolicyCtx<'a> {
                         self.is_in_ambient_declaration(node_id) && md.value.body.is_none();
                     if !is_ambient
                         && !matches!(md.kind, MethodDefinitionKind::Constructor)
-                        && self.class_member_forges_error(node_id, &md.key, md.computed, None)
+                        && self.class_member_forges_error(
+                            node_id,
+                            &md.key,
+                            md.key.is_computed(),
+                            None,
+                        )
                     {
                         self.rejected = true;
                         return;
@@ -7657,6 +7819,7 @@ impl<'a> PolicyCtx<'a> {
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
                     self.expr_contains_forged_assertion_str(&op.value, depth + 1)
                 }
+                oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
                 oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                     self.expr_contains_forged_assertion_str(&sp.argument, depth + 1)
                 }
@@ -7857,14 +8020,18 @@ impl<'a> PolicyCtx<'a> {
                 })
             }
             AssignmentTarget::ArrayAssignmentTarget(arr) => {
-                arr.elements.iter().flatten().any(|el| {
-                    self.maybe_default_assignment_target_is_forbidden(
-                        el,
-                        rhs_is_forged_assertion_str,
-                    )
-                }) || arr.rest.as_ref().is_some_and(|r| {
-                    self.assignment_target_is_forbidden(&r.target, rhs_is_forged_assertion_str)
-                })
+                arr.elements
+                    .iter()
+                    .filter_map(|e| e.as_assignment_target_maybe_default())
+                    .any(|el| {
+                        self.maybe_default_assignment_target_is_forbidden(
+                            el,
+                            rhs_is_forged_assertion_str,
+                        )
+                    })
+                    || arr.rest.as_ref().is_some_and(|r| {
+                        self.assignment_target_is_forbidden(&r.target, rhs_is_forged_assertion_str)
+                    })
             }
             _ => false,
         }
@@ -8265,11 +8432,13 @@ impl<'a> PolicyCtx<'a> {
         let mut has_error_sibling = false;
 
         for prop in &obj.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                continue;
+            let key = match prop {
+                ObjectPropertyKind::ObjectProperty(p) => &p.key,
+                ObjectPropertyKind::MethodProperty(mp) => &mp.key,
+                ObjectPropertyKind::SpreadProperty(_) => continue,
             };
-            if p.computed
-                && let Some(expr) = p.key.as_expression()
+            if key.is_computed()
+                && let Some(expr) = key.as_expression()
             {
                 if self.is_candidate {
                     if !self.candidate_computed_key_is_safe(expr) {
@@ -8283,28 +8452,29 @@ impl<'a> PolicyCtx<'a> {
                     return true;
                 }
             }
-            if matches!(p.kind, oxc_ast::ast::PropertyKind::Get)
-                && let Expression::FunctionExpression(f) = unwrap_ts_and_parens(&p.value)
-                && self.function_returns_forged_assertion_str(f)
+            if let ObjectPropertyKind::MethodProperty(mp) = prop
+                && matches!(mp.kind, oxc_ast::ast::ObjectMethodKind::Get)
+                && self.function_returns_forged_assertion_str(&mp.value)
             {
                 return true;
             }
-            if let Some(key) = static_property_key_name(&p.key, self.source) {
-                if matches!(key.as_str(), "stacks" | "showDiff" | "__proto__") {
+            if let Some(key_name) = static_property_key_name(key, self.source) {
+                if matches!(key_name.as_str(), "stacks" | "showDiff" | "__proto__") {
                     return true;
                 }
-                if key == "stack" {
+                if key_name == "stack" {
                     has_stack = true;
                 }
                 if matches!(
-                    key.as_str(),
+                    key_name.as_str(),
                     "name" | "code" | "message" | "actual" | "expected" | "operator"
                 ) {
                     has_error_sibling = true;
                 }
             }
             // Reject `{ name: 'AssertionError' }` / `{ code: 'ERR_ASSERTION' }` everywhere
-            if let Some((val, _)) = static_string_literal(&p.value, self.source)
+            if let ObjectPropertyKind::ObjectProperty(p) = prop
+                && let Some((val, _)) = static_string_literal(&p.value, self.source)
                 && matches!(
                     val.as_str(),
                     "AssertionError" | "ChaiAssertionError" | "ERR_ASSERTION"
@@ -8679,8 +8849,25 @@ impl<'a> PolicyCtx<'a> {
                     {
                         return true;
                     }
-                    if p.computed
+                    if p.key.is_computed()
                         && let Some(expr) = p.key.as_expression()
+                        && (self.is_candidate && !self.candidate_computed_key_is_safe(expr)
+                            || expr_is_string_concat_or_interp(expr))
+                    {
+                        return true;
+                    }
+                }
+                AstKind::ObjectMethodProperty(mp) => {
+                    if let Some(k) = static_property_key_name(&mp.key, self.source)
+                        && matches!(
+                            k.as_str(),
+                            "stack" | "stacks" | "showDiff" | "expect" | "assert" | "chai"
+                        )
+                    {
+                        return true;
+                    }
+                    if mp.key.is_computed()
+                        && let Some(expr) = mp.key.as_expression()
                         && (self.is_candidate && !self.candidate_computed_key_is_safe(expr)
                             || expr_is_string_concat_or_interp(expr))
                     {
@@ -9231,9 +9418,10 @@ impl<'a> PolicyCtx<'a> {
             };
             for prop in &obj.properties {
                 match prop {
-                    oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => return false,
+                    oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_)
+                    | oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => return false,
                     oxc_ast::ast::ObjectPropertyKind::ObjectProperty(p) => {
-                        if p.computed {
+                        if p.key.is_computed() {
                             return false;
                         }
                         let Some(key) = static_property_key_name(&p.key, self.source) else {
@@ -9701,7 +9889,7 @@ impl<'a> PolicyCtx<'a> {
                             let ObjectPropertyKind::ObjectProperty(op) = p else {
                                 return None;
                             };
-                            if op.computed {
+                            if op.key.is_computed() {
                                 return None;
                             }
                             if prop == "keys" {
@@ -10660,7 +10848,7 @@ impl<'a> PolicyCtx<'a> {
                             let ObjectPropertyKind::ObjectProperty(op) = p else {
                                 continue;
                             };
-                            if !op.computed
+                            if !op.key.is_computed()
                                 && static_property_key_name(&op.key, self.source).as_deref()
                                     == Some(prop)
                             {
@@ -10703,7 +10891,7 @@ impl<'a> PolicyCtx<'a> {
                         let ObjectPropertyKind::ObjectProperty(op) = p else {
                             continue;
                         };
-                        if !op.computed
+                        if !op.key.is_computed()
                             && static_property_key_name(&op.key, self.source).as_deref()
                                 == Some(key.as_str())
                         {
@@ -11058,7 +11246,8 @@ impl<'a> PolicyCtx<'a> {
             BindingPattern::ArrayPattern(ap) => match folded {
                 Some(FoldedCandidateVal::StrArr(items)) => {
                     for (idx, el) in ap.elements.iter().enumerate() {
-                        if let Some(BindingPattern::BindingIdentifier(bid)) = el
+                        if let Some(BindingPattern::BindingIdentifier(bid)) =
+                            el.as_binding_pattern()
                             && let Some(sym) = bid.symbol_id.get()
                             && let Some(val) = items.get(idx)
                         {
@@ -11072,7 +11261,8 @@ impl<'a> PolicyCtx<'a> {
                 }
                 Some(FoldedCandidateVal::NumArr(items)) => {
                     for (idx, el) in ap.elements.iter().enumerate() {
-                        if let Some(BindingPattern::BindingIdentifier(bid)) = el
+                        if let Some(BindingPattern::BindingIdentifier(bid)) =
+                            el.as_binding_pattern()
                             && let Some(sym) = bid.symbol_id.get()
                             && let Some(&val) = items.get(idx)
                         {
@@ -11085,7 +11275,7 @@ impl<'a> PolicyCtx<'a> {
             BindingPattern::ObjectPattern(op) => {
                 if let Some(obj_lit) = self.resolve_static_object_literal(init) {
                     for prop in &op.properties {
-                        if prop.computed {
+                        if prop.key.is_computed() {
                             continue;
                         }
                         let Some(key) = static_property_key_name(&prop.key, self.source) else {
@@ -11101,7 +11291,7 @@ impl<'a> PolicyCtx<'a> {
                             let ObjectPropertyKind::ObjectProperty(obj_p) = p else {
                                 continue;
                             };
-                            if !obj_p.computed
+                            if !obj_p.key.is_computed()
                                 && static_property_key_name(&obj_p.key, self.source).as_deref()
                                     == Some(key.as_str())
                                 && let Some(v) =
@@ -11482,12 +11672,27 @@ impl<'a> PolicyCtx<'a> {
                 for prop in &obj.properties {
                     match prop {
                         ObjectPropertyKind::ObjectProperty(op) => {
-                            if op.computed
+                            if op.key.is_computed()
                                 && let Some(ke) = op.key.as_expression()
                             {
                                 self.walk_candidate_expr_for_keys(ke, vars, depth + 1);
                             }
                             self.walk_candidate_expr_for_keys(&op.value, vars, depth + 1);
+                        }
+                        ObjectPropertyKind::MethodProperty(mp) => {
+                            if mp.key.is_computed()
+                                && let Some(ke) = mp.key.as_expression()
+                            {
+                                self.walk_candidate_expr_for_keys(ke, vars, depth + 1);
+                            }
+                            if let Some(body) = mp.value.body.as_ref() {
+                                let mut fn_vars = vars.clone();
+                                self.walk_candidate_stmts_for_keys(
+                                    &body.statements,
+                                    &mut fn_vars,
+                                    depth + 1,
+                                );
+                            }
                         }
                         ObjectPropertyKind::SpreadProperty(sp) => {
                             self.walk_candidate_expr_for_keys(&sp.argument, vars, depth + 1);
@@ -11606,8 +11811,13 @@ impl<'a> PolicyCtx<'a> {
                     self.expr_is_opaque_deserialized_object(&sp.argument, depth + 1)
                 }
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(prop) => {
-                    prop.computed
+                    prop.key.is_computed()
                         || static_property_key_name(&prop.key, self.source)
+                            .is_some_and(|k| k == "__proto__")
+                }
+                oxc_ast::ast::ObjectPropertyKind::MethodProperty(mp) => {
+                    mp.key.is_computed()
+                        || static_property_key_name(&mp.key, self.source)
                             .is_some_and(|k| k == "__proto__")
                 }
             }),
@@ -11868,9 +12078,10 @@ impl<'a> PolicyCtx<'a> {
         }
         match unwrap_ts_and_parens(expr) {
             Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
-                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_) => false,
+                oxc_ast::ast::ObjectPropertyKind::SpreadProperty(_)
+                | oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
                 oxc_ast::ast::ObjectPropertyKind::ObjectProperty(op) => {
-                    !op.computed && !self.value_may_be_real_expect(&op.value)
+                    !op.key.is_computed() && !self.value_may_be_real_expect(&op.value)
                 }
             }),
             Expression::Identifier(id) => {
@@ -11954,7 +12165,8 @@ impl<'a> PolicyCtx<'a> {
                     oxc_ast::ast::ObjectPropertyKind::SpreadProperty(sp) => {
                         self.expr_is_error_instance_or_local_inner(&sp.argument, depth + 1)
                     }
-                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_) => false,
+                    oxc_ast::ast::ObjectPropertyKind::ObjectProperty(_)
+                    | oxc_ast::ast::ObjectPropertyKind::MethodProperty(_) => false,
                 })
             }
             Expression::ArrayExpression(arr) if self.uses_asymmetric_protected_ctor => {
@@ -12163,8 +12375,7 @@ impl<'a> PolicyCtx<'a> {
                 let ObjectPropertyKind::ObjectProperty(op) = p else {
                     return false;
                 };
-                if op.computed || op.method || !matches!(op.kind, oxc_ast::ast::PropertyKind::Init)
-                {
+                if op.key.is_computed() {
                     return false;
                 }
                 let Some(key) = static_property_key_name(&op.key, self.source) else {
@@ -13884,11 +14095,11 @@ fn pattern_has_default_or_computed(pat: &BindingPattern<'_>) -> bool {
         BindingPattern::ObjectPattern(obj) => obj
             .properties
             .iter()
-            .any(|p| p.computed || pattern_has_default_or_computed(&p.value)),
+            .any(|p| p.key.is_computed() || pattern_has_default_or_computed(&p.value)),
         BindingPattern::ArrayPattern(arr) => arr
             .elements
             .iter()
-            .flatten()
+            .filter_map(|e| e.as_binding_pattern())
             .any(pattern_has_default_or_computed),
         BindingPattern::BindingIdentifier(_) => false,
     }
@@ -13908,7 +14119,7 @@ fn collect_binding_symbols(pat: &BindingPattern<'_>, f: &mut impl FnMut(SymbolId
             }
         }
         BindingPattern::ArrayPattern(arr) => {
-            for el in arr.elements.iter().flatten() {
+            for el in arr.elements.iter().filter_map(|e| e.as_binding_pattern()) {
                 collect_binding_symbols(el, f);
             }
             if let Some(rest) = &arr.rest {
