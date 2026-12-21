@@ -810,9 +810,28 @@ pub fn render_doctor_runtime_brief(result: &RuntimeDoctorResult, lang: Lang) -> 
     format!("{}\n", lines.join("\n"))
 }
 
+/// Formats every selected test, with a fallback for older single-test plans.
+pub fn check_test_display(plan: &Value) -> String {
+    plan.get("tests")
+        .and_then(Value::as_array)
+        .map(|tests| {
+            tests
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_else(|| {
+            plan.get("test")
+                .and_then(Value::as_str)
+                .unwrap_or("-")
+                .to_string()
+        })
+}
+
 /// Renders `assertledger check --dry-run --brief`.
 pub fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
-    let test = plan.get("test").and_then(Value::as_str).unwrap_or("-");
+    let test = check_test_display(plan);
     let before = plan
         .get("before")
         .and_then(Value::as_str)
@@ -857,6 +876,16 @@ pub fn render_missing_manifest_brief(lang: Lang) -> String {
         ],
     };
     format!("{}\n", lines.join("\n"))
+}
+
+/// Adds worktree guidance without changing the missing-proof status or ordinary-repo message.
+pub fn render_missing_worktree_manifest_brief(lang: Lang) -> String {
+    let mut message = render_missing_manifest_brief(lang);
+    message.push_str(match lang {
+        Lang::Fr => "Ce worktree Git partage le hook pre-push du depot principal. Lancez 'assertledger check' sur le HEAD de ce worktree pour produire sa preuve.\n",
+        Lang::En => "This Git worktree shares the main repository's pre-push hook. Run 'assertledger check' on this worktree's HEAD to produce its proof.\n",
+    });
+    message
 }
 
 /// Renders `assertledger plug --brief` or `assertledger unplug --brief` in 3-5 concise lines.

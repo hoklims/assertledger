@@ -700,6 +700,7 @@ async fn git_regression_check_bun_test_in_container_verifies_and_replays() {
         timeout_ms: Some(30_000),
         overwrite: true,
         sync_last_manifest: false,
+        ..Default::default()
     };
     let manifest = qualify_git_regression_v2_with_exec(&opts, exec)
         .await

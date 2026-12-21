@@ -926,7 +926,7 @@ fn assert_package_boundary(
 
 fn validate_topology(
     revisions: &[ResolvedRevision],
-    selected_test: &str,
+    selected_tests: &[String],
     base_tests: &[String],
 ) -> Result<(), String> {
     let projections: Vec<Vec<&str>> = revisions
@@ -936,7 +936,7 @@ fn validate_topology(
                 .entries
                 .keys()
                 .map(String::as_str)
-                .filter(|&p| p != selected_test)
+                .filter(|p| !selected_tests.iter().any(|test| test == p))
                 .collect();
             paths.sort_unstable();
             paths
@@ -1033,8 +1033,11 @@ fn seal_manifest_artifact_value(mut manifest: Value) -> Result<Value, String> {
 
 /// Additional execution controls for `assertledger check` (preserving `GitRegressionOptions`
 /// backward compatibility for SDK callers).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct GitRegressionExecOptions {
+    /// Additional regression test files, grouped with `GitRegressionOptions::test`
+    /// into a single candidate across all three worlds.
+    pub extra_tests: Vec<String>,
     /// When true, allows overwriting an existing managed AssertLedger evidence directory
     /// (refuses symlinks, subdirectories, or unrecognized files fail-closed).
     pub overwrite: bool,
@@ -1047,6 +1050,170 @@ pub struct GitRegressionExecOptions {
     /// When `None`, defaults to `120_000` ms for `cargo-test`, `30_000` ms for `vitest` /
     /// containers, and `5_000` ms for `node-test` / `bun-test`.
     pub timeout_ms: Option<u64>,
+}
+
+/// Canonicalizes the complete selection and rejects unsafe, duplicate or mixed-language paths.
+pub fn validate_git_regression_test_paths(
+    test: &str,
+    extra_tests: &[String],
+) -> Result<Vec<String>, String> {
+    let mut tests = Vec::with_capacity(1 + extra_tests.len());
+    let mut keys = HashSet::new();
+    for path in std::iter::once(test).chain(extra_tests.iter().map(String::as_str)) {
+        let safe = assert_safe_relative_path(path, &[".".to_string()])?;
+        if ![
+            ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".rs",
+        ]
+        .iter()
+        .any(|ext| safe.ends_with(ext))
+        {
+            return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+        }
+        if !keys.insert(portable_path_key(&safe)?) {
+            return Err("GIT_REGRESSION_TESTS_INVALID".to_string());
+        }
+        tests.push(safe);
+    }
+    if tests.iter().any(|p| p.ends_with(".rs")) && tests.iter().any(|p| !p.ends_with(".rs")) {
+        return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+    }
+    Ok(tests)
+}
+
+/// Validates baseline paths without allowing any selected candidate to become a control.
+pub fn validate_git_regression_base_test_paths(
+    tests: &[String],
+    base_tests: &[String],
+) -> Result<Vec<String>, String> {
+    let test_keys: HashSet<String> = tests
+        .iter()
+        .map(|p| portable_path_key(p))
+        .collect::<Result<_, _>>()?;
+    let mut safe_base_tests = Vec::with_capacity(base_tests.len());
+    let mut base_keys = HashSet::new();
+    for path in base_tests {
+        let safe = assert_safe_relative_path(path, &[".".to_string()])?;
+        let key = portable_path_key(&safe)?;
+        if test_keys.contains(&key) || !base_keys.insert(key) {
+            return Err("GIT_REGRESSION_BASE_TESTS_INVALID".to_string());
+        }
+        safe_base_tests.push(safe);
+    }
+    if safe_base_tests.is_empty() {
+        return Err("GIT_REGRESSION_BASE_TESTS_INVALID".to_string());
+    }
+    Ok(safe_base_tests)
+}
+
+/// Resolves a selected file's adapter, preferring its explicit imports to configuration.
+pub fn git_regression_test_adapter_kind(
+    path: &str,
+    source: Option<&str>,
+    configured: Option<&str>,
+) -> &'static str {
+    if path.ends_with(".rs") {
+        return "cargo-test";
+    }
+    if let Some(source) = source
+        && let Ok(specs) = engine_rs::test_closure::init_javascript_module_specifiers(source, path)
+    {
+        for (specifier, kind) in [
+            ("vitest", "vitest"),
+            ("bun:test", "bun-test"),
+            ("node:test", "node-test"),
+        ] {
+            if specs.iter().any(|s| s == specifier) {
+                return kind;
+            }
+        }
+    }
+    match configured {
+        Some("vitest") => "vitest",
+        Some("bun-test") => "bun-test",
+        Some("cargo-test") => "cargo-test",
+        _ => "node-test",
+    }
+}
+
+/// Validates a multi-file plan against committed blobs, ignoring local edits to test files.
+pub async fn detect_git_regression_adapters_at_revision(
+    repository: &Path,
+    after: &str,
+    tests: &[String],
+    base_tests: &[String],
+) -> Result<&'static str, String> {
+    let mut budget = GitBudget::new();
+    let object_format = run_git_text(
+        repository,
+        &["rev-parse", "--show-object-format"],
+        &mut budget,
+        IDENTITY_OUTPUT_LIMIT,
+        None,
+    )
+    .await?;
+    let mut reference =
+        resolve_revision(repository, after, "reference", &object_format, &mut budget).await?;
+    reference
+        .entries
+        .retain(|path, _| tests.contains(path) || base_tests.contains(path));
+    load_blobs(
+        repository,
+        std::slice::from_mut(&mut reference),
+        &mut budget,
+    )
+    .await?;
+    let configured = read_configured_git_regression_adapter(repository);
+    let configured_kind = configured
+        .as_ref()
+        .and_then(|a| a.get("kind"))
+        .and_then(Value::as_str);
+    let mut adapter = None;
+    for path in tests {
+        let entry = reference
+            .entries
+            .get(path)
+            .ok_or_else(|| "GIT_REGRESSION_TEST_MISSING_AT_AFTER".to_string())?;
+        let source = require_utf8_entry(
+            entry,
+            MAXIMUM_CANDIDATE_BYTES,
+            "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
+        )?;
+        let kind = git_regression_test_adapter_kind(path, Some(&source), configured_kind);
+        if adapter.is_some_and(|first| first != kind) {
+            return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+        }
+        adapter = Some(kind);
+    }
+    if tests.first().is_some_and(|p| p.ends_with(".rs")) {
+        return Ok("cargo-test");
+    }
+    let kinds: Vec<&str> = reference
+        .entries
+        .values()
+        .filter_map(|entry| {
+            let source = std::str::from_utf8(entry.bytes.as_deref()?).ok()?;
+            Some(git_regression_test_adapter_kind(
+                &entry.path,
+                Some(source),
+                None,
+            ))
+        })
+        .collect();
+    if configured_kind == Some("vitest") || kinds.contains(&"vitest") {
+        Ok("vitest")
+    } else if configured_kind == Some("bun-test") || kinds.contains(&"bun-test") {
+        Ok("bun-test")
+    } else {
+        Ok("node-test")
+    }
+}
+
+fn read_configured_git_regression_adapter(repository: &Path) -> Option<Value> {
+    std::fs::read_to_string(repository.join("assertledger.config.json"))
+        .or_else(|_| std::fs::read_to_string(repository.join("testforge.config.json")))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("adapter").cloned())
 }
 
 const INLINE_RUST_CANDIDATE_MOD: &str = "__assertledger_inline_cand";
@@ -2127,33 +2294,9 @@ async fn qualify(
         None
     };
 
-    let test = assert_safe_relative_path(&options.test, &[".".to_string()])?;
-    if !(test.ends_with(".cjs")
-        || test.ends_with(".mjs")
-        || test.ends_with(".js")
-        || test.ends_with(".jsx")
-        || test.ends_with(".ts")
-        || test.ends_with(".tsx")
-        || test.ends_with(".mts")
-        || test.ends_with(".cts")
-        || test.ends_with(".rs"))
-    {
-        return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
-    }
-    let mut base_tests = Vec::with_capacity(options.base_tests.len());
-    let mut base_keys = HashSet::new();
-    for bt in &options.base_tests {
-        let safe = assert_safe_relative_path(bt, &[".".to_string()])?;
-        let key = portable_path_key(&safe)?;
-        if !base_keys.insert(key) {
-            return Err("GIT_REGRESSION_BASE_TESTS_INVALID".to_string());
-        }
-        base_tests.push(safe);
-    }
-    let test_key = portable_path_key(&test)?;
-    if base_tests.is_empty() || base_keys.contains(&test_key) {
-        return Err("GIT_REGRESSION_BASE_TESTS_INVALID".to_string());
-    }
+    let tests = validate_git_regression_test_paths(&options.test, &exec.extra_tests)?;
+    let test = tests[0].clone();
+    let base_tests = validate_git_regression_base_test_paths(&tests, &options.base_tests)?;
     let out = assert_safe_relative_path(&options.out, &[".".to_string()])?;
     for seg in out.split('/') {
         if portable_path_key(seg)? == ".git" {
@@ -2275,144 +2418,164 @@ async fn qualify(
 
     let mut revisions = vec![reference, target, neutral];
     load_blobs(&repository, &mut revisions, &mut budget).await?;
-    validate_topology(&revisions, &test, &base_tests)?;
+    validate_topology(&revisions, &tests, &base_tests)?;
     let is_cargo_test = test.ends_with(".rs");
 
     let reference = &revisions[0];
     let target = &revisions[1];
     let neutral = &revisions[2];
-    let candidate_entry = reference
-        .entries
-        .get(&test)
-        .ok_or_else(|| "GIT_REGRESSION_TEST_MISSING_AT_AFTER".to_string())?;
-    let candidate_content = require_utf8_entry(
-        candidate_entry,
-        MAXIMUM_CANDIDATE_BYTES,
-        "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
-    )?;
+    let candidate_contents: Vec<(String, String)> = tests
+        .iter()
+        .map(|path| {
+            let entry = reference
+                .entries
+                .get(path)
+                .ok_or_else(|| "GIT_REGRESSION_TEST_MISSING_AT_AFTER".to_string())?;
+            let content = require_utf8_entry(
+                entry,
+                MAXIMUM_CANDIDATE_BYTES,
+                "GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED",
+            )?;
+            Ok((path.clone(), content))
+        })
+        .collect::<Result<_, String>>()?;
     struct InlineRustPlan {
         candidate_files: Vec<(String, String)>,
         reference_host: String,
         target_host: String,
         neutral_host: String,
     }
-    let inline_rust_plan: Option<InlineRustPlan> = if is_cargo_test
-        && is_rust_src_file(&test)
-        && target.entries.contains_key(&test)
-    {
-        let extracted = split_inline_rust_cfg_test_mod(&candidate_content)
-            .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
-        let has_any_test = extracted
-            .modules
-            .iter()
-            .any(|m| !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty());
-        if !has_any_test {
-            return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
-        }
-        let target_entry = target
-            .entries
-            .get(&test)
-            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
-        let neutral_entry = neutral
-            .entries
-            .get(&test)
-            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
-        let target_raw = require_utf8_entry(
-            target_entry,
-            MAXIMUM_OVERLAY_BYTES,
-            "GIT_WORLD_OVERLAY_UNSUPPORTED",
-        )?;
-        let neutral_raw = require_utf8_entry(
-            neutral_entry,
-            MAXIMUM_OVERLAY_BYTES,
-            "GIT_WORLD_OVERLAY_UNSUPPORTED",
-        )?;
-        let target_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&target_raw)
-            .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
-            .unwrap_or_default();
-        let neutral_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&neutral_raw)
-            .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
-            .unwrap_or_default();
-        // Extract every `#[cfg(test)] mod` that either contains `#[test]` functions OR is newly
-        // introduced in `after` (missing from `before`/`neutral`); keep pre-existing helper-only
-        // `#[cfg(test)] mod support` modules intact in all worlds so baseline controls never break.
-        let modules_to_stage: Vec<InlineRustModuleSpec> = extracted
-            .modules
-            .into_iter()
-            .filter(|m| {
-                !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty()
-                    || !target_mod_idents.contains(&m.mod_ident)
-                    || !neutral_mod_idents.contains(&m.mod_ident)
-            })
-            .collect();
-        let total_mods = modules_to_stage.len();
-        let ref_paths: HashSet<String> = reference.entries.keys().cloned().collect();
-        let mut candidate_files: Vec<(String, String)> = Vec::with_capacity(total_mods);
-        let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
-        let mut total_cand_bytes = 0usize;
-        for (idx, module) in modules_to_stage.into_iter().enumerate() {
-            let (cand_raw, path_attr) = inline_rust_candidate_spec(&test, idx, total_mods)
+    let mut inline_rust_plans = IndexMap::new();
+    let mut generated_keys = HashSet::new();
+    for (test, candidate_content) in &candidate_contents {
+        if is_cargo_test && is_rust_src_file(test) && target.entries.contains_key(test) {
+            let extracted = split_inline_rust_cfg_test_mod(candidate_content)
                 .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
-            let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
-            let cand_key = portable_path_key(&candidate_path)?;
-            for rev in &revisions {
-                for existing in rev.entries.keys() {
-                    if portable_path_key(existing)? == cand_key {
-                        return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
+            let has_any_test = extracted
+                .modules
+                .iter()
+                .any(|m| !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty());
+            if !has_any_test {
+                return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
+            }
+            let target_entry = target
+                .entries
+                .get(test)
+                .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+            let neutral_entry = neutral
+                .entries
+                .get(test)
+                .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+            let target_raw = require_utf8_entry(
+                target_entry,
+                MAXIMUM_OVERLAY_BYTES,
+                "GIT_WORLD_OVERLAY_UNSUPPORTED",
+            )?;
+            let neutral_raw = require_utf8_entry(
+                neutral_entry,
+                MAXIMUM_OVERLAY_BYTES,
+                "GIT_WORLD_OVERLAY_UNSUPPORTED",
+            )?;
+            let target_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&target_raw)
+                .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
+                .unwrap_or_default();
+            let neutral_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&neutral_raw)
+                .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
+                .unwrap_or_default();
+            // Extract every `#[cfg(test)] mod` that either contains `#[test]` functions OR is newly
+            // introduced in `after` (missing from `before`/`neutral`); keep pre-existing helper-only
+            // `#[cfg(test)] mod support` modules intact in all worlds so baseline controls never break.
+            let modules_to_stage: Vec<InlineRustModuleSpec> = extracted
+                .modules
+                .into_iter()
+                .filter(|m| {
+                    !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty()
+                        || !target_mod_idents.contains(&m.mod_ident)
+                        || !neutral_mod_idents.contains(&m.mod_ident)
+                })
+                .collect();
+            let total_mods = modules_to_stage.len();
+            let ref_paths: HashSet<String> = reference.entries.keys().cloned().collect();
+            let mut candidate_files: Vec<(String, String)> = Vec::with_capacity(total_mods);
+            let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
+            let mut total_cand_bytes = 0usize;
+            for (idx, module) in modules_to_stage.into_iter().enumerate() {
+                let (cand_raw, path_attr) = inline_rust_candidate_spec(test, idx, total_mods)
+                    .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+                let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
+                let cand_key = portable_path_key(&candidate_path)?;
+                if !generated_keys.insert(cand_key.clone()) {
+                    return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
+                }
+                for rev in &revisions {
+                    for existing in rev.entries.keys() {
+                        if portable_path_key(existing)? == cand_key {
+                            return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
+                        }
                     }
                 }
+                let rewritten_body = rewrite_inline_rust_out_of_line_child_mods(
+                    &module.body,
+                    test,
+                    &module.mod_ident,
+                    &ref_paths,
+                );
+                total_cand_bytes = total_cand_bytes.saturating_add(rewritten_body.len());
+                if total_cand_bytes > MAXIMUM_CANDIDATE_BYTES {
+                    return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
+                }
+                candidate_files.push((candidate_path, rewritten_body));
+                decls.push(InlineRustHostModuleDecl {
+                    visibility: module.visibility,
+                    mod_ident: module.mod_ident,
+                    path_attr,
+                    preserved_attrs: module.preserved_attrs,
+                });
             }
-            let rewritten_body = rewrite_inline_rust_out_of_line_child_mods(
-                &module.body,
-                &test,
-                &module.mod_ident,
-                &ref_paths,
+            let reference_host = build_inline_rust_host_source(candidate_content, &decls);
+            let target_host = build_inline_rust_host_source(&target_raw, &decls);
+            let neutral_host = build_inline_rust_host_source(&neutral_raw, &decls);
+            if target_host.len() > MAXIMUM_OVERLAY_BYTES
+                || neutral_host.len() > MAXIMUM_OVERLAY_BYTES
+            {
+                return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+            }
+            inline_rust_plans.insert(
+                test.clone(),
+                InlineRustPlan {
+                    candidate_files,
+                    reference_host,
+                    target_host,
+                    neutral_host,
+                },
             );
-            total_cand_bytes = total_cand_bytes.saturating_add(rewritten_body.len());
-            if total_cand_bytes > MAXIMUM_CANDIDATE_BYTES {
-                return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
-            }
-            candidate_files.push((candidate_path, rewritten_body));
-            decls.push(InlineRustHostModuleDecl {
-                visibility: module.visibility,
-                mod_ident: module.mod_ident,
-                path_attr,
-                preserved_attrs: module.preserved_attrs,
-            });
         }
-        let reference_host = build_inline_rust_host_source(&candidate_content, &decls);
-        let target_host = build_inline_rust_host_source(&target_raw, &decls);
-        let neutral_host = build_inline_rust_host_source(&neutral_raw, &decls);
-        if target_host.len() > MAXIMUM_OVERLAY_BYTES || neutral_host.len() > MAXIMUM_OVERLAY_BYTES {
-            return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
-        }
-        Some(InlineRustPlan {
-            candidate_files,
-            reference_host,
-            target_host,
-            neutral_host,
-        })
-    } else {
-        None
-    };
-    let configured_adapter_obj =
-        std::fs::read_to_string(repository.join("assertledger.config.json"))
-            .or_else(|_| std::fs::read_to_string(repository.join("testforge.config.json")))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.get("adapter").cloned());
+    }
+    let configured_adapter_obj = read_configured_git_regression_adapter(&repository);
     let configured_adapter = configured_adapter_obj
         .as_ref()
         .and_then(|a| a.get("kind"))
         .and_then(Value::as_str)
         .map(String::from);
+    let candidate_content = &candidate_contents[0].1;
+    let adapter = git_regression_test_adapter_kind(
+        &test,
+        Some(candidate_content),
+        configured_adapter.as_deref(),
+    );
+    if candidate_contents.iter().any(|(path, content)| {
+        git_regression_test_adapter_kind(path, Some(content), configured_adapter.as_deref())
+            != adapter
+    }) {
+        return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
+    }
     let imports_specifier = |source: &str, file: &str, target_spec: &str| {
         engine_rs::test_closure::init_javascript_module_specifiers(source, file)
             .ok()
             .is_some_and(|specs| specs.iter().any(|spec| spec == target_spec))
     };
     let is_vitest = !is_cargo_test
-        && (imports_specifier(&candidate_content, &test, "vitest")
+        && (imports_specifier(candidate_content, &test, "vitest")
             || base_tests.iter().any(|bt| {
                 reference
                     .entries
@@ -2427,6 +2590,26 @@ async fn qualify(
         // package-identity consistency across revisions for all JS/TS adapters, and apply the
         // legacy zero-runtime-dependency restriction only to `node-test` / `bun-test`.
         assert_package_boundary(&revisions, is_vitest)?;
+    }
+
+    let mut effective_candidate_roots = Vec::new();
+    let mut effective_candidate_files = Vec::new();
+    let mut total_candidate_bytes = 0usize;
+    for (path, content) in &candidate_contents {
+        if let Some(plan) = inline_rust_plans.get(path) {
+            for (candidate_path, body) in &plan.candidate_files {
+                total_candidate_bytes = total_candidate_bytes.saturating_add(body.len());
+                effective_candidate_roots.push(candidate_path.clone());
+                effective_candidate_files.push(json!({ "path": candidate_path, "content": body }));
+            }
+        } else {
+            total_candidate_bytes = total_candidate_bytes.saturating_add(content.len());
+            effective_candidate_roots.push(path.clone());
+            effective_candidate_files.push(json!({ "path": path, "content": content }));
+        }
+    }
+    if total_candidate_bytes > MAXIMUM_CANDIDATE_BYTES {
+        return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
     }
 
     verify_no_symlink_components(&repository, &out)?;
@@ -2453,8 +2636,10 @@ async fn qualify(
     };
 
     let mut omitted = HashSet::new();
-    omitted.insert(portable_path_key(&test)?);
-    if let Some(ref plan) = inline_rust_plan {
+    for path in &tests {
+        omitted.insert(portable_path_key(path)?);
+    }
+    for plan in inline_rust_plans.values() {
         for (cand_path, _) in &plan.candidate_files {
             omitted.insert(portable_path_key(cand_path)?);
         }
@@ -2475,7 +2660,7 @@ async fn qualify(
     let result = async {
         let mut total_written = 0usize;
         for entry in reference.entries.values() {
-            if entry.path == test {
+            if tests.contains(&entry.path) {
                 continue;
             }
             let bytes = entry
@@ -2497,12 +2682,12 @@ async fn qualify(
                 .map_err(|e| e.to_string())?;
             f.write_all(bytes).map_err(|e| e.to_string())?;
         }
-        if let Some(ref plan) = inline_rust_plan {
+        for (test, plan) in &inline_rust_plans {
             total_written = total_written.saturating_add(plan.reference_host.len());
             if total_written > MAXIMUM_REPOSITORY_BYTES {
                 return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
             }
-            let host_path = snapshot.join(&test);
+            let host_path = snapshot.join(test);
             if let Some(parent) = host_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
@@ -2568,7 +2753,7 @@ async fn qualify(
             .filter(|v| !v.is_empty());
         let is_bun_test = !is_cargo_test
             && !is_vitest
-            && (imports_specifier(&candidate_content, &test, "bun:test")
+            && (imports_specifier(candidate_content, &test, "bun:test")
                 || base_tests.iter().any(|bt| {
                     reference
                         .entries
@@ -2578,7 +2763,7 @@ async fn qualify(
                         .is_some_and(|s| imports_specifier(s, bt, "bun:test"))
                 })
                 || configured_adapter.as_deref() == Some("bun-test"));
-        if !is_vitest && !is_bun_test && (test.ends_with(".jsx") || test.ends_with(".tsx")) {
+        if !is_vitest && !is_bun_test && tests.iter().any(|p| p.ends_with(".jsx") || p.ends_with(".tsx")) {
             return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
         }
         if is_cargo_test && is_container {
@@ -2617,8 +2802,7 @@ async fn qualify(
         let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
         let mut known_bug_files = changed_files(reference, target, &omitted)?;
         let mut neutral_files = changed_files(reference, neutral, &omitted)?;
-        let (effective_candidate_roots, effective_candidate_files): (Vec<String>, Vec<Value>) =
-            if let Some(ref plan) = inline_rust_plan {
+        for (test, plan) in &inline_rust_plans {
                 if plan.target_host != plan.reference_host {
                     let current_bytes: usize = known_bug_files
                         .iter()
@@ -2641,23 +2825,7 @@ async fn qualify(
                     }
                     neutral_files.push(json!({ "path": test, "content": plan.neutral_host }));
                 }
-                let roots = plan
-                    .candidate_files
-                    .iter()
-                    .map(|(p, _)| p.clone())
-                    .collect();
-                let files = plan
-                    .candidate_files
-                    .iter()
-                    .map(|(p, body)| json!({ "path": p, "content": body }))
-                    .collect();
-                (roots, files)
-            } else {
-                (
-                    vec![test.clone()],
-                    vec![json!({ "path": test, "content": candidate_content })],
-                )
-            };
+        }
         let inferred_cargo_package: Option<String> = if is_cargo_test
             && configured_cargo_package.is_none()
             && configured_cargo_test_target.is_none()
@@ -2665,7 +2833,7 @@ async fn qualify(
         {
             let mut selected_paths: Vec<String> =
                 Vec::with_capacity(1 + effective_candidate_roots.len() + base_tests.len());
-            selected_paths.push(test.clone());
+            selected_paths.extend(tests.iter().cloned());
             selected_paths.extend(effective_candidate_roots.iter().cloned());
             selected_paths.extend(base_tests.iter().cloned());
             infer_cargo_workspace_package(&snapshot, reference, target, neutral, &selected_paths)
@@ -2907,7 +3075,13 @@ async fn qualify(
         }
 
         let sealed = seal_manifest_artifact_value(source_manifest)?;
-        let summary_text = render_git_regression_summary(&sealed, options)?;
+        let mut summary_text = render_git_regression_summary(&sealed, options)?;
+        if tests.len() > 1 || !inline_rust_plans.is_empty() {
+            summary_text.push_str("\nSelected candidate files:\n");
+            for path in &effective_candidate_roots {
+                summary_text.push_str(&format!("- {path}\n"));
+            }
+        }
 
         verify_no_symlink_components(&repository, &out)?;
         let req_path = out_target.join("executed-request.json");

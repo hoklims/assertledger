@@ -522,11 +522,16 @@ pub fn run_hook_with_io(
             evaluate_manifest_file(&found_path, &rel_label, &effective_root, lang);
         (st, sum, sig, fresh)
     } else {
+        let missing_summary = if engine_rs::plug::resolve_git_dirs(&effective_root)
+            .is_some_and(|git| git.is_worktree)
+        {
+            brief::render_missing_worktree_manifest_brief(lang)
+        } else {
+            brief::render_missing_manifest_brief(lang)
+        };
         (
             ProofEvalStatus::Missing,
-            brief::render_missing_manifest_brief(lang)
-                .trim()
-                .to_string(),
+            missing_summary.trim().to_string(),
             "missing".to_string(),
             "missing",
         )

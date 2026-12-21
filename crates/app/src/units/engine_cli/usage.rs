@@ -22,7 +22,7 @@ Execution mode (choose one):
   --allow-unsafe-execution       Run locally (UNSANDBOXED) on reviewed code only
 
 Additional options:
-  --test <path>                  Regression test file (auto-detected from before..after diff if omitted;
+  --test <path>                  Regression test file (repeatable; auto-detected if exactly one changed;
                                  supports JS/TS test files, Rust tests/*.rs, and inline Rust #[cfg(test)] in src/*.rs)
   --before <git-ref>             Buggy commit ref (defaults to HEAD~1)
   --after <git-ref>              Fixed commit ref (defaults to HEAD)

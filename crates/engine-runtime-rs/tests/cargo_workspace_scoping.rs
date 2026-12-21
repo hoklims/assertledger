@@ -86,6 +86,7 @@ fn run_check_options(
         timeout_ms: Some(120_000),
         overwrite: true,
         sync_last_manifest: false,
+        ..Default::default()
     };
     (opts, exec)
 }
