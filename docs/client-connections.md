@@ -119,17 +119,28 @@ changed since. A proof names a commit in two cases:
 - `assertledger check` always does.
 - `assertledger verify --out .assertledger/last-manifest.json`, in a repository without uncommitted
   tracked changes, runs the campaign on the committed content of `HEAD`, exported from Git, instead of
-  the working directory. Ignored and untracked files are not part of it.
+  the working directory. Ignored and untracked files are not part of it. The proof covers that content;
+  its candidate tests come from the request and need not be committed.
 
-`verify` runs the request as declared, says why on stderr, and leaves the proof unbound when that is not
-possible: uncommitted tracked changes, a `repository.root` other than the Git top level, committed files
-left out by an exclusion, `include`, `includeDependencies`, a `test-closure` snapshot, a REFERENCE world
-that changes committed files, symbolic links or submodules, or a commit beyond the limits of `check`. It
-refuses to write the proof (`VERIFY_DECLARED_COMMIT_UNVERIFIED`) if the request itself declares a commit
-it could not establish. As for any manifest, replay does not authenticate a commit written by hand.
+In a Git repository, `verify` runs the request as declared, says why on stderr, and leaves the proof
+unbound when that is not possible:
+
+- uncommitted tracked changes, or a `repository.root` other than the Git top level;
+- committed files left out by an exclusion (`.assertledger/` itself is never part of a campaign),
+  `include`, `includeDependencies`, or a `test-closure` snapshot;
+- a REFERENCE world or a candidate that changes a committed file;
+- the Vitest adapter, which loads installed packages from the working directory, or an adapter option
+  that names the working directory: use `assertledger check`;
+- a commit that `check` cannot export either (executable files, symbolic links, submodules, size limits);
+- a declared REFERENCE provenance too long to carry the commit (1,024 bytes in total).
+
+If the request itself declares a commit that `verify` could not establish, it refuses to run
+(`VERIFY_DECLARED_COMMIT_UNVERIFIED`). This applies to `.assertledger/last-manifest.json` only: as for
+any manifest, replay does not authenticate a commit written by hand.
 
 Rewriting or committing `.assertledger/last-manifest.json`, `.assertledger/report.html`, or
-`.assertledger/.hook-last-state.json` does not invalidate a proof. Any other path does.
+`.assertledger/.hook-last-state.json` does not invalidate a proof. Any other change to a tracked file
+does.
 
 ## MCP Apps (`SEP-1865`) inline proof card
 

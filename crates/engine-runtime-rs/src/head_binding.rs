@@ -11,7 +11,7 @@ use crate::git_regression::{
     run_git_read_only,
 };
 use crate::verify::campaign_excludes;
-use engine_rs::common::{canonicalize, normalize_relative_path};
+use engine_rs::common::{canonicalize, node_realpath, normalize_relative_path};
 use engine_rs::engine::walk_files;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -131,9 +131,9 @@ fn omitted_file(request: &Value, export: &CommitExport) -> Result<Option<String>
         .map(String::from))
 }
 
-/// First REFERENCE overlay that is not byte-for-byte the committed file it replaces.
-fn overlay_difference(world: &Value, export: &CommitExport) -> Option<String> {
-    world
+/// First file of a world or candidate that differs from the commit. `may_add` tolerates new paths.
+fn changed_file(owner: &Value, export: &CommitExport, may_add: bool) -> Option<String> {
+    owner
         .get("files")
         .and_then(Value::as_array)
         .into_iter()
@@ -142,10 +142,44 @@ fn overlay_difference(world: &Value, export: &CommitExport) -> Option<String> {
             let path = overlay.get("path").and_then(Value::as_str)?;
             let content = overlay.get("content").and_then(Value::as_str)?;
             let same = normalize_relative_path(path).is_ok_and(|safe| {
-                fs::read(export.root().join(safe)).is_ok_and(|bytes| bytes == content.as_bytes())
+                match fs::read(export.root().join(safe)) {
+                    Ok(bytes) => bytes == content.as_bytes(),
+                    Err(err) => may_add && err.kind() == std::io::ErrorKind::NotFound,
+                }
             });
-            (!same).then(|| format!("the REFERENCE world changes {path}"))
+            (!same).then(|| path.to_string())
         })
+}
+
+/// Whether any string of the adapter configuration names the working directory, from which the
+/// campaign could then load content that is not in the commit.
+fn adapter_names_directory(adapter: &Value, directory: &Path) -> bool {
+    fn portable(text: &str) -> String {
+        let mut out = text.replace('\\', "/");
+        while out.contains("//") {
+            out = out.replace("//", "/");
+        }
+        if cfg!(windows) {
+            out.make_ascii_lowercase();
+        }
+        out
+    }
+    fn names(value: &Value, needles: &[String]) -> bool {
+        match value {
+            Value::String(text) => {
+                let text = portable(text);
+                needles.iter().any(|needle| text.contains(needle))
+            }
+            Value::Array(items) => items.iter().any(|item| names(item, needles)),
+            Value::Object(fields) => fields.values().any(|field| names(field, needles)),
+            _ => false,
+        }
+    }
+    let mut needles = vec![portable(&directory.to_string_lossy())];
+    if let Ok(real) = node_realpath(directory) {
+        needles.push(portable(&real.to_string_lossy()));
+    }
+    names(adapter, &needles)
 }
 
 /// Moves a validated verification `request` onto the exact content of the commit checked out at
@@ -197,10 +231,35 @@ async fn try_bind(
         return Err("tracked files have uncommitted changes".to_string());
     }
 
-    let unavailable = |code: String| format!("the committed content cannot be used: {code}");
+    let adapter = request.get("adapter").unwrap_or(&Value::Null);
+    if adapter.get("kind").and_then(Value::as_str) == Some("vitest") {
+        return Err(
+            "Vitest loads installed packages from the working directory; use `assertledger check`"
+                .to_string(),
+        );
+    }
+    if adapter_names_directory(adapter, root) {
+        return Err("the adapter configuration names the working directory".to_string());
+    }
+
+    let unavailable = |code: String| match code.as_str() {
+        "GIT_UNSUPPORTED_ENTRY_MODE" => {
+            "the commit contains an executable file, a symbolic link, or a submodule".to_string()
+        }
+        _ => format!("the committed content cannot be used: {code}"),
+    };
     let export = export_head(root).await.map_err(unavailable)?;
     if let Some(path) = omitted_file(request, &export).map_err(unavailable)? {
         return Err(format!("the campaign leaves out the committed file {path}"));
+    }
+    if let Some(path) = request
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|candidate| changed_file(candidate, &export, true))
+    {
+        return Err(format!("a candidate changes the committed file {path}"));
     }
 
     let mut bound = request.clone();
@@ -213,8 +272,8 @@ async fn try_bind(
         .flatten()
         .filter(|world| is_reference(world))
     {
-        if let Some(reason) = overlay_difference(world, &export) {
-            return Err(reason);
+        if let Some(path) = changed_file(world, &export, false) {
+            return Err(format!("the REFERENCE world changes {path}"));
         }
         let provenance = canonicalize(&json!({
             "format": "assertledger-head-binding/1",
@@ -257,18 +316,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_reference_that_is_not_a_commit_id_never_reaches_git_as_an_option() {
-        let root = std::env::temp_dir().join(format!(
-            "assertledger-head-binding-option-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("mkdir");
-        let git = |args: &[&str]| {
+    struct Repo(std::path::PathBuf);
+
+    impl Repo {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "assertledger-head-binding-{label}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("src")).expect("mkdir");
+            fs::write(root.join("src/lib.js"), "export const a = 1;\n").expect("write");
+            let repo = Self(root);
+            repo.git(&["init", "-q"]);
+            repo.git(&["config", "core.autocrlf", "false"]);
+            repo.git(&["add", "-A"]);
+            repo.git(&["commit", "-q", "-m", "initial"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) {
             let status = std::process::Command::new("git")
                 .args(args)
-                .current_dir(&root)
+                .current_dir(&self.0)
                 .envs([
                     ("GIT_AUTHOR_NAME", "Test"),
                     ("GIT_AUTHOR_EMAIL", "test@example.com"),
@@ -277,22 +347,98 @@ mod tests {
                 ])
                 .status()
                 .expect("spawn git");
-            assert!(status.success());
-        };
-        git(&["init", "-q"]);
-        git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
-        let head = run_git_read_only(&root, &["rev-parse", "HEAD"]).expect("head");
+            assert!(status.success(), "git {args:?}");
+        }
+
+        fn request(&self) -> Value {
+            json!({
+                "repository": { "root": self.0.to_string_lossy(), "exclude": [] },
+                "adapter": { "kind": "cargo-test", "executable": "cargo", "baseTests": ["t"] },
+                "candidateRoots": ["."],
+                "worlds": [{ "id": "ref", "kind": "REFERENCE", "provenance": "p", "files": [] }],
+                "candidates": [{ "id": "c", "files": [{ "path": "tests/new.js", "content": "x" }] }]
+            })
+        }
+
+        async fn unbound_reason(&self, request: &Value) -> Option<String> {
+            match bind_reference_to_head(&self.0, &self.0, request).await {
+                HeadBinding::Unbound { reason } => Some(reason),
+                HeadBinding::Bound { .. } => None,
+                HeadBinding::NoCommit => panic!("the repository has a commit"),
+            }
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_can_reach_the_working_directory_is_not_bound() {
+        let repo = Repo::new("reach");
+        assert_eq!(repo.unbound_reason(&repo.request()).await, None);
+
+        let mut vitest = repo.request();
+        vitest["adapter"]["kind"] = json!("vitest");
+        let reason = repo.unbound_reason(&vitest).await.expect("vitest");
+        assert!(reason.contains("assertledger check"), "{reason}");
+
+        let native = repo.0.to_string_lossy().into_owned();
+        for path in [native.replace('\\', "/"), native.replace('/', "\\"), native] {
+            if cfg!(unix) && path.contains('\\') {
+                continue;
+            }
+            let mut request = repo.request();
+            request["adapter"]["extraArgs"] = json!([
+                "--config",
+                format!("patch.crates-io.x.path=\"{path}/ignored\"")
+            ]);
+            let reason = repo.unbound_reason(&request).await.expect("adapter path");
+            assert!(reason.contains("working directory"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_candidate_that_changes_committed_files_is_not_bound() {
+        let repo = Repo::new("candidate");
+        let mut request = repo.request();
+        request["candidates"][0]["files"][0]["path"] = json!("src/lib.js");
+        let reason = repo.unbound_reason(&request).await.expect("changed file");
+        assert!(
+            reason.contains("candidate") && reason.contains("src/lib.js"),
+            "{reason}"
+        );
+        request["candidates"][0]["files"][0]["content"] = json!("export const a = 1;\n");
+        assert_eq!(repo.unbound_reason(&request).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_entry_is_explained() {
+        let repo = Repo::new("entry");
+        repo.git(&["update-index", "--chmod=+x", "src/lib.js"]);
+        repo.git(&["commit", "-q", "-m", "executable"]);
+        repo.git(&["config", "core.fileMode", "false"]);
+        let reason = repo.unbound_reason(&repo.request()).await.expect("mode");
+        assert!(reason.contains("executable file"), "{reason}");
+    }
+
+    #[test]
+    fn a_reference_that_is_not_a_commit_id_never_reaches_git_as_an_option() {
+        let repo = Repo::new("option");
+        let root = &repo.0;
+        let head = run_git_read_only(root, &["rev-parse", "HEAD"]).expect("head");
         let head = String::from_utf8(head.stdout).expect("utf8");
         let head = head.trim();
 
-        assert!(commits_differ_only_by_evidence(&root, head, head));
+        assert!(commits_differ_only_by_evidence(root, head, head));
         for reference in ["--output=written-by-option", "HEAD", "", &head[..12]] {
             assert!(
-                !commits_differ_only_by_evidence(&root, reference, head),
+                !commits_differ_only_by_evidence(root, reference, head),
                 "{reference:?}"
             );
         }
         assert!(!root.join("written-by-option").exists());
-        let _ = fs::remove_dir_all(&root);
     }
 }

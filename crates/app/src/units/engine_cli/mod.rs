@@ -2728,7 +2728,11 @@ fn optional_flag_eq(
 /// (`<root>/.assertledger/last-manifest.json`).
 fn gate_manifest_root(path: &Path) -> Option<PathBuf> {
     let directory = path.parent()?;
-    (path.file_name()? == "last-manifest.json" && directory.file_name()? == ".assertledger")
+    // Case-insensitive file systems reach the same file through any spelling.
+    let is = |name: Option<&std::ffi::OsStr>, expected: &str| {
+        name.is_some_and(|name| name.eq_ignore_ascii_case(expected))
+    };
+    (is(path.file_name(), "last-manifest.json") && is(directory.file_name(), ".assertledger"))
         .then(|| directory.parent().map(Path::to_path_buf))?
 }
 
@@ -4458,8 +4462,8 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 Some(root) => block_on_future(bind_reference_to_head(root, cwd, &authorized))?,
                 None => HeadBinding::NoCommit,
             };
-            // `export` holds the committed content the campaign runs on until the command returns.
-            let (authorized, export) = match binding {
+            // `_export` holds the committed content the campaign runs on until the command returns.
+            let (authorized, _export) = match binding {
                 HeadBinding::Bound { request, export } => {
                     let _ = writeln!(
                         stderr,
@@ -4468,7 +4472,7 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                     );
                     (request, Some(export))
                 }
-                _ if gate_root.is_some() && declares_reference_commit(&authorized) => {
+                HeadBinding::Unbound { .. } if declares_reference_commit(&authorized) => {
                     return Some(emit_engine_error(
                         "VERIFY_DECLARED_COMMIT_UNVERIFIED",
                         stderr,
@@ -4484,17 +4488,10 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 }
                 HeadBinding::NoCommit => (authorized, None),
             };
-            // As in `check`, Vitest resolves its installed packages from the checkout.
-            let vitest_dependency_root = export
-                .is_some()
-                .then(|| gate_root.clone())
-                .flatten()
-                .filter(|_| authorized["adapter"]["kind"] == "vitest");
-
             let runtime_options = VerifyCampaignOptions {
                 container_runtime_command,
                 container_transport,
-                vitest_dependency_root,
+                vitest_dependency_root: None,
             };
             let (result, infra_diagnostics) = match block_on_future(
                 verify_campaign_with_diagnostics(authorized, &runtime_options),

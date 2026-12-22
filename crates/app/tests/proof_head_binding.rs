@@ -288,7 +288,7 @@ fn verify_never_claims_head_when_the_reference_world_is_not_head() {
 }
 
 #[test]
-fn an_edit_during_the_campaign_cannot_reach_the_proof() {
+fn an_edit_during_the_campaign_does_not_invalidate_the_proof_of_the_commit() {
     let repo = Repo::new("moving");
     // Stands in for someone breaking the checkout while the campaign runs.
     let source = serde_json::to_string(&repo.path.join("src/is-even.js")).expect("js string");
@@ -306,6 +306,67 @@ fn an_edit_during_the_campaign_cannot_reach_the_proof() {
     assert_eq!(repo.push_gate(), Some(1), "the checkout is modified");
     repo.git(&["checkout", "-q", "--", "src"]);
     assert_eq!(repo.push_gate(), Some(0), "the commit itself is proven");
+}
+
+#[test]
+fn a_cargo_campaign_is_bound_to_its_commit() {
+    let library = |body: &str| {
+        format!(
+            "pub fn clamp(px: i32) -> i32 {{ {body} }}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn keeps() {{ assert_eq!(super::clamp(64), 64); }}\n}}\n"
+        )
+    };
+    let repo = Repo::new("cargo");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write(
+        "Cargo.lock",
+        "version = 3\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write("src/lib.rs", &library("px.max(16)"));
+    repo.commit("cargo package");
+    // Cargo's own output is untracked and must not matter.
+    repo.write("target/debug/leftover.txt", "build output\n");
+
+    let mut request = repo.request(json!([]), CANDIDATE);
+    request["schemaVersion"] = json!("6.0.0");
+    request["repository"] = json!({
+        "root": repo.root(), "exclude": [], "includeDependencies": false, "git": "excluded",
+        "snapshot": "repository", "include": []
+    });
+    request["adapter"] =
+        json!({ "kind": "cargo-test", "executable": "cargo", "baseTests": ["tests::keeps"] });
+    request["isolation"]["environmentAllowlist"] = json!([
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME"
+    ]);
+    request["candidateRoots"] = json!(["tests"]);
+    request["budgets"]["timeoutMsPerExecution"] = json!(120_000);
+    request["policy"]["requiredAttempts"] = json!(1);
+    request["worlds"][1]["files"] = json!([{ "path": "src/lib.rs", "content": library("px") }]);
+    request["worlds"][2]["files"] =
+        json!([{ "path": "src/lib.rs", "content": library("if px < 16 { 16 } else { px }") }]);
+    request["candidates"][0]["files"] = json!([{
+        "path": "tests/clamp.rs",
+        "content": "#[test]\nfn clamps_small_sizes() { assert_eq!(demo::clamp(4), 16); }\n"
+    }]);
+    let output = repo.run_request(GATE_MANIFEST, request);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr_of(&output)
+    );
+    assert_eq!(repo.push_gate(), Some(0));
 }
 
 /// Runs `request`, restores a clean checkout, and requires that the push gate refuses the result
