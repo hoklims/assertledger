@@ -1,5 +1,35 @@
 # Changelog
 
+## [3.18.0] - 2026-12-22
+
+AssertLedger v3.18.0 makes the guided `verify` workflow usable with the strict gate, binds its proofs
+to the commit they actually cover, and stops strict `Stop` hooks from blocking every answer while work
+is in progress:
+
+- **`verify --out .assertledger/last-manifest.json` now proves a commit (`head_binding.rs`)**:
+  - The guided workflow recommends this command, but its manifests never named a commit, so
+    `hook --strict` refused every one of them as `unbound`, whatever the user did.
+  - Without uncommitted tracked changes, the campaign now runs on the content of `HEAD` exported from Git
+    objects, with the same export and limits as `check`, and its REFERENCE provenance names that commit.
+    Ignored files, untracked files, converted line endings, and concurrent edits cannot enter the proof.
+  - **Behaviour change**: a campaign that relied on ignored files, such as build output, must now produce
+    them itself or write its manifest elsewhere. Any other `--out` path is unaffected.
+  - When the request does not see the whole commit and nothing else, it runs as declared and says why on
+    stderr. A request that declares a commit `verify` could not establish is refused
+    (`VERIFY_DECLARED_COMMIT_UNVERIFIED`).
+- **A proof no longer invalidates itself (`git_regression.rs`, `unix_cli.rs`)**:
+  - Rewriting or committing `.assertledger/last-manifest.json`, `.assertledger/report.html`, or
+    `.assertledger/.hook-last-state.json` keeps the proof current. Any other tracked change, including
+    lookalikes, renames, and submodule bumps hidden by `.gitmodules`, does not.
+- **Strict `Stop` hooks gate evidence, not work in progress (`hook_cli.rs`)**:
+  - **Behaviour change**: on an explicit `Stop` event, `claude-code`, `cursor`, and `codex` hooks still
+    block missing, tampered, or unverified evidence, but only report intact evidence that is not current.
+    Edits are uncommitted when a turn ends, so that check could not be satisfied. Every other event and
+    `hook git --strict` are as strict as before.
+- **Hardening**: a commit read from a manifest must be a full object id before it is passed to Git.
+
+See [What makes a proof current](docs/client-connections.md#what-makes-a-proof-current).
+
 ## [3.17.0] - 2026-12-21
 
 AssertLedger v3.17.0 completes Docker container isolation across all four native test adapters,

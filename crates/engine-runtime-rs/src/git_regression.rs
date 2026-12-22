@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::container::{ContainerExecution, prepare_container_backend, run_container_execution};
+use crate::head_binding::is_evidence_output;
 use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
 use engine_rs::common::{
     assert_safe_relative_path, canonicalize, node_realpath, portable_path_key, sha256_canonical,
@@ -22,7 +23,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -509,44 +510,50 @@ pub enum GitWorkingTreeStatus {
     Indeterminate,
 }
 
+/// Runs one read-only Git command in `root` (argv-only, zero shells), isolated from the caller's
+/// Git environment, repository-controlled `fsmonitor`, replace objects, and pathspec magic.
+pub(crate) fn run_git_read_only(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.ignoreStat=false",
+            "-c",
+            "core.pager=cat",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GCM_INTERACTIVE", "Never");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output().ok()
+}
+
 /// Checks whether tracked and staged files in `root` match `HEAD` (argv-only, zero shells).
 /// Clears `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` so invoking from inside a Git hook
 /// (such as `pre-push`) still inspects `root` accurately, disables repo-controlled `fsmonitor`
 /// and `core.ignoreStat`, and fails closed if any tracked index entry carries `assume-unchanged`
 /// or `skip-worktree` flags that could mask uncommitted edits.
+///
+/// Changes to AssertLedger's own evidence outputs are not counted: they never enter a campaign
+/// snapshot, and writing a proof must not invalidate it.
 pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
-    let run_git_ro = |args: &[&str]| -> Option<std::process::Output> {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C")
-            .arg(root)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.ignoreStat=false",
-                "-c",
-                "core.pager=cat",
-            ])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GCM_INTERACTIVE", "Never");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.output().ok()
-    };
-
     // 1. Fail closed if any tracked index entry uses `--assume-unchanged` (lowercase tag)
     //    or `--skip-worktree` (`S`/`s`) or any non-normal status tag other than `H `.
-    let Some(ls_out) = run_git_ro(&["ls-files", "-v", "-z"]) else {
+    let Some(ls_out) = run_git_read_only(root, &["ls-files", "-v", "-z"]) else {
         return GitWorkingTreeStatus::Indeterminate;
     };
     if !ls_out.status.success() {
@@ -562,19 +569,30 @@ pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
     }
 
     // 2. Check tracked, staged, and submodule changes against HEAD.
-    let Some(status_out) = run_git_ro(&[
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=no",
-        "--ignore-submodules=none",
-        "-z",
-    ]) else {
+    let Some(status_out) = run_git_read_only(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+            "--no-renames",
+            "-z",
+        ],
+    ) else {
         return GitWorkingTreeStatus::Indeterminate;
     };
     if !status_out.status.success() {
         return GitWorkingTreeStatus::Indeterminate;
     }
-    if status_out.stdout.is_empty() {
+    // Without rename detection every entry is `XY <path>`, so a move out of product code still
+    // reports the product path.
+    let only_evidence = status_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .all(|entry| entry.get(3..).is_some_and(is_evidence_output));
+    if only_evidence {
         GitWorkingTreeStatus::Clean
     } else {
         GitWorkingTreeStatus::Dirty
@@ -850,6 +868,137 @@ async fn resolve_revision(
         tree,
         entries,
     })
+}
+
+/// Object format of `repository`, which must be the real path of a Git top level.
+async fn repository_object_format(
+    repository: &Path,
+    budget: &mut GitBudget,
+) -> Result<String, String> {
+    let top_raw = one_line(
+        run_git_text(
+            repository,
+            &["rev-parse", "--show-toplevel"],
+            budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_REPOSITORY_INVALID",
+    )?;
+    let top_level =
+        node_realpath(Path::new(&top_raw)).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
+    if top_level != *repository {
+        return Err("GIT_REPOSITORY_ROOT_REQUIRED".to_string());
+    }
+    let object_format = one_line(
+        run_git_text(
+            repository,
+            &["rev-parse", "--show-object-format"],
+            budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_OBJECT_FORMAT_INVALID",
+    )?;
+    if object_format != "sha1" && object_format != "sha256" {
+        return Err("GIT_OBJECT_FORMAT_INVALID".to_string());
+    }
+    Ok(object_format)
+}
+
+/// Writes the loaded blobs of `revision` into the empty directory `into`, except `skip`.
+/// Returns the number of bytes written.
+fn write_revision(
+    revision: &ResolvedRevision,
+    skip: &[String],
+    into: &Path,
+) -> Result<usize, String> {
+    let mut total_written = 0usize;
+    for entry in revision.entries.values() {
+        if skip.contains(&entry.path) {
+            continue;
+        }
+        let bytes = entry
+            .bytes
+            .as_deref()
+            .ok_or_else(|| "GIT_BLOB_MISSING".to_string())?;
+        total_written = total_written.saturating_add(bytes.len());
+        if total_written > MAXIMUM_REPOSITORY_BYTES {
+            return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+        }
+        let file_path = into.join(&entry.path);
+        if let Some(parent) = file_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(total_written)
+}
+
+/// The exact content of one commit, written from Git objects into a private directory that is
+/// removed on drop.
+#[derive(Debug)]
+pub struct CommitExport {
+    pub commit: String,
+    pub tree: String,
+    paths: Vec<String>,
+    directory: PathBuf,
+}
+
+impl CommitExport {
+    pub fn root(&self) -> PathBuf {
+        self.directory.join("repository")
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.paths.iter().map(String::as_str)
+    }
+}
+
+impl Drop for CommitExport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Exports the commit checked out at `repository`, within the same limits as `check`.
+pub(crate) async fn export_head(repository: &Path) -> Result<CommitExport, String> {
+    let repository = node_realpath(repository).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
+    let mut budget = GitBudget::new();
+    let object_format = repository_object_format(&repository, &mut budget).await?;
+    let mut revisions = [resolve_revision(
+        &repository,
+        "HEAD",
+        "reference",
+        &object_format,
+        &mut budget,
+    )
+    .await?];
+    load_blobs(&repository, &mut revisions, &mut budget).await?;
+    let [revision] = revisions;
+
+    let seq = GIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let directory = std::env::temp_dir().join(format!(
+        "assertledger-head-export-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+    let export = CommitExport {
+        commit: revision.commit.clone(),
+        tree: revision.tree.clone(),
+        paths: revision.entries.keys().cloned().collect(),
+        directory,
+    };
+    std::fs::create_dir(export.root()).map_err(|e| e.to_string())?;
+    write_revision(&revision, &[], &export.root())?;
+    Ok(export)
 }
 
 async fn load_blobs(
@@ -2461,36 +2610,7 @@ async fn qualify(
     }
 
     let mut budget = GitBudget::new();
-    let top_raw = one_line(
-        run_git_text(
-            &repository,
-            &["rev-parse", "--show-toplevel"],
-            &mut budget,
-            IDENTITY_OUTPUT_LIMIT,
-            None,
-        )
-        .await?,
-        "GIT_REPOSITORY_INVALID",
-    )?;
-    let top_level =
-        node_realpath(Path::new(&top_raw)).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
-    if top_level != repository {
-        return Err("GIT_REPOSITORY_ROOT_REQUIRED".to_string());
-    }
-    let object_format = one_line(
-        run_git_text(
-            &repository,
-            &["rev-parse", "--show-object-format"],
-            &mut budget,
-            IDENTITY_OUTPUT_LIMIT,
-            None,
-        )
-        .await?,
-        "GIT_OBJECT_FORMAT_INVALID",
-    )?;
-    if object_format != "sha1" && object_format != "sha256" {
-        return Err("GIT_OBJECT_FORMAT_INVALID".to_string());
-    }
+    let object_format = repository_object_format(&repository, &mut budget).await?;
 
     let after_ref = options.after.as_deref().unwrap_or("HEAD");
     let reference = resolve_revision(
@@ -2785,30 +2905,7 @@ async fn qualify(
     std::fs::create_dir(&snapshot).map_err(|e| e.to_string())?;
 
     let result = async {
-        let mut total_written = 0usize;
-        for entry in reference.entries.values() {
-            if tests.contains(&entry.path) {
-                continue;
-            }
-            let bytes = entry
-                .bytes
-                .as_deref()
-                .ok_or_else(|| "GIT_BLOB_MISSING".to_string())?;
-            total_written = total_written.saturating_add(bytes.len());
-            if total_written > MAXIMUM_REPOSITORY_BYTES {
-                return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
-            }
-            let file_path = snapshot.join(&entry.path);
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file_path)
-                .map_err(|e| e.to_string())?;
-            f.write_all(bytes).map_err(|e| e.to_string())?;
-        }
+        let mut total_written = write_revision(reference, &tests, &snapshot)?;
         for (test, plan) in &inline_rust_plans {
             total_written = total_written.saturating_add(plan.reference_host.len());
             if total_written > MAXIMUM_REPOSITORY_BYTES {

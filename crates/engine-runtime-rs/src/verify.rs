@@ -671,7 +671,41 @@ fn path_may_enter_include(rel: &str, includes: &[String]) -> bool {
     })
 }
 
-fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
+/// Names a campaign leaves out of its repository snapshot: the request's own exclusions, the fixed
+/// ones, and heavy directories that no declared path refers to.
+pub(crate) fn campaign_excludes(
+    request: &Value,
+    repo_includes: &[String],
+) -> Result<HashSet<String>, String> {
+    let strings = |value: Option<&Value>| -> Vec<String> {
+        value
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect()
+    };
+    let repo = request.get("repository");
+    let declared_base_tests = strings(request.get("adapter").and_then(|a| a.get("baseTestFiles")));
+    let declared_cand_roots = strings(request.get("candidateRoots"));
+    let mut combined_excludes = strings(repo.and_then(|r| r.get("exclude")));
+    for heavy in VERIFY_DEFAULT_HEAVY_EXCLUDES {
+        if !is_referenced_by_paths(heavy, repo_includes)
+            && !is_referenced_by_paths(heavy, &declared_base_tests)
+            && !is_referenced_by_paths(heavy, &declared_cand_roots)
+        {
+            combined_excludes.push((*heavy).to_string());
+        }
+    }
+    let mut excludes = effective_excludes(&combined_excludes)?;
+    if repo.and_then(|r| r.get("includeDependencies")) == Some(&Value::Bool(true)) {
+        excludes.remove("node_modules");
+    }
+    Ok(excludes)
+}
+
+pub(crate) fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
     paths.iter().any(|p| {
         p.replace('\\', "/")
             .split('/')
@@ -799,16 +833,6 @@ pub async fn verify_campaign_with_diagnostics(
         .and_then(Value::as_str)
         .ok_or_else(|| "INVALID_REPOSITORY_ROOT".to_string())?;
     let root = node_realpath(Path::new(raw_root)).map_err(|e| e.to_string())?;
-    let repo_excludes: Vec<String> = repo
-        .get("exclude")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
     let repo_includes: Vec<String> = if matches!(schema_version.as_str(), "5.0.0" | "6.0.0") {
         let mut inc: Vec<String> = repo
             .get("include")
@@ -826,44 +850,7 @@ pub async fn verify_campaign_with_diagnostics(
     } else {
         Vec::new()
     };
-    let declared_base_tests: Vec<String> = request
-        .get("adapter")
-        .and_then(|a| a.get("baseTestFiles"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let declared_cand_roots: Vec<String> = request
-        .get("candidateRoots")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut combined_excludes = repo_excludes.clone();
-    for heavy in VERIFY_DEFAULT_HEAVY_EXCLUDES {
-        if !is_referenced_by_paths(heavy, &repo_includes)
-            && !is_referenced_by_paths(heavy, &declared_base_tests)
-            && !is_referenced_by_paths(heavy, &declared_cand_roots)
-        {
-            combined_excludes.push((*heavy).to_string());
-        }
-    }
-    let mut excludes = effective_excludes(&combined_excludes)?;
-    let include_dependencies = repo
-        .get("includeDependencies")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if include_dependencies {
-        excludes.remove("node_modules");
-    }
+    let excludes = campaign_excludes(&request, &repo_includes)?;
     let collect_links = matches!(schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0");
     let include_enter_filter = |rel: &str| path_may_enter_include(rel, &repo_includes);
     let mut inventory = if repo_includes.is_empty() {

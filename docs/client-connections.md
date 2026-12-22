@@ -103,8 +103,47 @@ assertledger hook git         [--root DIR] [--manifest PATH] [--strict] [--lang 
   `assertledger-manifest.json`.
 - **Advisory by default**: exits `0` with a concise `--brief` summary even when no manifest is
   present.
-- **Opt-in `--strict` mode**: fails closed on invalid or tampered evidence (`continue: false` and
-  exit `2` for `claude-code` and `cursor`; exit `1` for `codex` and `git`).
+- **Opt-in `--strict` mode**: fails closed on missing, invalid, or tampered evidence (`continue: false`
+  and exit `2` for `claude-code` and `cursor`; exit `1` for `codex` and `git`), and on intact evidence
+  that does not describe the current checkout (`dirty`, `stale`, `unbound`).
+- **Turn end is not delivery**: on an explicit `Stop` event, the strict agent hooks still block missing,
+  broken, or unverified evidence, but only report intact evidence that is not current. Work in progress
+  is uncommitted by nature, so no proof could satisfy that check on every answer. Claude Code and
+  Cursor hooks do not repeat an unchanged report. `hook git --strict` enforces it before a push.
+
+### What makes a proof current
+
+A proof is current when it names a commit with the same content as `HEAD` and no tracked file has
+changed since. A proof names a commit in two cases:
+
+- `assertledger check` always does.
+- `assertledger verify --out .assertledger/last-manifest.json`, in a repository without uncommitted
+  tracked changes, runs the campaign on the committed content of `HEAD`, exported from Git, instead of
+  the working directory. Ignored and untracked files are not part of it. The proof covers that content;
+  its candidate tests come from the request and need not be committed.
+
+In a Git repository, `verify` runs the request as declared, says why on stderr, and leaves the proof
+unbound when that is not possible:
+
+- a commit that Git cannot read, uncommitted tracked changes, or a `repository.root` other than the Git
+  top level;
+- committed files left out by an exclusion (`.assertledger/` itself is never part of such a campaign,
+  and tests must not live there), `include`, `includeDependencies`, or a `test-closure` snapshot;
+- a REFERENCE world or a candidate that changes a committed file;
+- the Vitest adapter, which loads installed packages from the working directory: use
+  `assertledger check`;
+- an adapter option with an absolute path, a URL, or a parent (`..`) segment, or an executable inside the
+  working directory;
+- a commit that `check` cannot export either (executable files, symbolic links, submodules, size limits);
+- a declared REFERENCE provenance too long to carry the commit (1,024 bytes in total).
+
+If the request itself declares a commit that `verify` could not establish, it refuses to run
+(`VERIFY_DECLARED_COMMIT_UNVERIFIED`). This applies to `.assertledger/last-manifest.json` only: as for
+any manifest, replay does not authenticate a commit written by hand.
+
+Rewriting or committing `.assertledger/last-manifest.json`, `.assertledger/report.html`, or
+`.assertledger/.hook-last-state.json` does not invalidate a proof. Any other change to a tracked file
+does.
 
 ## MCP Apps (`SEP-1865`) inline proof card
 

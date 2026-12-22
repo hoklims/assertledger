@@ -99,7 +99,10 @@ Execute a v2-v6 verification campaign and emit a cryptographically sealed
 evidence manifest.
 
 Options:
-  --out <path>                   Write the JSON manifest directly to a UTF-8 file (no BOM)
+  --out <path>                   Write the JSON manifest directly to a UTF-8 file (no BOM).
+                                 With .assertledger/last-manifest.json and no uncommitted tracked
+                                 change, runs on the committed content of HEAD and names that
+                                 commit, as the strict hooks require
   --container-runtime <json>     Container runtime argv JSON
   --container-transport <mode>   Container transport mode
   --allow-unsafe-execution       Authorize UNSANDBOXED trusted-local execution
