@@ -30,7 +30,7 @@ permission dans son message. Le mode conteneur n’est pas encore exposé par MC
 - le test candidat doit être un fichier `.js`, `.mjs` ou `.cjs` utilisant les modules Node intégrés et des imports relatifs ;
 - les dépendances d’exécution déclarées ne sont pas transportées ;
 - le test de base doit être explicitement indiqué et identique dans les trois révisions ; les contrôles doivent découvrir au moins un vrai test ;
-- les ensembles de chemins doivent rester identiques après retrait du test candidat ; les ajouts, suppressions, renommages, liens, sous-modules et modes exécutables sont refusés ;
+- hors des répertoires exclus, les fichiers texte UTF-8 peuvent être ajoutés, supprimés ou renommés dans la limite de 1 Mio cumulé pour les trois mondes. Les liens, sous-modules et modes exécutables restent refusés ;
 - une révision neutre identique à la révision corrigée est acceptée comme contrôle répété, sans preuve indépendante de robustesse ;
 - le rejeu vérifie l’intégrité du manifeste, mais ne réauthentifie pas les objets Git ni l’exécution passée.
 

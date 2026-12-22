@@ -1039,16 +1039,19 @@ pub async fn verify_campaign_with_diagnostics(
         }
         portable_spellings.insert(key, existing.clone());
     }
-    for overlay_owner in worlds.iter().chain(candidates.iter()) {
+    let mut world_adds_rust_source = false;
+    for (index, overlay_owner) in worlds.iter().chain(candidates.iter()).enumerate() {
         if let Some(files) = overlay_owner.get("files").and_then(Value::as_array) {
             for f in files {
                 if let Some(raw_path) = f.get("path").and_then(Value::as_str) {
                     let safe = normalize_relative_path(raw_path)?;
                     let key = engine_rs::common::portable_path_key(&safe)?;
-                    if let Some(prev) = portable_spellings.get(&key)
-                        && prev != &safe
-                    {
-                        return Err("PORTABLE_PATH_COLLISION".to_string());
+                    if let Some(prev) = portable_spellings.get(&key) {
+                        if prev != &safe {
+                            return Err("PORTABLE_PATH_COLLISION".to_string());
+                        }
+                    } else if index < worlds.len() && key.ends_with(".rs") {
+                        world_adds_rust_source = true;
                     }
                     portable_spellings.insert(key, safe);
                 }
@@ -1234,6 +1237,8 @@ pub async fn verify_campaign_with_diagnostics(
         == "cargo-test"
         && container_backend.is_none()
         && cargo_overlays_clean
+        // The snapshot lacks these paths and any targets Cargo auto-discovers from them.
+        && !world_adds_rust_source
         && !candidates.is_empty()
     {
         let pre_cfg = CargoVerifyConfig {

@@ -146,9 +146,13 @@ pub(super) fn emit_check_error(
             "The synthetic inline candidate module path already exists in one of the Git revisions.",
             "Rename or remove any `__assertledger_inline_cand.rs` file from the repository, or place the regression test in `tests/`.",
         ),
-        "GIT_UNSUPPORTED_TOPOLOGY_DRIFT" => (
-            "Other files were added, removed, or renamed between --before, --after, and --neutral; 'assertledger check' requires identical file topology outside --test.",
-            "Use commits whose file set differs only by --test, or run 'assertledger verify' with explicit world overlays.",
+        "GIT_PATH_TOPOLOGY_COLLISION" => (
+            "A file path conflicts with another file or directory in a test world.",
+            "Check that each --test path can be written in all three revisions without replacing another file or directory.",
+        ),
+        "GIT_WORLD_OVERLAY_UNSUPPORTED" => (
+            "A file cannot be represented safely in a Git world overlay.",
+            "Check overlay limits and use UTF-8 text files without NUL bytes outside excluded directories such as target and node_modules.",
         ),
         other if other.starts_with("GIT_BASE_TESTS_NOT_DISCOVERED") => (
             "One or more control worlds failed to discover and pass the baseline tests (see the diagnostic detail in reasonCode).",

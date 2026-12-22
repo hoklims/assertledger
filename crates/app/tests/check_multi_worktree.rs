@@ -415,6 +415,7 @@ fn multiple_tests_execute_both_node_files_in_three_worlds() {
     let manifest = output_json(&out);
     assert_eq!(manifest["decision"]["status"], "VERIFIED");
     assert_observations(&manifest);
+    assert_eq!(executed_worlds(&repo)[0]["files"], json!([]));
     assert!(
         fs::read_to_string(repo.0.join(".assertledger/check-evidence/summary.md"))
             .unwrap()
@@ -537,8 +538,9 @@ fn multiple_tests_execute_inline_lib_and_main_without_path_collision() {
     repo.write("src/main.rs", "fn value() -> i32 { 0 }\nfn main() {}\n");
     repo.write("tests/base.rs", "#[test] fn baseline() {}\n");
     repo.commit();
+    repo.write("src/helper.rs", "pub fn value() -> i32 { 2 }\n");
     for (path, main) in [("src/lib.rs", ""), ("src/main.rs", "fn main() {}\n")] {
-        repo.write(path, &format!("pub fn value() -> i32 {{ 2 }}\n{main}#[cfg(test)] mod tests {{ #[test] fn regression() {{ assert_eq!(super::value(), 2); }} }}\n"));
+        repo.write(path, &format!("mod helper; pub use helper::value;\n{main}#[cfg(test)] mod tests {{ #[test] fn regression() {{ assert_eq!(super::value(), 2); }} }}\n"));
     }
     repo.commit();
     assert_campaign(
@@ -552,9 +554,10 @@ fn multiple_tests_execute_inline_lib_and_main_without_path_collision() {
 }
 
 #[test]
-fn multiple_tests_allow_selected_topology_changes_but_refuse_other_changes() {
+fn multiple_tests_allow_selected_and_unselected_topology_changes() {
     let repo = js_repo();
     repo.git(&["rm", JS_TESTS[0], JS_TESTS[1]]);
+    repo.write("calc.cjs", "exports.second = () => 0;\n");
     repo.commit();
     repo.write(
         JS_TESTS[0],
@@ -563,26 +566,383 @@ fn multiple_tests_allow_selected_topology_changes_but_refuse_other_changes() {
     repo.write(JS_TESTS[1], "const {test} = require('node:test'); const assert = require('node:assert/strict'); test('two', () => assert.equal(require('../calc.cjs').second(), 2));\n");
     repo.write(
         "calc.cjs",
-        "exports.first = () => 1; exports.second = () => 2;\n",
+        "exports.second = () => require('./src/value.cjs');\n",
     );
+    repo.write("src/value.cjs", "module.exports = 2;\n");
     repo.commit();
-    let out = repo.check(&JS_TESTS, &["--allow-unsafe-execution", "--json"]);
-    assert_ne!(
-        output_json(&out)["reasonCode"],
-        "GIT_UNSUPPORTED_TOPOLOGY_DRIFT",
-        "{out:?}"
-    );
-    assert!(output_json(&out).get("decision").is_some(), "{out:?}");
-    repo.write("unselected.txt", "unexpected topology change");
+    // The same path is a directory in fixed and a regular file in neutral.
+    repo.git(&["rm", "src/value.cjs"]);
+    repo.write("src", "module.exports = 2;\n");
+    repo.write("calc.cjs", "exports.second = () => require('./src');\n");
     repo.commit();
     let out = repo.check(
         &JS_TESTS,
-        &["--allow-unsafe-execution", "--json", "--overwrite"],
+        &[
+            "--before",
+            "HEAD~2",
+            "--after",
+            "HEAD~1",
+            "--allow-unsafe-execution",
+            "--json",
+        ],
     );
+    assert!(out.status.success(), "{out:?}");
+    let manifest = output_json(&out);
+    assert_eq!(manifest["decision"]["status"], "VERIFIED");
+    assert_observations(&manifest);
+    let worlds = executed_worlds(&repo);
+    assert_eq!(worlds[0]["files"][0]["path"], "src/value.cjs");
+    assert_eq!(worlds[2]["files"][1]["path"], "src");
+}
+
+fn executed_worlds(repo: &Repo) -> Value {
+    let request: Value = serde_json::from_slice(
+        &fs::read(
+            repo.0
+                .join(".assertledger/check-evidence/executed-request.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    contracts_rs::parsers::parse_verification_request(&request).unwrap();
+    request["worlds"].clone()
+}
+
+const REGRESSION: &str = "test('value', () => assert.equal(require('../calc.cjs'), 2));";
+
+fn topology_repo(calc: &str) -> Repo {
+    let repo = Repo::new();
+    repo.write("calc.cjs", calc);
+    repo.write(
+        "tests/base.test.js",
+        "const {test} = require('node:test'); test('base', () => {});\n",
+    );
+    repo
+}
+
+fn check_topology(repo: &Repo, test: &str, expected: &str, target: &str) -> Value {
+    repo.write(JS_TESTS[0], &format!(
+        "const {{test}} = require('node:test'); const assert = require('node:assert/strict'); {test}\n"
+    ));
+    repo.commit();
+    let out = repo.check(
+        &JS_TESTS[..1],
+        &[
+            "--base-test",
+            "tests/base.test.js",
+            "--allow-unsafe-execution",
+            "--json",
+        ],
+    );
+    let manifest = output_json(&out);
+    assert_eq!(manifest["decision"]["status"], expected, "{manifest}");
+    assert_eq!(out.status.success(), expected == "VERIFIED");
+    let observations = manifest["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 12);
+    let mut attempts = 0;
+    for obs in observations {
+        if obs["worldId"] == "known-bug" && !obs["candidateId"].is_null() {
+            attempts += 1;
+            assert_eq!(obs["outcome"], target, "{obs}");
+        } else {
+            assert_eq!(obs["outcome"], "PASS", "{obs}");
+        }
+    }
+    assert_eq!(attempts, 2);
+    if expected == "REJECTED" {
+        assert_eq!(manifest["candidates"][0]["killedTargetIds"], json!([]));
+        assert_eq!(manifest["candidates"][0]["targetWeightKilled"], 0);
+    }
+    let replay = cli(
+        &repo.0,
+        &[
+            "replay",
+            ".assertledger/check-evidence/manifest.json",
+            "--json",
+        ],
+    );
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(output_json(&replay)["valid"], true);
+    manifest
+}
+
+fn added_helper() -> Repo {
+    let repo = topology_repo("module.exports = 0;\n");
+    repo.commit();
+    repo.write("src/nested/helper.cjs", "module.exports = 2;\n");
+    repo.write(
+        "calc.cjs",
+        "module.exports = require('./src/nested/helper.cjs');\n",
+    );
+    repo
+}
+
+#[test]
+fn topology_adds_nested_source() {
+    let repo = added_helper();
+    check_topology(&repo, REGRESSION, "VERIFIED", "ASSERTION_FAILURE");
+    let worlds = executed_worlds(&repo);
+    assert_eq!(worlds[0]["files"][0]["path"], "src/nested/helper.cjs");
+    assert_eq!(worlds[1]["files"][0]["path"], "calc.cjs");
+    assert_eq!(worlds[2]["files"], worlds[0]["files"]);
+}
+
+#[test]
+fn topology_removes_shadowing_source() {
+    let repo = topology_repo("module.exports = require('./value');\n");
+    repo.write("value.js", "module.exports = 0;\n");
+    repo.write("value/index.js", "module.exports = 2;\n");
+    repo.commit();
+    repo.git(&["rm", "value.js"]);
+    check_topology(&repo, REGRESSION, "VERIFIED", "ASSERTION_FAILURE");
+}
+
+#[test]
+fn topology_renames_source() {
+    let repo = topology_repo("module.exports = require('./old.cjs') - 1;\n");
+    repo.write("old.cjs", "module.exports = 2;\n");
+    repo.commit();
+    repo.git(&["mv", "old.cjs", "new.cjs"]);
+    repo.write("calc.cjs", "module.exports = require('./new.cjs');\n");
+    check_topology(&repo, REGRESSION, "VERIFIED", "ASSERTION_FAILURE");
+}
+
+#[test]
+fn topology_rejects_tautology() {
+    let manifest = check_topology(
+        &added_helper(),
+        "test('always', () => assert.equal(2, 2));",
+        "REJECTED",
+        "PASS",
+    );
+    assert_eq!(
+        manifest["candidates"][0]["reasonCodes"],
+        json!(["TARGET_STRENGTH_INSUFFICIENT"])
+    );
+}
+
+#[test]
+fn topology_missing_import_never_kills_target() {
+    let manifest = check_topology(
+        &added_helper(),
+        "const value = require('../src/nested/helper.cjs'); test('value', () => assert.equal(value, 2));",
+        "REJECTED",
+        "PROCESS_CRASH",
+    );
+    for obs in manifest["observations"].as_array().unwrap() {
+        if obs["worldId"] == "known-bug" && !obs["candidateId"].is_null() {
+            assert_eq!(obs["attributed"], false);
+            assert_eq!(obs["candidateTestsDiscovered"], 0);
+        }
+    }
+}
+
+#[test]
+fn topology_keeps_baseline_package_and_overlay_guards() {
+    for (path, bytes, reason) in [
+        (
+            "tests/base.test.js",
+            b"// changed".to_vec(),
+            "GIT_BASE_TEST_DRIFT_UNSUPPORTED",
+        ),
+        (
+            "package.json",
+            b"{}".to_vec(),
+            "GIT_PACKAGE_IDENTITY_DRIFT_UNSUPPORTED",
+        ),
+        (
+            "PACKAGE.JSON",
+            b"{}".to_vec(),
+            "GIT_PACKAGE_IDENTITY_DRIFT_UNSUPPORTED",
+        ),
+        ("binary", vec![0xff], "GIT_WORLD_OVERLAY_UNSUPPORTED"),
+        ("with-nul", vec![0], "GIT_WORLD_OVERLAY_UNSUPPORTED"),
+        // The helper is included in both fixed and neutral.
+        (
+            "large",
+            vec![b'x'; 524_289],
+            "GIT_WORLD_OVERLAY_BUDGET_EXCEEDED",
+        ),
+    ] {
+        let repo = topology_repo("module.exports = 0;\n");
+        if path == "PACKAGE.JSON" {
+            repo.write(path, r#"{"name":"old"}"#);
+        }
+        repo.commit();
+        repo.write("extra.cjs", "");
+        repo.write(
+            JS_TESTS[0],
+            "const {test} = require('node:test'); test('value', () => {});\n",
+        );
+        fs::write(repo.0.join(path), bytes).unwrap();
+        repo.commit();
+        let out = repo.check(
+            &JS_TESTS[..1],
+            &[
+                "--base-test",
+                "tests/base.test.js",
+                "--allow-unsafe-execution",
+                "--json",
+            ],
+        );
+        assert!(!out.status.success(), "{path}");
+        assert_eq!(output_json(&out)["reasonCode"], reason, "{path}");
+    }
+}
+
+#[test]
+fn topology_rechecks_auto_discovered_cargo_library_before_attributing_failure() {
+    let repo = Repo::new();
+    repo.write(
+        "assertledger.config.json",
+        r#"{"adapter":{"kind":"cargo-test","extraArgs":["--manifest-path","member/Cargo.toml"]}}"#,
+    );
+    repo.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nreg = { path = \"../reg\" }\n",
+    );
+    repo.write("member/src/lib.rs", "");
+    repo.write("member/tests/base.rs", "#[test] fn baseline() {}\n");
+    repo.write(
+        "reg/Cargo.toml",
+        "[package]\nname = \"reg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write("reg/src/main.rs", "fn main() {}\n");
+    repo.write("reg/src/lib.rs", "");
+    repo.commit();
+
+    // Only the known-bug overlay has a linkable crate named like the test binary.
+    repo.git(&["rm", "reg/src/lib.rs"]);
+    repo.write(
+        "member/tests/reg.rs",
+        "#[test] fn regression() { assert!(!std::path::Path::new(\"../reg/src/lib.rs\").exists()); }\n",
+    );
+    repo.commit();
+    let out = repo.check(
+        &["member/tests/reg.rs"],
+        &[
+            "--base-test",
+            "member/tests/base.rs",
+            "--allow-unsafe-execution",
+            "--json",
+        ],
+    );
+    let manifest = output_json(&out);
+    assert_eq!(manifest["decision"]["status"], "REJECTED", "{manifest}");
+    let mut attempts = 0;
+    for obs in manifest["observations"].as_array().unwrap() {
+        if obs["worldId"] == "known-bug" && !obs["candidateId"].is_null() {
+            attempts += 1;
+            assert_eq!(obs["candidateTestsDiscovered"], 1, "{obs}");
+            assert_eq!(obs["outcome"], "PROCESS_CRASH", "{obs}");
+            assert_eq!(obs["attributed"], false, "{obs}");
+        } else {
+            assert_eq!(obs["outcome"], "PASS", "{obs}");
+        }
+    }
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+fn topology_rejects_ambiguous_cargo_candidate_path() {
+    let repo = Repo::new();
+    repo.write("Cargo.toml", "[workspace]\nmembers = [\"member\"]\n");
+    repo.write(
+        "member/Cargo.toml",
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    repo.write("member/tests/base.rs", "#[test] fn baseline() {}\n");
+    repo.write("member/src/lib.rs", "pub fn value() -> i32 { 0 }\n");
+    repo.write(
+        "tests/reg.rs",
+        "// Same package-relative path as the candidate.\n",
+    );
+    repo.commit();
+    repo.git(&["rm", "tests/reg.rs"]);
+    repo.write("member/src/lib.rs", "pub fn value() -> i32 { 2 }\n");
+    repo.write(
+        "member/tests/reg.rs",
+        "#[test] fn regression() { assert_eq!(member::value(), 2); }\n",
+    );
+    repo.commit();
+    let out = repo.check(
+        &["member/tests/reg.rs"],
+        &[
+            "--base-test",
+            "member/tests/base.rs",
+            "--allow-unsafe-execution",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        output_json(&out)["reasonCode"],
+        "GIT_PATH_TOPOLOGY_COLLISION"
+    );
+}
+
+#[test]
+fn topology_does_not_restore_only_part_of_an_excluded_directory() {
+    let repo = topology_repo(
+        "const fs = require('node:fs'); module.exports = ['common', 'new'].some(name => fs.existsSync(__dirname + '/src/target/' + name + '.js')) ? 2 : 0;\n",
+    );
+    repo.write("src/target/common.js", "module.exports = 2;\n");
+    repo.commit();
+    repo.write("src/target/new.js", "module.exports = 2;\n");
+    repo.write(JS_TESTS[0], &format!(
+        "const {{test}} = require('node:test'); const assert = require('node:assert/strict'); {REGRESSION}\n"
+    ));
+    repo.commit();
+    let out = repo.check(&JS_TESTS[..1], &["--allow-unsafe-execution", "--json"]);
+    assert!(!out.status.success(), "false detection: {out:?}");
+    assert_eq!(
+        output_json(&out)["reasonCode"],
+        "GIT_WORLD_OVERLAY_UNSUPPORTED"
+    );
+}
+
+#[test]
+fn topology_rejects_case_alias_of_candidate_directory() {
+    let repo = Repo::new();
+    repo.write(
+        "base.test.js",
+        "const {test} = require('node:test'); test('base', () => {});\n",
+    );
+    repo.write("TESTS/flag.cjs", "module.exports = true;\n");
+    repo.commit();
+    repo.git(&["rm", "TESTS/flag.cjs"]);
+    repo.write(JS_TESTS[0], "const {test} = require('node:test'); const assert = require('node:assert/strict'); test('absent', () => assert.equal(require('node:fs').existsSync(__dirname + '/flag.cjs'), false));\n");
+    repo.commit();
+    let out = repo.check(
+        &JS_TESTS[..1],
+        &[
+            "--base-test",
+            "base.test.js",
+            "--allow-unsafe-execution",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        output_json(&out)["reasonCode"],
+        "GIT_PATH_TOPOLOGY_COLLISION"
+    );
+}
+
+#[test]
+fn topology_rejects_directory_at_candidate_path() {
+    let repo = topology_repo("module.exports = 0;\n");
+    repo.write("tests/first.test.js/child.js", "module.exports = 2;\n");
+    repo.commit();
+    repo.git(&["rm", "tests/first.test.js/child.js"]);
+    repo.write(
+        JS_TESTS[0],
+        "const {test} = require('node:test'); test('value', () => {});\n",
+    );
+    repo.commit();
+    let out = repo.check(&JS_TESTS[..1], &["--allow-unsafe-execution", "--json"]);
     assert!(!out.status.success());
     assert_eq!(
         output_json(&out)["reasonCode"],
-        "GIT_UNSUPPORTED_TOPOLOGY_DRIFT"
+        "GIT_PATH_TOPOLOGY_COLLISION"
     );
 }
 
