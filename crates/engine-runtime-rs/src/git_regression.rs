@@ -908,18 +908,14 @@ async fn repository_object_format(
     Ok(object_format)
 }
 
-/// Writes the loaded blobs of `revision` into the empty directory `into`, except `skip`.
+/// Writes the selected loaded blobs into the empty directory `into`.
 /// Returns the number of bytes written.
-fn write_revision(
-    revision: &ResolvedRevision,
-    skip: &[String],
+fn write_revision<'a>(
+    entries: impl Iterator<Item = &'a GitTreeEntry>,
     into: &Path,
 ) -> Result<usize, String> {
     let mut total_written = 0usize;
-    for entry in revision.entries.values() {
-        if skip.contains(&entry.path) {
-            continue;
-        }
+    for entry in entries {
         let bytes = entry
             .bytes
             .as_deref()
@@ -997,7 +993,7 @@ pub(crate) async fn export_head(repository: &Path) -> Result<CommitExport, Strin
         directory,
     };
     std::fs::create_dir(export.root()).map_err(|e| e.to_string())?;
-    write_revision(&revision, &[], &export.root())?;
+    write_revision(revision.entries.values(), &export.root())?;
     Ok(export)
 }
 
@@ -1138,13 +1134,20 @@ fn require_utf8_entry(
 fn assert_package_boundary(
     revisions: &[ResolvedRevision],
     allow_runtime_dependencies: bool,
+    topology_changed: bool,
 ) -> Result<(), String> {
     let mut identity_paths: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for rev in revisions {
         for p in rev.entries.keys() {
             let base = p.rsplit('/').next().unwrap_or(p);
-            if PACKAGE_IDENTITY_FILES.contains(&base) && seen.insert(p.clone()) {
+            // New projections must also protect aliases such as PACKAGE.JSON on Windows.
+            let identity = PACKAGE_IDENTITY_FILES.contains(&base)
+                || (topology_changed
+                    && PACKAGE_IDENTITY_FILES
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(base)));
+            if identity && seen.insert(p.clone()) {
                 identity_paths.push(p.clone());
             }
         }
@@ -1161,10 +1164,11 @@ fn assert_package_boundary(
             return Err("GIT_PACKAGE_IDENTITY_DRIFT_UNSUPPORTED".to_string());
         }
     }
-    for pkg_path in identity_paths
-        .iter()
-        .filter(|p| p.rsplit('/').next() == Some("package.json"))
-    {
+    for pkg_path in identity_paths.iter().filter(|p| {
+        p.rsplit('/')
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("package.json"))
+    }) {
         let Some(pkg_entry) = revisions.first().and_then(|r| r.entries.get(pkg_path)) else {
             continue;
         };
@@ -1187,29 +1191,21 @@ fn assert_package_boundary(
     Ok(())
 }
 
-fn validate_topology(
+fn file_paths_conflict(a: &str, b: &str) -> Result<bool, String> {
+    for (left, right) in a.split('/').zip(b.split('/')) {
+        if left != right {
+            // Different spellings of the same directory would merge on Windows.
+            return Ok(portable_path_key(left)? == portable_path_key(right)?);
+        }
+    }
+    // Equal paths, or one file would have to be a directory for the other.
+    Ok(true)
+}
+
+fn validate_base_tests(
     revisions: &[ResolvedRevision],
-    selected_tests: &[String],
     base_tests: &[String],
 ) -> Result<(), String> {
-    let projections: Vec<Vec<&str>> = revisions
-        .iter()
-        .map(|rev| {
-            let mut paths: Vec<&str> = rev
-                .entries
-                .keys()
-                .map(String::as_str)
-                .filter(|p| !selected_tests.iter().any(|test| test == p))
-                .collect();
-            paths.sort_unstable();
-            paths
-        })
-        .collect();
-    if let Some(first) = projections.first()
-        && !projections.iter().all(|p| p == first)
-    {
-        return Err("GIT_UNSUPPORTED_TOPOLOGY_DRIFT".to_string());
-    }
     for base_test in base_tests {
         let first = revisions
             .first()
@@ -1258,24 +1254,40 @@ fn build_provenance(
 }
 
 fn changed_files(
-    base: &ResolvedRevision,
+    snapshot: &IndexMap<&str, &GitTreeEntry>,
     revision: &ResolvedRevision,
-    omitted: &HashSet<String>,
+    selected_tests: &HashSet<&str>,
+    topology_changed: bool,
 ) -> Result<Vec<Value>, String> {
     let mut files = Vec::new();
     let mut bytes = 0usize;
     for (entry_path, entry) in &revision.entries {
-        if omitted.contains(&portable_path_key(entry_path)?) {
+        if selected_tests.contains(entry_path.as_str()) {
             continue;
         }
-        if base.entries.get(entry_path).map(|e| e.oid.as_str()) == Some(entry.oid.as_str()) {
+        let base = snapshot.get(entry_path.as_str());
+        if base.is_some_and(|e| e.oid == entry.oid) {
             continue;
+        }
+        if base.is_none() {
+            // Selected tests are injected in every world, including those where
+            // the original Git tree contained a directory at the test path.
+            for test in selected_tests {
+                if file_paths_conflict(test, entry_path)? {
+                    return Err("GIT_PATH_TOPOLOGY_COLLISION".to_string());
+                }
+            }
         }
         let content = require_utf8_entry(
             entry,
             MAXIMUM_OVERLAY_BYTES,
             "GIT_WORLD_OVERLAY_UNSUPPORTED",
-        )?;
+        );
+        let content = if topology_changed {
+            content.map_err(|_| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?
+        } else {
+            content?
+        };
         bytes = bytes.saturating_add(content.len());
         if bytes > MAXIMUM_OVERLAY_BYTES {
             return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
@@ -2660,7 +2672,7 @@ async fn qualify(
 
     let mut revisions = vec![reference, target, neutral];
     load_blobs(&repository, &mut revisions, &mut budget).await?;
-    validate_topology(&revisions, &tests, &base_tests)?;
+    validate_base_tests(&revisions, &base_tests)?;
     let is_cargo_test = test.ends_with(".rs");
 
     let reference = &revisions[0];
@@ -2760,7 +2772,7 @@ async fn qualify(
                 }
                 for rev in &revisions {
                     for existing in rev.entries.keys() {
-                        if portable_path_key(existing)? == cand_key {
+                        if file_paths_conflict(existing, &candidate_path)? {
                             return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
                         }
                     }
@@ -2829,11 +2841,28 @@ async fn qualify(
         configured_adapter.as_deref(),
     )?;
     let is_vitest = adapter == "vitest";
+
+    // Overlays can write files but cannot delete them. Keep only the intersection,
+    // in the original Git order and with the reference contents, in the snapshot.
+    let selected: HashSet<&str> = tests.iter().map(String::as_str).collect();
+    let snapshot_entries: IndexMap<&str, &GitTreeEntry> = reference
+        .entries
+        .iter()
+        .filter(|(path, _)| {
+            !selected.contains(path.as_str())
+                && target.entries.contains_key(*path)
+                && neutral.entries.contains_key(*path)
+        })
+        .map(|(path, entry)| (path.as_str(), entry))
+        .collect();
+    let topology_changed = revisions.iter().any(|rev| {
+        rev.entries
+            .keys()
+            .any(|p| !selected.contains(p.as_str()) && !snapshot_entries.contains_key(p.as_str()))
+    });
     if !is_cargo_test {
-        // Vitest apps routinely declare runtime `dependencies` (e.g. React, Zod); enforce
-        // package-identity consistency across revisions for all JS/TS adapters, and apply the
-        // legacy zero-runtime-dependency restriction only to `node-test` / `bun-test`.
-        assert_package_boundary(&revisions, is_vitest)?;
+        // Only Vitest permits runtime dependencies. Package identity must always match.
+        assert_package_boundary(&revisions, is_vitest, topology_changed)?;
     }
 
     let mut effective_candidate_roots = Vec::new();
@@ -2882,19 +2911,6 @@ async fn qualify(
         true
     };
 
-    let mut omitted = HashSet::new();
-    for path in &tests {
-        omitted.insert(portable_path_key(path)?);
-    }
-    for plan in inline_rust_plans.values() {
-        for (cand_path, _) in &plan.candidate_files {
-            omitted.insert(portable_path_key(cand_path)?);
-        }
-    }
-    for bt in &base_tests {
-        omitted.insert(portable_path_key(bt)?);
-    }
-
     let seq = GIT_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_root = std::env::temp_dir().join(format!(
         "assertledger-git-regression-{}-{seq}",
@@ -2905,7 +2921,7 @@ async fn qualify(
     std::fs::create_dir(&snapshot).map_err(|e| e.to_string())?;
 
     let result = async {
-        let mut total_written = write_revision(reference, &tests, &snapshot)?;
+        let mut total_written = write_revision(snapshot_entries.values().copied(), &snapshot)?;
         for (test, plan) in &inline_rust_plans {
             total_written = total_written.saturating_add(plan.reference_host.len());
             if total_written > MAXIMUM_REPOSITORY_BYTES {
@@ -3007,8 +3023,9 @@ async fn qualify(
             15_000
         };
         let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
-        let mut known_bug_files = changed_files(reference, target, &omitted)?;
-        let mut neutral_files = changed_files(reference, neutral, &omitted)?;
+        let fixed_files = changed_files(&snapshot_entries, reference, &selected, topology_changed)?;
+        let mut known_bug_files = changed_files(&snapshot_entries, target, &selected, topology_changed)?;
+        let mut neutral_files = changed_files(&snapshot_entries, neutral, &selected, topology_changed)?;
         for (test, plan) in &inline_rust_plans {
                 if plan.target_host != plan.reference_host {
                     let current_bytes: usize = known_bug_files
@@ -3166,7 +3183,7 @@ async fn qualify(
                     "required": true,
                     "weight": 0,
                     "provenance": build_provenance(reference, &object_format, "fixed revision with selected test removed for controls")?,
-                    "files": [],
+                    "files": fixed_files,
                 },
                 {
                     "id": "known-bug",
@@ -3192,6 +3209,59 @@ async fn qualify(
                 },
             ],
         });
+
+        if topology_changed {
+            // Snapshot exclusions also apply to overlays. Restoring only the new
+            // files of an excluded directory could manufacture a target failure.
+            let excludes = crate::verify::campaign_excludes(&request, &[])?;
+            let mut bytes = 0usize;
+            for (rev, files) in revisions.iter().zip([&fixed_files, &known_bug_files, &neutral_files]) {
+                let mut world_bytes = total_written;
+                if files.len() > 1_000 {
+                    return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+                }
+                // Cargo can report a member's candidate relative to its package.
+                // A root file introduced by an overlay is invisible to the shared
+                // pre-run path inventory and could make that attribution ambiguous.
+                let mut package_relative = HashSet::new();
+                if is_cargo_test {
+                    for candidate in &effective_candidate_roots {
+                        if let Some(manifest) = nearest_manifest_in_revision(&rev.entries, candidate)
+                            && let Some(prefix) = manifest.strip_suffix("/Cargo.toml")
+                            && let Some(rel) = candidate.strip_prefix(prefix).and_then(|s| s.strip_prefix('/'))
+                        {
+                            package_relative.insert(portable_path_key(rel)?);
+                        }
+                    }
+                }
+                for file in files {
+                    let path = file["path"].as_str().ok_or("GIT_WORLD_OVERLAY_UNSUPPORTED")?;
+                    let content = file["content"].as_str().ok_or("GIT_WORLD_OVERLAY_UNSUPPORTED")?;
+                    let key = portable_path_key(path)?;
+                    if !snapshot_entries.contains_key(path) && package_relative.contains(&key) {
+                        return Err("GIT_PATH_TOPOLOGY_COLLISION".to_string());
+                    }
+                    if path.chars().count() > 512 || content.contains('\0')
+                        || key.split('/').any(|part| excludes.contains(part))
+                    {
+                        return Err("GIT_WORLD_OVERLAY_UNSUPPORTED".to_string());
+                    }
+                    // Count each copy across worlds, but only the replacement in each tree.
+                    bytes = bytes.saturating_add(content.len());
+                    let replaced = snapshot_entries.get(path)
+                        .and_then(|entry| entry.bytes.as_ref().map(Vec::len))
+                        .or_else(|| inline_rust_plans.get(path).map(|p| p.reference_host.len()))
+                        .unwrap_or(0);
+                    world_bytes = world_bytes.saturating_sub(replaced).saturating_add(content.len());
+                }
+                if world_bytes > MAXIMUM_REPOSITORY_BYTES {
+                    return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+                }
+            }
+            if bytes > MAXIMUM_OVERLAY_BYTES {
+                return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+            }
+        }
 
         let (rt_cmd, rt_transport) = match container_cfg {
             Some((_, cmd, tr)) => (cmd, tr),
