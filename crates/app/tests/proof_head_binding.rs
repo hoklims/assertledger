@@ -35,6 +35,9 @@ impl Repo {
         ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp repo");
+        // macOS keeps its temporary directory behind a symbolic link, which `--out` refuses.
+        #[cfg(unix)]
+        let path = fs::canonicalize(path).expect("real temp repo");
         let repo = Self { path };
         repo.git(&["init", "-q"]);
         repo.git(&["config", "core.autocrlf", "false"]);

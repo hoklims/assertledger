@@ -127,11 +127,13 @@ unbound when that is not possible:
 
 - a commit that Git cannot read, uncommitted tracked changes, or a `repository.root` other than the Git
   top level;
-- committed files left out by an exclusion (`.assertledger/` itself is never part of a campaign),
-  `include`, `includeDependencies`, or a `test-closure` snapshot;
+- committed files left out by an exclusion (`.assertledger/` itself is never part of such a campaign,
+  and tests must not live there), `include`, `includeDependencies`, or a `test-closure` snapshot;
 - a REFERENCE world or a candidate that changes a committed file;
-- the Vitest adapter, which loads installed packages from the working directory, or an adapter option
-  that names the working directory: use `assertledger check`;
+- the Vitest adapter, which loads installed packages from the working directory: use
+  `assertledger check`;
+- an adapter option with an absolute path, a URL, or a parent (`..`) segment, or an executable inside the
+  working directory;
 - a commit that `check` cannot export either (executable files, symbolic links, submodules, size limits);
 - a declared REFERENCE provenance too long to carry the commit (1,024 bytes in total).
 

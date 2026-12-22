@@ -10,8 +10,8 @@ use crate::git_regression::{
     CommitExport, GitWorkingTreeStatus, check_git_working_tree_clean, export_head,
     run_git_read_only,
 };
-use crate::verify::campaign_excludes;
-use engine_rs::common::{canonicalize, node_realpath, normalize_relative_path};
+use crate::verify::{campaign_excludes, is_referenced_by_paths};
+use engine_rs::common::{canonicalize, normalize_relative_path};
 use engine_rs::engine::walk_files;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -118,7 +118,7 @@ fn partial_repository_option(repository: &Value) -> Option<&'static str> {
 }
 
 /// First committed file that the campaign would leave out of its snapshot.
-/// `.assertledger/` holds AssertLedger's own files and is never part of one by default.
+/// `.assertledger/` holds AssertLedger's own files; a bound campaign never includes it.
 fn omitted_file(request: &Value, export: &CommitExport) -> Result<Option<String>, String> {
     let excludes = campaign_excludes(request, &[])?;
     let kept: HashSet<String> = walk_files(&export.root(), &excludes, true, None)?
@@ -151,35 +151,48 @@ fn changed_file(owner: &Value, export: &CommitExport, may_add: bool) -> Option<S
         })
 }
 
-/// Whether any string of the adapter configuration names the working directory, from which the
-/// campaign could then load content that is not in the commit.
-fn adapter_names_directory(adapter: &Value, directory: &Path) -> bool {
-    fn portable(text: &str) -> String {
-        let mut out = text.replace('\\', "/");
-        while out.contains("//") {
-            out = out.replace("//", "/");
-        }
-        if cfg!(windows) {
-            out.make_ascii_lowercase();
-        }
-        out
-    }
-    fn names(value: &Value, needles: &[String]) -> bool {
+/// Whether `option` contains an absolute path or a parent segment. Aliases make it unsafe to decide
+/// where such a path leads, so any of them counts.
+fn has_external_path(option: &str) -> bool {
+    let text = option.replace('\\', "/");
+    let bytes = text.as_bytes();
+    let in_name =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/') || b >= 128;
+    let absolute = bytes.iter().enumerate().any(|(at, &byte)| {
+        // A separator that does not continue a name starts a path; `C:` is one such start.
+        byte == b'/' && (at == 0 || !in_name(bytes[at - 1]))
+    });
+    let parent = text
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .any(|segment| segment == "..");
+    absolute || parent
+}
+
+/// Whether the adapter configuration can load content that is not in the commit: through any option
+/// that names an external path, or an executable that belongs to the working directory.
+fn adapter_reaches_outside(adapter: &Value, checkout: &Path) -> bool {
+    fn options(value: &Value) -> bool {
         match value {
-            Value::String(text) => {
-                let text = portable(text);
-                needles.iter().any(|needle| text.contains(needle))
-            }
-            Value::Array(items) => items.iter().any(|item| names(item, needles)),
-            Value::Object(fields) => fields.values().any(|field| names(field, needles)),
+            Value::String(text) => has_external_path(text),
+            Value::Array(items) => items.iter().any(options),
+            Value::Object(fields) => fields.values().any(options),
             _ => false,
         }
     }
-    let mut needles = vec![portable(&directory.to_string_lossy())];
-    if let Ok(real) = node_realpath(directory) {
-        needles.push(portable(&real.to_string_lossy()));
-    }
-    names(adapter, &needles)
+    adapter
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(key, value)| match (key.as_str(), value) {
+            // Tools are installed outside the repository; only the checkout itself is excluded.
+            ("executable", Value::String(tool)) if has_external_path(tool) => {
+                match (fs::canonicalize(tool), fs::canonicalize(checkout)) {
+                    (Ok(tool), Ok(checkout)) => tool.starts_with(checkout),
+                    _ => true,
+                }
+            }
+            _ => options(value),
+        })
 }
 
 /// Moves a validated verification `request` onto the exact content of the commit checked out at
@@ -246,8 +259,20 @@ async fn try_bind(
                 .to_string(),
         );
     }
-    if adapter_names_directory(adapter, root) {
-        return Err("the adapter configuration names the working directory".to_string());
+    if adapter_reaches_outside(adapter, root) {
+        return Err("an adapter option can load content from outside the commit".to_string());
+    }
+    // Changes to evidence outputs are exempt from freshness, so a campaign must not read them.
+    let inputs: Vec<String> = [request.get("candidateRoots"), adapter.get("baseTestFiles")]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(String::from)
+        .collect();
+    if is_referenced_by_paths(".assertledger", &inputs) {
+        return Err("the campaign reads files from .assertledger/".to_string());
     }
 
     let unavailable = |code: String| match code.as_str() {
@@ -393,18 +418,48 @@ mod tests {
         let reason = repo.unbound_reason(&vitest).await.expect("vitest");
         assert!(reason.contains("assertledger check"), "{reason}");
 
-        let native = repo.0.to_string_lossy().into_owned();
-        for path in [native.replace('\\', "/"), native.replace('/', "\\"), native] {
-            if cfg!(unix) && path.contains('\\') {
-                continue;
-            }
+        let checkout = repo.0.to_string_lossy().replace('\\', "/");
+        let (parent, name) = checkout.rsplit_once('/').expect("parent");
+        for option in [
+            format!("patch.crates-io.x.path=\"{checkout}/ignored\""),
+            format!("patch.crates-io.x.path=\"{parent}/./{name}/ignored\""),
+            format!("patch.crates-io.x.path='{}'", checkout.replace('/', "\\\\")),
+            "patch.crates-io.x.path=\"../elsewhere\"".to_string(),
+            "--manifest-path=/elsewhere/Cargo.toml".to_string(),
+        ] {
             let mut request = repo.request();
-            request["adapter"]["extraArgs"] = json!([
-                "--config",
-                format!("patch.crates-io.x.path=\"{path}/ignored\"")
-            ]);
-            let reason = repo.unbound_reason(&request).await.expect("adapter path");
-            assert!(reason.contains("working directory"), "{reason}");
+            request["adapter"]["extraArgs"] = json!(["--config", option]);
+            let reason = repo.unbound_reason(&request).await.expect(&option);
+            assert!(reason.contains("outside the commit"), "{option}: {reason}");
+        }
+        let mut runner = repo.request();
+        runner["adapter"]["executable"] = json!(format!("{parent}/./{name}/src/lib.js"));
+        let reason = repo.unbound_reason(&runner).await.expect("executable");
+        assert!(reason.contains("outside the commit"), "{reason}");
+
+        // Installed tools and paths inside the campaign are fine.
+        let mut ordinary = repo.request();
+        ordinary["adapter"]["executable"] = json!(std::env::current_exe().expect("exe"));
+        ordinary["adapter"]["extraArgs"] = json!([
+            "--manifest-path",
+            "core/Cargo.toml",
+            "--features",
+            "demo/fast",
+            "a..b"
+        ]);
+        assert_eq!(repo.unbound_reason(&ordinary).await, None);
+    }
+
+    #[tokio::test]
+    async fn evidence_outputs_cannot_be_campaign_inputs() {
+        // Their changes are exempt from freshness, so no bound campaign may read them.
+        let repo = Repo::new("evidence-input");
+        for (pointer, key) in [("", "candidateRoots"), ("/adapter", "baseTestFiles")] {
+            let mut request = repo.request();
+            request.pointer_mut(pointer).expect("owner")[key] =
+                json!([".assertledger/report.html"]);
+            let reason = repo.unbound_reason(&request).await.expect(key);
+            assert!(reason.contains(".assertledger"), "{key}: {reason}");
         }
     }
 

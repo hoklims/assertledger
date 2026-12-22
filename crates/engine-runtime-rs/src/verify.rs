@@ -705,7 +705,7 @@ pub(crate) fn campaign_excludes(
     Ok(excludes)
 }
 
-fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
+pub(crate) fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
     paths.iter().any(|p| {
         p.replace('\\', "/")
             .split('/')
