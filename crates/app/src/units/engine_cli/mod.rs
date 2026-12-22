@@ -52,6 +52,9 @@ use engine_runtime_rs::git_regression::{
     is_auto_discoverable_regression_test_path, list_common_unchanged_git_files,
     qualify_git_regression_v2_with_exec, qualify_git_regression_with_exec,
 };
+use engine_runtime_rs::head_binding::{
+    HeadBinding, bind_reference_to_head, head_binding_still_holds,
+};
 use engine_runtime_rs::qualification::qualify_orchestration;
 use engine_runtime_rs::runtime_doctor::doctor_repository_runtime_with_summary;
 use engine_runtime_rs::verify::{
@@ -2721,6 +2724,14 @@ fn optional_flag_eq(
     optional_flag(argv, name, missing_code)
 }
 
+/// Repository root when `path` is the manifest the hooks discover first
+/// (`<root>/.assertledger/last-manifest.json`).
+fn gate_manifest_root(path: &Path) -> Option<PathBuf> {
+    let directory = path.parent()?;
+    (path.file_name()? == "last-manifest.json" && directory.file_name()? == ".assertledger")
+        .then(|| directory.parent().map(Path::to_path_buf))?
+}
+
 fn write_utf8_no_bom_refusing_symlinks(path: &Path, content: &str) -> Result<(), String> {
     // Reject symlinks/reparse points on existing ancestor directories and target path.
     let mut cur = PathBuf::new();
@@ -4438,6 +4449,27 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 return Some(ExitCode::from(4));
             }
 
+            // Only the manifest the hooks read is bound to HEAD: any other output keeps the exact
+            // provenance its author declared.
+            let gate_root = out_manifest_arg
+                .as_deref()
+                .and_then(|raw_out| gate_manifest_root(&resolve_path_like_node(cwd, raw_out)));
+            let binding = gate_root
+                .as_deref()
+                .map(|root| bind_reference_to_head(root, cwd, &authorized));
+            let (authorized, bound_commit) = match binding {
+                Some(HeadBinding::Bound { request, commit }) => (request, Some(commit)),
+                Some(HeadBinding::Unbound { reason }) => {
+                    let _ = writeln!(
+                        stderr,
+                        "{}",
+                        brief::render_unbound_proof_note(&reason, lang)
+                    );
+                    (authorized, None)
+                }
+                Some(HeadBinding::NoCommit) | None => (authorized, None),
+            };
+
             let runtime_options = VerifyCampaignOptions {
                 container_runtime_command,
                 container_transport,
@@ -4449,6 +4481,14 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 Ok(v) => v,
                 Err(err) => return Some(emit_engine_error(&err, stderr)),
             };
+            if let (Some(root), Some(commit)) = (&gate_root, &bound_commit)
+                && !head_binding_still_holds(root, commit)
+            {
+                return Some(emit_engine_error(
+                    "VERIFY_HEAD_CHANGED_DURING_CAMPAIGN",
+                    stderr,
+                ));
+            }
             if !infra_diagnostics.is_empty() {
                 let mut seen: HashSet<String> = HashSet::new();
                 for diag in infra_diagnostics

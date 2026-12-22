@@ -32,6 +32,7 @@ use engine_rs::plug::{
 };
 use engine_rs::scan::{RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal};
 use engine_runtime_rs::git_regression::{GitWorkingTreeStatus, check_git_working_tree_clean};
+use engine_runtime_rs::head_binding::commits_differ_only_by_evidence;
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -797,7 +798,11 @@ pub(crate) fn assess_manifest_git_freshness(
     }
     let current_git_head = read_git_head_oid(root);
     let (freshness, stale) = match (reference_revision.as_deref(), current_git_head.as_deref()) {
-        (Some(ref_rev), Some(head)) if ref_rev.eq_ignore_ascii_case(head) => {
+        // Committing the proof itself moves HEAD without changing what was proven.
+        (Some(ref_rev), Some(head))
+            if ref_rev.eq_ignore_ascii_case(head)
+                || commits_differ_only_by_evidence(root, ref_rev, head) =>
+        {
             match check_git_working_tree_clean(root) {
                 GitWorkingTreeStatus::Clean => ("fresh", false),
                 GitWorkingTreeStatus::Dirty | GitWorkingTreeStatus::Indeterminate => {
@@ -807,7 +812,7 @@ pub(crate) fn assess_manifest_git_freshness(
         }
         (Some(_), Some(_)) => ("stale", true),
         // Fail-closed in Git repositories with a real HEAD: a proof without recorded Git
-        // reference provenance (e.g. unbound `verify --out`) cannot be assumed fresh across commits.
+        // reference provenance (e.g. a `verify` run on uncommitted work) cannot be assumed fresh.
         (None, Some(_)) => ("unbound", true),
         // Git HEAD file exists but could not be resolved (unborn branch, cyclic/dangling symref,
         // or unreadable HEAD): fail closed instead of misclassifying as `no-git`.

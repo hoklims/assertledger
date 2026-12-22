@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use crate::container::{ContainerExecution, prepare_container_backend, run_container_execution};
+use crate::head_binding::is_evidence_output;
 use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
 use engine_rs::common::{
     assert_safe_relative_path, canonicalize, node_realpath, portable_path_key, sha256_canonical,
@@ -509,44 +510,50 @@ pub enum GitWorkingTreeStatus {
     Indeterminate,
 }
 
+/// Runs one read-only Git command in `root` (argv-only, zero shells), isolated from the caller's
+/// Git environment, repository-controlled `fsmonitor`, replace objects, and pathspec magic.
+pub(crate) fn run_git_read_only(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.ignoreStat=false",
+            "-c",
+            "core.pager=cat",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GCM_INTERACTIVE", "Never");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output().ok()
+}
+
 /// Checks whether tracked and staged files in `root` match `HEAD` (argv-only, zero shells).
 /// Clears `GIT_DIR` / `GIT_WORK_TREE` / `GIT_INDEX_FILE` so invoking from inside a Git hook
 /// (such as `pre-push`) still inspects `root` accurately, disables repo-controlled `fsmonitor`
 /// and `core.ignoreStat`, and fails closed if any tracked index entry carries `assume-unchanged`
 /// or `skip-worktree` flags that could mask uncommitted edits.
+///
+/// Changes to AssertLedger's own evidence outputs are not counted: they never enter a campaign
+/// snapshot, and writing a proof must not invalidate it.
 pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
-    let run_git_ro = |args: &[&str]| -> Option<std::process::Output> {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C")
-            .arg(root)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.ignoreStat=false",
-                "-c",
-                "core.pager=cat",
-            ])
-            .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GCM_INTERACTIVE", "Never");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.output().ok()
-    };
-
     // 1. Fail closed if any tracked index entry uses `--assume-unchanged` (lowercase tag)
     //    or `--skip-worktree` (`S`/`s`) or any non-normal status tag other than `H `.
-    let Some(ls_out) = run_git_ro(&["ls-files", "-v", "-z"]) else {
+    let Some(ls_out) = run_git_read_only(root, &["ls-files", "-v", "-z"]) else {
         return GitWorkingTreeStatus::Indeterminate;
     };
     if !ls_out.status.success() {
@@ -562,19 +569,30 @@ pub fn check_git_working_tree_clean(root: &Path) -> GitWorkingTreeStatus {
     }
 
     // 2. Check tracked, staged, and submodule changes against HEAD.
-    let Some(status_out) = run_git_ro(&[
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=no",
-        "--ignore-submodules=none",
-        "-z",
-    ]) else {
+    let Some(status_out) = run_git_read_only(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+            "--no-renames",
+            "-z",
+        ],
+    ) else {
         return GitWorkingTreeStatus::Indeterminate;
     };
     if !status_out.status.success() {
         return GitWorkingTreeStatus::Indeterminate;
     }
-    if status_out.stdout.is_empty() {
+    // Without rename detection every entry is `XY <path>`, so a move out of product code still
+    // reports the product path.
+    let only_evidence = status_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .all(|entry| entry.get(3..).is_some_and(is_evidence_output));
+    if only_evidence {
         GitWorkingTreeStatus::Clean
     } else {
         GitWorkingTreeStatus::Dirty

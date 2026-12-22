@@ -321,6 +321,8 @@ fn discover_manifest(root: &Path) -> Option<(PathBuf, String)> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProofEvalStatus {
     Ok,
+    /// Intact, `VERIFIED` evidence that does not describe the current checkout.
+    NotCurrent,
     Failed,
     Missing,
 }
@@ -329,7 +331,7 @@ impl ProofEvalStatus {
     fn as_codex_status(self) -> &'static str {
         match self {
             ProofEvalStatus::Ok => "ok",
-            ProofEvalStatus::Failed => "failed",
+            ProofEvalStatus::NotCurrent | ProofEvalStatus::Failed => "failed",
             ProofEvalStatus::Missing => "missing",
         }
     }
@@ -449,10 +451,10 @@ fn evaluate_manifest_file(
                 "[FAIL] Stale proof ({display_label}): working tree has uncommitted tracked changes relative to HEAD. Re-run proof on a clean checkout."
             ),
             ("unbound", Lang::Fr) => format!(
-                "[NON] Preuve non liee a HEAD ({display_label}) : provenance Git absente. Relancez la preuve liee au commit courant."
+                "[NON] Preuve non liee a HEAD ({display_label}) : provenance Git absente. Depuis une copie de travail propre, relancez `assertledger check` ou `assertledger verify --out .assertledger/last-manifest.json`."
             ),
             ("unbound", Lang::En) => format!(
-                "[FAIL] Unbound proof ({display_label}): missing Git reference commit provenance. Re-run proof bound to current HEAD."
+                "[FAIL] Unbound proof ({display_label}): missing Git reference commit provenance. From a clean checkout, re-run `assertledger check` or `assertledger verify --out .assertledger/last-manifest.json`."
             ),
             (_, Lang::Fr) => format!(
                 "[NON] Preuve obsolete ({display_label}) : HEAD a change depuis la preuve. Relancez la preuve sur le commit courant."
@@ -461,7 +463,7 @@ fn evaluate_manifest_file(
                 "[FAIL] Stale proof ({display_label}): HEAD moved since proof was produced. Re-run proof on current HEAD."
             ),
         };
-        return (ProofEvalStatus::Failed, stale_msg, freshness);
+        return (ProofEvalStatus::NotCurrent, stale_msg, freshness);
     }
 
     (
@@ -537,7 +539,21 @@ pub fn run_hook_with_io(
         )
     };
 
-    let should_block = opts.strict && status != ProofEvalStatus::Ok;
+    // A turn ends in the middle of the work: edits are uncommitted, so no proof can describe the
+    // checkout yet and blocking would demand the impossible on every answer. Broken or missing
+    // evidence still blocks here; whether the proof is current is enforced at delivery (`git`).
+    let is_turn_end = match (harness, stdin_ctx.hook_event_name.as_deref()) {
+        (HookHarness::Git, _) => false,
+        (HookHarness::ClaudeCode, None) => true,
+        (_, event) => event.is_some_and(|name| name.eq_ignore_ascii_case("stop")),
+    };
+    let deferred = opts.strict && is_turn_end && status == ProofEvalStatus::NotCurrent;
+    let should_block = opts.strict && status != ProofEvalStatus::Ok && !deferred;
+    let summary = if deferred {
+        brief::render_deferred_proof_note(freshness_sig, lang)
+    } else {
+        summary
+    };
     let git_head_sig = format!(
         "{}|{}",
         engine_rs::plug::read_git_head_oid(&effective_root).unwrap_or_else(|| "no-git".to_string()),

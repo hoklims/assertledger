@@ -671,7 +671,7 @@ fn path_may_enter_include(rel: &str, includes: &[String]) -> bool {
     })
 }
 
-fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
+pub(crate) fn is_referenced_by_paths(dir_name: &str, paths: &[String]) -> bool {
     paths.iter().any(|p| {
         p.replace('\\', "/")
             .split('/')

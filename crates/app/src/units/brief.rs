@@ -878,6 +878,42 @@ pub fn render_missing_manifest_brief(lang: Lang) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+/// One-line note for `verify` when the gate manifest cannot truthfully name `HEAD`.
+pub fn render_unbound_proof_note(reason: &str, lang: Lang) -> String {
+    match lang {
+        Lang::Fr => format!(
+            "{} Preuve non liee a HEAD ({reason}) : les hooks stricts la refuseront. Relancez depuis une copie de travail propre.",
+            lang.info_tag()
+        ),
+        Lang::En => format!(
+            "{} Proof not bound to HEAD ({reason}): strict hooks will refuse it. Re-run from a clean checkout.",
+            lang.info_tag()
+        ),
+    }
+}
+
+/// Turn-end note of a strict agent hook: the evidence is intact but not about this checkout.
+pub fn render_deferred_proof_note(freshness: &str, lang: Lang) -> String {
+    let why = match (freshness, lang) {
+        ("dirty", Lang::Fr) => "des fichiers suivis sont modifies",
+        ("dirty", Lang::En) => "tracked files are modified",
+        ("unbound", Lang::Fr) => "elle n'est liee a aucun commit",
+        ("unbound", Lang::En) => "it is not bound to a commit",
+        (_, Lang::Fr) => "HEAD a change",
+        (_, Lang::En) => "HEAD moved",
+    };
+    match lang {
+        Lang::Fr => format!(
+            "{} Preuve intacte, mais pas a jour ({why}). Rien a faire maintenant : `hook git --strict` exigera une preuve a jour avant le push.",
+            lang.info_tag()
+        ),
+        Lang::En => format!(
+            "{} Proof intact but not current ({why}). Nothing to do now: `hook git --strict` will require a current proof before a push.",
+            lang.info_tag()
+        ),
+    }
+}
+
 /// Adds worktree guidance without changing the missing-proof status or ordinary-repo message.
 pub fn render_missing_worktree_manifest_brief(lang: Lang) -> String {
     let mut message = render_missing_manifest_brief(lang);
