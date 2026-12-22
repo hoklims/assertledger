@@ -66,7 +66,7 @@ pub fn commits_differ_only_by_evidence(root: &Path, reference: &str, head: &str)
 /// Outcome of trying to bind a verification request to the current commit.
 #[derive(Debug)]
 pub enum HeadBinding {
-    /// `root` is not the top level of a Git checkout with a commit: there is nothing to bind to.
+    /// `root` is not the top level of a Git checkout: there is nothing to bind to.
     NoCommit,
     /// `request` runs on `export`, the exact content of a commit, and names it. The export must
     /// outlive the campaign.
@@ -194,7 +194,15 @@ pub async fn bind_reference_to_head(root: &Path, cwd: &Path, request: &Value) ->
         run_git_read_only(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
             .is_some_and(|out| out.status.success());
     if !at_top_level || !has_commit {
-        return HeadBinding::NoCommit;
+        // Git also fails on repositories it refuses to open, e.g. for their ownership. The hooks
+        // read `.git` themselves, so silence here would hide why they refuse the proof.
+        return if fs::symlink_metadata(root.join(".git")).is_ok() {
+            HeadBinding::Unbound {
+                reason: "Git cannot read a commit in this repository".to_string(),
+            }
+        } else {
+            HeadBinding::NoCommit
+        };
     }
     match try_bind(root, cwd, request).await {
         Ok((request, export)) => HeadBinding::Bound { request, export },
@@ -412,6 +420,20 @@ mod tests {
         );
         request["candidates"][0]["files"][0]["content"] = json!("export const a = 1;\n");
         assert_eq!(repo.unbound_reason(&request).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_git_cannot_read_is_unbound_not_ignored() {
+        let repo = Repo::new("unreadable");
+        fs::write(repo.0.join(".git/HEAD"), "not a reference\n").expect("break HEAD");
+        let outcome = bind_reference_to_head(&repo.0, &repo.0, &repo.request()).await;
+        assert!(
+            matches!(&outcome, HeadBinding::Unbound { reason } if reason.contains("Git cannot read")),
+            "{outcome:?}"
+        );
+        fs::remove_dir_all(repo.0.join(".git")).expect("remove .git");
+        let outcome = bind_reference_to_head(&repo.0, &repo.0, &repo.request()).await;
+        assert!(matches!(outcome, HeadBinding::NoCommit), "{outcome:?}");
     }
 
     #[tokio::test]

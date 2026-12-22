@@ -125,7 +125,8 @@ changed since. A proof names a commit in two cases:
 In a Git repository, `verify` runs the request as declared, says why on stderr, and leaves the proof
 unbound when that is not possible:
 
-- uncommitted tracked changes, or a `repository.root` other than the Git top level;
+- a commit that Git cannot read, uncommitted tracked changes, or a `repository.root` other than the Git
+  top level;
 - committed files left out by an exclusion (`.assertledger/` itself is never part of a campaign),
   `include`, `includeDependencies`, or a `test-closure` snapshot;
 - a REFERENCE world or a candidate that changes a committed file;
