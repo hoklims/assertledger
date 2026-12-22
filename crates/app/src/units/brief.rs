@@ -882,11 +882,26 @@ pub fn render_missing_manifest_brief(lang: Lang) -> String {
 pub fn render_unbound_proof_note(reason: &str, lang: Lang) -> String {
     match lang {
         Lang::Fr => format!(
-            "{} Preuve non liee a HEAD ({reason}) : les hooks stricts la refuseront. Relancez depuis une copie de travail propre.",
+            "{} Preuve non liee a HEAD ({reason}) : les hooks stricts la refuseront.",
             lang.info_tag()
         ),
         Lang::En => format!(
-            "{} Proof not bound to HEAD ({reason}): strict hooks will refuse it. Re-run from a clean checkout.",
+            "{} Proof not bound to HEAD ({reason}): strict hooks will refuse it.",
+            lang.info_tag()
+        ),
+    }
+}
+
+/// One-line note for `verify` when the campaign runs on a commit instead of the working directory.
+pub fn render_bound_proof_note(commit: &str, lang: Lang) -> String {
+    let short = commit.get(..12).unwrap_or(commit);
+    match lang {
+        Lang::Fr => format!(
+            "{} Campagne sur le contenu commite de {short} : les fichiers ignores ou non suivis n'en font pas partie.",
+            lang.info_tag()
+        ),
+        Lang::En => format!(
+            "{} Campaign on the committed content of {short}: ignored and untracked files are not part of it.",
             lang.info_tag()
         ),
     }

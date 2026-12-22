@@ -542,11 +542,12 @@ pub fn run_hook_with_io(
     // A turn ends in the middle of the work: edits are uncommitted, so no proof can describe the
     // checkout yet and blocking would demand the impossible on every answer. Broken or missing
     // evidence still blocks here; whether the proof is current is enforced at delivery (`git`).
-    let is_turn_end = match (harness, stdin_ctx.hook_event_name.as_deref()) {
-        (HookHarness::Git, _) => false,
-        (HookHarness::ClaudeCode, None) => true,
-        (_, event) => event.is_some_and(|name| name.eq_ignore_ascii_case("stop")),
-    };
+    // The event must be explicit: an unreadable payload is not a turn end.
+    let is_turn_end = harness != HookHarness::Git
+        && stdin_ctx
+            .hook_event_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("stop"));
     let deferred = opts.strict && is_turn_end && status == ProofEvalStatus::NotCurrent;
     let should_block = opts.strict && status != ProofEvalStatus::Ok && !deferred;
     let summary = if deferred {

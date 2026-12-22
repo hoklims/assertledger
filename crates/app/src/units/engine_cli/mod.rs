@@ -53,7 +53,7 @@ use engine_runtime_rs::git_regression::{
     qualify_git_regression_v2_with_exec, qualify_git_regression_with_exec,
 };
 use engine_runtime_rs::head_binding::{
-    HeadBinding, bind_reference_to_head, head_binding_still_holds,
+    HeadBinding, bind_reference_to_head, declares_reference_commit,
 };
 use engine_runtime_rs::qualification::qualify_orchestration;
 use engine_runtime_rs::runtime_doctor::doctor_repository_runtime_with_summary;
@@ -4454,12 +4454,27 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
             let gate_root = out_manifest_arg
                 .as_deref()
                 .and_then(|raw_out| gate_manifest_root(&resolve_path_like_node(cwd, raw_out)));
-            let binding = gate_root
-                .as_deref()
-                .map(|root| bind_reference_to_head(root, cwd, &authorized));
-            let (authorized, bound_commit) = match binding {
-                Some(HeadBinding::Bound { request, commit }) => (request, Some(commit)),
-                Some(HeadBinding::Unbound { reason }) => {
+            let binding = match gate_root.as_deref() {
+                Some(root) => block_on_future(bind_reference_to_head(root, cwd, &authorized))?,
+                None => HeadBinding::NoCommit,
+            };
+            // `export` holds the committed content the campaign runs on until the command returns.
+            let (authorized, export) = match binding {
+                HeadBinding::Bound { request, export } => {
+                    let _ = writeln!(
+                        stderr,
+                        "{}",
+                        brief::render_bound_proof_note(&export.commit, lang)
+                    );
+                    (request, Some(export))
+                }
+                _ if gate_root.is_some() && declares_reference_commit(&authorized) => {
+                    return Some(emit_engine_error(
+                        "VERIFY_DECLARED_COMMIT_UNVERIFIED",
+                        stderr,
+                    ));
+                }
+                HeadBinding::Unbound { reason } => {
                     let _ = writeln!(
                         stderr,
                         "{}",
@@ -4467,13 +4482,19 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                     );
                     (authorized, None)
                 }
-                Some(HeadBinding::NoCommit) | None => (authorized, None),
+                HeadBinding::NoCommit => (authorized, None),
             };
+            // As in `check`, Vitest resolves its installed packages from the checkout.
+            let vitest_dependency_root = export
+                .is_some()
+                .then(|| gate_root.clone())
+                .flatten()
+                .filter(|_| authorized["adapter"]["kind"] == "vitest");
 
             let runtime_options = VerifyCampaignOptions {
                 container_runtime_command,
                 container_transport,
-                vitest_dependency_root: None,
+                vitest_dependency_root,
             };
             let (result, infra_diagnostics) = match block_on_future(
                 verify_campaign_with_diagnostics(authorized, &runtime_options),
@@ -4481,14 +4502,6 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 Ok(v) => v,
                 Err(err) => return Some(emit_engine_error(&err, stderr)),
             };
-            if let (Some(root), Some(commit)) = (&gate_root, &bound_commit)
-                && !head_binding_still_holds(root, commit)
-            {
-                return Some(emit_engine_error(
-                    "VERIFY_HEAD_CHANGED_DURING_CAMPAIGN",
-                    stderr,
-                ));
-            }
             if !infra_diagnostics.is_empty() {
                 let mut seen: HashSet<String> = HashSet::new();
                 for diag in infra_diagnostics

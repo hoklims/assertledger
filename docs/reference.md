@@ -125,7 +125,7 @@ assertledger hook <claude-code|cursor|codex|git> [--root DIR] [--manifest PATH] 
   - `cursor`: JSON `{"continue": true, "userMessage": "<brief>", "agentMessage": "<brief>"}` (`continue: false` + exit `2` on failure with `--strict`).
   - `codex`: JSON `{"status": "ok"|"failed"|"missing", "summary": "<brief>"}` (exit `1` on failure with `--strict`).
   - `git`: plain-text `--brief` summary (exit `0` by default; exit `1` on failure with `--strict`).
-  - On a `Stop` event, strict agent hooks report intact evidence that is not current without blocking;
+  - On an explicit `Stop` event, strict agent hooks report intact evidence that is not current without blocking;
     `git --strict` still refuses it. See [What makes a proof current](client-connections.md#what-makes-a-proof-current).
 
 ### Progressive `check` defaults and `--dry-run`

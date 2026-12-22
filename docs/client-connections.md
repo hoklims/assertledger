@@ -106,24 +106,30 @@ assertledger hook git         [--root DIR] [--manifest PATH] [--strict] [--lang 
 - **Opt-in `--strict` mode**: fails closed on missing, invalid, or tampered evidence (`continue: false`
   and exit `2` for `claude-code` and `cursor`; exit `1` for `codex` and `git`), and on intact evidence
   that does not describe the current checkout (`dirty`, `stale`, `unbound`).
-- **Turn end is not delivery**: on a `Stop` event, the strict agent hooks still block missing or broken
-  evidence, but only report evidence that is not current, once per session and state. Work in progress
-  is uncommitted by nature, so no proof could satisfy that check on every answer. `hook git --strict`
-  enforces it before a push.
+- **Turn end is not delivery**: on an explicit `Stop` event, the strict agent hooks still block missing,
+  broken, or unverified evidence, but only report intact evidence that is not current. Work in progress
+  is uncommitted by nature, so no proof could satisfy that check on every answer. Claude Code and
+  Cursor hooks do not repeat an unchanged report. `hook git --strict` enforces it before a push.
 
 ### What makes a proof current
 
-A proof is current when its REFERENCE world is the content of `HEAD` and no tracked file has changed
-since:
+A proof is current when it names a commit with the same content as `HEAD` and no tracked file has
+changed since. A proof names a commit in two cases:
 
-- `assertledger check` always records the commit it proves.
-- `assertledger verify --out .assertledger/last-manifest.json` records `HEAD` when the checkout is
-  clean (no uncommitted change, no untracked file outside `.assertledger/`) and the REFERENCE world
-  adds nothing to it. Otherwise it runs as declared, says why on stderr, and strict hooks refuse the
-  proof. If the checkout changes during the campaign, it exits with
-  `VERIFY_HEAD_CHANGED_DURING_CAMPAIGN` and writes nothing. Files ignored by Git are outside the claim.
-- Rewriting or committing `.assertledger/last-manifest.json`, `.assertledger/report.html`, or
-  `.assertledger/.hook-last-state.json` does not invalidate the proof. Any other path does.
+- `assertledger check` always does.
+- `assertledger verify --out .assertledger/last-manifest.json`, in a repository without uncommitted
+  tracked changes, runs the campaign on the committed content of `HEAD`, exported from Git, instead of
+  the working directory. Ignored and untracked files are not part of it.
+
+`verify` runs the request as declared, says why on stderr, and leaves the proof unbound when that is not
+possible: uncommitted tracked changes, a `repository.root` other than the Git top level, committed files
+left out by an exclusion, `include`, `includeDependencies`, a `test-closure` snapshot, a REFERENCE world
+that changes committed files, symbolic links or submodules, or a commit beyond the limits of `check`. It
+refuses to write the proof (`VERIFY_DECLARED_COMMIT_UNVERIFIED`) if the request itself declares a commit
+it could not establish. As for any manifest, replay does not authenticate a commit written by hand.
+
+Rewriting or committing `.assertledger/last-manifest.json`, `.assertledger/report.html`, or
+`.assertledger/.hook-last-state.json` does not invalidate a proof. Any other path does.
 
 ## MCP Apps (`SEP-1865`) inline proof card
 

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -868,6 +868,137 @@ async fn resolve_revision(
         tree,
         entries,
     })
+}
+
+/// Object format of `repository`, which must be the real path of a Git top level.
+async fn repository_object_format(
+    repository: &Path,
+    budget: &mut GitBudget,
+) -> Result<String, String> {
+    let top_raw = one_line(
+        run_git_text(
+            repository,
+            &["rev-parse", "--show-toplevel"],
+            budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_REPOSITORY_INVALID",
+    )?;
+    let top_level =
+        node_realpath(Path::new(&top_raw)).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
+    if top_level != *repository {
+        return Err("GIT_REPOSITORY_ROOT_REQUIRED".to_string());
+    }
+    let object_format = one_line(
+        run_git_text(
+            repository,
+            &["rev-parse", "--show-object-format"],
+            budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await?,
+        "GIT_OBJECT_FORMAT_INVALID",
+    )?;
+    if object_format != "sha1" && object_format != "sha256" {
+        return Err("GIT_OBJECT_FORMAT_INVALID".to_string());
+    }
+    Ok(object_format)
+}
+
+/// Writes the loaded blobs of `revision` into the empty directory `into`, except `skip`.
+/// Returns the number of bytes written.
+fn write_revision(
+    revision: &ResolvedRevision,
+    skip: &[String],
+    into: &Path,
+) -> Result<usize, String> {
+    let mut total_written = 0usize;
+    for entry in revision.entries.values() {
+        if skip.contains(&entry.path) {
+            continue;
+        }
+        let bytes = entry
+            .bytes
+            .as_deref()
+            .ok_or_else(|| "GIT_BLOB_MISSING".to_string())?;
+        total_written = total_written.saturating_add(bytes.len());
+        if total_written > MAXIMUM_REPOSITORY_BYTES {
+            return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+        }
+        let file_path = into.join(&entry.path);
+        if let Some(parent) = file_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file_path)
+            .map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(total_written)
+}
+
+/// The exact content of one commit, written from Git objects into a private directory that is
+/// removed on drop.
+#[derive(Debug)]
+pub struct CommitExport {
+    pub commit: String,
+    pub tree: String,
+    paths: Vec<String>,
+    directory: PathBuf,
+}
+
+impl CommitExport {
+    pub fn root(&self) -> PathBuf {
+        self.directory.join("repository")
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.paths.iter().map(String::as_str)
+    }
+}
+
+impl Drop for CommitExport {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+/// Exports the commit checked out at `repository`, within the same limits as `check`.
+pub(crate) async fn export_head(repository: &Path) -> Result<CommitExport, String> {
+    let repository = node_realpath(repository).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
+    let mut budget = GitBudget::new();
+    let object_format = repository_object_format(&repository, &mut budget).await?;
+    let mut revisions = [resolve_revision(
+        &repository,
+        "HEAD",
+        "reference",
+        &object_format,
+        &mut budget,
+    )
+    .await?];
+    load_blobs(&repository, &mut revisions, &mut budget).await?;
+    let [revision] = revisions;
+
+    let seq = GIT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let directory = std::env::temp_dir().join(format!(
+        "assertledger-head-export-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
+    let export = CommitExport {
+        commit: revision.commit.clone(),
+        tree: revision.tree.clone(),
+        paths: revision.entries.keys().cloned().collect(),
+        directory,
+    };
+    std::fs::create_dir(export.root()).map_err(|e| e.to_string())?;
+    write_revision(&revision, &[], &export.root())?;
+    Ok(export)
 }
 
 async fn load_blobs(
@@ -2479,36 +2610,7 @@ async fn qualify(
     }
 
     let mut budget = GitBudget::new();
-    let top_raw = one_line(
-        run_git_text(
-            &repository,
-            &["rev-parse", "--show-toplevel"],
-            &mut budget,
-            IDENTITY_OUTPUT_LIMIT,
-            None,
-        )
-        .await?,
-        "GIT_REPOSITORY_INVALID",
-    )?;
-    let top_level =
-        node_realpath(Path::new(&top_raw)).map_err(|_| "GIT_REPOSITORY_INVALID".to_string())?;
-    if top_level != repository {
-        return Err("GIT_REPOSITORY_ROOT_REQUIRED".to_string());
-    }
-    let object_format = one_line(
-        run_git_text(
-            &repository,
-            &["rev-parse", "--show-object-format"],
-            &mut budget,
-            IDENTITY_OUTPUT_LIMIT,
-            None,
-        )
-        .await?,
-        "GIT_OBJECT_FORMAT_INVALID",
-    )?;
-    if object_format != "sha1" && object_format != "sha256" {
-        return Err("GIT_OBJECT_FORMAT_INVALID".to_string());
-    }
+    let object_format = repository_object_format(&repository, &mut budget).await?;
 
     let after_ref = options.after.as_deref().unwrap_or("HEAD");
     let reference = resolve_revision(
@@ -2803,30 +2905,7 @@ async fn qualify(
     std::fs::create_dir(&snapshot).map_err(|e| e.to_string())?;
 
     let result = async {
-        let mut total_written = 0usize;
-        for entry in reference.entries.values() {
-            if tests.contains(&entry.path) {
-                continue;
-            }
-            let bytes = entry
-                .bytes
-                .as_deref()
-                .ok_or_else(|| "GIT_BLOB_MISSING".to_string())?;
-            total_written = total_written.saturating_add(bytes.len());
-            if total_written > MAXIMUM_REPOSITORY_BYTES {
-                return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
-            }
-            let file_path = snapshot.join(&entry.path);
-            if let Some(parent) = file_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&file_path)
-                .map_err(|e| e.to_string())?;
-            f.write_all(bytes).map_err(|e| e.to_string())?;
-        }
+        let mut total_written = write_revision(reference, &tests, &snapshot)?;
         for (test, plan) in &inline_rust_plans {
             total_written = total_written.saturating_add(plan.reference_host.len());
             if total_written > MAXIMUM_REPOSITORY_BYTES {

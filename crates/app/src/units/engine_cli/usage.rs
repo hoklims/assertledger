@@ -100,8 +100,9 @@ evidence manifest.
 
 Options:
   --out <path>                   Write the JSON manifest directly to a UTF-8 file (no BOM).
-                                 With .assertledger/last-manifest.json on a clean checkout, the
-                                 proof is bound to HEAD, as the strict hooks require
+                                 With .assertledger/last-manifest.json and no uncommitted tracked
+                                 change, runs on the committed content of HEAD and names that
+                                 commit, as the strict hooks require
   --container-runtime <json>     Container runtime argv JSON
   --container-transport <mode>   Container transport mode
   --allow-unsafe-execution       Authorize UNSANDBOXED trusted-local execution

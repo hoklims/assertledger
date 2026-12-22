@@ -1,23 +1,25 @@
-//! Truthful binding between a `verify` proof and the Git commit it was produced from.
+//! Truthful binding between a `verify` proof and the Git commit it is about.
 //!
-//! `assertledger check` projects Git trees, so its manifests name the commit they prove. `verify`
-//! freezes a working directory instead: its REFERENCE world equals `HEAD` only when the checkout is
-//! clean and the world adds nothing of its own. This module establishes exactly that before the
-//! campaign runs, records it in the REFERENCE provenance (sealed by the manifest digests), and
-//! otherwise leaves the request untouched with the reason.
+//! `verify` freezes a directory. A working directory is never known to equal a commit: ignored
+//! files, converted line endings, exclusions, and concurrent edits all separate them. So the proof
+//! that the strict hooks read is not run on the working directory at all: the campaign runs on the
+//! content of `HEAD` exported from Git objects, and its REFERENCE provenance names that commit.
+//! When the request cannot be run that way, it is left as declared, with the reason.
 
-use crate::git_regression::run_git_read_only;
-use crate::verify::is_referenced_by_paths;
-use engine_rs::common::canonicalize;
+use crate::git_regression::{
+    CommitExport, GitWorkingTreeStatus, check_git_working_tree_clean, export_head,
+    run_git_read_only,
+};
+use crate::verify::campaign_excludes;
+use engine_rs::common::{canonicalize, normalize_relative_path};
+use engine_rs::engine::walk_files;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-const EVIDENCE_DIR: &str = ".assertledger";
-
-/// Files AssertLedger itself writes as evidence. `.assertledger` never enters a campaign snapshot,
-/// so refreshing or committing these files cannot change what a proof covers. Anything else in that
-/// directory is ordinary repository content.
+/// Files AssertLedger itself writes as evidence. Refreshing or committing them cannot change what a
+/// proof covers. Anything else, in that directory or not, is ordinary repository content.
 const EVIDENCE_OUTPUTS: &[&str] = &[
     ".assertledger/last-manifest.json",
     ".assertledger/report.html",
@@ -43,6 +45,8 @@ pub fn commits_differ_only_by_evidence(root: &Path, reference: &str, head: &str)
             "diff-tree",
             "-r",
             "--no-renames",
+            // `.gitmodules` may hide submodule changes from the whole diff family.
+            "--ignore-submodules=none",
             "--name-only",
             "-z",
             reference,
@@ -60,86 +64,75 @@ pub fn commits_differ_only_by_evidence(root: &Path, reference: &str, head: &str)
 }
 
 /// Outcome of trying to bind a verification request to the current commit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum HeadBinding {
     /// `root` is not the top level of a Git checkout with a commit: there is nothing to bind to.
     NoCommit,
-    /// The REFERENCE world is the content of `commit`; `request` carries that provenance.
-    Bound { request: Value, commit: String },
-    /// Claiming `HEAD` would be false or unverifiable; the request must run as declared.
+    /// `request` runs on `export`, the exact content of a commit, and names it. The export must
+    /// outlive the campaign.
+    Bound {
+        request: Value,
+        export: CommitExport,
+    },
+    /// The request must run as declared; strict hooks will refuse its proof.
     Unbound { reason: String },
 }
 
-fn git_line(root: &Path, args: &[&str]) -> Option<String> {
-    let out = run_git_read_only(root, args).filter(|out| out.status.success())?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    let line = text.trim();
-    (!line.is_empty()).then(|| line.to_string())
+fn is_reference(world: &Value) -> bool {
+    world.get("kind").and_then(Value::as_str) == Some("REFERENCE")
 }
 
-/// First reason why the checkout is not exactly `HEAD`, or `None` when it is.
-fn checkout_difference(root: &Path) -> Option<String> {
-    const UNREADABLE: &str = "Git could not verify the working tree";
-    let listed = run_git_read_only(root, &["ls-files", "-v", "-z"]).filter(|o| o.status.success());
-    let Some(listed) = listed else {
-        return Some(UNREADABLE.to_string());
-    };
-    let hidden = listed
-        .stdout
-        .split(|&b| b == 0)
-        .find(|entry| !entry.is_empty() && !entry.starts_with(b"H "));
-    if let Some(entry) = hidden {
-        let path = String::from_utf8_lossy(entry.get(2..).unwrap_or_default());
-        return Some(format!("index flags can hide changes to {path}"));
+/// Whether the author of `request` wrote a commit into the REFERENCE provenance, which hooks would
+/// otherwise read as a binding.
+pub fn declares_reference_commit(request: &Value) -> bool {
+    request
+        .get("worlds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|world| is_reference(world))
+        .filter_map(|world| world.get("provenance").and_then(Value::as_str))
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .any(|provenance| provenance.get("commit").is_some())
+}
+
+/// Repository options under which a campaign does not see the whole commit and nothing else.
+fn partial_repository_option(repository: &Value) -> Option<&'static str> {
+    if repository.get("includeDependencies") == Some(&Value::Bool(true)) {
+        return Some("repository.includeDependencies copies untracked dependencies");
     }
-    let status = run_git_read_only(
-        root,
-        &[
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--ignore-submodules=none",
-            "--no-renames",
-            "-z",
-        ],
-    )
-    .filter(|o| o.status.success());
-    let Some(status) = status else {
-        return Some(UNREADABLE.to_string());
-    };
-    for entry in status.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let (code, path) = (
-            entry.get(..2).unwrap_or_default(),
-            entry.get(3..).unwrap_or_default(),
-        );
-        let untracked = code == b"??";
-        if is_evidence_output(path)
-            || (untracked && path.starts_with(format!("{EVIDENCE_DIR}/").as_bytes()))
-        {
-            continue;
-        }
-        let kind = if untracked {
-            "untracked file"
-        } else {
-            "uncommitted change"
-        };
-        return Some(format!("{kind}: {}", String::from_utf8_lossy(path)));
+    if repository
+        .get("include")
+        .and_then(Value::as_array)
+        .is_some_and(|include| !include.is_empty())
+    {
+        return Some("repository.include covers only part of the commit");
+    }
+    if repository
+        .get("snapshot")
+        .is_some_and(|mode| mode != "repository")
+    {
+        return Some("repository.snapshot covers only part of the commit");
     }
     None
 }
 
-fn string_items(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
+/// First committed file that the campaign would leave out of its snapshot.
+/// `.assertledger/` holds AssertLedger's own files and is never part of one by default.
+fn omitted_file(request: &Value, export: &CommitExport) -> Result<Option<String>, String> {
+    let excludes = campaign_excludes(request, &[])?;
+    let kept: HashSet<String> = walk_files(&export.root(), &excludes, true, None)?
+        .files
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(String::from)
-        .collect()
+        .collect();
+    Ok(export
+        .paths()
+        .find(|path| !path.starts_with(".assertledger/") && !kept.contains(*path))
+        .map(String::from))
 }
 
-/// First REFERENCE overlay that is not byte-for-byte the tracked file it replaces.
-fn overlay_difference(repository: &Path, world: &Value) -> Option<String> {
+/// First REFERENCE overlay that is not byte-for-byte the committed file it replaces.
+fn overlay_difference(world: &Value, export: &CommitExport) -> Option<String> {
     world
         .get("files")
         .and_then(Value::as_array)
@@ -148,108 +141,121 @@ fn overlay_difference(repository: &Path, world: &Value) -> Option<String> {
         .find_map(|overlay| {
             let path = overlay.get("path").and_then(Value::as_str)?;
             let content = overlay.get("content").and_then(Value::as_str)?;
-            let tracked = run_git_read_only(
-                repository,
-                &["ls-files", "--error-unmatch", "-z", "--", path],
-            )
-            .is_some_and(|out| out.status.success());
-            let same = tracked
-                && fs::read(repository.join(path)).is_ok_and(|bytes| bytes == content.as_bytes());
-            (!same).then(|| format!("the REFERENCE world overlays {path} with other content"))
+            let same = normalize_relative_path(path).is_ok_and(|safe| {
+                fs::read(export.root().join(safe)).is_ok_and(|bytes| bytes == content.as_bytes())
+            });
+            (!same).then(|| format!("the REFERENCE world changes {path}"))
         })
 }
 
-/// Binds the REFERENCE world of a validated verification `request` to the commit checked out at
-/// `root`, when and only when that claim is true.
+/// Moves a validated verification `request` onto the exact content of the commit checked out at
+/// `root` and names that commit in its REFERENCE provenance.
 ///
-/// Files ignored by Git are outside the claim, as they are outside the commit.
-pub fn bind_reference_to_head(root: &Path, cwd: &Path, request: &Value) -> HeadBinding {
+/// A checkout with uncommitted tracked changes stays unbound on purpose: its author is working on
+/// those changes, and silently proving the previous commit instead would mislead them.
+pub async fn bind_reference_to_head(root: &Path, cwd: &Path, request: &Value) -> HeadBinding {
     let at_top_level = run_git_read_only(root, &["rev-parse", "--show-prefix"])
         .is_some_and(|out| out.status.success() && out.stdout.trim_ascii().is_empty());
-    let commit = git_line(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-    let Some(commit) = commit.filter(|_| at_top_level) else {
+    let has_commit =
+        run_git_read_only(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .is_some_and(|out| out.status.success());
+    if !at_top_level || !has_commit {
         return HeadBinding::NoCommit;
-    };
-    let unbound = |reason: String| HeadBinding::Unbound { reason };
+    }
+    match try_bind(root, cwd, request).await {
+        Ok((request, export)) => HeadBinding::Bound { request, export },
+        Err(reason) => HeadBinding::Unbound { reason },
+    }
+}
 
-    let declared_root = request
-        .get("repository")
-        .and_then(|r| r.get("root"))
+async fn try_bind(
+    root: &Path,
+    cwd: &Path,
+    request: &Value,
+) -> Result<(Value, CommitExport), String> {
+    let repository = request.get("repository").unwrap_or(&Value::Null);
+    let declared_root = repository
+        .get("root")
         .and_then(Value::as_str)
-        .unwrap_or(".");
-    let (Ok(canonical_root), Ok(repository)) = (
+        .unwrap_or_default();
+    let same_directory = match (
         fs::canonicalize(root),
         fs::canonicalize(cwd.join(declared_root)),
-    ) else {
-        return unbound("the campaign repository cannot be resolved".to_string());
+    ) {
+        (Ok(checkout), Ok(campaign)) => checkout == campaign,
+        _ => false,
     };
-    if !repository.starts_with(&canonical_root) {
-        return unbound(format!(
-            "the campaign ran on {declared_root}, outside this checkout"
+    if !same_directory {
+        return Err(format!(
+            "the campaign covers {declared_root}, not this whole repository"
         ));
     }
-
-    let adapter = request.get("adapter");
-    let mut declared_paths = string_items(request.get("candidateRoots"));
-    declared_paths.extend(string_items(
-        request.get("repository").and_then(|r| r.get("include")),
-    ));
-    declared_paths.extend(string_items(adapter.and_then(|a| a.get("baseTestFiles"))));
-    if is_referenced_by_paths(EVIDENCE_DIR, &declared_paths) {
-        return unbound(format!("the campaign reads files from {EVIDENCE_DIR}/"));
+    if let Some(option) = partial_repository_option(repository) {
+        return Err(option.to_string());
+    }
+    if check_git_working_tree_clean(root) != GitWorkingTreeStatus::Clean {
+        return Err("tracked files have uncommitted changes".to_string());
     }
 
-    if let Some(reason) = checkout_difference(root) {
-        return unbound(reason);
+    let unavailable = |code: String| format!("the committed content cannot be used: {code}");
+    let export = export_head(root).await.map_err(unavailable)?;
+    if let Some(path) = omitted_file(request, &export).map_err(unavailable)? {
+        return Err(format!("the campaign leaves out the committed file {path}"));
     }
-    let Some(tree) = git_line(root, &["rev-parse", "--verify", "--quiet", "HEAD^{tree}"]) else {
-        return unbound("Git could not resolve the HEAD tree".to_string());
-    };
 
     let mut bound = request.clone();
-    let references = bound
+    bound["repository"]["root"] = json!(export.root().to_string_lossy());
+    let mut found = false;
+    for world in bound
         .get_mut("worlds")
         .and_then(Value::as_array_mut)
         .into_iter()
         .flatten()
-        .filter(|w| w.get("kind").and_then(Value::as_str) == Some("REFERENCE"));
-    let mut found = false;
-    for world in references {
-        if let Some(reason) = overlay_difference(&repository, world) {
-            return unbound(reason);
+        .filter(|world| is_reference(world))
+    {
+        if let Some(reason) = overlay_difference(world, &export) {
+            return Err(reason);
         }
         let provenance = canonicalize(&json!({
             "format": "assertledger-head-binding/1",
-            "commit": commit,
-            "tree": tree,
-            "projection": "CLEAN_CHECKOUT_AT_HEAD",
+            "commit": export.commit,
+            "tree": export.tree,
+            "projection": "COMMITTED_CONTENT",
             "declared": world.get("provenance").cloned().unwrap_or(Value::Null),
-        }));
-        match provenance {
-            Ok(text) if text.len() <= 1_024 => world["provenance"] = Value::String(text),
-            _ => return unbound("the declared REFERENCE provenance is too long".to_string()),
+        }))?;
+        if provenance.len() > 1_024 {
+            return Err("the declared REFERENCE provenance is too long to carry a commit".into());
         }
+        world["provenance"] = Value::String(provenance);
         found = true;
     }
     if !found {
-        return unbound("the campaign has no REFERENCE world".to_string());
+        return Err("the campaign has no REFERENCE world".to_string());
     }
-    HeadBinding::Bound {
-        request: bound,
-        commit,
-    }
-}
-
-/// Re-checks a binding once the campaign is over: same commit, still a clean checkout.
-pub fn head_binding_still_holds(root: &Path, commit: &str) -> bool {
-    git_line(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).as_deref()
-        == Some(commit)
-        && checkout_difference(root).is_none()
+    Ok((bound, export))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_that_change_what_a_campaign_sees_are_never_a_whole_commit() {
+        let whole = json!({
+            "root": ".", "exclude": [], "includeDependencies": false, "git": "excluded",
+            "snapshot": "repository", "include": []
+        });
+        assert_eq!(partial_repository_option(&whole), None);
+        for (key, value) in [
+            ("includeDependencies", json!(true)),
+            ("include", json!(["src"])),
+            ("snapshot", json!("test-closure")),
+        ] {
+            let mut partial = whole.clone();
+            partial[key] = value;
+            assert!(partial_repository_option(&partial).is_some(), "{key}");
+        }
+    }
 
     #[test]
     fn a_reference_that_is_not_a_commit_id_never_reaches_git_as_an_option() {
@@ -275,12 +281,14 @@ mod tests {
         };
         git(&["init", "-q"]);
         git(&["commit", "-q", "--allow-empty", "-m", "initial"]);
-        let head = git_line(&root, &["rev-parse", "HEAD"]).expect("head");
+        let head = run_git_read_only(&root, &["rev-parse", "HEAD"]).expect("head");
+        let head = String::from_utf8(head.stdout).expect("utf8");
+        let head = head.trim();
 
-        assert!(commits_differ_only_by_evidence(&root, &head, &head));
+        assert!(commits_differ_only_by_evidence(&root, head, head));
         for reference in ["--output=written-by-option", "HEAD", "", &head[..12]] {
             assert!(
-                !commits_differ_only_by_evidence(&root, reference, &head),
+                !commits_differ_only_by_evidence(&root, reference, head),
                 "{reference:?}"
             );
         }

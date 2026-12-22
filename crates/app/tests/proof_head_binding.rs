@@ -115,7 +115,11 @@ impl Repo {
     }
 
     fn run_verify(&self, out: &str, reference_files: Value, candidate: &str) -> Output {
-        let request = json!({
+        self.run_request(out, self.request(reference_files, candidate))
+    }
+
+    fn request(&self, reference_files: Value, candidate: &str) -> Value {
+        json!({
             "schemaVersion": "1.0.0",
             "repository": { "root": self.root(), "exclude": [".git", "node_modules"] },
             "adapter": { "kind": "node-test", "executable": "node", "baseTestFiles": ["tests/base.test.js"] },
@@ -145,7 +149,10 @@ impl Repo {
                   "files": [{ "path": "src/is-even.js", "content": "export function isEven(value) {\n  return (value & 1) === 0;\n}\n" }] }
             ],
             "candidates": [{ "id": "strong", "files": [{ "path": "tests/candidates/strong.test.js", "content": candidate }] }]
-        });
+        })
+    }
+
+    fn run_request(&self, out: &str, request: Value) -> Output {
         let out_path = self.path.join(out);
         run_cli(
             &[
@@ -236,6 +243,8 @@ fn verify_out_to_the_gate_manifest_binds_a_clean_head_and_satisfies_the_push_gat
     assert_eq!(provenance["declared"], "declared by the author");
     assert_eq!(repo.push_gate(), Some(0), "bound proof must pass the gate");
 
+    // Untracked files are not part of the commit, nor of the campaign.
+    repo.write("tests/broken.test.js", "throw new Error('untracked');\n");
     // A reference overlay identical to HEAD does not change the reference tree.
     repo.verify(
         GATE_MANIFEST,
@@ -247,13 +256,9 @@ fn verify_out_to_the_gate_manifest_binds_a_clean_head_and_satisfies_the_push_gat
 #[test]
 fn verify_never_claims_head_when_the_reference_world_is_not_head() {
     type Prepare = fn(&Repo) -> Value;
-    let cases: [(&str, &str, Prepare); 3] = [
-        ("dirty", "src/is-even.js", |repo| {
+    let cases: [(&str, &str, Prepare); 2] = [
+        ("dirty", "uncommitted changes", |repo| {
             repo.write("src/is-even.js", &format!("{SOURCE}// local edit\n"));
-            json!([])
-        }),
-        ("untracked", "src/helper.js", |repo| {
-            repo.write("src/helper.js", "export const helper = 1;\n");
             json!([])
         }),
         (
@@ -283,23 +288,176 @@ fn verify_never_claims_head_when_the_reference_world_is_not_head() {
 }
 
 #[test]
-fn verify_refuses_to_seal_a_binding_when_the_checkout_changes_during_the_campaign() {
+fn an_edit_during_the_campaign_cannot_reach_the_proof() {
     let repo = Repo::new("moving");
-    // Stands in for someone editing the checkout while the campaign runs.
-    let late = serde_json::to_string(&repo.path.join("src/late.js")).expect("js string");
+    // Stands in for someone breaking the checkout while the campaign runs.
+    let source = serde_json::to_string(&repo.path.join("src/is-even.js")).expect("js string");
     let candidate = format!(
-        "import {{ writeFileSync }} from \"node:fs\";\nwriteFileSync({late}, \"export {{}};\");\n{CANDIDATE}"
+        "import {{ writeFileSync }} from \"node:fs\";\nwriteFileSync({source}, \"export const broken = 1;\");\n{CANDIDATE}"
     );
     let output = repo.run_verify(GATE_MANIFEST, json!([]), &candidate);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert!(
-        repo.path.join("src/late.js").is_file(),
+        fs::read_to_string(repo.path.join("src/is-even.js"))
+            .expect("read")
+            .contains("broken"),
         "the edit must happen"
     );
-    assert_ne!(output.status.code(), Some(0));
-    assert!(stderr_of(&output).contains("VERIFY_HEAD_CHANGED_DURING_CAMPAIGN"));
+    assert_eq!(repo.push_gate(), Some(1), "the checkout is modified");
+    repo.git(&["checkout", "-q", "--", "src"]);
+    assert_eq!(repo.push_gate(), Some(0), "the commit itself is proven");
+}
+
+/// Runs `request`, restores a clean checkout, and requires that the push gate refuses the result
+/// after `verify` said `expected`.
+fn assert_never_accepted(repo: &Repo, label: &str, expected: &str, request: Value) {
+    let output = repo.run_request(GATE_MANIFEST, request);
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains(expected), "{label}: {stderr}");
+    repo.git(&["reset", "-q", "--hard"]);
+    assert_eq!(
+        repo.push_gate(),
+        Some(1),
+        "{label}: a proof that is not about HEAD must be refused"
+    );
+}
+
+#[test]
+fn a_campaign_on_part_of_the_checkout_is_not_a_proof_of_head() {
+    // A verified toy project inside an ignored location of an otherwise clean checkout.
+    for location in [".assertledger/scratch", "ignored/scratch"] {
+        let repo = Repo::new("nested-root");
+        repo.write(".gitignore", "ignored/\n");
+        repo.commit("ignore");
+        for (rel, content) in [
+            ("package.json", "{ \"type\": \"module\" }\n"),
+            ("src/is-even.js", SOURCE),
+            ("tests/base.test.js", BASE_TEST),
+        ] {
+            repo.write(&format!("{location}/{rel}"), content);
+        }
+        let mut request = repo.request(json!([]), CANDIDATE);
+        request["repository"]["root"] = json!(repo.path.join(location).to_string_lossy());
+        assert_never_accepted(&repo, location, "not this whole repository", request);
+    }
+
+    // A tracked file is left out of the snapshot, by request or by a built-in exclusion.
+    let repo = Repo::new("excluded");
+    repo.write(
+        "tests/broken-setup.js",
+        "throw new Error('broken at HEAD');\n",
+    );
+    repo.commit("tracked file the campaign would rather not see");
+    let mut request = repo.request(json!([]), CANDIDATE);
+    request["repository"]["exclude"] = json!([".git", "broken-setup.js"]);
+    assert_never_accepted(
+        &repo,
+        "exclude",
+        "leaves out the committed file tests/broken-setup.js",
+        request,
+    );
+
+    let repo = Repo::new("heavy-exclude");
+    repo.write("target/tracked.txt", "tracked\n");
+    repo.commit("tracked file under a default exclusion");
+    let request = repo.request(json!([]), CANDIDATE);
+    assert_never_accepted(
+        &repo,
+        "default exclusion",
+        "leaves out the committed file target/tracked.txt",
+        request,
+    );
+}
+
+#[test]
+fn a_reference_that_only_works_in_this_working_directory_is_not_a_proof_of_head() {
+    let depends_on_helper = format!("import \"./generated.js\";\n{SOURCE}");
+    let repo = Repo::new("ignored-module");
+    repo.write(".gitignore", "generated.js\n");
+    repo.write("src/is-even.js", &depends_on_helper);
+    repo.commit("import a generated module");
+    repo.write("src/generated.js", "export {};\n");
+    let request = repo.request(json!([]), CANDIDATE);
+    // It runs on the commit, where the module does not exist: the reference itself fails.
+    assert_never_accepted(&repo, "ignored module", "committed content of", request);
+
+    // The checkout is clean for Git, but its bytes are not the committed ones.
+    let repo = Repo::new("filtered-bytes");
+    let base = BASE_TEST.replace(
+        "test(\"returns",
+        "import { readFileSync } from \"node:fs\";\ntest(\"has CRLF\", () => assert.ok(readFileSync(\"src/is-even.js\", \"utf8\").includes(\"\\r\\n\")));\ntest(\"returns",
+    );
+    repo.write("tests/base.test.js", &base);
+    repo.commit("byte-sensitive control");
+    repo.git(&["config", "core.autocrlf", "true"]);
+    fs::remove_file(repo.path.join("src/is-even.js")).expect("remove");
+    repo.git(&["checkout", "-q", "--", "src/is-even.js"]);
     assert!(
-        !repo.path.join(GATE_MANIFEST).exists(),
-        "a claim that no longer holds must not reach the gate"
+        fs::read_to_string(repo.path.join("src/is-even.js"))
+            .expect("read")
+            .contains("\r\n"),
+        "the working copy must hold converted bytes"
+    );
+    let request = repo.request(json!([]), CANDIDATE);
+    assert_never_accepted(&repo, "converted bytes", "committed content of", request);
+}
+
+#[test]
+fn a_commit_declared_by_the_request_author_is_not_a_binding() {
+    let repo = Repo::new("declared-commit");
+    repo.write("src/is-even.js", &format!("{SOURCE}// never committed\n"));
+    for format in [
+        "assertledger-git-regression/1",
+        "assertledger-head-binding/1",
+        "x",
+    ] {
+        let mut request = repo.request(json!([]), CANDIDATE);
+        request["worlds"][0]["provenance"] =
+            json!(json!({ "format": format, "commit": repo.head() }).to_string());
+        let output = repo.run_request(GATE_MANIFEST, request);
+        assert!(stderr_of(&output).contains("VERIFY_DECLARED_COMMIT_UNVERIFIED"));
+        assert!(!repo.path.join(GATE_MANIFEST).exists(), "{format}");
+        repo.git(&["stash", "-q"]);
+        assert_eq!(repo.push_gate(), Some(1), "{format}");
+        repo.git(&["stash", "pop", "-q"]);
+    }
+}
+
+#[test]
+fn a_submodule_bump_is_a_change_even_when_the_repository_hides_it() {
+    let repo = Repo::new("submodule");
+    let bump = |oid: char| {
+        let info = format!("160000,{},vendor/lib", oid.to_string().repeat(40));
+        repo.git(&["update-index", "--add", "--cacheinfo", &info]);
+    };
+    repo.verify(GATE_MANIFEST, json!([]));
+    repo.write(
+        ".gitmodules",
+        "[submodule \"lib\"]\n\tpath = vendor/lib\n\turl = ./lib\n\tignore = all\n",
+    );
+    repo.git(&["add", ".gitmodules"]);
+    bump('1');
+    repo.git(&["commit", "-q", "-m", "add submodule"]);
+    // Point the proof at this commit: only the freshness rule is under test.
+    let bound = repo.head();
+    bump('2');
+    repo.git(&["commit", "-q", "-m", "bump submodule"]);
+    let out = Command::new("git")
+        .args(["diff-tree", "-r", "--name-only", &bound, &repo.head()])
+        .current_dir(&repo.path)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.stdout.is_empty(),
+        "the repository setting must hide the bump for this witness to mean anything"
+    );
+    assert!(
+        !engine_runtime_rs::head_binding::commits_differ_only_by_evidence(
+            &repo.path,
+            &bound,
+            &repo.head()
+        ),
+        "a hidden submodule bump is still a content change"
     );
 }
 
@@ -386,16 +544,43 @@ fn strict_stop_hooks_block_broken_evidence_but_not_work_in_progress() {
         "an unchanged state is reported once per session"
     );
 
-    // Outside turn end the strict contract is unchanged.
-    assert_eq!(
-        repo.agent_hook("claude-code", "PostToolUse", "s")
-            .status
-            .code(),
-        Some(2)
-    );
+    // Outside an explicit turn end the strict contract is unchanged.
+    for (harness, code) in [("claude-code", 2), ("cursor", 2), ("codex", 1)] {
+        let other_event = repo.agent_hook(harness, "PostToolUse", "s");
+        assert_eq!(other_event.status.code(), Some(code), "{harness}");
+        let root = repo.root();
+        let no_event = run_cli(&["hook", harness, "--root", &root, "--strict"], Some(b"{"));
+        assert_eq!(
+            no_event.status.code(),
+            Some(code),
+            "{harness} without event"
+        );
+    }
     assert_eq!(repo.push_gate(), Some(1));
 
-    // Broken evidence still blocks at turn end.
+    // Unbound and stale evidence is reported the same way as a dirty checkout.
+    repo.verify(GATE_MANIFEST, json!([]));
+    let unbound = repo.agent_hook("claude-code", "Stop", "unbound");
+    assert_eq!(unbound.status.code(), Some(0), "unbound");
+    repo.git(&["checkout", "-q", "--", "src"]);
+    repo.verify(GATE_MANIFEST, json!([]));
+    repo.write("src/is-even.js", &format!("{SOURCE}// next commit\n"));
+    repo.commit("move on");
+    let stale = repo.agent_hook("claude-code", "Stop", "stale");
+    assert_eq!(stale.status.code(), Some(0), "stale");
+    assert!(String::from_utf8_lossy(&stale.stdout).contains("HEAD moved"));
+
+    // Broken evidence still blocks at turn end, and so does an intact refusal to verify.
+    let weak = CANDIDATE.replace("assert.equal(isEven(2), true)", "assert.ok(true)");
+    let refused = repo.run_verify(GATE_MANIFEST, json!([]), &weak);
+    assert_ne!(refused.status.code(), Some(0));
+    assert_ne!(repo.manifest()["decision"]["status"], "VERIFIED");
+    assert_eq!(
+        repo.agent_hook("claude-code", "Stop", "s").status.code(),
+        Some(2),
+        "evidence that is not VERIFIED"
+    );
+    repo.verify(GATE_MANIFEST, json!([]));
     let mut tampered = repo.manifest();
     tampered["decisionDigest"] = Value::String(format!("sha256:{}", "f".repeat(64)));
     repo.write(GATE_MANIFEST, &tampered.to_string());
