@@ -54,8 +54,7 @@ fn is_path_within(root: &Path, candidate: &Path) -> bool {
             .components()
             .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
             .collect();
-        candidate_components.len() >= root_components.len()
-            && candidate_components[..root_components.len()] == root_components[..]
+        candidate_components.starts_with(&root_components)
     }
 
     #[cfg(not(windows))]
