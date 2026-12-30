@@ -234,7 +234,8 @@ impl Style {
             .iter()
             .enumerate()
             .map(|(idx, h)| {
-                let pad = widths[idx].saturating_sub(h.chars().count());
+                let col_width = widths.get(idx).copied().unwrap_or(0);
+                let pad = col_width.saturating_sub(h.chars().count());
                 if idx + 1 == headers.len() {
                     (*h).to_string()
                 } else {
@@ -251,7 +252,8 @@ impl Style {
             let cells: Vec<String> = (0..headers.len())
                 .map(|idx| {
                     let raw = row.get(idx).map(String::as_str).unwrap_or("");
-                    let pad = widths[idx].saturating_sub(raw.chars().count());
+                    let col_width = widths.get(idx).copied().unwrap_or(0);
+                    let pad = col_width.saturating_sub(raw.chars().count());
                     let styled = match raw {
                         "PASS" | "VERIFIED" | "VALID" | "READY" | "SELECTED" => self.green(raw),
                         "FAIL" | "REJECTED" | "INVALID" | "CONFLICT" => self.red(raw),

@@ -92,8 +92,7 @@ struct ViewOptions {
 fn parse_view_args(args: &[String]) -> Result<ViewOptions, String> {
     let mut opts = ViewOptions::default();
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -118,7 +117,7 @@ fn parse_view_args(args: &[String]) -> Result<ViewOptions, String> {
                 idx += 2;
             }
             other if other.starts_with("--out=") => {
-                let val = &other["--out=".len()..];
+                let val = other.strip_prefix("--out=").unwrap_or("");
                 if val.is_empty() {
                     return Err("Missing value for --out".to_string());
                 }

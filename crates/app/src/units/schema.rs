@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::Write;
 use std::process::ExitCode;
 
 use assertledger_contracts::schemas::{format_schema_compact, schema_by_cli_name};
@@ -57,18 +57,8 @@ fn execute(
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command == "schema" {
-        argv.push(OsString::from("schema"));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
-
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    execute(&argv, &mut stdout, &mut stderr)
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    crate::units::cli_common::run_named_command(command, "schema", matches, execute)
 }
 
 #[cfg(test)]

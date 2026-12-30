@@ -4,8 +4,9 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 
-pub mod brief;
-pub mod cli_misc;
+pub(crate) mod brief;
+pub(crate) mod cli_common;
+pub(crate) mod cli_misc;
 mod contracts;
 mod core;
 pub mod core_cli;

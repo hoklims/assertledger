@@ -163,20 +163,26 @@ fn format_v8_snippet(text: &str, err_utf16_pos: usize) -> String {
 }
 
 /// Formats common V8 `JSON.parse` SyntaxError messages with exact V8 snippet and position rules.
-pub fn format_v8_json_parse_error(text: &str) -> Option<String> {
+pub(crate) fn format_v8_json_parse_error(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
-    while pos < bytes.len() && is_json_whitespace(bytes[pos]) {
+    while let Some(&b) = bytes.get(pos) {
+        if !is_json_whitespace(b) {
+            break;
+        }
         pos += 1;
     }
-    if pos >= bytes.len() {
+    let Some(&first) = bytes.get(pos) else {
         return Some("Unexpected end of JSON input".to_string());
-    }
+    };
 
-    match bytes[pos] {
+    match first {
         b'{' => {
             let mut next = pos + 1;
-            while next < bytes.len() && is_json_whitespace(bytes[next]) {
+            while let Some(&b) = bytes.get(next) {
+                if !is_json_whitespace(b) {
+                    break;
+                }
                 next += 1;
             }
             if next >= bytes.len() {
@@ -189,16 +195,16 @@ pub fn format_v8_json_parse_error(text: &str) -> Option<String> {
             None
         }
         b'n' | b't' | b'f' => {
-            let expected: &[u8] = match bytes[pos] {
+            let expected: &[u8] = match first {
                 b'n' => b"null",
                 b't' => b"true",
                 _ => b"false",
             };
             let mut idx = 0usize;
-            while idx < expected.len()
-                && pos + idx < bytes.len()
-                && bytes[pos + idx] == expected[idx]
-            {
+            while let (Some(&exp), Some(&actual)) = (expected.get(idx), bytes.get(pos + idx)) {
+                if actual != exp {
+                    break;
+                }
                 idx += 1;
             }
             let err_byte = pos + idx;
