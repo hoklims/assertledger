@@ -16,64 +16,7 @@ use oxc_span::Span;
 use super::parse::{
     line_col_to_byte_offset, parse_js_ts, span_contains_offset, unwrap_ts_and_parens,
 };
-
-const CHAIN_MODIFIERS: &[&str] = &[
-    "not",
-    "resolves",
-    "rejects",
-    "to",
-    "be",
-    "been",
-    "is",
-    "that",
-    "which",
-    "and",
-    "has",
-    "have",
-    "with",
-    "at",
-    "of",
-    "same",
-    "but",
-    "does",
-    "still",
-    "also",
-    "deep",
-    "nested",
-    "own",
-    "ordered",
-    "any",
-    "all",
-    "a",
-    "an",
-    "include",
-    "includes",
-    "contain",
-    "contains",
-    "length",
-    "lengthOf",
-    "eventually",
-    "soft",
-    "poll",
-    "strict",
-];
-
-const CHAI_TERMINAL_ASSERTION_GETTERS: &[&str] = &[
-    "ok",
-    "true",
-    "false",
-    "null",
-    "undefined",
-    "NaN",
-    "exist",
-    "empty",
-    "arguments",
-    "Arguments",
-    "extensible",
-    "sealed",
-    "frozen",
-    "finite",
-];
+use super::policy::{CHAI_TERMINAL_ASSERTION_GETTERS, EXPECT_CHAIN_MODIFIERS as CHAIN_MODIFIERS};
 
 /// Independently verifies that the exact `(line, column)` throw site inside `source`
 /// invokes a genuine assertion call rather than a forged `throw` or decoy expression.

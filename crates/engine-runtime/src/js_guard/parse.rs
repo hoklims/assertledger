@@ -9,8 +9,6 @@ use oxc_span::{GetSpan, SourceType, Span};
 
 pub(crate) struct ParsedJs<'a> {
     pub(crate) program: Program<'a>,
-    #[allow(dead_code)]
-    pub(crate) source_type: SourceType,
 }
 
 /// Parses JavaScript / TypeScript / JSX / TSX source text with Oxc.
@@ -53,7 +51,6 @@ pub(crate) fn parse_js_ts<'a>(
         if !ret.fatal_error && ret.diagnostics.is_empty() {
             return Ok(ParsedJs {
                 program: ret.program,
-                source_type: st,
             });
         }
     }
@@ -152,7 +149,7 @@ pub(crate) fn static_string_literal(expr: &Expression<'_>, source: &str) -> Opti
             span_has_backslash(source, s.span),
         )),
         Expression::TemplateLiteral(tpl) if tpl.expressions.is_empty() && tpl.quasis.len() == 1 => {
-            let quasi = &tpl.quasis[0];
+            let quasi = tpl.quasis.first()?;
             let val = quasi
                 .value
                 .cooked
@@ -2423,13 +2420,11 @@ pub(crate) mod html_entities {
         HTML5_NAMED_ENTITIES
             .binary_search_by_key(&name, |&(k, _)| k)
             .ok()
-            .map(|idx| HTML5_NAMED_ENTITIES[idx].1)
+            .and_then(|idx| HTML5_NAMED_ENTITIES.get(idx))
+            .map(|&(_, value)| value)
     }
 
-    fn decode_html_legacy_named_entity(
-        after: &str,
-        as_attr: bool,
-    ) -> Option<(&'static str, usize)> {
+    fn decode_html_legacy_named_entity(after: &str, as_attr: bool) -> Option<(&'static str, &str)> {
         for &(name, value) in HTML5_LEGACY_NAMED_ENTITIES {
             if let Some(rem) = after.strip_prefix(name) {
                 let next = rem.as_bytes().first().copied();
@@ -2438,7 +2433,7 @@ pub(crate) mod html_entities {
                 if as_attr && next.is_some_and(|b| b == b'=' || b.is_ascii_alphanumeric()) {
                     return None;
                 }
-                return Some((value, name.len()));
+                return Some((value, rem));
             }
         }
         None
@@ -2492,9 +2487,8 @@ pub(crate) mod html_entities {
         }
         let mut out = String::with_capacity(input.len());
         let mut rest = input;
-        while let Some(pos) = rest.find('&') {
-            out.push_str(&rest[..pos]);
-            let after = &rest[pos + 1..];
+        while let Some((before, after)) = rest.split_once('&') {
+            out.push_str(before);
             // 1. Numeric character references (`&#62`, `&#62;`, `&#x3e`, `&#x3e;`):
             //    trailing `;` is always optional per HTML5 §13.2.5.75-80.
             if let Some(num_rest) = after.strip_prefix('#') {
@@ -2507,13 +2501,11 @@ pub(crate) mod html_entities {
                         .iter()
                         .take_while(|b| b.is_ascii_hexdigit())
                         .count();
-                    if hex_len > 0 {
-                        out.push(decode_html_numeric_code_point(&hex_rest[..hex_len], 16));
-                        let mut consumed = 2 + hex_len;
-                        if after.as_bytes().get(consumed) == Some(&b';') {
-                            consumed += 1;
-                        }
-                        rest = &after[consumed..];
+                    if hex_len > 0
+                        && let Some((digits, tail)) = hex_rest.split_at_checked(hex_len)
+                    {
+                        out.push(decode_html_numeric_code_point(digits, 16));
+                        rest = tail.strip_prefix(';').unwrap_or(tail);
                         continue;
                     }
                 } else {
@@ -2522,13 +2514,11 @@ pub(crate) mod html_entities {
                         .iter()
                         .take_while(|b| b.is_ascii_digit())
                         .count();
-                    if dec_len > 0 {
-                        out.push(decode_html_numeric_code_point(&num_rest[..dec_len], 10));
-                        let mut consumed = 1 + dec_len;
-                        if after.as_bytes().get(consumed) == Some(&b';') {
-                            consumed += 1;
-                        }
-                        rest = &after[consumed..];
+                    if dec_len > 0
+                        && let Some((digits, tail)) = num_rest.split_at_checked(dec_len)
+                    {
+                        out.push(decode_html_numeric_code_point(digits, 10));
+                        rest = tail.strip_prefix(';').unwrap_or(tail);
                         continue;
                     }
                 }
@@ -2540,17 +2530,18 @@ pub(crate) mod html_entities {
                 .take_while(|b| b.is_ascii_alphanumeric())
                 .count();
             if name_len > 0
-                && after.as_bytes().get(name_len) == Some(&b';')
-                && let Some(decoded) = decode_html_named_entity(&after[..name_len])
+                && let Some((name, tail)) = after.split_at_checked(name_len)
+                && let Some(after_semi) = tail.strip_prefix(';')
+                && let Some(decoded) = decode_html_named_entity(name)
             {
                 out.push_str(decoded);
-                rest = &after[name_len + 1..];
+                rest = after_semi;
                 continue;
             }
             // 3. Legacy HTML5 named character references without terminating `;`.
-            if let Some((decoded, consumed)) = decode_html_legacy_named_entity(after, as_attr) {
+            if let Some((decoded, tail)) = decode_html_legacy_named_entity(after, as_attr) {
                 out.push_str(decoded);
-                rest = &after[consumed..];
+                rest = tail;
                 continue;
             }
             out.push('&');

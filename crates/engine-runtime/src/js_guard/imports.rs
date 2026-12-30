@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, ImportDeclaration,
-    ImportExpression, TSImportEqualsDeclaration, TSModuleReference,
+    ImportExpression, StringLiteral, TSImportEqualsDeclaration, TSModuleReference,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk;
@@ -239,22 +239,28 @@ struct SpecifierCollector<'s> {
     failed_closed: bool,
 }
 
-impl<'a> Visit<'a> for SpecifierCollector<'_> {
-    fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
-        if self.failed_closed || decl.import_kind.is_type() {
-            return;
-        }
-        if span_has_backslash(self.source, decl.source.span) {
+impl SpecifierCollector<'_> {
+    fn collect_static_spec(&mut self, lit: &StringLiteral<'_>) {
+        if span_has_backslash(self.source, lit.span) {
             self.failed_closed = true;
             return;
         }
-        let Some(spec) = decl.source.value.as_str() else {
+        let Some(spec) = lit.value.as_str() else {
             self.failed_closed = true;
             return;
         };
         if is_relative_spec(spec) {
             self.specs.push(spec.to_string());
         }
+    }
+}
+
+impl<'a> Visit<'a> for SpecifierCollector<'_> {
+    fn visit_import_declaration(&mut self, decl: &ImportDeclaration<'a>) {
+        if self.failed_closed || decl.import_kind.is_type() {
+            return;
+        }
+        self.collect_static_spec(&decl.source);
     }
 
     fn visit_ts_import_equals_declaration(&mut self, decl: &TSImportEqualsDeclaration<'a>) {
@@ -262,17 +268,7 @@ impl<'a> Visit<'a> for SpecifierCollector<'_> {
             return;
         }
         if let TSModuleReference::ExternalModuleReference(ext) = &decl.module_reference {
-            if span_has_backslash(self.source, ext.expression.span) {
-                self.failed_closed = true;
-                return;
-            }
-            let Some(spec) = ext.expression.value.as_str() else {
-                self.failed_closed = true;
-                return;
-            };
-            if is_relative_spec(spec) {
-                self.specs.push(spec.to_string());
-            }
+            self.collect_static_spec(&ext.expression);
         }
     }
 
@@ -280,34 +276,14 @@ impl<'a> Visit<'a> for SpecifierCollector<'_> {
         if self.failed_closed || decl.export_kind.is_type() {
             return;
         }
-        if span_has_backslash(self.source, decl.source.span) {
-            self.failed_closed = true;
-            return;
-        }
-        let Some(spec) = decl.source.value.as_str() else {
-            self.failed_closed = true;
-            return;
-        };
-        if is_relative_spec(spec) {
-            self.specs.push(spec.to_string());
-        }
+        self.collect_static_spec(&decl.source);
     }
 
     fn visit_export_all_declaration(&mut self, decl: &ExportAllDeclaration<'a>) {
         if self.failed_closed || decl.export_kind.is_type() {
             return;
         }
-        if span_has_backslash(self.source, decl.source.span) {
-            self.failed_closed = true;
-            return;
-        }
-        let Some(spec) = decl.source.value.as_str() else {
-            self.failed_closed = true;
-            return;
-        };
-        if is_relative_spec(spec) {
-            self.specs.push(spec.to_string());
-        }
+        self.collect_static_spec(&decl.source);
     }
 
     fn visit_import_expression(&mut self, expr: &ImportExpression<'a>) {
@@ -337,7 +313,7 @@ impl<'a> Visit<'a> for SpecifierCollector<'_> {
             && id.name.as_str() == "require"
         {
             if call.arguments.len() == 1
-                && let Some(arg_expr) = call.arguments[0].as_expression()
+                && let Some(arg_expr) = call.arguments.first().and_then(|arg| arg.as_expression())
                 && let Some((spec, false)) = static_string_literal(arg_expr, self.source)
             {
                 if is_relative_spec(&spec) {
