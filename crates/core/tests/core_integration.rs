@@ -10,9 +10,9 @@
 #![expect(
     clippy::unwrap_used,
     clippy::indexing_slicing,
-    clippy::cognitive_complexity,
-    reason = "Integration test helpers and multi-assertion scenarios"
+    reason = "Integration test fixture helpers"
 )]
+#![allow(clippy::cognitive_complexity)]
 
 use assertledger_core::benchmark::{create_agentic_benchmark, replay_agentic_benchmark};
 use assertledger_core::canonical::{

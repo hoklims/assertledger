@@ -1942,10 +1942,7 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "Multi-assertion status metadata scenario test"
-    )]
+    #[allow(clippy::cognitive_complexity)]
     fn status_honestly_reports_custom_hooks_path_and_proof_summary_metadata() {
         let base = std::env::temp_dir().join(format!(
             "assertledger-status-honest-label-{}",

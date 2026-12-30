@@ -8,9 +8,9 @@
     clippy::expect_used,
     clippy::unwrap_used,
     clippy::indexing_slicing,
-    clippy::cognitive_complexity,
-    reason = "Integration test fixture helpers and multi-assertion CLI scenarios"
+    reason = "Integration test fixture helpers"
 )]
+#![allow(clippy::cognitive_complexity)]
 
 use std::fs;
 use std::io::Write;

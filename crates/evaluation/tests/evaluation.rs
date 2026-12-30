@@ -5,9 +5,9 @@
 #![forbid(unsafe_code)]
 #![expect(
     clippy::panic_in_result_fn,
-    clippy::cognitive_complexity,
     reason = "Integration tests use Result ergonomics with assertions"
 )]
+#![allow(clippy::cognitive_complexity)]
 
 use assertledger_evaluation::canonical::{
     canonicalize, canonicalize_serializable, sha256_bytes, sha256_canonical,

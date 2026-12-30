@@ -4,11 +4,8 @@
 //! input validation, and human-readable plan rendering.
 
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::panic,
-    clippy::cognitive_complexity,
-    reason = "Integration test helpers and multi-assertion scenarios"
-)]
+#![expect(clippy::panic, reason = "Integration test helper assertions")]
+#![allow(clippy::cognitive_complexity)]
 
 use assertledger_proof_planner::canonical::sha256_str;
 use assertledger_proof_planner::carry_over::{EvidenceCarryOver, carry_over_evidence};
