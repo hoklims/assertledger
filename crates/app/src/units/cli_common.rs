@@ -79,6 +79,22 @@ pub(crate) fn positional_arguments_os(argv: &[OsString], value_flags: &[&str]) -
     values
 }
 
+pub(crate) fn positional_arguments_str(argv: &[String], value_flags: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut index = 0;
+    while let Some(argument) = argv.get(index) {
+        if value_flags.contains(&argument.as_str()) {
+            index += 2;
+        } else {
+            if !argument.starts_with("--") {
+                values.push(argument.clone());
+            }
+            index += 1;
+        }
+    }
+    values
+}
+
 fn missing_flag_code(name: &str, missing_code: Option<&str>) -> String {
     if let Some(code) = missing_code {
         code.to_string()
@@ -109,6 +125,50 @@ pub(crate) fn required_flag_os(argv: &[OsString], name: &str) -> Result<String, 
     match optional_flag_os(argv, name)? {
         Some(value) => Ok(value),
         None => Err(missing_flag_code(name, None)),
+    }
+}
+
+pub(crate) fn optional_flag_str(
+    argv: &[String],
+    name: &str,
+    missing_code: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(index) = argv.iter().position(|arg| arg == name) else {
+        return Ok(None);
+    };
+    match argv.get(index + 1) {
+        Some(v) if !v.starts_with("--") => Ok(Some(v.clone())),
+        _ => Err(missing_flag_code(name, missing_code)),
+    }
+}
+
+pub(crate) fn repeated_flag_values(argv: &[String], name: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for (index, argument) in argv.iter().enumerate() {
+        if argument == name
+            && let Some(val) = argv.get(index + 1)
+        {
+            values.push(val.clone());
+        }
+    }
+    values
+}
+
+pub(crate) fn quote_cli_display_arg(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    let safe_bare = value.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '\\' | ':' | '-' | '_' | '@')
+    });
+    if safe_bare {
+        value.to_string()
+    } else {
+        #[cfg(windows)]
+        let escaped = value.replace('\'', "''");
+        #[cfg(not(windows))]
+        let escaped = value.replace('\'', "'\\''");
+        format!("'{escaped}'")
     }
 }
 

@@ -1,5 +1,8 @@
 //! Client integration (`connect` / `disconnect` / `setup`) planners and config builders.
 
+use std::fs::OpenOptions;
+use std::path::Component;
+
 use super::*;
 
 // ---- CLIENT CONNECT / DISCONNECT / SETUP (pure-Rust executable launch) ----
@@ -546,76 +549,50 @@ pub(super) fn setup_init_result(mut result: Value) -> Value {
     result
 }
 
-pub(super) fn setup_repository_cli(
-    requested_root: &Path,
-    executable: &Path,
-    client: &str,
-    write: bool,
-) -> Result<RepositorySetupResult, String> {
-    let mode = if write { "write" } else { "dry-run" }.to_string();
-    let limitations: Vec<String> = SETUP_LIMITATIONS.iter().map(|s| (*s).to_string()).collect();
-    let requested_root_str = requested_root.to_string_lossy().into_owned();
-
-    let (init_plan_raw, _) = initialize_repository_cli(
-        &requested_root_str,
-        &CliInitOptions {
-            dry_run: true,
-            ..CliInitOptions::default()
-        },
-        &mut Vec::new(),
-    )?;
-    let init_plan = setup_init_result(init_plan_raw);
-    let init_status = init_plan
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("CONFLICT")
-        .to_string();
-    let init_reason_codes: Vec<String> = init_plan
-        .get("reasonCodes")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-
-    if init_status == "CONFLICT"
-        && init_reason_codes
-            .iter()
-            .any(|c| c == "REPOSITORY_ROOT_INVALID")
-    {
-        return Ok(RepositorySetupResult {
-            status: "CONFLICT".to_string(),
-            client: client.to_string(),
-            mode,
-            init: init_plan,
-            connection: ClientConnectionResult {
-                client: client.to_string(),
-                status: "CONFLICT".to_string(),
-                artifacts: Vec::new(),
-                reason_codes: None,
-                diagnostic_paths: None,
-            },
-            artifacts: Vec::new(),
-            rollback: RepositorySetupRollback {
-                status: "NOT_REQUIRED".to_string(),
-                removed: Vec::new(),
-                unresolved: Vec::new(),
-            },
-            limitations,
-            reason_codes: Some(init_reason_codes),
-            next_actions: Some(vec![
-                "Provide an existing readable repository directory, then rerun setup.".to_string(),
-            ]),
-            diagnostic_paths: Some(vec![requested_root_str]),
-        });
+fn no_rollback() -> RepositorySetupRollback {
+    RepositorySetupRollback {
+        status: "NOT_REQUIRED".to_string(),
+        removed: Vec::new(),
+        unresolved: Vec::new(),
     }
+}
 
-    let resolved_root = node_realpath(requested_root).map_err(|e| e.to_string())?;
-    let resolved_root_str = resolved_root.to_string_lossy().into_owned();
+struct SetupDiagnostics {
+    reason_codes: Option<Vec<String>>,
+    next_actions: Option<Vec<String>>,
+    diagnostic_paths: Option<Vec<String>>,
+}
 
+fn build_setup_result(
+    status: &str,
+    client: &str,
+    mode: &str,
+    init: Value,
+    connection: ClientConnectionResult,
+    artifacts: Vec<RepositorySetupArtifact>,
+    diagnostics: SetupDiagnostics,
+) -> RepositorySetupResult {
+    RepositorySetupResult {
+        status: status.to_string(),
+        client: client.to_string(),
+        mode: mode.to_string(),
+        init,
+        connection,
+        artifacts,
+        rollback: no_rollback(),
+        limitations: SETUP_LIMITATIONS.iter().map(|s| (*s).to_string()).collect(),
+        reason_codes: diagnostics.reason_codes,
+        next_actions: diagnostics.next_actions,
+        diagnostic_paths: diagnostics.diagnostic_paths,
+    }
+}
+
+fn collect_setup_artifacts(
+    resolved_root: &Path,
+    init_plan: &Value,
+    init_status: &str,
+    conn_plan: &CliConnectionPlan,
+) -> Vec<RepositorySetupArtifact> {
     let action_paths: Vec<String> = init_plan
         .get("actions")
         .and_then(Value::as_array)
@@ -650,7 +627,6 @@ pub(super) fn setup_repository_cli(
         })
         .unwrap_or_default();
 
-    let conn_plan = plan_client_connection_cli(&resolved_root, executable, client)?;
     for (idx, art) in conn_plan.result.artifacts.iter().enumerate() {
         let Some(ref p) = art.path else {
             continue;
@@ -666,10 +642,18 @@ pub(super) fn setup_repository_cli(
             state: state.to_string(),
         });
     }
+    artifacts
+}
 
+fn collect_setup_diagnostics(
+    resolved_root_str: &str,
+    init_status: &str,
+    init_reason_codes: &[String],
+    conn_plan: &CliConnectionPlan,
+) -> SetupDiagnostics {
     let mut combined_reasons: Vec<String> = Vec::new();
     if init_status == "CONFLICT" || init_status == "BLOCKED" {
-        for r in &init_reason_codes {
+        for r in init_reason_codes {
             if !combined_reasons.contains(r) {
                 combined_reasons.push(r.clone());
             }
@@ -711,85 +695,38 @@ pub(super) fn setup_repository_cli(
     }
     let mut diag_paths = Vec::new();
     if (init_status == "CONFLICT" || init_status == "BLOCKED") && !init_reason_codes.is_empty() {
-        diag_paths.push(resolved_root_str.clone());
+        diag_paths.push(resolved_root_str.to_string());
     }
     if let Some(ref cp) = conn_plan.diagnostic_paths {
         diag_paths.extend(cp.iter().cloned());
     }
 
-    let (rc_opt, na_opt, dp_opt) = if combined_reasons.is_empty() {
-        (None, None, None)
+    if combined_reasons.is_empty() {
+        SetupDiagnostics {
+            reason_codes: None,
+            next_actions: None,
+            diagnostic_paths: None,
+        }
     } else {
-        (Some(combined_reasons), Some(next_actions), Some(diag_paths))
-    };
-
-    if init_status == "CONFLICT" || conn_plan.result.status == "CONFLICT" {
-        return Ok(RepositorySetupResult {
-            status: "CONFLICT".to_string(),
-            client: client.to_string(),
-            mode,
-            init: init_plan,
-            connection: conn_plan.result,
-            artifacts,
-            rollback: RepositorySetupRollback {
-                status: "NOT_REQUIRED".to_string(),
-                removed: Vec::new(),
-                unresolved: Vec::new(),
-            },
-            limitations,
-            reason_codes: rc_opt,
-            next_actions: na_opt,
-            diagnostic_paths: dp_opt,
-        });
+        SetupDiagnostics {
+            reason_codes: Some(combined_reasons),
+            next_actions: Some(next_actions),
+            diagnostic_paths: Some(diag_paths),
+        }
     }
-    if init_status == "BLOCKED" {
-        return Ok(RepositorySetupResult {
-            status: "BLOCKED".to_string(),
-            client: client.to_string(),
-            mode,
-            init: init_plan,
-            connection: conn_plan.result,
-            artifacts,
-            rollback: RepositorySetupRollback {
-                status: "NOT_REQUIRED".to_string(),
-                removed: Vec::new(),
-                unresolved: Vec::new(),
-            },
-            limitations,
-            reason_codes: rc_opt,
-            next_actions: na_opt,
-            diagnostic_paths: dp_opt,
-        });
-    }
+}
 
-    let unchanged = artifacts.iter().all(|a| a.state == "UNCHANGED");
-    if !write {
-        return Ok(RepositorySetupResult {
-            status: if unchanged {
-                "UNCHANGED"
-            } else {
-                "WOULD_CREATE"
-            }
-            .to_string(),
-            client: client.to_string(),
-            mode,
-            init: init_plan,
-            connection: conn_plan.result,
-            artifacts,
-            rollback: RepositorySetupRollback {
-                status: "NOT_REQUIRED".to_string(),
-                removed: Vec::new(),
-                unresolved: Vec::new(),
-            },
-            limitations,
-            reason_codes: rc_opt,
-            next_actions: na_opt,
-            diagnostic_paths: dp_opt,
-        });
-    }
-
+fn apply_setup_writes(
+    resolved_root: &Path,
+    resolved_root_str: &str,
+    executable: &Path,
+    client: &str,
+    conn_plan_result: ClientConnectionResult,
+    artifacts: Vec<RepositorySetupArtifact>,
+    diagnostics: SetupDiagnostics,
+) -> Result<RepositorySetupResult, String> {
     let (applied_init_raw, _) = initialize_repository_cli(
-        &resolved_root_str,
+        resolved_root_str,
         &CliInitOptions {
             dry_run: false,
             ..CliInitOptions::default()
@@ -803,35 +740,27 @@ pub(super) fn setup_repository_cli(
         .unwrap_or("CONFLICT")
         .to_string();
     if applied_init_status == "CONFLICT" || applied_init_status == "BLOCKED" {
-        return Ok(RepositorySetupResult {
-            status: applied_init_status,
-            client: client.to_string(),
-            mode,
-            init: applied_init,
-            connection: conn_plan.result,
+        return Ok(build_setup_result(
+            &applied_init_status,
+            client,
+            "write",
+            applied_init,
+            conn_plan_result,
             artifacts,
-            rollback: RepositorySetupRollback {
-                status: "NOT_REQUIRED".to_string(),
-                removed: Vec::new(),
-                unresolved: Vec::new(),
-            },
-            limitations,
-            reason_codes: rc_opt,
-            next_actions: na_opt,
-            diagnostic_paths: dp_opt,
-        });
+            diagnostics,
+        ));
     }
 
-    let applied_connection = connect_client_cli(&resolved_root, executable, client, true)?;
-
+    let applied_connection = connect_client_cli(resolved_root, executable, client, true)?;
     let final_artifacts = artifacts
         .into_iter()
         .map(|mut a| {
-            if a.state == "WOULD_CREATE" {
-                a.state = "CREATED".to_string();
+            a.state = if a.state == "WOULD_CREATE" {
+                "CREATED"
             } else {
-                a.state = "UNCHANGED".to_string();
+                "UNCHANGED"
             }
+            .to_string();
             a
         })
         .collect();
@@ -840,26 +769,143 @@ pub(super) fn setup_repository_cli(
             "UNCHANGED"
         } else {
             "CREATED"
-        }
-        .to_string();
+        };
 
-    Ok(RepositorySetupResult {
-        status: final_status,
-        client: client.to_string(),
-        mode,
-        init: applied_init,
-        connection: applied_connection,
-        artifacts: final_artifacts,
-        rollback: RepositorySetupRollback {
-            status: "NOT_REQUIRED".to_string(),
-            removed: Vec::new(),
-            unresolved: Vec::new(),
+    Ok(build_setup_result(
+        final_status,
+        client,
+        "write",
+        applied_init,
+        applied_connection,
+        final_artifacts,
+        diagnostics,
+    ))
+}
+
+pub(super) fn setup_repository_cli(
+    requested_root: &Path,
+    executable: &Path,
+    client: &str,
+    write: bool,
+) -> Result<RepositorySetupResult, String> {
+    let mode = if write { "write" } else { "dry-run" };
+    let requested_root_str = requested_root.to_string_lossy().into_owned();
+
+    let (init_plan_raw, _) = initialize_repository_cli(
+        &requested_root_str,
+        &CliInitOptions {
+            dry_run: true,
+            ..CliInitOptions::default()
         },
-        limitations,
-        reason_codes: rc_opt,
-        next_actions: na_opt,
-        diagnostic_paths: dp_opt,
-    })
+        &mut Vec::new(),
+    )?;
+    let init_plan = setup_init_result(init_plan_raw);
+    let init_status = init_plan
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("CONFLICT")
+        .to_string();
+    let init_reason_codes: Vec<String> = init_plan
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if init_status == "CONFLICT"
+        && init_reason_codes
+            .iter()
+            .any(|c| c == "REPOSITORY_ROOT_INVALID")
+    {
+        return Ok(build_setup_result(
+            "CONFLICT",
+            client,
+            mode,
+            init_plan,
+            ClientConnectionResult {
+                client: client.to_string(),
+                status: "CONFLICT".to_string(),
+                artifacts: Vec::new(),
+                reason_codes: None,
+                diagnostic_paths: None,
+            },
+            Vec::new(),
+            SetupDiagnostics {
+                reason_codes: Some(init_reason_codes),
+                next_actions: Some(vec![
+                    "Provide an existing readable repository directory, then rerun setup."
+                        .to_string(),
+                ]),
+                diagnostic_paths: Some(vec![requested_root_str]),
+            },
+        ));
+    }
+
+    let resolved_root = node_realpath(requested_root).map_err(|e| e.to_string())?;
+    let resolved_root_str = resolved_root.to_string_lossy().into_owned();
+    let conn_plan = plan_client_connection_cli(&resolved_root, executable, client)?;
+    let artifacts = collect_setup_artifacts(&resolved_root, &init_plan, &init_status, &conn_plan);
+    let diagnostics = collect_setup_diagnostics(
+        &resolved_root_str,
+        &init_status,
+        &init_reason_codes,
+        &conn_plan,
+    );
+
+    if init_status == "CONFLICT" || conn_plan.result.status == "CONFLICT" {
+        return Ok(build_setup_result(
+            "CONFLICT",
+            client,
+            mode,
+            init_plan,
+            conn_plan.result,
+            artifacts,
+            diagnostics,
+        ));
+    }
+    if init_status == "BLOCKED" {
+        return Ok(build_setup_result(
+            "BLOCKED",
+            client,
+            mode,
+            init_plan,
+            conn_plan.result,
+            artifacts,
+            diagnostics,
+        ));
+    }
+
+    let unchanged = artifacts.iter().all(|a| a.state == "UNCHANGED");
+    if !write {
+        let dry_status = if unchanged {
+            "UNCHANGED"
+        } else {
+            "WOULD_CREATE"
+        };
+        return Ok(build_setup_result(
+            dry_status,
+            client,
+            mode,
+            init_plan,
+            conn_plan.result,
+            artifacts,
+            diagnostics,
+        ));
+    }
+
+    apply_setup_writes(
+        &resolved_root,
+        &resolved_root_str,
+        executable,
+        client,
+        conn_plan.result,
+        artifacts,
+        diagnostics,
+    )
 }
 
 pub(super) fn setup_command_failure_value(
@@ -973,7 +1019,11 @@ pub(super) struct SetupArgs {
     pub(super) json: bool,
 }
 
-pub(super) fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<SetupArgs> {
+fn parse_common_client_flags(
+    argv: &[String],
+    cwd: &Path,
+    allow_dry_run_and_json: bool,
+) -> Option<(PathBuf, String, bool, bool)> {
     let mut client: Option<String> = None;
     let mut root_arg = ".".to_string();
     let mut root_seen = false;
@@ -982,8 +1032,7 @@ pub(super) fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<Setup
     let mut write_seen = false;
     let mut json_seen = false;
     let mut index = 1;
-    while index < argv.len() {
-        let argument = &argv[index];
+    while let Some(argument) = argv.get(index) {
         if argument == "--client" {
             if client_seen {
                 return None;
@@ -995,19 +1044,19 @@ pub(super) fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<Setup
             client = Some(value.clone());
             client_seen = true;
             index += 2;
-        } else if argument == "--dry-run" {
+        } else if allow_dry_run_and_json && argument == "--dry-run" {
             if dry_run_seen || write_seen {
                 return None;
             }
             dry_run_seen = true;
             index += 1;
         } else if argument == "--write" {
-            if write_seen || dry_run_seen {
+            if write_seen || (allow_dry_run_and_json && dry_run_seen) {
                 return None;
             }
             write_seen = true;
             index += 1;
-        } else if argument == "--json" {
+        } else if allow_dry_run_and_json && argument == "--json" {
             if json_seen {
                 return None;
             }
@@ -1021,7 +1070,16 @@ pub(super) fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<Setup
             index += 1;
         }
     }
-    let client = client?;
+    Some((
+        resolve_path_like_node(cwd, &root_arg),
+        client?,
+        write_seen,
+        json_seen,
+    ))
+}
+
+pub(super) fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<SetupArgs> {
+    let (root, client, write, json) = parse_common_client_flags(argv, cwd, true)?;
     if !matches!(
         client.as_str(),
         "codex" | "claude-code" | "mcp-json" | "cursor" | "vscode"
@@ -1029,10 +1087,10 @@ pub(super) fn parse_setup_arguments(argv: &[String], cwd: &Path) -> Option<Setup
         return None;
     }
     Some(SetupArgs {
-        root: resolve_path_like_node(cwd, &root_arg),
+        root,
         client,
-        write: write_seen,
-        json: json_seen,
+        write,
+        json,
     })
 }
 
@@ -1047,40 +1105,7 @@ pub(super) fn parse_client_arguments(
     cwd: &Path,
     is_disconnect: bool,
 ) -> Option<ClientArgs> {
-    let mut client: Option<String> = None;
-    let mut root_arg = ".".to_string();
-    let mut root_seen = false;
-    let mut client_seen = false;
-    let mut write_seen = false;
-    let mut index = 1;
-    while index < argv.len() {
-        let argument = &argv[index];
-        if argument == "--client" {
-            if client_seen {
-                return None;
-            }
-            let value = argv.get(index + 1)?;
-            if value.starts_with('-') {
-                return None;
-            }
-            client = Some(value.clone());
-            client_seen = true;
-            index += 2;
-        } else if argument == "--write" {
-            if write_seen {
-                return None;
-            }
-            write_seen = true;
-            index += 1;
-        } else if argument.starts_with('-') || root_seen {
-            return None;
-        } else {
-            root_arg = argument.clone();
-            root_seen = true;
-            index += 1;
-        }
-    }
-    let client = client?;
+    let (root, client, write, _) = parse_common_client_flags(argv, cwd, false)?;
     if !matches!(
         client.as_str(),
         "codex" | "claude-code" | "mcp" | "mcp-json" | "cursor" | "vscode"
@@ -1090,12 +1115,12 @@ pub(super) fn parse_client_arguments(
     if is_disconnect && client == "mcp" {
         return None;
     }
-    if client == "mcp" && write_seen {
+    if client == "mcp" && write {
         return None;
     }
     Some(ClientArgs {
-        root: resolve_path_like_node(cwd, &root_arg),
+        root,
         client,
-        write: write_seen,
+        write,
     })
 }

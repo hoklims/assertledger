@@ -28,8 +28,12 @@ pub(super) struct ParsedCheckArgs {
 pub(super) fn common_dir_prefix_depth(a: &str, b: &str) -> usize {
     let a_parts: Vec<&str> = a.split('/').collect();
     let b_parts: Vec<&str> = b.split('/').collect();
-    let a_dir = &a_parts[..a_parts.len().saturating_sub(1)];
-    let b_dir = &b_parts[..b_parts.len().saturating_sub(1)];
+    let a_dir = a_parts
+        .get(..a_parts.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let b_dir = b_parts
+        .get(..b_parts.len().saturating_sub(1))
+        .unwrap_or(&[]);
     a_dir
         .iter()
         .zip(b_dir.iter())
@@ -204,23 +208,97 @@ pub(super) fn emit_check_error(
     }
 }
 
-pub(super) fn detect_configured_base_tests(
+fn sort_candidates_by_proximity(
+    candidates: &mut [String],
+    normalized_target: &str,
+    target_ext: &str,
+) {
+    candidates.sort_by(|a, b| {
+        let da = common_dir_prefix_depth(a, normalized_target);
+        let db = common_dir_prefix_depth(b, normalized_target);
+        let ea = a
+            .rsplit_once('.')
+            .map(|(_, e)| e == target_ext)
+            .unwrap_or(false);
+        let eb = b
+            .rsplit_once('.')
+            .map(|(_, e)| e == target_ext)
+            .unwrap_or(false);
+        db.cmp(&da)
+            .then_with(|| eb.cmp(&ea))
+            .then_with(|| a.len().cmp(&b.len()))
+            .then_with(|| a.cmp(b))
+    });
+}
+
+fn find_cargo_config_base_tests(
     repository: &Path,
-    regression_tests: &[String],
-    git_refs: Option<&[&str]>,
-    selected_adapter: Option<&str>,
-) -> (Vec<String>, usize) {
-    let normalized_target = regression_tests[0].clone();
-    let selected_keys: HashSet<String> = regression_tests
-        .iter()
-        .filter_map(|p| portable_path_key(p).ok())
-        .collect();
-    let is_selected =
-        |path: &str| portable_path_key(path).is_ok_and(|key| selected_keys.contains(&key));
-    let target_ext = normalized_target
-        .rsplit_once('.')
-        .map(|(_, ext)| ext)
-        .unwrap_or("");
+    wanted: &HashSet<&str>,
+    normalized_target: &str,
+    is_selected: &impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut rs_files = Vec::new();
+    let mut stack = vec![repository.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "target" | ".git" | "node_modules" | ".assertledger" | ".testforge"
+            ) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && name_str.ends_with(".rs") {
+                visited += 1;
+                if visited > 512 {
+                    break;
+                }
+                let Ok(rel_path) = path.strip_prefix(repository) else {
+                    continue;
+                };
+                let rel = rel_path.to_string_lossy().replace('\\', "/");
+                if is_selected(&rel) {
+                    continue;
+                }
+                if let Ok(src) = read_bounded_utf8(&path, 262_144)
+                    && assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&src)
+                        .iter()
+                        .any(|n| wanted.contains(n.as_str()))
+                {
+                    rs_files.push(rel);
+                }
+            }
+        }
+    }
+    rs_files.sort_by(|a, b| {
+        let da = common_dir_prefix_depth(a, normalized_target);
+        let db = common_dir_prefix_depth(b, normalized_target);
+        db.cmp(&da).then_with(|| a.cmp(b))
+    });
+    rs_files.dedup();
+    rs_files
+}
+
+fn detect_base_tests_from_config(
+    repository: &Path,
+    normalized_target: &str,
+    target_ext: &str,
+    is_selected: &impl Fn(&str) -> bool,
+) -> Option<(Vec<String>, usize)> {
     let candidates = [
         repository.join(INIT_CONFIG_FILE),
         repository.join(".testforge").join("config.json"),
@@ -253,32 +331,12 @@ pub(super) fn detect_configured_base_tests(
                 continue;
             }
             if total > MAX_AUTO_BASE_TESTS {
-                // Rank nearest tests (same directory / same monorepo package first) to avoid
-                // pulling 500+ monorepo tests into a single check run.
-                detected.sort_by(|a, b| {
-                    let da = common_dir_prefix_depth(a, &normalized_target);
-                    let db = common_dir_prefix_depth(b, &normalized_target);
-                    let ea = a
-                        .rsplit_once('.')
-                        .map(|(_, e)| e == target_ext)
-                        .unwrap_or(false);
-                    let eb = b
-                        .rsplit_once('.')
-                        .map(|(_, e)| e == target_ext)
-                        .unwrap_or(false);
-                    db.cmp(&da)
-                        .then_with(|| eb.cmp(&ea))
-                        .then_with(|| a.len().cmp(&b.len()))
-                        .then_with(|| a.cmp(b))
-                });
+                sort_candidates_by_proximity(&mut detected, normalized_target, target_ext);
                 detected.truncate(MAX_AUTO_BASE_TESTS);
             }
-            return (detected, total);
+            return Some((detected, total));
         }
 
-        // Cargo init configs store Rust test function names in `adapter.baseTests`;
-        // resolve their originating `.rs` files in the repository so `assertledger check`
-        // auto-detects baseline Rust test files without requiring manual `--base-test`.
         if normalized_target.ends_with(".rs")
             && let Some(base_test_names) = parsed
                 .get("adapter")
@@ -289,81 +347,112 @@ pub(super) fn detect_configured_base_tests(
             if wanted.is_empty() {
                 continue;
             }
-            let mut rs_files: Vec<String> = Vec::new();
-            let mut stack = vec![repository.to_path_buf()];
-            let mut visited = 0usize;
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    if matches!(
-                        name_str.as_ref(),
-                        "target" | ".git" | "node_modules" | ".assertledger" | ".testforge"
-                    ) {
-                        continue;
-                    }
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if ft.is_symlink() {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if ft.is_dir() {
-                        stack.push(path);
-                    } else if ft.is_file() && name_str.ends_with(".rs") {
-                        visited += 1;
-                        if visited > 512 {
-                            break;
-                        }
-                        let Ok(rel_path) = path.strip_prefix(repository) else {
-                            continue;
-                        };
-                        let rel = rel_path.to_string_lossy().replace('\\', "/");
-                        if is_selected(&rel) {
-                            continue;
-                        }
-                        if let Ok(src) = read_bounded_utf8(&path, 262_144)
-                            && assertledger_engine_runtime::cargo_verify::extract_rust_test_names(
-                                &src,
-                            )
-                            .iter()
-                            .any(|n| wanted.contains(n.as_str()))
-                        {
-                            rs_files.push(rel);
-                        }
-                    }
-                }
-            }
-            rs_files.sort_by(|a, b| {
-                let da = common_dir_prefix_depth(a, &normalized_target);
-                let db = common_dir_prefix_depth(b, &normalized_target);
-                db.cmp(&da).then_with(|| a.cmp(b))
-            });
-            rs_files.dedup();
+            let mut rs_files =
+                find_cargo_config_base_tests(repository, &wanted, normalized_target, is_selected);
             let total = rs_files.len();
             if total > 0 {
                 if total > MAX_AUTO_BASE_TESTS {
                     rs_files.truncate(MAX_AUTO_BASE_TESTS);
                 }
-                return (rs_files, total);
+                return Some((rs_files, total));
             }
         }
     }
-    // Fallback when no assertledger.config.json is present: discover sibling regression test files
-    // using the SAME test adapter so `check` works out of the box without pulling incompatible
-    // runners or untracked/modified scratch files. When Git snapshots are available, iterate the
-    // already-collected unchanged Git paths directly so unrelated docs/assets can never exhaust
-    // the candidate inspection budget.
+    None
+}
+
+fn walk_fallback_regression_tests(
+    repository: &Path,
+    is_selected: &impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut candidate_rel_paths = Vec::new();
+    let mut stack = vec![repository.to_path_buf()];
+    let mut entries_walked = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            entries_walked += 1;
+            if entries_walked > 20_000 {
+                break;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if matches!(
+                name_str.as_ref(),
+                "target"
+                    | ".git"
+                    | "node_modules"
+                    | ".assertledger"
+                    | ".testforge"
+                    | "dist"
+                    | "build"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta) {
+                continue;
+            }
+            if meta.file_type().is_dir() {
+                stack.push(path);
+            } else if meta.file_type().is_file()
+                && let Ok(rel_path) = path.strip_prefix(repository)
+            {
+                let rel = rel_path.to_string_lossy().replace('\\', "/");
+                if !is_selected(&rel) && is_auto_discoverable_regression_test_path(&rel) {
+                    candidate_rel_paths.push(rel);
+                }
+            }
+        }
+    }
+    candidate_rel_paths
+}
+
+fn file_contains_rust_tests(repository: &Path, rel: &str) -> bool {
+    read_bounded_utf8(&repository.join(rel), 262_144)
+        .map(|src| {
+            !assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&src).is_empty()
+        })
+        .unwrap_or(false)
+}
+
+pub(super) fn detect_configured_base_tests(
+    repository: &Path,
+    regression_tests: &[String],
+    git_refs: Option<&[&str]>,
+    selected_adapter: Option<&str>,
+) -> (Vec<String>, usize) {
+    let Some(normalized_target) = regression_tests.first().cloned() else {
+        return (Vec::new(), 0);
+    };
+    let selected_keys: HashSet<String> = regression_tests
+        .iter()
+        .filter_map(|p| portable_path_key(p).ok())
+        .collect();
+    let is_selected =
+        |path: &str| portable_path_key(path).is_ok_and(|key| selected_keys.contains(&key));
+    let target_ext = normalized_target
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("");
+
+    if let Some(found) =
+        detect_base_tests_from_config(repository, &normalized_target, target_ext, &is_selected)
+    {
+        return found;
+    }
+
     let common_git_files =
         git_refs.and_then(|refs| list_common_unchanged_git_files(repository, refs));
     let target_adapter = selected_adapter
         .unwrap_or_else(|| detect_check_adapter_kind(repository, &normalized_target));
-    let mut candidate_rel_paths: Vec<String> = Vec::new();
-    let mut rust_src_fallback_paths: Vec<String> = Vec::new();
+    let mut candidate_rel_paths = Vec::new();
+    let mut rust_src_fallback_paths = Vec::new();
     if let Some(ref allowed) = common_git_files {
         for rel in allowed {
             if !is_selected(rel) {
@@ -377,84 +466,17 @@ pub(super) fn detect_configured_base_tests(
             }
         }
     } else {
-        let mut stack = vec![repository.to_path_buf()];
-        let mut entries_walked = 0usize;
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                entries_walked += 1;
-                if entries_walked > 20_000 {
-                    break;
-                }
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if matches!(
-                    name_str.as_ref(),
-                    "target"
-                        | ".git"
-                        | "node_modules"
-                        | ".assertledger"
-                        | ".testforge"
-                        | "dist"
-                        | "build"
-                ) {
-                    continue;
-                }
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta) {
-                    continue;
-                }
-                if meta.file_type().is_dir() {
-                    stack.push(path);
-                } else if meta.file_type().is_file()
-                    && let Ok(rel_path) = path.strip_prefix(repository)
-                {
-                    let rel = rel_path.to_string_lossy().replace('\\', "/");
-                    if !is_selected(&rel) && is_auto_discoverable_regression_test_path(&rel) {
-                        candidate_rel_paths.push(rel);
-                    }
-                }
-            }
-        }
+        candidate_rel_paths = walk_fallback_regression_tests(repository, &is_selected);
     }
-    candidate_rel_paths.sort_by(|a, b| {
-        let da = common_dir_prefix_depth(a, &normalized_target);
-        let db = common_dir_prefix_depth(b, &normalized_target);
-        let ea = a
-            .rsplit_once('.')
-            .map(|(_, e)| e == target_ext)
-            .unwrap_or(false);
-        let eb = b
-            .rsplit_once('.')
-            .map(|(_, e)| e == target_ext)
-            .unwrap_or(false);
-        db.cmp(&da)
-            .then_with(|| eb.cmp(&ea))
-            .then_with(|| a.len().cmp(&b.len()))
-            .then_with(|| a.cmp(b))
-    });
+    sort_candidates_by_proximity(&mut candidate_rel_paths, &normalized_target, target_ext);
     candidate_rel_paths.dedup();
     let mut fallback: Vec<String> = Vec::new();
     for rel in candidate_rel_paths.into_iter().take(512) {
         if detect_check_adapter_kind(repository, &rel) != target_adapter {
             continue;
         }
-        if rel.ends_with(".rs") {
-            let path = repository.join(&rel);
-            let has_rust_tests = read_bounded_utf8(&path, 262_144)
-                .map(|src| {
-                    !assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&src)
-                        .is_empty()
-                })
-                .unwrap_or(false);
-            if !has_rust_tests {
-                continue;
-            }
+        if rel.ends_with(".rs") && !file_contains_rust_tests(repository, &rel) {
+            continue;
         }
         fallback.push(rel);
     }
@@ -474,19 +496,11 @@ pub(super) fn detect_configured_base_tests(
                 .then_with(|| a.cmp(b))
         });
         rust_src_fallback_paths.dedup();
-        let mut inline_base: Vec<String> = Vec::new();
-        for rel in rust_src_fallback_paths.into_iter().take(256) {
-            let path = repository.join(&rel);
-            let has_rust_tests = read_bounded_utf8(&path, 262_144)
-                .map(|src| {
-                    !assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&src)
-                        .is_empty()
-                })
-                .unwrap_or(false);
-            if has_rust_tests {
-                inline_base.push(rel);
-            }
-        }
+        let mut inline_base: Vec<String> = rust_src_fallback_paths
+            .into_iter()
+            .take(256)
+            .filter(|rel| file_contains_rust_tests(repository, rel))
+            .collect();
         let inline_total = inline_base.len();
         if inline_total > 0 {
             if inline_total > MAX_AUTO_BASE_TESTS {
@@ -503,8 +517,7 @@ pub(super) fn extract_brief_and_lang(argv: &[String]) -> Result<(bool, Lang), ()
     let mut json = false;
     let mut explicit_lang: Option<Lang> = None;
     let mut idx = 1;
-    while idx < argv.len() {
-        let arg = argv[idx].as_str();
+    while let Some(arg) = argv.get(idx).map(String::as_str) {
         if arg == "--brief" {
             if brief {
                 return Err(());
@@ -539,14 +552,13 @@ pub(super) fn extract_brief_and_lang(argv: &[String]) -> Result<(bool, Lang), ()
     Ok((brief, brief::resolve_lang(explicit_lang)))
 }
 
-pub(super) fn parse_check_arguments(
+fn collect_check_flag_values(
     argv: &[String],
-    cwd: &Path,
-) -> Result<ParsedCheckArgs, String> {
-    let mut values: HashMap<&str, Vec<String>> = HashMap::new();
+) -> Result<(HashMap<&'static str, Vec<String>>, String), String> {
+    let mut values: HashMap<&'static str, Vec<String>> = HashMap::new();
     let mut repository = ".".to_string();
     let mut repository_seen = false;
-    let value_flags: &[&str] = &[
+    let value_flags: &[&'static str] = &[
         "--before",
         "--after",
         "--neutral",
@@ -569,8 +581,7 @@ pub(super) fn parse_check_arguments(
     ];
 
     let mut index = 1;
-    while index < argv.len() {
-        let argument = argv[index].as_str();
+    while let Some(argument) = argv.get(index).map(String::as_str) {
         if argument.starts_with("--lang=") {
             index += 1;
             continue;
@@ -603,40 +614,31 @@ pub(super) fn parse_check_arguments(
             index += 1;
         }
     }
+    Ok((values, repository))
+}
 
-    let exactly_one = |name: &str| -> Result<String, String> {
-        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
-        if found.len() != 1 {
-            if found.is_empty() {
-                let suffix = name
-                    .trim_start_matches("--")
-                    .to_ascii_uppercase()
-                    .replace('-', "_");
-                return Err(format!("MISSING_{suffix}"));
-            }
-            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
-        }
-        Ok(found[0].clone())
-    };
-    let at_most_one = |name: &str| -> Result<Option<String>, String> {
-        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
-        if found.len() > 1 {
-            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
-        }
-        Ok(found.first().cloned())
-    };
+struct ResolvedCheckTests {
+    test: String,
+    extra_tests: Vec<String>,
+    test_auto_selected: bool,
+    base_tests: Vec<String>,
+    auto_base_tests_total: Option<usize>,
+    adapter: &'static str,
+}
 
-    let resolved_repo = resolve_path_like_node(cwd, &repository);
-    let before = at_most_one("--before")?.unwrap_or_else(|| "HEAD~1".to_string());
-    let after = at_most_one("--after")?;
-    let neutral = exactly_one("--neutral")?;
-    let neutral_reason = exactly_one("--neutral-reason")?;
+fn resolve_check_tests_and_adapter(
+    resolved_repo: &Path,
+    before: &str,
+    after: Option<&str>,
+    neutral: &str,
+    values: &HashMap<&'static str, Vec<String>>,
+) -> Result<ResolvedCheckTests, String> {
     let mut explicit_tests = values.get("--test").cloned().unwrap_or_default();
     let (test, test_auto_selected) = match explicit_tests.first() {
         Some(explicit) => (explicit.clone(), false),
         None => {
-            let effective_after = after.as_deref().unwrap_or("HEAD");
-            match discover_changed_regression_tests(&resolved_repo, &before, effective_after) {
+            let effective_after = after.unwrap_or("HEAD");
+            match discover_changed_regression_tests(resolved_repo, before, effective_after) {
                 Ok(mut cands) if cands.len() == 1 => (cands.remove(0), true),
                 Ok(cands) if cands.len() > 1 => {
                     return Err(format!(
@@ -657,16 +659,18 @@ pub(super) fn parse_check_arguments(
         &test,
         &extra_tests,
     )?;
-    let test = tests[0].clone();
-    let extra_tests = tests[1..].to_vec();
+    let (test, extra_tests) = match tests.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => return Err("MISSING_TEST".to_string()),
+    };
     let selected_adapter = if extra_tests.is_empty() {
         None
     } else {
         Some(
             block_on_future(
                 assertledger_engine_runtime::git_regression::detect_git_regression_adapters_at_revision(
-                    &resolved_repo,
-                    after.as_deref().unwrap_or("HEAD"),
+                    resolved_repo,
+                    after.unwrap_or("HEAD"),
                     &tests,
                     &[],
                 ),
@@ -677,10 +681,10 @@ pub(super) fn parse_check_arguments(
     let (base_tests, auto_base_tests_total) = match values.get("--base-test") {
         Some(explicit) if !explicit.is_empty() => (explicit.clone(), None),
         _ => {
-            let effective_after = after.as_deref().unwrap_or("HEAD");
-            let refs = [before.as_str(), effective_after, neutral.as_str()];
+            let effective_after = after.unwrap_or("HEAD");
+            let refs = [before, effective_after, neutral];
             let (detected, total) =
-                detect_configured_base_tests(&resolved_repo, &tests, Some(&refs), selected_adapter);
+                detect_configured_base_tests(resolved_repo, &tests, Some(&refs), selected_adapter);
             if detected.is_empty() {
                 return Err("MISSING_BASE_TEST".to_string());
             }
@@ -698,10 +702,10 @@ pub(super) fn parse_check_arguments(
             &base_tests,
         )?;
     let adapter = if extra_tests.is_empty() && !resolved_repo.join(".git").exists() {
-        let adapter = detect_check_adapter_kind(&resolved_repo, &test);
+        let adapter = detect_check_adapter_kind(resolved_repo, &test);
         if base_tests
             .iter()
-            .any(|path| detect_check_adapter_kind(&resolved_repo, path) != adapter)
+            .any(|path| detect_check_adapter_kind(resolved_repo, path) != adapter)
         {
             return Err("GIT_REGRESSION_TEST_ADAPTER_MISMATCH".to_string());
         }
@@ -709,14 +713,71 @@ pub(super) fn parse_check_arguments(
     } else {
         block_on_future(
             assertledger_engine_runtime::git_regression::detect_git_regression_adapters_at_revision(
-                &resolved_repo,
-                after.as_deref().unwrap_or("HEAD"),
+                resolved_repo,
+                after.unwrap_or("HEAD"),
                 &tests,
                 &base_tests,
             ),
         )
         .ok_or_else(|| "GIT_DIFF_DISCOVERY_FAILED".to_string())??
     };
+    Ok(ResolvedCheckTests {
+        test,
+        extra_tests,
+        test_auto_selected,
+        base_tests,
+        auto_base_tests_total,
+        adapter,
+    })
+}
+
+pub(super) fn parse_check_arguments(
+    argv: &[String],
+    cwd: &Path,
+) -> Result<ParsedCheckArgs, String> {
+    let (values, repository) = collect_check_flag_values(argv)?;
+
+    let exactly_one = |name: &str| -> Result<String, String> {
+        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        match found {
+            [only] => Ok(only.clone()),
+            [] => {
+                let suffix = name
+                    .trim_start_matches("--")
+                    .to_ascii_uppercase()
+                    .replace('-', "_");
+                Err(format!("MISSING_{suffix}"))
+            }
+            _ => Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string()),
+        }
+    };
+    let at_most_one = |name: &str| -> Result<Option<String>, String> {
+        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if found.len() > 1 {
+            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+        }
+        Ok(found.first().cloned())
+    };
+
+    let resolved_repo = resolve_path_like_node(cwd, &repository);
+    let before = at_most_one("--before")?.unwrap_or_else(|| "HEAD~1".to_string());
+    let after = at_most_one("--after")?;
+    let neutral = exactly_one("--neutral")?;
+    let neutral_reason = exactly_one("--neutral-reason")?;
+    let ResolvedCheckTests {
+        test,
+        extra_tests,
+        test_auto_selected,
+        base_tests,
+        auto_base_tests_total,
+        adapter,
+    } = resolve_check_tests_and_adapter(
+        &resolved_repo,
+        &before,
+        after.as_deref(),
+        &neutral,
+        &values,
+    )?;
     let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
     let overwrite = argv.iter().any(|a| a == "--overwrite");
     let dry_run = argv.iter().any(|a| a == "--dry-run");

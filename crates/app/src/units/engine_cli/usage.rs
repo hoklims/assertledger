@@ -180,8 +180,7 @@ Related commands:
 
 pub(super) fn is_subcommand_help_request(argv: &[String]) -> bool {
     let mut index = 1;
-    while index < argv.len() {
-        let arg = argv[index].as_str();
+    while let Some(arg) = argv.get(index).map(String::as_str) {
         if arg == "--" {
             break;
         }
