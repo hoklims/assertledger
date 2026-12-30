@@ -4,10 +4,9 @@
 //! and `agenticCorpusAllocationCommitmentSigningBytes` (`src/core/index.ts`) with zero `unwrap`
 //! or `panic!`.
 
-use crate::canonical::canonicalize;
 use crate::js;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::collections::HashSet;
 
 pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -559,31 +558,7 @@ pub fn parse_agentic_corpus_provenance(
 pub fn agentic_corpus_allocation_commitment_signing_bytes_value(
     commitment: &Value,
 ) -> Result<Vec<u8>, String> {
-    let signers: Vec<Value> = commitment
-        .get("signers")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|s| {
-                    let mut m = s.as_object().cloned().unwrap_or_default();
-                    m.shift_remove("signature");
-                    Value::Object(m)
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let projection = json!({
-        "schemaVersion": commitment.get("schemaVersion").cloned().unwrap_or(Value::Null),
-        "commitmentVersion": commitment.get("commitmentVersion").cloned().unwrap_or(Value::Null),
-        "commitmentId": commitment.get("commitmentId").cloned().unwrap_or(Value::Null),
-        "allocationId": commitment.get("allocationId").cloned().unwrap_or(Value::Null),
-        "trustPolicyDigest": commitment.get("trustPolicyDigest").cloned().unwrap_or(Value::Null),
-        "caseSet": commitment.get("caseSet").cloned().unwrap_or(Value::Null),
-        "strata": commitment.get("strata").cloned().unwrap_or(Value::Null),
-        "signers": signers,
-    });
-    let canonical = canonicalize(&projection)?;
-    Ok(canonical.into_bytes())
+    assertledger_core::corpus::agentic_corpus_allocation_commitment_signing_bytes(commitment)
 }
 
 /// Port of `agenticCorpusAllocationCommitmentSigningBytes` (`src/core/index.ts:3008`)
