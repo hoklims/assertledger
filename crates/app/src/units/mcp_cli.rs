@@ -74,7 +74,7 @@ fn parse_for_cli(
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     let mut argv = Vec::new();
     if command != crate::cli::ROOT {
         argv.push(OsString::from(command));

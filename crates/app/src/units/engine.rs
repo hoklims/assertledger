@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::ArgMatches;
 
-pub fn run(command: &str, matches: &ArgMatches) -> ExitCode {
+pub(super) fn run(command: &str, matches: &ArgMatches) -> ExitCode {
     let code = match command {
         "version" => super::version::run(command, matches),
         "mcp" => super::mcp_cli::run(command, matches),

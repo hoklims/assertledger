@@ -1,15 +1,18 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use assertledger_engine::common::node_realpath;
 use assertledger_mcp::handlers::normalize_js_numbers;
 pub(crate) use assertledger_mcp::resolve_path_like_node;
 use clap::ArgMatches;
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::units::brief::{self, Lang};
 use crate::units::cli_misc::format_v8_json_parse_error;
+use crate::units::prefs::{self, Tone};
 
 /// Matches `MAXIMUM_JSON_INPUT_BYTES` in `src/cli.ts:134`.
 pub(crate) const MAXIMUM_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -280,4 +283,118 @@ pub(crate) fn write_json_value(stdout: &mut impl Write, value: &Value) -> ExitCo
         }
         Err(_) => ExitCode::from(5),
     }
+}
+
+pub(crate) fn take_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    reject_dash: bool,
+    reject_empty: bool,
+) -> Result<&'a str, String> {
+    let Some(val) = args.get(*idx + 1) else {
+        return Err(format!("Missing value for {flag}"));
+    };
+    if (reject_empty && val.is_empty()) || (reject_dash && val.starts_with('-')) {
+        return Err(format!("Invalid value for {flag}: '{val}'"));
+    }
+    *idx += 2;
+    Ok(val.as_str())
+}
+
+pub(crate) fn parse_lang_flag(
+    args: &[String],
+    idx: &mut usize,
+    slot: &mut Option<Lang>,
+    reject_duplicate: bool,
+    reject_dash: bool,
+) -> Result<bool, String> {
+    let Some(arg) = args.get(*idx).map(String::as_str) else {
+        return Ok(false);
+    };
+    if arg == "--lang" {
+        if reject_duplicate && slot.is_some() {
+            return Err("Duplicate --lang flag".to_string());
+        }
+        let val = take_flag_value(args, idx, "--lang", reject_dash, false)?;
+        *slot = Some(brief::parse_lang(val)?);
+        return Ok(true);
+    }
+    if let Some(val) = arg.strip_prefix("--lang=") {
+        if reject_duplicate && slot.is_some() {
+            return Err("Duplicate --lang flag".to_string());
+        }
+        *slot = Some(brief::parse_lang(val)?);
+        *idx += 1;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn parse_tone_flag(
+    args: &[String],
+    idx: &mut usize,
+    slot: &mut Option<Tone>,
+    reject_duplicate: bool,
+    reject_dash: bool,
+) -> Result<bool, String> {
+    let Some(arg) = args.get(*idx).map(String::as_str) else {
+        return Ok(false);
+    };
+    if arg == "--tone" {
+        if reject_duplicate && slot.is_some() {
+            return Err("Duplicate --tone flag".to_string());
+        }
+        let val = take_flag_value(args, idx, "--tone", reject_dash, false)?;
+        *slot = Some(prefs::parse_tone(val)?);
+        return Ok(true);
+    }
+    if let Some(val) = arg.strip_prefix("--tone=") {
+        if reject_duplicate && slot.is_some() {
+            return Err("Duplicate --tone flag".to_string());
+        }
+        *slot = Some(prefs::parse_tone(val)?);
+        *idx += 1;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+pub(crate) fn parse_repo_positional(arg: &str, slot: &mut Option<PathBuf>) -> Result<(), String> {
+    if arg.starts_with('-') {
+        return Err(format!("Unknown flag: {arg}"));
+    }
+    if slot.is_some() {
+        return Err(format!("Unexpected positional argument: '{arg}'"));
+    }
+    *slot = Some(PathBuf::from(arg));
+    Ok(())
+}
+
+pub(crate) fn resolve_readable_repository_root(
+    repository: Option<&Path>,
+    cwd: &Path,
+) -> Result<PathBuf, PathBuf> {
+    let target = repository
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let abs_target = if target.is_absolute() {
+        target
+    } else {
+        cwd.join(target)
+    };
+    match node_realpath(&abs_target) {
+        Ok(p) if p.is_dir() => Ok(p),
+        _ => Err(abs_target),
+    }
+}
+
+pub(crate) fn invalid_replay_json() -> Value {
+    json!({
+        "valid": false,
+        "schemaValid": false,
+        "decisionDigestValid": false,
+        "artifactDigestValid": false,
+        "decisionSemanticsValid": false,
+    })
 }

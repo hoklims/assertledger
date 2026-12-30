@@ -19,17 +19,17 @@ const ANSI_BOLD_YELLOW: &str = "\x1b[1;33m";
 const ANSI_BOLD_CYAN: &str = "\x1b[1;36m";
 
 /// Returns `true` when process stdout is attached to an interactive terminal.
-pub fn stdout_is_terminal() -> bool {
+pub(crate) fn stdout_is_terminal() -> bool {
     std::io::stdout().is_terminal()
 }
 
 /// Pure decision rule for whether ANSI colors may be emitted.
-pub fn color_enabled_for(is_tty: bool, no_color: Option<&str>, term: Option<&str>) -> bool {
+pub(crate) fn color_enabled_for(is_tty: bool, no_color: Option<&str>, term: Option<&str>) -> bool {
     is_tty && no_color.is_none_or(str::is_empty) && term != Some("dumb")
 }
 
 /// Returns `true` only when stdout is a TTY, `NO_COLOR` is unset/empty, and `TERM != "dumb"`.
-pub fn color_enabled() -> bool {
+pub(crate) fn color_enabled() -> bool {
     let no_color = std::env::var("NO_COLOR").ok();
     let term = std::env::var("TERM").ok();
     color_enabled_for(stdout_is_terminal(), no_color.as_deref(), term.as_deref())
@@ -37,12 +37,12 @@ pub fn color_enabled() -> bool {
 
 /// Lightweight ANSI formatter that degrades cleanly to plain text when `color == false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Style {
+pub(crate) struct Style {
     color: bool,
 }
 
 impl Style {
-    pub const fn new(color: bool) -> Self {
+    pub(crate) const fn new(color: bool) -> Self {
         Self { color }
     }
 
@@ -54,48 +54,48 @@ impl Style {
         }
     }
 
-    pub fn bold(&self, text: &str) -> String {
+    pub(crate) fn bold(&self, text: &str) -> String {
         self.paint(ANSI_BOLD, text)
     }
 
-    pub fn dim(&self, text: &str) -> String {
+    pub(crate) fn dim(&self, text: &str) -> String {
         self.paint(ANSI_DIM, text)
     }
 
-    pub fn green(&self, text: &str) -> String {
+    pub(crate) fn green(&self, text: &str) -> String {
         self.paint(ANSI_GREEN, text)
     }
 
-    pub fn red(&self, text: &str) -> String {
+    pub(crate) fn red(&self, text: &str) -> String {
         self.paint(ANSI_RED, text)
     }
 
-    pub fn yellow(&self, text: &str) -> String {
+    pub(crate) fn yellow(&self, text: &str) -> String {
         self.paint(ANSI_YELLOW, text)
     }
 
-    pub fn cyan(&self, text: &str) -> String {
+    pub(crate) fn cyan(&self, text: &str) -> String {
         self.paint(ANSI_CYAN, text)
     }
 
-    pub fn bold_green(&self, text: &str) -> String {
+    pub(crate) fn bold_green(&self, text: &str) -> String {
         self.paint(ANSI_BOLD_GREEN, text)
     }
 
-    pub fn bold_red(&self, text: &str) -> String {
+    pub(crate) fn bold_red(&self, text: &str) -> String {
         self.paint(ANSI_BOLD_RED, text)
     }
 
-    pub fn bold_yellow(&self, text: &str) -> String {
+    pub(crate) fn bold_yellow(&self, text: &str) -> String {
         self.paint(ANSI_BOLD_YELLOW, text)
     }
 
-    pub fn bold_cyan(&self, text: &str) -> String {
+    pub(crate) fn bold_cyan(&self, text: &str) -> String {
         self.paint(ANSI_BOLD_CYAN, text)
     }
 
     /// Counts visible characters in `text`, skipping ANSI CSI escape sequences.
-    pub fn visible_len(text: &str) -> usize {
+    pub(crate) fn visible_len(text: &str) -> usize {
         let mut count = 0usize;
         let mut chars = text.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -114,7 +114,12 @@ impl Style {
     }
 
     /// Renders a visual progress gauge (e.g. `████████░░`).
-    pub fn progress_bar(&self, filled_units: usize, total_units: usize, width: usize) -> String {
+    pub(crate) fn progress_bar(
+        &self,
+        filled_units: usize,
+        total_units: usize,
+        width: usize,
+    ) -> String {
         let width = width.max(4);
         let clamped = filled_units.min(total_units);
         let filled = ((clamped * width) + total_units / 2)
@@ -136,7 +141,7 @@ impl Style {
     }
 
     /// Renders a crisp Unicode box panel with ANSI-aware alignment.
-    pub fn panel_box(
+    pub(crate) fn panel_box(
         &self,
         title: &str,
         right_label: &str,
@@ -192,7 +197,7 @@ impl Style {
         out.join("\n")
     }
 
-    pub fn badge(&self, status: &str) -> String {
+    pub(crate) fn badge(&self, status: &str) -> String {
         let code = match status {
             "VERIFIED" | "VALID" | "READY" | "CREATED" | "UNCHANGED" | "PASS" | "QUALIFIED" => {
                 ANSI_BOLD_GREEN
@@ -207,16 +212,16 @@ impl Style {
         self.paint(code, status)
     }
 
-    pub fn verdict_header(&self, label: &str, status: &str) -> String {
+    pub(crate) fn verdict_header(&self, label: &str, status: &str) -> String {
         format!("{}  [{}]", self.bold(label), self.badge(status))
     }
 
-    pub fn tip(&self, message: &str) -> String {
+    pub(crate) fn tip(&self, message: &str) -> String {
         format!("{} {message}", self.cyan("Tip:"))
     }
 
     /// Renders a compact column-aligned table without trailing whitespace.
-    pub fn table(&self, headers: &[&str], rows: &[Vec<String>]) -> String {
+    pub(crate) fn table(&self, headers: &[&str], rows: &[Vec<String>]) -> String {
         if headers.is_empty() {
             return String::new();
         }

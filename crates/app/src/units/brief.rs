@@ -11,30 +11,30 @@ use assertledger_engine::runtime_doctor::RuntimeDoctorResult;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lang {
+pub(crate) enum Lang {
     Fr,
     En,
 }
 
 impl Lang {
-    pub fn ok_tag(self) -> &'static str {
+    pub(crate) fn ok_tag(self) -> &'static str {
         "[OK]"
     }
 
-    pub fn fail_tag(self) -> &'static str {
+    pub(crate) fn fail_tag(self) -> &'static str {
         match self {
             Lang::Fr => "[NON]",
             Lang::En => "[FAIL]",
         }
     }
 
-    pub fn info_tag(self) -> &'static str {
+    pub(crate) fn info_tag(self) -> &'static str {
         "[INFO]"
     }
 }
 
 /// Parses an explicit `--lang` flag value (`fr` or `en`, case-insensitive).
-pub fn parse_lang(raw: &str) -> Result<Lang, String> {
+pub(crate) fn parse_lang(raw: &str) -> Result<Lang, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "fr" => Ok(Lang::Fr),
         "en" => Ok(Lang::En),
@@ -45,7 +45,7 @@ pub fn parse_lang(raw: &str) -> Result<Lang, String> {
 }
 
 /// Resolves language from explicit flag or environment (`ASSERTLEDGER_LANG`, `LC_ALL`, `LANG`).
-pub fn resolve_lang(explicit: Option<Lang>) -> Lang {
+pub(crate) fn resolve_lang(explicit: Option<Lang>) -> Lang {
     let env_al = std::env::var("ASSERTLEDGER_LANG").ok();
     let env_lc = std::env::var("LC_ALL").ok();
     let env_lang = std::env::var("LANG").ok();
@@ -58,7 +58,7 @@ pub fn resolve_lang(explicit: Option<Lang>) -> Lang {
 }
 
 /// Pure, testable helper for language detection.
-pub fn resolve_lang_from_env(
+pub(crate) fn resolve_lang_from_env(
     explicit: Option<Lang>,
     assertledger_lang: Option<&str>,
     lc_all: Option<&str>,
@@ -82,7 +82,7 @@ pub fn resolve_lang_from_env(
 
 /// Returns true if a reason code represents an operational/technical error
 /// (which NEVER counts as a bug detection).
-pub fn is_operational_error_code(code: &str) -> bool {
+pub(crate) fn is_operational_error_code(code: &str) -> bool {
     matches!(
         code,
         "PROCESS_CRASH"
@@ -451,7 +451,7 @@ pub(crate) fn render_manifest_brief(
 }
 
 /// Renders `assertledger demo --brief` output.
-pub fn render_demo_brief(
+pub(crate) fn render_demo_brief(
     result: &FixtureDemoResult,
     manifest: Option<&Value>,
     lang: Lang,
@@ -497,7 +497,7 @@ pub fn render_demo_brief(
 }
 
 /// Renders `assertledger replay --brief` (and hook replay summaries) in 3-5 concise lines.
-pub fn render_replay_brief(
+pub(crate) fn render_replay_brief(
     manifest: &Value,
     replay_result: &Value,
     lang: Lang,
@@ -721,7 +721,7 @@ pub(crate) fn render_doctor_static_brief_with_diff(
 }
 
 /// Renders `assertledger doctor --runtime --allow-unsafe-execution --brief`.
-pub fn render_doctor_runtime_brief(result: &RuntimeDoctorResult, lang: Lang) -> String {
+pub(crate) fn render_doctor_runtime_brief(result: &RuntimeDoctorResult, lang: Lang) -> String {
     let is_ok = result.status == "READY";
     let passed = result
         .checks
@@ -783,7 +783,7 @@ pub fn render_doctor_runtime_brief(result: &RuntimeDoctorResult, lang: Lang) -> 
 }
 
 /// Formats every selected test, with a fallback for older single-test plans.
-pub fn check_test_display(plan: &Value) -> String {
+pub(crate) fn check_test_display(plan: &Value) -> String {
     plan.get("tests")
         .and_then(Value::as_array)
         .map(|tests| {
@@ -802,7 +802,7 @@ pub fn check_test_display(plan: &Value) -> String {
 }
 
 /// Renders `assertledger check --dry-run --brief`.
-pub fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
+pub(crate) fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
     let test = check_test_display(plan);
     let before = plan
         .get("before")
@@ -828,7 +828,7 @@ pub fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
 }
 
 /// Renders an advisory summary when no manifest exists (used by `hook`).
-pub fn render_missing_manifest_brief(lang: Lang) -> String {
+pub(crate) fn render_missing_manifest_brief(lang: Lang) -> String {
     let lines = match lang {
         Lang::Fr => vec![
             format!(
@@ -851,7 +851,7 @@ pub fn render_missing_manifest_brief(lang: Lang) -> String {
 }
 
 /// One-line note for `verify` when the gate manifest cannot truthfully name `HEAD`.
-pub fn render_unbound_proof_note(reason: &str, lang: Lang) -> String {
+pub(crate) fn render_unbound_proof_note(reason: &str, lang: Lang) -> String {
     match lang {
         Lang::Fr => format!(
             "{} Preuve non liee a HEAD ({reason}) : les hooks stricts la refuseront.",
@@ -865,7 +865,7 @@ pub fn render_unbound_proof_note(reason: &str, lang: Lang) -> String {
 }
 
 /// One-line note for `verify` when the campaign runs on a commit instead of the working directory.
-pub fn render_bound_proof_note(commit: &str, lang: Lang) -> String {
+pub(crate) fn render_bound_proof_note(commit: &str, lang: Lang) -> String {
     let short = commit.get(..12).unwrap_or(commit);
     match lang {
         Lang::Fr => format!(
@@ -880,7 +880,7 @@ pub fn render_bound_proof_note(commit: &str, lang: Lang) -> String {
 }
 
 /// Turn-end note of a strict agent hook: the evidence is intact but not about this checkout.
-pub fn render_deferred_proof_note(freshness: &str, lang: Lang) -> String {
+pub(crate) fn render_deferred_proof_note(freshness: &str, lang: Lang) -> String {
     let why = match (freshness, lang) {
         ("dirty", Lang::Fr) => "des fichiers suivis sont modifies",
         ("dirty", Lang::En) => "tracked files are modified",
@@ -902,7 +902,7 @@ pub fn render_deferred_proof_note(freshness: &str, lang: Lang) -> String {
 }
 
 /// Adds worktree guidance without changing the missing-proof status or ordinary-repo message.
-pub fn render_missing_worktree_manifest_brief(lang: Lang) -> String {
+pub(crate) fn render_missing_worktree_manifest_brief(lang: Lang) -> String {
     let mut message = render_missing_manifest_brief(lang);
     message.push_str(match lang {
         Lang::Fr => "Ce worktree Git partage le hook pre-push du depot principal. Lancez 'assertledger check' sur le HEAD de ce worktree pour produire sa preuve.\n",

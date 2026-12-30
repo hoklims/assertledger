@@ -28,13 +28,13 @@ const MAX_PREFS_BYTES: u64 = 16 * 1024;
 static PREFS_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tone {
+pub(crate) enum Tone {
     Human,
     Dev,
 }
 
 impl Tone {
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Tone::Human => "human",
             Tone::Dev => "dev",
@@ -42,7 +42,7 @@ impl Tone {
     }
 }
 
-pub fn parse_tone(raw: &str) -> Result<Tone, String> {
+pub(crate) fn parse_tone(raw: &str) -> Result<Tone, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "human" | "humain" | "friendly" => Ok(Tone::Human),
         "dev" | "developer" | "developpeur" | "technical" => Ok(Tone::Dev),
@@ -52,7 +52,7 @@ pub fn parse_tone(raw: &str) -> Result<Tone, String> {
     }
 }
 
-pub fn env_tone() -> Option<Tone> {
+pub(crate) fn env_tone() -> Option<Tone> {
     let raw = std::env::var("ASSERTLEDGER_TONE").ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -62,7 +62,7 @@ pub fn env_tone() -> Option<Tone> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UserPreferences {
+pub(crate) struct UserPreferences {
     pub tone: Option<Tone>,
     pub lang: Option<Lang>,
     pub provider: Option<String>,
@@ -75,11 +75,11 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-pub fn has_explicit_config_dir_env() -> bool {
+pub(crate) fn has_explicit_config_dir_env() -> bool {
     non_empty_env("ASSERTLEDGER_CONFIG_DIR").is_some()
 }
 
-pub fn preferences_dir() -> Option<PathBuf> {
+pub(crate) fn preferences_dir() -> Option<PathBuf> {
     if let Some(override_dir) = non_empty_env("ASSERTLEDGER_CONFIG_DIR") {
         return Some(PathBuf::from(override_dir));
     }
@@ -126,7 +126,7 @@ fn is_unsafe_link(meta: &fs::Metadata) -> bool {
 
 /// Loads user preferences from `dir/preferences.json`, refusing symlinks, reparse directories,
 /// oversized files, or invalid JSON without failing.
-pub fn load_user_preferences_from_dir(dir: &Path) -> UserPreferences {
+pub(crate) fn load_user_preferences_from_dir(dir: &Path) -> UserPreferences {
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return UserPreferences::default();
     };
@@ -178,7 +178,7 @@ pub fn load_user_preferences_from_dir(dir: &Path) -> UserPreferences {
 
 /// Loads user preferences when `is_tty == true` OR `ASSERTLEDGER_CONFIG_DIR` is explicitly set.
 /// Returns empty defaults in non-TTY scripts/CI so user-local preferences never alter automation.
-pub fn load_user_preferences_for_session(is_tty: bool) -> UserPreferences {
+pub(crate) fn load_user_preferences_for_session(is_tty: bool) -> UserPreferences {
     if !is_tty && !has_explicit_config_dir_env() {
         return UserPreferences::default();
     }
@@ -190,7 +190,7 @@ pub fn load_user_preferences_for_session(is_tty: bool) -> UserPreferences {
 
 /// Atomically writes user preferences into `dir/preferences.json` while refusing symlinks
 /// and reparse directories on both the directory and the target file.
-pub fn save_user_preferences_to_dir(
+pub(crate) fn save_user_preferences_to_dir(
     dir: &Path,
     prefs: &UserPreferences,
 ) -> Result<PathBuf, String> {
@@ -272,7 +272,7 @@ pub fn save_user_preferences_to_dir(
     Ok(path)
 }
 
-pub fn save_user_preferences(prefs: &UserPreferences) -> Result<PathBuf, String> {
+pub(crate) fn save_user_preferences(prefs: &UserPreferences) -> Result<PathBuf, String> {
     let Some(dir) = preferences_dir() else {
         return Err("PREFERENCES_DIR_UNAVAILABLE".to_string());
     };
@@ -281,7 +281,7 @@ pub fn save_user_preferences(prefs: &UserPreferences) -> Result<PathBuf, String>
 
 /// Resolves language with saved-preference fallback:
 /// explicit `--lang` > `ASSERTLEDGER_LANG` > saved `prefs.lang` > `LC_ALL` / `LANG` > `Lang::En`.
-pub fn resolve_lang_with_prefs(explicit: Option<Lang>, saved: Option<Lang>) -> Lang {
+pub(crate) fn resolve_lang_with_prefs(explicit: Option<Lang>, saved: Option<Lang>) -> Lang {
     if let Some(lang) = explicit {
         return lang;
     }

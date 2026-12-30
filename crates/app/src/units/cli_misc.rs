@@ -100,7 +100,7 @@ fn run_with_writers(
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     let mut argv = Vec::new();
     if command != crate::cli::ROOT {
         argv.push(OsString::from(command));
@@ -230,20 +230,20 @@ pub(crate) fn format_v8_json_parse_error(text: &str) -> Option<String> {
 // ---- Shared Zod v4 top-level strict object issue collector & formatters ----
 
 #[derive(Debug, Clone, Copy)]
-pub enum ZodExpected {
+pub(crate) enum ZodExpected {
     Literal(&'static str),
     Type(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ZodFieldSpec {
+pub(crate) struct ZodFieldSpec {
     pub name: &'static str,
     pub expected: ZodExpected,
     pub required: bool,
 }
 
 impl ZodFieldSpec {
-    pub const fn literal(name: &'static str, value: &'static str) -> Self {
+    pub(crate) const fn literal(name: &'static str, value: &'static str) -> Self {
         Self {
             name,
             expected: ZodExpected::Literal(value),
@@ -251,7 +251,7 @@ impl ZodFieldSpec {
         }
     }
 
-    pub const fn req_type(name: &'static str, ty: &'static str) -> Self {
+    pub(crate) const fn req_type(name: &'static str, ty: &'static str) -> Self {
         Self {
             name,
             expected: ZodExpected::Type(ty),
@@ -259,7 +259,7 @@ impl ZodFieldSpec {
         }
     }
 
-    pub const fn opt_type(name: &'static str, ty: &'static str) -> Self {
+    pub(crate) const fn opt_type(name: &'static str, ty: &'static str) -> Self {
         Self {
             name,
             expected: ZodExpected::Type(ty),
@@ -268,25 +268,25 @@ impl ZodFieldSpec {
     }
 }
 
-pub const EVIDENCE_EXPORT_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const EVIDENCE_EXPORT_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("manifest", "object"),
     ZodFieldSpec::req_type("consumerRequest", "object"),
 ];
 
-pub const AGENTIC_PROFILE_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_PROFILE_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("manifest", "object"),
     ZodFieldSpec::req_type("policy", "object"),
 ];
 
-pub const AGENTIC_PROFILE_V2_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_PROFILE_V2_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "2.0.0"),
     ZodFieldSpec::req_type("benchmarkArtifact", "object"),
     ZodFieldSpec::req_type("policy", "object"),
 ];
 
-pub const AGENTIC_BENCHMARK_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_BENCHMARK_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("sourceManifest", "object"),
     ZodFieldSpec::req_type("referenceWorldId", "string"),
@@ -296,7 +296,7 @@ pub const AGENTIC_BENCHMARK_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::req_type("runs", "array"),
 ];
 
-pub const AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("verificationRequest", "object"),
     ZodFieldSpec::req_type("referenceWorldId", "string"),
@@ -306,14 +306,14 @@ pub const AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::req_type("identityFiles", "object"),
 ];
 
-pub const AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("allocationId", "string"),
     ZodFieldSpec::req_type("seedDigest", "string"),
     ZodFieldSpec::req_type("strata", "array"),
 ];
 
-pub const QUALIFICATION_PLAN_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const QUALIFICATION_PLAN_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("profileId", "string"),
     ZodFieldSpec::req_type("subject", "object"),
@@ -330,7 +330,7 @@ pub const QUALIFICATION_PLAN_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::opt_type("ciTrust", "object"),
 ];
 
-pub const QUALIFICATION_EXECUTION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const QUALIFICATION_EXECUTION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::req_type("root", "string"),
     ZodFieldSpec::req_type("plan", "object"),
     ZodFieldSpec::req_type("planDigest", "string"),
@@ -468,7 +468,7 @@ fn format_unrecognized_keys_message(keys: &[String]) -> String {
 }
 
 /// Formats Zod v4 `z.prettifyError` prefixed with `<prefix>: ` for top-level strict object errors.
-pub fn format_zod_pretty_object_error(
+pub(crate) fn format_zod_pretty_object_error(
     prefix: &str,
     value: &Value,
     fields: &[ZodFieldSpec],
@@ -491,7 +491,7 @@ pub fn format_zod_pretty_object_error(
 }
 
 /// Formats Zod v4 `JSON.stringify(zodError.issues, null, 2)` for top-level strict object errors.
-pub fn format_zod_issues_json_object_error(
+pub(crate) fn format_zod_issues_json_object_error(
     value: &Value,
     fields: &[ZodFieldSpec],
 ) -> Option<String> {

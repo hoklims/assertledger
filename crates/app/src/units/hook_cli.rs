@@ -13,6 +13,7 @@ use assertledger_core::evidence::replay_evidence_manifest;
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
+use crate::units::cli_common;
 
 const MAX_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
@@ -42,7 +43,7 @@ Options:
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HookHarness {
+pub(crate) enum HookHarness {
     ClaudeCode,
     Cursor,
     Codex,
@@ -84,8 +85,10 @@ fn parse_hook_args(args: &[String]) -> Result<HookOptions, String> {
     };
 
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if cli_common::parse_lang_flag(args, &mut idx, &mut opts.lang, false, true)? {
+            continue;
+        }
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -96,17 +99,11 @@ fn parse_hook_args(args: &[String]) -> Result<HookOptions, String> {
                 idx += 1;
             }
             "--root" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --root".to_string());
-                };
-                if val.is_empty() || val.starts_with('-') {
-                    return Err(format!("Invalid value for --root: '{val}'"));
-                }
+                let val = cli_common::take_flag_value(args, &mut idx, "--root", true, true)?;
                 opts.root = Some(PathBuf::from(val));
-                idx += 2;
             }
             other if other.starts_with("--root=") => {
-                let val = &other["--root=".len()..];
+                let val = other.strip_prefix("--root=").unwrap_or("");
                 if val.is_empty() {
                     return Err("Missing value for --root".to_string());
                 }
@@ -114,36 +111,15 @@ fn parse_hook_args(args: &[String]) -> Result<HookOptions, String> {
                 idx += 1;
             }
             "--manifest" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --manifest".to_string());
-                };
-                if val.is_empty() || val.starts_with('-') {
-                    return Err(format!("Invalid value for --manifest: '{val}'"));
-                }
+                let val = cli_common::take_flag_value(args, &mut idx, "--manifest", true, true)?;
                 opts.manifest = Some(PathBuf::from(val));
-                idx += 2;
             }
             other if other.starts_with("--manifest=") => {
-                let val = &other["--manifest=".len()..];
+                let val = other.strip_prefix("--manifest=").unwrap_or("");
                 if val.is_empty() {
                     return Err("Missing value for --manifest".to_string());
                 }
                 opts.manifest = Some(PathBuf::from(val));
-                idx += 1;
-            }
-            "--lang" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --lang".to_string());
-                };
-                if val.starts_with('-') {
-                    return Err(format!("Invalid value for --lang: '{val}'"));
-                }
-                opts.lang = Some(brief::parse_lang(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--lang=") => {
-                let val = &other["--lang=".len()..];
-                opts.lang = Some(brief::parse_lang(val)?);
                 idx += 1;
             }
             other if other.starts_with('-') => {
@@ -335,6 +311,20 @@ impl ProofEvalStatus {
     }
 }
 
+fn failed_manifest_eval(
+    manifest: &Value,
+    display_label: &str,
+    lang: Lang,
+) -> (ProofEvalStatus, String, &'static str) {
+    let replay = cli_common::invalid_replay_json();
+    let brief_text = brief::render_replay_brief(manifest, &replay, lang, Some(display_label));
+    (
+        ProofEvalStatus::Failed,
+        brief_text.trim().to_string(),
+        "invalid",
+    )
+}
+
 fn evaluate_manifest_file(
     path: &Path,
     display_label: &str,
@@ -343,74 +333,20 @@ fn evaluate_manifest_file(
 ) -> (ProofEvalStatus, String, &'static str) {
     let meta = match fs::metadata(path) {
         Ok(m) if m.is_file() && m.len() <= MAX_MANIFEST_BYTES as u64 => m,
-        _ => {
-            let replay = json!({
-                "valid": false,
-                "schemaValid": false,
-                "decisionDigestValid": false,
-                "artifactDigestValid": false,
-                "decisionSemanticsValid": false,
-            });
-            let brief_text =
-                brief::render_replay_brief(&Value::Null, &replay, lang, Some(display_label));
-            return (
-                ProofEvalStatus::Failed,
-                brief_text.trim().to_string(),
-                "invalid",
-            );
-        }
+        _ => return failed_manifest_eval(&Value::Null, display_label, lang),
     };
     let _ = meta;
 
     let Ok(raw) = fs::read(path) else {
-        let replay = json!({
-            "valid": false,
-            "schemaValid": false,
-            "decisionDigestValid": false,
-            "artifactDigestValid": false,
-            "decisionSemanticsValid": false,
-        });
-        let brief_text =
-            brief::render_replay_brief(&Value::Null, &replay, lang, Some(display_label));
-        return (
-            ProofEvalStatus::Failed,
-            brief_text.trim().to_string(),
-            "invalid",
-        );
+        return failed_manifest_eval(&Value::Null, display_label, lang);
     };
 
     let Ok(manifest_val) = serde_json::from_slice::<Value>(&raw) else {
-        let replay = json!({
-            "valid": false,
-            "schemaValid": false,
-            "decisionDigestValid": false,
-            "artifactDigestValid": false,
-            "decisionSemanticsValid": false,
-        });
-        let brief_text =
-            brief::render_replay_brief(&Value::Null, &replay, lang, Some(display_label));
-        return (
-            ProofEvalStatus::Failed,
-            brief_text.trim().to_string(),
-            "invalid",
-        );
+        return failed_manifest_eval(&Value::Null, display_label, lang);
     };
 
     if parse_versioned_evidence_manifest(&manifest_val).is_err() {
-        let replay = json!({
-            "valid": false,
-            "schemaValid": false,
-            "decisionDigestValid": false,
-            "artifactDigestValid": false,
-            "decisionSemanticsValid": false,
-        });
-        let brief_text =
-            brief::render_replay_brief(&manifest_val, &replay, lang, Some(display_label));
-        return (
-            ProofEvalStatus::Failed,
-            brief_text.trim().to_string(),
-            "invalid",
-        );
+        return failed_manifest_eval(&manifest_val, display_label, lang);
     }
 
     let replayed = replay_evidence_manifest(&manifest_val);
@@ -471,7 +407,166 @@ fn evaluate_manifest_file(
     )
 }
 
-pub fn run_hook_with_io(
+struct HookProofEvaluation {
+    status: ProofEvalStatus,
+    summary: String,
+    manifest_sig: String,
+    freshness_sig: &'static str,
+}
+
+fn evaluate_hook_proof(
+    explicit_manifest: Option<PathBuf>,
+    effective_root: &Path,
+    lang: Lang,
+) -> HookProofEvaluation {
+    if let Some(explicit_manifest) = explicit_manifest {
+        let full_path = if explicit_manifest.is_absolute() {
+            explicit_manifest.clone()
+        } else {
+            effective_root.join(&explicit_manifest)
+        };
+        let label = explicit_manifest.to_string_lossy().into_owned();
+        let manifest_sig = manifest_digest_hint(&full_path);
+        let (status, summary, freshness_sig) =
+            evaluate_manifest_file(&full_path, &label, effective_root, lang);
+        return HookProofEvaluation {
+            status,
+            summary,
+            manifest_sig,
+            freshness_sig,
+        };
+    }
+
+    if let Some((found_path, rel_label)) = discover_manifest(effective_root) {
+        let manifest_sig = manifest_digest_hint(&found_path);
+        let (status, summary, freshness_sig) =
+            evaluate_manifest_file(&found_path, &rel_label, effective_root, lang);
+        return HookProofEvaluation {
+            status,
+            summary,
+            manifest_sig,
+            freshness_sig,
+        };
+    }
+
+    let missing_summary = if assertledger_engine::plug::resolve_git_dirs(effective_root)
+        .is_some_and(|git| git.is_worktree)
+    {
+        brief::render_missing_worktree_manifest_brief(lang)
+    } else {
+        brief::render_missing_manifest_brief(lang)
+    };
+    HookProofEvaluation {
+        status: ProofEvalStatus::Missing,
+        summary: missing_summary.trim().to_string(),
+        manifest_sig: "missing".to_string(),
+        freshness_sig: "missing",
+    }
+}
+
+struct HookEmitContext<'a> {
+    effective_root: &'a Path,
+    stdin_ctx: &'a StdinHookContext,
+    status: ProofEvalStatus,
+    should_block: bool,
+    summary: &'a str,
+    manifest_sig: &'a str,
+    git_head_sig: &'a str,
+}
+
+fn format_hook_fingerprint(harness: &str, ctx: &HookEmitContext<'_>) -> String {
+    format!(
+        "{harness}|{}|{}|{}|{}",
+        ctx.stdin_ctx.session_id.as_deref().unwrap_or(""),
+        ctx.status.as_codex_status(),
+        ctx.manifest_sig,
+        ctx.git_head_sig
+    )
+}
+
+fn emit_claude_code_hook(ctx: &HookEmitContext<'_>, stdout: &mut impl Write) -> i32 {
+    // Anti-loop guard for non-blocking/advisory or already-verified Stop hooks.
+    // In `--strict` mode with missing/invalid proof (`should_block == true`), ALWAYS fail
+    // closed even on `stop_hook_active: true` so retries cannot bypass the blocking gate.
+    if ctx.stdin_ctx.stop_hook_active && !ctx.should_block {
+        return 0;
+    }
+    let event_name = ctx.stdin_ctx.hook_event_name.as_deref().unwrap_or("Stop");
+    let is_stop_event = event_name.eq_ignore_ascii_case("stop");
+
+    if !ctx.should_block && ctx.stdin_ctx.has_payload {
+        let fp = format_hook_fingerprint("claude-code", ctx);
+        // On Stop hooks, stay completely silent once the proof is verified, and stay
+        // silent whenever nothing changed since the last reported state.
+        if (is_stop_event && ctx.status == ProofEvalStatus::Ok)
+            || read_last_hook_fingerprint(ctx.effective_root).as_deref() == Some(fp.as_str())
+        {
+            write_last_hook_fingerprint(ctx.effective_root, &fp);
+            return 0;
+        }
+        write_last_hook_fingerprint(ctx.effective_root, &fp);
+    }
+
+    // Never emit `hookSpecificOutput.additionalContext` on advisory Stop hooks because
+    // Claude Code treats it as new context and wakes the assistant for empty turns.
+    let payload = if ctx.should_block {
+        json!({
+            "continue": false,
+            "decision": "block",
+            "reason": ctx.summary,
+            "systemMessage": ctx.summary,
+        })
+    } else if is_stop_event {
+        json!({
+            "continue": true,
+            "systemMessage": ctx.summary,
+        })
+    } else {
+        json!({
+            "continue": true,
+            "systemMessage": ctx.summary,
+            "hookSpecificOutput": {
+                "hookEventName": event_name,
+                "additionalContext": ctx.summary,
+            }
+        })
+    };
+    let _ = writeln!(
+        stdout,
+        "{}",
+        serde_json::to_string(&payload).unwrap_or_default()
+    );
+    if ctx.should_block { 2 } else { 0 }
+}
+
+fn emit_cursor_hook(ctx: &HookEmitContext<'_>, stdout: &mut impl Write) -> i32 {
+    if ctx.stdin_ctx.stop_hook_active && !ctx.should_block {
+        return 0;
+    }
+    if !ctx.should_block && ctx.stdin_ctx.has_payload {
+        let fp = format_hook_fingerprint("cursor", ctx);
+        if ctx.status == ProofEvalStatus::Ok
+            || read_last_hook_fingerprint(ctx.effective_root).as_deref() == Some(fp.as_str())
+        {
+            write_last_hook_fingerprint(ctx.effective_root, &fp);
+            return 0;
+        }
+        write_last_hook_fingerprint(ctx.effective_root, &fp);
+    }
+    let payload = json!({
+        "continue": !ctx.should_block,
+        "userMessage": ctx.summary,
+        "agentMessage": ctx.summary,
+    });
+    let _ = writeln!(
+        stdout,
+        "{}",
+        serde_json::to_string(&payload).unwrap_or_default()
+    );
+    if ctx.should_block { 2 } else { 0 }
+}
+
+pub(crate) fn run_hook_with_io(
     args: &[String],
     stdin_bytes: &[u8],
     cwd: &Path,
@@ -501,41 +596,10 @@ pub fn run_hook_with_io(
     let stdin_ctx = parse_stdin_context(stdin_bytes);
     let effective_root = opts
         .root
-        .or(stdin_ctx.cwd)
+        .or_else(|| stdin_ctx.cwd.clone())
         .unwrap_or_else(|| cwd.to_path_buf());
 
-    let (status, summary, manifest_sig, freshness_sig) = if let Some(explicit_manifest) =
-        opts.manifest
-    {
-        let full_path = if explicit_manifest.is_absolute() {
-            explicit_manifest.clone()
-        } else {
-            effective_root.join(&explicit_manifest)
-        };
-        let label = explicit_manifest.to_string_lossy().into_owned();
-        let sig = manifest_digest_hint(&full_path);
-        let (st, sum, fresh) = evaluate_manifest_file(&full_path, &label, &effective_root, lang);
-        (st, sum, sig, fresh)
-    } else if let Some((found_path, rel_label)) = discover_manifest(&effective_root) {
-        let sig = manifest_digest_hint(&found_path);
-        let (st, sum, fresh) =
-            evaluate_manifest_file(&found_path, &rel_label, &effective_root, lang);
-        (st, sum, sig, fresh)
-    } else {
-        let missing_summary = if assertledger_engine::plug::resolve_git_dirs(&effective_root)
-            .is_some_and(|git| git.is_worktree)
-        {
-            brief::render_missing_worktree_manifest_brief(lang)
-        } else {
-            brief::render_missing_manifest_brief(lang)
-        };
-        (
-            ProofEvalStatus::Missing,
-            missing_summary.trim().to_string(),
-            "missing".to_string(),
-            "missing",
-        )
-    };
+    let eval = evaluate_hook_proof(opts.manifest, &effective_root, lang);
 
     // A turn ends in the middle of the work: edits are uncommitted, so no proof can describe the
     // checkout yet and blocking would demand the impossible on every answer. Broken or missing
@@ -546,126 +610,35 @@ pub fn run_hook_with_io(
             .hook_event_name
             .as_deref()
             .is_some_and(|name| name.eq_ignore_ascii_case("stop"));
-    let deferred = opts.strict && is_turn_end && status == ProofEvalStatus::NotCurrent;
-    let should_block = opts.strict && status != ProofEvalStatus::Ok && !deferred;
+    let deferred = opts.strict && is_turn_end && eval.status == ProofEvalStatus::NotCurrent;
+    let should_block = opts.strict && eval.status != ProofEvalStatus::Ok && !deferred;
     let summary = if deferred {
-        brief::render_deferred_proof_note(freshness_sig, lang)
+        brief::render_deferred_proof_note(eval.freshness_sig, lang)
     } else {
-        summary
+        eval.summary
     };
     let git_head_sig = format!(
         "{}|{}",
         assertledger_engine::plug::read_git_head_oid(&effective_root)
             .unwrap_or_else(|| "no-git".to_string()),
-        freshness_sig
+        eval.freshness_sig
     );
+    let emit_ctx = HookEmitContext {
+        effective_root: &effective_root,
+        stdin_ctx: &stdin_ctx,
+        status: eval.status,
+        should_block,
+        summary: &summary,
+        manifest_sig: &eval.manifest_sig,
+        git_head_sig: &git_head_sig,
+    };
 
     match harness {
-        HookHarness::ClaudeCode => {
-            // Anti-loop guard for non-blocking/advisory or already-verified Stop hooks.
-            // In `--strict` mode with missing/invalid proof (`should_block == true`), ALWAYS fail
-            // closed even on `stop_hook_active: true` so retries cannot bypass the blocking gate.
-            if stdin_ctx.stop_hook_active && !should_block {
-                return 0;
-            }
-            let event_name = stdin_ctx
-                .hook_event_name
-                .unwrap_or_else(|| "Stop".to_string());
-            let is_stop_event = event_name.eq_ignore_ascii_case("stop");
-
-            if !should_block && stdin_ctx.has_payload {
-                // On Stop hooks, stay completely silent once the proof is verified, and stay
-                // silent whenever nothing changed since the last reported state.
-                if is_stop_event && status == ProofEvalStatus::Ok {
-                    let fp = format!(
-                        "claude-code|{}|{}|{}|{}",
-                        stdin_ctx.session_id.as_deref().unwrap_or(""),
-                        status.as_codex_status(),
-                        manifest_sig,
-                        git_head_sig
-                    );
-                    write_last_hook_fingerprint(&effective_root, &fp);
-                    return 0;
-                }
-                let fp = format!(
-                    "claude-code|{}|{}|{}|{}",
-                    stdin_ctx.session_id.as_deref().unwrap_or(""),
-                    status.as_codex_status(),
-                    manifest_sig,
-                    git_head_sig
-                );
-                if read_last_hook_fingerprint(&effective_root).as_deref() == Some(fp.as_str()) {
-                    return 0;
-                }
-                write_last_hook_fingerprint(&effective_root, &fp);
-            }
-
-            // Never emit `hookSpecificOutput.additionalContext` on advisory Stop hooks because
-            // Claude Code treats it as new context and wakes the assistant for empty turns.
-            let payload = if should_block {
-                json!({
-                    "continue": false,
-                    "decision": "block",
-                    "reason": summary,
-                    "systemMessage": summary,
-                })
-            } else if is_stop_event {
-                json!({
-                    "continue": true,
-                    "systemMessage": summary,
-                })
-            } else {
-                json!({
-                    "continue": true,
-                    "systemMessage": summary,
-                    "hookSpecificOutput": {
-                        "hookEventName": event_name,
-                        "additionalContext": summary,
-                    }
-                })
-            };
-            let _ = writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string(&payload).unwrap_or_default()
-            );
-            if should_block { 2 } else { 0 }
-        }
-        HookHarness::Cursor => {
-            if stdin_ctx.stop_hook_active && !should_block {
-                return 0;
-            }
-            if !should_block && stdin_ctx.has_payload {
-                let fp = format!(
-                    "cursor|{}|{}|{}|{}",
-                    stdin_ctx.session_id.as_deref().unwrap_or(""),
-                    status.as_codex_status(),
-                    manifest_sig,
-                    git_head_sig
-                );
-                if status == ProofEvalStatus::Ok
-                    || read_last_hook_fingerprint(&effective_root).as_deref() == Some(fp.as_str())
-                {
-                    write_last_hook_fingerprint(&effective_root, &fp);
-                    return 0;
-                }
-                write_last_hook_fingerprint(&effective_root, &fp);
-            }
-            let payload = json!({
-                "continue": !should_block,
-                "userMessage": summary,
-                "agentMessage": summary,
-            });
-            let _ = writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string(&payload).unwrap_or_default()
-            );
-            if should_block { 2 } else { 0 }
-        }
+        HookHarness::ClaudeCode => emit_claude_code_hook(&emit_ctx, stdout),
+        HookHarness::Cursor => emit_cursor_hook(&emit_ctx, stdout),
         HookHarness::Codex => {
             let payload = json!({
-                "status": status.as_codex_status(),
+                "status": eval.status.as_codex_status(),
                 "summary": summary,
             });
             let _ = writeln!(
@@ -682,7 +655,7 @@ pub fn run_hook_with_io(
     }
 }
 
-pub fn run_hook_command(args: &[String]) -> i32 {
+pub(crate) fn run_hook_command(args: &[String]) -> i32 {
     let needs_stdin = matches!(
         parse_hook_args(args),
         Ok(HookOptions {
