@@ -480,12 +480,11 @@ fn verify_ed25519(key: &VerifyingKey, bytes: &[u8], signature_b64url: &str) -> b
     key.verify(bytes, &sig).is_ok()
 }
 
-/// Port of `verifyAgenticCorpusAllocationCommitmentSignatures`
-/// (`src/evaluation/agentic-corpus.ts:239`).
-pub fn verify_agentic_corpus_allocation_commitment_signatures(
+fn verify_allocation_commitment_with_signing_bytes(
     commitment: &AgenticCorpusAllocationCommitment,
     policy: &AgenticCorpusTrustPolicy,
     expected_policy_digest: &str,
+    signing_bytes: Result<Vec<u8>, String>,
 ) -> AllocationCommitmentSignatureResult {
     let author_signer = commitment
         .signers
@@ -545,7 +544,7 @@ pub fn verify_agentic_corpus_allocation_commitment_signatures(
         None => false,
     };
 
-    let Ok(bytes) = agentic_corpus_allocation_commitment_signing_bytes(commitment) else {
+    let Ok(bytes) = signing_bytes else {
         return AllocationCommitmentSignatureResult {
             valid: false,
             principals_distinct,
@@ -578,6 +577,21 @@ pub fn verify_agentic_corpus_allocation_commitment_signatures(
     }
 }
 
+/// Port of `verifyAgenticCorpusAllocationCommitmentSignatures`
+/// (`src/evaluation/agentic-corpus.ts:239`).
+pub fn verify_agentic_corpus_allocation_commitment_signatures(
+    commitment: &AgenticCorpusAllocationCommitment,
+    policy: &AgenticCorpusTrustPolicy,
+    expected_policy_digest: &str,
+) -> AllocationCommitmentSignatureResult {
+    verify_allocation_commitment_with_signing_bytes(
+        commitment,
+        policy,
+        expected_policy_digest,
+        agentic_corpus_allocation_commitment_signing_bytes(commitment),
+    )
+}
+
 /// JSON-Value convenience wrapper around `verify_agentic_corpus_allocation_commitment_signatures`
 /// for callers passing unparsed commitment/policy JSON values.
 pub fn verify_agentic_corpus_allocation_commitment_signatures_value(
@@ -607,88 +621,12 @@ pub fn verify_agentic_corpus_allocation_commitment_signatures_value(
         };
     };
 
-    let author_signer = commitment
-        .signers
-        .iter()
-        .find(|item| item.role == AgenticCorpusRole::Author);
-    let reviewer_signer = commitment
-        .signers
-        .iter()
-        .find(|item| item.role == AgenticCorpusRole::Reviewer);
-
-    let author = author_signer.and_then(|s| trusted_key(&policy, &s.key_id));
-    let reviewer = reviewer_signer.and_then(|s| trusted_key(&policy, &s.key_id));
-
-    let principals_distinct = match (&author, &reviewer) {
-        (Some(a), Some(r)) => {
-            a.entry.key_id != r.entry.key_id
-                && a.entry.subject_id != r.entry.subject_id
-                && a.canonical_key_fingerprint != r.canonical_key_fingerprint
-        }
-        _ => false,
-    };
-
-    let source_policies: Vec<Option<&crate::contracts::AgenticCorpusTrustSource>> = commitment
-        .case_set
-        .iter()
-        .map(|subject| {
-            policy.sources.iter().find(|source| {
-                source.source_id == subject.source_id
-                    && source.source_identity_digest == subject.source_identity_digest
-            })
-        })
-        .collect();
-
-    let author_trusted = match &author {
-        Some(a) => {
-            a.entry.roles.contains(&AgenticCorpusRole::Author)
-                && source_policies.iter().all(|source| {
-                    source.is_some_and(|s| {
-                        s.authorized_author_subject_ids
-                            .contains(&a.entry.subject_id)
-                    })
-                })
-        }
-        None => false,
-    };
-
-    let reviewer_trusted = match &reviewer {
-        Some(r) => {
-            r.entry.roles.contains(&AgenticCorpusRole::Reviewer)
-                && source_policies.iter().all(|source| {
-                    source.is_some_and(|s| {
-                        s.authorized_reviewer_subject_ids
-                            .contains(&r.entry.subject_id)
-                    })
-                })
-        }
-        None => false,
-    };
-
-    let computed_policy_digest =
-        agentic_corpus_trust_policy_digest(&policy.unsigned_projection()).ok();
-    let policy_valid = policy.policy_digest == expected_policy_digest
-        && computed_policy_digest.as_deref() == Some(policy.policy_digest.as_str())
-        && all_policy_keys_valid(&policy);
-
-    let author_sig_valid = match (&author, author_signer) {
-        (Some(a), Some(s)) => verify_ed25519(&a.key, &bytes, &s.signature),
-        _ => false,
-    };
-    let reviewer_sig_valid = match (&reviewer, reviewer_signer) {
-        (Some(r), Some(s)) => verify_ed25519(&r.key, &bytes, &s.signature),
-        _ => false,
-    };
-
-    AllocationCommitmentSignatureResult {
-        principals_distinct,
-        valid: policy_valid
-            && principals_distinct
-            && author_trusted
-            && reviewer_trusted
-            && author_sig_valid
-            && reviewer_sig_valid,
-    }
+    verify_allocation_commitment_with_signing_bytes(
+        &commitment,
+        &policy,
+        expected_policy_digest,
+        Ok(bytes),
+    )
 }
 
 /// Core provenance replay over already-validated typed structures.
