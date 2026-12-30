@@ -383,8 +383,8 @@ fn normalize_path_key_with_case(
             if case_insensitive {
                 let p_low = p_str.to_ascii_lowercase();
                 let w_low = format!("{}/", w_str.to_ascii_lowercase());
-                if p_low.starts_with(&w_low) && p_str.is_char_boundary(w_low.len()) {
-                    p_str[w_low.len()..].to_string()
+                if p_low.starts_with(&w_low) {
+                    p_str.get(w_low.len()..)?.to_string()
                 } else {
                     return None;
                 }
@@ -908,6 +908,295 @@ pub async fn execute_vitest_observation(
     .await
 }
 
+fn vitest_outcome_from_process(
+    outcome: &str,
+    proc_res: &ProcessResult,
+    diagnostic: Option<String>,
+) -> VitestVerifyOutcome {
+    VitestVerifyOutcome {
+        outcome: outcome.to_string(),
+        tests_discovered: 0,
+        candidate_tests_discovered: 0,
+        attributed: false,
+        duration_ms: proc_res.duration_ms,
+        exit_code: proc_res.exit_code,
+        stdout_digest: proc_res.stdout.digest.clone(),
+        stderr_digest: proc_res.stderr.digest.clone(),
+        diagnostic,
+    }
+}
+
+struct VitestRunOutput {
+    resolved_exec: String,
+    proc_res: ProcessResult,
+    container_report_bytes: Option<Vec<u8>>,
+    container_meta_bytes: Option<Vec<u8>>,
+    local_report_path: Option<std::path::PathBuf>,
+    local_meta_path: Option<std::path::PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_vitest_process(
+    adapter_exec: &str,
+    safe_cfg: Option<&str>,
+    normalized_test_files: &[String],
+    repo_root: &Path,
+    workspace: &Path,
+    canonical_workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<VitestRunOutput, String> {
+    if let Some(backend) = container_backend {
+        const VITEST_REPORT_NAME: &str = "vitest-report.json";
+        const VITEST_META_NAME: &str = "vitest-meta.json";
+        const VITEST_REPORTER_ASSET: &str = "assertledger-vitest-reporter.mjs";
+        const VITEST_PRELOAD_ASSET: &str = "assertledger-vitest-preload.mjs";
+
+        let mut args = vec![
+            "run".to_string(),
+            "--reporter=json".to_string(),
+            format!("--reporter={CONTAINER_ASSET_DIRECTORY}/{VITEST_REPORTER_ASSET}"),
+            format!("--outputFile={CONTAINER_OUT_DIR}/{VITEST_REPORT_NAME}"),
+        ];
+        if let Some(cfg) = safe_cfg {
+            args.push("--config".to_string());
+            args.push(cfg.to_string());
+        }
+        args.extend(normalized_test_files.iter().cloned());
+
+        let mut env = IndexMap::new();
+        let declared_env_names: HashSet<&str> = backend
+            .isolation
+            .environment
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for (k, v) in [
+            ("HOME", "/tmp"),
+            ("TMPDIR", "/tmp"),
+            ("XDG_CACHE_HOME", "/tmp/.cache"),
+        ] {
+            if !declared_env_names.contains(k) {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+        env.insert(
+            "ASSERTLEDGER_VITEST_META_FILE".to_string(),
+            format!("{CONTAINER_OUT_DIR}/{VITEST_META_NAME}"),
+        );
+        env.insert(
+            "NODE_OPTIONS".to_string(),
+            format!("--import=file://{CONTAINER_ASSET_DIRECTORY}/{VITEST_PRELOAD_ASSET}"),
+        );
+        env.insert("CI".to_string(), "true".to_string());
+        env.insert("NO_COLOR".to_string(), "1".to_string());
+
+        let exec = ContainerExecution {
+            workspace: workspace.to_string_lossy().into_owned(),
+            reporter_source: None,
+            assets: vec![
+                ContainerAsset {
+                    name: VITEST_REPORTER_ASSET.to_string(),
+                    content: VITEST_META_REPORTER_SOURCE.to_string(),
+                },
+                ContainerAsset {
+                    name: VITEST_PRELOAD_ASSET.to_string(),
+                    content: VITEST_FREEZE_PRELOAD_SOURCE.to_string(),
+                },
+            ],
+            executable: adapter_exec.to_string(),
+            args,
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+            result_files: vec![VITEST_REPORT_NAME.to_string(), VITEST_META_NAME.to_string()],
+        };
+        let mut exec_res =
+            run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+        let container_report_bytes = exec_res.results.remove(VITEST_REPORT_NAME);
+        let container_meta_bytes = exec_res.results.remove(VITEST_META_NAME);
+        return Ok(VitestRunOutput {
+            resolved_exec: adapter_exec.to_string(),
+            proc_res: exec_res.process,
+            container_report_bytes,
+            container_meta_bytes,
+            local_report_path: None,
+            local_meta_path: None,
+        });
+    }
+
+    let report_path = run_dir.join("vitest-report.json");
+    let meta_path = run_dir.join("vitest-meta.json");
+    let reporter_path = run_dir.join("assertledger-vitest-reporter.mjs");
+    let preload_path = run_dir.join("assertledger-vitest-preload.mjs");
+    let _ = std::fs::remove_file(&report_path);
+    let _ = std::fs::remove_file(&meta_path);
+    std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
+    std::fs::write(&preload_path, VITEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
+
+    let preload_url = path_to_file_url(&preload_path);
+    let repo_node_modules = find_vitest_node_modules(repo_root);
+    let _mounted_node_modules = repo_node_modules
+        .as_deref()
+        .map(|nm| mount_vitest_node_modules(repo_root, nm, canonical_workspace));
+    let local_vitest_mjs = repo_node_modules
+        .as_deref()
+        .map(|nm| nm.join("vitest").join("vitest.mjs"));
+    let (resolved_exec, mut args) =
+        if adapter_exec == "vitest" && local_vitest_mjs.as_deref().is_some_and(Path::is_file) {
+            let vitest_mjs = local_vitest_mjs.as_deref().unwrap_or_else(|| Path::new(""));
+            (
+                "node".to_string(),
+                vec![
+                    "--import".to_string(),
+                    preload_url.clone(),
+                    vitest_mjs.to_string_lossy().into_owned(),
+                ],
+            )
+        } else {
+            (adapter_exec.to_string(), Vec::new())
+        };
+
+    args.push("run".to_string());
+    args.push("--reporter=json".to_string());
+    args.push(format!("--reporter={}", reporter_path.display()));
+    args.push(format!("--outputFile={}", report_path.display()));
+    if let Some(cfg) = safe_cfg {
+        args.push("--config".to_string());
+        args.push(cfg.to_string());
+    }
+    args.extend(normalized_test_files.iter().cloned());
+
+    let mut env = env_map.clone();
+    if let Some(ref nm) = repo_node_modules
+        && !env.contains_key("NODE_PATH")
+    {
+        env.insert("NODE_PATH".to_string(), nm.to_string_lossy().into_owned());
+    }
+    env.insert(
+        "ASSERTLEDGER_VITEST_META_FILE".to_string(),
+        meta_path.to_string_lossy().into_owned(),
+    );
+    if resolved_exec != "node" {
+        let import_flag = format!("--import={preload_url}");
+        let next_opts = match env.get("NODE_OPTIONS") {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing} {import_flag}"),
+            _ => import_flag,
+        };
+        env.insert("NODE_OPTIONS".to_string(), next_opts);
+    }
+    env.insert("CI".to_string(), "true".to_string());
+    env.insert("NO_COLOR".to_string(), "1".to_string());
+
+    let proc_res: ProcessResult = run_process(ProcessInput {
+        executable: resolved_exec.clone(),
+        args,
+        cwd: canonical_workspace.to_string_lossy().into_owned(),
+        environment: env,
+        timeout_ms,
+        maximum_output_bytes: max_output_bytes,
+    })
+    .await?;
+    Ok(VitestRunOutput {
+        resolved_exec,
+        proc_res,
+        container_report_bytes: None,
+        container_meta_bytes: None,
+        local_report_path: Some(report_path),
+        local_meta_path: Some(meta_path),
+    })
+}
+
+fn load_vitest_report_and_meta(
+    run_out: &VitestRunOutput,
+    is_container: bool,
+    has_candidate: bool,
+    report_workspace: &Path,
+    case_insensitive: bool,
+) -> Result<(Value, ReporterMeta), Box<VitestVerifyOutcome>> {
+    let proc_res = &run_out.proc_res;
+    let report_read_res: Result<Vec<u8>, String> = if is_container {
+        run_out
+            .container_report_bytes
+            .clone()
+            .ok_or_else(|| "missing container Vitest JSON report".to_string())
+    } else {
+        std::fs::read(
+            run_out
+                .local_report_path
+                .as_deref()
+                .unwrap_or(Path::new("")),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let report_bytes = match report_read_res {
+        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
+        Ok(b) => {
+            return Err(Box::new(infra_with_diag(
+                proc_res,
+                &format!(
+                    "vitest JSON report exceeded maximum size ({} bytes)",
+                    b.len()
+                ),
+            )));
+        }
+        Err(err) => {
+            if has_candidate
+                && proc_res.exit_code != Some(0)
+                && is_vitest_compile_error(&proc_res.stderr.text)
+            {
+                return Err(Box::new(vitest_outcome_from_process(
+                    "COMPILE_FAILURE",
+                    proc_res,
+                    None,
+                )));
+            }
+            return Err(Box::new(infra_with_diag(
+                proc_res,
+                &format!("vitest did not produce JSON report ({err})"),
+            )));
+        }
+    };
+    let report: Value = serde_json::from_slice(&report_bytes).map_err(|err| {
+        Box::new(infra_with_diag(
+            proc_res,
+            &format!("vitest JSON report is not valid JSON ({err})"),
+        ))
+    })?;
+
+    let meta_read_res: Result<Vec<u8>, String> = if is_container {
+        run_out
+            .container_meta_bytes
+            .clone()
+            .ok_or_else(|| "missing container Vitest meta report".to_string())
+    } else {
+        std::fs::read(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let meta = match meta_read_res {
+        Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => serde_json::from_slice::<Value>(&b)
+            .ok()
+            .and_then(|v| parse_reporter_meta_with_case(&v, report_workspace, case_insensitive))
+            .ok_or_else(|| {
+                Box::new(infra_with_diag(
+                    proc_res,
+                    "vitest controlled reporter metadata was invalid",
+                ))
+            })?,
+        _ => {
+            return Err(Box::new(infra_with_diag(
+                proc_res,
+                "vitest controlled reporter did not emit metadata (runner-level errors cannot be audited)",
+            )));
+        }
+    };
+    Ok((report, meta))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_vitest_observation_with_backend(
     adapter_exec: &str,
@@ -971,279 +1260,42 @@ pub async fn execute_vitest_observation_with_backend(
         .unwrap_or_else(|_| workspace.to_path_buf());
     let is_container = container_backend.is_some();
 
-    let (
-        resolved_exec,
-        proc_res,
-        container_report_bytes,
-        container_meta_bytes,
-        local_report_path,
-        local_meta_path,
-    ) = if let Some(backend) = container_backend {
-        const VITEST_REPORT_NAME: &str = "vitest-report.json";
-        const VITEST_META_NAME: &str = "vitest-meta.json";
-        const VITEST_REPORTER_ASSET: &str = "assertledger-vitest-reporter.mjs";
-        const VITEST_PRELOAD_ASSET: &str = "assertledger-vitest-preload.mjs";
-
-        let mut args = vec![
-            "run".to_string(),
-            "--reporter=json".to_string(),
-            format!("--reporter={CONTAINER_ASSET_DIRECTORY}/{VITEST_REPORTER_ASSET}"),
-            format!("--outputFile={CONTAINER_OUT_DIR}/{VITEST_REPORT_NAME}"),
-        ];
-        if let Some(ref cfg) = safe_cfg {
-            args.push("--config".to_string());
-            args.push(cfg.clone());
-        }
-        args.extend(normalized_test_files.iter().cloned());
-
-        let mut env = IndexMap::new();
-        let declared_env_names: HashSet<&str> = backend
-            .isolation
-            .environment
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        for (k, v) in [
-            ("HOME", "/tmp"),
-            ("TMPDIR", "/tmp"),
-            ("XDG_CACHE_HOME", "/tmp/.cache"),
-        ] {
-            if !declared_env_names.contains(k) {
-                env.insert(k.to_string(), v.to_string());
-            }
-        }
-        env.insert(
-            "ASSERTLEDGER_VITEST_META_FILE".to_string(),
-            format!("{CONTAINER_OUT_DIR}/{VITEST_META_NAME}"),
-        );
-        env.insert(
-            "NODE_OPTIONS".to_string(),
-            format!("--import=file://{CONTAINER_ASSET_DIRECTORY}/{VITEST_PRELOAD_ASSET}"),
-        );
-        env.insert("CI".to_string(), "true".to_string());
-        env.insert("NO_COLOR".to_string(), "1".to_string());
-
-        let exec = ContainerExecution {
-            workspace: workspace.to_string_lossy().into_owned(),
-            reporter_source: None,
-            assets: vec![
-                ContainerAsset {
-                    name: VITEST_REPORTER_ASSET.to_string(),
-                    content: VITEST_META_REPORTER_SOURCE.to_string(),
-                },
-                ContainerAsset {
-                    name: VITEST_PRELOAD_ASSET.to_string(),
-                    content: VITEST_FREEZE_PRELOAD_SOURCE.to_string(),
-                },
-            ],
-            executable: adapter_exec.to_string(),
-            args,
-            environment: env,
-            timeout_ms,
-            maximum_output_bytes: max_output_bytes,
-            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
-            result_files: vec![VITEST_REPORT_NAME.to_string(), VITEST_META_NAME.to_string()],
-        };
-        let mut exec_res =
-            run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
-        let report_opt = exec_res.results.remove(VITEST_REPORT_NAME);
-        let meta_opt = exec_res.results.remove(VITEST_META_NAME);
-        (
-            adapter_exec.to_string(),
-            exec_res.process,
-            report_opt,
-            meta_opt,
-            None,
-            None,
-        )
-    } else {
-        let report_path = run_dir.join("vitest-report.json");
-        let meta_path = run_dir.join("vitest-meta.json");
-        let reporter_path = run_dir.join("assertledger-vitest-reporter.mjs");
-        let preload_path = run_dir.join("assertledger-vitest-preload.mjs");
-        let _ = std::fs::remove_file(&report_path);
-        let _ = std::fs::remove_file(&meta_path);
-        std::fs::write(&reporter_path, VITEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
-        std::fs::write(&preload_path, VITEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
-
-        let preload_url = path_to_file_url(&preload_path);
-
-        // Shell-free local Vitest resolution on Windows/macOS/Linux:
-        // Locate `node_modules` (direct repo or monorepo workspace root) and link it into the isolated
-        // campaign workspace for the duration of the run so ESM `vitest.config.ts`, Vite/esbuild, and
-        // pnpm's `.pnpm` symlink graph resolve cleanly without needing `includeDependencies: true`.
-        let repo_node_modules = find_vitest_node_modules(repo_root);
-        let _mounted_node_modules = repo_node_modules
-            .as_deref()
-            .map(|nm| mount_vitest_node_modules(repo_root, nm, &canonical_workspace));
-        let local_vitest_mjs = repo_node_modules
-            .as_deref()
-            .map(|nm| nm.join("vitest").join("vitest.mjs"));
-        let (resolved_exec, mut args) =
-            if adapter_exec == "vitest" && local_vitest_mjs.as_deref().is_some_and(Path::is_file) {
-                let vitest_mjs = local_vitest_mjs.as_deref().unwrap_or_else(|| Path::new(""));
-                (
-                    "node".to_string(),
-                    vec![
-                        "--import".to_string(),
-                        preload_url.clone(),
-                        vitest_mjs.to_string_lossy().into_owned(),
-                    ],
-                )
-            } else {
-                (adapter_exec.to_string(), Vec::new())
-            };
-
-        args.push("run".to_string());
-        args.push("--reporter=json".to_string());
-        args.push(format!("--reporter={}", reporter_path.display()));
-        args.push(format!("--outputFile={}", report_path.display()));
-        if let Some(ref cfg) = safe_cfg {
-            args.push("--config".to_string());
-            args.push(cfg.clone());
-        }
-        args.extend(normalized_test_files.iter().cloned());
-
-        let mut env = env_map.clone();
-        if let Some(ref nm) = repo_node_modules
-            && !env.contains_key("NODE_PATH")
-        {
-            env.insert("NODE_PATH".to_string(), nm.to_string_lossy().into_owned());
-        }
-        env.insert(
-            "ASSERTLEDGER_VITEST_META_FILE".to_string(),
-            meta_path.to_string_lossy().into_owned(),
-        );
-        if resolved_exec != "node" {
-            let import_flag = format!("--import={preload_url}");
-            let next_opts = match env.get("NODE_OPTIONS") {
-                Some(existing) if !existing.trim().is_empty() => {
-                    format!("{existing} {import_flag}")
-                }
-                _ => import_flag,
-            };
-            env.insert("NODE_OPTIONS".to_string(), next_opts);
-        }
-        env.insert("CI".to_string(), "true".to_string());
-        env.insert("NO_COLOR".to_string(), "1".to_string());
-
-        let proc_res: ProcessResult = run_process(ProcessInput {
-            executable: resolved_exec.clone(),
-            args,
-            cwd: canonical_workspace.to_string_lossy().into_owned(),
-            environment: env,
-            timeout_ms,
-            maximum_output_bytes: max_output_bytes,
-        })
-        .await?;
-        (
-            resolved_exec,
-            proc_res,
-            None,
-            None,
-            Some(report_path),
-            Some(meta_path),
-        )
-    };
+    let run_out = run_vitest_process(
+        adapter_exec,
+        safe_cfg.as_deref(),
+        &normalized_test_files,
+        repo_root,
+        workspace,
+        &canonical_workspace,
+        run_dir,
+        env_map,
+        timeout_ms,
+        max_output_bytes,
+        container_backend,
+    )
+    .await?;
+    let proc_res = &run_out.proc_res;
 
     if proc_res.outcome == ProcessOutcome::Timeout {
-        return Ok(VitestVerifyOutcome {
-            outcome: "TIMEOUT".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: None,
-        });
+        return Ok(vitest_outcome_from_process("TIMEOUT", proc_res, None));
     }
-
     if proc_res.outcome == ProcessOutcome::InfraError {
         let reason = proc_res
             .error
             .clone()
             .unwrap_or_else(|| "process spawn failed".to_string());
-        return Ok(VitestVerifyOutcome {
-            outcome: "INFRA_ERROR".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: Some(format!(
-                "vitest failed to launch '{resolved_exec}': {reason} (verify vitest/node executable and PATH in environmentAllowlist)"
+        return Ok(vitest_outcome_from_process(
+            "INFRA_ERROR",
+            proc_res,
+            Some(format!(
+                "vitest failed to launch '{}': {reason} (verify vitest/node executable and PATH in environmentAllowlist)",
+                run_out.resolved_exec
             )),
-        });
+        ));
     }
-
     if proc_res.signal.is_some() || proc_res.exit_code.is_none() {
-        return Ok(VitestVerifyOutcome {
-            outcome: "PROCESS_CRASH".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: None,
-        });
+        return Ok(vitest_outcome_from_process("PROCESS_CRASH", proc_res, None));
     }
-
-    let report_read_res: Result<Vec<u8>, String> = if is_container {
-        container_report_bytes.ok_or_else(|| "missing container Vitest JSON report".to_string())
-    } else {
-        std::fs::read(local_report_path.as_deref().unwrap_or(Path::new("")))
-            .map_err(|e| e.to_string())
-    };
-    let report_bytes = match report_read_res {
-        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
-        Ok(b) => {
-            return Ok(infra_with_diag(
-                &proc_res,
-                &format!(
-                    "vitest JSON report exceeded maximum size ({} bytes)",
-                    b.len()
-                ),
-            ));
-        }
-        Err(err) => {
-            if has_candidate
-                && proc_res.exit_code != Some(0)
-                && is_vitest_compile_error(&proc_res.stderr.text)
-            {
-                return Ok(VitestVerifyOutcome {
-                    outcome: "COMPILE_FAILURE".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: proc_res.duration_ms,
-                    exit_code: proc_res.exit_code,
-                    stdout_digest: proc_res.stdout.digest,
-                    stderr_digest: proc_res.stderr.digest,
-                    diagnostic: None,
-                });
-            }
-            return Ok(infra_with_diag(
-                &proc_res,
-                &format!("vitest did not produce JSON report ({err})"),
-            ));
-        }
-    };
-
-    let report: Value = match serde_json::from_slice(&report_bytes) {
-        Ok(v) => v,
-        Err(err) => {
-            return Ok(infra_with_diag(
-                &proc_res,
-                &format!("vitest JSON report is not valid JSON ({err})"),
-            ));
-        }
-    };
 
     let report_workspace: &Path = if is_container {
         Path::new(CONTAINER_WORKSPACE)
@@ -1251,36 +1303,15 @@ pub async fn execute_vitest_observation_with_backend(
         &canonical_workspace
     };
     let case_insensitive = !is_container && cfg!(windows);
-
-    // Fail-closed: require our controlled custom reporter to have executed and recorded
-    // structured runner-level error and stack-frame provenance.
-    let meta_read_res: Result<Vec<u8>, String> = if is_container {
-        container_meta_bytes.ok_or_else(|| "missing container Vitest meta report".to_string())
-    } else {
-        std::fs::read(local_meta_path.as_deref().unwrap_or(Path::new("")))
-            .map_err(|e| e.to_string())
-    };
-    let meta = match meta_read_res {
-        Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => {
-            match serde_json::from_slice::<Value>(&b)
-                .ok()
-                .and_then(|v| parse_reporter_meta_with_case(&v, report_workspace, case_insensitive))
-            {
-                Some(m) => m,
-                None => {
-                    return Ok(infra_with_diag(
-                        &proc_res,
-                        "vitest controlled reporter metadata was invalid",
-                    ));
-                }
-            }
-        }
-        _ => {
-            return Ok(infra_with_diag(
-                &proc_res,
-                "vitest controlled reporter did not emit metadata (runner-level errors cannot be audited)",
-            ));
-        }
+    let (report, meta) = match load_vitest_report_and_meta(
+        &run_out,
+        is_container,
+        has_candidate,
+        report_workspace,
+        case_insensitive,
+    ) {
+        Ok(loaded) => loaded,
+        Err(early) => return Ok(*early),
     };
 
     let cand_sources: HashMap<String, String> = cand_files
@@ -1304,7 +1335,7 @@ pub async fn execute_vitest_observation_with_backend(
         &canonical_workspace,
         report_workspace,
         case_insensitive,
-        &proc_res,
+        proc_res,
     )
 }
 
@@ -1332,6 +1363,191 @@ fn classify_vitest_report(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn authenticate_suite_candidate_failures(
+    suite_key: &str,
+    suite_cand_failures: usize,
+    suite_cand_header_ok: bool,
+    assertion_api_shadowed: bool,
+    meta: &ReporterMeta,
+    cand_keys: &HashSet<String>,
+    cand_sources: &HashMap<String, String>,
+) -> Result<(), String> {
+    if assertion_api_shadowed {
+        return Err(format!(
+            "candidate '{suite_key}': assertion API shadowed or patched in workspace/candidate"
+        ));
+    }
+    if !suite_cand_header_ok {
+        return Err(format!(
+            "candidate '{suite_key}': failure header is not a structured AssertionError"
+        ));
+    }
+    let Some(reported) = meta.failed_by_file.get(suite_key) else {
+        return Err(format!(
+            "candidate '{suite_key}': missing entry in controlled Vitest reporter metadata"
+        ));
+    };
+    if reported.len() != suite_cand_failures {
+        return Err(format!(
+            "candidate '{suite_key}': reporter recorded {} failed test(s) vs {} in JSON report",
+            reported.len(),
+            suite_cand_failures
+        ));
+    }
+    for r in reported {
+        if !r.all_structured_assertions {
+            return Err(format!(
+                "candidate '{suite_key}': reporter error is not a structured AssertionError"
+            ));
+        }
+        if !r.all_have_user_frames || r.frame_locations.is_empty() {
+            return Err(format!(
+                "candidate '{suite_key}': no user stack frame extracted from error stack"
+            ));
+        }
+        for loc in &r.frame_locations {
+            if !cand_keys.contains(&loc.file) {
+                return Err(format!(
+                    "candidate '{suite_key}': top stack frame '{}' is outside declared candidate files",
+                    loc.file
+                ));
+            }
+            if !cand_sources.get(&loc.file).is_some_and(|src| {
+                source_site_is_js_assertion_call_for_path(
+                    src,
+                    Some(Path::new(&loc.file)),
+                    loc.line,
+                    loc.column,
+                )
+            }) {
+                return Err(format!(
+                    "candidate '{suite_key}': call site {}:{}:{} is not an expect/assert assertion",
+                    loc.file, loc.line, loc.column
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+struct SuiteTally {
+    tests_discovered: u64,
+    candidate_tests_discovered: u64,
+    candidate_failure_count: u64,
+    candidate_owned_failures: u64,
+    candidate_compile_failure_count: u64,
+    candidate_collection_failure_count: f64,
+    non_candidate_failure_count: u64,
+    observed_files: HashSet<String>,
+    discovered_cand_files: HashSet<String>,
+    attribution_diag: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tally_vitest_suite(
+    suite: &Value,
+    meta: &ReporterMeta,
+    cand_keys: &HashSet<String>,
+    cand_sources: &HashMap<String, String>,
+    has_candidate: bool,
+    assertion_api_shadowed: bool,
+    report_workspace: &Path,
+    case_insensitive: bool,
+    tally: &mut SuiteTally,
+) {
+    let raw_name = suite.get("name").and_then(Value::as_str).unwrap_or("");
+    let suite_key = canonical_rel_key_with_case(raw_name, report_workspace, case_insensitive);
+    if !suite_key.is_empty() {
+        tally.observed_files.insert(suite_key.clone());
+    }
+    let is_cand = has_candidate && cand_keys.contains(&suite_key);
+    let suite_status = suite.get("status").and_then(Value::as_str).unwrap_or("");
+    let suite_msg = suite.get("message").and_then(Value::as_str).unwrap_or("");
+    let assertions = suite
+        .get("assertionResults")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    if suite_status == "failed" && !suite_msg.trim().is_empty() {
+        if is_cand {
+            if is_vitest_compile_error(suite_msg) {
+                tally.candidate_compile_failure_count += 1;
+            } else {
+                tally.candidate_collection_failure_count += 1.0;
+            }
+        } else {
+            tally.non_candidate_failure_count += 1;
+        }
+        if assertions.is_empty() {
+            return;
+        }
+    } else if suite_status == "failed" && assertions.is_empty() {
+        if is_cand {
+            tally.candidate_collection_failure_count += 1.0;
+        } else {
+            tally.non_candidate_failure_count += 1;
+        }
+        return;
+    }
+
+    let mut suite_cand_failures = 0usize;
+    let mut suite_cand_header_ok = true;
+    for test_case in assertions {
+        let status = test_case
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(status, "pending" | "skipped" | "todo") {
+            continue;
+        }
+        tally.tests_discovered += 1;
+        if is_cand {
+            tally.candidate_tests_discovered += 1;
+            tally.discovered_cand_files.insert(suite_key.clone());
+        }
+        if status == "failed" {
+            let messages: Vec<String> = test_case
+                .get("failureMessages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_cand {
+                tally.candidate_failure_count += 1;
+                suite_cand_failures += 1;
+                if !failure_message_headers_are_assertions(&messages) {
+                    suite_cand_header_ok = false;
+                }
+            } else {
+                tally.non_candidate_failure_count += 1;
+            }
+        }
+    }
+
+    if is_cand && suite_cand_failures > 0 {
+        match authenticate_suite_candidate_failures(
+            &suite_key,
+            suite_cand_failures,
+            suite_cand_header_ok,
+            assertion_api_shadowed,
+            meta,
+            cand_keys,
+            cand_sources,
+        ) {
+            Ok(()) => tally.candidate_owned_failures += suite_cand_failures as u64,
+            Err(reason) => {
+                tally.attribution_diag.get_or_insert(reason);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify_vitest_report_with_case(
     report: &Value,
     meta: &ReporterMeta,
@@ -1343,20 +1559,8 @@ fn classify_vitest_report_with_case(
     case_insensitive: bool,
     proc_res: &ProcessResult,
 ) -> Result<VitestVerifyOutcome, String> {
-    // Fail-closed: signal termination or missing exit code is ALWAYS a process crash,
-    // NEVER an attributed assertion failure — even if Vitest already wrote report/meta files.
     if proc_res.signal.is_some() || proc_res.exit_code.is_none() {
-        return Ok(VitestVerifyOutcome {
-            outcome: "PROCESS_CRASH".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest.clone(),
-            stderr_digest: proc_res.stderr.digest.clone(),
-            diagnostic: None,
-        });
+        return Ok(vitest_outcome_from_process("PROCESS_CRASH", proc_res, None));
     }
 
     let Some(obj) = report.as_object() else {
@@ -1401,184 +1605,39 @@ fn classify_vitest_report_with_case(
     let assertion_api_shadowed =
         has_candidate && workspace_shadows_js_assertion_api(disk_workspace, cand_sources);
 
-    let mut tests_discovered = 0u64;
-    let mut candidate_tests_discovered = 0u64;
-    let mut candidate_failure_count = 0u64;
-    let mut candidate_owned_failures = 0u64;
-    let mut candidate_compile_failure_count = 0u64;
-    let mut candidate_collection_failure_count = if has_unhandled { 1.0 } else { 0.0 };
-    let mut non_candidate_failure_count = 0u64;
-    let mut observed_files: HashSet<String> = HashSet::new();
-    let mut discovered_cand_files: HashSet<String> = HashSet::new();
-    let mut attribution_diag: Option<String> = None;
+    let mut tally = SuiteTally {
+        tests_discovered: 0,
+        candidate_tests_discovered: 0,
+        candidate_failure_count: 0,
+        candidate_owned_failures: 0,
+        candidate_compile_failure_count: 0,
+        candidate_collection_failure_count: if has_unhandled { 1.0 } else { 0.0 },
+        non_candidate_failure_count: 0,
+        observed_files: HashSet::new(),
+        discovered_cand_files: HashSet::new(),
+        attribution_diag: None,
+    };
 
     for suite in test_results {
-        let raw_name = suite.get("name").and_then(Value::as_str).unwrap_or("");
-        let suite_key = canonical_rel_key_with_case(raw_name, report_workspace, case_insensitive);
-        if !suite_key.is_empty() {
-            observed_files.insert(suite_key.clone());
-        }
-        let is_cand = has_candidate && cand_keys.contains(&suite_key);
-        let suite_status = suite.get("status").and_then(Value::as_str).unwrap_or("");
-        let suite_msg = suite.get("message").and_then(Value::as_str).unwrap_or("");
-        let assertions = suite
-            .get("assertionResults")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-
-        // Inspect suite-level errors unconditionally, EVEN when `assertionResults` is populated
-        // (e.g. a top-level `afterAll` / `beforeAll` hook failure alongside an assertion failure).
-        if suite_status == "failed" && !suite_msg.trim().is_empty() {
-            if is_cand {
-                if is_vitest_compile_error(suite_msg) {
-                    candidate_compile_failure_count += 1;
-                } else {
-                    candidate_collection_failure_count += 1.0;
-                }
-            } else {
-                non_candidate_failure_count += 1;
-            }
-            if assertions.is_empty() {
-                continue;
-            }
-        } else if suite_status == "failed" && assertions.is_empty() {
-            if is_cand {
-                candidate_collection_failure_count += 1.0;
-            } else {
-                non_candidate_failure_count += 1;
-            }
-            continue;
-        }
-
-        let mut suite_cand_failures = 0usize;
-        let mut suite_cand_header_ok = true;
-        for test_case in assertions {
-            let status = test_case
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(status, "pending" | "skipped" | "todo") {
-                continue;
-            }
-            tests_discovered += 1;
-            if is_cand {
-                candidate_tests_discovered += 1;
-                discovered_cand_files.insert(suite_key.clone());
-            }
-            if status == "failed" {
-                let messages: Vec<String> = test_case
-                    .get("failureMessages")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if is_cand {
-                    candidate_failure_count += 1;
-                    suite_cand_failures += 1;
-                    if !failure_message_headers_are_assertions(&messages) {
-                        suite_cand_header_ok = false;
-                    }
-                } else {
-                    non_candidate_failure_count += 1;
-                }
-            }
-        }
-
-        // Authenticate every candidate failure in this suite independently of writable error fields:
-        // 1. Candidate & workspace must not shadow/patch `expect`, `assert`, or `Error.captureStackTrace`.
-        // 2. Descriptive structured `TestError` metadata + header consistency must agree.
-        // 3. Every runner-parsed `err.stacks` top user frame `(file, line, column)` must lie inside
-        //    a declared candidate file AND its exact source site must invoke a genuine assertion
-        //    (`expect(...).<matcher>(...)`, `expect.fail(...)`, `assert(...)`, `assert.<fn>(...)`).
-        if is_cand && suite_cand_failures > 0 {
-            if assertion_api_shadowed {
-                attribution_diag.get_or_insert_with(|| {
-                    format!("candidate '{suite_key}': assertion API shadowed or patched in workspace/candidate")
-                });
-            } else if !suite_cand_header_ok {
-                attribution_diag.get_or_insert_with(|| {
-                    format!(
-                        "candidate '{suite_key}': failure header is not a structured AssertionError"
-                    )
-                });
-            } else if let Some(reported) = meta.failed_by_file.get(&suite_key) {
-                if reported.len() != suite_cand_failures {
-                    attribution_diag.get_or_insert_with(|| {
-                        format!(
-                            "candidate '{suite_key}': reporter recorded {} failed test(s) vs {} in JSON report",
-                            reported.len(),
-                            suite_cand_failures
-                        )
-                    });
-                } else {
-                    let mut bad_reason: Option<String> = None;
-                    for r in reported {
-                        if !r.all_structured_assertions {
-                            bad_reason = Some(format!(
-                                "candidate '{suite_key}': reporter error is not a structured AssertionError"
-                            ));
-                            break;
-                        }
-                        if !r.all_have_user_frames || r.frame_locations.is_empty() {
-                            bad_reason = Some(format!(
-                                "candidate '{suite_key}': no user stack frame extracted from error stack"
-                            ));
-                            break;
-                        }
-                        for loc in &r.frame_locations {
-                            if !cand_keys.contains(&loc.file) {
-                                bad_reason = Some(format!(
-                                    "candidate '{suite_key}': top stack frame '{}' is outside declared candidate files",
-                                    loc.file
-                                ));
-                                break;
-                            }
-                            if !cand_sources.get(&loc.file).is_some_and(|src| {
-                                source_site_is_js_assertion_call_for_path(
-                                    src,
-                                    Some(Path::new(&loc.file)),
-                                    loc.line,
-                                    loc.column,
-                                )
-                            }) {
-                                bad_reason = Some(format!(
-                                    "candidate '{suite_key}': call site {}:{}:{} is not an expect/assert assertion",
-                                    loc.file, loc.line, loc.column
-                                ));
-                                break;
-                            }
-                        }
-                        if bad_reason.is_some() {
-                            break;
-                        }
-                    }
-                    if let Some(reason) = bad_reason {
-                        attribution_diag.get_or_insert(reason);
-                    } else {
-                        candidate_owned_failures += suite_cand_failures as u64;
-                    }
-                }
-            } else {
-                attribution_diag.get_or_insert_with(|| {
-                    format!("candidate '{suite_key}': missing entry in controlled Vitest reporter metadata")
-                });
-            }
-        }
+        tally_vitest_suite(
+            suite,
+            meta,
+            &cand_keys,
+            cand_sources,
+            has_candidate,
+            assertion_api_shadowed,
+            report_workspace,
+            case_insensitive,
+            &mut tally,
+        );
     }
 
-    // Fail-closed: if a declared candidate file never appeared in Vitest's report on non-zero exit,
-    // treat as a collection failure rather than masking it.
     if has_candidate
         && !cand_keys.is_empty()
         && proc_res.exit_code != Some(0)
-        && cand_keys.iter().any(|k| !observed_files.contains(k))
+        && cand_keys.iter().any(|k| !tally.observed_files.contains(k))
     {
-        candidate_collection_failure_count += 1.0;
+        tally.candidate_collection_failure_count += 1.0;
     }
 
     if (proc_res.exit_code == Some(0)) != success {
@@ -1593,27 +1652,34 @@ fn classify_vitest_report_with_case(
 
     if has_candidate
         && cand_keys.len() > 1
-        && cand_keys.iter().any(|k| !discovered_cand_files.contains(k))
+        && cand_keys
+            .iter()
+            .any(|k| !tally.discovered_cand_files.contains(k))
     {
-        candidate_tests_discovered = 0;
+        tally.candidate_tests_discovered = 0;
     }
 
-    let candidate_failures_all_assertions =
-        candidate_failure_count > 0 && candidate_owned_failures == candidate_failure_count;
+    let candidate_failures_all_assertions = tally.candidate_failure_count > 0
+        && tally.candidate_owned_failures == tally.candidate_failure_count;
 
     let facts = RuntimeFacts {
         facts_version: RUNTIME_FACTS_VERSION.to_string(),
         report_valid: true,
         has_candidate,
         process_exited_zero: proc_res.exit_code == Some(0),
-        candidate_tests_discovered: candidate_tests_discovered as f64,
-        non_candidate_failure_count: non_candidate_failure_count as f64,
-        candidate_collection_failure_count,
-        candidate_compile_failure_count: candidate_compile_failure_count as f64,
-        candidate_failure_count: candidate_failure_count as f64,
+        candidate_tests_discovered: tally.candidate_tests_discovered as f64,
+        non_candidate_failure_count: tally.non_candidate_failure_count as f64,
+        candidate_collection_failure_count: tally.candidate_collection_failure_count,
+        candidate_compile_failure_count: tally.candidate_compile_failure_count as f64,
+        candidate_failure_count: tally.candidate_failure_count as f64,
         candidate_failures_all_assertions,
     };
     let normalized = normalize_runtime_facts(&facts)?;
+
+    let tests_discovered = tally.tests_discovered;
+    let candidate_tests_discovered = tally.candidate_tests_discovered;
+    let non_candidate_failure_count = tally.non_candidate_failure_count;
+    let attribution_diag = tally.attribution_diag;
 
     let diagnostic = match normalized.outcome.as_str() {
         "INFRA_ERROR" => Some(format!(
@@ -1668,17 +1734,7 @@ fn infra_with_diag(proc_res: &ProcessResult, message: &str) -> VitestVerifyOutco
     } else {
         format!("{message}; stderr: {stderr_hint}")
     };
-    VitestVerifyOutcome {
-        outcome: "INFRA_ERROR".to_string(),
-        tests_discovered: 0,
-        candidate_tests_discovered: 0,
-        attributed: false,
-        duration_ms: proc_res.duration_ms,
-        exit_code: proc_res.exit_code,
-        stdout_digest: proc_res.stdout.digest.clone(),
-        stderr_digest: proc_res.stderr.digest.clone(),
-        diagnostic: Some(diag),
-    }
+    vitest_outcome_from_process("INFRA_ERROR", proc_res, Some(diag))
 }
 
 #[cfg(test)]

@@ -118,10 +118,10 @@ async fn run_runtime_cmd(
     standard_input: Option<Vec<u8>>,
     reused_archive: Option<bool>,
 ) -> Result<BoundedProcessResult, String> {
-    let executable = command
-        .first()
+    let (executable, rest) = command
+        .split_first()
         .ok_or_else(|| "CONTAINER_RUNTIME_COMMAND_INVALID".to_string())?;
-    let mut full_args = command[1..].to_vec();
+    let mut full_args = rest.to_vec();
     full_args.extend(args.iter().cloned());
 
     let phase = match args.first().map(String::as_str) {
@@ -460,28 +460,12 @@ pub async fn run_container_execution(
     .await
 }
 
-async fn run_single_container_execution(
+fn build_container_create_args(
     backend: &ContainerBackend,
     execution: &ContainerExecution,
-    working_directory: &str,
-) -> Result<ContainerExecutionResult, String> {
-    if execution.result_files.len() > 16 {
-        return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
-    }
-    let mut seen_result_files =
-        std::collections::HashSet::with_capacity(execution.result_files.len());
-    for file_name in &execution.result_files {
-        validate_container_output_file_name(file_name)?;
-        if !seen_result_files.insert(file_name.as_str()) {
-            return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
-        }
-    }
+    name: &str,
+) -> Vec<String> {
     let limits = &backend.isolation.limits;
-    let seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("assertledger-{}-{seq}", std::process::id());
-    let mut trace_ctx = backend.trace_context.clone().unwrap_or_default();
-    trace_ctx.container = Some(name.clone());
-
     let mut env_map: HashMap<String, String> = backend
         .isolation
         .environment
@@ -522,7 +506,75 @@ async fn run_single_container_execution(
     create_args.push(format!("--entrypoint={}", execution.executable));
     create_args.push(backend.isolation.image.clone());
     create_args.extend(execution.args.iter().cloned());
+    create_args
+}
 
+async fn upload_and_run_container(
+    backend: &ContainerBackend,
+    execution: &ContainerExecution,
+    working_directory: &str,
+    trace_ctx: &RuntimeTraceContext,
+    name: &str,
+) -> Result<ContainerExecutionResult, String> {
+    let ctrl = backend.control_runner.as_deref();
+    let (archive_bytes, reused) = prepare_upload_bytes(backend, execution).await?;
+    let uploaded = run_runtime_cmd(
+        &backend.runtime_command,
+        working_directory,
+        ctrl,
+        Some(trace_ctx),
+        &[
+            "cp".to_string(),
+            "--archive".to_string(),
+            "-".to_string(),
+            format!("{name}:{CONTAINER_ROOT}"),
+        ],
+        UPLOAD_TIMEOUT_MS,
+        CONTROL_OUTPUT_BYTES,
+        Some(archive_bytes),
+        Some(reused),
+    )
+    .await?;
+    if uploaded.process.outcome != ProcessOutcome::Pass {
+        return Ok(ContainerExecutionResult {
+            process: infrastructure_failure(Some(&uploaded)),
+            result: None,
+            results: HashMap::new(),
+        });
+    }
+    start_and_collect(
+        &backend.runtime_command,
+        working_directory,
+        ctrl,
+        trace_ctx,
+        name,
+        execution,
+    )
+    .await
+}
+
+async fn run_single_container_execution(
+    backend: &ContainerBackend,
+    execution: &ContainerExecution,
+    working_directory: &str,
+) -> Result<ContainerExecutionResult, String> {
+    if execution.result_files.len() > 16 {
+        return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
+    }
+    let mut seen_result_files =
+        std::collections::HashSet::with_capacity(execution.result_files.len());
+    for file_name in &execution.result_files {
+        validate_container_output_file_name(file_name)?;
+        if !seen_result_files.insert(file_name.as_str()) {
+            return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
+        }
+    }
+    let seq = CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("assertledger-{}-{seq}", std::process::id());
+    let mut trace_ctx = backend.trace_context.clone().unwrap_or_default();
+    trace_ctx.container = Some(name.clone());
+
+    let create_args = build_container_create_args(backend, execution, &name);
     let ctrl = backend.control_runner.as_deref();
     let created = run_runtime_cmd(
         &backend.runtime_command,
@@ -547,49 +599,7 @@ async fn run_single_container_execution(
         }),
         Ok(_) => {
             created_ok = true;
-            match prepare_upload_bytes(backend, execution).await {
-                Err(e) => Err(e),
-                Ok((archive_bytes, reused)) => {
-                    let uploaded = run_runtime_cmd(
-                        &backend.runtime_command,
-                        working_directory,
-                        ctrl,
-                        Some(&trace_ctx),
-                        &[
-                            "cp".to_string(),
-                            "--archive".to_string(),
-                            "-".to_string(),
-                            format!("{name}:{CONTAINER_ROOT}"),
-                        ],
-                        UPLOAD_TIMEOUT_MS,
-                        CONTROL_OUTPUT_BYTES,
-                        Some(archive_bytes),
-                        Some(reused),
-                    )
-                    .await;
-                    match uploaded {
-                        Err(e) => Err(e),
-                        Ok(ref u) if u.process.outcome != ProcessOutcome::Pass => {
-                            Ok(ContainerExecutionResult {
-                                process: infrastructure_failure(Some(u)),
-                                result: None,
-                                results: HashMap::new(),
-                            })
-                        }
-                        Ok(_) => {
-                            start_and_collect(
-                                &backend.runtime_command,
-                                working_directory,
-                                ctrl,
-                                &trace_ctx,
-                                &name,
-                                execution,
-                            )
-                            .await
-                        }
-                    }
-                }
-            }
+            upload_and_run_container(backend, execution, working_directory, &trace_ctx, &name).await
         }
     };
 
@@ -680,6 +690,86 @@ async fn prepare_upload_bytes(
         &execution.assets,
     )?;
     Ok((bytes, false))
+}
+
+async fn collect_container_outputs(
+    command: &[String],
+    working_directory: &str,
+    ctrl: Option<&DockerStdioControl>,
+    trace_ctx: &RuntimeTraceContext,
+    name: &str,
+    execution: &ContainerExecution,
+    proc_res: ProcessResult,
+) -> Result<ContainerExecutionResult, String> {
+    let max_bytes = execution.result_maximum_bytes.unwrap_or(0);
+    if max_bytes == 0 {
+        return Ok(ContainerExecutionResult {
+            process: proc_res,
+            result: None,
+            results: HashMap::new(),
+        });
+    }
+    if !execution.result_files.is_empty() {
+        let mut results = HashMap::with_capacity(execution.result_files.len());
+        for file_name in &execution.result_files {
+            let copied = run_runtime_cmd(
+                command,
+                working_directory,
+                ctrl,
+                Some(trace_ctx),
+                &[
+                    "cp".to_string(),
+                    format!("{name}:{CONTAINER_OUT_DIR}/{file_name}"),
+                    "-".to_string(),
+                ],
+                CONTROL_TIMEOUT_MS,
+                max_bytes.saturating_add(RESULT_ARCHIVE_OVERHEAD_BYTES),
+                None,
+                None,
+            )
+            .await?;
+            if copied.process.outcome == ProcessOutcome::Pass
+                && !copied.process.stdout.truncated
+                && let Some(bytes) =
+                    read_container_named_file_archive(&copied.stdout_bytes, file_name, max_bytes)
+            {
+                results.insert(file_name.clone(), bytes);
+            }
+        }
+        let legacy_result = results.get("result.json").cloned();
+        return Ok(ContainerExecutionResult {
+            process: proc_res,
+            result: legacy_result,
+            results,
+        });
+    }
+    let copied = run_runtime_cmd(
+        command,
+        working_directory,
+        ctrl,
+        Some(trace_ctx),
+        &[
+            "cp".to_string(),
+            format!("{name}:{CONTAINER_RESULT_FILE}"),
+            "-".to_string(),
+        ],
+        CONTROL_TIMEOUT_MS,
+        max_bytes.saturating_add(RESULT_ARCHIVE_OVERHEAD_BYTES),
+        None,
+        None,
+    )
+    .await?;
+    let result =
+        if copied.process.outcome == ProcessOutcome::Pass && !copied.process.stdout.truncated {
+            read_container_result_archive(&copied.stdout_bytes, max_bytes)
+        } else {
+            None
+        };
+    Ok(ContainerExecutionResult {
+        process: proc_res,
+        result,
+        results: HashMap::new(),
+    })
 }
 
 async fn start_and_collect(
@@ -773,79 +863,16 @@ async fn start_and_collect(
                 ProcessOutcome::ProcessCrash
             };
             proc_res.exit_code = Some(exit_code);
-            let max_bytes = execution.result_maximum_bytes.unwrap_or(0);
-            if max_bytes == 0 {
-                return Ok(ContainerExecutionResult {
-                    process: proc_res,
-                    result: None,
-                    results: HashMap::new(),
-                });
-            }
-            if !execution.result_files.is_empty() {
-                let mut results = HashMap::with_capacity(execution.result_files.len());
-                for file_name in &execution.result_files {
-                    let copied = run_runtime_cmd(
-                        command,
-                        working_directory,
-                        ctrl,
-                        Some(trace_ctx),
-                        &[
-                            "cp".to_string(),
-                            format!("{name}:{CONTAINER_OUT_DIR}/{file_name}"),
-                            "-".to_string(),
-                        ],
-                        CONTROL_TIMEOUT_MS,
-                        max_bytes.saturating_add(RESULT_ARCHIVE_OVERHEAD_BYTES),
-                        None,
-                        None,
-                    )
-                    .await?;
-                    if copied.process.outcome == ProcessOutcome::Pass
-                        && !copied.process.stdout.truncated
-                        && let Some(bytes) = read_container_named_file_archive(
-                            &copied.stdout_bytes,
-                            file_name,
-                            max_bytes,
-                        )
-                    {
-                        results.insert(file_name.clone(), bytes);
-                    }
-                }
-                let legacy_result = results.get("result.json").cloned();
-                return Ok(ContainerExecutionResult {
-                    process: proc_res,
-                    result: legacy_result,
-                    results,
-                });
-            }
-            let copied = run_runtime_cmd(
+            collect_container_outputs(
                 command,
                 working_directory,
                 ctrl,
-                Some(trace_ctx),
-                &[
-                    "cp".to_string(),
-                    format!("{name}:{CONTAINER_RESULT_FILE}"),
-                    "-".to_string(),
-                ],
-                CONTROL_TIMEOUT_MS,
-                max_bytes.saturating_add(RESULT_ARCHIVE_OVERHEAD_BYTES),
-                None,
-                None,
+                trace_ctx,
+                name,
+                execution,
+                proc_res,
             )
-            .await?;
-            let result = if copied.process.outcome == ProcessOutcome::Pass
-                && !copied.process.stdout.truncated
-            {
-                read_container_result_archive(&copied.stdout_bytes, max_bytes)
-            } else {
-                None
-            };
-            Ok(ContainerExecutionResult {
-                process: proc_res,
-                result,
-                results: HashMap::new(),
-            })
+            .await
         }
         other => {
             if let Some((status, _, _, _)) = other

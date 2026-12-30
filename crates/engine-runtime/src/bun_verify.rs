@@ -533,9 +533,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn hmac_sha256_hex(key: &[u8; 32], message: &[u8]) -> String {
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for (i, &k) in key.iter().enumerate() {
-        ipad[i] ^= k;
-        opad[i] ^= k;
+    for ((ip, op), &k) in ipad.iter_mut().zip(opad.iter_mut()).zip(key.iter()) {
+        *ip ^= k;
+        *op ^= k;
     }
     let mut inner = Sha256::new();
     inner.update(ipad);
@@ -573,7 +573,7 @@ fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
             let p_low = p_str.to_ascii_lowercase();
             let w_low = format!("{}/", w_str.to_ascii_lowercase());
             if p_low.starts_with(&w_low) {
-                p_str[w_low.len()..].to_string()
+                p_str.get(w_low.len()..)?.to_string()
             } else {
                 return None;
             }
@@ -598,14 +598,12 @@ fn parse_junit_summary(xml: &str) -> Result<JunitSummary, String> {
     {
         return Err("JUNIT_XML_MALFORMED".to_string());
     }
-    let tag_start = xml
-        .find("<testsuites")
+    let (_, after_open) = xml
+        .split_once("<testsuites")
         .ok_or_else(|| "JUNIT_TESTSUITES_MISSING".to_string())?;
-    let rest = &xml[tag_start..];
-    let tag_end = rest
-        .find('>')
+    let (attrs_raw, _) = after_open
+        .split_once('>')
         .ok_or_else(|| "JUNIT_TESTSUITES_UNTERMINATED".to_string())?;
-    let attrs_raw = &rest["<testsuites".len()..tag_end];
 
     let attr_re = regex::Regex::new(r#"([A-Za-z][A-Za-z0-9-]*)="([^"]*)""#)
         .map_err(|e| format!("REGEX_ERROR:{e}"))?;
@@ -712,13 +710,14 @@ fn normalize_container_path_key(raw_file: &str, container_root: &str) -> Option<
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if root_segs.is_empty() || stack.len() <= root_segs.len() {
+    if root_segs.is_empty() {
         return None;
     }
-    if stack[..root_segs.len()] != root_segs[..] {
+    let tail = stack.strip_prefix(root_segs.as_slice())?;
+    if tail.is_empty() {
         return None;
     }
-    Some(stack[root_segs.len()..].join("/"))
+    Some(tail.join("/"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -746,6 +745,387 @@ pub async fn execute_bun_test_observation(
         None,
     )
     .await
+}
+
+fn bun_outcome_from_process(
+    outcome: &str,
+    proc_res: &ProcessResult,
+    tests_discovered: u64,
+    diagnostic: Option<String>,
+) -> BunVerifyOutcome {
+    BunVerifyOutcome {
+        outcome: outcome.to_string(),
+        tests_discovered,
+        candidate_tests_discovered: 0,
+        attributed: false,
+        duration_ms: proc_res.duration_ms,
+        exit_code: proc_res.exit_code,
+        stdout_digest: proc_res.stdout.digest.clone(),
+        stderr_digest: proc_res.stderr.digest.clone(),
+        diagnostic,
+    }
+}
+
+struct BunRunOutput {
+    proc_res: ProcessResult,
+    container_junit_bytes: Option<Vec<u8>>,
+    container_events_bytes: Option<Vec<u8>>,
+    local_junit_path: Option<std::path::PathBuf>,
+    local_events_path: Option<std::path::PathBuf>,
+}
+
+fn push_bun_test_file_args(args: &mut Vec<String>, test_files: &[String]) {
+    for file in test_files {
+        let normalized = file.replace('\\', "/");
+        if normalized.starts_with("./") {
+            args.push(normalized);
+        } else {
+            args.push(format!("./{normalized}"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bun_test_process(
+    adapter_exec: &str,
+    test_files: &[String],
+    hmac_key_hex: String,
+    workspace: &Path,
+    canonical_workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<BunRunOutput, String> {
+    if let Some(backend) = container_backend {
+        const BUN_JUNIT_NAME: &str = "bun-junit.xml";
+        const BUN_EVENTS_NAME: &str = "bun-events.jsonl";
+        let mut env = IndexMap::new();
+        let declared_env_names: HashSet<&str> = backend
+            .isolation
+            .environment
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        for (k, v) in [("HOME", "/tmp"), ("TMPDIR", "/tmp"), ("BUN_TMPDIR", "/tmp")] {
+            if !declared_env_names.contains(k) {
+                env.insert(k.to_string(), v.to_string());
+            }
+        }
+        env.insert(
+            "ASSERTLEDGER_BUN_ROOT".to_string(),
+            CONTAINER_WORKSPACE.to_string(),
+        );
+        env.insert(
+            "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
+            format!("{CONTAINER_OUT_DIR}/{BUN_EVENTS_NAME}"),
+        );
+        env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
+
+        let mut args = vec![
+            "test".to_string(),
+            "--max-concurrency=1".to_string(),
+            "--retry=0".to_string(),
+            "--preload".to_string(),
+            format!("{CONTAINER_ASSET_DIRECTORY}/bun-preload.mjs"),
+            "--reporter=junit".to_string(),
+            format!("--reporter-outfile={CONTAINER_OUT_DIR}/{BUN_JUNIT_NAME}"),
+        ];
+        push_bun_test_file_args(&mut args, test_files);
+
+        let exec = ContainerExecution {
+            workspace: workspace.to_string_lossy().into_owned(),
+            reporter_source: None,
+            assets: vec![
+                ContainerAsset {
+                    name: "bun-preload.mjs".to_string(),
+                    content: BUN_VERIFY_PRELOAD_MJS.to_string(),
+                },
+                ContainerAsset {
+                    name: "bun-assertions.mjs".to_string(),
+                    content: assertledger_engine::assets::BUN_ASSERTIONS_MJS.to_string(),
+                },
+            ],
+            executable: adapter_exec.to_string(),
+            args,
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+            result_files: vec![BUN_JUNIT_NAME.to_string(), BUN_EVENTS_NAME.to_string()],
+        };
+        let mut exec_res =
+            run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+        let container_junit_bytes = exec_res.results.remove(BUN_JUNIT_NAME);
+        let container_events_bytes = exec_res.results.remove(BUN_EVENTS_NAME);
+        return Ok(BunRunOutput {
+            proc_res: exec_res.process,
+            container_junit_bytes,
+            container_events_bytes,
+            local_junit_path: None,
+            local_events_path: None,
+        });
+    }
+
+    let preload_path = run_dir.join("bun-preload.mjs");
+    let assertions_path = run_dir.join("bun-assertions.mjs");
+    let events_path = run_dir.join("bun-events.jsonl");
+    let junit_path = run_dir.join("bun-junit.xml");
+    std::fs::write(
+        &assertions_path,
+        assertledger_engine::assets::BUN_ASSERTIONS_MJS,
+    )
+    .map_err(|e| format!("BUN_ASSERTIONS_WRITE_FAILED: {e}"))?;
+    std::fs::write(&preload_path, BUN_VERIFY_PRELOAD_MJS)
+        .map_err(|e| format!("BUN_PRELOAD_WRITE_FAILED: {e}"))?;
+    let _ = std::fs::remove_file(&events_path);
+    let _ = std::fs::remove_file(&junit_path);
+
+    let mut env = env_map.clone();
+    env.insert(
+        "ASSERTLEDGER_BUN_ROOT".to_string(),
+        canonical_workspace.to_string_lossy().into_owned(),
+    );
+    env.insert(
+        "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
+        events_path.to_string_lossy().into_owned(),
+    );
+    env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
+
+    let mut args = vec![
+        "test".to_string(),
+        "--max-concurrency=1".to_string(),
+        "--retry=0".to_string(),
+        "--preload".to_string(),
+        preload_path.to_string_lossy().into_owned(),
+        "--reporter=junit".to_string(),
+        format!("--reporter-outfile={}", junit_path.display()),
+    ];
+    push_bun_test_file_args(&mut args, test_files);
+
+    let proc_res: ProcessResult = run_process(ProcessInput {
+        executable: adapter_exec.to_string(),
+        args,
+        cwd: canonical_workspace.to_string_lossy().into_owned(),
+        environment: env,
+        timeout_ms,
+        maximum_output_bytes: max_output_bytes,
+    })
+    .await?;
+    Ok(BunRunOutput {
+        proc_res,
+        container_junit_bytes: None,
+        container_events_bytes: None,
+        local_junit_path: Some(junit_path),
+        local_events_path: Some(events_path),
+    })
+}
+
+struct ParsedBunEvents {
+    ready_count: u64,
+    hook_error: bool,
+    found_files: HashMap<String, String>,
+    ended_results: HashMap<String, (bool, bool)>,
+}
+
+fn parse_and_verify_bun_events(
+    events_text: &str,
+    hmac_key: &[u8; 32],
+    is_container: bool,
+    canonical_workspace: &Path,
+) -> Result<ParsedBunEvents, &'static str> {
+    let mut ready_count = 0u64;
+    let mut hook_error = false;
+    let mut found_files: HashMap<String, String> = HashMap::new();
+    let mut ended_results: HashMap<String, (bool, bool)> = HashMap::new();
+
+    for line in events_text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let envelope: Value = serde_json::from_str(line)
+            .map_err(|_| "bun-test preload events contained invalid JSON")?;
+        let payload_str = envelope
+            .get("payload")
+            .and_then(Value::as_str)
+            .ok_or("bun-test preload event envelope missing payload field")?;
+        let mac_str = envelope
+            .get("mac")
+            .and_then(Value::as_str)
+            .ok_or("bun-test preload event envelope missing mac field")?;
+        let expected_mac = hmac_sha256_hex(hmac_key, payload_str.as_bytes());
+        if !constant_time_eq_bytes(mac_str.as_bytes(), expected_mac.as_bytes()) {
+            return Err("bun-test preload event HMAC verification failed");
+        }
+        let event_val: Value = serde_json::from_str(payload_str)
+            .map_err(|_| "bun-test preload event payload contained invalid JSON")?;
+
+        match event_val.get("kind").and_then(Value::as_str) {
+            Some("ready") => {
+                ready_count += 1;
+            }
+            Some("hook-error") => {
+                hook_error = true;
+            }
+            Some("found") => {
+                let id = event_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("bun-test found event missing id")?;
+                let raw_file = event_val.get("file").and_then(Value::as_str).unwrap_or("");
+                let rel_key = if raw_file.is_empty() {
+                    String::new()
+                } else if is_container {
+                    normalize_container_path_key(raw_file, CONTAINER_WORKSPACE).unwrap_or_default()
+                } else {
+                    normalize_path_key(Path::new(raw_file), canonical_workspace).unwrap_or_default()
+                };
+                if found_files.insert(id.to_string(), rel_key).is_some() {
+                    return Err("bun-test duplicate test id");
+                }
+            }
+            Some("end") => {
+                let id = event_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or("bun-test end event missing id")?;
+                let passed = match event_val.get("status").and_then(Value::as_str) {
+                    Some("pass") => true,
+                    Some("fail") => false,
+                    _ => return Err("bun-test end event invalid status"),
+                };
+                let owned = event_val
+                    .get("owned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if ended_results
+                    .insert(id.to_string(), (passed, owned))
+                    .is_some()
+                {
+                    return Err("bun-test duplicate end event");
+                }
+            }
+            _ => return Err("bun-test unknown event kind"),
+        }
+    }
+
+    Ok(ParsedBunEvents {
+        ready_count,
+        hook_error,
+        found_files,
+        ended_results,
+    })
+}
+
+fn load_bun_junit_summary(
+    run_out: &BunRunOutput,
+    is_container: bool,
+    has_candidate: bool,
+) -> Result<JunitSummary, Box<BunVerifyOutcome>> {
+    let junit_read_res: Result<Vec<u8>, String> = if is_container {
+        run_out
+            .container_junit_bytes
+            .clone()
+            .ok_or_else(|| "missing container JUnit archive".to_string())
+    } else {
+        std::fs::read(run_out.local_junit_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let junit_bytes = match junit_read_res {
+        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
+        Ok(b) => {
+            return Err(Box::new(bun_outcome_from_process(
+                "INFRA_ERROR",
+                &run_out.proc_res,
+                0,
+                Some(format!(
+                    "bun-test junit report exceeded maximum size ({} bytes)",
+                    b.len()
+                )),
+            )));
+        }
+        Err(err) => {
+            if has_candidate
+                && run_out.proc_res.exit_code != Some(0)
+                && detect_bun_syntax_or_compile_error(&run_out.proc_res.stderr.text)
+            {
+                return Err(Box::new(bun_outcome_from_process(
+                    "COMPILE_FAILURE",
+                    &run_out.proc_res,
+                    0,
+                    None,
+                )));
+            }
+            let stderr_hint = summarize_stderr(&run_out.proc_res.stderr.text);
+            let diag = if stderr_hint.is_empty() {
+                format!("bun-test did not produce JUnit report ({err})")
+            } else {
+                format!("bun-test did not produce JUnit report ({err}); stderr: {stderr_hint}")
+            };
+            return Err(Box::new(bun_outcome_from_process(
+                "INFRA_ERROR",
+                &run_out.proc_res,
+                0,
+                Some(diag),
+            )));
+        }
+    };
+    let junit_text = String::from_utf8_lossy(&junit_bytes);
+    parse_junit_summary(&junit_text).map_err(|code| {
+        Box::new(bun_outcome_from_process(
+            "INFRA_ERROR",
+            &run_out.proc_res,
+            0,
+            Some(format!("bun-test JUnit report invalid ({code})")),
+        ))
+    })
+}
+
+fn load_bun_events_bytes(
+    run_out: &BunRunOutput,
+    is_container: bool,
+) -> Result<Vec<u8>, Box<BunVerifyOutcome>> {
+    let events_read_res: Result<Vec<u8>, String> = if is_container {
+        run_out
+            .container_events_bytes
+            .clone()
+            .ok_or_else(|| "missing container preload events archive".to_string())
+    } else {
+        std::fs::read(
+            run_out
+                .local_events_path
+                .as_deref()
+                .unwrap_or(Path::new("")),
+        )
+        .map_err(|e| e.to_string())
+    };
+    match events_read_res {
+        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => Ok(b),
+        Ok(b) => Err(Box::new(bun_outcome_from_process(
+            "INFRA_ERROR",
+            &run_out.proc_res,
+            0,
+            Some(format!(
+                "bun-test events log exceeded maximum size ({} bytes)",
+                b.len()
+            )),
+        ))),
+        Err(err) => {
+            let stderr_hint = summarize_stderr(&run_out.proc_res.stderr.text);
+            let diag = if stderr_hint.is_empty() {
+                format!("bun-test preload events missing ({err})")
+            } else {
+                format!("bun-test preload events missing ({err}); stderr: {stderr_hint}")
+            };
+            Err(Box::new(bun_outcome_from_process(
+                "INFRA_ERROR",
+                &run_out.proc_res,
+                0,
+                Some(diag),
+            )))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -783,156 +1163,28 @@ pub async fn execute_bun_test_observation_with_backend(
 
     let hmac_key = generate_hmac_key();
     let hmac_key_hex = hex_encode(&hmac_key);
-
     let canonical_workspace = assertledger_engine::common::node_realpath(workspace)
         .unwrap_or_else(|_| workspace.to_path_buf());
-
     let is_container = container_backend.is_some();
-    let (
-        proc_res,
-        container_junit_bytes,
-        container_events_bytes,
-        local_junit_path,
-        local_events_path,
-    ) = if let Some(backend) = container_backend {
-        const BUN_JUNIT_NAME: &str = "bun-junit.xml";
-        const BUN_EVENTS_NAME: &str = "bun-events.jsonl";
-        let mut env = IndexMap::new();
-        let declared_env_names: HashSet<&str> = backend
-            .isolation
-            .environment
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        for (k, v) in [("HOME", "/tmp"), ("TMPDIR", "/tmp"), ("BUN_TMPDIR", "/tmp")] {
-            if !declared_env_names.contains(k) {
-                env.insert(k.to_string(), v.to_string());
-            }
-        }
-        env.insert(
-            "ASSERTLEDGER_BUN_ROOT".to_string(),
-            CONTAINER_WORKSPACE.to_string(),
-        );
-        env.insert(
-            "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
-            format!("{CONTAINER_OUT_DIR}/{BUN_EVENTS_NAME}"),
-        );
-        env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
 
-        let mut args = vec![
-            "test".to_string(),
-            "--max-concurrency=1".to_string(),
-            "--retry=0".to_string(),
-            "--preload".to_string(),
-            format!("{CONTAINER_ASSET_DIRECTORY}/bun-preload.mjs"),
-            "--reporter=junit".to_string(),
-            format!("--reporter-outfile={CONTAINER_OUT_DIR}/{BUN_JUNIT_NAME}"),
-        ];
-        for file in &test_files {
-            let normalized = file.replace('\\', "/");
-            if normalized.starts_with("./") {
-                args.push(normalized);
-            } else {
-                args.push(format!("./{normalized}"));
-            }
-        }
-
-        let exec = ContainerExecution {
-            workspace: workspace.to_string_lossy().into_owned(),
-            reporter_source: None,
-            assets: vec![
-                ContainerAsset {
-                    name: "bun-preload.mjs".to_string(),
-                    content: BUN_VERIFY_PRELOAD_MJS.to_string(),
-                },
-                ContainerAsset {
-                    name: "bun-assertions.mjs".to_string(),
-                    content: assertledger_engine::assets::BUN_ASSERTIONS_MJS.to_string(),
-                },
-            ],
-            executable: adapter_exec.to_string(),
-            args,
-            environment: env,
-            timeout_ms,
-            maximum_output_bytes: max_output_bytes,
-            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
-            result_files: vec![BUN_JUNIT_NAME.to_string(), BUN_EVENTS_NAME.to_string()],
-        };
-        let mut exec_res =
-            run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
-        let junit_opt = exec_res.results.remove(BUN_JUNIT_NAME);
-        let events_opt = exec_res.results.remove(BUN_EVENTS_NAME);
-        (exec_res.process, junit_opt, events_opt, None, None)
-    } else {
-        let preload_path = run_dir.join("bun-preload.mjs");
-        let assertions_path = run_dir.join("bun-assertions.mjs");
-        let events_path = run_dir.join("bun-events.jsonl");
-        let junit_path = run_dir.join("bun-junit.xml");
-        std::fs::write(
-            &assertions_path,
-            assertledger_engine::assets::BUN_ASSERTIONS_MJS,
-        )
-        .map_err(|e| format!("BUN_ASSERTIONS_WRITE_FAILED: {e}"))?;
-        std::fs::write(&preload_path, BUN_VERIFY_PRELOAD_MJS)
-            .map_err(|e| format!("BUN_PRELOAD_WRITE_FAILED: {e}"))?;
-        let _ = std::fs::remove_file(&events_path);
-        let _ = std::fs::remove_file(&junit_path);
-
-        let mut env = env_map.clone();
-        env.insert(
-            "ASSERTLEDGER_BUN_ROOT".to_string(),
-            canonical_workspace.to_string_lossy().into_owned(),
-        );
-        env.insert(
-            "ASSERTLEDGER_BUN_EVENTS_FILE".to_string(),
-            events_path.to_string_lossy().into_owned(),
-        );
-        env.insert("ASSERTLEDGER_BUN_HMAC_KEY".to_string(), hmac_key_hex);
-
-        let mut args = vec![
-            "test".to_string(),
-            "--max-concurrency=1".to_string(),
-            "--retry=0".to_string(),
-            "--preload".to_string(),
-            preload_path.to_string_lossy().into_owned(),
-            "--reporter=junit".to_string(),
-            format!("--reporter-outfile={}", junit_path.display()),
-        ];
-        for file in &test_files {
-            let normalized = file.replace('\\', "/");
-            if normalized.starts_with("./") {
-                args.push(normalized);
-            } else {
-                args.push(format!("./{normalized}"));
-            }
-        }
-
-        let proc_res: ProcessResult = run_process(ProcessInput {
-            executable: adapter_exec.to_string(),
-            args,
-            cwd: canonical_workspace.to_string_lossy().into_owned(),
-            environment: env,
-            timeout_ms,
-            maximum_output_bytes: max_output_bytes,
-        })
-        .await?;
-        (proc_res, None, None, Some(junit_path), Some(events_path))
-    };
+    let run_out = run_bun_test_process(
+        adapter_exec,
+        &test_files,
+        hmac_key_hex,
+        workspace,
+        &canonical_workspace,
+        run_dir,
+        env_map,
+        timeout_ms,
+        max_output_bytes,
+        container_backend,
+    )
+    .await?;
+    let proc_res = &run_out.proc_res;
 
     if proc_res.outcome == ProcessOutcome::Timeout {
-        return Ok(BunVerifyOutcome {
-            outcome: "TIMEOUT".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: None,
-        });
+        return Ok(bun_outcome_from_process("TIMEOUT", proc_res, 0, None));
     }
-
     if proc_res.outcome == ProcessOutcome::InfraError {
         let reason = proc_res
             .error
@@ -941,296 +1193,67 @@ pub async fn execute_bun_test_observation_with_backend(
         let diag = format!(
             "bun-test failed to launch '{adapter_exec}': {reason} (verify executable path and include PATH/SystemRoot in environmentAllowlist on Windows)"
         );
-        return Ok(BunVerifyOutcome {
-            outcome: "INFRA_ERROR".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: Some(diag),
-        });
+        return Ok(bun_outcome_from_process(
+            "INFRA_ERROR",
+            proc_res,
+            0,
+            Some(diag),
+        ));
     }
 
-    // Read JUnit XML report
-    let junit_read_res: Result<Vec<u8>, String> = if is_container {
-        container_junit_bytes.ok_or_else(|| "missing container JUnit archive".to_string())
-    } else {
-        std::fs::read(local_junit_path.as_deref().unwrap_or(Path::new("")))
-            .map_err(|e| e.to_string())
-    };
-    let junit_bytes = match junit_read_res {
-        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
-        Ok(b) => {
-            return Ok(BunVerifyOutcome {
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: proc_res.exit_code,
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-                diagnostic: Some(format!(
-                    "bun-test junit report exceeded maximum size ({} bytes)",
-                    b.len()
-                )),
-            });
-        }
-        Err(err) => {
-            // If a candidate file has a syntax/compile error, Bun exits non-zero before writing JUnit.
-            if has_candidate
-                && proc_res.exit_code != Some(0)
-                && detect_bun_syntax_or_compile_error(&proc_res.stderr.text)
-            {
-                return Ok(BunVerifyOutcome {
-                    outcome: "COMPILE_FAILURE".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: proc_res.duration_ms,
-                    exit_code: proc_res.exit_code,
-                    stdout_digest: proc_res.stdout.digest,
-                    stderr_digest: proc_res.stderr.digest,
-                    diagnostic: None,
-                });
-            }
-            let stderr_hint = summarize_stderr(&proc_res.stderr.text);
-            let diag = if stderr_hint.is_empty() {
-                format!("bun-test did not produce JUnit report ({err})")
-            } else {
-                format!("bun-test did not produce JUnit report ({err}); stderr: {stderr_hint}")
-            };
-            return Ok(BunVerifyOutcome {
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: proc_res.exit_code,
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-                diagnostic: Some(diag),
-            });
-        }
-    };
-
-    let junit_text = String::from_utf8_lossy(&junit_bytes);
-    let junit = match parse_junit_summary(&junit_text) {
+    let junit = match load_bun_junit_summary(&run_out, is_container, has_candidate) {
         Ok(j) => j,
-        Err(code) => {
-            return Ok(BunVerifyOutcome {
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: proc_res.exit_code,
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-                diagnostic: Some(format!("bun-test JUnit report invalid ({code})")),
-            });
-        }
+        Err(early) => return Ok(*early),
     };
-
     if junit.timeouts > 0 {
-        return Ok(BunVerifyOutcome {
-            outcome: "TIMEOUT".to_string(),
-            tests_discovered: junit.tests,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: None,
-        });
+        return Ok(bun_outcome_from_process(
+            "TIMEOUT",
+            proc_res,
+            junit.tests,
+            None,
+        ));
     }
 
-    // Read & verify HMAC-signed preload events
-    let events_read_res: Result<Vec<u8>, String> = if is_container {
-        container_events_bytes.ok_or_else(|| "missing container preload events archive".to_string())
-    } else {
-        std::fs::read(local_events_path.as_deref().unwrap_or(Path::new("")))
-            .map_err(|e| e.to_string())
+    let events_bytes = match load_bun_events_bytes(&run_out, is_container) {
+        Ok(b) => b,
+        Err(early) => return Ok(*early),
     };
-    let events_bytes = match events_read_res {
-        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
-        Ok(b) => {
-            return Ok(BunVerifyOutcome {
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: proc_res.exit_code,
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-                diagnostic: Some(format!(
-                    "bun-test events log exceeded maximum size ({} bytes)",
-                    b.len()
-                )),
-            });
-        }
-        Err(err) => {
-            let stderr_hint = summarize_stderr(&proc_res.stderr.text);
-            let diag = if stderr_hint.is_empty() {
-                format!("bun-test preload events missing ({err})")
-            } else {
-                format!("bun-test preload events missing ({err}); stderr: {stderr_hint}")
-            };
-            return Ok(BunVerifyOutcome {
-                outcome: "INFRA_ERROR".to_string(),
-                tests_discovered: 0,
-                candidate_tests_discovered: 0,
-                attributed: false,
-                duration_ms: proc_res.duration_ms,
-                exit_code: proc_res.exit_code,
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-                diagnostic: Some(diag),
-            });
-        }
-    };
-
     let events_text = String::from_utf8_lossy(&events_bytes);
-    let mut ready_count = 0u64;
-    let mut hook_error = false;
-    let mut found_files: HashMap<String, String> = HashMap::new();
-    let mut ended_results: HashMap<String, (bool, bool)> = HashMap::new(); // id -> (passed, owned)
+    let events = match parse_and_verify_bun_events(
+        &events_text,
+        &hmac_key,
+        is_container,
+        &canonical_workspace,
+    ) {
+        Ok(e) => e,
+        Err(msg) => return Ok(infra_with_diag(proc_res, msg)),
+    };
 
-    for line in events_text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let envelope: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok(infra_with_diag(
-                    &proc_res,
-                    "bun-test preload events contained invalid JSON",
-                ));
-            }
-        };
-        let Some(payload_str) = envelope.get("payload").and_then(Value::as_str) else {
-            return Ok(infra_with_diag(
-                &proc_res,
-                "bun-test preload event envelope missing payload field",
-            ));
-        };
-        let Some(mac_str) = envelope.get("mac").and_then(Value::as_str) else {
-            return Ok(infra_with_diag(
-                &proc_res,
-                "bun-test preload event envelope missing mac field",
-            ));
-        };
-        let expected_mac = hmac_sha256_hex(&hmac_key, payload_str.as_bytes());
-        if !constant_time_eq_bytes(mac_str.as_bytes(), expected_mac.as_bytes()) {
-            return Ok(infra_with_diag(
-                &proc_res,
-                "bun-test preload event HMAC verification failed",
-            ));
-        }
-        let event_val: Value = match serde_json::from_str(payload_str) {
-            Ok(v) => v,
-            Err(_) => {
-                return Ok(infra_with_diag(
-                    &proc_res,
-                    "bun-test preload event payload contained invalid JSON",
-                ));
-            }
-        };
-
-        match event_val.get("kind").and_then(Value::as_str) {
-            Some("ready") => {
-                ready_count += 1;
-            }
-            Some("hook-error") => {
-                hook_error = true;
-            }
-            Some("found") => {
-                let Some(id) = event_val.get("id").and_then(Value::as_str) else {
-                    return Ok(infra_with_diag(
-                        &proc_res,
-                        "bun-test found event missing id",
-                    ));
-                };
-                let raw_file = event_val.get("file").and_then(Value::as_str).unwrap_or("");
-                let rel_key = if raw_file.is_empty() {
-                    String::new()
-                } else if is_container {
-                    normalize_container_path_key(raw_file, CONTAINER_WORKSPACE).unwrap_or_default()
-                } else {
-                    normalize_path_key(Path::new(raw_file), &canonical_workspace)
-                        .unwrap_or_default()
-                };
-                if found_files.insert(id.to_string(), rel_key).is_some() {
-                    return Ok(infra_with_diag(&proc_res, "bun-test duplicate test id"));
-                }
-            }
-            Some("end") => {
-                let Some(id) = event_val.get("id").and_then(Value::as_str) else {
-                    return Ok(infra_with_diag(&proc_res, "bun-test end event missing id"));
-                };
-                let status = event_val.get("status").and_then(Value::as_str);
-                let passed = match status {
-                    Some("pass") => true,
-                    Some("fail") => false,
-                    _ => {
-                        return Ok(infra_with_diag(
-                            &proc_res,
-                            "bun-test end event invalid status",
-                        ));
-                    }
-                };
-                let owned = event_val
-                    .get("owned")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if ended_results
-                    .insert(id.to_string(), (passed, owned))
-                    .is_some()
-                {
-                    return Ok(infra_with_diag(&proc_res, "bun-test duplicate end event"));
-                }
-            }
-            _ => {
-                return Ok(infra_with_diag(&proc_res, "bun-test unknown event kind"));
-            }
-        }
-    }
-
-    if ready_count == 0 {
+    if events.ready_count == 0 {
         return Ok(infra_with_diag(
-            &proc_res,
+            proc_res,
             "bun-test preload did not emit ready event",
         ));
     }
-    if hook_error {
-        return Ok(BunVerifyOutcome {
-            outcome: "PROCESS_CRASH".to_string(),
-            tests_discovered: junit.tests,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: proc_res.duration_ms,
-            exit_code: proc_res.exit_code,
-            stdout_digest: proc_res.stdout.digest,
-            stderr_digest: proc_res.stderr.digest,
-            diagnostic: None,
-        });
+    if events.hook_error {
+        return Ok(bun_outcome_from_process(
+            "PROCESS_CRASH",
+            proc_res,
+            junit.tests,
+            None,
+        ));
     }
 
     let expected_executed = junit.tests.saturating_sub(junit.skipped);
-    if found_files.len() != ended_results.len() || (ended_results.len() as u64) != expected_executed
+    if events.found_files.len() != events.ended_results.len()
+        || (events.ended_results.len() as u64) != expected_executed
     {
         return Ok(infra_with_diag(
-            &proc_res,
+            proc_res,
             &format!(
                 "bun-test event count mismatch (found={}, ended={}, junit_executed={expected_executed}, junit_skipped={})",
-                found_files.len(),
-                ended_results.len(),
+                events.found_files.len(),
+                events.ended_results.len(),
                 junit.skipped
             ),
         ));
@@ -1256,8 +1279,8 @@ pub async fn execute_bun_test_observation_with_backend(
     let mut total_failures = 0u64;
     let mut observed_files: HashSet<String> = HashSet::new();
 
-    for (id, (passed, owned)) in &ended_results {
-        let file_key = found_files.get(id).map(String::as_str).unwrap_or("");
+    for (id, (passed, owned)) in &events.ended_results {
+        let file_key = events.found_files.get(id).map(String::as_str).unwrap_or("");
         if !file_key.is_empty() {
             observed_files.insert(file_key.to_string());
         }
@@ -1280,7 +1303,7 @@ pub async fn execute_bun_test_observation_with_backend(
 
     if total_failures != junit.failures {
         return Ok(infra_with_diag(
-            &proc_res,
+            proc_res,
             &format!(
                 "bun-test failure count mismatch (events={total_failures}, junit={})",
                 junit.failures
@@ -1356,17 +1379,7 @@ fn infra_with_diag(proc_res: &ProcessResult, message: &str) -> BunVerifyOutcome 
     } else {
         format!("{message}; stderr: {stderr_hint}")
     };
-    BunVerifyOutcome {
-        outcome: "INFRA_ERROR".to_string(),
-        tests_discovered: 0,
-        candidate_tests_discovered: 0,
-        attributed: false,
-        duration_ms: proc_res.duration_ms,
-        exit_code: proc_res.exit_code,
-        stdout_digest: proc_res.stdout.digest.clone(),
-        stderr_digest: proc_res.stderr.digest.clone(),
-        diagnostic: Some(diag),
-    }
+    bun_outcome_from_process("INFRA_ERROR", proc_res, 0, Some(diag))
 }
 
 #[cfg(test)]
@@ -1380,6 +1393,47 @@ mod tests {
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    fn bun_campaign_request(
+        base: &std::path::Path,
+        executable: &str,
+        allowlist: Vec<String>,
+        timeout_ms: u64,
+        worlds: serde_json::Value,
+        candidates: serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "schemaVersion": "3.0.0",
+            "repository": {
+                "root": base.to_string_lossy(),
+                "exclude": [".git", "node_modules"]
+            },
+            "adapter": {
+                "kind": "bun-test",
+                "executable": executable,
+                "baseTestFiles": ["tests/base.test.ts"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": allowlist
+            },
+            "budgets": {
+                "timeoutMsPerExecution": timeout_ms,
+                "maximumOutputBytes": 65536
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 1,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "candidateRoots": ["tests"],
+            "worlds": worlds,
+            "candidates": candidates
+        })
     }
 
     #[tokio::test]
@@ -1425,35 +1479,12 @@ mod tests {
         .map(String::from)
         .collect();
 
-        let request = json!({
-            "schemaVersion": "3.0.0",
-            "repository": {
-                "root": base.to_string_lossy(),
-                "exclude": [".git", "node_modules"]
-            },
-            "adapter": {
-                "kind": "bun-test",
-                "executable": "bun",
-                "baseTestFiles": ["tests/base.test.ts"]
-            },
-            "isolation": {
-                "kind": "trusted-local",
-                "acknowledgedUnsafeExecution": true,
-                "environmentAllowlist": allowlist
-            },
-            "budgets": {
-                "timeoutMsPerExecution": 15000,
-                "maximumOutputBytes": 65536
-            },
-            "policy": {
-                "policyVersion": "1.0.0",
-                "requiredAttempts": 1,
-                "minimumTargetWeightPermille": 1000,
-                "maximumSelectedCandidates": 1,
-                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
-            },
-            "candidateRoots": ["tests"],
-            "worlds": [
+        let request = bun_campaign_request(
+            &base,
+            "bun",
+            allowlist.clone(),
+            15000,
+            json!([
                 {
                     "id": "baseline",
                     "kind": "REFERENCE",
@@ -1488,8 +1519,8 @@ mod tests {
                         }
                     ]
                 }
-            ],
-            "candidates": [
+            ]),
+            json!([
                 {
                     "id": "cand-regression",
                     "files": [
@@ -1499,8 +1530,8 @@ mod tests {
                         }
                     ]
                 }
-            ]
-        });
+            ]),
+        );
 
         let (manifest, diagnostics) =
             verify_campaign_with_diagnostics(request, &VerifyCampaignOptions::default())
@@ -1520,31 +1551,17 @@ mod tests {
         let replay = replay_evidence_manifest(&manifest);
         assert!(replay.valid, "replay={replay:?}");
 
-        // Now verify crashing candidate is rejected (NEVER attributed as ASSERTION_FAILURE)
-        let crash_req = json!({
-            "schemaVersion": "3.0.0",
-            "repository": { "root": base.to_string_lossy(), "exclude": [".git", "node_modules"] },
-            "adapter": { "kind": "bun-test", "executable": "bun", "baseTestFiles": ["tests/base.test.ts"] },
-            "isolation": {
-                "kind": "trusted-local",
-                "acknowledgedUnsafeExecution": true,
-                "environmentAllowlist": ["PATH", "Path", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"]
-            },
-            "budgets": { "timeoutMsPerExecution": 15000, "maximumOutputBytes": 65536 },
-            "policy": {
-                "policyVersion": "1.0.0",
-                "requiredAttempts": 1,
-                "minimumTargetWeightPermille": 1000,
-                "maximumSelectedCandidates": 1,
-                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
-            },
-            "candidateRoots": ["tests"],
-            "worlds": [
+        let crash_req = bun_campaign_request(
+            &base,
+            "bun",
+            allowlist,
+            15000,
+            json!([
                 { "id": "baseline", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "repository", "files": [] },
                 { "id": "bug", "kind": "TARGET", "required": true, "weight": 1000, "provenance": "regression", "files": [{ "path": "src/math.ts", "content": "export function add(a: number, b: number): number { return a - b; }\n" }] },
                 { "id": "neutral", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "refactor", "files": [] }
-            ],
-            "candidates": [
+            ]),
+            json!([
                 {
                     "id": "cand-crash",
                     "files": [
@@ -1554,8 +1571,8 @@ mod tests {
                         }
                     ]
                 }
-            ]
-        });
+            ]),
+        );
         let (crash_manifest, _) =
             verify_campaign_with_diagnostics(crash_req, &VerifyCampaignOptions::default())
                 .await
@@ -1582,34 +1599,17 @@ mod tests {
         )
         .expect("write test");
 
-        let req = json!({
-            "schemaVersion": "3.0.0",
-            "repository": { "root": base.to_string_lossy(), "exclude": [".git"] },
-            "adapter": {
-                "kind": "bun-test",
-                "executable": "definitely-nonexistent-bun-binary-xyz",
-                "baseTestFiles": ["tests/base.test.ts"]
-            },
-            "isolation": {
-                "kind": "trusted-local",
-                "acknowledgedUnsafeExecution": true,
-                "environmentAllowlist": ["PATH"]
-            },
-            "budgets": { "timeoutMsPerExecution": 5000, "maximumOutputBytes": 65536 },
-            "policy": {
-                "policyVersion": "1.0.0",
-                "requiredAttempts": 1,
-                "minimumTargetWeightPermille": 1000,
-                "maximumSelectedCandidates": 1,
-                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
-            },
-            "candidateRoots": ["tests"],
-            "worlds": [
+        let req = bun_campaign_request(
+            &base,
+            "definitely-nonexistent-bun-binary-xyz",
+            vec!["PATH".to_string()],
+            5000,
+            json!([
                 { "id": "baseline", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "repository", "files": [] },
                 { "id": "bug", "kind": "TARGET", "required": true, "weight": 1000, "provenance": "regression", "files": [] },
                 { "id": "neutral", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "refactor", "files": [] }
-            ],
-            "candidates": [
+            ]),
+            json!([
                 {
                     "id": "cand-missing",
                     "files": [
@@ -1619,8 +1619,8 @@ mod tests {
                         }
                     ]
                 }
-            ]
-        });
+            ]),
+        );
 
         let (manifest, diagnostics) =
             verify_campaign_with_diagnostics(req, &VerifyCampaignOptions::default())

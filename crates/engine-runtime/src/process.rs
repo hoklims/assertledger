@@ -123,7 +123,9 @@ impl OutputAccumulator {
         let remaining = self.maximum_bytes.saturating_sub(self.captured.len());
         if remaining > 0 {
             let take = remaining.min(chunk.len());
-            self.captured.extend_from_slice(&chunk[..take]);
+            if let Some(prefix) = chunk.get(..take) {
+                self.captured.extend_from_slice(prefix);
+            }
         }
     }
 
@@ -221,22 +223,53 @@ pub async fn run_process(input: ProcessInput) -> Result<ProcessResult, String> {
     Ok(bounded.process)
 }
 
-/// Port of `runBoundedProcess` (`src/engine/index.ts:514`).
-pub async fn run_bounded_process(
-    input: ProcessInput,
-    stdin_bytes: Option<Vec<u8>>,
-) -> Result<BoundedProcessResult, String> {
-    validate_process_input(&input)?;
-    let cwd =
-        node_realpath(Path::new(&input.cwd)).map_err(|e| format!("TypeError: INVALID_CWD: {e}"))?;
-    let meta = std::fs::metadata(&cwd).map_err(|e| format!("TypeError: INVALID_CWD: {e}"))?;
-    if !meta.is_dir() {
-        return Err("TypeError: INVALID_CWD".to_string());
-    }
+fn spawn_output_reader<R>(
+    reader: Option<R>,
+    max_out: usize,
+) -> Option<tokio::task::JoinHandle<(CapturedOutput, Vec<u8>)>>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    reader.map(|mut reader| {
+        tokio::spawn(async move {
+            let mut acc = OutputAccumulator::new(max_out);
+            let mut buf = [0u8; 16_384];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = buf.get(..n) {
+                            acc.add(chunk);
+                        }
+                    }
+                }
+            }
+            acc.finish()
+        })
+    })
+}
 
-    let started = Instant::now();
+async fn collect_output_handle(
+    handle: Option<tokio::task::JoinHandle<(CapturedOutput, Vec<u8>)>>,
+    timed_out: bool,
+) -> (CapturedOutput, Vec<u8>) {
+    let Some(h) = handle else {
+        return (CapturedOutput::empty(), Vec::new());
+    };
+    if timed_out {
+        match tokio::time::timeout(Duration::from_millis(PROCESS_TERMINATION_GRACE_MS), h).await {
+            Ok(Ok(res)) => res,
+            _ => (CapturedOutput::empty(), Vec::new()),
+        }
+    } else {
+        h.await
+            .unwrap_or_else(|_| (CapturedOutput::empty(), Vec::new()))
+    }
+}
+
+fn configure_command(input: &ProcessInput, cwd: &Path, has_stdin: bool) -> Command {
     let mut cmd = Command::new(&input.executable);
-    cmd.args(&input.args).current_dir(&cwd).env_clear();
+    cmd.args(&input.args).current_dir(cwd).env_clear();
 
     // Match Node.js/libuv Windows `make_program_env` behavior: preserve minimal
     // OS-required system variables when not explicitly supplied by the caller so
@@ -264,7 +297,7 @@ pub async fn run_bounded_process(
     }
 
     cmd.envs(input.environment.iter())
-        .stdin(if stdin_bytes.is_some() {
+        .stdin(if has_stdin {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -278,6 +311,25 @@ pub async fn run_bounded_process(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+
+    cmd
+}
+
+/// Port of `runBoundedProcess` (`src/engine/index.ts:514`).
+pub async fn run_bounded_process(
+    input: ProcessInput,
+    stdin_bytes: Option<Vec<u8>>,
+) -> Result<BoundedProcessResult, String> {
+    validate_process_input(&input)?;
+    let cwd =
+        node_realpath(Path::new(&input.cwd)).map_err(|e| format!("TypeError: INVALID_CWD: {e}"))?;
+    let meta = std::fs::metadata(&cwd).map_err(|e| format!("TypeError: INVALID_CWD: {e}"))?;
+    if !meta.is_dir() {
+        return Err("TypeError: INVALID_CWD".to_string());
+    }
+
+    let started = Instant::now();
+    let mut cmd = configure_command(&input, &cwd, stdin_bytes.is_some());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -300,34 +352,8 @@ pub async fn run_bounded_process(
 
     let pid = child.id();
     let max_out = input.maximum_output_bytes;
-
-    let stdout_handle = child.stdout.take().map(|mut reader| {
-        tokio::spawn(async move {
-            let mut acc = OutputAccumulator::new(max_out);
-            let mut buf = [0u8; 16_384];
-            loop {
-                match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => acc.add(&buf[..n]),
-                }
-            }
-            acc.finish()
-        })
-    });
-
-    let stderr_handle = child.stderr.take().map(|mut reader| {
-        tokio::spawn(async move {
-            let mut acc = OutputAccumulator::new(max_out);
-            let mut buf = [0u8; 16_384];
-            loop {
-                match reader.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => acc.add(&buf[..n]),
-                }
-            }
-            acc.finish()
-        })
-    });
+    let stdout_handle = spawn_output_reader(child.stdout.take(), max_out);
+    let stderr_handle = spawn_output_reader(child.stderr.take(), max_out);
 
     let stdin_handle = match (stdin_bytes, child.stdin.take()) {
         (Some(bytes), Some(mut writer)) => Some(tokio::spawn(async move {
@@ -371,39 +397,8 @@ pub async fn run_bounded_process(
         None => None,
     };
 
-    let (stdout, stdout_bytes) = match stdout_handle {
-        Some(h) => {
-            if timed_out {
-                match tokio::time::timeout(Duration::from_millis(PROCESS_TERMINATION_GRACE_MS), h)
-                    .await
-                {
-                    Ok(Ok(res)) => res,
-                    _ => (CapturedOutput::empty(), Vec::new()),
-                }
-            } else {
-                h.await
-                    .unwrap_or_else(|_| (CapturedOutput::empty(), Vec::new()))
-            }
-        }
-        None => (CapturedOutput::empty(), Vec::new()),
-    };
-
-    let (stderr, _) = match stderr_handle {
-        Some(h) => {
-            if timed_out {
-                match tokio::time::timeout(Duration::from_millis(PROCESS_TERMINATION_GRACE_MS), h)
-                    .await
-                {
-                    Ok(Ok(res)) => res,
-                    _ => (CapturedOutput::empty(), Vec::new()),
-                }
-            } else {
-                h.await
-                    .unwrap_or_else(|_| (CapturedOutput::empty(), Vec::new()))
-            }
-        }
-        None => (CapturedOutput::empty(), Vec::new()),
-    };
+    let (stdout, stdout_bytes) = collect_output_handle(stdout_handle, timed_out).await;
+    let (stderr, _) = collect_output_handle(stderr_handle, timed_out).await;
 
     let exit_code = status.and_then(|s| s.code());
     let signal = extract_signal(status);

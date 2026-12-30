@@ -156,6 +156,134 @@ async fn run_bun_synthetic_preflight(env: &IndexMap<String, String>) -> Result<(
     Ok(())
 }
 
+fn probe_temp_dir_permissions() -> Result<(), String> {
+    let tmp = std::env::temp_dir().join(format!(
+        "assertledger-runtime-doctor-{}-{}",
+        std::process::id(),
+        DOCTOR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
+    std::fs::write(tmp.join("permission-probe"), "assertledger\n").map_err(|e| e.to_string())?;
+    std::fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+async fn run_bun_doctor_outcome(
+    root_str: &str,
+    configuration: &InitConfigurationSummary,
+    env_path: IndexMap<String, String>,
+    config_detail: Option<String>,
+) -> RuntimeDoctorOutcome {
+    let env_ver = env_path.clone();
+    let root_for_ver = root_str.to_string();
+    let mut bun_res = run_bun_runtime_doctor_checks(
+        root_str,
+        configuration,
+        || async {
+            let res = run_process(ProcessInput {
+                executable: "bun".to_string(),
+                args: vec!["--version".to_string()],
+                cwd: root_for_ver,
+                environment: env_ver,
+                timeout_ms: 15_000,
+                maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
+            })
+            .await?;
+            if res.outcome != ProcessOutcome::Pass {
+                return Err("BUN_UNAVAILABLE".to_string());
+            }
+            Ok(res.stdout.text.trim().to_string())
+        },
+        || async { Ok(()) },
+        || async { probe_temp_dir_permissions() },
+        || async { run_bun_synthetic_preflight(&env_path).await },
+    )
+    .await;
+    if let Some(detail) = config_detail {
+        for check in &mut bun_res.checks {
+            if check.id == "configuration" && check.status == "BLOCKED" {
+                check.summary = format!("{} ({detail})", check.summary);
+            }
+        }
+    }
+    RuntimeDoctorOutcome::Bun(bun_res)
+}
+
+async fn run_node_doctor_outcome(
+    root_str: &str,
+    allow_unsafe_execution: bool,
+    configuration: InitConfigurationSummary,
+    env_path: IndexMap<String, String>,
+    config_detail: Option<String>,
+) -> RuntimeDoctorOutcome {
+    let env_for_ver = env_path.clone();
+    let env_for_dep = env_path.clone();
+    let mut node_res = run_runtime_doctor_checks(
+        root_str,
+        allow_unsafe_execution,
+        || async { Ok(configuration) },
+        || async {
+            let res = run_process(ProcessInput {
+                executable: "node".to_string(),
+                args: vec!["--version".to_string()],
+                cwd: root_str.to_string(),
+                environment: env_for_ver,
+                timeout_ms: 15_000,
+                maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
+            })
+            .await?;
+            if res.outcome != ProcessOutcome::Pass {
+                return Err("NODE_UNAVAILABLE".to_string());
+            }
+            let ver = res.stdout.text.trim().trim_start_matches('v').to_string();
+            Ok(ver)
+        },
+        || async {
+            let res = run_process(ProcessInput {
+                executable: "node".to_string(),
+                args: vec![
+                    "-e".to_string(),
+                    "import(\"node:test\").then(() => process.exit(0)).catch(() => process.exit(1))"
+                        .to_string(),
+                ],
+                cwd: root_str.to_string(),
+                environment: env_for_dep,
+                timeout_ms: 15_000,
+                maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
+            })
+            .await?;
+            if res.outcome != ProcessOutcome::Pass
+                || res.stdout.total_bytes != 0
+                || res.stderr.total_bytes != 0
+            {
+                return Err("NODE_TEST_DEPENDENCY_UNAVAILABLE".to_string());
+            }
+            Ok(())
+        },
+        || async { probe_temp_dir_permissions() },
+        || async {
+            run_node_test_runtime_preflight(
+                "node",
+                NODE_TEST_REPORTER_SOURCE,
+                &env_path,
+                15_000,
+                CONTROLLED_REPORT_MAXIMUM_BYTES,
+            )
+            .await?;
+            Ok(())
+        },
+    )
+    .await;
+    if let Some(detail) = config_detail {
+        for check in &mut node_res.checks {
+            if check.id == "configuration" && check.status == "BLOCKED" {
+                check.summary = format!("{} ({detail})", check.summary);
+            }
+        }
+    }
+    RuntimeDoctorOutcome::Node(node_res)
+}
+
 /// Runs runtime doctor using a pre-inspected static configuration summary (so `doctor --runtime`
 /// never duplicates full monorepo walks or contradicts static `doctor --json`).
 pub async fn doctor_repository_runtime_with_summary(
@@ -192,131 +320,19 @@ pub async fn doctor_repository_runtime_with_summary(
         || configuration.adapter_recommendation == "bun-test";
 
     if is_bun {
-        let env_ver = env_path.clone();
-        let env_pre = env_path;
-        let root_for_ver = root_str.clone();
-        let mut bun_res = run_bun_runtime_doctor_checks(
-            &root_str,
-            &configuration,
-            || async {
-                let res = run_process(ProcessInput {
-                    executable: "bun".to_string(),
-                    args: vec!["--version".to_string()],
-                    cwd: root_for_ver,
-                    environment: env_ver,
-                    timeout_ms: 15_000,
-                    maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
-                })
-                .await?;
-                if res.outcome != ProcessOutcome::Pass {
-                    return Err("BUN_UNAVAILABLE".to_string());
-                }
-                Ok(res.stdout.text.trim().to_string())
-            },
-            || async { Ok(()) },
-            || async {
-                let tmp = std::env::temp_dir().join(format!(
-                    "assertledger-runtime-doctor-{}-{}",
-                    std::process::id(),
-                    DOCTOR_SEQ.fetch_add(1, Ordering::Relaxed)
-                ));
-                std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
-                std::fs::write(tmp.join("permission-probe"), "assertledger\n")
-                    .map_err(|e| e.to_string())?;
-                std::fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?;
-                Ok(())
-            },
-            || async { run_bun_synthetic_preflight(&env_pre).await },
-        )
-        .await;
-        if let Some(detail) = config_detail {
-            for check in &mut bun_res.checks {
-                if check.id == "configuration" && check.status == "BLOCKED" {
-                    check.summary = format!("{} ({detail})", check.summary);
-                }
-            }
-        }
-        return Ok(RuntimeDoctorOutcome::Bun(bun_res));
+        return Ok(
+            run_bun_doctor_outcome(&root_str, &configuration, env_path, config_detail).await,
+        );
     }
 
-    let env_for_ver = env_path.clone();
-    let env_for_dep = env_path.clone();
-    let env_for_pre = env_path;
-    let mut node_res = run_runtime_doctor_checks(
+    Ok(run_node_doctor_outcome(
         &root_str,
         allow_unsafe_execution,
-        || async { Ok(configuration) },
-        || async {
-            let res = run_process(ProcessInput {
-                executable: "node".to_string(),
-                args: vec!["--version".to_string()],
-                cwd: root_str.clone(),
-                environment: env_for_ver,
-                timeout_ms: 15_000,
-                maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
-            })
-            .await?;
-            if res.outcome != ProcessOutcome::Pass {
-                return Err("NODE_UNAVAILABLE".to_string());
-            }
-            let ver = res.stdout.text.trim().trim_start_matches('v').to_string();
-            Ok(ver)
-        },
-        || async {
-            let res = run_process(ProcessInput {
-                executable: "node".to_string(),
-                args: vec![
-                    "-e".to_string(),
-                    "import(\"node:test\").then(() => process.exit(0)).catch(() => process.exit(1))"
-                        .to_string(),
-                ],
-                cwd: root_str.clone(),
-                environment: env_for_dep,
-                timeout_ms: 15_000,
-                maximum_output_bytes: CONTROLLED_REPORT_MAXIMUM_BYTES,
-            })
-            .await?;
-            if res.outcome != ProcessOutcome::Pass
-                || res.stdout.total_bytes != 0
-                || res.stderr.total_bytes != 0
-            {
-                return Err("NODE_TEST_DEPENDENCY_UNAVAILABLE".to_string());
-            }
-            Ok(())
-        },
-        || async {
-            let tmp = std::env::temp_dir().join(format!(
-                "assertledger-runtime-doctor-{}-{}",
-                std::process::id(),
-                DOCTOR_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
-            std::fs::write(tmp.join("permission-probe"), "assertledger\n")
-                .map_err(|e| e.to_string())?;
-            std::fs::remove_dir_all(&tmp).map_err(|e| e.to_string())?;
-            Ok(())
-        },
-        || async {
-            run_node_test_runtime_preflight(
-                "node",
-                NODE_TEST_REPORTER_SOURCE,
-                &env_for_pre,
-                15_000,
-                CONTROLLED_REPORT_MAXIMUM_BYTES,
-            )
-            .await?;
-            Ok(())
-        },
+        configuration,
+        env_path,
+        config_detail,
     )
-    .await;
-    if let Some(detail) = config_detail {
-        for check in &mut node_res.checks {
-            if check.id == "configuration" && check.status == "BLOCKED" {
-                check.summary = format!("{} ({detail})", check.summary);
-            }
-        }
-    }
-    Ok(RuntimeDoctorOutcome::Node(node_res))
+    .await)
 }
 
 pub async fn doctor_repository_runtime(

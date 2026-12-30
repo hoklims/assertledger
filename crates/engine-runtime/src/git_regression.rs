@@ -154,18 +154,16 @@ fn parse_simple_toml_string(rhs: &str) -> Option<String> {
         return None;
     }
     if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest.find('"')?;
-        let val = &rest[..end];
-        let trailing = rest[end + 1..].trim();
+        let (val, trailing_raw) = rest.split_once('"')?;
+        let trailing = trailing_raw.trim();
         if val.contains('\\') || (!trailing.is_empty() && !trailing.starts_with('#')) {
             return None;
         }
         return Some(val.to_string());
     }
     if let Some(rest) = trimmed.strip_prefix('\'') {
-        let end = rest.find('\'')?;
-        let val = &rest[..end];
-        let trailing = rest[end + 1..].trim();
+        let (val, trailing_raw) = rest.split_once('\'')?;
+        let trailing = trailing_raw.trim();
         if !trailing.is_empty() && !trailing.starts_with('#') {
             return None;
         }
@@ -193,9 +191,9 @@ fn extract_cargo_toml_package_name(bytes: &[u8]) -> Option<String> {
             continue;
         }
         if let Some(rest) = line.strip_prefix('[') {
-            let end = rest.find(']')?;
-            let header = rest[..end].trim();
-            let trailing = rest[end + 1..].trim();
+            let (header_raw, trailing_raw) = rest.split_once(']')?;
+            let header = header_raw.trim();
+            let trailing = trailing_raw.trim();
             if !trailing.is_empty() && !trailing.starts_with('#') {
                 return None;
             }
@@ -278,10 +276,7 @@ fn normalize_container_manifest_rel(manifest_path: &str) -> Option<String> {
         .split('/')
         .filter(|s| !s.is_empty())
         .collect();
-    if stack.len() <= root_segs.len() || stack[..root_segs.len()] != root_segs[..] {
-        return None;
-    }
-    let rel_segs = &stack[root_segs.len()..];
+    let rel_segs = stack.strip_prefix(root_segs.as_slice())?;
     if rel_segs.last().copied() != Some("Cargo.toml") {
         return None;
     }
@@ -290,52 +285,12 @@ fn normalize_container_manifest_rel(manifest_path: &str) -> Option<String> {
 
 type ResolvedContainerCfg = (String, Option<Vec<String>>, Option<String>);
 
-#[allow(clippy::too_many_arguments)]
-async fn infer_cargo_workspace_package(
+async fn run_cargo_metadata_process(
     snapshot: &Path,
     temp_root: &Path,
-    reference: &ResolvedRevision,
-    target: &ResolvedRevision,
-    neutral: &ResolvedRevision,
-    selected_paths: &[String],
     container_cfg: Option<&ResolvedContainerCfg>,
     limits: &ContainerLimits,
-) -> Result<Option<String>, String> {
-    if selected_paths.is_empty() {
-        return Ok(None);
-    }
-    if !reference.entries.contains_key("Cargo.toml")
-        || !target.entries.contains_key("Cargo.toml")
-        || !neutral.entries.contains_key("Cargo.toml")
-    {
-        return Ok(None);
-    }
-    let cargo_toml_count = reference
-        .entries
-        .keys()
-        .filter(|k| *k == "Cargo.toml" || k.ends_with("/Cargo.toml"))
-        .take(2)
-        .count();
-    if cargo_toml_count < 2 {
-        return Ok(None);
-    }
-
-    // All selected test paths must share the exact same nearest `Cargo.toml` in `reference`.
-    let mut shared_manifest: Option<String> = None;
-    for path in selected_paths {
-        let Some(nearest) = nearest_manifest_in_revision(&reference.entries, path) else {
-            return Ok(None);
-        };
-        match &shared_manifest {
-            None => shared_manifest = Some(nearest),
-            Some(prev) if prev == &nearest => {}
-            Some(_) => return Ok(None),
-        }
-    }
-    let Some(shared_manifest) = shared_manifest else {
-        return Ok(None);
-    };
-
+) -> Result<Option<crate::process::ProcessResult>, String> {
     let metadata_args = vec![
         "metadata".to_string(),
         "--no-deps".to_string(),
@@ -343,7 +298,6 @@ async fn infer_cargo_workspace_package(
         "1".to_string(),
         "--offline".to_string(),
     ];
-    let is_container = container_cfg.is_some();
     let res = if let Some((image, rt_cmd, _)) = container_cfg {
         let cmd: Vec<String> = rt_cmd.clone().unwrap_or_else(|| {
             DEFAULT_CONTAINER_RUNTIME_COMMAND
@@ -409,29 +363,25 @@ async fn infer_cargo_workspace_package(
     {
         return Ok(None);
     }
+    Ok(Some(res))
+}
 
-    let Ok(meta) = serde_json::from_str::<Value>(&res.stdout.text) else {
-        return Ok(None);
-    };
-    let Some(member_arr) = meta.get("workspace_members").and_then(Value::as_array) else {
-        return Ok(None);
-    };
+fn parse_workspace_member_manifests(
+    meta: &Value,
+    snapshot: &Path,
+    is_container: bool,
+) -> Option<HashMap<String, String>> {
+    let member_arr = meta.get("workspace_members")?.as_array()?;
     let member_ids: HashSet<&str> = member_arr.iter().filter_map(Value::as_str).collect();
     if member_ids.len() < 2 {
-        return Ok(None);
+        return None;
     }
-
     let snapshot_canon = if is_container {
         None
     } else {
-        match std::fs::canonicalize(snapshot) {
-            Ok(p) => Some(p),
-            Err(_) => return Ok(None),
-        }
+        Some(std::fs::canonicalize(snapshot).ok()?)
     };
-    let Some(packages) = meta.get("packages").and_then(Value::as_array) else {
-        return Ok(None);
-    };
+    let packages = meta.get("packages")?.as_array()?;
     let mut member_by_manifest: HashMap<String, String> = HashMap::new();
     let mut seen_names: HashSet<String> = HashSet::new();
     for pkg in packages {
@@ -441,37 +391,82 @@ async fn infer_cargo_workspace_package(
         if !member_ids.contains(id) {
             continue;
         }
-        let (Some(name), Some(manifest_path)) = (
-            pkg.get("name").and_then(Value::as_str),
-            pkg.get("manifest_path").and_then(Value::as_str),
-        ) else {
-            return Ok(None);
-        };
+        let name = pkg.get("name").and_then(Value::as_str)?;
+        let manifest_path = pkg.get("manifest_path").and_then(Value::as_str)?;
         if !is_safe_cargo_package_name(name) || !seen_names.insert(name.to_string()) {
-            return Ok(None);
+            return None;
         }
         let rel_str = if is_container {
-            let Some(rel) = normalize_container_manifest_rel(manifest_path) else {
-                return Ok(None);
-            };
-            rel
+            normalize_container_manifest_rel(manifest_path)?
         } else {
-            let Ok(manifest_canon) = std::fs::canonicalize(Path::new(manifest_path)) else {
-                return Ok(None);
-            };
+            let manifest_canon = std::fs::canonicalize(Path::new(manifest_path)).ok()?;
             if manifest_canon.file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
-                return Ok(None);
+                return None;
             }
-            let Some(ref sc) = snapshot_canon else {
-                return Ok(None);
-            };
-            let Ok(rel) = manifest_canon.strip_prefix(sc) else {
-                return Ok(None);
-            };
+            let sc = snapshot_canon.as_ref()?;
+            let rel = manifest_canon.strip_prefix(sc).ok()?;
             rel.to_string_lossy().replace('\\', "/")
         };
         member_by_manifest.insert(rel_str, name.to_string());
     }
+    Some(member_by_manifest)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn infer_cargo_workspace_package(
+    snapshot: &Path,
+    temp_root: &Path,
+    reference: &ResolvedRevision,
+    target: &ResolvedRevision,
+    neutral: &ResolvedRevision,
+    selected_paths: &[String],
+    container_cfg: Option<&ResolvedContainerCfg>,
+    limits: &ContainerLimits,
+) -> Result<Option<String>, String> {
+    if selected_paths.is_empty()
+        || !reference.entries.contains_key("Cargo.toml")
+        || !target.entries.contains_key("Cargo.toml")
+        || !neutral.entries.contains_key("Cargo.toml")
+    {
+        return Ok(None);
+    }
+    let cargo_toml_count = reference
+        .entries
+        .keys()
+        .filter(|k| *k == "Cargo.toml" || k.ends_with("/Cargo.toml"))
+        .take(2)
+        .count();
+    if cargo_toml_count < 2 {
+        return Ok(None);
+    }
+
+    let mut shared_manifest: Option<String> = None;
+    for path in selected_paths {
+        let Some(nearest) = nearest_manifest_in_revision(&reference.entries, path) else {
+            return Ok(None);
+        };
+        match &shared_manifest {
+            None => shared_manifest = Some(nearest),
+            Some(prev) if prev == &nearest => {}
+            Some(_) => return Ok(None),
+        }
+    }
+    let Some(shared_manifest) = shared_manifest else {
+        return Ok(None);
+    };
+
+    let Some(res) = run_cargo_metadata_process(snapshot, temp_root, container_cfg, limits).await?
+    else {
+        return Ok(None);
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(&res.stdout.text) else {
+        return Ok(None);
+    };
+    let Some(member_by_manifest) =
+        parse_workspace_member_manifests(&meta, snapshot, container_cfg.is_some())
+    else {
+        return Ok(None);
+    };
 
     let Some(inferred_pkg) = member_by_manifest.get(&shared_manifest).cloned() else {
         return Ok(None);
@@ -709,7 +704,9 @@ pub async fn run_bounded_process_bytes(
                     if buf.len().saturating_add(n) > maximum_output_bytes {
                         return Err(());
                     }
-                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(slice) = chunk.get(..n) {
+                        buf.extend_from_slice(slice);
+                    }
                 }
                 Err(_) => return Ok(buf),
             }
@@ -726,7 +723,9 @@ pub async fn run_bounded_process_bytes(
                     if buf.len().saturating_add(n) > IDENTITY_OUTPUT_LIMIT {
                         return Err(());
                     }
-                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(slice) = chunk.get(..n) {
+                        buf.extend_from_slice(slice);
+                    }
                 }
                 Err(_) => return Ok(buf),
             }
@@ -1036,16 +1035,16 @@ async fn load_blobs(
     let mut expected_payload_bytes = 0usize;
     for (idx, line) in metadata.iter().enumerate() {
         let parts: Vec<&str> = line.split(' ').collect();
-        if parts.len() != 3 || parts[1] != "blob" {
+        let [oid_part, "blob", size_str] = parts.as_slice() else {
             return Err("GIT_BLOB_METADATA_INVALID".to_string());
-        }
+        };
         let expected_oid = oids
             .get(idx)
             .ok_or_else(|| "GIT_BLOB_METADATA_INVALID".to_string())?;
-        if parts[0] != expected_oid.as_str() {
+        if *oid_part != expected_oid.as_str() {
             return Err("GIT_BLOB_METADATA_INVALID".to_string());
         }
-        let size: usize = parts[2]
+        let size: usize = size_str
             .parse()
             .map_err(|_| "GIT_BLOB_METADATA_INVALID".to_string())?;
         if size > MAXIMUM_BLOB_BYTES {
@@ -1073,28 +1072,40 @@ async fn load_blobs(
     let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
     let mut offset = 0usize;
     for expected_oid in &oids {
-        let Some(rel_nl) = raw[offset..].iter().position(|&b| b == b'\n') else {
-            return Err("GIT_BLOB_BATCH_TRUNCATED".to_string());
-        };
-        let nl = offset + rel_nl;
-        let header = std::str::from_utf8(&raw[offset..nl])
-            .map_err(|_| "GIT_BLOB_BATCH_INVALID".to_string())?;
+        let rest = raw
+            .get(offset..)
+            .ok_or_else(|| "GIT_BLOB_BATCH_TRUNCATED".to_string())?;
+        let rel_nl = rest
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| "GIT_BLOB_BATCH_TRUNCATED".to_string())?;
+        let header_bytes = rest
+            .get(..rel_nl)
+            .ok_or_else(|| "GIT_BLOB_BATCH_TRUNCATED".to_string())?;
+        let header =
+            std::str::from_utf8(header_bytes).map_err(|_| "GIT_BLOB_BATCH_INVALID".to_string())?;
         let parts: Vec<&str> = header.split(' ').collect();
-        if parts.len() != 3 || parts[0] != expected_oid.as_str() || parts[1] != "blob" {
+        let [oid_part, "blob", size_str] = parts.as_slice() else {
+            return Err("GIT_BLOB_BATCH_INVALID".to_string());
+        };
+        if *oid_part != expected_oid.as_str() {
             return Err("GIT_BLOB_BATCH_INVALID".to_string());
         }
-        let size: usize = parts[2]
+        let size: usize = size_str
             .parse()
             .map_err(|_| "GIT_BLOB_BATCH_INVALID".to_string())?;
         if expected_sizes.get(expected_oid) != Some(&size) {
             return Err("GIT_BLOB_BATCH_INVALID".to_string());
         }
-        let begin = nl + 1;
+        let begin = offset.saturating_add(rel_nl).saturating_add(1);
         let end = begin.saturating_add(size);
-        if end >= raw.len() || raw[end] != b'\n' {
+        if raw.get(end) != Some(&b'\n') {
             return Err("GIT_BLOB_BATCH_TRUNCATED".to_string());
         }
-        blobs.insert(expected_oid.clone(), raw[begin..end].to_vec());
+        let blob_bytes = raw
+            .get(begin..end)
+            .ok_or_else(|| "GIT_BLOB_BATCH_TRUNCATED".to_string())?;
+        blobs.insert(expected_oid.clone(), blob_bytes.to_vec());
         offset = end + 1;
     }
     if offset != raw.len() {
@@ -1509,7 +1520,7 @@ pub fn is_rust_src_file(rel_path: &str) -> bool {
         return false;
     }
     let segments: Vec<&str> = lower.split('/').collect();
-    let dir_segments = &segments[..segments.len().saturating_sub(1)];
+    let dir_segments = segments.split_last().map_or(&[][..], |(_, dirs)| dirs);
     dir_segments.contains(&"src")
 }
 
@@ -1598,29 +1609,26 @@ struct InlineRustHostModuleDecl {
 
 fn skip_rust_raw_string_bytes(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
-    if bytes[i] == b'b' || bytes[i] == b'c' {
+    if matches!(bytes.get(i), Some(b'b' | b'c')) {
         i += 1;
     }
-    if i >= bytes.len() || bytes[i] != b'r' {
+    if bytes.get(i) != Some(&b'r') {
         return None;
     }
     i += 1;
     let mut hashes = 0usize;
-    while i < bytes.len() && bytes[i] == b'#' {
+    while bytes.get(i) == Some(&b'#') {
         hashes += 1;
         i += 1;
     }
-    if i >= bytes.len() || bytes[i] != b'"' {
+    if bytes.get(i) != Some(&b'"') {
         return None;
     }
     i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
+    while let Some(&b) = bytes.get(i) {
+        if b == b'"' {
             let mut matched = 0usize;
-            while matched < hashes
-                && i + 1 + matched < bytes.len()
-                && bytes[i + 1 + matched] == b'#'
-            {
+            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
                 matched += 1;
             }
             if matched == hashes {
@@ -1634,27 +1642,22 @@ fn skip_rust_raw_string_bytes(bytes: &[u8], start: usize) -> Option<usize> {
 
 fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     let len = bytes.len();
-    if i >= len {
-        return None;
-    }
-    let b = bytes[i];
-    // Line comment
-    if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+    let b = *bytes.get(i)?;
+    if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
         let mut j = i + 2;
-        while j < len && bytes[j] != b'\n' {
+        while bytes.get(j).is_some_and(|&c| c != b'\n') {
             j += 1;
         }
         return Some(j);
     }
-    // Nested block comment
-    if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
         let mut depth = 1usize;
         let mut j = i + 2;
         while j < len && depth > 0 {
-            if bytes[j] == b'/' && j + 1 < len && bytes[j + 1] == b'*' {
+            if bytes.get(j) == Some(&b'/') && bytes.get(j + 1) == Some(&b'*') {
                 depth += 1;
                 j += 2;
-            } else if bytes[j] == b'*' && j + 1 < len && bytes[j + 1] == b'/' {
+            } else if bytes.get(j) == Some(&b'*') && bytes.get(j + 1) == Some(&b'/') {
                 depth -= 1;
                 j += 2;
             } else {
@@ -1663,39 +1666,40 @@ fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
         }
         return Some(j);
     }
-    // Raw string
-    if (b == b'r' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'r'))
+    if (b == b'r' || (matches!(b, b'b' | b'c') && bytes.get(i + 1) == Some(&b'r')))
         && let Some(end) = skip_rust_raw_string_bytes(bytes, i)
     {
         return Some(end);
     }
-    // Normal / byte / C string
-    if b == b'"' || ((b == b'b' || b == b'c') && i + 1 < len && bytes[i + 1] == b'"') {
+    if b == b'"' || (matches!(b, b'b' | b'c') && bytes.get(i + 1) == Some(&b'"')) {
         let mut j = i + if b == b'"' { 1 } else { 2 };
-        while j < len {
-            if bytes[j] == b'\\' && j + 1 < len {
+        while let Some(&c) = bytes.get(j) {
+            if c == b'\\' && j + 1 < len {
                 j += 2;
                 continue;
             }
-            if bytes[j] == b'"' {
+            if c == b'"' {
                 return Some(j + 1);
             }
             j += 1;
         }
         return Some(len);
     }
-    // Char / byte char literal
-    if b == b'\'' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'\'') {
+    if b == b'\'' || (b == b'b' && bytes.get(i + 1) == Some(&b'\'')) {
         let start = if b == b'b' { i + 1 } else { i };
-        if start + 2 < len && bytes[start + 1] != b'\\' && bytes[start + 2] == b'\'' {
+        if bytes.get(start + 1).is_some_and(|&c| c != b'\\') && bytes.get(start + 2) == Some(&b'\'')
+        {
             return Some(start + 3);
         }
-        if start + 3 < len && bytes[start + 1] == b'\\' {
+        if bytes.get(start + 1) == Some(&b'\\') {
             let mut j = start + 2;
-            while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' && j - start < 16 {
+            while bytes
+                .get(j)
+                .is_some_and(|&c| c != b'\'' && c != b'\n' && j - start < 16)
+            {
                 j += 1;
             }
-            if j < len && bytes[j] == b'\'' {
+            if bytes.get(j) == Some(&b'\'') {
                 return Some(j + 1);
             }
         }
@@ -1704,15 +1708,13 @@ fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
 }
 
 fn skip_rust_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
-    let len = bytes.len();
-    while i < len {
-        if bytes[i].is_ascii_whitespace() {
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if bytes[i] == b'/'
-            && i + 1 < len
-            && (bytes[i + 1] == b'/' || bytes[i + 1] == b'*')
+        if b == b'/'
+            && matches!(bytes.get(i + 1), Some(b'/' | b'*'))
             && let Some(next) = skip_rust_non_code(bytes, i)
         {
             i = next;
@@ -1729,20 +1731,19 @@ fn find_matching_rust_delim(
     open_b: u8,
     close_b: u8,
 ) -> Option<usize> {
-    let len = bytes.len();
-    if open_idx >= len || bytes[open_idx] != open_b {
+    if bytes.get(open_idx) != Some(&open_b) {
         return None;
     }
     let mut depth = 1usize;
     let mut i = open_idx + 1;
-    while i < len {
+    while let Some(&b) = bytes.get(i) {
         if let Some(next) = skip_rust_non_code(bytes, i) {
             i = next;
             continue;
         }
-        if bytes[i] == open_b {
+        if b == open_b {
             depth += 1;
-        } else if bytes[i] == close_b {
+        } else if b == close_b {
             depth -= 1;
             if depth == 0 {
                 return Some(i);
@@ -1754,19 +1755,113 @@ fn find_matching_rust_delim(
 }
 
 fn parse_rust_ident_at(bytes: &[u8], start: usize) -> Option<usize> {
-    let len = bytes.len();
     let mut i = start;
-    if i + 2 < len && bytes[i] == b'r' && bytes[i + 1] == b'#' {
+    if bytes.get(i) == Some(&b'r') && bytes.get(i + 1) == Some(&b'#') && i + 2 < bytes.len() {
         i += 2;
     }
-    if i >= len || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+    let first = *bytes.get(i)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
     i += 1;
-    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+    while bytes
+        .get(i)
+        .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+    {
         i += 1;
     }
     Some(i)
+}
+
+fn skip_rust_optional_visibility(source: &str, bytes: &[u8], start: usize) -> (usize, usize) {
+    let mut k = start;
+    let mut vis_end = start;
+    if let Some(id_end) = parse_rust_ident_at(bytes, k)
+        && source.get(k..id_end) == Some("pub")
+    {
+        vis_end = id_end;
+        k = skip_rust_ws_and_comments(bytes, id_end);
+        if bytes.get(k) == Some(&b'(')
+            && let Some(close_paren) = find_matching_rust_delim(bytes, k, b'(', b')')
+        {
+            vis_end = close_paren + 1;
+            k = skip_rust_ws_and_comments(bytes, close_paren + 1);
+        }
+    }
+    (vis_end, k)
+}
+
+struct InlineSpanEntry {
+    block_start: usize,
+    block_end: usize,
+    body_start: usize,
+    body_end: usize,
+    visibility: String,
+    mod_ident: String,
+    preserved_attrs: Vec<String>,
+}
+
+fn try_parse_inline_cfg_test_mod(
+    source: &str,
+    bytes: &[u8],
+    seq_start: usize,
+) -> (Option<InlineSpanEntry>, usize) {
+    let mut cursor = seq_start;
+    let mut has_cfg_test = false;
+    let mut local_preserved: Vec<String> = Vec::new();
+
+    while bytes.get(cursor) == Some(&b'#') && bytes.get(cursor + 1) == Some(&b'[') {
+        let Some(close_bracket) = find_matching_rust_delim(bytes, cursor + 1, b'[', b']') else {
+            break;
+        };
+        if let Some(inner) = source.get(cursor + 2..close_bracket) {
+            let compact: String = inner.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            if compact == "cfg(test)" {
+                has_cfg_test = true;
+            } else if let Some(raw_attr) = source.get(cursor..=close_bracket) {
+                local_preserved.push(raw_attr.to_string());
+            }
+        }
+        cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
+    }
+
+    if has_cfg_test {
+        let vis_start = cursor;
+        let (vis_end, mut k) = skip_rust_optional_visibility(source, bytes, cursor);
+        let visibility = source
+            .get(vis_start..vis_end)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if let Some(id_end) = parse_rust_ident_at(bytes, k)
+            && source.get(k..id_end) == Some("mod")
+        {
+            k = skip_rust_ws_and_comments(bytes, id_end);
+            if let Some(mod_name_end) = parse_rust_ident_at(bytes, k)
+                && let Some(mod_ident) = source.get(k..mod_name_end)
+            {
+                let mod_ident = mod_ident.to_string();
+                k = skip_rust_ws_and_comments(bytes, mod_name_end);
+                if bytes.get(k) == Some(&b'{')
+                    && let Some(close_brace) = find_matching_rust_delim(bytes, k, b'{', b'}')
+                {
+                    return (
+                        Some(InlineSpanEntry {
+                            block_start: seq_start,
+                            block_end: close_brace + 1,
+                            body_start: k + 1,
+                            body_end: close_brace,
+                            visibility,
+                            mod_ident,
+                            preserved_attrs: local_preserved,
+                        }),
+                        close_brace + 1,
+                    );
+                }
+            }
+        }
+    }
+    (None, cursor.max(seq_start + 1))
 }
 
 /// Lexer-safe extractor for top-level `#[cfg(test)] mod <name> { ... }` blocks in a Rust file.
@@ -1774,98 +1869,26 @@ fn parse_rust_ident_at(bytes: &[u8], start: usize) -> Option<usize> {
 /// non-module `#[cfg(test)]` items intact.
 fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTests> {
     let bytes = source.as_bytes();
-    let len = bytes.len();
-    struct SpanEntry {
-        block_start: usize,
-        block_end: usize,
-        body_start: usize,
-        body_end: usize,
-        visibility: String,
-        mod_ident: String,
-        preserved_attrs: Vec<String>,
-    }
-    let mut spans: Vec<SpanEntry> = Vec::new();
+    let mut spans: Vec<InlineSpanEntry> = Vec::new();
     let mut brace_depth = 0usize;
     let mut i = 0usize;
 
-    while i < len {
+    while let Some(&b) = bytes.get(i) {
         if let Some(next) = skip_rust_non_code(bytes, i) {
             i = next;
             continue;
         }
-        if brace_depth == 0 && bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
-            let seq_start = i;
-            let mut cursor = i;
-            let mut has_cfg_test = false;
-            let mut local_preserved: Vec<String> = Vec::new();
-
-            while cursor + 1 < len && bytes[cursor] == b'#' && bytes[cursor + 1] == b'[' {
-                let Some(close_bracket) = find_matching_rust_delim(bytes, cursor + 1, b'[', b']')
-                else {
-                    break;
-                };
-                let inner = &source[cursor + 2..close_bracket];
-                let compact: String = inner.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-                if compact == "cfg(test)" {
-                    has_cfg_test = true;
-                } else {
-                    local_preserved.push(source[cursor..=close_bracket].to_string());
-                }
-                cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
+        if brace_depth == 0 && b == b'#' && bytes.get(i + 1) == Some(&b'[') {
+            let (entry, next_i) = try_parse_inline_cfg_test_mod(source, bytes, i);
+            if let Some(sp) = entry {
+                spans.push(sp);
             }
-
-            if has_cfg_test {
-                let mut k = cursor;
-                // Optional visibility: `pub` or `pub(...)`
-                let vis_start = k;
-                let mut vis_end = k;
-                if let Some(id_end) = parse_rust_ident_at(bytes, k)
-                    && &source[k..id_end] == "pub"
-                {
-                    vis_end = id_end;
-                    k = skip_rust_ws_and_comments(bytes, id_end);
-                    if k < len
-                        && bytes[k] == b'('
-                        && let Some(close_paren) = find_matching_rust_delim(bytes, k, b'(', b')')
-                    {
-                        vis_end = close_paren + 1;
-                        k = skip_rust_ws_and_comments(bytes, close_paren + 1);
-                    }
-                }
-                let visibility = source[vis_start..vis_end].trim().to_string();
-                if let Some(id_end) = parse_rust_ident_at(bytes, k)
-                    && &source[k..id_end] == "mod"
-                {
-                    k = skip_rust_ws_and_comments(bytes, id_end);
-                    if let Some(mod_name_end) = parse_rust_ident_at(bytes, k) {
-                        let mod_ident = source[k..mod_name_end].to_string();
-                        k = skip_rust_ws_and_comments(bytes, mod_name_end);
-                        if k < len
-                            && bytes[k] == b'{'
-                            && let Some(close_brace) =
-                                find_matching_rust_delim(bytes, k, b'{', b'}')
-                        {
-                            spans.push(SpanEntry {
-                                block_start: seq_start,
-                                block_end: close_brace + 1,
-                                body_start: k + 1,
-                                body_end: close_brace,
-                                visibility,
-                                mod_ident,
-                                preserved_attrs: local_preserved,
-                            });
-                            i = close_brace + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-            i = cursor.max(seq_start + 1);
+            i = next_i;
             continue;
         }
-        if bytes[i] == b'{' {
+        if b == b'{' {
             brace_depth += 1;
-        } else if bytes[i] == b'}' {
+        } else if b == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
         }
         i += 1;
@@ -1878,18 +1901,18 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
     let mut modules = Vec::with_capacity(spans.len());
     let mut last = 0usize;
     for sp in spans {
-        stripped.push_str(&source[last..sp.block_start]);
+        stripped.push_str(source.get(last..sp.block_start)?);
         last = sp.block_end;
         modules.push(InlineRustModuleSpec {
             block_start: sp.block_start,
             block_end: sp.block_end,
             visibility: sp.visibility,
             mod_ident: sp.mod_ident,
-            body: source[sp.body_start..sp.body_end].to_string(),
+            body: source.get(sp.body_start..sp.body_end)?.to_string(),
             preserved_attrs: sp.preserved_attrs,
         });
     }
-    stripped.push_str(&source[last..]);
+    stripped.push_str(source.get(last..)?);
 
     Some(ExtractedInlineRustTests {
         stripped_source: stripped,
@@ -1900,9 +1923,7 @@ fn split_inline_rust_cfg_test_mod(source: &str) -> Option<ExtractedInlineRustTes
 fn rebase_relative_rust_path_attr(rel_prefix: &str, raw_path: &str) -> String {
     let norm = raw_path.replace('\\', "/");
     if norm.starts_with('/')
-        || (norm.len() >= 2
-            && norm.as_bytes()[0].is_ascii_alphabetic()
-            && norm.as_bytes()[1] == b':')
+        || matches!(norm.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
     {
         return raw_path.to_string();
     }
@@ -1936,6 +1957,87 @@ fn parse_rust_path_attr_string(attr_text: &str) -> Option<String> {
     None
 }
 
+struct ChildModRewriteStep {
+    replacement: Option<(usize, usize, String)>,
+    next_index: usize,
+}
+
+fn try_rewrite_out_of_line_child_mod(
+    body: &str,
+    bytes: &[u8],
+    start: usize,
+    cand_dir: &str,
+    rel_prefix: &str,
+    repo_paths: &HashSet<String>,
+) -> Option<ChildModRewriteStep> {
+    let mut cursor = start;
+    let mut path_attr_span: Option<(usize, usize, String)> = None;
+    while bytes.get(cursor) == Some(&b'#') && bytes.get(cursor + 1) == Some(&b'[') {
+        let Some(close_bracket) = find_matching_rust_delim(bytes, cursor + 1, b'[', b']') else {
+            break;
+        };
+        if let Some(attr_slice) = body.get(cursor..=close_bracket)
+            && let Some(raw_val) = parse_rust_path_attr_string(attr_slice)
+        {
+            path_attr_span = Some((cursor, close_bracket + 1, raw_val));
+        }
+        cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
+    }
+
+    let decl_start = cursor;
+    let (_, mut k) = skip_rust_optional_visibility(body, bytes, cursor);
+    if let Some(id_end) = parse_rust_ident_at(bytes, k)
+        && body.get(k..id_end) == Some("mod")
+    {
+        k = skip_rust_ws_and_comments(bytes, id_end);
+        if let Some(child_end) = parse_rust_ident_at(bytes, k)
+            && let Some(child_raw) = body.get(k..child_end)
+        {
+            let child_clean = child_raw.strip_prefix("r#").unwrap_or(child_raw);
+            k = skip_rust_ws_and_comments(bytes, child_end);
+            if bytes.get(k) == Some(&b';') {
+                let replacement = if let Some((attr_start, attr_end, raw_val)) = path_attr_span {
+                    let rebased = rebase_relative_rust_path_attr(rel_prefix, &raw_val);
+                    (rebased != raw_val)
+                        .then(|| (attr_start, attr_end, format!("#[path = \"{rebased}\"]")))
+                } else {
+                    let file_rel = format!("{rel_prefix}/{child_clean}.rs");
+                    let dir_rel = format!("{rel_prefix}/{child_clean}/mod.rs");
+                    let full_file = if cand_dir.is_empty() {
+                        file_rel.clone()
+                    } else {
+                        format!("{cand_dir}/{file_rel}")
+                    };
+                    let full_dir = if cand_dir.is_empty() {
+                        dir_rel.clone()
+                    } else {
+                        format!("{cand_dir}/{dir_rel}")
+                    };
+                    if repo_paths.contains(&full_file) {
+                        Some((
+                            decl_start,
+                            decl_start,
+                            format!("#[path = \"{file_rel}\"]\n"),
+                        ))
+                    } else if repo_paths.contains(&full_dir) {
+                        Some((decl_start, decl_start, format!("#[path = \"{dir_rel}\"]\n")))
+                    } else {
+                        None
+                    }
+                };
+                return Some(ChildModRewriteStep {
+                    replacement,
+                    next_index: k + 1,
+                });
+            }
+        }
+    }
+    (cursor > start).then_some(ChildModRewriteStep {
+        replacement: None,
+        next_index: cursor,
+    })
+}
+
 /// Rewrites top-level out-of-line child module declarations (`mod fixtures;` and
 /// `#[path = "..."] mod fixtures;`) inside an extracted inline `#[cfg(test)] mod <mod_ident>`
 /// body so child-module lookup resolves relative to the original inline module directory
@@ -1965,104 +2067,34 @@ fn rewrite_inline_rust_out_of_line_child_mods(
     };
 
     let bytes = body.as_bytes();
-    let len = bytes.len();
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut brace_depth = 0usize;
     let mut i = 0usize;
 
-    while i < len {
+    while let Some(&b) = bytes.get(i) {
         if let Some(next) = skip_rust_non_code(bytes, i) {
             i = next;
             continue;
         }
-        if brace_depth == 0 {
-            let mut cursor = i;
-            let mut path_attr_span: Option<(usize, usize, String)> = None;
-            if bytes[cursor] == b'#' && cursor + 1 < len && bytes[cursor + 1] == b'[' {
-                while cursor + 1 < len && bytes[cursor] == b'#' && bytes[cursor + 1] == b'[' {
-                    let Some(close_bracket) =
-                        find_matching_rust_delim(bytes, cursor + 1, b'[', b']')
-                    else {
-                        break;
-                    };
-                    let attr_slice = &body[cursor..=close_bracket];
-                    if let Some(raw_val) = parse_rust_path_attr_string(attr_slice) {
-                        path_attr_span = Some((cursor, close_bracket + 1, raw_val));
-                    }
-                    cursor = skip_rust_ws_and_comments(bytes, close_bracket + 1);
-                }
+        if brace_depth == 0
+            && let Some(step) = try_rewrite_out_of_line_child_mod(
+                body,
+                bytes,
+                i,
+                &cand_dir,
+                &rel_prefix,
+                repo_paths,
+            )
+        {
+            if let Some(r) = step.replacement {
+                replacements.push(r);
             }
-            let decl_start = cursor;
-            let mut k = cursor;
-            if let Some(id_end) = parse_rust_ident_at(bytes, k)
-                && &body[k..id_end] == "pub"
-            {
-                k = skip_rust_ws_and_comments(bytes, id_end);
-                if k < len
-                    && bytes[k] == b'('
-                    && let Some(close_paren) = find_matching_rust_delim(bytes, k, b'(', b')')
-                {
-                    k = skip_rust_ws_and_comments(bytes, close_paren + 1);
-                }
-            }
-            if let Some(id_end) = parse_rust_ident_at(bytes, k)
-                && &body[k..id_end] == "mod"
-            {
-                k = skip_rust_ws_and_comments(bytes, id_end);
-                if let Some(child_end) = parse_rust_ident_at(bytes, k) {
-                    let child_raw = &body[k..child_end];
-                    let child_clean = child_raw.strip_prefix("r#").unwrap_or(child_raw);
-                    k = skip_rust_ws_and_comments(bytes, child_end);
-                    if k < len && bytes[k] == b';' {
-                        if let Some((attr_start, attr_end, raw_val)) = path_attr_span {
-                            let rebased = rebase_relative_rust_path_attr(&rel_prefix, &raw_val);
-                            if rebased != raw_val {
-                                replacements.push((
-                                    attr_start,
-                                    attr_end,
-                                    format!("#[path = \"{rebased}\"]"),
-                                ));
-                            }
-                        } else {
-                            let file_rel = format!("{rel_prefix}/{child_clean}.rs");
-                            let dir_rel = format!("{rel_prefix}/{child_clean}/mod.rs");
-                            let full_file = if cand_dir.is_empty() {
-                                file_rel.clone()
-                            } else {
-                                format!("{cand_dir}/{file_rel}")
-                            };
-                            let full_dir = if cand_dir.is_empty() {
-                                dir_rel.clone()
-                            } else {
-                                format!("{cand_dir}/{dir_rel}")
-                            };
-                            if repo_paths.contains(&full_file) {
-                                replacements.push((
-                                    decl_start,
-                                    decl_start,
-                                    format!("#[path = \"{file_rel}\"]\n"),
-                                ));
-                            } else if repo_paths.contains(&full_dir) {
-                                replacements.push((
-                                    decl_start,
-                                    decl_start,
-                                    format!("#[path = \"{dir_rel}\"]\n"),
-                                ));
-                            }
-                        }
-                        i = k + 1;
-                        continue;
-                    }
-                }
-            }
-            if cursor > i {
-                i = cursor;
-                continue;
-            }
+            i = step.next_index;
+            continue;
         }
-        if bytes[i] == b'{' {
+        if b == b'{' {
             brace_depth += 1;
-        } else if bytes[i] == b'}' {
+        } else if b == b'}' {
             brace_depth = brace_depth.saturating_sub(1);
         }
         i += 1;
@@ -2074,11 +2106,15 @@ fn rewrite_inline_rust_out_of_line_child_mods(
     let mut out = String::with_capacity(body.len() + replacements.len() * 48);
     let mut last = 0usize;
     for (start, end, repl) in replacements {
-        out.push_str(&body[last..start]);
+        if let Some(seg) = body.get(last..start) {
+            out.push_str(seg);
+        }
         out.push_str(&repl);
         last = end;
     }
-    out.push_str(&body[last..]);
+    if let Some(tail) = body.get(last..) {
+        out.push_str(tail);
+    }
     out
 }
 
@@ -2110,32 +2146,40 @@ fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) 
         let mut buf = String::with_capacity(raw.len() + decls.len() * 64);
         let mut last = 0usize;
         for m in &extracted.modules {
-            buf.push_str(&raw[last..m.block_start]);
+            if let Some(before) = raw.get(last..m.block_start) {
+                buf.push_str(before);
+            }
             last = m.block_end;
             let matched_idx = decls
                 .iter()
                 .enumerate()
                 .find(|(idx, d)| {
-                    !placed[*idx]
+                    !placed.get(*idx).copied().unwrap_or(true)
                         && d.mod_ident == m.mod_ident
                         && d.preserved_attrs == m.preserved_attrs
                 })
                 .or_else(|| {
-                    decls
-                        .iter()
-                        .enumerate()
-                        .find(|(idx, d)| !placed[*idx] && d.mod_ident == m.mod_ident)
+                    decls.iter().enumerate().find(|(idx, d)| {
+                        !placed.get(*idx).copied().unwrap_or(true) && d.mod_ident == m.mod_ident
+                    })
                 })
                 .map(|(idx, _)| idx);
             if let Some(idx) = matched_idx {
-                placed[idx] = true;
-                buf.push_str(&format_inline_rust_host_decl(&decls[idx]));
-            } else if crate::cargo_verify::extract_rust_test_names(&m.body).is_empty() {
-                // Keep helper-only `#[cfg(test)] mod support` intact in controls!
-                buf.push_str(&raw[m.block_start..m.block_end]);
+                if let Some(flag) = placed.get_mut(idx) {
+                    *flag = true;
+                }
+                if let Some(decl) = decls.get(idx) {
+                    buf.push_str(&format_inline_rust_host_decl(decl));
+                }
+            } else if crate::cargo_verify::extract_rust_test_names(&m.body).is_empty()
+                && let Some(orig) = raw.get(m.block_start..m.block_end)
+            {
+                buf.push_str(orig);
             }
         }
-        buf.push_str(&raw[last..]);
+        if let Some(tail) = raw.get(last..) {
+            buf.push_str(tail);
+        }
         buf
     } else {
         raw.to_string()
@@ -2144,7 +2188,7 @@ fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) 
     let remaining: Vec<&InlineRustHostModuleDecl> = decls
         .iter()
         .enumerate()
-        .filter_map(|(idx, d)| (!placed[idx]).then_some(d))
+        .filter_map(|(idx, d)| (!placed.get(idx).copied().unwrap_or(true)).then_some(d))
         .collect();
     if !remaining.is_empty() {
         out = out.trim_end().to_string();
@@ -2176,7 +2220,7 @@ pub fn is_auto_discoverable_regression_test_path(rel_path: &str) -> bool {
     let lower = norm.to_ascii_lowercase();
     let filename = lower.rsplit('/').next().unwrap_or("");
     let segments: Vec<&str> = lower.split('/').collect();
-    let dir_segments = &segments[..segments.len().saturating_sub(1)];
+    let dir_segments = segments.split_last().map_or(&[][..], |(_, dirs)| dirs);
 
     if lower.ends_with(".rs") {
         return dir_segments.contains(&"tests");
@@ -2199,6 +2243,31 @@ pub fn is_auto_discoverable_regression_test_path(rel_path: &str) -> bool {
             .any(|s| matches!(*s, "test" | "tests" | "__tests__"))
 }
 
+fn build_read_only_git_command(
+    repo_root: &Path,
+    subcommand_args: &[&str],
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_root)
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
+        .args(subcommand_args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GCM_INTERACTIVE", "Never");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Returns the set of canonical relative paths that exist as regular blobs (`100644`) with the
 /// exact same Git blob OID across EVERY revision in `refs` (argv-only, zero shells).
 /// Returns `None` if `repo_root` is not a Git repository or any ref cannot be resolved.
@@ -2208,32 +2277,8 @@ pub fn list_common_unchanged_git_files(repo_root: &Path, refs: &[&str]) -> Optio
     }
     let mut common: Option<HashMap<String, String>> = None;
     for git_ref in refs {
-        let mut cmd = std::process::Command::new("git");
-        cmd.arg("-C")
-            .arg(repo_root)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.pager=cat",
-                "ls-tree",
-                "-r",
-                "-z",
-                git_ref.trim(),
-            ])
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GCM_INTERACTIVE", "Never");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let mut cmd =
+            build_read_only_git_command(repo_root, &["ls-tree", "-r", "-z", git_ref.trim()]);
         let out = cmd.output().ok()?;
         if !out.status.success() {
             return None;
@@ -2246,7 +2291,10 @@ pub fn list_common_unchanged_git_files(repo_root: &Path, refs: &[&str]) -> Optio
             let Some(tab) = record.iter().position(|&b| b == b'\t') else {
                 continue;
             };
-            let Ok(header) = std::str::from_utf8(&record[..tab]) else {
+            let Some((header_bytes, rest_bytes)) = record.split_at_checked(tab) else {
+                continue;
+            };
+            let Ok(header) = std::str::from_utf8(header_bytes) else {
                 continue;
             };
             let mut parts = header.split(' ');
@@ -2258,7 +2306,10 @@ pub fn list_common_unchanged_git_files(repo_root: &Path, refs: &[&str]) -> Optio
             if mode != "100644" || obj_type != "blob" {
                 continue;
             }
-            let Ok(path_str) = std::str::from_utf8(&record[tab + 1..]) else {
+            let Some(path_bytes) = rest_bytes.get(1..) else {
+                continue;
+            };
+            let Ok(path_str) = std::str::from_utf8(path_bytes) else {
                 continue;
             };
             let Ok(safe) = assert_safe_relative_path(path_str, &[".".to_string()]) else {
@@ -2287,14 +2338,9 @@ pub fn discover_changed_regression_tests(
     if !is_safe_git_diff_ref(before) || !is_safe_git_diff_ref(after) {
         return Err("GIT_REGRESSION_REF_INVALID".to_string());
     }
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(repo_root)
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
+    let mut cmd = build_read_only_git_command(
+        repo_root,
+        &[
             "diff",
             "--name-only",
             "--diff-filter=AM",
@@ -2302,20 +2348,8 @@ pub fn discover_changed_regression_tests(
             before.trim(),
             after.trim(),
             "--",
-        ])
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GCM_INTERACTIVE", "Never");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+        ],
+    );
     let out = cmd
         .output()
         .map_err(|_| "GIT_DIFF_DISCOVERY_FAILED".to_string())?;
@@ -2348,36 +2382,10 @@ pub fn discover_changed_regression_tests(
     }
     changed_rust_src.sort();
     changed_rust_src.dedup();
-    // Fallback for idiomatic Rust inline `#[cfg(test)] mod tests { ... }` modules inside `src/`:
-    // inspect changed `src/*.rs` blobs at `after` when no dedicated test file changed.
     let mut inline_candidates = Vec::new();
     for rel in changed_rust_src.into_iter().take(32) {
         let spec = format!("{}:{rel}", after.trim());
-        let mut show_cmd = std::process::Command::new("git");
-        show_cmd
-            .arg("-C")
-            .arg(repo_root)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.pager=cat",
-                "show",
-                &spec,
-            ])
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GCM_INTERACTIVE", "Never");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            show_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        let mut show_cmd = build_read_only_git_command(repo_root, &["show", &spec]);
         let Ok(show_out) = show_cmd.output() else {
             continue;
         };
@@ -2539,11 +2547,374 @@ pub async fn qualify_git_regression_v2_with_exec(
     qualify(options, "container", exec).await
 }
 
-async fn qualify(
+struct InlineRustPlan {
+    candidate_files: Vec<(String, String)>,
+    reference_host: String,
+    target_host: String,
+    neutral_host: String,
+}
+
+fn plan_inline_rust_modules(
+    is_cargo_test: bool,
+    candidate_contents: &[(String, String)],
+    revisions: &[ResolvedRevision; 3],
+) -> Result<IndexMap<String, InlineRustPlan>, String> {
+    let [reference, target, neutral] = revisions;
+    let mut inline_rust_plans = IndexMap::new();
+    let mut generated_keys = HashSet::new();
+    for (file_index, (test, candidate_content)) in candidate_contents.iter().enumerate() {
+        if !(is_cargo_test && is_rust_src_file(test) && target.entries.contains_key(test)) {
+            continue;
+        }
+        let extracted = split_inline_rust_cfg_test_mod(candidate_content)
+            .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+        let has_any_test = extracted
+            .modules
+            .iter()
+            .any(|m| !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty());
+        if !has_any_test {
+            return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
+        }
+        let target_entry = target
+            .entries
+            .get(test)
+            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+        let neutral_entry = neutral
+            .entries
+            .get(test)
+            .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
+        let target_raw = require_utf8_entry(
+            target_entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        let neutral_raw = require_utf8_entry(
+            neutral_entry,
+            MAXIMUM_OVERLAY_BYTES,
+            "GIT_WORLD_OVERLAY_UNSUPPORTED",
+        )?;
+        let target_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&target_raw)
+            .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
+            .unwrap_or_default();
+        let neutral_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&neutral_raw)
+            .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
+            .unwrap_or_default();
+        let modules_to_stage: Vec<InlineRustModuleSpec> = extracted
+            .modules
+            .into_iter()
+            .filter(|m| {
+                !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty()
+                    || !target_mod_idents.contains(&m.mod_ident)
+                    || !neutral_mod_idents.contains(&m.mod_ident)
+            })
+            .collect();
+        let total_mods = modules_to_stage.len();
+        let ref_paths: HashSet<String> = reference.entries.keys().cloned().collect();
+        let mut candidate_files: Vec<(String, String)> = Vec::with_capacity(total_mods);
+        let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
+        let mut total_cand_bytes = 0usize;
+        for (idx, module) in modules_to_stage.into_iter().enumerate() {
+            let (mut cand_raw, mut path_attr) =
+                inline_rust_candidate_spec(test, idx, total_mods)
+                    .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
+            if generated_keys.contains(&portable_path_key(&cand_raw)?) {
+                cand_raw = format!("{}__file_{file_index}.rs", cand_raw.trim_end_matches(".rs"));
+                path_attr = format!(
+                    "{}__file_{file_index}.rs",
+                    path_attr.trim_end_matches(".rs")
+                );
+            }
+            let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
+            let cand_key = portable_path_key(&candidate_path)?;
+            if !generated_keys.insert(cand_key) {
+                return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
+            }
+            for rev in revisions {
+                for existing in rev.entries.keys() {
+                    if file_paths_conflict(existing, &candidate_path)? {
+                        return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
+                    }
+                }
+            }
+            let rewritten_body = rewrite_inline_rust_out_of_line_child_mods(
+                &module.body,
+                test,
+                &module.mod_ident,
+                &ref_paths,
+            );
+            total_cand_bytes = total_cand_bytes.saturating_add(rewritten_body.len());
+            if total_cand_bytes > MAXIMUM_CANDIDATE_BYTES {
+                return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
+            }
+            candidate_files.push((candidate_path, rewritten_body));
+            decls.push(InlineRustHostModuleDecl {
+                visibility: module.visibility,
+                mod_ident: module.mod_ident,
+                path_attr,
+                preserved_attrs: module.preserved_attrs,
+            });
+        }
+        let reference_host = build_inline_rust_host_source(candidate_content, &decls);
+        let target_host = build_inline_rust_host_source(&target_raw, &decls);
+        let neutral_host = build_inline_rust_host_source(&neutral_raw, &decls);
+        if target_host.len() > MAXIMUM_OVERLAY_BYTES || neutral_host.len() > MAXIMUM_OVERLAY_BYTES {
+            return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+        }
+        inline_rust_plans.insert(
+            test.clone(),
+            InlineRustPlan {
+                candidate_files,
+                reference_host,
+                target_host,
+                neutral_host,
+            },
+        );
+    }
+    Ok(inline_rust_plans)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_topology_changed_overlays(
+    request: &Value,
+    revisions: &[ResolvedRevision; 3],
+    world_files: [&Vec<Value>; 3],
+    snapshot_entries: &IndexMap<&str, &GitTreeEntry>,
+    inline_rust_plans: &IndexMap<String, InlineRustPlan>,
+    effective_candidate_roots: &[String],
+    is_cargo_test: bool,
+    total_written: usize,
+) -> Result<(), String> {
+    let excludes = crate::verify::campaign_excludes(request, &[])?;
+    let mut bytes = 0usize;
+    for (rev, files) in revisions.iter().zip(world_files) {
+        let mut world_bytes = total_written;
+        if files.len() > 1_000 {
+            return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+        }
+        let mut package_relative = HashSet::new();
+        if is_cargo_test {
+            for candidate in effective_candidate_roots {
+                if let Some(manifest) = nearest_manifest_in_revision(&rev.entries, candidate)
+                    && let Some(prefix) = manifest.strip_suffix("/Cargo.toml")
+                    && let Some(rel) = candidate
+                        .strip_prefix(prefix)
+                        .and_then(|s| s.strip_prefix('/'))
+                {
+                    package_relative.insert(portable_path_key(rel)?);
+                }
+            }
+        }
+        for file in files {
+            let path = file
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("GIT_WORLD_OVERLAY_UNSUPPORTED")?;
+            let content = file
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or("GIT_WORLD_OVERLAY_UNSUPPORTED")?;
+            let key = portable_path_key(path)?;
+            if !snapshot_entries.contains_key(path) && package_relative.contains(&key) {
+                return Err("GIT_PATH_TOPOLOGY_COLLISION".to_string());
+            }
+            if path.chars().count() > 512
+                || content.contains('\0')
+                || key.split('/').any(|part| excludes.contains(part))
+            {
+                return Err("GIT_WORLD_OVERLAY_UNSUPPORTED".to_string());
+            }
+            bytes = bytes.saturating_add(content.len());
+            let replaced = snapshot_entries
+                .get(path)
+                .and_then(|entry| entry.bytes.as_ref().map(Vec::len))
+                .or_else(|| inline_rust_plans.get(path).map(|p| p.reference_host.len()))
+                .unwrap_or(0);
+            world_bytes = world_bytes
+                .saturating_sub(replaced)
+                .saturating_add(content.len());
+        }
+        if world_bytes > MAXIMUM_REPOSITORY_BYTES {
+            return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+        }
+    }
+    if bytes > MAXIMUM_OVERLAY_BYTES {
+        return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+    }
+    Ok(())
+}
+
+fn validate_control_observations(
+    source_manifest: &Value,
+    campaign_diagnostics: &[String],
+) -> Result<(), String> {
+    let observations = source_manifest
+        .get("observations")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "GIT_BASE_TESTS_NOT_DISCOVERED".to_string())?;
+    for wid in ["fixed", "known-bug", "neutral"] {
+        let matching: Vec<&Value> = observations
+            .iter()
+            .filter(|o| {
+                o.get("candidateId").is_some_and(Value::is_null)
+                    && o.get("worldId").and_then(Value::as_str) == Some(wid)
+            })
+            .collect();
+        if matching.len() != 2
+            || matching.iter().any(|o| {
+                o.get("outcome").and_then(Value::as_str) != Some("PASS")
+                    || o.get("testsDiscovered")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        < 1
+                    || !matches!(o.get("attempt").and_then(Value::as_u64), Some(1 | 2))
+            })
+        {
+            let summary = matching
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{}(tests={})",
+                        o.get("outcome")
+                            .and_then(Value::as_str)
+                            .unwrap_or("UNKNOWN"),
+                        o.get("testsDiscovered")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let control_prefix = format!("control:{wid}:");
+            let diag_hint = campaign_diagnostics
+                .iter()
+                .find(|d| d.starts_with(&control_prefix))
+                .or_else(|| campaign_diagnostics.first())
+                .map(|d| d.replace(['\r', '\n'], " "))
+                .map(|d| d.chars().take(200).collect::<String>());
+            let detail = match diag_hint {
+                Some(hint) if !hint.is_empty() => format!(
+                    "GIT_BASE_TESTS_NOT_DISCOVERED: control world '{wid}' failed [{summary}] ({hint})"
+                ),
+                _ => format!(
+                    "GIT_BASE_TESTS_NOT_DISCOVERED: control world '{wid}' failed [{summary}]"
+                ),
+            };
+            return Err(detail);
+        }
+    }
+    Ok(())
+}
+
+fn append_git_regression_limitations(
+    source_manifest: &mut Value,
+    is_cargo_test: bool,
+    is_vitest: bool,
+    is_bun_test: bool,
+    inferred_cargo_package: Option<&str>,
+    neutral_repeats_reference: bool,
+) {
+    let Some(lims) = source_manifest
+        .get_mut("limitations")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    lims.push(Value::String(
+        "Git regression qualification covers committed revisions only; dirty checkout content is ignored."
+            .to_string(),
+    ));
+    lims.push(Value::String(if is_cargo_test {
+        "Git regression qualification used the native Cargo test adapter on committed revisions."
+            .to_string()
+    } else if is_vitest {
+        "Git regression qualification used the native Vitest adapter on committed revisions."
+            .to_string()
+    } else if is_bun_test {
+        "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies."
+            .to_string()
+    } else {
+        "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies."
+            .to_string()
+    }));
+    if let Some(inferred_pkg) = inferred_cargo_package {
+        lims.push(Value::String(format!(
+            "Cargo workspace package '{inferred_pkg}' was inferred from the selected test paths and sealed in adapter.package."
+        )));
+    }
+    lims.push(Value::String(if neutral_repeats_reference {
+        "The neutral control repeats the fixed tree and provides no independent robustness evidence."
+            .to_string()
+    } else {
+        "The operator supplied the neutral revision and reason; AssertLedger does not infer its independence."
+            .to_string()
+    }));
+    lims.push(Value::String(
+        "Manifest integrity binds recorded Git provenance but replay does not independently authenticate Git objects or execution."
+            .to_string(),
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_git_regression_outputs(
+    repository: &Path,
+    out: &str,
+    out_target: &Path,
+    request: &Value,
+    sealed: &Value,
+    options: &GitRegressionOptions,
+    tests: &[String],
+    inline_rust_plans: &IndexMap<String, InlineRustPlan>,
+    effective_candidate_roots: &[String],
+    seq: u64,
+    sync_last_manifest: bool,
+) -> Result<(), String> {
+    let mut summary_text = render_git_regression_summary(sealed, options)?;
+    if tests.len() > 1 || !inline_rust_plans.is_empty() {
+        summary_text.push_str("\nSelected candidate files:\n");
+        for path in effective_candidate_roots {
+            summary_text.push_str(&format!("- {path}\n"));
+        }
+    }
+
+    verify_no_symlink_components(repository, out)?;
+    let req_path = out_target.join("executed-request.json");
+    let summary_path = out_target.join("summary.md");
+    let manifest_path = out_target.join("manifest.json");
+    for target_file in [&req_path, &summary_path, &manifest_path] {
+        if let Ok(m) = std::fs::symlink_metadata(target_file)
+            && (assertledger_engine::scan::is_symlink_or_reparse_dir(&m)
+                || !m.file_type().is_file())
+        {
+            return Err("GIT_REGRESSION_OUTPUT_SYMLINK_FORBIDDEN".to_string());
+        }
+    }
+    let req_text = format!("{}\n", canonicalize(request)?);
+    let manifest_text = format!("{}\n", canonicalize(sealed)?);
+    std::fs::write(&req_path, req_text).map_err(|e| e.to_string())?;
+    std::fs::write(&summary_path, summary_text).map_err(|e| e.to_string())?;
+    let pending = out_target.join(format!(".manifest-{seq}.tmp"));
+    std::fs::write(&pending, &manifest_text).map_err(|e| e.to_string())?;
+    std::fs::rename(&pending, &manifest_path).map_err(|e| e.to_string())?;
+    if sync_last_manifest {
+        sync_verified_last_manifest(repository, &manifest_text, seq);
+    }
+    Ok(())
+}
+
+struct ValidatedQualifyInputs {
+    container_cfg: Option<ResolvedContainerCfg>,
+    tests: Vec<String>,
+    test: String,
+    base_tests: Vec<String>,
+    out: String,
+    repository: PathBuf,
+}
+
+fn validate_qualify_inputs(
     options: &GitRegressionOptions,
     mode: &str,
-    exec: GitRegressionExecOptions,
-) -> Result<Value, String> {
+    exec: &GitRegressionExecOptions,
+) -> Result<ValidatedQualifyInputs, String> {
     if mode == "trusted-local" && options.container.is_some() {
         return Err("ISOLATION_MODE_CONFLICT".to_string());
     }
@@ -2584,7 +2955,10 @@ async fn qualify(
     };
 
     let tests = validate_git_regression_test_paths(&options.test, &exec.extra_tests)?;
-    let test = tests[0].clone();
+    let test = tests
+        .first()
+        .cloned()
+        .ok_or_else(|| "GIT_REGRESSION_TEST_INVALID".to_string())?;
     let base_tests = validate_git_regression_base_test_paths(&tests, &options.base_tests)?;
     let out = assert_safe_relative_path(&options.out, &[".".to_string()])?;
     for seg in out.split('/') {
@@ -2627,12 +3001,481 @@ async fn qualify(
         return Err("GIT_REPOSITORY_INVALID".to_string());
     }
 
+    Ok(ValidatedQualifyInputs {
+        container_cfg,
+        tests,
+        test,
+        base_tests,
+        out,
+        repository,
+    })
+}
+
+fn write_inline_rust_snapshot_hosts(
+    snapshot: &Path,
+    inline_rust_plans: &IndexMap<String, InlineRustPlan>,
+    total_written: &mut usize,
+) -> Result<(), String> {
+    for (test, plan) in inline_rust_plans {
+        *total_written = total_written.saturating_add(plan.reference_host.len());
+        if *total_written > MAXIMUM_REPOSITORY_BYTES {
+            return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
+        }
+        let host_path = snapshot.join(test);
+        if let Some(parent) = host_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut hf = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&host_path)
+            .map_err(|e| e.to_string())?;
+        hf.write_all(plan.reference_host.as_bytes())
+            .map_err(|e| e.to_string())?;
+
+        for (cand_path, _) in &plan.candidate_files {
+            let empty_cand_path = snapshot.join(cand_path);
+            if let Some(parent) = empty_cand_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let _cf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&empty_cand_path)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn append_inline_rust_world_overlays(
+    inline_rust_plans: &IndexMap<String, InlineRustPlan>,
+    known_bug_files: &mut Vec<Value>,
+    neutral_files: &mut Vec<Value>,
+) -> Result<(), String> {
+    for (test, plan) in inline_rust_plans {
+        if plan.target_host != plan.reference_host {
+            let current_bytes: usize = known_bug_files
+                .iter()
+                .filter_map(|v| v.get("content").and_then(Value::as_str).map(str::len))
+                .sum();
+            if current_bytes.saturating_add(plan.target_host.len()) > MAXIMUM_OVERLAY_BYTES {
+                return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+            }
+            known_bug_files.push(json!({ "path": test, "content": plan.target_host }));
+        }
+        if plan.neutral_host != plan.reference_host {
+            let current_bytes: usize = neutral_files
+                .iter()
+                .filter_map(|v| v.get("content").and_then(Value::as_str).map(str::len))
+                .sum();
+            if current_bytes.saturating_add(plan.neutral_host.len()) > MAXIMUM_OVERLAY_BYTES {
+                return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
+            }
+            neutral_files.push(json!({ "path": test, "content": plan.neutral_host }));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_git_regression_campaign_request(
+    snapshot: &Path,
+    adapter: &str,
+    base_tests: &[String],
+    cargo_base_test_names: &[String],
+    effective_cargo_package: Option<&str>,
+    configured_cargo_test_target: Option<&str>,
+    configured_cargo_extra_args: Option<&[String]>,
+    configured_vitest_config: Option<&str>,
+    container_cfg: Option<&ResolvedContainerCfg>,
+    limits: &ContainerLimits,
+    effective_candidate_roots: &[String],
+    effective_candidate_files: &[Value],
+    effective_timeout_ms: u64,
+    revisions: &[ResolvedRevision; 3],
+    object_format: &str,
+    neutral_reason: &str,
+    fixed_files: &[Value],
+    known_bug_files: &[Value],
+    neutral_files: &[Value],
+) -> Result<Value, String> {
+    let [reference, target, neutral] = revisions;
+    let is_cargo_test = adapter == "cargo-test";
+    let is_vitest = adapter == "vitest";
+    let is_bun_test = adapter == "bun-test";
+    let is_container = container_cfg.is_some();
+
+    let adapter_value = if is_cargo_test {
+        let mut m = serde_json::Map::new();
+        m.insert("kind".to_string(), json!("cargo-test"));
+        m.insert("executable".to_string(), json!("cargo"));
+        m.insert("baseTests".to_string(), json!(cargo_base_test_names));
+        if let Some(pkg) = effective_cargo_package {
+            m.insert("package".to_string(), json!(pkg));
+        }
+        if let Some(t) = configured_cargo_test_target {
+            m.insert("testTarget".to_string(), json!(t));
+        }
+        if let Some(extra) = configured_cargo_extra_args {
+            m.insert("extraArgs".to_string(), json!(extra));
+        }
+        Value::Object(m)
+    } else if is_vitest {
+        let mut m = serde_json::Map::new();
+        m.insert("kind".to_string(), json!("vitest"));
+        m.insert("executable".to_string(), json!("vitest"));
+        m.insert("baseTestFiles".to_string(), json!(base_tests));
+        if let Some(cfg_path) = configured_vitest_config {
+            m.insert("config".to_string(), json!(cfg_path));
+        }
+        Value::Object(m)
+    } else if is_bun_test {
+        json!({
+            "kind": "bun-test",
+            "executable": "bun",
+            "baseTestFiles": base_tests,
+        })
+    } else {
+        json!({
+            "kind": "node-test",
+            "executable": "node",
+            "baseTestFiles": base_tests,
+        })
+    };
+
+    let isolation_value = if let Some((img, _, _)) = container_cfg {
+        json!({
+            "kind": "container",
+            "image": img,
+            "environment": [],
+            "limits": limits,
+        })
+    } else if is_cargo_test {
+        json!({
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": [
+                "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME"
+            ],
+        })
+    } else if is_bun_test || is_vitest {
+        json!({
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": [
+                "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"
+            ],
+        })
+    } else {
+        json!({
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"],
+        })
+    };
+
+    Ok(json!({
+        "schemaVersion": if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
+        "repository": {
+            "root": snapshot.to_string_lossy(),
+            "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],
+        },
+        "adapter": adapter_value,
+        "isolation": isolation_value,
+        "candidateRoots": effective_candidate_roots,
+        "budgets": {
+            "maximumCandidates": 1,
+            "maximumWorlds": 3,
+            "maximumExecutions": 12,
+            "maximumRepositoryFiles": MAXIMUM_REPOSITORY_FILES,
+            "maximumRepositoryBytes": MAXIMUM_REPOSITORY_BYTES,
+            "maximumWorldOverlayBytes": MAXIMUM_OVERLAY_BYTES,
+            "maximumCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
+            "maximumTotalCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
+            "timeoutMsPerExecution": effective_timeout_ms,
+            "maximumOutputBytes": if is_cargo_test { 262_144 } else { 65_536 },
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 2,
+            "minimumTargetWeightPermille": 1_000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"],
+        },
+        "worlds": [
+            {
+                "id": "fixed",
+                "kind": "REFERENCE",
+                "required": true,
+                "weight": 0,
+                "provenance": build_provenance(reference, object_format, "fixed revision with selected test removed for controls")?,
+                "files": fixed_files,
+            },
+            {
+                "id": "known-bug",
+                "kind": "TARGET",
+                "required": true,
+                "weight": 1,
+                "provenance": build_provenance(target, object_format, "known bug revision projected onto the fixed snapshot")?,
+                "files": known_bug_files,
+            },
+            {
+                "id": "neutral",
+                "kind": "NEUTRAL",
+                "required": true,
+                "weight": 0,
+                "provenance": build_provenance(neutral, object_format, neutral_reason)?,
+                "files": neutral_files,
+            },
+        ],
+        "candidates": [
+            {
+                "id": "git-regression-candidate",
+                "files": effective_candidate_files,
+            },
+        ],
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_git_regression_in_snapshot(
+    options: &GitRegressionOptions,
+    exec: &GitRegressionExecOptions,
+    inputs: &ValidatedQualifyInputs,
+    revisions: &[ResolvedRevision; 3],
+    object_format: &str,
+    adapter: &str,
+    configured_adapter_obj: Option<&Value>,
+    snapshot_entries: &IndexMap<&str, &GitTreeEntry>,
+    inline_rust_plans: &IndexMap<String, InlineRustPlan>,
+    selected: &HashSet<&str>,
+    topology_changed: bool,
+    effective_candidate_roots: &[String],
+    effective_candidate_files: &[Value],
+    out_target: &Path,
+    temp_root: &Path,
+    snapshot: &Path,
+    seq: u64,
+) -> Result<Value, String> {
+    let [reference, target, neutral] = revisions;
+    let is_cargo_test = adapter == "cargo-test";
+    let is_vitest = adapter == "vitest";
+    let is_bun_test = adapter == "bun-test";
+
+    let mut total_written = write_revision(snapshot_entries.values().copied(), snapshot)?;
+    write_inline_rust_snapshot_hosts(snapshot, inline_rust_plans, &mut total_written)?;
+
+    let configured_vitest_config = configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("vitest"))
+        .and_then(|a| a.get("config"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let configured_cargo_package = configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
+        .and_then(|a| a.get("package"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let configured_cargo_test_target = configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
+        .and_then(|a| a.get("testTarget"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let configured_cargo_extra_args: Option<Vec<String>> = configured_adapter_obj
+        .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
+        .and_then(|a| a.get("extraArgs"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    if !is_vitest
+        && !is_bun_test
+        && inputs
+            .tests
+            .iter()
+            .any(|p| p.ends_with(".jsx") || p.ends_with(".tsx"))
+    {
+        return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
+    }
+    let mut cargo_base_test_names: Vec<String> = Vec::new();
+    if is_cargo_test {
+        for bt in &inputs.base_tests {
+            if let Some(text) = reference
+                .entries
+                .get(bt)
+                .and_then(|e| e.bytes.as_deref())
+                .and_then(|b| std::str::from_utf8(b).ok())
+            {
+                for name in crate::cargo_verify::extract_rust_test_names(text) {
+                    if !cargo_base_test_names.contains(&name) {
+                        cargo_base_test_names.push(name);
+                    }
+                }
+            }
+        }
+        if cargo_base_test_names.is_empty() {
+            return Err("GIT_BASE_TESTS_NOT_DISCOVERED".to_string());
+        }
+    }
+
+    let default_timeout_ms: u64 = if is_cargo_test {
+        120_000
+    } else if inputs.container_cfg.is_some() || is_vitest {
+        30_000
+    } else {
+        15_000
+    };
+    let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
+    let fixed_files = changed_files(snapshot_entries, reference, selected, topology_changed)?;
+    let mut known_bug_files = changed_files(snapshot_entries, target, selected, topology_changed)?;
+    let mut neutral_files = changed_files(snapshot_entries, neutral, selected, topology_changed)?;
+    append_inline_rust_world_overlays(inline_rust_plans, &mut known_bug_files, &mut neutral_files)?;
+
+    let mut limits = ContainerLimits::default();
+    if is_cargo_test {
+        limits.memory_bytes = 2_147_483_648;
+        limits.temporary_directory_bytes = 268_435_456;
+        limits.pids = 512;
+    }
+    let inferred_cargo_package: Option<String> = if is_cargo_test
+        && configured_cargo_package.is_none()
+        && configured_cargo_test_target.is_none()
+        && !cargo_extra_args_forbid_package_inference(configured_cargo_extra_args.as_deref())
+    {
+        let mut selected_paths: Vec<String> = Vec::with_capacity(
+            inputs.tests.len() + effective_candidate_roots.len() + inputs.base_tests.len(),
+        );
+        selected_paths.extend(inputs.tests.iter().cloned());
+        selected_paths.extend(effective_candidate_roots.iter().cloned());
+        selected_paths.extend(inputs.base_tests.iter().cloned());
+        infer_cargo_workspace_package(
+            snapshot,
+            temp_root,
+            reference,
+            target,
+            neutral,
+            &selected_paths,
+            inputs.container_cfg.as_ref(),
+            &limits,
+        )
+        .await?
+    } else {
+        None
+    };
+    let effective_cargo_package = configured_cargo_package
+        .as_deref()
+        .or(inferred_cargo_package.as_deref());
+
+    let request = build_git_regression_campaign_request(
+        snapshot,
+        adapter,
+        &inputs.base_tests,
+        &cargo_base_test_names,
+        effective_cargo_package,
+        configured_cargo_test_target.as_deref(),
+        configured_cargo_extra_args.as_deref(),
+        configured_vitest_config.as_deref(),
+        inputs.container_cfg.as_ref(),
+        &limits,
+        effective_candidate_roots,
+        effective_candidate_files,
+        effective_timeout_ms,
+        revisions,
+        object_format,
+        &options.neutral_reason,
+        &fixed_files,
+        &known_bug_files,
+        &neutral_files,
+    )?;
+
+    if topology_changed {
+        validate_topology_changed_overlays(
+            &request,
+            revisions,
+            [&fixed_files, &known_bug_files, &neutral_files],
+            snapshot_entries,
+            inline_rust_plans,
+            effective_candidate_roots,
+            is_cargo_test,
+            total_written,
+        )?;
+    }
+
+    let (rt_cmd, rt_transport) = match &inputs.container_cfg {
+        Some((_, cmd, tr)) => (cmd.clone(), tr.clone()),
+        None => (None, None),
+    };
+    let forbidden = vec![
+        inputs.repository.to_string_lossy().into_owned(),
+        out_target.to_string_lossy().into_owned(),
+    ];
+    let verify_opts = VerifyCampaignOptions {
+        container_runtime_command: rt_cmd,
+        container_transport: rt_transport,
+        vitest_dependency_root: if is_vitest {
+            Some(inputs.repository.clone())
+        } else {
+            None
+        },
+    };
+    let (mut source_manifest, campaign_diagnostics) = with_runtime_trace(&forbidden, || {
+        verify_campaign_with_diagnostics(request.clone(), &verify_opts)
+    })
+    .await?;
+
+    validate_control_observations(&source_manifest, &campaign_diagnostics)?;
+    append_git_regression_limitations(
+        &mut source_manifest,
+        is_cargo_test,
+        is_vitest,
+        is_bun_test,
+        inferred_cargo_package.as_deref(),
+        neutral.tree == reference.tree,
+    );
+
+    let sealed = seal_manifest_artifact_value(source_manifest)?;
+    write_git_regression_outputs(
+        &inputs.repository,
+        &inputs.out,
+        out_target,
+        &request,
+        &sealed,
+        options,
+        &inputs.tests,
+        inline_rust_plans,
+        effective_candidate_roots,
+        seq,
+        exec.sync_last_manifest,
+    )?;
+    Ok(sealed)
+}
+
+async fn qualify(
+    options: &GitRegressionOptions,
+    mode: &str,
+    exec: GitRegressionExecOptions,
+) -> Result<Value, String> {
+    let inputs = validate_qualify_inputs(options, mode, &exec)?;
+
     let mut budget = GitBudget::new();
-    let object_format = repository_object_format(&repository, &mut budget).await?;
+    let object_format = repository_object_format(&inputs.repository, &mut budget).await?;
 
     let after_ref = options.after.as_deref().unwrap_or("HEAD");
     let reference = resolve_revision(
-        &repository,
+        &inputs.repository,
         after_ref,
         "reference",
         &object_format,
@@ -2640,7 +3483,7 @@ async fn qualify(
     )
     .await?;
     let target = resolve_revision(
-        &repository,
+        &inputs.repository,
         &options.before,
         "target",
         &object_format,
@@ -2648,7 +3491,7 @@ async fn qualify(
     )
     .await?;
     let neutral = resolve_revision(
-        &repository,
+        &inputs.repository,
         &options.neutral,
         "neutral",
         &object_format,
@@ -2659,7 +3502,7 @@ async fn qualify(
         return Err("GIT_BEFORE_AFTER_IDENTICAL".to_string());
     }
     if run_git_text(
-        &repository,
+        &inputs.repository,
         &[
             "merge-base",
             "--is-ancestor",
@@ -2676,15 +3519,14 @@ async fn qualify(
         return Err("GIT_BEFORE_NOT_ANCESTOR_OF_AFTER".to_string());
     }
 
-    let mut revisions = vec![reference, target, neutral];
-    load_blobs(&repository, &mut revisions, &mut budget).await?;
-    validate_base_tests(&revisions, &base_tests)?;
-    let is_cargo_test = test.ends_with(".rs");
+    let mut revisions = [reference, target, neutral];
+    load_blobs(&inputs.repository, &mut revisions, &mut budget).await?;
+    validate_base_tests(&revisions, &inputs.base_tests)?;
+    let is_cargo_test = inputs.test.ends_with(".rs");
 
-    let reference = &revisions[0];
-    let target = &revisions[1];
-    let neutral = &revisions[2];
-    let candidate_contents: Vec<(String, String)> = tests
+    let [reference, target, neutral] = &revisions;
+    let candidate_contents: Vec<(String, String)> = inputs
+        .tests
         .iter()
         .map(|path| {
             let entry = reference
@@ -2699,135 +3541,17 @@ async fn qualify(
             Ok((path.clone(), content))
         })
         .collect::<Result<_, String>>()?;
-    struct InlineRustPlan {
-        candidate_files: Vec<(String, String)>,
-        reference_host: String,
-        target_host: String,
-        neutral_host: String,
-    }
-    let mut inline_rust_plans = IndexMap::new();
-    let mut generated_keys = HashSet::new();
-    for (file_index, (test, candidate_content)) in candidate_contents.iter().enumerate() {
-        if is_cargo_test && is_rust_src_file(test) && target.entries.contains_key(test) {
-            let extracted = split_inline_rust_cfg_test_mod(candidate_content)
-                .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
-            let has_any_test = extracted
-                .modules
-                .iter()
-                .any(|m| !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty());
-            if !has_any_test {
-                return Err("GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string());
-            }
-            let target_entry = target
-                .entries
-                .get(test)
-                .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
-            let neutral_entry = neutral
-                .entries
-                .get(test)
-                .ok_or_else(|| "GIT_WORLD_OVERLAY_UNSUPPORTED".to_string())?;
-            let target_raw = require_utf8_entry(
-                target_entry,
-                MAXIMUM_OVERLAY_BYTES,
-                "GIT_WORLD_OVERLAY_UNSUPPORTED",
-            )?;
-            let neutral_raw = require_utf8_entry(
-                neutral_entry,
-                MAXIMUM_OVERLAY_BYTES,
-                "GIT_WORLD_OVERLAY_UNSUPPORTED",
-            )?;
-            let target_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&target_raw)
-                .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
-                .unwrap_or_default();
-            let neutral_mod_idents: HashSet<String> = split_inline_rust_cfg_test_mod(&neutral_raw)
-                .map(|e| e.modules.into_iter().map(|m| m.mod_ident).collect())
-                .unwrap_or_default();
-            // Extract every `#[cfg(test)] mod` that either contains `#[test]` functions OR is newly
-            // introduced in `after` (missing from `before`/`neutral`); keep pre-existing helper-only
-            // `#[cfg(test)] mod support` modules intact in all worlds so baseline controls never break.
-            let modules_to_stage: Vec<InlineRustModuleSpec> = extracted
-                .modules
-                .into_iter()
-                .filter(|m| {
-                    !crate::cargo_verify::extract_rust_test_names(&m.body).is_empty()
-                        || !target_mod_idents.contains(&m.mod_ident)
-                        || !neutral_mod_idents.contains(&m.mod_ident)
-                })
-                .collect();
-            let total_mods = modules_to_stage.len();
-            let ref_paths: HashSet<String> = reference.entries.keys().cloned().collect();
-            let mut candidate_files: Vec<(String, String)> = Vec::with_capacity(total_mods);
-            let mut decls: Vec<InlineRustHostModuleDecl> = Vec::with_capacity(total_mods);
-            let mut total_cand_bytes = 0usize;
-            for (idx, module) in modules_to_stage.into_iter().enumerate() {
-                let (mut cand_raw, mut path_attr) =
-                    inline_rust_candidate_spec(test, idx, total_mods)
-                        .ok_or_else(|| "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND".to_string())?;
-                if generated_keys.contains(&portable_path_key(&cand_raw)?) {
-                    cand_raw =
-                        format!("{}__file_{file_index}.rs", cand_raw.trim_end_matches(".rs"));
-                    path_attr = format!(
-                        "{}__file_{file_index}.rs",
-                        path_attr.trim_end_matches(".rs")
-                    );
-                }
-                let candidate_path = assert_safe_relative_path(&cand_raw, &[".".to_string()])?;
-                let cand_key = portable_path_key(&candidate_path)?;
-                if !generated_keys.insert(cand_key.clone()) {
-                    return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
-                }
-                for rev in &revisions {
-                    for existing in rev.entries.keys() {
-                        if file_paths_conflict(existing, &candidate_path)? {
-                            return Err("GIT_RUST_INLINE_CANDIDATE_PATH_CONFLICT".to_string());
-                        }
-                    }
-                }
-                let rewritten_body = rewrite_inline_rust_out_of_line_child_mods(
-                    &module.body,
-                    test,
-                    &module.mod_ident,
-                    &ref_paths,
-                );
-                total_cand_bytes = total_cand_bytes.saturating_add(rewritten_body.len());
-                if total_cand_bytes > MAXIMUM_CANDIDATE_BYTES {
-                    return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
-                }
-                candidate_files.push((candidate_path, rewritten_body));
-                decls.push(InlineRustHostModuleDecl {
-                    visibility: module.visibility,
-                    mod_ident: module.mod_ident,
-                    path_attr,
-                    preserved_attrs: module.preserved_attrs,
-                });
-            }
-            let reference_host = build_inline_rust_host_source(candidate_content, &decls);
-            let target_host = build_inline_rust_host_source(&target_raw, &decls);
-            let neutral_host = build_inline_rust_host_source(&neutral_raw, &decls);
-            if target_host.len() > MAXIMUM_OVERLAY_BYTES
-                || neutral_host.len() > MAXIMUM_OVERLAY_BYTES
-            {
-                return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
-            }
-            inline_rust_plans.insert(
-                test.clone(),
-                InlineRustPlan {
-                    candidate_files,
-                    reference_host,
-                    target_host,
-                    neutral_host,
-                },
-            );
-        }
-    }
-    let configured_adapter_obj = read_configured_git_regression_adapter(&repository);
+    let inline_rust_plans =
+        plan_inline_rust_modules(is_cargo_test, &candidate_contents, &revisions)?;
+
+    let configured_adapter_obj = read_configured_git_regression_adapter(&inputs.repository);
     let configured_adapter = configured_adapter_obj
         .as_ref()
         .and_then(|a| a.get("kind"))
         .and_then(Value::as_str)
         .map(String::from);
-    let mut base_contents: Vec<(String, String)> = Vec::with_capacity(base_tests.len());
-    for path in &base_tests {
+    let mut base_contents: Vec<(String, String)> = Vec::with_capacity(inputs.base_tests.len());
+    for path in &inputs.base_tests {
         let entry = reference
             .entries
             .get(path)
@@ -2848,9 +3572,7 @@ async fn qualify(
     )?;
     let is_vitest = adapter == "vitest";
 
-    // Overlays can write files but cannot delete them. Keep only the intersection,
-    // in the original Git order and with the reference contents, in the snapshot.
-    let selected: HashSet<&str> = tests.iter().map(String::as_str).collect();
+    let selected: HashSet<&str> = inputs.tests.iter().map(String::as_str).collect();
     let snapshot_entries: IndexMap<&str, &GitTreeEntry> = reference
         .entries
         .iter()
@@ -2867,7 +3589,6 @@ async fn qualify(
             .any(|p| !selected.contains(p.as_str()) && !snapshot_entries.contains_key(p.as_str()))
     });
     if !is_cargo_test {
-        // Only Vitest permits runtime dependencies. Package identity must always match.
         assert_package_boundary(&revisions, is_vitest, topology_changed)?;
     }
 
@@ -2894,8 +3615,8 @@ async fn qualify(
         return Err("GIT_REGRESSION_CANDIDATE_BUDGET_EXCEEDED".to_string());
     }
 
-    verify_no_symlink_components(&repository, &out)?;
-    let out_target = repository.join(&out);
+    verify_no_symlink_components(&inputs.repository, &inputs.out)?;
+    let out_target = inputs.repository.join(&inputs.out);
     let created_out_dir = if std::fs::symlink_metadata(&out_target).is_ok() {
         if !exec.overwrite {
             return Err("GIT_REGRESSION_OUTPUT_EXISTS".to_string());
@@ -2906,7 +3627,7 @@ async fn qualify(
         if let Some(parent) = out_target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        verify_no_symlink_components(&repository, &out)?;
+        verify_no_symlink_components(&inputs.repository, &inputs.out)?;
         std::fs::create_dir(&out_target).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
                 "GIT_REGRESSION_OUTPUT_EXISTS".to_string()
@@ -2926,483 +3647,25 @@ async fn qualify(
     let snapshot = temp_root.join("repository");
     std::fs::create_dir(&snapshot).map_err(|e| e.to_string())?;
 
-    let result = async {
-        let mut total_written = write_revision(snapshot_entries.values().copied(), &snapshot)?;
-        for (test, plan) in &inline_rust_plans {
-            total_written = total_written.saturating_add(plan.reference_host.len());
-            if total_written > MAXIMUM_REPOSITORY_BYTES {
-                return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
-            }
-            let host_path = snapshot.join(test);
-            if let Some(parent) = host_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut hf = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&host_path)
-                .map_err(|e| e.to_string())?;
-            hf.write_all(plan.reference_host.as_bytes())
-                .map_err(|e| e.to_string())?;
-
-            for (cand_path, _) in &plan.candidate_files {
-                let empty_cand_path = snapshot.join(cand_path);
-                if let Some(parent) = empty_cand_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                let _cf = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&empty_cand_path)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
-
-        let is_container = container_cfg.is_some();
-        let configured_vitest_config = configured_adapter_obj
-            .as_ref()
-            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("vitest"))
-            .and_then(|a| a.get("config"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let configured_cargo_package = configured_adapter_obj
-            .as_ref()
-            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
-            .and_then(|a| a.get("package"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let configured_cargo_test_target = configured_adapter_obj
-            .as_ref()
-            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
-            .and_then(|a| a.get("testTarget"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let configured_cargo_extra_args: Option<Vec<String>> = configured_adapter_obj
-            .as_ref()
-            .filter(|a| a.get("kind").and_then(Value::as_str) == Some("cargo-test"))
-            .and_then(|a| a.get("extraArgs"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect::<Vec<_>>()
-            })
-            .filter(|v| !v.is_empty());
-        let is_bun_test = adapter == "bun-test";
-        if !is_vitest && !is_bun_test && tests.iter().any(|p| p.ends_with(".jsx") || p.ends_with(".tsx")) {
-            return Err("GIT_REGRESSION_TEST_TYPE_UNSUPPORTED".to_string());
-        }
-        let mut cargo_base_test_names: Vec<String> = Vec::new();
-        if is_cargo_test {
-            for bt in &base_tests {
-                if let Some(text) = reference
-                    .entries
-                    .get(bt)
-                    .and_then(|e| e.bytes.as_deref())
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                {
-                    for name in crate::cargo_verify::extract_rust_test_names(text) {
-                        if !cargo_base_test_names.contains(&name) {
-                            cargo_base_test_names.push(name);
-                        }
-                    }
-                }
-            }
-            if cargo_base_test_names.is_empty() {
-                return Err("GIT_BASE_TESTS_NOT_DISCOVERED".to_string());
-            }
-        }
-        let default_timeout_ms: u64 = if is_cargo_test {
-            120_000
-        } else if is_container || is_vitest {
-            30_000
-        } else {
-            15_000
-        };
-        let effective_timeout_ms = exec.timeout_ms.unwrap_or(default_timeout_ms);
-        let fixed_files = changed_files(&snapshot_entries, reference, &selected, topology_changed)?;
-        let mut known_bug_files = changed_files(&snapshot_entries, target, &selected, topology_changed)?;
-        let mut neutral_files = changed_files(&snapshot_entries, neutral, &selected, topology_changed)?;
-        for (test, plan) in &inline_rust_plans {
-                if plan.target_host != plan.reference_host {
-                    let current_bytes: usize = known_bug_files
-                        .iter()
-                        .filter_map(|v| v.get("content").and_then(Value::as_str).map(str::len))
-                        .sum();
-                    if current_bytes.saturating_add(plan.target_host.len()) > MAXIMUM_OVERLAY_BYTES
-                    {
-                        return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
-                    }
-                    known_bug_files.push(json!({ "path": test, "content": plan.target_host }));
-                }
-                if plan.neutral_host != plan.reference_host {
-                    let current_bytes: usize = neutral_files
-                        .iter()
-                        .filter_map(|v| v.get("content").and_then(Value::as_str).map(str::len))
-                        .sum();
-                    if current_bytes.saturating_add(plan.neutral_host.len()) > MAXIMUM_OVERLAY_BYTES
-                    {
-                        return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
-                    }
-                    neutral_files.push(json!({ "path": test, "content": plan.neutral_host }));
-                }
-        }
-        let mut limits = ContainerLimits::default();
-        if is_cargo_test {
-            limits.memory_bytes = 2_147_483_648;
-            limits.temporary_directory_bytes = 268_435_456;
-            limits.pids = 512;
-        }
-        let inferred_cargo_package: Option<String> = if is_cargo_test
-            && configured_cargo_package.is_none()
-            && configured_cargo_test_target.is_none()
-            && !cargo_extra_args_forbid_package_inference(configured_cargo_extra_args.as_deref())
-        {
-            let mut selected_paths: Vec<String> =
-                Vec::with_capacity(tests.len() + effective_candidate_roots.len() + base_tests.len());
-            selected_paths.extend(tests.iter().cloned());
-            selected_paths.extend(effective_candidate_roots.iter().cloned());
-            selected_paths.extend(base_tests.iter().cloned());
-            infer_cargo_workspace_package(
-                &snapshot,
-                &temp_root,
-                reference,
-                target,
-                neutral,
-                &selected_paths,
-                container_cfg.as_ref(),
-                &limits,
-            )
-            .await?
-        } else {
-            None
-        };
-        let effective_cargo_package = configured_cargo_package
-            .clone()
-            .or_else(|| inferred_cargo_package.clone());
-        let request = json!({
-            "schemaVersion": if is_cargo_test || is_vitest || (is_bun_test && is_container) { "6.0.0" } else if is_bun_test { "3.0.0" } else if is_container { "2.0.0" } else { "1.0.0" },
-            "repository": {
-                "root": snapshot.to_string_lossy(),
-                "exclude": ["node_modules", ".git", ".testforge", ".assertledger", "target"],
-            },
-            "adapter": if is_cargo_test {
-                let mut adapter = serde_json::Map::new();
-                adapter.insert("kind".to_string(), json!("cargo-test"));
-                adapter.insert("executable".to_string(), json!("cargo"));
-                adapter.insert("baseTests".to_string(), json!(cargo_base_test_names));
-                if let Some(pkg) = effective_cargo_package {
-                    adapter.insert("package".to_string(), json!(pkg));
-                }
-                if let Some(target) = configured_cargo_test_target {
-                    adapter.insert("testTarget".to_string(), json!(target));
-                }
-                if let Some(extra) = configured_cargo_extra_args {
-                    adapter.insert("extraArgs".to_string(), json!(extra));
-                }
-                Value::Object(adapter)
-            } else if is_vitest {
-                let mut adapter = serde_json::Map::new();
-                adapter.insert("kind".to_string(), json!("vitest"));
-                adapter.insert("executable".to_string(), json!("vitest"));
-                adapter.insert("baseTestFiles".to_string(), json!(base_tests));
-                if let Some(cfg_path) = configured_vitest_config {
-                    adapter.insert("config".to_string(), json!(cfg_path));
-                }
-                Value::Object(adapter)
-            } else if is_bun_test {
-                json!({
-                    "kind": "bun-test",
-                    "executable": "bun",
-                    "baseTestFiles": base_tests,
-                })
-            } else {
-                json!({
-                    "kind": "node-test",
-                    "executable": "node",
-                    "baseTestFiles": base_tests,
-                })
-            },
-            "isolation": if let Some((ref img, _, _)) = container_cfg {
-                json!({
-                    "kind": "container",
-                    "image": img,
-                    "environment": [],
-                    "limits": limits,
-                })
-            } else if is_cargo_test {
-                json!({
-                    "kind": "trusted-local",
-                    "acknowledgedUnsafeExecution": true,
-                    "environmentAllowlist": [
-                        "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME"
-                    ],
-                })
-            } else if is_bun_test || is_vitest {
-                json!({
-                    "kind": "trusted-local",
-                    "acknowledgedUnsafeExecution": true,
-                    "environmentAllowlist": [
-                        "PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP", "HOME", "USERPROFILE"
-                    ],
-                })
-            } else {
-                json!({
-                    "kind": "trusted-local",
-                    "acknowledgedUnsafeExecution": true,
-                    "environmentAllowlist": ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"],
-                })
-            },
-            "candidateRoots": effective_candidate_roots,
-            "budgets": {
-                "maximumCandidates": 1,
-                "maximumWorlds": 3,
-                "maximumExecutions": 12,
-                "maximumRepositoryFiles": MAXIMUM_REPOSITORY_FILES,
-                "maximumRepositoryBytes": MAXIMUM_REPOSITORY_BYTES,
-                "maximumWorldOverlayBytes": MAXIMUM_OVERLAY_BYTES,
-                "maximumCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
-                "maximumTotalCandidateBytes": MAXIMUM_CANDIDATE_BYTES,
-                "timeoutMsPerExecution": effective_timeout_ms,
-                "maximumOutputBytes": if is_cargo_test { 262_144 } else { 65_536 },
-            },
-            "policy": {
-                "policyVersion": "1.0.0",
-                "requiredAttempts": 2,
-                "minimumTargetWeightPermille": 1_000,
-                "maximumSelectedCandidates": 1,
-                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"],
-            },
-            "worlds": [
-                {
-                    "id": "fixed",
-                    "kind": "REFERENCE",
-                    "required": true,
-                    "weight": 0,
-                    "provenance": build_provenance(reference, &object_format, "fixed revision with selected test removed for controls")?,
-                    "files": fixed_files,
-                },
-                {
-                    "id": "known-bug",
-                    "kind": "TARGET",
-                    "required": true,
-                    "weight": 1,
-                    "provenance": build_provenance(target, &object_format, "known bug revision projected onto the fixed snapshot")?,
-                    "files": known_bug_files,
-                },
-                {
-                    "id": "neutral",
-                    "kind": "NEUTRAL",
-                    "required": true,
-                    "weight": 0,
-                    "provenance": build_provenance(neutral, &object_format, &options.neutral_reason)?,
-                    "files": neutral_files,
-                },
-            ],
-            "candidates": [
-                {
-                    "id": "git-regression-candidate",
-                    "files": effective_candidate_files,
-                },
-            ],
-        });
-
-        if topology_changed {
-            // Snapshot exclusions also apply to overlays. Restoring only the new
-            // files of an excluded directory could manufacture a target failure.
-            let excludes = crate::verify::campaign_excludes(&request, &[])?;
-            let mut bytes = 0usize;
-            for (rev, files) in revisions.iter().zip([&fixed_files, &known_bug_files, &neutral_files]) {
-                let mut world_bytes = total_written;
-                if files.len() > 1_000 {
-                    return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
-                }
-                // Cargo can report a member's candidate relative to its package.
-                // A root file introduced by an overlay is invisible to the shared
-                // pre-run path inventory and could make that attribution ambiguous.
-                let mut package_relative = HashSet::new();
-                if is_cargo_test {
-                    for candidate in &effective_candidate_roots {
-                        if let Some(manifest) = nearest_manifest_in_revision(&rev.entries, candidate)
-                            && let Some(prefix) = manifest.strip_suffix("/Cargo.toml")
-                            && let Some(rel) = candidate.strip_prefix(prefix).and_then(|s| s.strip_prefix('/'))
-                        {
-                            package_relative.insert(portable_path_key(rel)?);
-                        }
-                    }
-                }
-                for file in files {
-                    let path = file["path"].as_str().ok_or("GIT_WORLD_OVERLAY_UNSUPPORTED")?;
-                    let content = file["content"].as_str().ok_or("GIT_WORLD_OVERLAY_UNSUPPORTED")?;
-                    let key = portable_path_key(path)?;
-                    if !snapshot_entries.contains_key(path) && package_relative.contains(&key) {
-                        return Err("GIT_PATH_TOPOLOGY_COLLISION".to_string());
-                    }
-                    if path.chars().count() > 512 || content.contains('\0')
-                        || key.split('/').any(|part| excludes.contains(part))
-                    {
-                        return Err("GIT_WORLD_OVERLAY_UNSUPPORTED".to_string());
-                    }
-                    // Count each copy across worlds, but only the replacement in each tree.
-                    bytes = bytes.saturating_add(content.len());
-                    let replaced = snapshot_entries.get(path)
-                        .and_then(|entry| entry.bytes.as_ref().map(Vec::len))
-                        .or_else(|| inline_rust_plans.get(path).map(|p| p.reference_host.len()))
-                        .unwrap_or(0);
-                    world_bytes = world_bytes.saturating_sub(replaced).saturating_add(content.len());
-                }
-                if world_bytes > MAXIMUM_REPOSITORY_BYTES {
-                    return Err("GIT_REPOSITORY_BYTES_BUDGET_EXCEEDED".to_string());
-                }
-            }
-            if bytes > MAXIMUM_OVERLAY_BYTES {
-                return Err("GIT_WORLD_OVERLAY_BUDGET_EXCEEDED".to_string());
-            }
-        }
-
-        let (rt_cmd, rt_transport) = match container_cfg {
-            Some((_, cmd, tr)) => (cmd, tr),
-            None => (None, None),
-        };
-        let forbidden = vec![
-            repository.to_string_lossy().into_owned(),
-            out_target.to_string_lossy().into_owned(),
-        ];
-        let verify_opts = VerifyCampaignOptions {
-            container_runtime_command: rt_cmd,
-            container_transport: rt_transport,
-            vitest_dependency_root: if is_vitest {
-                Some(repository.clone())
-            } else {
-                None
-            },
-        };
-        let (mut source_manifest, campaign_diagnostics) = with_runtime_trace(&forbidden, || {
-            verify_campaign_with_diagnostics(request.clone(), &verify_opts)
-        })
-        .await?;
-
-        let observations = source_manifest
-            .get("observations")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "GIT_BASE_TESTS_NOT_DISCOVERED".to_string())?;
-        for wid in ["fixed", "known-bug", "neutral"] {
-            let matching: Vec<&Value> = observations
-                .iter()
-                .filter(|o| {
-                    o.get("candidateId").is_some_and(Value::is_null)
-                        && o.get("worldId").and_then(Value::as_str) == Some(wid)
-                })
-                .collect();
-            if matching.len() != 2
-                || matching.iter().any(|o| {
-                    o.get("outcome").and_then(Value::as_str) != Some("PASS")
-                        || o.get("testsDiscovered").and_then(Value::as_u64).unwrap_or(0) < 1
-                        || !matches!(o.get("attempt").and_then(Value::as_u64), Some(1 | 2))
-                })
-            {
-                let summary = matching
-                    .iter()
-                    .map(|o| {
-                        format!(
-                            "{}(tests={})",
-                            o.get("outcome").and_then(Value::as_str).unwrap_or("UNKNOWN"),
-                            o.get("testsDiscovered").and_then(Value::as_u64).unwrap_or(0)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let control_prefix = format!("control:{wid}:");
-                let diag_hint = campaign_diagnostics
-                    .iter()
-                    .find(|d| d.starts_with(&control_prefix))
-                    .or_else(|| campaign_diagnostics.first())
-                    .map(|d| d.replace(['\r', '\n'], " "))
-                    .map(|d| d.chars().take(200).collect::<String>());
-                let detail = match diag_hint {
-                    Some(hint) if !hint.is_empty() => format!(
-                        "GIT_BASE_TESTS_NOT_DISCOVERED: control world '{wid}' failed [{summary}] ({hint})"
-                    ),
-                    _ => format!(
-                        "GIT_BASE_TESTS_NOT_DISCOVERED: control world '{wid}' failed [{summary}]"
-                    ),
-                };
-                return Err(detail);
-            }
-        }
-
-        if let Some(lims) = source_manifest
-            .get_mut("limitations")
-            .and_then(Value::as_array_mut)
-        {
-            lims.push(Value::String(
-                "Git regression qualification covers committed revisions only; dirty checkout content is ignored.".to_string(),
-            ));
-            lims.push(Value::String(if is_cargo_test {
-                "Git regression qualification used the native Cargo test adapter on committed revisions.".to_string()
-            } else if is_vitest {
-                "Git regression qualification used the native Vitest adapter on committed revisions.".to_string()
-            } else if is_bun_test {
-                "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies.".to_string()
-            } else {
-                "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies.".to_string()
-            }));
-            if let Some(ref inferred_pkg) = inferred_cargo_package {
-                lims.push(Value::String(format!(
-                    "Cargo workspace package '{inferred_pkg}' was inferred from the selected test paths and sealed in adapter.package."
-                )));
-            }
-            lims.push(Value::String(if neutral.tree == reference.tree {
-                "The neutral control repeats the fixed tree and provides no independent robustness evidence.".to_string()
-            } else {
-                "The operator supplied the neutral revision and reason; AssertLedger does not infer its independence.".to_string()
-            }));
-            lims.push(Value::String(
-                "Manifest integrity binds recorded Git provenance but replay does not independently authenticate Git objects or execution.".to_string(),
-            ));
-        }
-
-        let sealed = seal_manifest_artifact_value(source_manifest)?;
-        let mut summary_text = render_git_regression_summary(&sealed, options)?;
-        if tests.len() > 1 || !inline_rust_plans.is_empty() {
-            summary_text.push_str("\nSelected candidate files:\n");
-            for path in &effective_candidate_roots {
-                summary_text.push_str(&format!("- {path}\n"));
-            }
-        }
-
-        verify_no_symlink_components(&repository, &out)?;
-        let req_path = out_target.join("executed-request.json");
-        let summary_path = out_target.join("summary.md");
-        let manifest_path = out_target.join("manifest.json");
-        for target_file in [&req_path, &summary_path, &manifest_path] {
-            if let Ok(m) = std::fs::symlink_metadata(target_file)
-                && (assertledger_engine::scan::is_symlink_or_reparse_dir(&m) || !m.file_type().is_file())
-            {
-                return Err("GIT_REGRESSION_OUTPUT_SYMLINK_FORBIDDEN".to_string());
-            }
-        }
-        let req_text = format!("{}\n", canonicalize(&request)?);
-        let manifest_text = format!("{}\n", canonicalize(&sealed)?);
-        std::fs::write(&req_path, req_text).map_err(|e| e.to_string())?;
-        std::fs::write(&summary_path, summary_text).map_err(|e| e.to_string())?;
-        let pending = out_target.join(format!(".manifest-{seq}.tmp"));
-        std::fs::write(&pending, &manifest_text).map_err(|e| e.to_string())?;
-        std::fs::rename(&pending, &manifest_path).map_err(|e| e.to_string())?;
-        if exec.sync_last_manifest {
-            sync_verified_last_manifest(&repository, &manifest_text, seq);
-        }
-        Ok::<Value, String>(sealed)
-    }
+    let result = execute_git_regression_in_snapshot(
+        options,
+        &exec,
+        &inputs,
+        &revisions,
+        &object_format,
+        adapter,
+        configured_adapter_obj.as_ref(),
+        &snapshot_entries,
+        &inline_rust_plans,
+        &selected,
+        topology_changed,
+        &effective_candidate_roots,
+        &effective_candidate_files,
+        &out_target,
+        &temp_root,
+        &snapshot,
+        seq,
+    )
     .await;
 
     let _ = std::fs::remove_dir_all(&temp_root);
@@ -3443,6 +3706,28 @@ mod tests {
             inline_rust_candidate_path("src/bin/tool.rs").as_deref(),
             Some("src/bin/tool/__assertledger_inline_cand.rs")
         );
+    }
+
+    fn decls_for_extracted(
+        test_path: &str,
+        extracted: &ExtractedInlineRustTests,
+    ) -> Vec<InlineRustHostModuleDecl> {
+        extracted
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let (_, path_attr) =
+                    inline_rust_candidate_spec(test_path, i, extracted.modules.len())
+                        .expect("spec");
+                InlineRustHostModuleDecl {
+                    visibility: m.visibility.clone(),
+                    mod_ident: m.mod_ident.clone(),
+                    path_attr,
+                    preserved_attrs: m.preserved_attrs.clone(),
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -3498,22 +3783,7 @@ mod second {
             vec!["#[allow(dead_code)]"]
         );
 
-        let decls: Vec<InlineRustHostModuleDecl> = extracted
-            .modules
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let (_, path_attr) =
-                    inline_rust_candidate_spec("src/calc.rs", i, extracted.modules.len())
-                        .expect("spec");
-                InlineRustHostModuleDecl {
-                    visibility: m.visibility.clone(),
-                    mod_ident: m.mod_ident.clone(),
-                    path_attr,
-                    preserved_attrs: m.preserved_attrs.clone(),
-                }
-            })
-            .collect();
+        let decls = decls_for_extracted("src/calc.rs", &extracted);
         let host = build_inline_rust_host_source(src, &decls);
         assert!(host.contains(
             "#[cfg(test)]\n#[allow(clippy::all)]\n#[path = \"__assertledger_inline_cand_calc__0.rs\"]\nmod first;"
@@ -3582,22 +3852,7 @@ mod second {
         );
         let extracted = split_inline_rust_cfg_test_mod(src).expect("extract both conditional mods");
         assert_eq!(extracted.modules.len(), 2);
-        let decls: Vec<InlineRustHostModuleDecl> = extracted
-            .modules
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let (_, path_attr) =
-                    inline_rust_candidate_spec("src/calc.rs", i, extracted.modules.len())
-                        .expect("spec");
-                InlineRustHostModuleDecl {
-                    visibility: m.visibility.clone(),
-                    mod_ident: m.mod_ident.clone(),
-                    path_attr,
-                    preserved_attrs: m.preserved_attrs.clone(),
-                }
-            })
-            .collect();
+        let decls = decls_for_extracted("src/calc.rs", &extracted);
         let host = build_inline_rust_host_source(src, &decls);
         assert!(host.contains(
             "#[cfg(test)]\n#[cfg(not(unix))]\n#[path = \"__assertledger_inline_cand_calc__0.rs\"]\nmod tests;"

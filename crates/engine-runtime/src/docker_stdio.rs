@@ -115,7 +115,7 @@ impl DockerStdioControl {
         cwd: &str,
         expected: &ExpectedContainerIdentity,
     ) -> Result<Self, String> {
-        let executable = command.first().ok_or_else(unavailable)?;
+        let (executable, rest) = command.split_first().ok_or_else(unavailable)?;
         if executable.is_empty()
             || command
                 .iter()
@@ -123,7 +123,7 @@ impl DockerStdioControl {
         {
             return Err(unavailable());
         }
-        let prefix: Vec<String> = command[1..].to_vec();
+        let prefix: Vec<String> = rest.to_vec();
         let mut spawn_args = prefix.clone();
         spawn_args.extend(["system".to_string(), "dial-stdio".to_string()]);
 
@@ -322,6 +322,48 @@ impl DockerStdioControl {
         }
     }
 
+    async fn read_chunked_body(
+        inner: &mut StdioInner,
+        maximum_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            let read = inner
+                .stdout
+                .read_line(&mut size_line)
+                .await
+                .map_err(|_| unavailable())?;
+            if read == 0 {
+                return Err(unavailable());
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| unavailable())?;
+            if chunk_len == 0 {
+                let mut trailer = String::new();
+                let _ = inner.stdout.read_line(&mut trailer).await;
+                break;
+            }
+            if out.len().saturating_add(chunk_len) > maximum_bytes {
+                return Err(unavailable());
+            }
+            let mut chunk = vec![0u8; chunk_len];
+            inner
+                .stdout
+                .read_exact(&mut chunk)
+                .await
+                .map_err(|_| unavailable())?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            inner
+                .stdout
+                .read_exact(&mut crlf)
+                .await
+                .map_err(|_| unavailable())?;
+        }
+        Ok(out)
+    }
+
     async fn exchange_locked(
         inner: &mut StdioInner,
         method: &str,
@@ -401,55 +443,24 @@ impl DockerStdioControl {
             }
         }
 
-        let mut out = Vec::new();
-        if status == 204 || status == 304 {
-            // No body.
+        let out = if status == 204 || status == 304 {
+            Vec::new()
         } else if chunked {
-            loop {
-                let mut size_line = String::new();
-                let read = inner
-                    .stdout
-                    .read_line(&mut size_line)
-                    .await
-                    .map_err(|_| unavailable())?;
-                if read == 0 {
-                    return Err(unavailable());
-                }
-                let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
-                let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| unavailable())?;
-                if chunk_len == 0 {
-                    let mut trailer = String::new();
-                    let _ = inner.stdout.read_line(&mut trailer).await;
-                    break;
-                }
-                if out.len().saturating_add(chunk_len) > maximum_bytes {
-                    return Err(unavailable());
-                }
-                let start = out.len();
-                out.resize(start + chunk_len, 0);
-                inner
-                    .stdout
-                    .read_exact(&mut out[start..])
-                    .await
-                    .map_err(|_| unavailable())?;
-                let mut crlf = [0u8; 2];
-                inner
-                    .stdout
-                    .read_exact(&mut crlf)
-                    .await
-                    .map_err(|_| unavailable())?;
-            }
+            Self::read_chunked_body(inner, maximum_bytes).await?
         } else if let Some(len) = content_length {
             if len > maximum_bytes {
                 return Err(unavailable());
             }
-            out.resize(len, 0);
+            let mut body_buf = vec![0u8; len];
             inner
                 .stdout
-                .read_exact(&mut out)
+                .read_exact(&mut body_buf)
                 .await
                 .map_err(|_| unavailable())?;
-        }
+            body_buf
+        } else {
+            Vec::new()
+        };
 
         if !(200..300).contains(&status) {
             return Err(unavailable());
@@ -503,71 +514,114 @@ impl DockerStdioControl {
         }
     }
 
+    async fn run_create(
+        &self,
+        api: &str,
+        args: &[String],
+        input: &ProcessInput,
+        standard_input: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        let payload = build_docker_create_request(args)?;
+        if payload.get("Image").and_then(Value::as_str) != Some(self.expected_image_ref.as_str())
+            || standard_input.is_some()
+        {
+            return Err(unavailable());
+        }
+        let body = serde_json::to_vec(&payload).map_err(|_| unavailable())?;
+        let name = field(args, "--name")?;
+        {
+            self.inner
+                .lock()
+                .await
+                .configuration_bytes
+                .insert(name.to_string(), body.len());
+        }
+        let (status, bytes) = self
+            .exchange(
+                "POST",
+                &format!(
+                    "{api}/containers/create?name={}",
+                    percent_encode_component(name)
+                ),
+                input.timeout_ms,
+                input.maximum_output_bytes,
+                Some("application/json"),
+                Some(&body),
+            )
+            .await?;
+        if status != 201 {
+            return Err(unavailable());
+        }
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let id = parsed
+            .as_object()
+            .and_then(|o| o.get("Id"))
+            .and_then(Value::as_str)
+            .ok_or_else(unavailable)?;
+        if !re_hex64()?.is_match(id) {
+            return Err(unavailable());
+        }
+        Ok(format!("{id}\n").into_bytes())
+    }
+
+    async fn run_inspect(
+        &self,
+        api: &str,
+        name: &str,
+        input: &ProcessInput,
+    ) -> Result<Vec<u8>, String> {
+        let encoded = validate_container_name(Some(name))?;
+        let cfg_len = {
+            let guard = self.inner.lock().await;
+            guard.configuration_bytes.get(name).copied().unwrap_or(0)
+        };
+        let budget = input
+            .maximum_output_bytes
+            .saturating_add(HANDSHAKE_BYTES)
+            .saturating_add(6usize.saturating_mul(cfg_len));
+        let (status, bytes) = self
+            .exchange(
+                "GET",
+                &format!("{api}/containers/{encoded}/json"),
+                input.timeout_ms,
+                budget,
+                None,
+                None,
+            )
+            .await?;
+        if status != 200 {
+            return Err(unavailable());
+        }
+        let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+        let state = parsed
+            .as_object()
+            .and_then(|o| o.get("State"))
+            .and_then(Value::as_object)
+            .ok_or_else(unavailable)?;
+        serde_json::to_vec(state).map_err(|_| unavailable())
+    }
+
     async fn run_inner(
         &self,
         input: &ProcessInput,
         standard_input: Option<&[u8]>,
     ) -> Result<Vec<u8>, String> {
-        if input.executable != self.executable
-            || input.args.len() < self.prefix.len()
-            || input.args[..self.prefix.len()] != self.prefix[..]
-        {
+        if input.executable != self.executable {
             return Err(unavailable());
         }
-        let args = &input.args[self.prefix.len()..];
-        let is_cp_upload =
-            args.len() == 4 && args[0] == "cp" && args[1] == "--archive" && args[2] == "-";
+        let args = input
+            .args
+            .strip_prefix(self.prefix.as_slice())
+            .ok_or_else(unavailable)?;
+        let arg_strs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let is_cp_upload = matches!(arg_strs.as_slice(), ["cp", "--archive", "-", _]);
         if standard_input.is_some() && !is_cp_upload {
             return Err(unavailable());
         }
         let api = { self.inner.lock().await.api.clone() };
-        let output: Vec<u8> = match args.first().map(String::as_str) {
-            Some("create") => {
-                let payload = build_docker_create_request(args)?;
-                if payload.get("Image").and_then(Value::as_str)
-                    != Some(self.expected_image_ref.as_str())
-                    || standard_input.is_some()
-                {
-                    return Err(unavailable());
-                }
-                let body = serde_json::to_vec(&payload).map_err(|_| unavailable())?;
-                let name = field(args, "--name")?;
-                {
-                    self.inner
-                        .lock()
-                        .await
-                        .configuration_bytes
-                        .insert(name.to_string(), body.len());
-                }
-                let (status, bytes) = self
-                    .exchange(
-                        "POST",
-                        &format!(
-                            "{api}/containers/create?name={}",
-                            percent_encode_component(name)
-                        ),
-                        input.timeout_ms,
-                        input.maximum_output_bytes,
-                        Some("application/json"),
-                        Some(&body),
-                    )
-                    .await?;
-                if status != 201 {
-                    return Err(unavailable());
-                }
-                let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-                let id = parsed
-                    .as_object()
-                    .and_then(|o| o.get("Id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(unavailable)?;
-                if !re_hex64()?.is_match(id) {
-                    return Err(unavailable());
-                }
-                format!("{id}\n").into_bytes()
-            }
-            Some("cp") if is_cp_upload => {
-                let dest = args.get(3).ok_or_else(unavailable)?;
+        let output: Vec<u8> = match arg_strs.as_slice() {
+            ["create", ..] => self.run_create(&api, args, input, standard_input).await?,
+            ["cp", "--archive", "-", dest] => {
                 let container_name = dest
                     .strip_suffix(":/assertledger")
                     .ok_or_else(unavailable)?;
@@ -590,45 +644,13 @@ impl DockerStdioControl {
                 }
                 Vec::new()
             }
-            Some("inspect")
-                if args.len() == 4
-                    && args[1] == "--type=container"
-                    && args[2] == "--format={{json .State}}" =>
-            {
-                let name = args.get(3).map(String::as_str);
-                let encoded = validate_container_name(name)?;
-                let cfg_len = {
-                    let guard = self.inner.lock().await;
-                    name.and_then(|n| guard.configuration_bytes.get(n).copied())
-                        .unwrap_or(0)
-                };
-                let budget = input
-                    .maximum_output_bytes
-                    .saturating_add(HANDSHAKE_BYTES)
-                    .saturating_add(6usize.saturating_mul(cfg_len));
-                let (status, bytes) = self
-                    .exchange(
-                        "GET",
-                        &format!("{api}/containers/{encoded}/json"),
-                        input.timeout_ms,
-                        budget,
-                        None,
-                        None,
-                    )
-                    .await?;
-                if status != 200 {
-                    return Err(unavailable());
-                }
-                let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-                let state = parsed
-                    .as_object()
-                    .and_then(|o| o.get("State"))
-                    .and_then(Value::as_object)
-                    .ok_or_else(unavailable)?;
-                serde_json::to_vec(state).map_err(|_| unavailable())?
-            }
-            Some("cp") if args.len() == 3 && args[2] == "-" => {
-                let src = args.get(1).ok_or_else(unavailable)?;
+            [
+                "inspect",
+                "--type=container",
+                "--format={{json .State}}",
+                name,
+            ] => self.run_inspect(&api, name, input).await?,
+            ["cp", src, "-"] => {
                 let container_name = src
                     .strip_suffix(":/assertledger/out/result.json")
                     .ok_or_else(unavailable)?;
@@ -650,8 +672,8 @@ impl DockerStdioControl {
                 }
                 bytes
             }
-            Some("kill") if args.len() == 2 => {
-                let encoded = validate_container_name(args.get(1).map(String::as_str))?;
+            ["kill", name] => {
+                let encoded = validate_container_name(Some(name))?;
                 let (status, _) = self
                     .exchange(
                         "POST",
@@ -667,9 +689,8 @@ impl DockerStdioControl {
                 }
                 Vec::new()
             }
-            Some("rm") if args.len() == 4 && args[1] == "--force" && args[2] == "--volumes" => {
-                let name = args.get(3).map(String::as_str);
-                let encoded = validate_container_name(name)?;
+            ["rm", "--force", "--volumes", name] => {
+                let encoded = validate_container_name(Some(name))?;
                 let (status, _) = self
                     .exchange(
                         "DELETE",
@@ -683,9 +704,7 @@ impl DockerStdioControl {
                 if status != 204 {
                     return Err(unavailable());
                 }
-                if let Some(n) = name {
-                    self.inner.lock().await.configuration_bytes.remove(n);
-                }
+                self.inner.lock().await.configuration_bytes.remove(*name);
                 Vec::new()
             }
             _ => return Err(unavailable()),

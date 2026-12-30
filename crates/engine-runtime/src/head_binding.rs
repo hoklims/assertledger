@@ -160,7 +160,11 @@ fn has_external_path(option: &str) -> bool {
         |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/') || b >= 128;
     let absolute = bytes.iter().enumerate().any(|(at, &byte)| {
         // A separator that does not continue a name starts a path; `C:` is one such start.
-        byte == b'/' && (at == 0 || !in_name(bytes[at - 1]))
+        byte == b'/'
+            && at
+                .checked_sub(1)
+                .and_then(|prev| bytes.get(prev))
+                .is_none_or(|&prev| !in_name(prev))
     });
     let parent = text
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
@@ -296,7 +300,14 @@ async fn try_bind(
     }
 
     let mut bound = request.clone();
-    bound["repository"]["root"] = json!(export.root().to_string_lossy());
+    if let Some(repo) = bound.get_mut("repository").and_then(Value::as_object_mut) {
+        repo.insert("root".to_string(), json!(export.root().to_string_lossy()));
+    } else if let Some(obj) = bound.as_object_mut() {
+        obj.insert(
+            "repository".to_string(),
+            json!({ "root": export.root().to_string_lossy() }),
+        );
+    }
     let mut found = false;
     for world in bound
         .get_mut("worlds")

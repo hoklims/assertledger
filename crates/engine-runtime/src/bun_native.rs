@@ -74,19 +74,8 @@ fn empty_collection(state: &str, runtime: BunNativeRuntime) -> BunNativeCollecti
     }
 }
 
-pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
-    let mut runtime = BunNativeRuntime {
-        adapter_version: BUN_NATIVE_ADAPTER_VERSION.to_string(),
-        bun_revision: BUN_NATIVE_REVISION_DEFAULT.to_string(),
-        executable: input.executable.clone(),
-        executable_digest: String::new(),
-        driver_digest: sha256_hex(BUN_NATIVE_DRIVER_MJS.as_bytes()),
-        preload_digest: sha256_hex(BUN_NATIVE_PRELOAD_MJS.as_bytes()),
-        isolation: "trusted-local-unsandboxed".to_string(),
-        provenance: "controlled-local-pipe-not-producer-authentication".to_string(),
-    };
-
-    let probe = match run_process(ProcessInput {
+async fn probe_bun_runtime(input: &BunNativeInput, runtime: &mut BunNativeRuntime) -> bool {
+    let Ok(probe) = run_process(ProcessInput {
         executable: input.executable.clone(),
         args: vec![
             "-e".to_string(),
@@ -99,37 +88,174 @@ pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
         maximum_output_bytes: input.maximum_output_bytes,
     })
     .await
-    {
-        Ok(p) => p,
-        Err(_) => return empty_collection("INFRA_ERROR", runtime),
+    else {
+        return false;
     };
 
     if probe.outcome != ProcessOutcome::Pass || probe.stdout.truncated {
-        return empty_collection("INFRA_ERROR", runtime);
+        return false;
     }
-    let identity: Value = match serde_json::from_str(&probe.stdout.text) {
-        Ok(v) => v,
-        Err(_) => return empty_collection("INFRA_ERROR", runtime),
+    let Ok(identity) = serde_json::from_str::<Value>(&probe.stdout.text) else {
+        return false;
     };
     let rev = identity.get("revision").and_then(Value::as_str);
     let exec_path = identity.get("execPath").and_then(Value::as_str);
     let Some(resolved_rev) = rev.filter(|r| is_supported_bun_version(r)) else {
-        return empty_collection("INFRA_ERROR", runtime);
+        return false;
     };
     runtime.bun_revision = resolved_rev.to_string();
     let Some(exec_path) = exec_path else {
-        return empty_collection("INFRA_ERROR", runtime);
+        return false;
     };
-    let resolved_exec = match node_realpath(Path::new(exec_path)) {
-        Ok(p) => p,
-        Err(_) => return empty_collection("INFRA_ERROR", runtime),
+    let Ok(resolved_exec) = node_realpath(Path::new(exec_path)) else {
+        return false;
     };
-    let exec_bytes = match std::fs::read(&resolved_exec) {
-        Ok(b) => b,
-        Err(_) => return empty_collection("INFRA_ERROR", runtime),
+    let Ok(exec_bytes) = std::fs::read(&resolved_exec) else {
+        return false;
     };
     runtime.executable = resolved_exec.to_string_lossy().into_owned();
     runtime.executable_digest = sha256_hex(&exec_bytes);
+    true
+}
+
+fn parse_bun_native_report(
+    stdout_text: &str,
+    stdout_digest: String,
+    stderr_digest: String,
+    declared_file_names: &HashMap<String, String>,
+) -> Option<(String, BunNativeFacts)> {
+    let report: Value = serde_json::from_str(stdout_text).ok()?;
+    let row = report.as_object()?;
+    let mut keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys
+        != [
+            "assertionFailureFiles",
+            "attributed",
+            "candidateTestsDiscovered",
+            "exitCode",
+            "outcome",
+            "protocolVersion",
+            "testFiles",
+            "testsDiscovered",
+        ]
+    {
+        return None;
+    }
+    if row.get("protocolVersion").and_then(Value::as_str) != Some("1.0.0") {
+        return None;
+    }
+    let tests_discovered_f = row.get("testsDiscovered").and_then(Value::as_f64)?;
+    let candidate_discovered_f = row
+        .get("candidateTestsDiscovered")
+        .and_then(Value::as_f64)?;
+    if !is_safe_integer(tests_discovered_f)
+        || tests_discovered_f < 0.0
+        || !is_safe_integer(candidate_discovered_f)
+        || candidate_discovered_f < 0.0
+        || candidate_discovered_f > tests_discovered_f
+    {
+        return None;
+    }
+    let attributed = row.get("attributed").and_then(Value::as_bool)?;
+    let test_files = is_canonical_file_list(row.get("testFiles"))?;
+    let assertion_failure_files = is_canonical_file_list(row.get("assertionFailureFiles"))?;
+    if (test_files.len() as f64) > tests_discovered_f {
+        return None;
+    }
+    let exit_code: Option<i32> = match row.get("exitCode")? {
+        Value::Null => None,
+        v => {
+            let n = v.as_f64()?;
+            if !is_safe_integer(n) || n < 0.0 || n > i32::MAX as f64 {
+                return None;
+            }
+            Some(n as i32)
+        }
+    };
+    let outcome_str = row.get("outcome").and_then(Value::as_str)?;
+    let state = match outcome_str {
+        "PASS" | "ASSERTION_FAILURE" => "COMPLETED",
+        "PROCESS_CRASH" => "CRASH",
+        "INFRA_ERROR" => "INFRA_ERROR",
+        "NO_TEST_DISCOVERED" => "NO_TESTS",
+        _ => return None,
+    };
+    let completed = outcome_str == "PASS" || outcome_str == "ASSERTION_FAILURE";
+    let invalid = assertion_failure_files
+        .iter()
+        .any(|f| !test_files.contains(f))
+        || test_files
+            .iter()
+            .any(|f| !declared_file_names.contains_key(f))
+        || if outcome_str == "ASSERTION_FAILURE" {
+            assertion_failure_files.is_empty()
+        } else {
+            !assertion_failure_files.is_empty()
+        }
+        || if completed {
+            !attributed
+                || tests_discovered_f == 0.0
+                || candidate_discovered_f != tests_discovered_f
+                || declared_file_names.keys().any(|f| !test_files.contains(f))
+                || if outcome_str == "PASS" {
+                    exit_code != Some(0)
+                } else {
+                    exit_code.is_none() || exit_code == Some(0)
+                }
+        } else {
+            attributed
+        };
+    if invalid {
+        return None;
+    }
+
+    let mut canonical_test_files: Vec<String> = test_files
+        .iter()
+        .filter_map(|f| declared_file_names.get(f).cloned())
+        .collect();
+    let mut canonical_failure_files: Vec<String> = assertion_failure_files
+        .iter()
+        .filter_map(|f| declared_file_names.get(f).cloned())
+        .collect();
+    if canonical_test_files.len() != test_files.len()
+        || canonical_failure_files.len() != assertion_failure_files.len()
+    {
+        return None;
+    }
+    canonical_test_files.sort_by(|a, b| compare_ordinal(a, b));
+    canonical_failure_files.sort_by(|a, b| compare_ordinal(a, b));
+
+    Some((
+        state.to_string(),
+        BunNativeFacts {
+            exit_code,
+            tests_discovered: tests_discovered_f as u64,
+            test_outcome: outcome_str.to_string(),
+            attributed,
+            test_files: canonical_test_files,
+            assertion_failure_files: canonical_failure_files,
+            stdout_digest: Some(stdout_digest),
+            stderr_digest: Some(stderr_digest),
+        },
+    ))
+}
+
+pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
+    let mut runtime = BunNativeRuntime {
+        adapter_version: BUN_NATIVE_ADAPTER_VERSION.to_string(),
+        bun_revision: BUN_NATIVE_REVISION_DEFAULT.to_string(),
+        executable: input.executable.clone(),
+        executable_digest: String::new(),
+        driver_digest: sha256_hex(BUN_NATIVE_DRIVER_MJS.as_bytes()),
+        preload_digest: sha256_hex(BUN_NATIVE_PRELOAD_MJS.as_bytes()),
+        isolation: "trusted-local-unsandboxed".to_string(),
+        provenance: "controlled-local-pipe-not-producer-authentication".to_string(),
+    };
+
+    if !probe_bun_runtime(&input, &mut runtime).await {
+        return empty_collection("INFRA_ERROR", runtime);
+    }
 
     if input.files.is_empty() {
         return empty_collection("NO_TESTS", runtime);
@@ -183,9 +309,8 @@ pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
     .await;
     let _ = std::fs::remove_dir_all(&asset_dir);
 
-    let execution = match execution {
-        Ok(e) => e,
-        Err(_) => return empty_collection("INFRA_ERROR", runtime),
+    let Ok(execution) = execution else {
+        return empty_collection("INFRA_ERROR", runtime);
     };
     if execution.timed_out {
         return empty_collection("TIMEOUT", runtime);
@@ -193,150 +318,29 @@ pub async fn collect_bun_native(input: BunNativeInput) -> BunNativeCollection {
     if execution.outcome == ProcessOutcome::InfraError || execution.error.is_some() {
         return empty_collection("INFRA_ERROR", runtime);
     }
-    if execution.signal.is_some() || execution.exit_code.is_none() {
-        return empty_collection("CRASH", runtime);
-    }
-    if execution.exit_code != Some(0) || execution.outcome != ProcessOutcome::Pass {
+    if execution.signal.is_some()
+        || execution.exit_code.is_none()
+        || execution.exit_code != Some(0)
+        || execution.outcome != ProcessOutcome::Pass
+    {
         return empty_collection("CRASH", runtime);
     }
     if execution.stdout.truncated || execution.stderr.truncated {
         return empty_collection("INFRA_ERROR", runtime);
     }
 
-    let report: Value = match serde_json::from_str(&execution.stdout.text) {
-        Ok(v) => v,
-        Err(_) => return empty_collection("INFRA_ERROR", runtime),
-    };
-    let Some(row) = report.as_object() else {
+    let Some((state, facts)) = parse_bun_native_report(
+        &execution.stdout.text,
+        execution.stdout.digest,
+        execution.stderr.digest,
+        &declared_file_names,
+    ) else {
         return empty_collection("INFRA_ERROR", runtime);
     };
-    let mut keys: Vec<&str> = row.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    if keys
-        != [
-            "assertionFailureFiles",
-            "attributed",
-            "candidateTestsDiscovered",
-            "exitCode",
-            "outcome",
-            "protocolVersion",
-            "testFiles",
-            "testsDiscovered",
-        ]
-    {
-        return empty_collection("INFRA_ERROR", runtime);
-    }
-    if row.get("protocolVersion").and_then(Value::as_str) != Some("1.0.0") {
-        return empty_collection("INFRA_ERROR", runtime);
-    }
-    let Some(tests_discovered_f) = row.get("testsDiscovered").and_then(Value::as_f64) else {
-        return empty_collection("INFRA_ERROR", runtime);
-    };
-    let Some(candidate_discovered_f) = row.get("candidateTestsDiscovered").and_then(Value::as_f64)
-    else {
-        return empty_collection("INFRA_ERROR", runtime);
-    };
-    if !is_safe_integer(tests_discovered_f)
-        || tests_discovered_f < 0.0
-        || !is_safe_integer(candidate_discovered_f)
-        || candidate_discovered_f < 0.0
-        || candidate_discovered_f > tests_discovered_f
-    {
-        return empty_collection("INFRA_ERROR", runtime);
-    }
-    let Some(attributed) = row.get("attributed").and_then(Value::as_bool) else {
-        return empty_collection("INFRA_ERROR", runtime);
-    };
-    let Some(test_files) = is_canonical_file_list(row.get("testFiles")) else {
-        return empty_collection("INFRA_ERROR", runtime);
-    };
-    let Some(assertion_failure_files) = is_canonical_file_list(row.get("assertionFailureFiles"))
-    else {
-        return empty_collection("INFRA_ERROR", runtime);
-    };
-    if (test_files.len() as f64) > tests_discovered_f {
-        return empty_collection("INFRA_ERROR", runtime);
-    }
-    let exit_code: Option<i32> = match row.get("exitCode") {
-        Some(Value::Null) => None,
-        Some(v) => {
-            let Some(n) = v.as_f64() else {
-                return empty_collection("INFRA_ERROR", runtime);
-            };
-            if !is_safe_integer(n) || n < 0.0 || n > i32::MAX as f64 {
-                return empty_collection("INFRA_ERROR", runtime);
-            }
-            Some(n as i32)
-        }
-        None => return empty_collection("INFRA_ERROR", runtime),
-    };
-    let Some(outcome_str) = row.get("outcome").and_then(Value::as_str) else {
-        return empty_collection("INFRA_ERROR", runtime);
-    };
-    let state = match outcome_str {
-        "PASS" | "ASSERTION_FAILURE" => "COMPLETED",
-        "PROCESS_CRASH" => "CRASH",
-        "INFRA_ERROR" => "INFRA_ERROR",
-        "NO_TEST_DISCOVERED" => "NO_TESTS",
-        _ => return empty_collection("INFRA_ERROR", runtime),
-    };
-    let completed = outcome_str == "PASS" || outcome_str == "ASSERTION_FAILURE";
-    let invalid = assertion_failure_files
-        .iter()
-        .any(|f| !test_files.contains(f))
-        || test_files
-            .iter()
-            .any(|f| !declared_file_names.contains_key(f))
-        || if outcome_str == "ASSERTION_FAILURE" {
-            assertion_failure_files.is_empty()
-        } else {
-            !assertion_failure_files.is_empty()
-        }
-        || if completed {
-            !attributed
-                || tests_discovered_f == 0.0
-                || candidate_discovered_f != tests_discovered_f
-                || declared_file_names.keys().any(|f| !test_files.contains(f))
-                || if outcome_str == "PASS" {
-                    exit_code != Some(0)
-                } else {
-                    exit_code.is_none() || exit_code == Some(0)
-                }
-        } else {
-            attributed
-        };
-    if invalid {
-        return empty_collection("INFRA_ERROR", runtime);
-    }
-
-    let mut canonical_test_files: Vec<String> = test_files
-        .iter()
-        .filter_map(|f| declared_file_names.get(f).cloned())
-        .collect();
-    let mut canonical_failure_files: Vec<String> = assertion_failure_files
-        .iter()
-        .filter_map(|f| declared_file_names.get(f).cloned())
-        .collect();
-    if canonical_test_files.len() != test_files.len()
-        || canonical_failure_files.len() != assertion_failure_files.len()
-    {
-        return empty_collection("INFRA_ERROR", runtime);
-    }
-    canonical_test_files.sort_by(|a, b| compare_ordinal(a, b));
-    canonical_failure_files.sort_by(|a, b| compare_ordinal(a, b));
 
     BunNativeCollection {
-        state: state.to_string(),
-        facts: BunNativeFacts {
-            exit_code,
-            tests_discovered: tests_discovered_f as u64,
-            test_outcome: outcome_str.to_string(),
-            attributed,
-            test_files: canonical_test_files,
-            assertion_failure_files: canonical_failure_files,
-            stdout_digest: Some(execution.stdout.digest),
-            stderr_digest: Some(execution.stderr.digest),
-        },
+        state,
+        facts,
         runtime,
     }
 }

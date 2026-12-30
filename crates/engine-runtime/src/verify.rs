@@ -343,8 +343,7 @@ fn overlay_mutates_cargo_build_inputs(worlds: &[Value], candidates: &[Value]) ->
 fn extract_raw_manifest_path_arg(extra_args: &[String]) -> Option<String> {
     let mut found: Option<String> = None;
     let mut i = 0usize;
-    while i < extra_args.len() {
-        let arg = extra_args[i].as_str();
+    while let Some(arg) = extra_args.get(i).map(String::as_str) {
         if arg == "--manifest-path" {
             if let Some(val) = extra_args.get(i + 1) {
                 found = Some(val.clone());
@@ -481,8 +480,7 @@ fn extract_cargo_clean_scope_args(
     let mut clean_args: Vec<String> = Vec::new();
     let mut has_explicit_target = false;
     let mut i = 0usize;
-    while i < extra_args.len() {
-        let arg = extra_args[i].as_str();
+    while let Some(arg) = extra_args.get(i).map(String::as_str) {
         if arg == "--config" || arg.starts_with("--config=") {
             return None;
         }
@@ -593,7 +591,7 @@ impl CargoPersistentCachePool {
         }?;
         let slot_idx = free.remove(pick_pos);
         drop(free);
-        let target_dir = self.slot_dirs[slot_idx].clone();
+        let target_dir = self.slot_dirs.get(slot_idx).cloned()?;
         let lock_path = target_dir.with_extension("lock");
         let Some(lock_handle) = try_acquire_slot_lock_file(&lock_path) else {
             if let Ok(mut free_back) = self.free_slots.lock() {
@@ -751,15 +749,74 @@ pub async fn verify_campaign(
     Ok(manifest)
 }
 
-pub async fn verify_campaign_with_diagnostics(
-    request: Value,
+struct IsolationContext {
+    kind: String,
+    allowlist: Vec<String>,
+    container_backend: Option<ContainerBackend>,
+    container_runtime_cmd: Vec<String>,
+}
+
+struct CampaignConfig {
+    schema_version: String,
+    budgets: Map<String, Value>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    policy_version: String,
+    required_attempts: u64,
+    min_weight_permille: u64,
+    max_selected: u64,
+    accepted_target_outcomes: Vec<String>,
+    adapter_kind: String,
+    adapter_exec: String,
+    adapter_args: Vec<String>,
+    base_test_files: Vec<String>,
+    cargo_base_tests: Vec<String>,
+    cargo_package: Option<String>,
+    cargo_test_target: Option<String>,
+    cargo_extra_args: Vec<String>,
+    vitest_config: Option<String>,
+    worlds: Vec<Value>,
+    candidates: Vec<Value>,
+    candidate_roots: Vec<String>,
+}
+
+struct RunSpec {
+    slot_index: usize,
+    run_counter: u64,
+    run_id: String,
+    world_id: String,
+    world_files: Vec<Value>,
+    candidate_id: Option<String>,
+    cand_files: Vec<Value>,
+    attempt: u64,
+}
+
+type CargoPairKey = (String, Option<String>);
+type CargoPairTarget = (Arc<PathBuf>, Arc<tokio::sync::Mutex<()>>);
+type ObservationSlot = (ObservationRecord, Option<String>);
+
+struct CargoCacheResources {
+    persistent_pool: Option<Arc<CargoPersistentCachePool>>,
+    precomputed_facts: Option<Arc<PreRunCargoWorkspaceFacts>>,
+    pair_targets: HashMap<CargoPairKey, CargoPairTarget>,
+}
+
+fn json_string_array(obj: &Map<String, Value>, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn resolve_isolation_context(
+    request: &Value,
     options: &VerifyCampaignOptions,
-) -> Result<(Value, Vec<String>), String> {
-    let schema_version = request
-        .get("schemaVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("1.0.0")
-        .to_string();
+) -> Result<IsolationContext, String> {
     let iso = request
         .get("isolation")
         .and_then(Value::as_object)
@@ -780,15 +837,7 @@ pub async fn verify_campaign_with_diagnostics(
             {
                 return Err("UNSAFE_LOCAL_EXECUTION_NOT_ACKNOWLEDGED".to_string());
             }
-            iso.get("environmentAllowlist")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default()
+            json_string_array(iso, "environmentAllowlist")
         }
         "container" => {
             let parsed_iso: ContainerIsolation = serde_json::from_value(Value::Object(iso.clone()))
@@ -822,65 +871,25 @@ pub async fn verify_campaign_with_diagnostics(
         _ => return Err("UNSUPPORTED_ISOLATION_KIND".to_string()),
     };
 
-    let repo = request
-        .get("repository")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "INVALID_REPOSITORY".to_string())?;
-    let raw_root = repo
-        .get("root")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "INVALID_REPOSITORY_ROOT".to_string())?;
-    let root = node_realpath(Path::new(raw_root)).map_err(|e| e.to_string())?;
-    let repo_includes: Vec<String> = if matches!(schema_version.as_str(), "5.0.0" | "6.0.0") {
-        let mut inc: Vec<String> = repo
-            .get("include")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        inc.sort_by(|a, b| compare_ordinal(a, b));
-        inc.dedup();
-        inc
-    } else {
-        Vec::new()
-    };
-    let excludes = campaign_excludes(&request, &repo_includes)?;
-    let collect_links = matches!(schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0");
-    let include_enter_filter = |rel: &str| path_may_enter_include(rel, &repo_includes);
-    let mut inventory = if repo_includes.is_empty() {
-        walk_files(&root, &excludes, collect_links, None)?
-    } else {
-        walk_files(&root, &excludes, collect_links, Some(&include_enter_filter))?
-    };
-    if !repo_includes.is_empty() {
-        inventory
-            .files
-            .retain(|rel| path_matches_include(rel, &repo_includes));
-        // Keep both directly included symlinks AND ancestor symlinks of explicitly included paths
-        // (e.g. symlink `data` when `repository.include` names `data/flag`) so link assessment
-        // fails closed instead of silently omitting an explicitly included tree.
-        inventory
-            .links
-            .retain(|rel| path_may_enter_include(rel, &repo_includes));
-        for link in &inventory.links {
-            if repo_includes.iter().any(|inc| {
-                let clean = inc.replace('\\', "/").trim_end_matches('/').to_string();
-                let link_norm = link.replace('\\', "/");
-                clean == link_norm || clean.starts_with(&format!("{link_norm}/"))
-            }) {
-                return Err(format!("REPOSITORY_LINK_IN_TEST_CLOSURE: {link}"));
-            }
-        }
-    }
+    Ok(IsolationContext {
+        kind: iso_kind.to_string(),
+        allowlist,
+        container_backend,
+        container_runtime_cmd,
+    })
+}
 
+fn parse_campaign_config(request: &Value) -> Result<CampaignConfig, String> {
+    let schema_version = request
+        .get("schemaVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("1.0.0")
+        .to_string();
     let budgets = request
         .get("budgets")
         .and_then(Value::as_object)
-        .ok_or_else(|| "INVALID_BUDGETS".to_string())?;
+        .ok_or_else(|| "INVALID_BUDGETS".to_string())?
+        .clone();
     let timeout_ms = budgets
         .get("timeoutMsPerExecution")
         .and_then(Value::as_u64)
@@ -911,7 +920,7 @@ pub async fn verify_campaign_with_diagnostics(
         .get("maximumSelectedCandidates")
         .and_then(Value::as_u64)
         .unwrap_or(1);
-    let accepted_target_outcomes: Vec<String> = policy
+    let accepted_target_outcomes = policy
         .get("acceptedTargetOutcomes")
         .and_then(Value::as_array)
         .map(|arr| {
@@ -929,69 +938,18 @@ pub async fn verify_campaign_with_diagnostics(
     let adapter_kind = adapter
         .get("kind")
         .and_then(Value::as_str)
-        .unwrap_or("node-test");
-    let adapter_exec =
-        adapter
-            .get("executable")
-            .and_then(Value::as_str)
-            .unwrap_or(match adapter_kind {
-                "cargo-test" => "cargo",
-                "vitest" => "vitest",
-                "bun-test" => "bun",
-                _ => "node",
-            });
-    let adapter_args: Vec<String> = adapter
-        .get("arguments")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let base_test_files: Vec<String> = adapter
-        .get("baseTestFiles")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let cargo_base_tests: Vec<String> = adapter
-        .get("baseTests")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let cargo_package: Option<String> = adapter
-        .get("package")
+        .unwrap_or("node-test")
+        .to_string();
+    let adapter_exec = adapter
+        .get("executable")
         .and_then(Value::as_str)
-        .map(String::from);
-    let cargo_test_target: Option<String> = adapter
-        .get("testTarget")
-        .and_then(Value::as_str)
-        .map(String::from);
-    let cargo_extra_args: Vec<String> = adapter
-        .get("extraArgs")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
+        .unwrap_or(match adapter_kind.as_str() {
+            "cargo-test" => "cargo",
+            "vitest" => "vitest",
+            "bun-test" => "bun",
+            _ => "node",
         })
-        .unwrap_or_default();
-    let vitest_config: Option<String> = adapter
-        .get("config")
-        .and_then(Value::as_str)
-        .map(String::from);
+        .to_string();
 
     let worlds = request
         .get("worlds")
@@ -1024,9 +982,96 @@ pub async fn verify_campaign_with_diagnostics(
         }
     }
 
-    // Reject any portable-path-key collision between repository files/links and world/candidate
-    // overlays before link assessment or snapshotting (prevents case-folding shadowing on
-    // case-sensitive hosts where `RepositoryIndex` keys by portable path).
+    Ok(CampaignConfig {
+        schema_version,
+        budgets,
+        timeout_ms,
+        max_output_bytes,
+        policy_version,
+        required_attempts,
+        min_weight_permille,
+        max_selected,
+        accepted_target_outcomes,
+        adapter_kind,
+        adapter_exec,
+        adapter_args: json_string_array(adapter, "arguments"),
+        base_test_files: json_string_array(adapter, "baseTestFiles"),
+        cargo_base_tests: json_string_array(adapter, "baseTests"),
+        cargo_package: adapter
+            .get("package")
+            .and_then(Value::as_str)
+            .map(String::from),
+        cargo_test_target: adapter
+            .get("testTarget")
+            .and_then(Value::as_str)
+            .map(String::from),
+        cargo_extra_args: json_string_array(adapter, "extraArgs"),
+        vitest_config: adapter
+            .get("config")
+            .and_then(Value::as_str)
+            .map(String::from),
+        worlds,
+        candidates,
+        candidate_roots,
+    })
+}
+
+fn load_and_validate_inventory(
+    request: &Value,
+    schema_version: &str,
+    worlds: &[Value],
+    candidates: &[Value],
+) -> Result<
+    (
+        PathBuf,
+        assertledger_engine::engine::RepositoryInventory,
+        bool,
+    ),
+    String,
+> {
+    let repo = request
+        .get("repository")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "INVALID_REPOSITORY".to_string())?;
+    let raw_root = repo
+        .get("root")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "INVALID_REPOSITORY_ROOT".to_string())?;
+    let root = node_realpath(Path::new(raw_root)).map_err(|e| e.to_string())?;
+    let repo_includes: Vec<String> = if matches!(schema_version, "5.0.0" | "6.0.0") {
+        let mut inc = json_string_array(repo, "include");
+        inc.sort_by(|a, b| compare_ordinal(a, b));
+        inc.dedup();
+        inc
+    } else {
+        Vec::new()
+    };
+    let excludes = campaign_excludes(request, &repo_includes)?;
+    let collect_links = matches!(schema_version, "4.0.0" | "5.0.0" | "6.0.0");
+    let include_enter_filter = |rel: &str| path_may_enter_include(rel, &repo_includes);
+    let mut inventory = if repo_includes.is_empty() {
+        walk_files(&root, &excludes, collect_links, None)?
+    } else {
+        walk_files(&root, &excludes, collect_links, Some(&include_enter_filter))?
+    };
+    if !repo_includes.is_empty() {
+        inventory
+            .files
+            .retain(|rel| path_matches_include(rel, &repo_includes));
+        inventory
+            .links
+            .retain(|rel| path_may_enter_include(rel, &repo_includes));
+        for link in &inventory.links {
+            if repo_includes.iter().any(|inc| {
+                let clean = inc.replace('\\', "/").trim_end_matches('/').to_string();
+                let link_norm = link.replace('\\', "/");
+                clean == link_norm || clean.starts_with(&format!("{link_norm}/"))
+            }) {
+                return Err(format!("REPOSITORY_LINK_IN_TEST_CLOSURE: {link}"));
+            }
+        }
+    }
+
     let mut portable_spellings: HashMap<String, String> = HashMap::new();
     for existing in inventory.files.iter().chain(inventory.links.iter()) {
         let key = assertledger_engine::common::portable_path_key(existing)?;
@@ -1057,55 +1102,17 @@ pub async fn verify_campaign_with_diagnostics(
         }
     }
 
-    // Fail closed on ANY unexcluded repository symlink before snapshotting: omitting a symlink
-    // from the frozen snapshot allows tests to branch on its absence via runtime `fs` calls and
-    // seal `VERIFIED` evidence from a tree that diverges from the real checkout.
     if let Some(first_link) = inventory.links.first() {
         return Err(format!("UNSUPPORTED_REPOSITORY_SYMLINK: {first_link}"));
     }
-    let omitted_links: Vec<String> = Vec::new();
 
-    let seq = CAMPAIGN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let campaign_dir = std::env::temp_dir().join(format!(
-        "assertledger-campaign-{}-{seq}",
-        std::process::id()
-    ));
-    std::fs::create_dir(&campaign_dir).map_err(|e| e.to_string())?;
-    let campaign_root = node_realpath(&campaign_dir).map_err(|e| e.to_string())?;
+    Ok((root, inventory, world_adds_rust_source))
+}
 
-    // Freeze ONE immutable repository snapshot once at campaign start and compute the
-    // repository digest from that frozen snapshot so concurrent edits to the live working
-    // tree can never invalidate the digest or diverge across runs.
-    let snapshot_dir = campaign_root.join("snapshot");
-    let snapshot_init = (|| -> Result<(String, Option<SnapshotBuffers>), String> {
-        copy_repository_files(&root, &snapshot_dir, &inventory.files, None)?;
-        let digest = repository_inventory_digest(&snapshot_dir, &inventory.files)?;
-        let buffers = load_snapshot_buffers(&snapshot_dir, &inventory.files, inventory.total_bytes);
-        Ok((digest, buffers))
-    })();
-    let (repo_digest, snapshot_buffers) = match snapshot_init {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&campaign_root);
-            return Err(err);
-        }
-    };
-    let snapshot_buffers = snapshot_buffers.map(Arc::new);
-
-    struct RunSpec {
-        slot_index: usize,
-        run_counter: u64,
-        run_id: String,
-        world_id: String,
-        world_files: Vec<Value>,
-        candidate_id: Option<String>,
-        cand_files: Vec<Value>,
-        attempt: u64,
-    }
-
+fn build_run_specs(cfg: &CampaignConfig) -> Vec<RunSpec> {
     let mut run_specs: Vec<RunSpec> = Vec::new();
     let mut run_counter = 0u64;
-    for world in &worlds {
+    for world in &cfg.worlds {
         let world_id = world
             .get("id")
             .and_then(Value::as_str)
@@ -1118,7 +1125,7 @@ pub async fn verify_campaign_with_diagnostics(
             .unwrap_or_default();
 
         let mut subjects: Vec<(Option<String>, Vec<Value>)> = vec![(None, Vec::new())];
-        for cand in &candidates {
+        for cand in &cfg.candidates {
             let cid = cand
                 .get("id")
                 .and_then(Value::as_str)
@@ -1133,7 +1140,7 @@ pub async fn verify_campaign_with_diagnostics(
         }
 
         for (candidate_id, cand_files) in subjects {
-            for attempt in 1..=required_attempts {
+            for attempt in 1..=cfg.required_attempts {
                 run_counter += 1;
                 let run_id = format!(
                     "{}:{world_id}:{attempt}",
@@ -1153,66 +1160,68 @@ pub async fn verify_campaign_with_diagnostics(
             }
         }
     }
+    run_specs
+}
 
-    let env_map = Arc::new(environment_from_allowlist(&allowlist));
-    let concurrency = resolve_campaign_concurrency(container_backend.is_some(), adapter_kind);
-    // Isolate Cargo target directories strictly across worlds/candidates while reusing compiled
-    // external dependencies across worlds and campaigns via a lockfile-keyed persistent slot pool.
-    // Whenever a persistent slot is reused, ALL local workspace member packages are purged via
-    // `cargo clean -p <ws_pkg>` before running Cargo so ZERO workspace artifacts can ever leak
-    // between worlds (REFERENCE/TARGET/NEUTRAL) or candidates. If `Cargo.lock` is absent, any
-    // world/candidate mutates Cargo manifests/build scripts, or metadata/clean fails, we fail
-    // closed to per-(world, candidate) directories inside `campaign_root`.
-    let cargo_lock_bytes: Option<Vec<u8>> =
-        if adapter_kind == "cargo-test" && container_backend.is_none() {
-            read_cargo_lock_for_root(&root, &cargo_extra_args)
-        } else {
-            None
+#[allow(clippy::too_many_arguments)]
+async fn setup_cargo_cache_resources(
+    cfg: &CampaignConfig,
+    has_container: bool,
+    root: &Path,
+    snapshot_dir: &Path,
+    campaign_root: &Path,
+    inventory_files: &[String],
+    world_adds_rust_source: bool,
+    run_specs: &[RunSpec],
+    env_map: &IndexMap<String, String>,
+    concurrency: usize,
+) -> CargoCacheResources {
+    if cfg.adapter_kind != "cargo-test" || has_container {
+        return CargoCacheResources {
+            persistent_pool: None,
+            precomputed_facts: None,
+            pair_targets: HashMap::new(),
         };
-    let cargo_rustc_vv: Option<String> =
-        if adapter_kind == "cargo-test" && container_backend.is_none() {
-            run_process(ProcessInput {
-                executable: "rustc".to_string(),
-                args: vec!["-Vv".to_string()],
-                cwd: root.to_string_lossy().into_owned(),
-                environment: (*env_map).clone(),
-                timeout_ms: 10_000,
-                maximum_output_bytes: 16 * 1024,
-            })
-            .await
-            .ok()
-            .filter(|r| r.outcome == ProcessOutcome::Pass)
-            .map(|r| r.stdout.text)
-        } else {
-            None
-        };
-    let cargo_manifest_path_arg = extract_raw_manifest_path_arg(&cargo_extra_args);
-    let cargo_overlays_clean = !overlay_mutates_cargo_build_inputs(&worlds, &candidates);
-    let cargo_has_repo_config = repository_contains_cargo_config(&inventory.files);
-    let cargo_clean_scope_args = extract_cargo_clean_scope_args(&cargo_extra_args, &env_map);
-    let cargo_persistent_pool: Option<Arc<CargoPersistentCachePool>> = if adapter_kind
-        == "cargo-test"
-        && container_backend.is_none()
-        && cargo_overlays_clean
+    }
+    let cargo_lock_bytes = read_cargo_lock_for_root(root, &cfg.cargo_extra_args);
+    let cargo_rustc_vv = run_process(ProcessInput {
+        executable: "rustc".to_string(),
+        args: vec!["-Vv".to_string()],
+        cwd: root.to_string_lossy().into_owned(),
+        environment: env_map.clone(),
+        timeout_ms: 10_000,
+        maximum_output_bytes: 16 * 1024,
+    })
+    .await
+    .ok()
+    .filter(|r| r.outcome == ProcessOutcome::Pass)
+    .map(|r| r.stdout.text);
+
+    let cargo_manifest_path_arg = extract_raw_manifest_path_arg(&cfg.cargo_extra_args);
+    let cargo_overlays_clean = !overlay_mutates_cargo_build_inputs(&cfg.worlds, &cfg.candidates);
+    let cargo_has_repo_config = repository_contains_cargo_config(inventory_files);
+    let cargo_clean_scope_args = extract_cargo_clean_scope_args(&cfg.cargo_extra_args, env_map);
+
+    let persistent_pool = if cargo_overlays_clean
         && !cargo_has_repo_config
         && let Some(clean_scope_args) = cargo_clean_scope_args
         && let Some(cache_root) = resolve_cargo_persistent_cache_root()
         && let Some(ref lock_bytes) = cargo_lock_bytes
         && let Some(ref rustc_vv) = cargo_rustc_vv
         && let Some(workspace_packages) = resolve_workspace_member_packages(
-            adapter_exec,
-            &snapshot_dir,
+            &cfg.adapter_exec,
+            snapshot_dir,
             cargo_manifest_path_arg.as_deref(),
-            &env_map,
+            env_map,
         )
         .await
     {
         let key = compute_persistent_cargo_cache_key(
             lock_bytes,
             rustc_vv,
-            cargo_package.as_deref(),
-            &cargo_extra_args,
-            &env_map,
+            cfg.cargo_package.as_deref(),
+            &cfg.cargo_extra_args,
+            env_map,
         );
         let bucket = cache_root.join(&key);
         let slot_count = concurrency.max(1);
@@ -1224,41 +1233,34 @@ pub async fn verify_campaign_with_diagnostics(
             slot_dirs,
             free_slots,
             workspace_packages,
-            manifest_path_arg: cargo_manifest_path_arg.clone(),
+            manifest_path_arg: cargo_manifest_path_arg,
             clean_scope_args,
-            executable: adapter_exec.to_string(),
+            executable: cfg.adapter_exec.clone(),
         }))
     } else {
         None
     };
-    let cargo_precomputed_facts: Option<Arc<PreRunCargoWorkspaceFacts>> = if adapter_kind
-        == "cargo-test"
-        && container_backend.is_none()
-        && cargo_overlays_clean
-        // The snapshot lacks these paths and any targets Cargo auto-discovers from them.
-        && !world_adds_rust_source
-        && !candidates.is_empty()
-    {
-        let pre_cfg = CargoVerifyConfig {
-            executable: adapter_exec,
-            base_tests: &cargo_base_tests,
-            package: cargo_package.as_deref(),
-            test_target: cargo_test_target.as_deref(),
-            extra_args: &cargo_extra_args,
-            shared_target_dir: None,
-            precomputed_workspace_facts: None,
-        };
-        precompute_cargo_workspace_facts(&pre_cfg, &snapshot_dir, &env_map, timeout_ms)
-            .await
-            .map(Arc::new)
-    } else {
-        None
-    };
 
-    let cargo_target_cache_key: Option<String> = if adapter_kind == "cargo-test"
-        && container_backend.is_none()
-        && cargo_persistent_pool.is_none()
-    {
+    let precomputed_facts =
+        if cargo_overlays_clean && !world_adds_rust_source && !cfg.candidates.is_empty() {
+            let pre_cfg = CargoVerifyConfig {
+                executable: &cfg.adapter_exec,
+                base_tests: &cfg.cargo_base_tests,
+                package: cfg.cargo_package.as_deref(),
+                test_target: cfg.cargo_test_target.as_deref(),
+                extra_args: &cfg.cargo_extra_args,
+                shared_target_dir: None,
+                precomputed_workspace_facts: None,
+            };
+            precompute_cargo_workspace_facts(&pre_cfg, snapshot_dir, env_map, cfg.timeout_ms)
+                .await
+                .map(Arc::new)
+        } else {
+            None
+        };
+
+    let mut pair_targets: HashMap<CargoPairKey, CargoPairTarget> = HashMap::new();
+    if persistent_pool.is_none() {
         let lock_bytes = cargo_lock_bytes.as_deref().unwrap_or(&[]);
         let rustc_vv = cargo_rustc_vv.as_deref().unwrap_or("");
         let mut key_buf = Vec::with_capacity(lock_bytes.len() + rustc_vv.len() + 1);
@@ -1266,23 +1268,15 @@ pub async fn verify_campaign_with_diagnostics(
         key_buf.push(0);
         key_buf.extend_from_slice(rustc_vv.as_bytes());
         let key_hash = sha256_bytes(&key_buf);
-        let short_key = key_hash
+        let short_key: String = key_hash
             .strip_prefix("sha256:")
             .unwrap_or(&key_hash)
             .chars()
             .take(16)
-            .collect::<String>();
-        Some(short_key)
-    } else {
-        None
-    };
-    type CargoPairKey = (String, Option<String>);
-    type CargoPairTarget = (Arc<PathBuf>, Arc<tokio::sync::Mutex<()>>);
-    let mut cargo_pair_targets: HashMap<CargoPairKey, CargoPairTarget> = HashMap::new();
-    if let Some(ref short_key) = cargo_target_cache_key {
-        for spec in &run_specs {
+            .collect();
+        for spec in run_specs {
             let pair_key = (spec.world_id.clone(), spec.candidate_id.clone());
-            cargo_pair_targets.entry(pair_key).or_insert_with(|| {
+            pair_targets.entry(pair_key).or_insert_with(|| {
                 let pair_digest = sha256_bytes(
                     format!(
                         "{}\0{}",
@@ -1303,27 +1297,44 @@ pub async fn verify_campaign_with_diagnostics(
             });
         }
     }
-    let vitest_root_arc = Arc::new(
-        options
-            .vitest_dependency_root
-            .clone()
-            .unwrap_or_else(|| root.clone()),
-    );
-    let snapshot_dir = Arc::new(snapshot_dir);
-    let inventory_files = Arc::new(inventory.files);
-    let adapter_kind_owned = Arc::new(adapter_kind.to_string());
-    let adapter_exec_owned = Arc::new(adapter_exec.to_string());
-    let adapter_args_owned = Arc::new(adapter_args);
-    let base_test_files_owned = Arc::new(base_test_files);
-    let cargo_base_tests_owned = Arc::new(cargo_base_tests);
-    let cargo_package_owned = Arc::new(cargo_package);
-    let cargo_test_target_owned = Arc::new(cargo_test_target);
-    let cargo_extra_args_owned = Arc::new(cargo_extra_args);
-    let vitest_config_owned = Arc::new(vitest_config);
-    let container_backend_arc = container_backend.map(Arc::new);
-    let semaphore = Arc::new(Semaphore::new(concurrency));
 
-    type ObservationSlot = (ObservationRecord, Option<String>);
+    CargoCacheResources {
+        persistent_pool,
+        precomputed_facts,
+        pair_targets,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_campaign_runs(
+    cfg: &CampaignConfig,
+    run_specs: Vec<RunSpec>,
+    campaign_root: &Path,
+    vitest_root: &Path,
+    snapshot_dir: PathBuf,
+    snapshot_buffers: Option<Arc<SnapshotBuffers>>,
+    inventory_files: Vec<String>,
+    env_map: Arc<IndexMap<String, String>>,
+    cargo_cache: CargoCacheResources,
+    container_backend: Option<Arc<ContainerBackend>>,
+    concurrency: usize,
+) -> Result<(Vec<ObservationRecord>, Vec<String>), String> {
+    let vitest_root_arc = Arc::new(vitest_root.to_path_buf());
+    let snapshot_dir = Arc::new(snapshot_dir);
+    let inventory_files = Arc::new(inventory_files);
+    let adapter_kind_owned = Arc::new(cfg.adapter_kind.clone());
+    let adapter_exec_owned = Arc::new(cfg.adapter_exec.clone());
+    let adapter_args_owned = Arc::new(cfg.adapter_args.clone());
+    let base_test_files_owned = Arc::new(cfg.base_test_files.clone());
+    let cargo_base_tests_owned = Arc::new(cfg.cargo_base_tests.clone());
+    let cargo_package_owned = Arc::new(cfg.cargo_package.clone());
+    let cargo_test_target_owned = Arc::new(cfg.cargo_test_target.clone());
+    let cargo_extra_args_owned = Arc::new(cfg.cargo_extra_args.clone());
+    let vitest_config_owned = Arc::new(cfg.vitest_config.clone());
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let timeout_ms = cfg.timeout_ms;
+    let max_output_bytes = cfg.max_output_bytes;
+
     let total_runs = run_specs.len();
     let mut ordered_slots: Vec<Option<ObservationSlot>> = vec![None; total_runs];
     let show_progress = std::io::stderr().is_terminal();
@@ -1334,7 +1345,7 @@ pub async fn verify_campaign_with_diagnostics(
 
     for spec in run_specs {
         let permit_sem = Arc::clone(&semaphore);
-        let campaign_root_clone: PathBuf = campaign_root.clone();
+        let campaign_root_clone = campaign_root.to_path_buf();
         let repo_root_clone = Arc::clone(&vitest_root_arc);
         let snapshot_dir_clone = Arc::clone(&snapshot_dir);
         let snapshot_buffers_clone = snapshot_buffers.as_ref().map(Arc::clone);
@@ -1348,13 +1359,14 @@ pub async fn verify_campaign_with_diagnostics(
         let cargo_package_clone = Arc::clone(&cargo_package_owned);
         let cargo_test_target_clone = Arc::clone(&cargo_test_target_owned);
         let cargo_extra_args_clone = Arc::clone(&cargo_extra_args_owned);
-        let cargo_persistent_pool_clone = cargo_persistent_pool.as_ref().map(Arc::clone);
-        let cargo_precomputed_facts_clone = cargo_precomputed_facts.as_ref().map(Arc::clone);
-        let cargo_pair_target = cargo_pair_targets
+        let cargo_persistent_pool_clone = cargo_cache.persistent_pool.as_ref().map(Arc::clone);
+        let cargo_precomputed_facts_clone = cargo_cache.precomputed_facts.as_ref().map(Arc::clone);
+        let cargo_pair_target = cargo_cache
+            .pair_targets
             .get(&(spec.world_id.clone(), spec.candidate_id.clone()))
             .map(|(dir, lock)| (Arc::clone(dir), Arc::clone(lock)));
         let vitest_config_clone = Arc::clone(&vitest_config_owned);
-        let container_backend_clone = container_backend_arc.as_ref().map(Arc::clone);
+        let container_backend_clone = container_backend.as_ref().map(Arc::clone);
 
         join_set.spawn(async move {
             let _permit = match permit_sem.acquire_owned().await {
@@ -1393,82 +1405,57 @@ pub async fn verify_campaign_with_diagnostics(
 
             let outcome = match prep {
                 Ok(()) => {
-                    if let Some(ref pool) = cargo_persistent_pool_clone {
-                        let lease = pool.try_lease_slot(None);
-                        let target_dir_opt = match lease.as_ref() {
+                    let mut _slot_lease: Option<CargoSlotLease> = None;
+                    let mut _pair_guard = None;
+                    let target_dir_opt: Option<PathBuf> = if let Some(ref pool) =
+                        cargo_persistent_pool_clone
+                    {
+                        _slot_lease = pool.try_lease_slot(None);
+                        match _slot_lease.as_ref() {
                             Some(l)
                                 if pool
                                     .clean_workspace_packages(&l.target_dir, &ws, &env_map_clone)
                                     .await =>
                             {
-                                Some(l.target_dir.as_path())
+                                Some(l.target_dir.clone())
                             }
                             _ => None,
-                        };
-                        execute_single_observation(
-                            &spec.run_id,
-                            &spec.world_id,
-                            spec.candidate_id.as_deref(),
-                            spec.attempt,
-                            adapter_kind_clone.as_str(),
-                            adapter_exec_clone.as_str(),
-                            &adapter_args_clone,
-                            &base_test_files_clone,
-                            &cargo_base_tests_clone,
-                            cargo_package_clone.as_deref(),
-                            cargo_test_target_clone.as_deref(),
-                            &cargo_extra_args_clone,
-                            target_dir_opt,
-                            cargo_precomputed_facts_clone.as_deref(),
-                            vitest_config_clone.as_deref(),
-                            &spec.cand_files,
-                            &repo_root_clone,
-                            &ws,
-                            &run_dir,
-                            &env_map_clone,
-                            timeout_ms,
-                            max_output_bytes,
-                            container_backend_clone.as_deref(),
-                        )
-                        .await
+                        }
                     } else {
-                        let _pair_guard = match cargo_pair_target.as_ref() {
-                            Some((_, lock)) => Some(lock.lock().await),
-                            None => None,
-                        };
-                        let pair_target_path =
-                            cargo_pair_target.as_ref().map(|(dir, _)| dir.as_path());
-                        execute_single_observation(
-                            &spec.run_id,
-                            &spec.world_id,
-                            spec.candidate_id.as_deref(),
-                            spec.attempt,
-                            adapter_kind_clone.as_str(),
-                            adapter_exec_clone.as_str(),
-                            &adapter_args_clone,
-                            &base_test_files_clone,
-                            &cargo_base_tests_clone,
-                            cargo_package_clone.as_deref(),
-                            cargo_test_target_clone.as_deref(),
-                            &cargo_extra_args_clone,
-                            pair_target_path,
-                            cargo_precomputed_facts_clone.as_deref(),
-                            vitest_config_clone.as_deref(),
-                            &spec.cand_files,
-                            &repo_root_clone,
-                            &ws,
-                            &run_dir,
-                            &env_map_clone,
-                            timeout_ms,
-                            max_output_bytes,
-                            container_backend_clone.as_deref(),
-                        )
-                        .await
-                    }
+                        if let Some((_, lock)) = cargo_pair_target.as_ref() {
+                            _pair_guard = Some(lock.lock().await);
+                        }
+                        cargo_pair_target.as_ref().map(|(dir, _)| dir.to_path_buf())
+                    };
+                    execute_single_observation(
+                        &spec.run_id,
+                        &spec.world_id,
+                        spec.candidate_id.as_deref(),
+                        spec.attempt,
+                        adapter_kind_clone.as_str(),
+                        adapter_exec_clone.as_str(),
+                        &adapter_args_clone,
+                        &base_test_files_clone,
+                        &cargo_base_tests_clone,
+                        cargo_package_clone.as_deref(),
+                        cargo_test_target_clone.as_deref(),
+                        &cargo_extra_args_clone,
+                        target_dir_opt.as_deref(),
+                        cargo_precomputed_facts_clone.as_deref(),
+                        vitest_config_clone.as_deref(),
+                        &spec.cand_files,
+                        &repo_root_clone,
+                        &ws,
+                        &run_dir,
+                        &env_map_clone,
+                        timeout_ms,
+                        max_output_bytes,
+                        container_backend_clone.as_deref(),
+                    )
+                    .await
                 }
                 Err(err) => Err(err),
             };
-            // Reclaim per-run temporary workspace immediately so peak disk stays O(concurrency).
             let run_dir_cleanup = run_dir;
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_dir_all(&run_dir_cleanup);
@@ -1491,7 +1478,9 @@ pub async fn verify_campaign_with_diagnostics(
                         obs.0.duration_ms as f64 / 1000.0,
                     );
                 }
-                ordered_slots[slot_idx] = Some(obs);
+                if let Some(slot) = ordered_slots.get_mut(slot_idx) {
+                    *slot = Some(obs);
+                }
             }
             Ok((_, Err(err))) => {
                 exec_err = Some(err);
@@ -1506,7 +1495,6 @@ pub async fn verify_campaign_with_diagnostics(
         }
     }
 
-    let _ = std::fs::remove_dir_all(&campaign_root);
     if let Some(err) = exec_err {
         return Err(err);
     }
@@ -1519,10 +1507,74 @@ pub async fn verify_campaign_with_diagnostics(
         }
         observations.push(obs);
     }
+    Ok((observations, diagnostics))
+}
 
-    let mut evidence_worlds: Vec<Value> = Vec::with_capacity(worlds.len());
-    let mut context_worlds: Vec<Value> = Vec::with_capacity(worlds.len());
-    for world in &worlds {
+fn build_adapter_evidence_config(cfg: &CampaignConfig) -> Value {
+    match cfg.adapter_kind.as_str() {
+        "testforge-command" => json!({
+            "kind": "testforge-command",
+            "protocolVersion": "1.0.0",
+        }),
+        "node-test" => json!({
+            "kind": "node-test",
+            "profile": node_test_adapter_profile(),
+            "requestedExecutable": cfg.adapter_exec,
+            "baseTestFiles": cfg.base_test_files,
+        }),
+        "bun-test" => json!({
+            "kind": "bun-test",
+            "profile": bun_test_adapter_profile(),
+            "requestedExecutable": cfg.adapter_exec,
+            "baseTestFiles": cfg.base_test_files,
+        }),
+        "cargo-test" => {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("cargo-test"));
+            m.insert("requestedExecutable".into(), json!(cfg.adapter_exec));
+            m.insert("baseTests".into(), json!(cfg.cargo_base_tests));
+            if let Some(pkg) = cfg.cargo_package.as_deref() {
+                m.insert("package".into(), json!(pkg));
+            }
+            if let Some(target) = cfg.cargo_test_target.as_deref() {
+                m.insert("testTarget".into(), json!(target));
+            }
+            if !cfg.cargo_extra_args.is_empty() {
+                m.insert("extraArgs".into(), json!(cfg.cargo_extra_args));
+            }
+            Value::Object(m)
+        }
+        "vitest" => {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("vitest"));
+            m.insert("requestedExecutable".into(), json!(cfg.adapter_exec));
+            m.insert("baseTestFiles".into(), json!(cfg.base_test_files));
+            if let Some(vcfg) = cfg.vitest_config.as_deref() {
+                m.insert("config".into(), json!(vcfg));
+            }
+            Value::Object(m)
+        }
+        other => json!({
+            "kind": other,
+            "requestedExecutable": cfg.adapter_exec,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_sealed_manifest(
+    request: &Value,
+    cfg: &CampaignConfig,
+    iso_ctx: &IsolationContext,
+    container_backend: Option<&ContainerBackend>,
+    repo_digest: String,
+    omitted_links: &[String],
+    observations: Vec<ObservationRecord>,
+    diagnostics: &[String],
+) -> Result<Value, String> {
+    let mut evidence_worlds: Vec<Value> = Vec::with_capacity(cfg.worlds.len());
+    let mut context_worlds: Vec<Value> = Vec::with_capacity(cfg.worlds.len());
+    for world in &cfg.worlds {
         let wid = world.get("id").and_then(Value::as_str).unwrap_or("");
         let wkind = world.get("kind").and_then(Value::as_str).unwrap_or("");
         let wrequired = world
@@ -1553,8 +1605,8 @@ pub async fn verify_campaign_with_diagnostics(
         }));
     }
 
-    let mut evidence_candidates: Vec<Value> = Vec::with_capacity(candidates.len());
-    for cand in &candidates {
+    let mut evidence_candidates: Vec<Value> = Vec::with_capacity(cfg.candidates.len());
+    for cand in &cfg.candidates {
         let cid = cand.get("id").and_then(Value::as_str).unwrap_or("");
         let cfiles = cand
             .get("files")
@@ -1574,7 +1626,7 @@ pub async fn verify_campaign_with_diagnostics(
         }));
     }
 
-    let profile = node_test_adapter_profile();
+    let iso_kind = iso_ctx.kind.as_str();
     let isolation_level = match iso_kind {
         "container" => "CONTAINER",
         "windows-native" => "WINDOWS_NATIVE_UNSANDBOXED",
@@ -1582,16 +1634,16 @@ pub async fn verify_campaign_with_diagnostics(
     };
 
     let backend_required = matches!(
-        schema_version.as_str(),
+        cfg.schema_version.as_str(),
         "2.0.0" | "3.0.0" | "4.0.0" | "5.0.0" | "6.0.0"
     );
     let mut execution_ctx = Map::new();
     execution_ctx.insert("isolation".into(), Value::String(isolation_level.into()));
-    execution_ctx.insert("environmentAllowlist".into(), json!(allowlist));
-    execution_ctx.insert("budgets".into(), Value::Object(budgets.clone()));
-    execution_ctx.insert("candidateRoots".into(), json!(candidate_roots));
+    execution_ctx.insert("environmentAllowlist".into(), json!(iso_ctx.allowlist));
+    execution_ctx.insert("budgets".into(), Value::Object(cfg.budgets.clone()));
+    execution_ctx.insert("candidateRoots".into(), json!(cfg.candidate_roots));
     if backend_required {
-        let backend_value = match container_backend_arc.as_deref() {
+        let backend_value = match container_backend {
             Some(b) => serde_json::to_value(&b.record).map_err(|e| e.to_string())?,
             None if iso_kind == "windows-native" => json!({
                 "kind": "windows-native",
@@ -1606,58 +1658,6 @@ pub async fn verify_campaign_with_diagnostics(
         execution_ctx.insert("backend".into(), backend_value);
     }
 
-    let adapter_cfg = match adapter_kind {
-        "testforge-command" => json!({
-            "kind": "testforge-command",
-            "protocolVersion": "1.0.0",
-        }),
-        "node-test" => json!({
-            "kind": "node-test",
-            "profile": profile,
-            "requestedExecutable": adapter_exec,
-            "baseTestFiles": base_test_files_owned.as_ref(),
-        }),
-        "bun-test" => json!({
-            "kind": "bun-test",
-            "profile": bun_test_adapter_profile(),
-            "requestedExecutable": adapter_exec,
-            "baseTestFiles": base_test_files_owned.as_ref(),
-        }),
-        "cargo-test" => {
-            let mut m = Map::new();
-            m.insert("kind".into(), json!("cargo-test"));
-            m.insert("requestedExecutable".into(), json!(adapter_exec));
-            m.insert("baseTests".into(), json!(cargo_base_tests_owned.as_ref()));
-            if let Some(pkg) = cargo_package_owned.as_deref() {
-                m.insert("package".into(), json!(pkg));
-            }
-            if let Some(target) = cargo_test_target_owned.as_deref() {
-                m.insert("testTarget".into(), json!(target));
-            }
-            if !cargo_extra_args_owned.is_empty() {
-                m.insert("extraArgs".into(), json!(cargo_extra_args_owned.as_ref()));
-            }
-            Value::Object(m)
-        }
-        "vitest" => {
-            let mut m = Map::new();
-            m.insert("kind".into(), json!("vitest"));
-            m.insert("requestedExecutable".into(), json!(adapter_exec));
-            m.insert(
-                "baseTestFiles".into(),
-                json!(base_test_files_owned.as_ref()),
-            );
-            if let Some(cfg) = vitest_config_owned.as_deref() {
-                m.insert("config".into(), json!(cfg));
-            }
-            Value::Object(m)
-        }
-        other => json!({
-            "kind": other,
-            "requestedExecutable": adapter_exec,
-        }),
-    };
-
     let mut evidence_context = Map::new();
     evidence_context.insert(
         "engine".into(),
@@ -1669,15 +1669,17 @@ pub async fn verify_campaign_with_diagnostics(
     evidence_context.insert(
         "adapter".into(),
         json!({
-            "name": adapter_kind,
+            "name": cfg.adapter_kind,
             "version": "1.0.0",
-            "configuration": adapter_cfg,
+            "configuration": build_adapter_evidence_config(cfg),
         }),
     );
     evidence_context.insert("execution".into(), Value::Object(execution_ctx));
     evidence_context.insert("worlds".into(), Value::Array(context_worlds));
 
-    if matches!(schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0") {
+    if matches!(cfg.schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0")
+        && let Some(repo) = request.get("repository").and_then(Value::as_object)
+    {
         let include_dependencies = repo
             .get("includeDependencies")
             .and_then(Value::as_bool)
@@ -1689,21 +1691,12 @@ pub async fn verify_campaign_with_diagnostics(
         );
         repo_ctx.insert("omittedLinks".into(), json!(omitted_links));
         repo_ctx.insert("git".into(), Value::Null);
-        if matches!(schema_version.as_str(), "5.0.0" | "6.0.0") {
+        if matches!(cfg.schema_version.as_str(), "5.0.0" | "6.0.0") {
             let snapshot = repo
                 .get("snapshot")
                 .and_then(Value::as_str)
                 .unwrap_or("repository");
-            let mut include_paths: Vec<String> = repo
-                .get("include")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(String::from)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut include_paths = json_string_array(repo, "include");
             include_paths.sort_by(|a, b| compare_ordinal(a, b));
             include_paths.dedup();
             repo_ctx.insert("snapshot".into(), Value::String(snapshot.into()));
@@ -1715,15 +1708,15 @@ pub async fn verify_campaign_with_diagnostics(
     }
 
     let evidence_input = json!({
-        "schemaVersion": schema_version,
+        "schemaVersion": cfg.schema_version,
         "repositoryDigest": repo_digest,
         "evidenceContext": Value::Object(evidence_context),
         "policy": {
-            "policyVersion": policy_version,
-            "requiredAttempts": required_attempts,
-            "minimumTargetWeightPermille": min_weight_permille,
-            "maximumSelectedCandidates": max_selected,
-            "acceptedTargetOutcomes": accepted_target_outcomes,
+            "policyVersion": cfg.policy_version,
+            "requiredAttempts": cfg.required_attempts,
+            "minimumTargetWeightPermille": cfg.min_weight_permille,
+            "maximumSelectedCandidates": cfg.max_selected,
+            "acceptedTargetOutcomes": cfg.accepted_target_outcomes,
         },
         "worlds": evidence_worlds,
         "candidates": evidence_candidates,
@@ -1731,7 +1724,7 @@ pub async fn verify_campaign_with_diagnostics(
     });
 
     let mut manifest = decide_evidence(&evidence_input);
-    let adapter_summary = match adapter_kind {
+    let adapter_summary = match cfg.adapter_kind.as_str() {
         "testforge-command" => json!({
             "kind": "testforge-command",
             "protocolVersion": "1.0.0",
@@ -1742,7 +1735,7 @@ pub async fn verify_campaign_with_diagnostics(
         "container" => json!({
             "kind": "container",
             "level": "CONTAINER",
-            "runtimeCommand": container_runtime_cmd,
+            "runtimeCommand": iso_ctx.container_runtime_cmd,
         }),
         "windows-native" => json!({
             "kind": "windows-native",
@@ -1788,46 +1781,101 @@ pub async fn verify_campaign_with_diagnostics(
         obj.insert("isolation".into(), isolation_summary);
         obj.insert("limitations".into(), json!(limitations));
     }
-    let sealed = seal_manifest_artifact(&manifest)?;
+    seal_manifest_artifact(&manifest)
+}
+
+pub async fn verify_campaign_with_diagnostics(
+    request: Value,
+    options: &VerifyCampaignOptions,
+) -> Result<(Value, Vec<String>), String> {
+    let mut iso_ctx = resolve_isolation_context(&request, options).await?;
+    let cfg = parse_campaign_config(&request)?;
+    let (root, inventory, world_adds_rust_source) =
+        load_and_validate_inventory(&request, &cfg.schema_version, &cfg.worlds, &cfg.candidates)?;
+    let omitted_links: Vec<String> = Vec::new();
+
+    let seq = CAMPAIGN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let campaign_dir = std::env::temp_dir().join(format!(
+        "assertledger-campaign-{}-{seq}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&campaign_dir).map_err(|e| e.to_string())?;
+    let campaign_root = node_realpath(&campaign_dir).map_err(|e| e.to_string())?;
+
+    let snapshot_dir = campaign_root.join("snapshot");
+    let snapshot_init = (|| -> Result<(String, Option<SnapshotBuffers>), String> {
+        copy_repository_files(&root, &snapshot_dir, &inventory.files, None)?;
+        let digest = repository_inventory_digest(&snapshot_dir, &inventory.files)?;
+        let buffers = load_snapshot_buffers(&snapshot_dir, &inventory.files, inventory.total_bytes);
+        Ok((digest, buffers))
+    })();
+    let (repo_digest, snapshot_buffers) = match snapshot_init {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&campaign_root);
+            return Err(err);
+        }
+    };
+    let snapshot_buffers = snapshot_buffers.map(Arc::new);
+
+    let run_specs = build_run_specs(&cfg);
+    let env_map = Arc::new(environment_from_allowlist(&iso_ctx.allowlist));
+    let has_container = iso_ctx.container_backend.is_some();
+    let concurrency = resolve_campaign_concurrency(has_container, &cfg.adapter_kind);
+
+    let cargo_cache = setup_cargo_cache_resources(
+        &cfg,
+        has_container,
+        &root,
+        &snapshot_dir,
+        &campaign_root,
+        &inventory.files,
+        world_adds_rust_source,
+        &run_specs,
+        &env_map,
+        concurrency,
+    )
+    .await;
+
+    let container_backend_arc = iso_ctx.container_backend.take().map(Arc::new);
+    let vitest_root = options
+        .vitest_dependency_root
+        .clone()
+        .unwrap_or_else(|| root.clone());
+    let run_result = execute_campaign_runs(
+        &cfg,
+        run_specs,
+        &campaign_root,
+        &vitest_root,
+        snapshot_dir,
+        snapshot_buffers,
+        inventory.files,
+        env_map,
+        cargo_cache,
+        container_backend_arc.as_ref().map(Arc::clone),
+        concurrency,
+    )
+    .await;
+
+    let _ = std::fs::remove_dir_all(&campaign_root);
+    let (observations, diagnostics) = run_result?;
+    let sealed = assemble_sealed_manifest(
+        &request,
+        &cfg,
+        &iso_ctx,
+        container_backend_arc.as_deref(),
+        repo_digest,
+        &omitted_links,
+        observations,
+        &diagnostics,
+    )?;
     Ok((sealed, diagnostics))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_single_observation(
-    run_id: &str,
-    world_id: &str,
-    candidate_id: Option<&str>,
-    attempt: u64,
-    adapter_kind: &str,
-    adapter_exec: &str,
-    adapter_args: &[String],
-    base_test_files: &[String],
-    cargo_base_tests: &[String],
-    cargo_package: Option<&str>,
-    cargo_test_target: Option<&str>,
-    cargo_extra_args: &[String],
-    cargo_shared_target_dir: Option<&Path>,
-    cargo_precomputed_facts: Option<&PreRunCargoWorkspaceFacts>,
-    vitest_config: Option<&str>,
-    cand_files: &[Value],
-    repo_root: &Path,
-    workspace: &Path,
-    run_dir: &Path,
-    env_map: &IndexMap<String, String>,
-    timeout_ms: u64,
-    max_output_bytes: usize,
-    container_backend: Option<&ContainerBackend>,
-) -> Result<(ObservationRecord, Option<String>), String> {
-    let has_candidate = candidate_id.is_some();
-    let cand_rel_paths: Vec<String> = cand_files
-        .iter()
-        .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
-        .collect();
-
-    if adapter_kind == "node-test" {
-        const NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET: &str = "assertledger-node-discovery.mjs";
-        const NODE_CANDIDATE_DISCOVERY_REPORT_NAME: &str = "assertledger-node-discovery.json";
-        const NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE: &str = r#"
+const NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET: &str = "assertledger-node-discovery.mjs";
+const NODE_CANDIDATE_DISCOVERY_REPORT_NAME: &str = "assertledger-node-discovery.json";
+const NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE: &str = r#"
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1874,388 +1922,386 @@ export default async function* assertledgerDiscoveryReporter(source) {
 }
 "#;
 
-        let check_all_candidate_files = has_candidate && cand_rel_paths.len() > 1;
-        let mut test_files: Vec<String> = base_test_files.to_vec();
-        for p in &cand_rel_paths {
-            if !test_files.contains(p) {
-                test_files.push(p.clone());
-            }
-        }
+#[allow(clippy::too_many_arguments)]
+fn observation_from_adapter_result(
+    run_id: &str,
+    world_id: &str,
+    candidate_id: Option<&str>,
+    attempt: u64,
+    outcome: String,
+    tests_discovered: u64,
+    candidate_tests_discovered: u64,
+    attributed: bool,
+    duration_ms: u64,
+    exit_code: Option<i32>,
+    stdout_digest: String,
+    stderr_digest: String,
+    diagnostic: Option<String>,
+) -> ObservationSlot {
+    (
+        ObservationRecord {
+            run_id: run_id.to_string(),
+            candidate_id: candidate_id.map(String::from),
+            world_id: world_id.to_string(),
+            attempt,
+            outcome,
+            tests_discovered,
+            candidate_tests_discovered,
+            attributed,
+            duration_ms,
+            exit_code: non_negative_exit_code(exit_code),
+            stdout_digest,
+            stderr_digest,
+        },
+        diagnostic,
+    )
+}
 
-        let (proc_res, report_value, discovery_value): (
-            ProcessResult,
-            Option<Value>,
-            Option<Value>,
-        ) = if let Some(backend) = container_backend {
-            let mut env = IndexMap::new();
-            let container_cands: Vec<String> = cand_rel_paths
-                .iter()
-                .map(|p| format!("/assertledger/repository/{p}"))
-                .collect();
-            env.insert(
-                "TESTFORGE_NODE_CANDIDATE_FILES".to_string(),
-                serde_json::to_string(&container_cands).map_err(|e| e.to_string())?,
-            );
-            let mut args = vec![
-                "--test".to_string(),
-                format!("--test-reporter=file://{CONTAINER_REPORTER_FILE}"),
-                format!("--test-reporter-destination={CONTAINER_RESULT_FILE}"),
-            ];
-            let mut assets = Vec::<ContainerAsset>::new();
-            let mut result_files = Vec::<String>::new();
-            if check_all_candidate_files {
-                args.push(format!(
-                        "--test-reporter=file://{CONTAINER_ASSET_DIRECTORY}/{NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET}"
-                    ));
-                args.push(format!(
-                        "--test-reporter-destination={CONTAINER_OUT_DIR}/{NODE_CANDIDATE_DISCOVERY_REPORT_NAME}"
-                    ));
-                assets.push(ContainerAsset {
-                    name: NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET.to_string(),
-                    content: NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE.to_string(),
-                });
-                result_files.push(NODE_CANDIDATE_DISCOVERY_REPORT_NAME.to_string());
-            }
-            args.push("--".to_string());
-            args.extend(test_files);
-            let exec = ContainerExecution {
-                workspace: workspace.to_string_lossy().into_owned(),
-                reporter_source: Some(NODE_TEST_REPORTER_SOURCE.to_string()),
-                assets,
-                executable: adapter_exec.to_string(),
-                args,
-                environment: env,
-                timeout_ms,
-                maximum_output_bytes: max_output_bytes,
-                result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
-                result_files,
-            };
-            let mut res =
-                run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
-            let parsed = res
-                .result
-                .as_deref()
-                .and_then(|b| serde_json::from_slice::<Value>(b).ok());
-            let discovery = res
-                .results
-                .remove(NODE_CANDIDATE_DISCOVERY_REPORT_NAME)
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            (res.process, parsed, discovery)
-        } else {
-            let reporter_path = run_dir.join("reporter.mjs");
-            let report_path = run_dir.join("report.json");
-            std::fs::write(&reporter_path, NODE_TEST_REPORTER_SOURCE).map_err(|e| e.to_string())?;
-            let reporter_url = Url::from_file_path(&reporter_path)
-                .map_err(|_| "INVALID_REPORTER_URL".to_string())?
-                .to_string();
-            let mut env = env_map.clone();
-            let abs_cands: Vec<String> = cand_rel_paths
-                .iter()
-                .map(|p| workspace.join(p).to_string_lossy().into_owned())
-                .collect();
-            env.insert(
-                "TESTFORGE_NODE_CANDIDATE_FILES".to_string(),
-                serde_json::to_string(&abs_cands).map_err(|e| e.to_string())?,
-            );
-            let mut args = vec![
-                "--test".to_string(),
-                format!("--test-reporter={reporter_url}"),
-                format!("--test-reporter-destination={}", report_path.display()),
-            ];
-            let discovery_report_path = if check_all_candidate_files {
-                let disc_reporter = run_dir.join("discovery-reporter.mjs");
-                let disc_report = run_dir.join("discovery-report.json");
-                std::fs::write(&disc_reporter, NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE)
-                    .map_err(|e| e.to_string())?;
-                let disc_url = Url::from_file_path(&disc_reporter)
-                    .map_err(|_| "INVALID_REPORTER_URL".to_string())?
-                    .to_string();
-                args.push(format!("--test-reporter={disc_url}"));
-                args.push(format!(
-                    "--test-reporter-destination={}",
-                    disc_report.display()
-                ));
-                Some(disc_report)
-            } else {
-                None
-            };
-            args.push("--".to_string());
-            args.extend(test_files);
-            let proc_res = run_process(ProcessInput {
-                executable: adapter_exec.to_string(),
-                args,
-                cwd: workspace.to_string_lossy().into_owned(),
-                environment: env,
-                timeout_ms,
-                maximum_output_bytes: max_output_bytes,
-            })
-            .await?;
-            let parsed = std::fs::read(&report_path)
-                .ok()
-                .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-            let discovery = discovery_report_path.and_then(|p| {
-                std::fs::read(&p)
-                    .ok()
-                    .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            });
-            (proc_res, parsed, discovery)
-        };
+fn check_process_transport_failure(
+    run_id: &str,
+    world_id: &str,
+    candidate_id: Option<&str>,
+    attempt: u64,
+    adapter_label: &str,
+    adapter_exec: &str,
+    proc_res: &ProcessResult,
+) -> Option<ObservationSlot> {
+    if proc_res.outcome == ProcessOutcome::Timeout {
+        return Some(observation_from_adapter_result(
+            run_id,
+            world_id,
+            candidate_id,
+            attempt,
+            "TIMEOUT".to_string(),
+            0,
+            0,
+            false,
+            proc_res.duration_ms,
+            proc_res.exit_code,
+            proc_res.stdout.digest.clone(),
+            proc_res.stderr.digest.clone(),
+            None,
+        ));
+    }
+    if proc_res.outcome == ProcessOutcome::InfraError {
+        let reason = proc_res
+            .error
+            .clone()
+            .unwrap_or_else(|| "process spawn failed".to_string());
+        return Some(observation_from_adapter_result(
+            run_id,
+            world_id,
+            candidate_id,
+            attempt,
+            "INFRA_ERROR".to_string(),
+            0,
+            0,
+            false,
+            proc_res.duration_ms,
+            proc_res.exit_code,
+            proc_res.stdout.digest.clone(),
+            proc_res.stderr.digest.clone(),
+            Some(format!(
+                "{adapter_label} failed to launch '{adapter_exec}': {reason}"
+            )),
+        ));
+    }
+    None
+}
 
-        if proc_res.outcome == ProcessOutcome::Timeout {
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "TIMEOUT".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: proc_res.duration_ms,
-                    exit_code: non_negative_exit_code(proc_res.exit_code),
-                    stdout_digest: proc_res.stdout.digest,
-                    stderr_digest: proc_res.stderr.digest,
-                },
-                None,
+#[allow(clippy::too_many_arguments)]
+async fn run_node_test_process(
+    adapter_exec: &str,
+    test_files: Vec<String>,
+    cand_rel_paths: &[String],
+    check_all_candidate_files: bool,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<(ProcessResult, Option<Value>, Option<Value>), String> {
+    if let Some(backend) = container_backend {
+        let mut env = IndexMap::new();
+        let container_cands: Vec<String> = cand_rel_paths
+            .iter()
+            .map(|p| format!("/assertledger/repository/{p}"))
+            .collect();
+        env.insert(
+            "TESTFORGE_NODE_CANDIDATE_FILES".to_string(),
+            serde_json::to_string(&container_cands).map_err(|e| e.to_string())?,
+        );
+        let mut args = vec![
+            "--test".to_string(),
+            format!("--test-reporter=file://{CONTAINER_REPORTER_FILE}"),
+            format!("--test-reporter-destination={CONTAINER_RESULT_FILE}"),
+        ];
+        let mut assets = Vec::<ContainerAsset>::new();
+        let mut result_files = Vec::<String>::new();
+        if check_all_candidate_files {
+            args.push(format!(
+                "--test-reporter=file://{CONTAINER_ASSET_DIRECTORY}/{NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET}"
             ));
-        }
-        if proc_res.outcome == ProcessOutcome::InfraError {
-            let reason = proc_res
-                .error
-                .clone()
-                .unwrap_or_else(|| "process spawn failed".to_string());
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "INFRA_ERROR".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: proc_res.duration_ms,
-                    exit_code: non_negative_exit_code(proc_res.exit_code),
-                    stdout_digest: proc_res.stdout.digest,
-                    stderr_digest: proc_res.stderr.digest,
-                },
-                Some(format!(
-                    "node-test failed to launch '{adapter_exec}': {reason}"
-                )),
+            args.push(format!(
+                "--test-reporter-destination={CONTAINER_OUT_DIR}/{NODE_CANDIDATE_DISCOVERY_REPORT_NAME}"
             ));
-        }
-
-        let doc = parse_reporter_document(report_value.as_ref());
-        let missing_selected_candidate_file = check_all_candidate_files
-            && !discovery_value.as_ref().is_some_and(|v| {
-                let expected = v
-                    .get("expectedCandidateFileCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let discovered = v
-                    .get("discoveredCandidateFileCount")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                expected == cand_rel_paths.len() as u64 && discovered == expected
+            assets.push(ContainerAsset {
+                name: NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET.to_string(),
+                content: NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE.to_string(),
             });
-        let effective_candidate_tests_discovered = if missing_selected_candidate_file {
-            0
-        } else {
-            doc.as_ref().map_or(0, |d| d.candidate_tests_discovered)
+            result_files.push(NODE_CANDIDATE_DISCOVERY_REPORT_NAME.to_string());
+        }
+        args.push("--".to_string());
+        args.extend(test_files);
+        let exec = ContainerExecution {
+            workspace: workspace.to_string_lossy().into_owned(),
+            reporter_source: Some(NODE_TEST_REPORTER_SOURCE.to_string()),
+            assets,
+            executable: adapter_exec.to_string(),
+            args,
+            environment: env,
+            timeout_ms,
+            maximum_output_bytes: max_output_bytes,
+            result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+            result_files,
         };
-        let facts = match &doc {
-            Some(d) => RuntimeFacts {
-                facts_version: RUNTIME_FACTS_VERSION.to_string(),
-                report_valid: true,
-                has_candidate,
-                process_exited_zero: proc_res.exit_code == Some(0),
-                candidate_tests_discovered: effective_candidate_tests_discovered as f64,
-                non_candidate_failure_count: d.non_candidate_failure_count as f64,
-                candidate_collection_failure_count: 0.0,
-                candidate_compile_failure_count: d.candidate_syntax_failure_count as f64,
-                candidate_failure_count: d.candidate_failure_count as f64,
-                candidate_failures_all_assertions: d.candidate_failures_all_assertions,
-            },
-            None => RuntimeFacts {
-                facts_version: RUNTIME_FACTS_VERSION.to_string(),
-                report_valid: false,
-                has_candidate,
-                process_exited_zero: proc_res.exit_code == Some(0),
-                candidate_tests_discovered: 0.0,
-                non_candidate_failure_count: 0.0,
-                candidate_collection_failure_count: 0.0,
-                candidate_compile_failure_count: 0.0,
-                candidate_failure_count: 0.0,
-                candidate_failures_all_assertions: false,
-            },
-        };
-        let normalized = normalize_runtime_facts(&facts)?;
-        let diag = if normalized.outcome.as_str() == "INFRA_ERROR" {
-            let stderr_preview = proc_res
-                .stderr
-                .text
-                .lines()
-                .take(2)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ");
-            Some(if doc.is_none() {
-                if stderr_preview.is_empty() {
-                    format!(
-                        "node-test did not produce a valid reporter JSON (exitCode={:?})",
-                        proc_res.exit_code
-                    )
-                } else {
-                    format!(
-                        "node-test did not produce a valid reporter JSON (exitCode={:?}); stderr: {stderr_preview}",
-                        proc_res.exit_code
-                    )
-                }
-            } else {
+        let mut res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
+        let parsed = res
+            .result
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        let discovery = res
+            .results
+            .remove(NODE_CANDIDATE_DISCOVERY_REPORT_NAME)
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        return Ok((res.process, parsed, discovery));
+    }
+
+    let reporter_path = run_dir.join("reporter.mjs");
+    let report_path = run_dir.join("report.json");
+    std::fs::write(&reporter_path, NODE_TEST_REPORTER_SOURCE).map_err(|e| e.to_string())?;
+    let reporter_url = Url::from_file_path(&reporter_path)
+        .map_err(|_| "INVALID_REPORTER_URL".to_string())?
+        .to_string();
+    let mut env = env_map.clone();
+    let abs_cands: Vec<String> = cand_rel_paths
+        .iter()
+        .map(|p| workspace.join(p).to_string_lossy().into_owned())
+        .collect();
+    env.insert(
+        "TESTFORGE_NODE_CANDIDATE_FILES".to_string(),
+        serde_json::to_string(&abs_cands).map_err(|e| e.to_string())?,
+    );
+    let mut args = vec![
+        "--test".to_string(),
+        format!("--test-reporter={reporter_url}"),
+        format!("--test-reporter-destination={}", report_path.display()),
+    ];
+    let discovery_report_path = if check_all_candidate_files {
+        let disc_reporter = run_dir.join("discovery-reporter.mjs");
+        let disc_report = run_dir.join("discovery-report.json");
+        std::fs::write(&disc_reporter, NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE)
+            .map_err(|e| e.to_string())?;
+        let disc_url = Url::from_file_path(&disc_reporter)
+            .map_err(|_| "INVALID_REPORTER_URL".to_string())?
+            .to_string();
+        args.push(format!("--test-reporter={disc_url}"));
+        args.push(format!(
+            "--test-reporter-destination={}",
+            disc_report.display()
+        ));
+        Some(disc_report)
+    } else {
+        None
+    };
+    args.push("--".to_string());
+    args.extend(test_files);
+    let proc_res = run_process(ProcessInput {
+        executable: adapter_exec.to_string(),
+        args,
+        cwd: workspace.to_string_lossy().into_owned(),
+        environment: env,
+        timeout_ms,
+        maximum_output_bytes: max_output_bytes,
+    })
+    .await?;
+    let parsed = std::fs::read(&report_path)
+        .ok()
+        .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let discovery = discovery_report_path.and_then(|p| {
+        std::fs::read(&p)
+            .ok()
+            .filter(|b| b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES)
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    });
+    Ok((proc_res, parsed, discovery))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_node_test_observation(
+    run_id: &str,
+    world_id: &str,
+    candidate_id: Option<&str>,
+    attempt: u64,
+    adapter_exec: &str,
+    base_test_files: &[String],
+    cand_rel_paths: &[String],
+    has_candidate: bool,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<ObservationSlot, String> {
+    let check_all_candidate_files = has_candidate && cand_rel_paths.len() > 1;
+    let mut test_files: Vec<String> = base_test_files.to_vec();
+    for p in cand_rel_paths {
+        if !test_files.contains(p) {
+            test_files.push(p.clone());
+        }
+    }
+
+    let (proc_res, report_value, discovery_value) = run_node_test_process(
+        adapter_exec,
+        test_files,
+        cand_rel_paths,
+        check_all_candidate_files,
+        workspace,
+        run_dir,
+        env_map,
+        timeout_ms,
+        max_output_bytes,
+        container_backend,
+    )
+    .await?;
+
+    if let Some(early) = check_process_transport_failure(
+        run_id,
+        world_id,
+        candidate_id,
+        attempt,
+        "node-test",
+        adapter_exec,
+        &proc_res,
+    ) {
+        return Ok(early);
+    }
+
+    let doc = parse_reporter_document(report_value.as_ref());
+    let missing_selected_candidate_file = check_all_candidate_files
+        && !discovery_value.as_ref().is_some_and(|v| {
+            let expected = v
+                .get("expectedCandidateFileCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let discovered = v
+                .get("discoveredCandidateFileCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            expected == cand_rel_paths.len() as u64 && discovered == expected
+        });
+    let effective_candidate_tests_discovered = if missing_selected_candidate_file {
+        0
+    } else {
+        doc.as_ref().map_or(0, |d| d.candidate_tests_discovered)
+    };
+    let facts = match &doc {
+        Some(d) => RuntimeFacts {
+            facts_version: RUNTIME_FACTS_VERSION.to_string(),
+            report_valid: true,
+            has_candidate,
+            process_exited_zero: proc_res.exit_code == Some(0),
+            candidate_tests_discovered: effective_candidate_tests_discovered as f64,
+            non_candidate_failure_count: d.non_candidate_failure_count as f64,
+            candidate_collection_failure_count: 0.0,
+            candidate_compile_failure_count: d.candidate_syntax_failure_count as f64,
+            candidate_failure_count: d.candidate_failure_count as f64,
+            candidate_failures_all_assertions: d.candidate_failures_all_assertions,
+        },
+        None => RuntimeFacts {
+            facts_version: RUNTIME_FACTS_VERSION.to_string(),
+            report_valid: false,
+            has_candidate,
+            process_exited_zero: proc_res.exit_code == Some(0),
+            candidate_tests_discovered: 0.0,
+            non_candidate_failure_count: 0.0,
+            candidate_collection_failure_count: 0.0,
+            candidate_compile_failure_count: 0.0,
+            candidate_failure_count: 0.0,
+            candidate_failures_all_assertions: false,
+        },
+    };
+    let normalized = normalize_runtime_facts(&facts)?;
+    let diag = if normalized.outcome.as_str() == "INFRA_ERROR" {
+        let stderr_preview = proc_res
+            .stderr
+            .text
+            .lines()
+            .take(2)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        Some(if doc.is_none() {
+            if stderr_preview.is_empty() {
                 format!(
-                    "node-test report normalized to INFRA_ERROR (exitCode={:?})",
+                    "node-test did not produce a valid reporter JSON (exitCode={:?})",
                     proc_res.exit_code
                 )
-            })
+            } else {
+                format!(
+                    "node-test did not produce a valid reporter JSON (exitCode={:?}); stderr: {stderr_preview}",
+                    proc_res.exit_code
+                )
+            }
         } else {
-            None
-        };
-        return Ok((
-            ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: normalized.outcome.as_str().to_string(),
-                tests_discovered: doc.as_ref().map_or(0, |d| d.tests_discovered),
-                candidate_tests_discovered: effective_candidate_tests_discovered,
-                attributed: normalized.attributed,
-                duration_ms: proc_res.duration_ms,
-                exit_code: non_negative_exit_code(proc_res.exit_code),
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-            },
-            diag,
-        ));
-    }
+            format!(
+                "node-test report normalized to INFRA_ERROR (exitCode={:?})",
+                proc_res.exit_code
+            )
+        })
+    } else {
+        None
+    };
+    Ok(observation_from_adapter_result(
+        run_id,
+        world_id,
+        candidate_id,
+        attempt,
+        normalized.outcome.as_str().to_string(),
+        doc.as_ref().map_or(0, |d| d.tests_discovered),
+        effective_candidate_tests_discovered,
+        normalized.attributed,
+        proc_res.duration_ms,
+        proc_res.exit_code,
+        proc_res.stdout.digest,
+        proc_res.stderr.digest,
+        diag,
+    ))
+}
 
-    if adapter_kind == "bun-test" {
-        let bun_res = execute_bun_test_observation_with_backend(
-            adapter_exec,
-            base_test_files,
-            &cand_rel_paths,
-            has_candidate,
-            workspace,
-            run_dir,
-            env_map,
-            timeout_ms,
-            max_output_bytes,
-            container_backend,
-        )
-        .await?;
-        return Ok((
-            ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: bun_res.outcome,
-                tests_discovered: bun_res.tests_discovered,
-                candidate_tests_discovered: bun_res.candidate_tests_discovered,
-                attributed: bun_res.attributed,
-                duration_ms: bun_res.duration_ms,
-                exit_code: non_negative_exit_code(bun_res.exit_code),
-                stdout_digest: bun_res.stdout_digest,
-                stderr_digest: bun_res.stderr_digest,
-            },
-            bun_res.diagnostic,
-        ));
-    }
-
-    if adapter_kind == "cargo-test" {
-        let cfg = CargoVerifyConfig {
-            executable: adapter_exec,
-            base_tests: cargo_base_tests,
-            package: cargo_package,
-            test_target: cargo_test_target,
-            extra_args: cargo_extra_args,
-            shared_target_dir: cargo_shared_target_dir,
-            precomputed_workspace_facts: cargo_precomputed_facts,
-        };
-        let cargo_res = execute_cargo_test_observation_with_backend(
-            &cfg,
-            cand_files,
-            has_candidate,
-            workspace,
-            run_dir,
-            env_map,
-            timeout_ms,
-            max_output_bytes,
-            container_backend,
-        )
-        .await?;
-        return Ok((
-            ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: cargo_res.outcome,
-                tests_discovered: cargo_res.tests_discovered,
-                candidate_tests_discovered: cargo_res.candidate_tests_discovered,
-                attributed: cargo_res.attributed,
-                duration_ms: cargo_res.duration_ms,
-                exit_code: non_negative_exit_code(cargo_res.exit_code),
-                stdout_digest: cargo_res.stdout_digest,
-                stderr_digest: cargo_res.stderr_digest,
-            },
-            cargo_res.diagnostic,
-        ));
-    }
-
-    if adapter_kind == "vitest" {
-        let vitest_res = execute_vitest_observation_with_backend(
-            adapter_exec,
-            base_test_files,
-            vitest_config,
-            cand_files,
-            has_candidate,
-            repo_root,
-            workspace,
-            run_dir,
-            env_map,
-            timeout_ms,
-            max_output_bytes,
-            container_backend,
-        )
-        .await?;
-        return Ok((
-            ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome: vitest_res.outcome,
-                tests_discovered: vitest_res.tests_discovered,
-                candidate_tests_discovered: vitest_res.candidate_tests_discovered,
-                attributed: vitest_res.attributed,
-                duration_ms: vitest_res.duration_ms,
-                exit_code: non_negative_exit_code(vitest_res.exit_code),
-                stdout_digest: vitest_res.stdout_digest,
-                stderr_digest: vitest_res.stderr_digest,
-            },
-            vitest_res.diagnostic,
-        ));
-    }
-
-    if adapter_kind == "testforge-command" {
-        let (proc_res, report_value): (ProcessResult, Option<Value>) = if let Some(backend) =
-            container_backend
-        {
+#[allow(clippy::too_many_arguments)]
+async fn execute_testforge_command_observation(
+    run_id: &str,
+    world_id: &str,
+    candidate_id: Option<&str>,
+    attempt: u64,
+    adapter_exec: &str,
+    adapter_args: &[String],
+    cand_rel_paths: &[String],
+    has_candidate: bool,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<ObservationSlot, String> {
+    let (proc_res, report_value): (ProcessResult, Option<Value>) =
+        if let Some(backend) = container_backend {
             let mut env = IndexMap::new();
             env.insert(
                 "TESTFORGE_RESULT_FILE".to_string(),
@@ -2263,7 +2309,7 @@ export default async function* assertledgerDiscoveryReporter(source) {
             );
             env.insert(
                 "TESTFORGE_CANDIDATE_FILES".to_string(),
-                serde_json::to_string(&cand_rel_paths).map_err(|e| e.to_string())?,
+                serde_json::to_string(cand_rel_paths).map_err(|e| e.to_string())?,
             );
             let exec = ContainerExecution {
                 workspace: workspace.to_string_lossy().into_owned(),
@@ -2292,7 +2338,7 @@ export default async function* assertledgerDiscoveryReporter(source) {
             );
             env.insert(
                 "TESTFORGE_CANDIDATE_FILES".to_string(),
-                serde_json::to_string(&cand_rel_paths).map_err(|e| e.to_string())?,
+                serde_json::to_string(cand_rel_paths).map_err(|e| e.to_string())?,
             );
             let proc_res = run_process(ProcessInput {
                 executable: adapter_exec.to_string(),
@@ -2310,114 +2356,247 @@ export default async function* assertledgerDiscoveryReporter(source) {
             (proc_res, parsed)
         };
 
-        if proc_res.outcome == ProcessOutcome::Timeout {
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "TIMEOUT".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: proc_res.duration_ms,
-                    exit_code: non_negative_exit_code(proc_res.exit_code),
-                    stdout_digest: proc_res.stdout.digest,
-                    stderr_digest: proc_res.stderr.digest,
-                },
-                None,
-            ));
-        }
-        if proc_res.outcome == ProcessOutcome::InfraError {
-            let reason = proc_res
-                .error
-                .clone()
-                .unwrap_or_else(|| "process spawn failed".to_string());
-            return Ok((
-                ObservationRecord {
-                    run_id: run_id.to_string(),
-                    candidate_id: candidate_id.map(String::from),
-                    world_id: world_id.to_string(),
-                    attempt,
-                    outcome: "INFRA_ERROR".to_string(),
-                    tests_discovered: 0,
-                    candidate_tests_discovered: 0,
-                    attributed: false,
-                    duration_ms: proc_res.duration_ms,
-                    exit_code: non_negative_exit_code(proc_res.exit_code),
-                    stdout_digest: proc_res.stdout.digest,
-                    stderr_digest: proc_res.stderr.digest,
-                },
-                Some(format!(
-                    "testforge-command failed to launch '{adapter_exec}': {reason}"
-                )),
-            ));
-        }
-
-        let (outcome, tests_discovered, candidate_tests_discovered, attributed, reject_reason) =
-            parse_structured_command_report(
-                report_value.as_ref(),
-                has_candidate,
-                proc_res.exit_code,
-            );
-        let diag = if outcome == "INFRA_ERROR" {
-            let base_reason = reject_reason
-                .unwrap_or_else(|| "report rejected fail-closed as INFRA_ERROR".to_string());
-            let stderr_excerpt = sanitize_stderr_excerpt(&proc_res.stderr.text, 240);
-            Some(if stderr_excerpt.is_empty() {
-                format!(
-                    "testforge-command: {base_reason} (exitCode={:?})",
-                    proc_res.exit_code
-                )
-            } else {
-                format!(
-                    "testforge-command: {base_reason} (exitCode={:?}; stderr: {stderr_excerpt})",
-                    proc_res.exit_code
-                )
-            })
-        } else {
-            None
-        };
-        return Ok((
-            ObservationRecord {
-                run_id: run_id.to_string(),
-                candidate_id: candidate_id.map(String::from),
-                world_id: world_id.to_string(),
-                attempt,
-                outcome,
-                tests_discovered,
-                candidate_tests_discovered,
-                attributed,
-                duration_ms: proc_res.duration_ms,
-                exit_code: non_negative_exit_code(proc_res.exit_code),
-                stdout_digest: proc_res.stdout.digest,
-                stderr_digest: proc_res.stderr.digest,
-            },
-            diag,
-        ));
+    if let Some(early) = check_process_transport_failure(
+        run_id,
+        world_id,
+        candidate_id,
+        attempt,
+        "testforge-command",
+        adapter_exec,
+        &proc_res,
+    ) {
+        return Ok(early);
     }
 
-    let empty_digest = sha256_bytes(&[]);
-    Ok((
-        ObservationRecord {
-            run_id: run_id.to_string(),
-            candidate_id: candidate_id.map(String::from),
-            world_id: world_id.to_string(),
-            attempt,
-            outcome: "INFRA_ERROR".to_string(),
-            tests_discovered: 0,
-            candidate_tests_discovered: 0,
-            attributed: false,
-            duration_ms: 0,
-            exit_code: None,
-            stdout_digest: empty_digest.clone(),
-            stderr_digest: empty_digest,
-        },
-        Some(format!(
-            "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, testforge-command)"
-        )),
+    let (outcome, tests_discovered, candidate_tests_discovered, attributed, reject_reason) =
+        parse_structured_command_report(report_value.as_ref(), has_candidate, proc_res.exit_code);
+    let diag = if outcome == "INFRA_ERROR" {
+        let base_reason = reject_reason
+            .unwrap_or_else(|| "report rejected fail-closed as INFRA_ERROR".to_string());
+        let stderr_excerpt = sanitize_stderr_excerpt(&proc_res.stderr.text, 240);
+        Some(if stderr_excerpt.is_empty() {
+            format!(
+                "testforge-command: {base_reason} (exitCode={:?})",
+                proc_res.exit_code
+            )
+        } else {
+            format!(
+                "testforge-command: {base_reason} (exitCode={:?}; stderr: {stderr_excerpt})",
+                proc_res.exit_code
+            )
+        })
+    } else {
+        None
+    };
+    Ok(observation_from_adapter_result(
+        run_id,
+        world_id,
+        candidate_id,
+        attempt,
+        outcome,
+        tests_discovered,
+        candidate_tests_discovered,
+        attributed,
+        proc_res.duration_ms,
+        proc_res.exit_code,
+        proc_res.stdout.digest,
+        proc_res.stderr.digest,
+        diag,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_observation(
+    run_id: &str,
+    world_id: &str,
+    candidate_id: Option<&str>,
+    attempt: u64,
+    adapter_kind: &str,
+    adapter_exec: &str,
+    adapter_args: &[String],
+    base_test_files: &[String],
+    cargo_base_tests: &[String],
+    cargo_package: Option<&str>,
+    cargo_test_target: Option<&str>,
+    cargo_extra_args: &[String],
+    cargo_shared_target_dir: Option<&Path>,
+    cargo_precomputed_facts: Option<&PreRunCargoWorkspaceFacts>,
+    vitest_config: Option<&str>,
+    cand_files: &[Value],
+    repo_root: &Path,
+    workspace: &Path,
+    run_dir: &Path,
+    env_map: &IndexMap<String, String>,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    container_backend: Option<&ContainerBackend>,
+) -> Result<(ObservationRecord, Option<String>), String> {
+    let has_candidate = candidate_id.is_some();
+    let cand_rel_paths: Vec<String> = cand_files
+        .iter()
+        .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
+        .collect();
+
+    match adapter_kind {
+        "node-test" => {
+            execute_node_test_observation(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                adapter_exec,
+                base_test_files,
+                &cand_rel_paths,
+                has_candidate,
+                workspace,
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            )
+            .await
+        }
+        "bun-test" => {
+            let bun_res = execute_bun_test_observation_with_backend(
+                adapter_exec,
+                base_test_files,
+                &cand_rel_paths,
+                has_candidate,
+                workspace,
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            )
+            .await?;
+            Ok(observation_from_adapter_result(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                bun_res.outcome,
+                bun_res.tests_discovered,
+                bun_res.candidate_tests_discovered,
+                bun_res.attributed,
+                bun_res.duration_ms,
+                bun_res.exit_code,
+                bun_res.stdout_digest,
+                bun_res.stderr_digest,
+                bun_res.diagnostic,
+            ))
+        }
+        "cargo-test" => {
+            let cfg = CargoVerifyConfig {
+                executable: adapter_exec,
+                base_tests: cargo_base_tests,
+                package: cargo_package,
+                test_target: cargo_test_target,
+                extra_args: cargo_extra_args,
+                shared_target_dir: cargo_shared_target_dir,
+                precomputed_workspace_facts: cargo_precomputed_facts,
+            };
+            let cargo_res = execute_cargo_test_observation_with_backend(
+                &cfg,
+                cand_files,
+                has_candidate,
+                workspace,
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            )
+            .await?;
+            Ok(observation_from_adapter_result(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                cargo_res.outcome,
+                cargo_res.tests_discovered,
+                cargo_res.candidate_tests_discovered,
+                cargo_res.attributed,
+                cargo_res.duration_ms,
+                cargo_res.exit_code,
+                cargo_res.stdout_digest,
+                cargo_res.stderr_digest,
+                cargo_res.diagnostic,
+            ))
+        }
+        "vitest" => {
+            let vitest_res = execute_vitest_observation_with_backend(
+                adapter_exec,
+                base_test_files,
+                vitest_config,
+                cand_files,
+                has_candidate,
+                repo_root,
+                workspace,
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            )
+            .await?;
+            Ok(observation_from_adapter_result(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                vitest_res.outcome,
+                vitest_res.tests_discovered,
+                vitest_res.candidate_tests_discovered,
+                vitest_res.attributed,
+                vitest_res.duration_ms,
+                vitest_res.exit_code,
+                vitest_res.stdout_digest,
+                vitest_res.stderr_digest,
+                vitest_res.diagnostic,
+            ))
+        }
+        "testforge-command" => {
+            execute_testforge_command_observation(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                adapter_exec,
+                adapter_args,
+                &cand_rel_paths,
+                has_candidate,
+                workspace,
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            )
+            .await
+        }
+        _ => {
+            let empty_digest = sha256_bytes(&[]);
+            Ok(observation_from_adapter_result(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                "INFRA_ERROR".to_string(),
+                0,
+                0,
+                false,
+                0,
+                None,
+                empty_digest.clone(),
+                empty_digest,
+                Some(format!(
+                    "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, testforge-command)"
+                )),
+            ))
+        }
+    }
 }
 
 fn sanitize_stderr_excerpt(raw: &str, max_chars: usize) -> String {
@@ -2436,46 +2615,31 @@ fn sanitize_stderr_excerpt(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Strictly validates a `testforge-command` `1.0.0` result report fail-closed.
-///
-/// Operational/malformed/unattributed reports NEVER count as an attributed target kill.
-/// Returns `(outcome, tests_discovered, candidate_tests_discovered, attributed, reject_reason)`.
-fn parse_structured_command_report(
-    report: Option<&Value>,
+struct StructuredReportFields<'a> {
+    outcome: &'a str,
+    tests_discovered: u64,
+    candidate_tests_discovered: u64,
+    attributed: bool,
+}
+
+fn validate_structured_command_report_fields<'a>(
+    report: Option<&'a Value>,
     has_candidate: bool,
-    exit_code: Option<i32>,
-) -> (String, u64, u64, bool, Option<String>) {
-    let Some(obj) = report.and_then(Value::as_object) else {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some("missing or invalid JSON object in TESTFORGE_RESULT_FILE".to_string()),
-        );
-    };
+) -> Result<StructuredReportFields<'a>, String> {
+    let obj = report
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing or invalid JSON object in TESTFORGE_RESULT_FILE".to_string())?;
     let proto = obj.get("protocolVersion").and_then(Value::as_str);
     if proto != Some("1.0.0") {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some(format!(
-                "protocolVersion must be \"1.0.0\" (got {:?})",
-                proto
-            )),
-        );
+        return Err(format!(
+            "protocolVersion must be \"1.0.0\" (got {:?})",
+            proto
+        ));
     }
-    let Some(outcome) = obj.get("outcome").and_then(Value::as_str) else {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some("missing string field 'outcome'".to_string()),
-        );
-    };
+    let outcome = obj
+        .get("outcome")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing string field 'outcome'".to_string())?;
     let valid_outcome = matches!(
         outcome,
         "PASS"
@@ -2488,68 +2652,62 @@ fn parse_structured_command_report(
             | "NO_TEST_DISCOVERED"
     );
     if !valid_outcome {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some(format!(
-                "invalid outcome '{outcome}' (expected PASS|ASSERTION_FAILURE|COLLECTION_FAILURE|COMPILE_FAILURE|PROCESS_CRASH|TIMEOUT|INFRA_ERROR|NO_TEST_DISCOVERED)"
-            )),
-        );
+        return Err(format!(
+            "invalid outcome '{outcome}' (expected PASS|ASSERTION_FAILURE|COLLECTION_FAILURE|COMPILE_FAILURE|PROCESS_CRASH|TIMEOUT|INFRA_ERROR|NO_TEST_DISCOVERED)"
+        ));
     }
-    let Some(tests_discovered) = obj.get("testsDiscovered").and_then(Value::as_u64) else {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some("missing non-negative integer field 'testsDiscovered'".to_string()),
-        );
-    };
-    let Some(candidate_tests_discovered) =
-        obj.get("candidateTestsDiscovered").and_then(Value::as_u64)
-    else {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some("missing non-negative integer field 'candidateTestsDiscovered'".to_string()),
-        );
-    };
-    let Some(attributed) = obj.get("attributed").and_then(Value::as_bool) else {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some("missing boolean field 'attributed'".to_string()),
-        );
-    };
+    let tests_discovered = obj
+        .get("testsDiscovered")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing non-negative integer field 'testsDiscovered'".to_string())?;
+    let candidate_tests_discovered = obj
+        .get("candidateTestsDiscovered")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            "missing non-negative integer field 'candidateTestsDiscovered'".to_string()
+        })?;
+    let attributed = obj
+        .get("attributed")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| "missing boolean field 'attributed'".to_string())?;
     if candidate_tests_discovered > tests_discovered {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some(format!(
-                "candidateTestsDiscovered ({candidate_tests_discovered}) exceeds testsDiscovered ({tests_discovered})"
-            )),
-        );
+        return Err(format!(
+            "candidateTestsDiscovered ({candidate_tests_discovered}) exceeds testsDiscovered ({tests_discovered})"
+        ));
     }
     if !has_candidate && (attributed || candidate_tests_discovered > 0) {
-        return (
-            "INFRA_ERROR".to_string(),
-            0,
-            0,
-            false,
-            Some(
-                "control run (TESTFORGE_CANDIDATE_FILES=[]) must set attributed=false and candidateTestsDiscovered=0"
-                    .to_string(),
-            ),
+        return Err(
+            "control run (TESTFORGE_CANDIDATE_FILES=[]) must set attributed=false and candidateTestsDiscovered=0"
+                .to_string(),
         );
     }
+    Ok(StructuredReportFields {
+        outcome,
+        tests_discovered,
+        candidate_tests_discovered,
+        attributed,
+    })
+}
+
+/// Strictly validates a `testforge-command` `1.0.0` result report fail-closed.
+///
+/// Operational/malformed/unattributed reports NEVER count as an attributed target kill.
+/// Returns `(outcome, tests_discovered, candidate_tests_discovered, attributed, reject_reason)`.
+fn parse_structured_command_report(
+    report: Option<&Value>,
+    has_candidate: bool,
+    exit_code: Option<i32>,
+) -> (String, u64, u64, bool, Option<String>) {
+    let fields = match validate_structured_command_report_fields(report, has_candidate) {
+        Ok(f) => f,
+        Err(reason) => return ("INFRA_ERROR".to_string(), 0, 0, false, Some(reason)),
+    };
+    let StructuredReportFields {
+        outcome,
+        tests_discovered,
+        candidate_tests_discovered,
+        attributed,
+    } = fields;
     match outcome {
         "PASS" => {
             if exit_code != Some(0) {

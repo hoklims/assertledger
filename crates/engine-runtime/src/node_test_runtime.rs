@@ -19,25 +19,18 @@ const PREFLIGHT_REPORT_LIMIT_BYTES: usize = 64 * 1024;
 static PREFLIGHT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn read_bounded_reporter_document(report_path: &Path) -> Result<Value, String> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .open(report_path)
         .map_err(|_| PREFLIGHT_ERROR.to_string())?;
-    let mut buf = vec![0u8; PREFLIGHT_REPORT_LIMIT_BYTES + 1];
-    let mut total = 0usize;
-    while total < buf.len() {
-        let n = file
-            .read(&mut buf[total..])
-            .map_err(|_| PREFLIGHT_ERROR.to_string())?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    if total > PREFLIGHT_REPORT_LIMIT_BYTES {
+    let mut buf = Vec::new();
+    file.take((PREFLIGHT_REPORT_LIMIT_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|_| PREFLIGHT_ERROR.to_string())?;
+    if buf.len() > PREFLIGHT_REPORT_LIMIT_BYTES {
         return Err(PREFLIGHT_ERROR.to_string());
     }
-    serde_json::from_slice(&buf[..total]).map_err(|_| PREFLIGHT_ERROR.to_string())
+    serde_json::from_slice(&buf).map_err(|_| PREFLIGHT_ERROR.to_string())
 }
 
 fn write_exclusive_file(path: &Path, content: &str) -> Result<(), String> {
