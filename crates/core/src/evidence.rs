@@ -277,7 +277,7 @@ fn sorted_unique_paths(
         )));
     }
     let mut out: Vec<String> = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
+    for item in items {
         let Some(s) = item.as_str() else {
             return Err(EvidenceValidationError::new(format!(
                 "evidenceContext.repository.{key} must be sorted unique paths"
@@ -289,7 +289,9 @@ fn sorted_unique_paths(
                 "evidenceContext.repository.{key} must be sorted unique paths"
             )));
         }
-        if idx > 0 && compare_ordinal(&out[idx - 1], s) != Ordering::Less {
+        if let Some(prev) = out.last()
+            && compare_ordinal(prev, s) != Ordering::Less
+        {
             return Err(EvidenceValidationError::new(format!(
                 "evidenceContext.repository.{key} must be sorted unique paths"
             )));
@@ -423,15 +425,7 @@ pub struct Observation {
     pub stderr_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Policy {
-    pub policy_version: String,
-    pub required_attempts: i64,
-    pub minimum_target_weight_permille: i64,
-    pub maximum_selected_candidates: i64,
-    pub accepted_target_outcomes: Vec<String>,
-}
+pub use assertledger_contracts::types::Policy;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -639,6 +633,44 @@ fn parse_repository_snapshot(
     Ok(Value::Object(out))
 }
 
+fn parse_context_worlds(
+    raw_worlds: &[Value],
+) -> Result<(Vec<Value>, Vec<String>), EvidenceValidationError> {
+    let mut ctx_worlds = Vec::with_capacity(raw_worlds.len());
+    for raw in raw_worlds {
+        let Some(w) = as_plain_object(raw) else {
+            return Err(EvidenceValidationError::new(
+                "evidenceContext world must be an object",
+            ));
+        };
+        let id = identifier_field(w, "id")?;
+        let provenance = bounded_string_field(w, "provenance", 1_024)?;
+        let digest = digest_field(w, "digest")?;
+        ctx_worlds.push((id, provenance, digest));
+    }
+    ctx_worlds.sort_by(|a, b| compare_ordinal(&a.0, &b.0));
+    let mut seen_ids = HashSet::with_capacity(ctx_worlds.len());
+    for (id, _, _) in &ctx_worlds {
+        if !seen_ids.insert(id.as_str()) {
+            return Err(EvidenceValidationError::new(
+                "Duplicate evidenceContext world id",
+            ));
+        }
+    }
+    let world_ids: Vec<String> = ctx_worlds.iter().map(|(id, _, _)| id.clone()).collect();
+    let worlds_json: Vec<Value> = ctx_worlds
+        .into_iter()
+        .map(|(id, provenance, digest)| {
+            json!({
+                "id": id,
+                "provenance": provenance,
+                "digest": digest,
+            })
+        })
+        .collect();
+    Ok((worlds_json, world_ids))
+}
+
 fn parse_evidence_context(
     value: Option<&Value>,
     schema_version: &str,
@@ -695,28 +727,7 @@ fn parse_evidence_context(
             "evidenceContext.worlds must be non-empty",
         ));
     }
-
-    let mut ctx_worlds = Vec::with_capacity(raw_worlds.len());
-    for raw in raw_worlds {
-        let Some(w) = as_plain_object(raw) else {
-            return Err(EvidenceValidationError::new(
-                "evidenceContext world must be an object",
-            ));
-        };
-        let id = identifier_field(w, "id")?;
-        let provenance = bounded_string_field(w, "provenance", 1_024)?;
-        let digest = digest_field(w, "digest")?;
-        ctx_worlds.push((id, provenance, digest));
-    }
-    ctx_worlds.sort_by(|a, b| compare_ordinal(&a.0, &b.0));
-    let mut seen_ids = HashSet::with_capacity(ctx_worlds.len());
-    for (id, _, _) in &ctx_worlds {
-        if !seen_ids.insert(id.as_str()) {
-            return Err(EvidenceValidationError::new(
-                "Duplicate evidenceContext world id",
-            ));
-        }
-    }
+    let (worlds_json, world_ids) = parse_context_worlds(raw_worlds)?;
 
     let mut exec_map = Map::new();
     exec_map.insert(
@@ -769,17 +780,6 @@ fn parse_evidence_context(
             parse_repository_snapshot(obj.get("repository"), schema_version)?,
         );
     }
-    let world_ids: Vec<String> = ctx_worlds.iter().map(|(id, _, _)| id.clone()).collect();
-    let worlds_json: Vec<Value> = ctx_worlds
-        .into_iter()
-        .map(|(id, provenance, digest)| {
-            json!({
-                "id": id,
-                "provenance": provenance,
-                "digest": digest,
-            })
-        })
-        .collect();
     out.insert("worlds".into(), Value::Array(worlds_json));
 
     Ok((Value::Object(out), world_ids))
@@ -795,24 +795,7 @@ fn compare_observations(left: &Observation, right: &Observation) -> Ordering {
     .then_with(|| compare_ordinal(&left.run_id, &right.run_id))
 }
 
-fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> {
-    let Some(obj) = as_plain_object(input) else {
-        return Err(EvidenceValidationError::new("Evidence must be an object"));
-    };
-    let schema_version = string_field(obj, "schemaVersion")?;
-    if !matches!(
-        schema_version.as_str(),
-        EVIDENCE_SCHEMA_VERSION
-            | EVIDENCE_SCHEMA_VERSION_V2
-            | EVIDENCE_SCHEMA_VERSION_V3
-            | EVIDENCE_SCHEMA_VERSION_V4
-            | EVIDENCE_SCHEMA_VERSION_V5
-            | EVIDENCE_SCHEMA_VERSION_V6
-    ) {
-        return Err(EvidenceValidationError::new(format!(
-            "Unsupported schemaVersion: {schema_version}"
-        )));
-    }
+fn parse_input_policy(obj: &Map<String, Value>) -> Result<Policy, EvidenceValidationError> {
     let Some(policy_obj) = obj.get("policy").and_then(as_plain_object) else {
         return Err(EvidenceValidationError::new("policy must be an object"));
     };
@@ -837,7 +820,9 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
     let accepted_ok = policy_obj
         .get("acceptedTargetOutcomes")
         .and_then(Value::as_array)
-        .is_some_and(|arr| arr.len() == 1 && arr[0].as_str() == Some("ASSERTION_FAILURE"));
+        .is_some_and(
+            |arr| matches!(arr.as_slice(), [v] if v.as_str() == Some("ASSERTION_FAILURE")),
+        );
     if !accepted_ok {
         return Err(EvidenceValidationError::new(
             "acceptedTargetOutcomes must be exactly [ASSERTION_FAILURE]",
@@ -849,14 +834,16 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
             "maximumSelectedCandidates must not exceed 1000",
         ));
     }
-    let policy = Policy {
+    Ok(Policy {
         policy_version,
         required_attempts: attempts,
         minimum_target_weight_permille: minimum,
         maximum_selected_candidates: max_selected,
         accepted_target_outcomes: vec!["ASSERTION_FAILURE".to_string()],
-    };
+    })
+}
 
+fn parse_input_worlds(obj: &Map<String, Value>) -> Result<Vec<World>, EvidenceValidationError> {
     let Some(raw_worlds) = obj.get("worlds").and_then(Value::as_array) else {
         return Err(EvidenceValidationError::new("worlds must be non-empty"));
     };
@@ -920,18 +907,12 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
             )));
         }
     }
-    let (evidence_context, ctx_world_ids) =
-        parse_evidence_context(obj.get("evidenceContext"), &schema_version)?;
-    if ctx_world_ids.len() != worlds.len()
-        || ctx_world_ids
-            .iter()
-            .any(|id| !world_ids.contains(id.as_str()))
-    {
-        return Err(EvidenceValidationError::new(
-            "evidenceContext worlds must exactly match decision worlds",
-        ));
-    }
+    Ok(worlds)
+}
 
+fn parse_input_candidates(
+    obj: &Map<String, Value>,
+) -> Result<Vec<Candidate>, EvidenceValidationError> {
     let Some(raw_candidates) = obj.get("candidates").and_then(Value::as_array) else {
         return Err(EvidenceValidationError::new("candidates must be non-empty"));
     };
@@ -956,7 +937,14 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
             return Err(EvidenceValidationError::new("Duplicate candidate id"));
         }
     }
+    Ok(candidates)
+}
 
+fn parse_input_observations(
+    obj: &Map<String, Value>,
+    world_ids: &HashSet<&str>,
+    candidate_ids: &HashSet<&str>,
+) -> Result<Vec<Observation>, EvidenceValidationError> {
     let Some(raw_observations) = obj.get("observations").and_then(Value::as_array) else {
         return Err(EvidenceValidationError::new(
             "observations must be an array",
@@ -984,8 +972,7 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
         let duration_ms = if field_absent_or_undefined(o, "durationMs") {
             None
         } else {
-            let d = o.get("durationMs").and_then(js::as_number);
-            match d {
+            match o.get("durationMs").and_then(js::as_number) {
                 Some(v) if v.is_finite() && v >= 0.0 => Some(if v == 0.0 { 0.0 } else { v }),
                 _ => {
                     return Err(EvidenceValidationError::new(
@@ -1053,6 +1040,44 @@ fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> 
             return Err(EvidenceValidationError::new("Duplicate runId"));
         }
     }
+    Ok(observations)
+}
+
+fn parse_input(input: &Value) -> Result<EvidenceInput, EvidenceValidationError> {
+    let Some(obj) = as_plain_object(input) else {
+        return Err(EvidenceValidationError::new("Evidence must be an object"));
+    };
+    let schema_version = string_field(obj, "schemaVersion")?;
+    if !matches!(
+        schema_version.as_str(),
+        EVIDENCE_SCHEMA_VERSION
+            | EVIDENCE_SCHEMA_VERSION_V2
+            | EVIDENCE_SCHEMA_VERSION_V3
+            | EVIDENCE_SCHEMA_VERSION_V4
+            | EVIDENCE_SCHEMA_VERSION_V5
+            | EVIDENCE_SCHEMA_VERSION_V6
+    ) {
+        return Err(EvidenceValidationError::new(format!(
+            "Unsupported schemaVersion: {schema_version}"
+        )));
+    }
+    let policy = parse_input_policy(obj)?;
+    let worlds = parse_input_worlds(obj)?;
+    let world_ids: HashSet<&str> = worlds.iter().map(|w| w.id.as_str()).collect();
+    let (evidence_context, ctx_world_ids) =
+        parse_evidence_context(obj.get("evidenceContext"), &schema_version)?;
+    if ctx_world_ids.len() != worlds.len()
+        || ctx_world_ids
+            .iter()
+            .any(|id| !world_ids.contains(id.as_str()))
+    {
+        return Err(EvidenceValidationError::new(
+            "evidenceContext worlds must exactly match decision worlds",
+        ));
+    }
+    let candidates = parse_input_candidates(obj)?;
+    let candidate_ids: HashSet<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+    let observations = parse_input_observations(obj, &world_ids, &candidate_ids)?;
 
     Ok(EvidenceInput {
         schema_version,
@@ -1127,190 +1152,30 @@ fn not_run_gate(name: GateName) -> GateResult {
     }
 }
 
-fn assess_candidate(input: &EvidenceInput, candidate: &Candidate) -> CandidateAssessment {
-    let world_runs: Vec<(&World, Vec<&Observation>)> = input
-        .worlds
-        .iter()
-        .map(|world| {
-            (
-                world,
-                runs_for(&input.observations, Some(&candidate.id), &world.id),
-            )
-        })
-        .collect();
-    let mut all_runs: Vec<&Observation> = world_runs
-        .iter()
-        .flat_map(|(_, runs)| runs.iter().copied())
-        .collect();
-    all_runs.sort_by(|a, b| compare_observations(a, b));
-
-    let mut gates = Vec::with_capacity(6);
-    let complete = world_runs
-        .iter()
-        .all(|(_, runs)| is_complete(runs, input.policy.required_attempts));
-    gates.push(GateResult {
-        name: GateName::Completeness,
-        status: if complete {
-            GateStatus::Passed
-        } else {
-            GateStatus::Failed
-        },
-        evidence_run_ids: sorted_run_ids(&all_runs),
-        reason_codes: if complete {
-            Vec::new()
-        } else {
-            vec!["CANDIDATE_EVIDENCE_INCOMPLETE".to_string()]
-        },
-    });
-    if !complete {
-        gates.extend([
-            not_run_gate(GateName::Stability),
-            not_run_gate(GateName::Discovery),
-            not_run_gate(GateName::Reference),
-            not_run_gate(GateName::Neutral),
-            not_run_gate(GateName::TargetStrength),
-        ]);
-        return CandidateAssessment {
-            id: candidate.id.clone(),
-            digest: candidate.digest.clone(),
-            size_bytes: candidate.size_bytes,
-            status: CandidateStatus::Inconclusive,
-            killed_target_ids: Vec::new(),
-            target_weight_killed: 0,
-            gates,
-            reason_codes: vec!["CANDIDATE_EVIDENCE_INCOMPLETE".to_string()],
-        };
+fn short_circuit_assessment(
+    candidate: &Candidate,
+    status: CandidateStatus,
+    mut gates: Vec<GateResult>,
+    skipped_gates: &[GateName],
+    reason_code: &str,
+) -> CandidateAssessment {
+    gates.extend(skipped_gates.iter().copied().map(not_run_gate));
+    CandidateAssessment {
+        id: candidate.id.clone(),
+        digest: candidate.digest.clone(),
+        size_bytes: candidate.size_bytes,
+        status,
+        killed_target_ids: Vec::new(),
+        target_weight_killed: 0,
+        gates,
+        reason_codes: vec![reason_code.to_string()],
     }
+}
 
-    let stable = world_runs
-        .iter()
-        .all(|(_, runs)| is_complete_stable(runs, input.policy.required_attempts));
-    gates.push(GateResult {
-        name: GateName::Stability,
-        status: if stable {
-            GateStatus::Passed
-        } else {
-            GateStatus::Failed
-        },
-        evidence_run_ids: sorted_run_ids(&all_runs),
-        reason_codes: if stable {
-            Vec::new()
-        } else {
-            vec!["OBSERVATIONS_DIVERGE".to_string()]
-        },
-    });
-    if !stable {
-        gates.extend([
-            not_run_gate(GateName::Discovery),
-            not_run_gate(GateName::Reference),
-            not_run_gate(GateName::Neutral),
-            not_run_gate(GateName::TargetStrength),
-        ]);
-        return CandidateAssessment {
-            id: candidate.id.clone(),
-            digest: candidate.digest.clone(),
-            size_bytes: candidate.size_bytes,
-            status: CandidateStatus::Unstable,
-            killed_target_ids: Vec::new(),
-            target_weight_killed: 0,
-            gates,
-            reason_codes: vec!["OBSERVATIONS_DIVERGE".to_string()],
-        };
-    }
-
-    let undiscovered_runs: Vec<&Observation> = all_runs
-        .iter()
-        .copied()
-        .filter(|run| !(run.candidate_tests_discovered >= 1 && run.attributed))
-        .collect();
-    let discovery_valid = undiscovered_runs.is_empty();
-    let discovery_inconclusive = !discovery_valid
-        && undiscovered_runs
-            .iter()
-            .all(|run| is_inconclusive_outcome(&run.outcome));
-    let discovery_reason = if discovery_inconclusive {
-        "CANDIDATE_EXECUTION_INCONCLUSIVE"
-    } else {
-        "CANDIDATE_DISCOVERY_INVALID"
-    };
-    gates.push(GateResult {
-        name: GateName::Discovery,
-        status: if discovery_valid {
-            GateStatus::Passed
-        } else {
-            GateStatus::Failed
-        },
-        evidence_run_ids: sorted_run_ids(&all_runs),
-        reason_codes: if discovery_valid {
-            Vec::new()
-        } else {
-            vec![discovery_reason.to_string()]
-        },
-    });
-    if !discovery_valid {
-        gates.extend([
-            not_run_gate(GateName::Reference),
-            not_run_gate(GateName::Neutral),
-            not_run_gate(GateName::TargetStrength),
-        ]);
-        return CandidateAssessment {
-            id: candidate.id.clone(),
-            digest: candidate.digest.clone(),
-            size_bytes: candidate.size_bytes,
-            status: if discovery_inconclusive {
-                CandidateStatus::Inconclusive
-            } else {
-                CandidateStatus::Invalid
-            },
-            killed_target_ids: Vec::new(),
-            target_weight_killed: 0,
-            gates,
-            reason_codes: vec![discovery_reason.to_string()],
-        };
-    }
-
-    let reference_runs: Vec<&Observation> = world_runs
-        .iter()
-        .filter(|(world, _)| world.kind == WorldKind::Reference)
-        .flat_map(|(_, runs)| runs.iter().copied())
-        .collect();
-    let reference_passed = reference_runs.iter().all(|run| run.outcome == "PASS");
-    gates.push(GateResult {
-        name: GateName::Reference,
-        status: if reference_passed {
-            GateStatus::Passed
-        } else {
-            GateStatus::Failed
-        },
-        evidence_run_ids: sorted_run_ids(&reference_runs),
-        reason_codes: if reference_passed {
-            Vec::new()
-        } else {
-            vec!["REFERENCE_NOT_GREEN".to_string()]
-        },
-    });
-
-    let neutral_runs: Vec<&Observation> = world_runs
-        .iter()
-        .filter(|(world, _)| world.kind == WorldKind::Neutral)
-        .flat_map(|(_, runs)| runs.iter().copied())
-        .collect();
-    let neutral_passed = neutral_runs.iter().all(|run| run.outcome == "PASS");
-    gates.push(GateResult {
-        name: GateName::Neutral,
-        status: if neutral_passed {
-            GateStatus::Passed
-        } else {
-            GateStatus::Failed
-        },
-        evidence_run_ids: sorted_run_ids(&neutral_runs),
-        reason_codes: if neutral_passed {
-            Vec::new()
-        } else {
-            vec!["NEUTRAL_NOT_GREEN".to_string()]
-        },
-    });
-
+fn evaluate_target_strength_gate(
+    input: &EvidenceInput,
+    world_runs: &[(&World, Vec<&Observation>)],
+) -> (Vec<String>, i64, bool, GateResult) {
     let killed_worlds: Vec<&World> = world_runs
         .iter()
         .filter(|(world, runs)| {
@@ -1346,7 +1211,7 @@ fn assess_candidate(input: &EvidenceInput, candidate: &Candidate) -> CandidateAs
     let target_execution_inconclusive = target_runs
         .iter()
         .any(|run| is_inconclusive_outcome(&run.outcome));
-    gates.push(GateResult {
+    let gate = GateResult {
         name: GateName::TargetStrength,
         status: if target_passed {
             GateStatus::Passed
@@ -1363,34 +1228,236 @@ fn assess_candidate(input: &EvidenceInput, candidate: &Candidate) -> CandidateAs
                 "TARGET_STRENGTH_INSUFFICIENT".to_string()
             }]
         },
-    });
+    };
+    (killed_target_ids, target_weight_killed, target_passed, gate)
+}
 
-    // Once Discovery passes, Reference, Neutral and TargetStrength are evaluated together.
-    // Even for invalid or inconclusive candidates, killedTargetIds and targetWeightKilled
-    // remain diagnostic evidence covered by decisionDigest. Only CandidateStatus::Eligible
-    // candidates are considered by select_candidates_typed.
+fn evaluate_pass_gate_for_world_kind(
+    world_runs: &[(&World, Vec<&Observation>)],
+    kind: WorldKind,
+    name: GateName,
+    failure_reason: &str,
+) -> (bool, GateResult) {
+    let runs: Vec<&Observation> = world_runs
+        .iter()
+        .filter(|(world, _)| world.kind == kind)
+        .flat_map(|(_, runs)| runs.iter().copied())
+        .collect();
+    let passed = runs.iter().all(|run| run.outcome == "PASS");
+    let gate = GateResult {
+        name,
+        status: if passed {
+            GateStatus::Passed
+        } else {
+            GateStatus::Failed
+        },
+        evidence_run_ids: sorted_run_ids(&runs),
+        reason_codes: if passed {
+            Vec::new()
+        } else {
+            vec![failure_reason.to_string()]
+        },
+    };
+    (passed, gate)
+}
+
+fn evaluate_discovery_gate(all_runs: &[&Observation]) -> (bool, bool, &'static str, GateResult) {
+    let undiscovered_runs: Vec<&Observation> = all_runs
+        .iter()
+        .copied()
+        .filter(|run| !(run.candidate_tests_discovered >= 1 && run.attributed))
+        .collect();
+    let discovery_valid = undiscovered_runs.is_empty();
+    let discovery_inconclusive = !discovery_valid
+        && undiscovered_runs
+            .iter()
+            .all(|run| is_inconclusive_outcome(&run.outcome));
+    let discovery_reason = if discovery_inconclusive {
+        "CANDIDATE_EXECUTION_INCONCLUSIVE"
+    } else {
+        "CANDIDATE_DISCOVERY_INVALID"
+    };
+    let gate = GateResult {
+        name: GateName::Discovery,
+        status: if discovery_valid {
+            GateStatus::Passed
+        } else {
+            GateStatus::Failed
+        },
+        evidence_run_ids: sorted_run_ids(all_runs),
+        reason_codes: if discovery_valid {
+            Vec::new()
+        } else {
+            vec![discovery_reason.to_string()]
+        },
+    };
+    (
+        discovery_valid,
+        discovery_inconclusive,
+        discovery_reason,
+        gate,
+    )
+}
+
+fn evaluate_completeness_and_stability(
+    candidate: &Candidate,
+    world_runs: &[(&World, Vec<&Observation>)],
+    all_runs: &[&Observation],
+    required_attempts: i64,
+    gates: &mut Vec<GateResult>,
+) -> Option<CandidateAssessment> {
+    let complete = world_runs
+        .iter()
+        .all(|(_, runs)| is_complete(runs, required_attempts));
+    gates.push(GateResult {
+        name: GateName::Completeness,
+        status: if complete {
+            GateStatus::Passed
+        } else {
+            GateStatus::Failed
+        },
+        evidence_run_ids: sorted_run_ids(all_runs),
+        reason_codes: if complete {
+            Vec::new()
+        } else {
+            vec!["CANDIDATE_EVIDENCE_INCOMPLETE".to_string()]
+        },
+    });
+    if !complete {
+        return Some(short_circuit_assessment(
+            candidate,
+            CandidateStatus::Inconclusive,
+            std::mem::take(gates),
+            &[
+                GateName::Stability,
+                GateName::Discovery,
+                GateName::Reference,
+                GateName::Neutral,
+                GateName::TargetStrength,
+            ],
+            "CANDIDATE_EVIDENCE_INCOMPLETE",
+        ));
+    }
+
+    let stable = world_runs
+        .iter()
+        .all(|(_, runs)| is_complete_stable(runs, required_attempts));
+    gates.push(GateResult {
+        name: GateName::Stability,
+        status: if stable {
+            GateStatus::Passed
+        } else {
+            GateStatus::Failed
+        },
+        evidence_run_ids: sorted_run_ids(all_runs),
+        reason_codes: if stable {
+            Vec::new()
+        } else {
+            vec!["OBSERVATIONS_DIVERGE".to_string()]
+        },
+    });
+    if !stable {
+        return Some(short_circuit_assessment(
+            candidate,
+            CandidateStatus::Unstable,
+            std::mem::take(gates),
+            &[
+                GateName::Discovery,
+                GateName::Reference,
+                GateName::Neutral,
+                GateName::TargetStrength,
+            ],
+            "OBSERVATIONS_DIVERGE",
+        ));
+    }
+    None
+}
+
+fn assess_candidate(input: &EvidenceInput, candidate: &Candidate) -> CandidateAssessment {
+    let world_runs: Vec<(&World, Vec<&Observation>)> = input
+        .worlds
+        .iter()
+        .map(|world| {
+            (
+                world,
+                runs_for(&input.observations, Some(&candidate.id), &world.id),
+            )
+        })
+        .collect();
+    let mut all_runs: Vec<&Observation> = world_runs
+        .iter()
+        .flat_map(|(_, runs)| runs.iter().copied())
+        .collect();
+    all_runs.sort_by(|a, b| compare_observations(a, b));
+
+    let mut gates = Vec::with_capacity(6);
+    if let Some(early) = evaluate_completeness_and_stability(
+        candidate,
+        &world_runs,
+        &all_runs,
+        input.policy.required_attempts,
+        &mut gates,
+    ) {
+        return early;
+    }
+
+    let (discovery_valid, discovery_inconclusive, discovery_reason, discovery_gate) =
+        evaluate_discovery_gate(&all_runs);
+    gates.push(discovery_gate);
+    if !discovery_valid {
+        return short_circuit_assessment(
+            candidate,
+            if discovery_inconclusive {
+                CandidateStatus::Inconclusive
+            } else {
+                CandidateStatus::Invalid
+            },
+            gates,
+            &[
+                GateName::Reference,
+                GateName::Neutral,
+                GateName::TargetStrength,
+            ],
+            discovery_reason,
+        );
+    }
+
+    let (reference_passed, reference_gate) = evaluate_pass_gate_for_world_kind(
+        &world_runs,
+        WorldKind::Reference,
+        GateName::Reference,
+        "REFERENCE_NOT_GREEN",
+    );
+    gates.push(reference_gate);
+
+    let (neutral_passed, neutral_gate) = evaluate_pass_gate_for_world_kind(
+        &world_runs,
+        WorldKind::Neutral,
+        GateName::Neutral,
+        "NEUTRAL_NOT_GREEN",
+    );
+    gates.push(neutral_gate);
+
+    let (killed_target_ids, target_weight_killed, target_passed, target_gate) =
+        evaluate_target_strength_gate(input, &world_runs);
+    gates.push(target_gate);
+
     let execution_inconclusive = all_runs
         .iter()
         .any(|run| is_inconclusive_outcome(&run.outcome));
-    let status = if execution_inconclusive {
-        CandidateStatus::Inconclusive
-    } else if !reference_passed || !neutral_passed {
-        CandidateStatus::Invalid
-    } else if target_passed {
-        CandidateStatus::Eligible
-    } else {
-        CandidateStatus::WeakOracle
-    };
-    let reason_codes = if execution_inconclusive {
-        vec!["CANDIDATE_EXECUTION_INCONCLUSIVE".to_string()]
+    let (status, reason_code) = if execution_inconclusive {
+        (
+            CandidateStatus::Inconclusive,
+            "CANDIDATE_EXECUTION_INCONCLUSIVE",
+        )
     } else if !reference_passed {
-        vec!["REFERENCE_NOT_GREEN".to_string()]
+        (CandidateStatus::Invalid, "REFERENCE_NOT_GREEN")
     } else if !neutral_passed {
-        vec!["NEUTRAL_NOT_GREEN".to_string()]
+        (CandidateStatus::Invalid, "NEUTRAL_NOT_GREEN")
     } else if target_passed {
-        vec!["POLICY_SATISFIED".to_string()]
+        (CandidateStatus::Eligible, "POLICY_SATISFIED")
     } else {
-        vec!["TARGET_STRENGTH_INSUFFICIENT".to_string()]
+        (CandidateStatus::WeakOracle, "TARGET_STRENGTH_INSUFFICIENT")
     };
 
     CandidateAssessment {
@@ -1401,7 +1468,7 @@ fn assess_candidate(input: &EvidenceInput, candidate: &Candidate) -> CandidateAs
         killed_target_ids,
         target_weight_killed,
         gates,
-        reason_codes,
+        reason_codes: vec![reason_code.to_string()],
     }
 }
 

@@ -159,16 +159,113 @@ fn compare_benchmark_runs(left: &Value, right: &Value) -> Ordering {
 }
 
 fn benchmark_quantiles(values: &[i64]) -> Value {
-    if values.is_empty() {
-        return Value::Null;
-    }
     let mut sorted = values.to_vec();
     sorted.sort();
+    let (Some(&min), Some(&max)) = (sorted.first(), sorted.last()) else {
+        return Value::Null;
+    };
     json!({
-        "minimumUs": sorted[0],
-        "p50Us": nearest_rank_i64(&sorted, 0.5).unwrap_or(sorted[0]),
-        "p95Us": nearest_rank_i64(&sorted, 0.95).unwrap_or(sorted[0]),
-        "maximumUs": sorted[sorted.len() - 1],
+        "minimumUs": min,
+        "p50Us": nearest_rank_i64(&sorted, 0.5).unwrap_or(min),
+        "p95Us": nearest_rank_i64(&sorted, 0.95).unwrap_or(min),
+        "maximumUs": max,
+    })
+}
+
+fn summarize_candidate_regime(
+    cid: &str,
+    cdigest: &str,
+    regime: &str,
+    planned: i64,
+    min_samples: usize,
+    sorted_runs: &[Value],
+) -> Value {
+    let runs: Vec<&Value> = sorted_runs
+        .iter()
+        .filter(|r| {
+            r.get("candidateId").and_then(Value::as_str) == Some(cid)
+                && r.get("regime").and_then(Value::as_str) == Some(regime)
+        })
+        .collect();
+    let measurements: Vec<&Value> = runs
+        .iter()
+        .copied()
+        .filter(|r| r.get("role").and_then(Value::as_str) == Some("MEASUREMENT"))
+        .collect();
+    let accepted: Vec<&Value> = measurements
+        .iter()
+        .copied()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("COMPLETE"))
+        .collect();
+    let failed = runs
+        .iter()
+        .filter(|r| r.get("status").and_then(Value::as_str) == Some("INCOMPLETE"))
+        .count();
+    let warmup = runs
+        .iter()
+        .filter(|r| r.get("role").and_then(Value::as_str) == Some("WARMUP"))
+        .count();
+    let status = if failed > 0 {
+        "OBSERVED_RUN_FAILURE"
+    } else if accepted.len() < min_samples {
+        "INSUFFICIENT_SAMPLES"
+    } else {
+        "MEASURED"
+    };
+    let cpu_values: Vec<i64> = accepted
+        .iter()
+        .filter_map(|r| r.get("cpuTimeUs").and_then(Value::as_i64))
+        .collect();
+    let cpu_availability = if cpu_values.is_empty() {
+        "UNAVAILABLE"
+    } else if cpu_values.len() == accepted.len() {
+        "COMPLETE"
+    } else {
+        "PARTIAL"
+    };
+    let mut phase_map = Map::new();
+    for phase in BENCHMARK_PHASES {
+        let phase_vals: Vec<i64> = accepted
+            .iter()
+            .filter_map(|r| {
+                r.get("phases")
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .find(|t| t.get("phase").and_then(Value::as_str) == Some(phase))?
+                    .get("durationUs")
+                    .and_then(Value::as_i64)
+            })
+            .collect();
+        phase_map.insert(phase.into(), benchmark_quantiles(&phase_vals));
+    }
+    let total_vals: Vec<i64> = accepted
+        .iter()
+        .filter_map(|r| r.get("totalUs").and_then(Value::as_i64))
+        .collect();
+    json!({
+        "candidateId": cid,
+        "candidateDigest": cdigest,
+        "regime": regime,
+        "status": status,
+        "counters": {
+            "planned": planned,
+            "recorded": measurements.len(),
+            "accepted": accepted.len(),
+            "failed": failed,
+            "warmup": warmup,
+        },
+        "wall": {
+            "total": benchmark_quantiles(&total_vals),
+            "phases": Value::Object(phase_map),
+        },
+        "cpu": {
+            "availability": cpu_availability,
+            "quantiles": if cpu_availability == "COMPLETE" {
+                benchmark_quantiles(&cpu_values)
+            } else {
+                Value::Null
+            },
+        },
     })
 }
 
@@ -225,99 +322,15 @@ fn benchmark_summaries(request: &Value, sorted_runs: &[Value]) -> Vec<Value> {
             .get("digest")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        for regime in ["COLD", "WARM"] {
-            let runs: Vec<&Value> = sorted_runs
-                .iter()
-                .filter(|r| {
-                    r.get("candidateId").and_then(Value::as_str) == Some(cid)
-                        && r.get("regime").and_then(Value::as_str) == Some(regime)
-                })
-                .collect();
-            let measurements: Vec<&Value> = runs
-                .iter()
-                .copied()
-                .filter(|r| r.get("role").and_then(Value::as_str) == Some("MEASUREMENT"))
-                .collect();
-            let accepted: Vec<&Value> = measurements
-                .iter()
-                .copied()
-                .filter(|r| r.get("status").and_then(Value::as_str) == Some("COMPLETE"))
-                .collect();
-            let failed = runs
-                .iter()
-                .filter(|r| r.get("status").and_then(Value::as_str) == Some("INCOMPLETE"))
-                .count();
-            let warmup = runs
-                .iter()
-                .filter(|r| r.get("role").and_then(Value::as_str) == Some("WARMUP"))
-                .count();
-            let planned = if regime == "COLD" {
-                cold_planned
-            } else {
-                warm_planned
-            };
-            let status = if failed > 0 {
-                "OBSERVED_RUN_FAILURE"
-            } else if accepted.len() < min_samples {
-                "INSUFFICIENT_SAMPLES"
-            } else {
-                "MEASURED"
-            };
-            let cpu_values: Vec<i64> = accepted
-                .iter()
-                .filter_map(|r| r.get("cpuTimeUs").and_then(Value::as_i64))
-                .collect();
-            let cpu_availability = if cpu_values.is_empty() {
-                "UNAVAILABLE"
-            } else if cpu_values.len() == accepted.len() {
-                "COMPLETE"
-            } else {
-                "PARTIAL"
-            };
-            let mut phase_map = Map::new();
-            for phase in BENCHMARK_PHASES {
-                let phase_vals: Vec<i64> = accepted
-                    .iter()
-                    .filter_map(|r| {
-                        r.get("phases")
-                            .and_then(Value::as_array)?
-                            .iter()
-                            .find(|t| t.get("phase").and_then(Value::as_str) == Some(phase))?
-                            .get("durationUs")
-                            .and_then(Value::as_i64)
-                    })
-                    .collect();
-                phase_map.insert(phase.into(), benchmark_quantiles(&phase_vals));
-            }
-            let total_vals: Vec<i64> = accepted
-                .iter()
-                .filter_map(|r| r.get("totalUs").and_then(Value::as_i64))
-                .collect();
-            out.push(json!({
-                "candidateId": cid,
-                "candidateDigest": cdigest,
-                "regime": regime,
-                "status": status,
-                "counters": {
-                    "planned": planned,
-                    "recorded": measurements.len(),
-                    "accepted": accepted.len(),
-                    "failed": failed,
-                    "warmup": warmup,
-                },
-                "wall": {
-                    "total": benchmark_quantiles(&total_vals),
-                    "phases": Value::Object(phase_map),
-                },
-                "cpu": {
-                    "availability": cpu_availability,
-                    "quantiles": if cpu_availability == "COMPLETE" {
-                        benchmark_quantiles(&cpu_values)
-                    } else {
-                        Value::Null
-                    },
-                },
-            }));
+        for (regime, planned) in [("COLD", cold_planned), ("WARM", warm_planned)] {
+            out.push(summarize_candidate_regime(
+                cid,
+                cdigest,
+                regime,
+                planned,
+                min_samples,
+                sorted_runs,
+            ));
         }
     }
     out
@@ -490,52 +503,12 @@ pub fn replay_agentic_benchmark(value: &Value) -> Value {
     })
 }
 
-/// Port of `replayAgenticBenchmarkAcquisition(value)` (`src/core/index.ts:2357`).
-pub fn replay_agentic_benchmark_acquisition(value: &Value) -> Value {
-    let invalid = json!({
-        "valid": false,
-        "schemaValid": false,
-        "sourceManifestValid": false,
-        "sourceBindingValid": false,
-        "artifactReplayValid": false,
-        "contextBindingValid": false,
-        "resultDigestValid": false,
-        "statusSemanticsValid": false,
-    });
-    let Ok(result) = parse_agentic_benchmark_acquisition_result(value) else {
-        return invalid;
-    };
-    let Some(source_manifest) = result.get("sourceManifest") else {
-        return invalid;
-    };
-    let status = result
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let benchmark_artifact = result.get("benchmarkArtifact").filter(|v| !v.is_null());
-
-    let source_manifest_valid = replay_evidence_manifest(source_manifest).valid;
-    let artifact_replay_valid = match benchmark_artifact {
-        None => status == "SOURCE_NOT_VERIFIED",
-        Some(ba) => {
-            replay_agentic_benchmark(ba)
-                .get("valid")
-                .and_then(Value::as_bool)
-                == Some(true)
-        }
-    };
-    let source_binding_valid = match benchmark_artifact {
-        None => status == "SOURCE_NOT_VERIFIED",
-        Some(ba) => {
-            ba.get("sourceManifest")
-                .and_then(|sm| canonicalize(sm).ok())
-                == canonicalize(source_manifest).ok()
-                && ba.get("sourceArtifactDigest") == source_manifest.get("artifactDigest")
-                && ba.get("sourceDecisionDigest") == source_manifest.get("decisionDigest")
-        }
-    };
-
-    let context_binding_valid = (|| -> Option<bool> {
+fn acquisition_context_binding_valid(
+    result: &Value,
+    source_manifest: &Value,
+    benchmark_artifact: Option<&Value>,
+) -> bool {
+    (|| -> Option<bool> {
         let ctx = result.get("acquisitionContext")?;
         let adapter_cfg = source_manifest
             .get("evidenceContext")?
@@ -597,22 +570,24 @@ pub fn replay_agentic_benchmark_acquisition(value: &Value) -> Value {
                     == Some(expected_cfg_digest.as_str()),
         )
     })()
-    .unwrap_or(false);
+    .unwrap_or(false)
+}
 
-    let mut proj = result.as_object().cloned().unwrap_or_default();
-    proj.shift_remove("resultDigest");
-    let result_digest_valid = result.get("resultDigest").and_then(Value::as_str)
-        == sha256_canonical(&Value::Object(proj)).ok().as_deref();
-
-    let expected_status = if source_manifest_valid
+fn expected_acquisition_status(
+    source_manifest_valid: bool,
+    source_manifest: &Value,
+    benchmark_artifact: Option<&Value>,
+) -> Option<&'static str> {
+    if source_manifest_valid
         && source_manifest
             .get("decision")
             .and_then(|d| d.get("status"))
             .and_then(Value::as_str)
             != Some("VERIFIED")
     {
-        Some("SOURCE_NOT_VERIFIED")
-    } else if source_manifest_valid && benchmark_artifact.is_some() {
+        return Some("SOURCE_NOT_VERIFIED");
+    }
+    if source_manifest_valid && benchmark_artifact.is_some() {
         let summaries = benchmark_artifact
             .and_then(|ba| ba.get("summaries"))
             .and_then(Value::as_array);
@@ -624,17 +599,71 @@ pub fn replay_agentic_benchmark_acquisition(value: &Value) -> Value {
             arr.iter()
                 .any(|s| s.get("status").and_then(Value::as_str) == Some("INSUFFICIENT_SAMPLES"))
         });
-        Some(if has_fail {
+        return Some(if has_fail {
             "OBSERVED_RUN_FAILURE"
         } else if has_insuff {
             "INSUFFICIENT_SAMPLES"
         } else {
             "COMPLETE"
-        })
-    } else {
-        None
-    };
+        });
+    }
+    None
+}
 
+/// Port of `replayAgenticBenchmarkAcquisition(value)` (`src/core/index.ts:2357`).
+pub fn replay_agentic_benchmark_acquisition(value: &Value) -> Value {
+    let invalid = json!({
+        "valid": false,
+        "schemaValid": false,
+        "sourceManifestValid": false,
+        "sourceBindingValid": false,
+        "artifactReplayValid": false,
+        "contextBindingValid": false,
+        "resultDigestValid": false,
+        "statusSemanticsValid": false,
+    });
+    let Ok(result) = parse_agentic_benchmark_acquisition_result(value) else {
+        return invalid;
+    };
+    let Some(source_manifest) = result.get("sourceManifest") else {
+        return invalid;
+    };
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let benchmark_artifact = result.get("benchmarkArtifact").filter(|v| !v.is_null());
+
+    let source_manifest_valid = replay_evidence_manifest(source_manifest).valid;
+    let artifact_replay_valid = match benchmark_artifact {
+        None => status == "SOURCE_NOT_VERIFIED",
+        Some(ba) => {
+            replay_agentic_benchmark(ba)
+                .get("valid")
+                .and_then(Value::as_bool)
+                == Some(true)
+        }
+    };
+    let source_binding_valid = match benchmark_artifact {
+        None => status == "SOURCE_NOT_VERIFIED",
+        Some(ba) => {
+            ba.get("sourceManifest")
+                .and_then(|sm| canonicalize(sm).ok())
+                == canonicalize(source_manifest).ok()
+                && ba.get("sourceArtifactDigest") == source_manifest.get("artifactDigest")
+                && ba.get("sourceDecisionDigest") == source_manifest.get("decisionDigest")
+        }
+    };
+    let context_binding_valid =
+        acquisition_context_binding_valid(&result, source_manifest, benchmark_artifact);
+
+    let mut proj = result.as_object().cloned().unwrap_or_default();
+    proj.shift_remove("resultDigest");
+    let result_digest_valid = result.get("resultDigest").and_then(Value::as_str)
+        == sha256_canonical(&Value::Object(proj)).ok().as_deref();
+
+    let expected_status =
+        expected_acquisition_status(source_manifest_valid, source_manifest, benchmark_artifact);
     let status_semantics_valid = match expected_status {
         Some(exp) => {
             let exp_reason = json!([if exp == "COMPLETE" {

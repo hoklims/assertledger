@@ -349,103 +349,26 @@ fn exported_world(
     (obj, kind, detection)
 }
 
-/// Port of `createEvidenceExport(request)` (`src/core/index.ts:1802`).
-pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceValidationError> {
-    let request = parse_evidence_export_request(request_value)?;
-    let manifest = request
-        .get("manifest")
-        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
-    if !replay_evidence_manifest(manifest).valid {
-        return Err(EvidenceValidationError::new(
-            "EVIDENCE_EXPORT_SOURCE_INVALID",
-        ));
-    }
+struct ExportedCandidatesSummary {
+    candidates_out: Vec<Value>,
+    detection: &'static str,
+    reason_code: &'static str,
+}
 
-    let mut worlds = manifest
-        .get("worlds")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    worlds.sort_by(|a, b| {
-        compare_ordinal(
-            a.get("id").and_then(Value::as_str).unwrap_or_default(),
-            b.get("id").and_then(Value::as_str).unwrap_or_default(),
-        )
-    });
-    let world_kinds: HashMap<String, String> = worlds
-        .iter()
-        .map(|w| {
-            (
-                w.get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                w.get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            )
-        })
-        .collect();
-
-    let decision = manifest
-        .get("decision")
-        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
-    let decision_status = decision
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let decision_reason_codes: Vec<String> = decision
-        .get("reasonCodes")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let selected_ids: Vec<String> = decision
-        .get("selectedCandidateIds")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
-    let controls_valid = decision_status != "ENGINE_ERROR"
-        && !decision_reason_codes
-            .iter()
-            .any(|r| r == "CONTROL_EVIDENCE_INVALID");
-
-    let mut sorted_candidates = manifest
-        .get("candidates")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    sorted_candidates.sort_by(|a, b| {
-        compare_ordinal(
-            a.get("id").and_then(Value::as_str).unwrap_or_default(),
-            b.get("id").and_then(Value::as_str).unwrap_or_default(),
-        )
-    });
-    let observations = manifest
-        .get("observations")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let required_attempts = manifest
-        .get("policy")
-        .and_then(|p| p.get("requiredAttempts"))
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
-
+fn export_candidates_and_detection(
+    sorted_candidates: &[Value],
+    worlds: &[Value],
+    observations: &[Value],
+    required_attempts: i64,
+    decision_status: &str,
+    controls_valid: bool,
+    selected_set: &HashSet<&str>,
+) -> ExportedCandidatesSummary {
     let mut statuses = HashSet::new();
     let mut target_detections: Vec<&'static str> = Vec::new();
     let mut candidates_out = Vec::with_capacity(sorted_candidates.len());
 
-    for cand in &sorted_candidates {
+    for cand in sorted_candidates {
         let cid = cand.get("id").and_then(Value::as_str).unwrap_or_default();
         let cdigest = cand
             .get("digest")
@@ -459,9 +382,9 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
         let detection_established =
             controls_valid && (cstatus == "ELIGIBLE" || cstatus == "WEAK_ORACLE");
         let mut world_entries = Vec::with_capacity(worlds.len());
-        for w in &worlds {
+        for w in worlds {
             let (entry, kind, det) = exported_world(
-                &observations,
+                observations,
                 required_attempts,
                 cid,
                 w,
@@ -505,6 +428,17 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
         ("NOT_ESTABLISHED", "TARGET_STRENGTH_INSUFFICIENT")
     };
 
+    ExportedCandidatesSummary {
+        candidates_out,
+        detection,
+        reason_code,
+    }
+}
+
+fn export_scope_worlds(
+    manifest: &Value,
+    worlds: &[Value],
+) -> Result<(Vec<Value>, Vec<Value>, usize), EvidenceValidationError> {
     let ctx_worlds_arr = manifest
         .get("evidenceContext")
         .and_then(|ec| ec.get("worlds"))
@@ -519,7 +453,7 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
     let mut scope_worlds = Vec::with_capacity(worlds.len());
     let mut world_digests = Vec::with_capacity(worlds.len());
     let mut recorded_git_count = 0usize;
-    for w in &worlds {
+    for w in worlds {
         let wid = w.get("id").and_then(Value::as_str).unwrap_or_default();
         let Some(ctx) = ctx_worlds.get(wid) else {
             return Err(EvidenceValidationError::new(
@@ -549,7 +483,13 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
             "git": git,
         }));
     }
+    Ok((scope_worlds, world_digests, recorded_git_count))
+}
 
+fn export_controls_executed(
+    observations: &[Value],
+    world_kinds: &HashMap<String, String>,
+) -> (HashMap<&'static str, &'static str>, Vec<Value>) {
     let candidate_runs: Vec<&Value> = observations
         .iter()
         .filter(|o| o.get("candidateId").is_some_and(|c| !c.is_null()))
@@ -580,7 +520,7 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
         ("NEUTRAL_PASS", candidate_runs_in("NEUTRAL")),
         ("STABILITY_REPETITION", stability_obs),
     ];
-    let mut executed_status: HashMap<&str, &str> = HashMap::new();
+    let mut executed_status: HashMap<&'static str, &'static str> = HashMap::new();
     let mut executed_json = Vec::with_capacity(executed_tuples.len());
     for (ctrl, count) in executed_tuples {
         let status = if count > 0 {
@@ -595,90 +535,95 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
             "observations": count,
         }));
     }
+    (executed_status, executed_json)
+}
 
-    let consumer_req_val = request.get("consumerRequest");
-    let (consumer_request, requested, profile_val) = match consumer_req_val {
-        None | Some(Value::Null) => (
+fn export_consumer_request_controls(
+    consumer_req_val: Option<&Value>,
+    executed_status: &HashMap<&'static str, &'static str>,
+) -> (Value, Value, Value) {
+    let Some(cr) = consumer_req_val.filter(|v| !v.is_null()) else {
+        return (
             Value::Null,
             json!({ "status": "NOT_SUPPLIED" }),
             json!({ "status": "NOT_REQUESTED" }),
-        ),
-        Some(cr) => {
-            let reference = cr.get("reference").cloned().unwrap_or(Value::Null);
-            let profile_id = cr.get("profileId").cloned().unwrap_or(Value::Null);
-            let mut obligations: Vec<(String, String)> = cr
-                .get("obligations")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .map(|o| {
-                            (
-                                o.get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                o.get("control")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            obligations.sort_by(|a, b| compare_ordinal(&a.0, &b.0));
-
-            let cr_obligations: Vec<Value> = obligations
-                .iter()
-                .map(|(id, ctrl)| json!({ "id": id, "control": ctrl }))
-                .collect();
-            let req_obligations: Vec<Value> = obligations
-                .iter()
-                .map(|(id, ctrl)| {
-                    let coverage = executed_status
-                        .get(ctrl.as_str())
-                        .copied()
-                        .unwrap_or("UNSUPPORTED");
-                    json!({ "id": id, "control": ctrl, "coverage": coverage })
-                })
-                .collect();
-            let covered = req_obligations
-                .iter()
-                .filter(|o| o.get("coverage").and_then(Value::as_str) == Some("EXECUTED"))
-                .count();
-            let req_status = if req_obligations.is_empty() {
-                "NO_OBLIGATIONS"
-            } else if covered == req_obligations.len() {
-                "COVERED"
-            } else if covered == 0 {
-                "NOT_COVERED"
-            } else {
-                "PARTIAL"
-            };
-            let prof = if profile_id.is_null() {
-                json!({ "status": "NOT_REQUESTED" })
-            } else {
-                json!({
-                    "status": "UNKNOWN_PROFILE",
-                    "requestedProfileId": profile_id,
-                })
-            };
-            (
-                json!({
-                    "reference": reference,
-                    "profileId": profile_id,
-                    "obligations": cr_obligations,
-                }),
-                json!({
-                    "status": req_status,
-                    "obligations": req_obligations,
-                }),
-                prof,
-            )
-        }
+        );
     };
+    let reference = cr.get("reference").cloned().unwrap_or(Value::Null);
+    let profile_id = cr.get("profileId").cloned().unwrap_or(Value::Null);
+    let mut obligations: Vec<(String, String)> = cr
+        .get("obligations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|o| {
+                    (
+                        o.get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        o.get("control")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    obligations.sort_by(|a, b| compare_ordinal(&a.0, &b.0));
 
-    let omitted_gates: Vec<Value> = sorted_candidates
+    let cr_obligations: Vec<Value> = obligations
+        .iter()
+        .map(|(id, ctrl)| json!({ "id": id, "control": ctrl }))
+        .collect();
+    let req_obligations: Vec<Value> = obligations
+        .iter()
+        .map(|(id, ctrl)| {
+            let coverage = executed_status
+                .get(ctrl.as_str())
+                .copied()
+                .unwrap_or("UNSUPPORTED");
+            json!({ "id": id, "control": ctrl, "coverage": coverage })
+        })
+        .collect();
+    let covered = req_obligations
+        .iter()
+        .filter(|o| o.get("coverage").and_then(Value::as_str) == Some("EXECUTED"))
+        .count();
+    let req_status = if req_obligations.is_empty() {
+        "NO_OBLIGATIONS"
+    } else if covered == req_obligations.len() {
+        "COVERED"
+    } else if covered == 0 {
+        "NOT_COVERED"
+    } else {
+        "PARTIAL"
+    };
+    let prof = if profile_id.is_null() {
+        json!({ "status": "NOT_REQUESTED" })
+    } else {
+        json!({
+            "status": "UNKNOWN_PROFILE",
+            "requestedProfileId": profile_id,
+        })
+    };
+    (
+        json!({
+            "reference": reference,
+            "profileId": profile_id,
+            "obligations": cr_obligations,
+        }),
+        json!({
+            "status": req_status,
+            "obligations": req_obligations,
+        }),
+        prof,
+    )
+}
+
+fn export_omitted_gates(sorted_candidates: &[Value]) -> Vec<Value> {
+    sorted_candidates
         .iter()
         .flat_map(|cand| {
             let cid = cand
@@ -700,8 +645,41 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
                     })
                 })
         })
-        .collect();
+        .collect()
+}
 
+fn extract_string_array(obj: &Value, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn sorted_by_id(manifest: &Value, key: &str) -> Vec<Value> {
+    let mut items = manifest
+        .get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    items.sort_by(|a, b| {
+        compare_ordinal(
+            a.get("id").and_then(Value::as_str).unwrap_or_default(),
+            b.get("id").and_then(Value::as_str).unwrap_or_default(),
+        )
+    });
+    items
+}
+
+fn build_export_cost_section(
+    sorted_candidates_len: usize,
+    worlds_len: usize,
+    required_attempts: i64,
+    observations: &[Value],
+) -> Value {
     let timed: Vec<f64> = observations
         .iter()
         .filter_map(|o| o.get("durationMs").and_then(Value::as_f64))
@@ -718,51 +696,79 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
     } else {
         "PARTIAL"
     };
+    let estimated_value =
+        (sorted_candidates_len as i64 + 1) * (worlds_len as i64) * required_attempts;
+    json!({
+        "estimated": {
+            "unit": "PROCESS_EXECUTIONS",
+            "value": estimated_value,
+            "basis": "RECORDED_CAMPAIGN_SHAPE",
+            "assumptions": EVIDENCE_EXPORT_COST_ASSUMPTIONS,
+        },
+        "observed": {
+            "unit": "PROCESS_EXECUTIONS",
+            "executions": observations.len(),
+            "recordedWallTimeMs": recorded_wall_time_ms,
+            "wallTimeCoverage": wall_time_coverage,
+        },
+        "execution": { "freshness": "UNKNOWN", "cache": "NOT_RECORDED" },
+    })
+}
 
-    let policy = manifest
-        .get("policy")
-        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
-    let policy_digest = sha256_canonical(policy).map_err(EvidenceValidationError::new)?;
-    let artifact_digest = manifest
+struct ExportAssembly<'a> {
+    manifest: &'a Value,
+    ec: &'a Value,
+    policy: &'a Value,
+    policy_digest: String,
+    decision_status: &'a str,
+    selected_ids: Vec<String>,
+    decision_reason_codes: Vec<String>,
+    summary: ExportedCandidatesSummary,
+    consumer_request: Value,
+    world_digests: Vec<Value>,
+    scope_worlds: Vec<Value>,
+    git_revisions: &'static str,
+    required_attempts: i64,
+    candidates_count: usize,
+    observations_count: usize,
+    executed_json: Vec<Value>,
+    requested: Value,
+    omitted_gates: Vec<Value>,
+    profile_val: Value,
+    cost_section: Value,
+}
+
+fn assemble_evidence_export_base(a: ExportAssembly<'_>) -> Value {
+    let artifact_digest = a
+        .manifest
         .get("artifactDigest")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let decision_digest = manifest
+    let decision_digest = a
+        .manifest
         .get("decisionDigest")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let repository_digest = manifest
+    let repository_digest = a
+        .manifest
         .get("repositoryDigest")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let ec = manifest
-        .get("evidenceContext")
-        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
-    let git_revisions = if recorded_git_count == 0 {
-        "NOT_RECORDED"
-    } else if recorded_git_count == scope_worlds.len() {
-        "RECORDED"
-    } else {
-        "PARTIAL"
-    };
-    let estimated_value =
-        (sorted_candidates.len() as i64 + 1) * (worlds.len() as i64) * required_attempts;
-
-    let base = json!({
+    json!({
         "schemaVersion": "1.0.0",
-        "sourceManifest": manifest,
+        "sourceManifest": a.manifest,
         "sourceArtifactDigest": artifact_digest,
-        "consumerRequest": consumer_request,
+        "consumerRequest": a.consumer_request,
         "result": {
-            "detection": detection,
-            "modality": if detection == "NOT_ESTABLISHED" { "NONE" } else { "TEST_OBSERVED" },
-            "reasonCode": reason_code,
+            "detection": a.summary.detection,
+            "modality": if a.summary.detection == "NOT_ESTABLISHED" { "NONE" } else { "TEST_OBSERVED" },
+            "reasonCode": a.summary.reason_code,
             "decision": {
-                "status": decision_status,
-                "selectedCandidateIds": selected_ids,
-                "reasonCodes": decision_reason_codes,
+                "status": a.decision_status,
+                "selectedCandidateIds": a.selected_ids,
+                "reasonCodes": a.decision_reason_codes,
             },
-            "candidates": candidates_out,
+            "candidates": a.summary.candidates_out,
         },
         "integrity": {
             "sourceReplay": "VALID",
@@ -771,29 +777,29 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
                 "artifactDigest": artifact_digest,
                 "decisionDigest": decision_digest,
                 "repositoryDigest": repository_digest,
-                "policyDigest": policy_digest,
-                "worldDigests": world_digests,
+                "policyDigest": a.policy_digest,
+                "worldDigests": a.world_digests,
             },
         },
         "authenticity": {
             "status": "UNAUTHENTICATED",
             "attestation": "NONE",
             "declaredProducer": {
-                "name": ec.get("engine").and_then(|e| e.get("name")).cloned().unwrap_or(Value::Null),
-                "version": ec.get("engine").and_then(|e| e.get("version")).cloned().unwrap_or(Value::Null),
+                "name": a.ec.get("engine").and_then(|e| e.get("name")).cloned().unwrap_or(Value::Null),
+                "version": a.ec.get("engine").and_then(|e| e.get("version")).cloned().unwrap_or(Value::Null),
             },
         },
         "environment": {
             "isolation": {
-                "kind": manifest.get("isolation").and_then(|i| i.get("kind")).cloned().unwrap_or(Value::Null),
-                "level": manifest.get("isolation").and_then(|i| i.get("level")).cloned().unwrap_or(Value::Null),
+                "kind": a.manifest.get("isolation").and_then(|i| i.get("kind")).cloned().unwrap_or(Value::Null),
+                "level": a.manifest.get("isolation").and_then(|i| i.get("level")).cloned().unwrap_or(Value::Null),
             },
-            "environmentAllowlist": ec.get("execution").and_then(|e| e.get("environmentAllowlist")).cloned().unwrap_or_else(|| json!([])),
+            "environmentAllowlist": a.ec.get("execution").and_then(|e| e.get("environmentAllowlist")).cloned().unwrap_or_else(|| json!([])),
             "adapter": {
-                "kind": manifest.get("adapter").and_then(|a| a.get("kind")).cloned().unwrap_or(Value::Null),
-                "name": ec.get("adapter").and_then(|a| a.get("name")).cloned().unwrap_or(Value::Null),
-                "version": ec.get("adapter").and_then(|a| a.get("version")).cloned().unwrap_or(Value::Null),
-                "framework": recorded_framework(manifest),
+                "kind": a.manifest.get("adapter").and_then(|ad| ad.get("kind")).cloned().unwrap_or(Value::Null),
+                "name": a.ec.get("adapter").and_then(|ad| ad.get("name")).cloned().unwrap_or(Value::Null),
+                "version": a.ec.get("adapter").and_then(|ad| ad.get("version")).cloned().unwrap_or(Value::Null),
+                "framework": recorded_framework(a.manifest),
             },
         },
         "confidence": {
@@ -813,42 +819,142 @@ pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceVa
             ],
         },
         "scope": {
-            "requiredAttempts": required_attempts,
-            "candidates": sorted_candidates.len(),
-            "observations": observations.len(),
-            "gitRevisions": git_revisions,
-            "worlds": scope_worlds,
+            "requiredAttempts": a.required_attempts,
+            "candidates": a.candidates_count,
+            "observations": a.observations_count,
+            "gitRevisions": a.git_revisions,
+            "worlds": a.scope_worlds,
         },
         "controls": {
-            "executed": executed_json,
-            "requested": requested,
-            "omittedGates": omitted_gates,
+            "executed": a.executed_json,
+            "requested": a.requested,
+            "omittedGates": a.omitted_gates,
         },
-        "profile": profile_val,
+        "profile": a.profile_val,
         "policy": {
-            "policyVersion": policy.get("policyVersion").cloned().unwrap_or(Value::Null),
-            "digest": policy_digest,
+            "policyVersion": a.policy.get("policyVersion").cloned().unwrap_or(Value::Null),
+            "digest": a.policy_digest,
         },
-        "cost": {
-            "estimated": {
-                "unit": "PROCESS_EXECUTIONS",
-                "value": estimated_value,
-                "basis": "RECORDED_CAMPAIGN_SHAPE",
-                "assumptions": EVIDENCE_EXPORT_COST_ASSUMPTIONS,
-            },
-            "observed": {
-                "unit": "PROCESS_EXECUTIONS",
-                "executions": observations.len(),
-                "recordedWallTimeMs": recorded_wall_time_ms,
-                "wallTimeCoverage": wall_time_coverage,
-            },
-            "execution": { "freshness": "UNKNOWN", "cache": "NOT_RECORDED" },
-        },
+        "cost": a.cost_section,
         "limitations": [
             "The export restates replay-valid recorded evidence; it does not rerun tests or authenticate the producer.",
             "Detection covers only the recorded target worlds and attempts.",
             "Consumers decide admissibility; rejecting or ignoring an export does not change AssertLedger results.",
         ],
+    })
+}
+
+/// Port of `createEvidenceExport(request)` (`src/core/index.ts:1802`).
+pub fn create_evidence_export(request_value: &Value) -> Result<Value, EvidenceValidationError> {
+    let request = parse_evidence_export_request(request_value)?;
+    let manifest = request
+        .get("manifest")
+        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
+    if !replay_evidence_manifest(manifest).valid {
+        return Err(EvidenceValidationError::new(
+            "EVIDENCE_EXPORT_SOURCE_INVALID",
+        ));
+    }
+
+    let worlds = sorted_by_id(manifest, "worlds");
+    let sorted_candidates = sorted_by_id(manifest, "candidates");
+    let world_kinds: HashMap<String, String> = worlds
+        .iter()
+        .map(|w| {
+            (
+                w.get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                w.get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    let decision = manifest
+        .get("decision")
+        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
+    let decision_status = decision
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let decision_reason_codes = extract_string_array(decision, "reasonCodes");
+    let selected_ids = extract_string_array(decision, "selectedCandidateIds");
+    let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+    let controls_valid = decision_status != "ENGINE_ERROR"
+        && !decision_reason_codes
+            .iter()
+            .any(|r| r == "CONTROL_EVIDENCE_INVALID");
+    let observations = manifest
+        .get("observations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let required_attempts = manifest
+        .get("policy")
+        .and_then(|p| p.get("requiredAttempts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+
+    let summary = export_candidates_and_detection(
+        &sorted_candidates,
+        &worlds,
+        &observations,
+        required_attempts,
+        decision_status,
+        controls_valid,
+        &selected_set,
+    );
+    let (scope_worlds, world_digests, recorded_git_count) = export_scope_worlds(manifest, &worlds)?;
+    let (executed_status, executed_json) = export_controls_executed(&observations, &world_kinds);
+    let (consumer_request, requested, profile_val) =
+        export_consumer_request_controls(request.get("consumerRequest"), &executed_status);
+    let omitted_gates = export_omitted_gates(&sorted_candidates);
+
+    let policy = manifest
+        .get("policy")
+        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
+    let policy_digest = sha256_canonical(policy).map_err(EvidenceValidationError::new)?;
+    let ec = manifest
+        .get("evidenceContext")
+        .ok_or_else(|| EvidenceValidationError::new("EVIDENCE_EXPORT_SOURCE_INVALID"))?;
+    let git_revisions = if recorded_git_count == 0 {
+        "NOT_RECORDED"
+    } else if recorded_git_count == scope_worlds.len() {
+        "RECORDED"
+    } else {
+        "PARTIAL"
+    };
+    let cost_section = build_export_cost_section(
+        sorted_candidates.len(),
+        worlds.len(),
+        required_attempts,
+        &observations,
+    );
+
+    let base = assemble_evidence_export_base(ExportAssembly {
+        manifest,
+        ec,
+        policy,
+        policy_digest,
+        decision_status,
+        selected_ids,
+        decision_reason_codes,
+        summary,
+        consumer_request,
+        world_digests,
+        scope_worlds,
+        git_revisions,
+        required_attempts,
+        candidates_count: sorted_candidates.len(),
+        observations_count: observations.len(),
+        executed_json,
+        requested,
+        omitted_gates,
+        profile_val,
+        cost_section,
     });
 
     let export_digest = sha256_canonical(&base).map_err(EvidenceValidationError::new)?;

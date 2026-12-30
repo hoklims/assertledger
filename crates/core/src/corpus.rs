@@ -43,6 +43,109 @@ fn corpus_allocation_score(seed_digest: &str, case_id: &str) -> String {
     ))
 }
 
+#[derive(Clone)]
+struct ScoredCase {
+    case_id: String,
+    source_id: String,
+    source_identity_digest: String,
+    score_digest: String,
+}
+
+fn score_allocation_stratum(
+    stratum: &Value,
+    seed_digest: &str,
+) -> (Value, Vec<ScoredCase>, Vec<String>, i64) {
+    let source_id = stratum
+        .get("sourceId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let source_identity_digest = stratum
+        .get("sourceIdentityDigest")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let calibration_count = stratum
+        .get("calibrationCount")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
+    let case_ids: Vec<String> = stratum
+        .get("caseIds")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut scored: Vec<ScoredCase> = case_ids
+        .iter()
+        .map(|case_id| ScoredCase {
+            case_id: case_id.clone(),
+            source_id: source_id.clone(),
+            source_identity_digest: source_identity_digest.clone(),
+            score_digest: corpus_allocation_score(seed_digest, case_id),
+        })
+        .collect();
+    scored.sort_by(|l, r| {
+        compare_ordinal(&l.score_digest, &r.score_digest)
+            .then_with(|| compare_ordinal(&l.case_id, &r.case_id))
+    });
+
+    let mut source_case_ids = case_ids;
+    source_case_ids.sort_by(|a, b| compare_ordinal(a, b));
+    let split_at = (calibration_count.max(0) as usize).min(scored.len());
+    let cal_ids: Vec<String> = scored
+        .get(..split_at)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.case_id.clone())
+        .collect();
+    let hold_ids: Vec<String> = scored
+        .get(split_at..)
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.case_id.clone())
+        .collect();
+    let stratum_json = json!({
+        "sourceId": source_id,
+        "sourceIdentityDigest": source_identity_digest,
+        "calibrationCount": calibration_count,
+        "sourceCaseIds": source_case_ids,
+        "calibrationCaseIds": cal_ids,
+        "holdoutCaseIds": hold_ids,
+    });
+    (stratum_json, scored, cal_ids, calibration_count)
+}
+
+fn build_allocation_assignments(
+    all_scored: &[ScoredCase],
+    calibration_set: &HashSet<String>,
+) -> (Vec<String>, Vec<String>, Vec<Value>) {
+    let mut calibration_case_ids = Vec::new();
+    let mut holdout_case_ids = Vec::new();
+    let mut assignments = Vec::with_capacity(all_scored.len());
+    for item in all_scored {
+        let partition = if calibration_set.contains(&item.case_id) {
+            calibration_case_ids.push(item.case_id.clone());
+            "CALIBRATION"
+        } else {
+            holdout_case_ids.push(item.case_id.clone());
+            "HOLDOUT"
+        };
+        assignments.push(json!({
+            "caseId": item.case_id,
+            "sourceId": item.source_id,
+            "sourceIdentityDigest": item.source_identity_digest,
+            "scoreDigest": item.score_digest,
+            "partition": partition,
+        }));
+    }
+    (calibration_case_ids, holdout_case_ids, assignments)
+}
+
 /// Port of `createAgenticCorpusAllocation(request)` (`src/core/index.ts:2807`).
 pub fn create_agentic_corpus_allocation(
     request_value: &Value,
@@ -84,83 +187,18 @@ pub fn create_agentic_corpus_allocation(
         })
     });
 
-    #[derive(Clone)]
-    struct ScoredCase {
-        case_id: String,
-        source_id: String,
-        source_identity_digest: String,
-        score_digest: String,
-    }
-
     let mut strata_out = Vec::with_capacity(requested_strata.len());
     let mut all_scored: Vec<ScoredCase> = Vec::new();
     let mut calibration_set: HashSet<String> = HashSet::new();
     let mut total_calibration_count: i64 = 0;
 
     for stratum in &requested_strata {
-        let source_id = stratum
-            .get("sourceId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let source_identity_digest = stratum
-            .get("sourceIdentityDigest")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let calibration_count = stratum
-            .get("calibrationCount")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let (stratum_json, scored, cal_ids, calibration_count) =
+            score_allocation_stratum(stratum, seed_digest);
         total_calibration_count += calibration_count;
-
-        let case_ids: Vec<String> = stratum
-            .get("caseIds")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut scored: Vec<ScoredCase> = case_ids
-            .iter()
-            .map(|case_id| ScoredCase {
-                case_id: case_id.clone(),
-                source_id: source_id.clone(),
-                source_identity_digest: source_identity_digest.clone(),
-                score_digest: corpus_allocation_score(seed_digest, case_id),
-            })
-            .collect();
-        scored.sort_by(|l, r| {
-            compare_ordinal(&l.score_digest, &r.score_digest)
-                .then_with(|| compare_ordinal(&l.case_id, &r.case_id))
-        });
-
-        let mut source_case_ids = case_ids;
-        source_case_ids.sort_by(|a, b| compare_ordinal(a, b));
-        let split_at = (calibration_count.max(0) as usize).min(scored.len());
-        let cal_ids: Vec<String> = scored[..split_at]
-            .iter()
-            .map(|s| s.case_id.clone())
-            .collect();
-        let hold_ids: Vec<String> = scored[split_at..]
-            .iter()
-            .map(|s| s.case_id.clone())
-            .collect();
-        for cid in &cal_ids {
-            calibration_set.insert(cid.clone());
-        }
+        calibration_set.extend(cal_ids);
         all_scored.extend(scored);
-        strata_out.push(json!({
-            "sourceId": source_id,
-            "sourceIdentityDigest": source_identity_digest,
-            "calibrationCount": calibration_count,
-            "sourceCaseIds": source_case_ids,
-            "calibrationCaseIds": cal_ids,
-            "holdoutCaseIds": hold_ids,
-        }));
+        strata_out.push(stratum_json);
     }
 
     all_scored.sort_by(|l, r| {
@@ -171,25 +209,8 @@ pub fn create_agentic_corpus_allocation(
     let mut source_case_ids: Vec<String> = all_scored.iter().map(|s| s.case_id.clone()).collect();
     source_case_ids.sort_by(|a, b| compare_ordinal(a, b));
 
-    let mut calibration_case_ids = Vec::new();
-    let mut holdout_case_ids = Vec::new();
-    let mut assignments = Vec::with_capacity(all_scored.len());
-    for item in &all_scored {
-        let partition = if calibration_set.contains(&item.case_id) {
-            calibration_case_ids.push(item.case_id.clone());
-            "CALIBRATION"
-        } else {
-            holdout_case_ids.push(item.case_id.clone());
-            "HOLDOUT"
-        };
-        assignments.push(json!({
-            "caseId": item.case_id,
-            "sourceId": item.source_id,
-            "sourceIdentityDigest": item.source_identity_digest,
-            "scoreDigest": item.score_digest,
-            "partition": partition,
-        }));
-    }
+    let (calibration_case_ids, holdout_case_ids, assignments) =
+        build_allocation_assignments(&all_scored, &calibration_set);
 
     let projection = json!({
         "schemaVersion": "1.0.0",
@@ -470,6 +491,131 @@ pub struct AgenticCorpusAllocationCommitmentReplayInput<'a> {
     pub expected_allocation_commitment_digest: Option<&'a str>,
 }
 
+fn is_commitment_case_set_canonical(case_set: &[Value], strata: &[Value]) -> bool {
+    let mut sorted_case_set = case_set.to_vec();
+    sorted_case_set.sort_by(|l, r| {
+        compare_ordinal(
+            l.get("caseId").and_then(Value::as_str).unwrap_or_default(),
+            r.get("caseId").and_then(Value::as_str).unwrap_or_default(),
+        )
+    });
+    let mut sorted_strata = strata.to_vec();
+    sorted_strata.sort_by(|l, r| {
+        compare_ordinal(
+            l.get("sourceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            r.get("sourceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+        .then_with(|| {
+            compare_ordinal(
+                l.get("sourceIdentityDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                r.get("sourceIdentityDigest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        })
+    });
+    canonicalize(&Value::Array(case_set.to_vec())).ok()
+        == canonicalize(&Value::Array(sorted_case_set)).ok()
+        && canonicalize(&Value::Array(strata.to_vec())).ok()
+            == canonicalize(&Value::Array(sorted_strata)).ok()
+}
+
+fn is_commitment_reveal_valid(commitment: &Value, reveal: &Value) -> bool {
+    let reveal_shares = reveal
+        .get("shares")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let reveal_by_key: HashMap<&str, &Value> = reveal_shares
+        .iter()
+        .filter_map(|s| Some((s.get("keyId")?.as_str()?, s)))
+        .collect();
+    let signers = commitment
+        .get("signers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    reveal.get("commitmentDigest") == commitment.get("commitmentDigest")
+        && reveal.get("revealDigest").and_then(Value::as_str)
+            == agentic_corpus_allocation_reveal_digest(reveal)
+                .ok()
+                .as_deref()
+        && signers.iter().all(|signer| {
+            let Some(key_id) = signer.get("keyId").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(expected_share_digest) =
+                signer.get("shareCommitmentDigest").and_then(Value::as_str)
+            else {
+                return false;
+            };
+            let Some(secret) = reveal_by_key
+                .get(key_id)
+                .and_then(|s| s.get("secret"))
+                .and_then(Value::as_str)
+            else {
+                return false;
+            };
+            agentic_corpus_allocation_share_commitment_digest(key_id, secret)
+                .is_ok_and(|d| d == expected_share_digest)
+        })
+}
+
+fn derive_expected_committed_allocation(
+    commitment: &Value,
+    reveal: &Value,
+    allocation: &Value,
+    case_set: &[Value],
+    strata: &[Value],
+) -> (bool, Option<Value>) {
+    let mut final_seed_digest_valid = false;
+    let expected_allocation = agentic_corpus_allocation_final_seed_digest(reveal)
+        .ok()
+        .and_then(|final_seed| {
+            final_seed_digest_valid =
+                allocation.get("seedDigest").and_then(Value::as_str) == Some(final_seed.as_str());
+            let strata_req: Vec<Value> = strata
+                .iter()
+                .map(|st| {
+                    let sid = st
+                        .get("sourceId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let sdig = st
+                        .get("sourceIdentityDigest")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let cids: Vec<Value> = case_set
+                        .iter()
+                        .filter(|item| {
+                            item.get("sourceId").and_then(Value::as_str) == Some(sid)
+                                && item.get("sourceIdentityDigest").and_then(Value::as_str)
+                                    == Some(sdig)
+                        })
+                        .filter_map(|item| item.get("caseId").cloned())
+                        .collect();
+                    let mut m = st.as_object().cloned().unwrap_or_default();
+                    m.insert("caseIds".into(), Value::Array(cids));
+                    Value::Object(m)
+                })
+                .collect();
+            create_agentic_corpus_allocation(&json!({
+                "schemaVersion": "1.0.0",
+                "allocationId": commitment.get("allocationId").cloned().unwrap_or(Value::Null),
+                "seedDigest": final_seed,
+                "strata": strata_req,
+            }))
+            .ok()
+        });
+    (final_seed_digest_valid, expected_allocation)
+}
+
 /// Port of `replayAgenticCorpusAllocationCommitment(input, dependencies)` (`src/core/index.ts:3098`).
 pub fn replay_agentic_corpus_allocation_commitment<F>(
     input: &AgenticCorpusAllocationCommitmentReplayInput<'_>,
@@ -531,43 +677,12 @@ where
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut sorted_case_set = case_set.clone();
-    sorted_case_set.sort_by(|l, r| {
-        compare_ordinal(
-            l.get("caseId").and_then(Value::as_str).unwrap_or_default(),
-            r.get("caseId").and_then(Value::as_str).unwrap_or_default(),
-        )
-    });
     let strata = commitment
         .get("strata")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let mut sorted_strata = strata.clone();
-    sorted_strata.sort_by(|l, r| {
-        compare_ordinal(
-            l.get("sourceId")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            r.get("sourceId")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )
-        .then_with(|| {
-            compare_ordinal(
-                l.get("sourceIdentityDigest")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                r.get("sourceIdentityDigest")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )
-        })
-    });
-    let case_set_valid = canonicalize(&Value::Array(case_set.clone())).ok()
-        == canonicalize(&Value::Array(sorted_case_set)).ok()
-        && canonicalize(&Value::Array(strata.clone())).ok()
-            == canonicalize(&Value::Array(sorted_strata)).ok();
+    let case_set_valid = is_commitment_case_set_canonical(&case_set, &strata);
 
     let sig_res = match verify_signatures {
         Some(f) => f(&commitment, &trust_policy, exp_policy),
@@ -576,85 +691,9 @@ where
             principals_distinct: false,
         },
     };
-
-    let reveal_shares = reveal
-        .get("shares")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let reveal_by_key: HashMap<&str, &Value> = reveal_shares
-        .iter()
-        .filter_map(|s| Some((s.get("keyId")?.as_str()?, s)))
-        .collect();
-    let signers = commitment
-        .get("signers")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let reveal_valid = reveal.get("commitmentDigest") == commitment.get("commitmentDigest")
-        && reveal.get("revealDigest").and_then(Value::as_str)
-            == agentic_corpus_allocation_reveal_digest(&reveal)
-                .ok()
-                .as_deref()
-        && signers.iter().all(|signer| {
-            let Some(key_id) = signer.get("keyId").and_then(Value::as_str) else {
-                return false;
-            };
-            let Some(expected_share_digest) =
-                signer.get("shareCommitmentDigest").and_then(Value::as_str)
-            else {
-                return false;
-            };
-            let Some(secret) = reveal_by_key
-                .get(key_id)
-                .and_then(|s| s.get("secret"))
-                .and_then(Value::as_str)
-            else {
-                return false;
-            };
-            agentic_corpus_allocation_share_commitment_digest(key_id, secret)
-                .is_ok_and(|d| d == expected_share_digest)
-        });
-
-    let mut final_seed_digest_valid = false;
-    let expected_allocation = agentic_corpus_allocation_final_seed_digest(&reveal)
-        .ok()
-        .and_then(|final_seed| {
-            final_seed_digest_valid =
-                allocation.get("seedDigest").and_then(Value::as_str) == Some(final_seed.as_str());
-            let strata_req: Vec<Value> = strata
-                .iter()
-                .map(|st| {
-                    let sid = st
-                        .get("sourceId")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let sdig = st
-                        .get("sourceIdentityDigest")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    let cids: Vec<Value> = case_set
-                        .iter()
-                        .filter(|item| {
-                            item.get("sourceId").and_then(Value::as_str) == Some(sid)
-                                && item.get("sourceIdentityDigest").and_then(Value::as_str)
-                                    == Some(sdig)
-                        })
-                        .filter_map(|item| item.get("caseId").cloned())
-                        .collect();
-                    let mut m = st.as_object().cloned().unwrap_or_default();
-                    m.insert("caseIds".into(), Value::Array(cids));
-                    Value::Object(m)
-                })
-                .collect();
-            create_agentic_corpus_allocation(&json!({
-                "schemaVersion": "1.0.0",
-                "allocationId": commitment.get("allocationId").cloned().unwrap_or(Value::Null),
-                "seedDigest": final_seed,
-                "strata": strata_req,
-            }))
-            .ok()
-        });
+    let reveal_valid = is_commitment_reveal_valid(&commitment, &reveal);
+    let (final_seed_digest_valid, expected_allocation) =
+        derive_expected_committed_allocation(&commitment, &reveal, &allocation, &case_set, &strata);
 
     let allocation_replay_valid = replay_agentic_corpus_allocation(&allocation)
         .get("valid")
@@ -773,6 +812,201 @@ fn exact_string_set(left: &[String], right: &[String]) -> bool {
     l == r
 }
 
+fn are_experiment_subjects_valid(
+    subjects: &[Value],
+    context: &AgenticCorpusExperimentPlanReplayContext<'_>,
+) -> bool {
+    let holdout_ids: Vec<String> = context
+        .allocation
+        .and_then(|a| a.get("holdoutCaseIds"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let commitment_case_set = context
+        .commitment
+        .and_then(|c| c.get("caseSet"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let commitment_by_case: HashMap<&str, &Value> = commitment_case_set
+        .iter()
+        .filter_map(|item| Some((item.get("caseId")?.as_str()?, item)))
+        .collect();
+    let subject_ids: Vec<String> = subjects
+        .iter()
+        .filter_map(|s| s.get("caseId").and_then(Value::as_str).map(String::from))
+        .collect();
+    exact_string_set(&subject_ids, &holdout_ids)
+        && subjects.iter().all(|subject| {
+            let Some(cid) = subject.get("caseId").and_then(Value::as_str) else {
+                return false;
+            };
+            let Some(committed) = commitment_by_case.get(cid) else {
+                return false;
+            };
+            subject.get("caseDigest") == committed.get("caseDigest")
+                && subject.get("provenanceDigest") == committed.get("provenanceDigest")
+                && subject.get("sourceId") == committed.get("sourceId")
+                && subject.get("sourceIdentityDigest") == committed.get("sourceIdentityDigest")
+        })
+}
+
+fn are_experiment_arms_valid(baseline_arm: Option<&Value>, profile_arm: Option<&Value>) -> bool {
+    let (Some(base), Some(prof)) = (baseline_arm, profile_arm) else {
+        return false;
+    };
+    let sort_universe = |arm: &Value| -> Option<String> {
+        let mut u = arm.get("candidateUniverse")?.as_array()?.clone();
+        u.sort_by(|l, r| {
+            compare_ordinal(
+                l.get("candidateId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                r.get("candidateId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        });
+        canonicalize(&Value::Array(u)).ok()
+    };
+    let arm_ok = |arm: &Value| -> bool {
+        let Some(u) = arm.get("candidateUniverse").and_then(Value::as_array) else {
+            return false;
+        };
+        let Some(sel) = arm.get("selectedCandidates").and_then(Value::as_array) else {
+            return false;
+        };
+        let u_ids: HashSet<&str> = u
+            .iter()
+            .filter_map(|c| c.get("candidateId").and_then(Value::as_str))
+            .collect();
+        let s_ids: HashSet<&str> = sel
+            .iter()
+            .filter_map(|c| c.get("candidateId").and_then(Value::as_str))
+            .collect();
+        u_ids.len() == u.len()
+            && s_ids.len() == sel.len()
+            && arm.get("selectedSuiteDigest").and_then(Value::as_str)
+                == agentic_corpus_experiment_selected_suite_digest(&Value::Array(sel.clone()))
+                    .ok()
+                    .as_deref()
+    };
+    sort_universe(base) == sort_universe(prof) && arm_ok(base) && arm_ok(prof)
+}
+
+fn is_experiment_schedule_valid(
+    plan: &Value,
+    subjects: &[Value],
+    schedule: &[Value],
+    command_by_id: &HashMap<&str, &Value>,
+) -> bool {
+    let schedule_keys: Vec<String> = schedule
+        .iter()
+        .map(|item| {
+            format!(
+                "{}\0{}\0{}\0{}",
+                item.get("caseId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                item.get("arm").and_then(Value::as_str).unwrap_or_default(),
+                item.get("attemptOrdinal")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                item.get("subjectState")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let min_attempts = plan
+        .get("protocol")
+        .and_then(|p| p.get("minimumStableAttempts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut expected_keys = Vec::new();
+    for subject in subjects {
+        let cid = subject
+            .get("caseId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        for arm in ["BASELINE", "PROFILE"] {
+            for attempt_ordinal in 1..=min_attempts {
+                for state in ["BUGGY", "FIXED", "REQUIRED_SUITE"] {
+                    expected_keys.push(format!("{cid}\0{arm}\0{attempt_ordinal}\0{state}"));
+                }
+            }
+        }
+    }
+    let unique_schedule_keys: HashSet<&str> = schedule_keys.iter().map(String::as_str).collect();
+    unique_schedule_keys.len() == schedule_keys.len()
+        && exact_string_set(&schedule_keys, &expected_keys)
+        && schedule.iter().all(|entry| {
+            let cmd = entry
+                .get("commandId")
+                .and_then(Value::as_str)
+                .and_then(|id| command_by_id.get(id).copied());
+            cmd.and_then(|c| c.get("subjectState")) == entry.get("subjectState")
+                && cmd.and_then(|c| c.get("arm")) == entry.get("arm")
+        })
+}
+
+fn is_experiment_budget_valid(
+    plan: &Value,
+    schedule: &[Value],
+    command_by_id: &HashMap<&str, &Value>,
+) -> bool {
+    let baseline_count = schedule
+        .iter()
+        .filter(|i| i.get("arm").and_then(Value::as_str) == Some("BASELINE"))
+        .count() as i64;
+    let profile_count = schedule
+        .iter()
+        .filter(|i| i.get("arm").and_then(Value::as_str) == Some("PROFILE"))
+        .count() as i64;
+    let planned_timeout = |arm_name: &str| -> i128 {
+        schedule
+            .iter()
+            .filter(|i| i.get("arm").and_then(Value::as_str) == Some(arm_name))
+            .map(|i| {
+                i.get("commandId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| command_by_id.get(id))
+                    .and_then(|c| c.get("timeoutMs"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as i128
+            })
+            .sum()
+    };
+    let baseline_timeout = planned_timeout("BASELINE");
+    let profile_timeout = planned_timeout("PROFILE");
+    plan.get("budget").is_some_and(|b| {
+        b.get("unit").and_then(Value::as_str) == Some("PLANNED_PROCESS_EXECUTION")
+            && b.get("baselinePlannedProcessExecutions")
+                .and_then(Value::as_i64)
+                == Some(baseline_count)
+            && b.get("profilePlannedProcessExecutions")
+                .and_then(Value::as_i64)
+                == Some(profile_count)
+            && b.get("equalPlannedProcessExecutions")
+                .and_then(Value::as_bool)
+                == Some(baseline_count == profile_count)
+            && baseline_count == profile_count
+            && baseline_timeout <= MAX_SAFE_INTEGER_I128
+            && profile_timeout <= MAX_SAFE_INTEGER_I128
+            && b.get("baselinePlannedTimeoutMs").and_then(Value::as_i64)
+                == Some(baseline_timeout as i64)
+            && b.get("profilePlannedTimeoutMs").and_then(Value::as_i64)
+                == Some(profile_timeout as i64)
+            && b.get("equalPlannedTimeoutBudget").and_then(Value::as_bool)
+                == Some(baseline_timeout == profile_timeout)
+            && baseline_timeout == profile_timeout
+    })
+}
+
 /// Port of `replayAgenticCorpusExperimentPlan(value, expectedExperimentPlanDigest, context)`
 /// (`src/core/index.ts:3266`).
 pub fn replay_agentic_corpus_experiment_plan(
@@ -811,96 +1045,17 @@ pub fn replay_agentic_corpus_experiment_plan(
         && plan.get("allocationDigest")
             == context.allocation.and_then(|a| a.get("allocationDigest"));
 
-    let holdout_ids: Vec<String> = context
-        .allocation
-        .and_then(|a| a.get("holdoutCaseIds"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let commitment_case_set = context
-        .commitment
-        .and_then(|c| c.get("caseSet"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let commitment_by_case: HashMap<&str, &Value> = commitment_case_set
-        .iter()
-        .filter_map(|item| Some((item.get("caseId")?.as_str()?, item)))
-        .collect();
     let subjects = plan
         .get("subjects")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let subject_ids: Vec<String> = subjects
-        .iter()
-        .filter_map(|s| s.get("caseId").and_then(Value::as_str).map(String::from))
-        .collect();
-    let subject_set_valid = exact_string_set(&subject_ids, &holdout_ids)
-        && subjects.iter().all(|subject| {
-            let Some(cid) = subject.get("caseId").and_then(Value::as_str) else {
-                return false;
-            };
-            let Some(committed) = commitment_by_case.get(cid) else {
-                return false;
-            };
-            subject.get("caseDigest") == committed.get("caseDigest")
-                && subject.get("provenanceDigest") == committed.get("provenanceDigest")
-                && subject.get("sourceId") == committed.get("sourceId")
-                && subject.get("sourceIdentityDigest") == committed.get("sourceIdentityDigest")
-        });
+    let subject_set_valid = are_experiment_subjects_valid(&subjects, context);
 
     let arms = plan.get("arms");
     let baseline_arm = arms.and_then(|a| a.get("baseline"));
     let profile_arm = arms.and_then(|a| a.get("profile"));
-    let arms_valid = match (baseline_arm, profile_arm) {
-        (Some(base), Some(prof)) => {
-            let sort_universe = |arm: &Value| -> Option<String> {
-                let mut u = arm.get("candidateUniverse")?.as_array()?.clone();
-                u.sort_by(|l, r| {
-                    compare_ordinal(
-                        l.get("candidateId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                        r.get("candidateId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default(),
-                    )
-                });
-                canonicalize(&Value::Array(u)).ok()
-            };
-            let arm_ok = |arm: &Value| -> bool {
-                let Some(u) = arm.get("candidateUniverse").and_then(Value::as_array) else {
-                    return false;
-                };
-                let Some(sel) = arm.get("selectedCandidates").and_then(Value::as_array) else {
-                    return false;
-                };
-                let u_ids: HashSet<&str> = u
-                    .iter()
-                    .filter_map(|c| c.get("candidateId").and_then(Value::as_str))
-                    .collect();
-                let s_ids: HashSet<&str> = sel
-                    .iter()
-                    .filter_map(|c| c.get("candidateId").and_then(Value::as_str))
-                    .collect();
-                u_ids.len() == u.len()
-                    && s_ids.len() == sel.len()
-                    && arm.get("selectedSuiteDigest").and_then(Value::as_str)
-                        == agentic_corpus_experiment_selected_suite_digest(&Value::Array(
-                            sel.clone(),
-                        ))
-                        .ok()
-                        .as_deref()
-            };
-            sort_universe(base) == sort_universe(prof) && arm_ok(base) && arm_ok(prof)
-        }
-        _ => false,
-    };
+    let arms_valid = are_experiment_arms_valid(baseline_arm, profile_arm);
 
     let adapters = plan
         .get("adapters")
@@ -941,102 +1096,8 @@ pub fn replay_agentic_corpus_experiment_plan(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let schedule_keys: Vec<String> = schedule
-        .iter()
-        .map(|item| {
-            format!(
-                "{}\0{}\0{}\0{}",
-                item.get("caseId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-                item.get("arm").and_then(Value::as_str).unwrap_or_default(),
-                item.get("attemptOrdinal")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
-                item.get("subjectState")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )
-        })
-        .collect();
-    let min_attempts = plan
-        .get("protocol")
-        .and_then(|p| p.get("minimumStableAttempts"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let mut expected_keys = Vec::new();
-    for subject in &subjects {
-        let cid = subject
-            .get("caseId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        for arm in ["BASELINE", "PROFILE"] {
-            for attempt_ordinal in 1..=min_attempts {
-                for state in ["BUGGY", "FIXED", "REQUIRED_SUITE"] {
-                    expected_keys.push(format!("{cid}\0{arm}\0{attempt_ordinal}\0{state}"));
-                }
-            }
-        }
-    }
-    let unique_schedule_keys: HashSet<&str> = schedule_keys.iter().map(String::as_str).collect();
-    let schedule_valid = unique_schedule_keys.len() == schedule_keys.len()
-        && exact_string_set(&schedule_keys, &expected_keys)
-        && schedule.iter().all(|entry| {
-            let cmd = entry
-                .get("commandId")
-                .and_then(Value::as_str)
-                .and_then(|id| command_by_id.get(id).copied());
-            cmd.and_then(|c| c.get("subjectState")) == entry.get("subjectState")
-                && cmd.and_then(|c| c.get("arm")) == entry.get("arm")
-        });
-
-    let baseline_count = schedule
-        .iter()
-        .filter(|i| i.get("arm").and_then(Value::as_str) == Some("BASELINE"))
-        .count() as i64;
-    let profile_count = schedule
-        .iter()
-        .filter(|i| i.get("arm").and_then(Value::as_str) == Some("PROFILE"))
-        .count() as i64;
-    let planned_timeout = |arm_name: &str| -> i128 {
-        schedule
-            .iter()
-            .filter(|i| i.get("arm").and_then(Value::as_str) == Some(arm_name))
-            .map(|i| {
-                i.get("commandId")
-                    .and_then(Value::as_str)
-                    .and_then(|id| command_by_id.get(id))
-                    .and_then(|c| c.get("timeoutMs"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0) as i128
-            })
-            .sum()
-    };
-    let baseline_timeout = planned_timeout("BASELINE");
-    let profile_timeout = planned_timeout("PROFILE");
-    let budget = plan.get("budget");
-    let budget_valid = budget.is_some_and(|b| {
-        b.get("unit").and_then(Value::as_str) == Some("PLANNED_PROCESS_EXECUTION")
-            && b.get("baselinePlannedProcessExecutions")
-                .and_then(Value::as_i64)
-                == Some(baseline_count)
-            && b.get("profilePlannedProcessExecutions")
-                .and_then(Value::as_i64)
-                == Some(profile_count)
-            && b.get("equalPlannedProcessExecutions")
-                .and_then(Value::as_bool)
-                == Some(baseline_count == profile_count)
-            && baseline_count == profile_count
-            && baseline_timeout <= MAX_SAFE_INTEGER_I128
-            && profile_timeout <= MAX_SAFE_INTEGER_I128
-            && b.get("baselinePlannedTimeoutMs").and_then(Value::as_i64)
-                == Some(baseline_timeout as i64)
-            && b.get("profilePlannedTimeoutMs").and_then(Value::as_i64)
-                == Some(profile_timeout as i64)
-            && b.get("equalPlannedTimeoutBudget").and_then(Value::as_bool)
-                == Some(baseline_timeout == profile_timeout)
-            && baseline_timeout == profile_timeout
-    });
+    let schedule_valid = is_experiment_schedule_valid(&plan, &subjects, &schedule, &command_by_id);
+    let budget_valid = is_experiment_budget_valid(&plan, &schedule, &command_by_id);
 
     let valid = external_plan_anchor_valid
         && plan_digest_valid
@@ -1160,10 +1221,9 @@ pub fn resolve_agentic_corpus_experiment_evidence_js(
     };
     let mut map: HashMap<String, Vec<u8>> = HashMap::new();
     for entry in entries {
-        if let Some(pair) = entry.as_array()
-            && pair.len() == 2
-            && let Some(k) = pair[0].as_str()
-            && let Some(bytes) = value_to_bytes(&pair[1])
+        if let Some([first, second]) = entry.as_array().map(Vec::as_slice)
+            && let Some(k) = first.as_str()
+            && let Some(bytes) = value_to_bytes(second)
         {
             map.insert(k.to_string(), bytes);
         }
@@ -1241,67 +1301,13 @@ fn classify_experiment_arm(attempts: &[Value], minimum: i64) -> ExperimentArmRes
     }
 }
 
-fn derive_experiment_result(payload: &Value, plan: &Value) -> Value {
-    let min_attempts = plan
-        .get("protocol")
-        .and_then(|p| p.get("minimumStableAttempts"))
-        .and_then(Value::as_i64)
-        .unwrap_or(1);
-    let max_deficit = plan
-        .get("protocol")
-        .and_then(|p| p.get("maximumDetectionDeficitCases"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-
-    let cases = payload
-        .get("cases")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut baseline_detected: Vec<String> = Vec::new();
-    let mut profile_detected: Vec<String> = Vec::new();
-    let mut insufficient: Vec<String> = Vec::new();
-    let mut evaluated: Vec<String> = Vec::new();
-
-    for item in &cases {
-        let case_id = item
-            .get("caseId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        evaluated.push(case_id.clone());
-        let base_att = item
-            .get("baselineAttempts")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let prof_att = item
-            .get("profileAttempts")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let base_res = classify_experiment_arm(base_att, min_attempts);
-        let prof_res = classify_experiment_arm(prof_att, min_attempts);
-        if base_res == ExperimentArmResult::Detected {
-            baseline_detected.push(case_id.clone());
-        }
-        if prof_res == ExperimentArmResult::Detected {
-            profile_detected.push(case_id.clone());
-        }
-        if base_res == ExperimentArmResult::Insufficient
-            || prof_res == ExperimentArmResult::Insufficient
-        {
-            insufficient.push(case_id);
-        }
-    }
-    baseline_detected.sort_by(|a, b| compare_ordinal(a, b));
-    profile_detected.sort_by(|a, b| compare_ordinal(a, b));
-    insufficient.sort_by(|a, b| compare_ordinal(a, b));
-    evaluated.sort_by(|a, b| compare_ordinal(a, b));
-
-    let aggregate_non_inferior = insufficient.is_empty()
-        && (profile_detected.len() as i64) + max_deficit >= baseline_detected.len() as i64;
-
+fn derive_experiment_source_results(
+    plan: &Value,
+    baseline_detected: &[String],
+    profile_detected: &[String],
+    insufficient: &[String],
+    max_deficit: i64,
+) -> (bool, Vec<Value>) {
     struct SourceStratum {
         source_id: String,
         source_identity_digest: String,
@@ -1376,6 +1382,76 @@ fn derive_experiment_result(payload: &Value, plan: &Value) -> Value {
             })
         })
         .collect();
+    (all_sources_non_inferior, source_results)
+}
+
+fn derive_experiment_result(payload: &Value, plan: &Value) -> Value {
+    let min_attempts = plan
+        .get("protocol")
+        .and_then(|p| p.get("minimumStableAttempts"))
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let max_deficit = plan
+        .get("protocol")
+        .and_then(|p| p.get("maximumDetectionDeficitCases"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+
+    let cases = payload
+        .get("cases")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut baseline_detected: Vec<String> = Vec::new();
+    let mut profile_detected: Vec<String> = Vec::new();
+    let mut insufficient: Vec<String> = Vec::new();
+    let mut evaluated: Vec<String> = Vec::new();
+
+    for item in &cases {
+        let case_id = item
+            .get("caseId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        evaluated.push(case_id.clone());
+        let base_att = item
+            .get("baselineAttempts")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let prof_att = item
+            .get("profileAttempts")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let base_res = classify_experiment_arm(base_att, min_attempts);
+        let prof_res = classify_experiment_arm(prof_att, min_attempts);
+        if base_res == ExperimentArmResult::Detected {
+            baseline_detected.push(case_id.clone());
+        }
+        if prof_res == ExperimentArmResult::Detected {
+            profile_detected.push(case_id.clone());
+        }
+        if base_res == ExperimentArmResult::Insufficient
+            || prof_res == ExperimentArmResult::Insufficient
+        {
+            insufficient.push(case_id);
+        }
+    }
+    baseline_detected.sort_by(|a, b| compare_ordinal(a, b));
+    profile_detected.sort_by(|a, b| compare_ordinal(a, b));
+    insufficient.sort_by(|a, b| compare_ordinal(a, b));
+    evaluated.sort_by(|a, b| compare_ordinal(a, b));
+
+    let aggregate_non_inferior = insufficient.is_empty()
+        && (profile_detected.len() as i64) + max_deficit >= baseline_detected.len() as i64;
+    let (all_sources_non_inferior, source_results) = derive_experiment_source_results(
+        plan,
+        &baseline_detected,
+        &profile_detected,
+        &insufficient,
+        max_deficit,
+    );
 
     let non_inferior = aggregate_non_inferior && all_sources_non_inferior;
     let status = if !insufficient.is_empty() {
@@ -1560,102 +1636,12 @@ where
     pub verify_commitment_signatures: FSig,
 }
 
-/// Port of `replayAgenticCorpusExperimentArtifact(value, dependencies)` (`src/core/index.ts:3664`).
-pub fn replay_agentic_corpus_experiment_artifact<FProv, FSig>(
-    value: &Value,
-    dependencies: Option<AgenticCorpusExperimentReplayDependencies<'_, FProv, FSig>>,
-) -> Value
-where
-    FProv: Fn(&Value, &Value, &Value, &str) -> bool,
-    FSig: FnOnce(&Value, &Value, &str) -> AgenticCorpusAllocationCommitmentSignatureResult,
-{
-    let invalid = json!({
-        "valid": false,
-        "schemaValid": false,
-        "artifactDigestValid": false,
-        "externalTrustAnchorValid": false,
-        "externalCommitmentAnchorValid": false,
-        "commitmentRevealValid": false,
-        "allocationReplayValid": false,
-        "allocationBindingValid": false,
-        "externalPlanAnchorValid": false,
-        "planDigestValid": false,
-        "planSemanticsValid": false,
-        "subjectDigestsValid": false,
-        "provenanceReplayValid": false,
-        "scheduleValid": false,
-        "budgetValid": false,
-        "evidenceSetDigestValid": false,
-        "receiptBindingsValid": false,
-        "candidateEvidenceValid": false,
-        "outputBytesResolved": false,
-        "structuredResultsValid": false,
-        "payloadSupported": false,
-        "payloadDigestValid": false,
-        "observationSemanticsValid": false,
-        "resultSemanticsValid": false,
-    });
-    let Some(deps) = dependencies else {
-        return invalid;
-    };
-    let (Ok(replay_request), Ok(trust_policy), Ok(commitment), Ok(allocation), Ok(plan)) = (
-        parse_agentic_corpus_experiment_replay_request(value),
-        parse_agentic_corpus_trust_policy(deps.trust_policy),
-        parse_agentic_corpus_allocation_commitment(deps.allocation_commitment),
-        parse_agentic_corpus_allocation(deps.allocation),
-        parse_agentic_corpus_experiment_plan(deps.experiment_plan),
-    ) else {
-        return invalid;
-    };
-    let Some(artifact) = replay_request.get("artifact") else {
-        return invalid;
-    };
-
-    let artifact_digest_valid = artifact.get("artifactDigest").and_then(Value::as_str)
-        == agentic_corpus_experiment_artifact_digest(artifact)
-            .ok()
-            .as_deref();
-
-    let commitment_replay = replay_agentic_corpus_allocation_commitment(
-        &AgenticCorpusAllocationCommitmentReplayInput {
-            commitment: Some(&commitment),
-            reveal: Some(deps.allocation_reveal),
-            allocation: Some(&allocation),
-            trust_policy: Some(&trust_policy),
-            expected_trust_policy_digest: Some(deps.expected_trust_policy_digest),
-            expected_allocation_commitment_digest: Some(deps.expected_allocation_commitment_digest),
-        },
-        Some(deps.verify_commitment_signatures),
-    );
-    let plan_replay = replay_agentic_corpus_experiment_plan(
-        &plan,
-        deps.expected_experiment_plan_digest,
-        &AgenticCorpusExperimentPlanReplayContext {
-            allocation: Some(&allocation),
-            commitment: Some(&commitment),
-            expected_trust_policy_digest: Some(deps.expected_trust_policy_digest),
-            expected_allocation_commitment_digest: Some(deps.expected_allocation_commitment_digest),
-        },
-    );
-
-    let allocation_binding_valid = artifact.get("allocationDigest")
-        == allocation.get("allocationDigest")
-        && artifact.get("planDigest") == plan.get("planDigest")
-        && artifact.get("trustPolicyDigest").and_then(Value::as_str)
-            == Some(deps.expected_trust_policy_digest);
-
-    let mut subject_evidence_by_case: HashMap<&str, &SubjectEvidenceItem<'_>> = HashMap::new();
-    for item in deps.subject_evidence {
-        if let Some(cid) = item.case_document.get("caseId").and_then(Value::as_str) {
-            subject_evidence_by_case.insert(cid, item);
-        }
-    }
-    let subjects = plan
-        .get("subjects")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let subject_digests_valid = subjects.len() == deps.subject_evidence.len()
+fn are_subject_digests_valid(
+    subjects: &[Value],
+    subject_evidence_len: usize,
+    subject_evidence_by_case: &HashMap<&str, &SubjectEvidenceItem<'_>>,
+) -> bool {
+    subjects.len() == subject_evidence_len
         && subjects.iter().all(|subject| {
             let Some(cid) = subject.get("caseId").and_then(Value::as_str) else {
                 return false;
@@ -1683,41 +1669,10 @@ where
                         .provenance
                         .get("source")
                         .and_then(|s| s.get("sourceIdentityDigest"))
-        });
+        })
+}
 
-    let provenance_replay_valid = subjects.iter().all(|subject| {
-        subject
-            .get("caseId")
-            .and_then(Value::as_str)
-            .and_then(|cid| subject_evidence_by_case.get(cid))
-            .is_some_and(|ev| {
-                (deps.replay_provenance)(
-                    ev.case_document,
-                    ev.provenance,
-                    &trust_policy,
-                    deps.expected_trust_policy_digest,
-                )
-            })
-    });
-
-    let schedule = plan
-        .get("schedule")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let evidence_bindings = artifact
-        .get("evidenceBindings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let schedule_run_ids: Vec<String> = schedule
-        .iter()
-        .filter_map(|i| i.get("runId").and_then(Value::as_str).map(String::from))
-        .collect();
-    let binding_run_ids: Vec<String> = evidence_bindings
-        .iter()
-        .filter_map(|i| i.get("runId").and_then(Value::as_str).map(String::from))
-        .collect();
+fn collect_payload_run_ids(artifact: &Value) -> Vec<String> {
     let mut payload_run_ids: Vec<String> = Vec::new();
     if let Some(cases) = artifact
         .get("payload")
@@ -1740,44 +1695,66 @@ where
             }
         }
     }
-    let schedule_valid = plan_replay.get("scheduleValid").and_then(Value::as_bool) == Some(true)
-        && exact_string_set(&schedule_run_ids, &binding_run_ids)
-        && exact_string_set(&schedule_run_ids, &payload_run_ids);
-    let budget_valid = plan_replay.get("budgetValid").and_then(Value::as_bool) == Some(true)
-        && evidence_bindings.len() == schedule.len();
-    let evidence_set_digest_valid = artifact.get("evidenceSetDigest").and_then(Value::as_str)
-        == sha256_canonical(&Value::Array(evidence_bindings.clone()))
-            .ok()
-            .as_deref();
+    payload_run_ids
+}
 
-    let candidate_universe = plan
-        .get("arms")
-        .and_then(|a| a.get("baseline"))
-        .and_then(|b| b.get("candidateUniverse"))
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let candidate_digests: Vec<String> = candidate_universe
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    c.get("candidateDigest")
-                        .and_then(Value::as_str)
-                        .map(String::from)
-                })
-                .collect()
-        })
+struct ExperimentBindingVerification {
+    receipt_bindings_valid: bool,
+    output_bytes_resolved: bool,
+    structured_results_valid: bool,
+    observations: HashMap<String, (String, bool)>,
+}
+
+fn verify_experiment_receipt_binding(
+    binding: &Value,
+    receipt: &Value,
+    plan: &Value,
+    sched: &Value,
+    cmd: &Value,
+    subj: &Value,
+) -> bool {
+    let run_id = binding
+        .get("runId")
+        .and_then(Value::as_str)
         .unwrap_or_default();
-    let candidate_evidence_valid = artifact.get("candidateSetDigest").and_then(Value::as_str)
-        == agentic_corpus_experiment_candidate_set_digest(&candidate_universe)
-            .ok()
-            .as_deref()
-        && resolve_agentic_corpus_experiment_evidence_map(
-            &candidate_digests,
-            deps.evidence_contents,
-        )
-        .valid;
+    let subj_state = receipt
+        .get("subjectState")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let expected_repo_digest = if subj_state == "BUGGY" {
+        subj.get("buggyRevisionDigest")
+    } else {
+        subj.get("fixedRevisionDigest")
+    };
+    receipt.get("runId").and_then(Value::as_str) == Some(run_id)
+        && receipt.get("receiptDigest") == binding.get("receiptDigest")
+        && receipt.get("receiptDigest").and_then(Value::as_str)
+            == receipt_digest(receipt).ok().as_deref()
+        && receipt.get("planDigest") == plan.get("planDigest")
+        && receipt.get("commandId") == sched.get("commandId")
+        && receipt.get("commandDigest").and_then(Value::as_str)
+            == agentic_corpus_experiment_command_digest(cmd)
+                .ok()
+                .as_deref()
+        && receipt.get("caseId") == sched.get("caseId")
+        && receipt.get("arm") == sched.get("arm")
+        && receipt.get("attemptOrdinal") == sched.get("attemptOrdinal")
+        && receipt.get("subjectState") == sched.get("subjectState")
+        && receipt.get("subjectState") == cmd.get("subjectState")
+        && receipt.get("repositoryDigest") == expected_repo_digest
+        && receipt.get("testSuiteDigest") == cmd.get("testSuiteDigest")
+        && receipt.get("appliedTimeoutMs") == cmd.get("timeoutMs")
+        && (subj_state != "REQUIRED_SUITE"
+            || receipt.get("testSuiteDigest") == subj.get("requiredSuiteDigest"))
+}
 
+fn verify_experiment_evidence_bindings(
+    plan: &Value,
+    subjects: &[Value],
+    schedule: &[Value],
+    evidence_bindings: &[Value],
+    evidence_contents: &HashMap<String, Vec<u8>>,
+) -> ExperimentBindingVerification {
     let commands = plan
         .get("commands")
         .and_then(Value::as_array)
@@ -1796,12 +1773,14 @@ where
         .filter_map(|s| Some((s.get("caseId")?.as_str()?, s)))
         .collect();
 
-    let mut receipt_bindings_valid = true;
-    let mut output_bytes_resolved = true;
-    let mut structured_results_valid = true;
-    let mut observations: HashMap<String, (String, bool)> = HashMap::new();
+    let mut result = ExperimentBindingVerification {
+        receipt_bindings_valid: true,
+        output_bytes_resolved: true,
+        structured_results_valid: true,
+        observations: HashMap::new(),
+    };
 
-    for binding in &evidence_bindings {
+    for binding in evidence_bindings {
         let run_id = binding
             .get("runId")
             .and_then(Value::as_str)
@@ -1810,24 +1789,24 @@ where
             .get("receiptContentDigest")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some(receipt_bytes) = deps.evidence_contents.get(receipt_content_digest) else {
-            receipt_bindings_valid = false;
+        let Some(receipt_bytes) = evidence_contents.get(receipt_content_digest) else {
+            result.receipt_bindings_valid = false;
             continue;
         };
         if sha256_bytes(receipt_bytes) != receipt_content_digest {
-            receipt_bindings_valid = false;
+            result.receipt_bindings_valid = false;
             continue;
         }
         let Some(parsed_receipt_val) = parse_canonical_json_bytes(receipt_bytes) else {
-            receipt_bindings_valid = false;
+            result.receipt_bindings_valid = false;
             continue;
         };
         let Ok(receipt) = parse_agentic_corpus_experiment_receipt(&parsed_receipt_val) else {
-            receipt_bindings_valid = false;
+            result.receipt_bindings_valid = false;
             continue;
         };
         let Some(sched) = schedule_by_run.get(run_id).copied() else {
-            receipt_bindings_valid = false;
+            result.receipt_bindings_valid = false;
             continue;
         };
         let Some(cmd) = receipt
@@ -1835,7 +1814,7 @@ where
             .and_then(Value::as_str)
             .and_then(|id| command_by_id.get(id).copied())
         else {
-            receipt_bindings_valid = false;
+            result.receipt_bindings_valid = false;
             continue;
         };
         let Some(subj) = receipt
@@ -1843,136 +1822,121 @@ where
             .and_then(Value::as_str)
             .and_then(|id| subject_by_case.get(id).copied())
         else {
-            receipt_bindings_valid = false;
+            result.receipt_bindings_valid = false;
             continue;
         };
-        let subj_state = receipt
-            .get("subjectState")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let expected_repo_digest = if subj_state == "BUGGY" {
-            subj.get("buggyRevisionDigest")
-        } else {
-            subj.get("fixedRevisionDigest")
-        };
-        let binding_ok = receipt.get("runId").and_then(Value::as_str) == Some(run_id)
-            && receipt.get("receiptDigest") == binding.get("receiptDigest")
-            && receipt.get("receiptDigest").and_then(Value::as_str)
-                == receipt_digest(&receipt).ok().as_deref()
-            && receipt.get("planDigest") == plan.get("planDigest")
-            && receipt.get("commandId") == sched.get("commandId")
-            && receipt.get("commandDigest").and_then(Value::as_str)
-                == agentic_corpus_experiment_command_digest(cmd)
-                    .ok()
-                    .as_deref()
-            && receipt.get("caseId") == sched.get("caseId")
-            && receipt.get("arm") == sched.get("arm")
-            && receipt.get("attemptOrdinal") == sched.get("attemptOrdinal")
-            && receipt.get("subjectState") == sched.get("subjectState")
-            && receipt.get("subjectState") == cmd.get("subjectState")
-            && receipt.get("repositoryDigest") == expected_repo_digest
-            && receipt.get("testSuiteDigest") == cmd.get("testSuiteDigest")
-            && receipt.get("appliedTimeoutMs") == cmd.get("timeoutMs")
-            && (subj_state != "REQUIRED_SUITE"
-                || receipt.get("testSuiteDigest") == subj.get("requiredSuiteDigest"));
-        if !binding_ok {
-            receipt_bindings_valid = false;
+        if !verify_experiment_receipt_binding(binding, &receipt, plan, sched, cmd, subj) {
+            result.receipt_bindings_valid = false;
         }
-
-        let stdout_digest = receipt
-            .get("process")
-            .and_then(|p| p.get("stdoutDigest"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let stderr_digest = receipt
-            .get("process")
-            .and_then(|p| p.get("stderrDigest"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let structured_digest = receipt
-            .get("structuredResultDigest")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let resolution = resolve_agentic_corpus_experiment_evidence_map(
-            &[
-                stdout_digest.clone(),
-                stderr_digest.clone(),
-                structured_digest.clone(),
-            ],
-            deps.evidence_contents,
-        );
-        if !resolution.valid {
-            output_bytes_resolved = false;
-            continue;
-        }
-        let max_stdout = cmd
-            .get("maxStdoutBytes")
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as usize;
-        let max_stderr = cmd
-            .get("maxStderrBytes")
-            .and_then(Value::as_i64)
-            .unwrap_or(0) as usize;
-        let stdout_ok = deps
-            .evidence_contents
-            .get(&stdout_digest)
-            .is_some_and(|b| b.len() <= max_stdout);
-        let stderr_ok = deps
-            .evidence_contents
-            .get(&stderr_digest)
-            .is_some_and(|b| b.len() <= max_stderr);
-        if !stdout_ok || !stderr_ok {
-            output_bytes_resolved = false;
-            continue;
-        }
-        let parsed_structured = deps
-            .evidence_contents
-            .get(&structured_digest)
-            .and_then(|b| parse_canonical_json_bytes(b));
-        let structured_res = parsed_structured
-            .as_ref()
-            .and_then(|v| parse_agentic_corpus_experiment_structured_result(v).ok());
-        match structured_res {
-            None => structured_results_valid = false,
-            Some(structured) => {
-                let outcome = structured
-                    .get("outcome")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let attributed = structured
-                    .get("attributed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let timed_out = receipt
-                    .get("process")
-                    .and_then(|p| p.get("timedOut"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let exit_code = receipt
-                    .get("process")
-                    .and_then(|p| p.get("exitCode"))
-                    .and_then(Value::as_i64);
-                let process_consistent = match outcome {
-                    "PASS" => !timed_out && exit_code == Some(0),
-                    "PROCESS_CRASH" => !timed_out && exit_code.is_none(),
-                    "TIMEOUT" => timed_out,
-                    "ASSERTION_FAILURE" | "COMPILE_FAILURE" | "COLLECTION_FAILURE"
-                    | "INFRA_ERROR" | "NO_TEST_DISCOVERED" => {
-                        !timed_out && exit_code.is_some_and(|c| c != 0)
-                    }
-                    _ => false,
-                };
-                if !process_consistent {
-                    structured_results_valid = false;
+        match verify_experiment_structured_output_checked(&receipt, cmd, evidence_contents) {
+            Err(()) => result.output_bytes_resolved = false,
+            Ok(None) => result.structured_results_valid = false,
+            Ok(Some((outcome, attributed, consistent))) => {
+                if !consistent {
+                    result.structured_results_valid = false;
                 }
-                observations.insert(run_id.to_string(), (outcome.to_string(), attributed));
+                result
+                    .observations
+                    .insert(run_id.to_string(), (outcome, attributed));
             }
         }
     }
+    result
+}
 
+fn verify_experiment_structured_output_checked(
+    receipt: &Value,
+    cmd: &Value,
+    evidence_contents: &HashMap<String, Vec<u8>>,
+) -> Result<Option<(String, bool, bool)>, ()> {
+    let stdout_digest = receipt
+        .get("process")
+        .and_then(|p| p.get("stdoutDigest"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let stderr_digest = receipt
+        .get("process")
+        .and_then(|p| p.get("stderrDigest"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let structured_digest = receipt
+        .get("structuredResultDigest")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let resolution = resolve_agentic_corpus_experiment_evidence_map(
+        &[
+            stdout_digest.clone(),
+            stderr_digest.clone(),
+            structured_digest.clone(),
+        ],
+        evidence_contents,
+    );
+    if !resolution.valid {
+        return Err(());
+    }
+    let max_stdout = cmd
+        .get("maxStdoutBytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as usize;
+    let max_stderr = cmd
+        .get("maxStderrBytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0) as usize;
+    let stdout_ok = evidence_contents
+        .get(&stdout_digest)
+        .is_some_and(|b| b.len() <= max_stdout);
+    let stderr_ok = evidence_contents
+        .get(&stderr_digest)
+        .is_some_and(|b| b.len() <= max_stderr);
+    if !stdout_ok || !stderr_ok {
+        return Err(());
+    }
+    let parsed_structured = evidence_contents
+        .get(&structured_digest)
+        .and_then(|b| parse_canonical_json_bytes(b));
+    let Some(structured) = parsed_structured
+        .as_ref()
+        .and_then(|v| parse_agentic_corpus_experiment_structured_result(v).ok())
+    else {
+        return Ok(None);
+    };
+    let outcome = structured
+        .get("outcome")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let attributed = structured
+        .get("attributed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timed_out = receipt
+        .get("process")
+        .and_then(|p| p.get("timedOut"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let exit_code = receipt
+        .get("process")
+        .and_then(|p| p.get("exitCode"))
+        .and_then(Value::as_i64);
+    let process_consistent = match outcome {
+        "PASS" => !timed_out && exit_code == Some(0),
+        "PROCESS_CRASH" => !timed_out && exit_code.is_none(),
+        "TIMEOUT" => timed_out,
+        "ASSERTION_FAILURE" | "COMPILE_FAILURE" | "COLLECTION_FAILURE" | "INFRA_ERROR"
+        | "NO_TEST_DISCOVERED" => !timed_out && exit_code.is_some_and(|c| c != 0),
+        _ => false,
+    };
+    Ok(Some((outcome.to_string(), attributed, process_consistent)))
+}
+
+fn derive_experiment_payload_from_observations(
+    plan: &Value,
+    subjects: &[Value],
+    schedule: &[Value],
+    observations: &HashMap<String, (String, bool)>,
+) -> Value {
     let min_attempts = plan
         .get("protocol")
         .and_then(|p| p.get("minimumStableAttempts"))
@@ -2040,8 +2004,91 @@ where
             r.get("caseId").and_then(Value::as_str).unwrap_or_default(),
         )
     });
-    let derived_payload = json!({ "cases": derived_cases });
+    json!({ "cases": derived_cases })
+}
 
+fn invalid_experiment_artifact_replay() -> Value {
+    json!({
+        "valid": false,
+        "schemaValid": false,
+        "artifactDigestValid": false,
+        "externalTrustAnchorValid": false,
+        "externalCommitmentAnchorValid": false,
+        "commitmentRevealValid": false,
+        "allocationReplayValid": false,
+        "allocationBindingValid": false,
+        "externalPlanAnchorValid": false,
+        "planDigestValid": false,
+        "planSemanticsValid": false,
+        "subjectDigestsValid": false,
+        "provenanceReplayValid": false,
+        "scheduleValid": false,
+        "budgetValid": false,
+        "evidenceSetDigestValid": false,
+        "receiptBindingsValid": false,
+        "candidateEvidenceValid": false,
+        "outputBytesResolved": false,
+        "structuredResultsValid": false,
+        "payloadSupported": false,
+        "payloadDigestValid": false,
+        "observationSemanticsValid": false,
+        "resultSemanticsValid": false,
+    })
+}
+
+fn verify_candidate_universe_evidence(
+    plan: &Value,
+    artifact: &Value,
+    evidence_contents: &HashMap<String, Vec<u8>>,
+) -> bool {
+    let candidate_universe = plan
+        .get("arms")
+        .and_then(|a| a.get("baseline"))
+        .and_then(|b| b.get("candidateUniverse"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let candidate_digests: Vec<String> = candidate_universe
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    c.get("candidateDigest")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    artifact.get("candidateSetDigest").and_then(Value::as_str)
+        == agentic_corpus_experiment_candidate_set_digest(&candidate_universe)
+            .ok()
+            .as_deref()
+        && resolve_agentic_corpus_experiment_evidence_map(&candidate_digests, evidence_contents)
+            .valid
+}
+
+struct ArtifactReplayFlags {
+    artifact_digest_valid: bool,
+    allocation_binding_valid: bool,
+    subject_digests_valid: bool,
+    provenance_replay_valid: bool,
+    schedule_valid: bool,
+    budget_valid: bool,
+    evidence_set_digest_valid: bool,
+    receipt_bindings_valid: bool,
+    candidate_evidence_valid: bool,
+    output_bytes_resolved: bool,
+    structured_results_valid: bool,
+}
+
+fn build_experiment_artifact_replay_report(
+    artifact: &Value,
+    plan: &Value,
+    derived_payload: &Value,
+    commitment_replay: &Value,
+    plan_replay: &Value,
+    flags: ArtifactReplayFlags,
+) -> Value {
     let payload_supported = artifact.get("payloadSchemaId").and_then(Value::as_str)
         == Some(AGENTIC_CORPUS_EXPERIMENT_PAYLOAD_SCHEMA_ID);
     let payload_digest_valid = artifact.get("payloadDigest").and_then(Value::as_str)
@@ -2050,8 +2097,8 @@ where
             .and_then(|p| sha256_canonical(p).ok())
             .as_deref();
     let observation_semantics_valid = artifact.get("payload").and_then(|p| canonicalize(p).ok())
-        == canonicalize(&derived_payload).ok();
-    let expected_result = derive_experiment_result(&derived_payload, &plan);
+        == canonicalize(derived_payload).ok();
+    let expected_result = derive_experiment_result(derived_payload, plan);
     let result_semantics_valid = artifact.get("result").and_then(|r| canonicalize(r).ok())
         == canonicalize(&expected_result).ok();
     let artifact_plan_binding_valid = artifact.get("experimentId") == plan.get("experimentId")
@@ -2079,24 +2126,24 @@ where
     let plan_sem = plan_replay.get("valid").and_then(Value::as_bool) == Some(true)
         && artifact_plan_binding_valid;
 
-    let valid = artifact_digest_valid
+    let valid = flags.artifact_digest_valid
         && ext_trust
         && ext_commit
         && commit_reveal
         && alloc_replay
-        && allocation_binding_valid
+        && flags.allocation_binding_valid
         && ext_plan
         && plan_dig
         && plan_sem
-        && subject_digests_valid
-        && provenance_replay_valid
-        && schedule_valid
-        && budget_valid
-        && evidence_set_digest_valid
-        && receipt_bindings_valid
-        && candidate_evidence_valid
-        && output_bytes_resolved
-        && structured_results_valid
+        && flags.subject_digests_valid
+        && flags.provenance_replay_valid
+        && flags.schedule_valid
+        && flags.budget_valid
+        && flags.evidence_set_digest_valid
+        && flags.receipt_bindings_valid
+        && flags.candidate_evidence_valid
+        && flags.output_bytes_resolved
+        && flags.structured_results_valid
         && payload_supported
         && payload_digest_valid
         && observation_semantics_valid
@@ -2104,27 +2151,215 @@ where
     json!({
         "valid": valid,
         "schemaValid": true,
-        "artifactDigestValid": artifact_digest_valid,
+        "artifactDigestValid": flags.artifact_digest_valid,
         "externalTrustAnchorValid": ext_trust,
         "externalCommitmentAnchorValid": ext_commit,
         "commitmentRevealValid": commit_reveal,
         "allocationReplayValid": alloc_replay,
-        "allocationBindingValid": allocation_binding_valid,
+        "allocationBindingValid": flags.allocation_binding_valid,
         "externalPlanAnchorValid": ext_plan,
         "planDigestValid": plan_dig,
         "planSemanticsValid": plan_sem,
-        "subjectDigestsValid": subject_digests_valid,
-        "provenanceReplayValid": provenance_replay_valid,
-        "scheduleValid": schedule_valid,
-        "budgetValid": budget_valid,
-        "evidenceSetDigestValid": evidence_set_digest_valid,
-        "receiptBindingsValid": receipt_bindings_valid,
-        "candidateEvidenceValid": candidate_evidence_valid,
-        "outputBytesResolved": output_bytes_resolved,
-        "structuredResultsValid": structured_results_valid,
+        "subjectDigestsValid": flags.subject_digests_valid,
+        "provenanceReplayValid": flags.provenance_replay_valid,
+        "scheduleValid": flags.schedule_valid,
+        "budgetValid": flags.budget_valid,
+        "evidenceSetDigestValid": flags.evidence_set_digest_valid,
+        "receiptBindingsValid": flags.receipt_bindings_valid,
+        "candidateEvidenceValid": flags.candidate_evidence_valid,
+        "outputBytesResolved": flags.output_bytes_resolved,
+        "structuredResultsValid": flags.structured_results_valid,
         "payloadSupported": payload_supported,
         "payloadDigestValid": payload_digest_valid,
         "observationSemanticsValid": observation_semantics_valid,
         "resultSemanticsValid": result_semantics_valid,
     })
+}
+
+fn check_schedule_budget_and_evidence_set(
+    artifact: &Value,
+    plan_replay: &Value,
+    schedule: &[Value],
+    evidence_bindings: &[Value],
+) -> (bool, bool, bool) {
+    let schedule_run_ids: Vec<String> = schedule
+        .iter()
+        .filter_map(|i| i.get("runId").and_then(Value::as_str).map(String::from))
+        .collect();
+    let binding_run_ids: Vec<String> = evidence_bindings
+        .iter()
+        .filter_map(|i| i.get("runId").and_then(Value::as_str).map(String::from))
+        .collect();
+    let payload_run_ids = collect_payload_run_ids(artifact);
+    let schedule_valid = plan_replay.get("scheduleValid").and_then(Value::as_bool) == Some(true)
+        && exact_string_set(&schedule_run_ids, &binding_run_ids)
+        && exact_string_set(&schedule_run_ids, &payload_run_ids);
+    let budget_valid = plan_replay.get("budgetValid").and_then(Value::as_bool) == Some(true)
+        && evidence_bindings.len() == schedule.len();
+    let evidence_set_digest_valid = artifact.get("evidenceSetDigest").and_then(Value::as_str)
+        == sha256_canonical(&Value::Array(evidence_bindings.to_vec()))
+            .ok()
+            .as_deref();
+    (schedule_valid, budget_valid, evidence_set_digest_valid)
+}
+
+fn verify_subjects_and_provenance<FProv>(
+    subjects: &[Value],
+    subject_evidence: &[SubjectEvidenceItem<'_>],
+    trust_policy: &Value,
+    expected_trust_policy_digest: &str,
+    replay_provenance: &FProv,
+) -> (bool, bool)
+where
+    FProv: Fn(&Value, &Value, &Value, &str) -> bool,
+{
+    let mut subject_evidence_by_case: HashMap<&str, &SubjectEvidenceItem<'_>> = HashMap::new();
+    for item in subject_evidence {
+        if let Some(cid) = item.case_document.get("caseId").and_then(Value::as_str) {
+            subject_evidence_by_case.insert(cid, item);
+        }
+    }
+    let subject_digests_valid =
+        are_subject_digests_valid(subjects, subject_evidence.len(), &subject_evidence_by_case);
+    let provenance_replay_valid = subjects.iter().all(|subject| {
+        subject
+            .get("caseId")
+            .and_then(Value::as_str)
+            .and_then(|cid| subject_evidence_by_case.get(cid))
+            .is_some_and(|ev| {
+                replay_provenance(
+                    ev.case_document,
+                    ev.provenance,
+                    trust_policy,
+                    expected_trust_policy_digest,
+                )
+            })
+    });
+    (subject_digests_valid, provenance_replay_valid)
+}
+
+/// Port of `replayAgenticCorpusExperimentArtifact(value, dependencies)` (`src/core/index.ts:3664`).
+pub fn replay_agentic_corpus_experiment_artifact<FProv, FSig>(
+    value: &Value,
+    dependencies: Option<AgenticCorpusExperimentReplayDependencies<'_, FProv, FSig>>,
+) -> Value
+where
+    FProv: Fn(&Value, &Value, &Value, &str) -> bool,
+    FSig: FnOnce(&Value, &Value, &str) -> AgenticCorpusAllocationCommitmentSignatureResult,
+{
+    let Some(deps) = dependencies else {
+        return invalid_experiment_artifact_replay();
+    };
+    let (Ok(replay_request), Ok(trust_policy), Ok(commitment), Ok(allocation), Ok(plan)) = (
+        parse_agentic_corpus_experiment_replay_request(value),
+        parse_agentic_corpus_trust_policy(deps.trust_policy),
+        parse_agentic_corpus_allocation_commitment(deps.allocation_commitment),
+        parse_agentic_corpus_allocation(deps.allocation),
+        parse_agentic_corpus_experiment_plan(deps.experiment_plan),
+    ) else {
+        return invalid_experiment_artifact_replay();
+    };
+    let Some(artifact) = replay_request.get("artifact") else {
+        return invalid_experiment_artifact_replay();
+    };
+
+    let artifact_digest_valid = artifact.get("artifactDigest").and_then(Value::as_str)
+        == agentic_corpus_experiment_artifact_digest(artifact)
+            .ok()
+            .as_deref();
+    let commitment_replay = replay_agentic_corpus_allocation_commitment(
+        &AgenticCorpusAllocationCommitmentReplayInput {
+            commitment: Some(&commitment),
+            reveal: Some(deps.allocation_reveal),
+            allocation: Some(&allocation),
+            trust_policy: Some(&trust_policy),
+            expected_trust_policy_digest: Some(deps.expected_trust_policy_digest),
+            expected_allocation_commitment_digest: Some(deps.expected_allocation_commitment_digest),
+        },
+        Some(deps.verify_commitment_signatures),
+    );
+    let plan_replay = replay_agentic_corpus_experiment_plan(
+        &plan,
+        deps.expected_experiment_plan_digest,
+        &AgenticCorpusExperimentPlanReplayContext {
+            allocation: Some(&allocation),
+            commitment: Some(&commitment),
+            expected_trust_policy_digest: Some(deps.expected_trust_policy_digest),
+            expected_allocation_commitment_digest: Some(deps.expected_allocation_commitment_digest),
+        },
+    );
+
+    let allocation_binding_valid = artifact.get("allocationDigest")
+        == allocation.get("allocationDigest")
+        && artifact.get("planDigest") == plan.get("planDigest")
+        && artifact.get("trustPolicyDigest").and_then(Value::as_str)
+            == Some(deps.expected_trust_policy_digest);
+
+    let subjects = plan
+        .get("subjects")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (subject_digests_valid, provenance_replay_valid) = verify_subjects_and_provenance(
+        &subjects,
+        deps.subject_evidence,
+        &trust_policy,
+        deps.expected_trust_policy_digest,
+        &deps.replay_provenance,
+    );
+
+    let schedule = plan
+        .get("schedule")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let evidence_bindings = artifact
+        .get("evidenceBindings")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (schedule_valid, budget_valid, evidence_set_digest_valid) =
+        check_schedule_budget_and_evidence_set(
+            artifact,
+            &plan_replay,
+            &schedule,
+            &evidence_bindings,
+        );
+    let candidate_evidence_valid =
+        verify_candidate_universe_evidence(&plan, artifact, deps.evidence_contents);
+
+    let binding_check = verify_experiment_evidence_bindings(
+        &plan,
+        &subjects,
+        &schedule,
+        &evidence_bindings,
+        deps.evidence_contents,
+    );
+    let derived_payload = derive_experiment_payload_from_observations(
+        &plan,
+        &subjects,
+        &schedule,
+        &binding_check.observations,
+    );
+
+    build_experiment_artifact_replay_report(
+        artifact,
+        &plan,
+        &derived_payload,
+        &commitment_replay,
+        &plan_replay,
+        ArtifactReplayFlags {
+            artifact_digest_valid,
+            allocation_binding_valid,
+            subject_digests_valid,
+            provenance_replay_valid,
+            schedule_valid,
+            budget_valid,
+            evidence_set_digest_valid,
+            receipt_bindings_valid: binding_check.receipt_bindings_valid,
+            candidate_evidence_valid,
+            output_bytes_resolved: binding_check.output_bytes_resolved,
+            structured_results_valid: binding_check.structured_results_valid,
+        },
+    )
 }

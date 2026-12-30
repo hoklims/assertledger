@@ -394,7 +394,11 @@ impl<'a> JsJsonParser<'a> {
                     _ => return Err("SyntaxError: Unknown escape".to_string()),
                 }
             } else {
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                let slice = self
+                    .bytes
+                    .get(self.pos..)
+                    .ok_or_else(|| "SyntaxError: Unexpected EOF".to_string())?;
+                let rest = std::str::from_utf8(slice)
                     .map_err(|_| "SyntaxError: Invalid UTF-8".to_string())?;
                 let ch = rest
                     .chars()
@@ -431,8 +435,12 @@ impl<'a> JsJsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "SyntaxError: Invalid number".to_string())?;
+        let slice = self
+            .bytes
+            .get(start..self.pos)
+            .ok_or_else(|| "SyntaxError: Invalid number".to_string())?;
+        let text =
+            std::str::from_utf8(slice).map_err(|_| "SyntaxError: Invalid number".to_string())?;
         let f: f64 = text
             .parse()
             .map_err(|_| "SyntaxError: Invalid number".to_string())?;

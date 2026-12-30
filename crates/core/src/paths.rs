@@ -13,7 +13,7 @@ pub fn normalize_relative_path(value: &str) -> Result<String, String> {
         return Err("TypeError: Path must be a non-empty relative path".to_string());
     }
     let bytes = value.as_bytes();
-    let starts_with_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let starts_with_drive = matches!(bytes, [drive, b':', ..] if drive.is_ascii_alphabetic());
     let starts_with_slash = matches!(bytes.first(), Some(b'\\' | b'/'));
     if starts_with_drive || starts_with_slash || value.contains(':') {
         return Err("TypeError: Absolute paths and Windows ADS are forbidden".to_string());
@@ -88,4 +88,21 @@ pub fn assert_safe_relative_path(path: &str, roots: &[String]) -> Result<String,
         return Err("TypeError: Path is outside the allowed roots".to_string());
     }
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_relative_path_rejects_drive_slash_and_traversal() {
+        assert_eq!(normalize_relative_path("src/a.ts").unwrap(), "src/a.ts");
+        assert!(normalize_relative_path("").is_err());
+        assert!(normalize_relative_path("C:foo.ts").is_err());
+        assert!(normalize_relative_path("C:\\foo.ts").is_err());
+        assert!(normalize_relative_path("/etc/passwd").is_err());
+        assert!(normalize_relative_path("\\share\\x").is_err());
+        assert!(normalize_relative_path("a/b:ads").is_err());
+        assert!(normalize_relative_path("a/../b").is_err());
+    }
 }
