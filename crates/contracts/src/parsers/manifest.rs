@@ -2,49 +2,24 @@
 
 use crate::canonical::compare_utf16;
 use crate::error::ContractError;
-use crate::parsers::verification::{parse_container_env_var, parse_container_limits, parse_policy};
+use crate::parsers::verification::{
+    parse_container_env_var, parse_container_limits, parse_policy, parse_policy_with_bounds,
+};
 use crate::types::*;
 use crate::validate::*;
 use serde_json::Value;
 use std::collections::HashSet;
 
 fn parse_invalid_evidence_policy(value: &Value, path: &str) -> Result<Policy, String> {
-    let mut obj = StrictObj::new(value, path)?;
-    let policy_version = parse_literal_str(
-        obj.req("policyVersion")?,
+    parse_policy_with_bounds(
+        value,
+        path,
         "invalid",
-        &obj.field_path("policyVersion"),
-    )?;
-    let required_attempts = parse_literal_int(
-        obj.req("requiredAttempts")?,
-        1,
-        &obj.field_path("requiredAttempts"),
-    )?;
-    let minimum_target_weight_permille = parse_literal_int(
-        obj.req("minimumTargetWeightPermille")?,
-        1_000,
-        &obj.field_path("minimumTargetWeightPermille"),
-    )?;
-    let maximum_selected_candidates = parse_literal_int(
-        obj.req("maximumSelectedCandidates")?,
-        0,
-        &obj.field_path("maximumSelectedCandidates"),
-    )?;
-    let accepted_target_outcomes = parse_array(
-        obj.req("acceptedTargetOutcomes")?,
-        None,
-        Some(0),
-        &obj.field_path("acceptedTargetOutcomes"),
-        |v, p| parse_literal_str(v, "ASSERTION_FAILURE", p),
-    )?;
-    obj.finish()?;
-    Ok(Policy {
-        policy_version,
-        required_attempts,
-        minimum_target_weight_permille,
-        maximum_selected_candidates,
-        accepted_target_outcomes,
-    })
+        (1, 1),
+        (1_000, 1_000),
+        (0, 0),
+        (None, Some(0)),
+    )
 }
 
 fn parse_manifest_policy(value: &Value, path: &str) -> Result<Policy, String> {
@@ -82,11 +57,7 @@ fn parse_evidence_world(value: &Value, path: &str) -> Result<EvidenceWorld, Stri
     })
 }
 
-fn parse_evidence_context_engine(
-    value: &Value,
-    path: &str,
-) -> Result<EvidenceContextEngine, String> {
-    let mut obj = StrictObj::new(value, path)?;
+fn parse_name_and_version(obj: &mut StrictObj<'_>) -> Result<(String, String), String> {
     let name = parse_string_bounds(
         obj.req("name")?,
         Some(1),
@@ -99,6 +70,15 @@ fn parse_evidence_context_engine(
         Some(128),
         &obj.field_path("version"),
     )?;
+    Ok((name, version))
+}
+
+fn parse_evidence_context_engine(
+    value: &Value,
+    path: &str,
+) -> Result<EvidenceContextEngine, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (name, version) = parse_name_and_version(&mut obj)?;
     obj.finish()?;
     Ok(EvidenceContextEngine { name, version })
 }
@@ -108,18 +88,7 @@ fn parse_evidence_context_adapter(
     path: &str,
 ) -> Result<EvidenceContextAdapter, String> {
     let mut obj = StrictObj::new(value, path)?;
-    let name = parse_string_bounds(
-        obj.req("name")?,
-        Some(1),
-        Some(128),
-        &obj.field_path("name"),
-    )?;
-    let version = parse_string_bounds(
-        obj.req("version")?,
-        Some(1),
-        Some(128),
-        &obj.field_path("version"),
-    )?;
+    let (name, version) = parse_name_and_version(&mut obj)?;
     let config_val = obj.req("configuration")?;
     if !is_valid_json_value(config_val) {
         return Err(format!("{}: Invalid JSON", obj.field_path("configuration")));
@@ -156,37 +125,45 @@ fn parse_evidence_context_worlds(
     })
 }
 
+fn parse_execution_base(
+    ex: &mut StrictObj<'_>,
+) -> Result<(String, Vec<String>, Value, Vec<String>), String> {
+    let isolation = parse_string_bounds(
+        ex.req("isolation")?,
+        Some(1),
+        Some(128),
+        &ex.field_path("isolation"),
+    )?;
+    let environment_allowlist = parse_array(
+        ex.req("environmentAllowlist")?,
+        None,
+        Some(100),
+        &ex.field_path("environmentAllowlist"),
+        |v, p| parse_string_bounds(v, Some(1), Some(128), p),
+    )?;
+    let budgets_val = ex.req("budgets")?;
+    if !is_valid_json_value(budgets_val) {
+        return Err(format!("{}: Invalid JSON", ex.field_path("budgets")));
+    }
+    let budgets = budgets_val.clone();
+    let candidate_roots = parse_array(
+        ex.req("candidateRoots")?,
+        None,
+        Some(100),
+        &ex.field_path("candidateRoots"),
+        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
+    )?;
+    Ok((isolation, environment_allowlist, budgets, candidate_roots))
+}
+
 fn parse_evidence_context_v1(value: &Value, path: &str) -> Result<EvidenceContext, String> {
     let mut obj = StrictObj::new(value, path)?;
     let engine = parse_evidence_context_engine(obj.req("engine")?, &obj.field_path("engine"))?;
     let adapter = parse_evidence_context_adapter(obj.req("adapter")?, &obj.field_path("adapter"))?;
     let execution = {
         let mut ex = StrictObj::new(obj.req("execution")?, &obj.field_path("execution"))?;
-        let isolation = parse_string_bounds(
-            ex.req("isolation")?,
-            Some(1),
-            Some(128),
-            &ex.field_path("isolation"),
-        )?;
-        let environment_allowlist = parse_array(
-            ex.req("environmentAllowlist")?,
-            None,
-            Some(100),
-            &ex.field_path("environmentAllowlist"),
-            |v, p| parse_string_bounds(v, Some(1), Some(128), p),
-        )?;
-        let budgets_val = ex.req("budgets")?;
-        if !is_valid_json_value(budgets_val) {
-            return Err(format!("{}: Invalid JSON", ex.field_path("budgets")));
-        }
-        let budgets = budgets_val.clone();
-        let candidate_roots = parse_array(
-            ex.req("candidateRoots")?,
-            None,
-            Some(100),
-            &ex.field_path("candidateRoots"),
-            |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-        )?;
+        let (isolation, environment_allowlist, budgets, candidate_roots) =
+            parse_execution_base(&mut ex)?;
         ex.finish()?;
         EvidenceContextExecution {
             isolation,
@@ -395,31 +372,8 @@ fn parse_execution_v2(
     path: &str,
 ) -> Result<EvidenceContextExecutionV2, String> {
     let mut ex = StrictObj::new(value, path)?;
-    let isolation = parse_string_bounds(
-        ex.req("isolation")?,
-        Some(1),
-        Some(128),
-        &ex.field_path("isolation"),
-    )?;
-    let environment_allowlist = parse_array(
-        ex.req("environmentAllowlist")?,
-        None,
-        Some(100),
-        &ex.field_path("environmentAllowlist"),
-        |v, p| parse_string_bounds(v, Some(1), Some(128), p),
-    )?;
-    let budgets_val = ex.req("budgets")?;
-    if !is_valid_json_value(budgets_val) {
-        return Err(format!("{}: Invalid JSON", ex.field_path("budgets")));
-    }
-    let budgets = budgets_val.clone();
-    let candidate_roots = parse_array(
-        ex.req("candidateRoots")?,
-        None,
-        Some(100),
-        &ex.field_path("candidateRoots"),
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
+    let (isolation, environment_allowlist, budgets, candidate_roots) =
+        parse_execution_base(&mut ex)?;
     let backend = parse_execution_backend_record(
         ex.req("backend")?,
         allow_windows_native,
@@ -468,11 +422,9 @@ fn parse_synthesized_git_record(value: &Value, path: &str) -> Result<Synthesized
     })
 }
 
-fn parse_repository_snapshot_record(
-    value: &Value,
-    path: &str,
-) -> Result<RepositorySnapshotRecord, String> {
-    let mut obj = StrictObj::new(value, path)?;
+fn parse_repository_snapshot_base(
+    obj: &mut StrictObj<'_>,
+) -> Result<(bool, Vec<String>, Option<SynthesizedGitRecord>), String> {
     let include_dependencies = parse_bool(
         obj.req("includeDependencies")?,
         &obj.field_path("includeDependencies"),
@@ -488,6 +440,15 @@ fn parse_repository_snapshot_record(
         Some(v) => Some(parse_synthesized_git_record(v, &obj.field_path("git"))?),
         None => None,
     };
+    Ok((include_dependencies, omitted_links, git))
+}
+
+fn parse_repository_snapshot_record(
+    value: &Value,
+    path: &str,
+) -> Result<RepositorySnapshotRecord, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (include_dependencies, omitted_links, git) = parse_repository_snapshot_base(&mut obj)?;
     obj.finish()?;
     Ok(RepositorySnapshotRecord {
         include_dependencies,
@@ -501,21 +462,7 @@ fn parse_repository_snapshot_record_v5(
     path: &str,
 ) -> Result<RepositorySnapshotRecordV5, String> {
     let mut obj = StrictObj::new(value, path)?;
-    let include_dependencies = parse_bool(
-        obj.req("includeDependencies")?,
-        &obj.field_path("includeDependencies"),
-    )?;
-    let omitted_links = parse_array(
-        obj.req("omittedLinks")?,
-        None,
-        Some(10_000),
-        &obj.field_path("omittedLinks"),
-        |v, p| parse_string_bounds(v, Some(1), Some(1_024), p),
-    )?;
-    let git = match obj.req_nullable("git")? {
-        Some(v) => Some(parse_synthesized_git_record(v, &obj.field_path("git"))?),
-        None => None,
-    };
+    let (include_dependencies, omitted_links, git) = parse_repository_snapshot_base(&mut obj)?;
     let snapshot = parse_enum_str(
         obj.req("snapshot")?,
         &["repository", "test-closure"],
@@ -1047,17 +994,45 @@ pub(crate) fn validate_evidence_manifest_v1_at(
     })
 }
 
-pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceManifestV2, String> {
-    let mut obj = StrictObj::new(value, "evidenceManifestV2")?;
+struct ParsedEvidenceManifest<C, I> {
+    schema_version: String,
+    repository_digest: String,
+    evidence_context: C,
+    policy: Policy,
+    worlds: Vec<EvidenceWorld>,
+    candidates: Vec<CandidateAssessment>,
+    observations: Vec<EvidenceObservation>,
+    decision: ManifestDecision,
+    decision_digest: String,
+    artifact_digest: String,
+    adapter: FinalAdapterSummary,
+    isolation: I,
+    limitations: Vec<String>,
+}
+
+struct ManifestSchemaSpec<'a> {
+    obj_name: &'a str,
+    expected_version: &'a str,
+    allow_bun: bool,
+    allow_bun_designated: bool,
+    allow_v6_adapters: bool,
+}
+
+fn parse_evidence_manifest_fields<C, I>(
+    value: &Value,
+    spec: ManifestSchemaSpec<'_>,
+    parse_context: impl FnOnce(&Value, &str) -> Result<C, String>,
+    parse_isolation: impl FnOnce(&Value, &str) -> Result<I, String>,
+) -> Result<ParsedEvidenceManifest<C, I>, String> {
+    let mut obj = StrictObj::new(value, spec.obj_name)?;
     let schema_version = parse_literal_str(
         obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V2,
+        spec.expected_version,
         "schemaVersion",
     )?;
     let repository_digest =
         parse_repository_digest_or_invalid(obj.req("repositoryDigest")?, "repositoryDigest")?;
-    let evidence_context =
-        parse_evidence_context_v2(obj.req("evidenceContext")?, "evidenceContext")?;
+    let evidence_context = parse_context(obj.req("evidenceContext")?, "evidenceContext")?;
     let policy = parse_manifest_policy(obj.req("policy")?, "policy")?;
     let worlds = parse_array(
         obj.req("worlds")?,
@@ -1083,8 +1058,14 @@ pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceMan
     let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
     let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
     let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, false, false, false, "adapter")?;
-    let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, false, "isolation")?;
+    let adapter = parse_final_adapter_summary(
+        obj.req("adapter")?,
+        spec.allow_bun,
+        spec.allow_bun_designated,
+        spec.allow_v6_adapters,
+        "adapter",
+    )?;
+    let isolation = parse_isolation(obj.req("isolation")?, "isolation")?;
     let limitations = parse_array(
         obj.req("limitations")?,
         None,
@@ -1093,7 +1074,7 @@ pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceMan
         |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
     )?;
     obj.finish()?;
-    Ok(EvidenceManifestV2 {
+    Ok(ParsedEvidenceManifest {
         schema_version,
         repository_digest,
         evidence_context,
@@ -1108,258 +1089,106 @@ pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceMan
         isolation,
         limitations,
     })
+}
+
+macro_rules! from_parsed_manifest {
+    ($target:ident, $f:ident) => {
+        $target {
+            schema_version: $f.schema_version,
+            repository_digest: $f.repository_digest,
+            evidence_context: $f.evidence_context,
+            policy: $f.policy,
+            worlds: $f.worlds,
+            candidates: $f.candidates,
+            observations: $f.observations,
+            decision: $f.decision,
+            decision_digest: $f.decision_digest,
+            artifact_digest: $f.artifact_digest,
+            adapter: $f.adapter,
+            isolation: $f.isolation,
+            limitations: $f.limitations,
+        }
+    };
+}
+
+pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceManifestV2, String> {
+    let f = parse_evidence_manifest_fields(
+        value,
+        ManifestSchemaSpec {
+            obj_name: "evidenceManifestV2",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V2,
+            allow_bun: false,
+            allow_bun_designated: false,
+            allow_v6_adapters: false,
+        },
+        parse_evidence_context_v2,
+        |v, p| parse_manifest_isolation_v2_or_v4(v, false, p),
+    )?;
+    Ok(from_parsed_manifest!(EvidenceManifestV2, f))
 }
 
 pub fn validate_evidence_manifest_v3_schema(value: &Value) -> Result<EvidenceManifestV3, String> {
-    let mut obj = StrictObj::new(value, "evidenceManifestV3")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V3,
-        "schemaVersion",
+    let f = parse_evidence_manifest_fields(
+        value,
+        ManifestSchemaSpec {
+            obj_name: "evidenceManifestV3",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V3,
+            allow_bun: true,
+            allow_bun_designated: false,
+            allow_v6_adapters: false,
+        },
+        parse_evidence_context_v2,
+        |v, p| parse_manifest_isolation_v2_or_v4(v, false, p),
     )?;
-    let repository_digest =
-        parse_repository_digest_or_invalid(obj.req("repositoryDigest")?, "repositoryDigest")?;
-    let evidence_context =
-        parse_evidence_context_v2(obj.req("evidenceContext")?, "evidenceContext")?;
-    let policy = parse_manifest_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        None,
-        None,
-        "worlds",
-        parse_evidence_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        None,
-        None,
-        "candidates",
-        parse_candidate_assessment,
-    )?;
-    let observations = parse_array(
-        obj.req("observations")?,
-        None,
-        None,
-        "observations",
-        parse_evidence_observation,
-    )?;
-    let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
-    let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
-    let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, false, false, "adapter")?;
-    let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, false, "isolation")?;
-    let limitations = parse_array(
-        obj.req("limitations")?,
-        None,
-        None,
-        "limitations",
-        |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
-    )?;
-    obj.finish()?;
-    Ok(EvidenceManifestV3 {
-        schema_version,
-        repository_digest,
-        evidence_context,
-        policy,
-        worlds,
-        candidates,
-        observations,
-        decision,
-        decision_digest,
-        artifact_digest,
-        adapter,
-        isolation,
-        limitations,
-    })
+    Ok(from_parsed_manifest!(EvidenceManifestV3, f))
 }
 
 pub fn validate_evidence_manifest_v4_schema(value: &Value) -> Result<EvidenceManifestV4, String> {
-    let mut obj = StrictObj::new(value, "evidenceManifestV4")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V4,
-        "schemaVersion",
+    let f = parse_evidence_manifest_fields(
+        value,
+        ManifestSchemaSpec {
+            obj_name: "evidenceManifestV4",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V4,
+            allow_bun: true,
+            allow_bun_designated: true,
+            allow_v6_adapters: false,
+        },
+        parse_evidence_context_v4,
+        |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
     )?;
-    let repository_digest =
-        parse_repository_digest_or_invalid(obj.req("repositoryDigest")?, "repositoryDigest")?;
-    let evidence_context =
-        parse_evidence_context_v4(obj.req("evidenceContext")?, "evidenceContext")?;
-    let policy = parse_manifest_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        None,
-        None,
-        "worlds",
-        parse_evidence_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        None,
-        None,
-        "candidates",
-        parse_candidate_assessment,
-    )?;
-    let observations = parse_array(
-        obj.req("observations")?,
-        None,
-        None,
-        "observations",
-        parse_evidence_observation,
-    )?;
-    let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
-    let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
-    let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, false, "adapter")?;
-    let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, true, "isolation")?;
-    let limitations = parse_array(
-        obj.req("limitations")?,
-        None,
-        None,
-        "limitations",
-        |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
-    )?;
-    obj.finish()?;
-    Ok(EvidenceManifestV4 {
-        schema_version,
-        repository_digest,
-        evidence_context,
-        policy,
-        worlds,
-        candidates,
-        observations,
-        decision,
-        decision_digest,
-        artifact_digest,
-        adapter,
-        isolation,
-        limitations,
-    })
+    Ok(from_parsed_manifest!(EvidenceManifestV4, f))
 }
 
 pub fn validate_evidence_manifest_v5_schema(value: &Value) -> Result<EvidenceManifestV5, String> {
-    let mut obj = StrictObj::new(value, "evidenceManifestV5")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V5,
-        "schemaVersion",
+    let f = parse_evidence_manifest_fields(
+        value,
+        ManifestSchemaSpec {
+            obj_name: "evidenceManifestV5",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V5,
+            allow_bun: true,
+            allow_bun_designated: true,
+            allow_v6_adapters: false,
+        },
+        parse_evidence_context_v5,
+        |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
     )?;
-    let repository_digest =
-        parse_repository_digest_or_invalid(obj.req("repositoryDigest")?, "repositoryDigest")?;
-    let evidence_context =
-        parse_evidence_context_v5(obj.req("evidenceContext")?, "evidenceContext")?;
-    let policy = parse_manifest_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        None,
-        None,
-        "worlds",
-        parse_evidence_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        None,
-        None,
-        "candidates",
-        parse_candidate_assessment,
-    )?;
-    let observations = parse_array(
-        obj.req("observations")?,
-        None,
-        None,
-        "observations",
-        parse_evidence_observation,
-    )?;
-    let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
-    let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
-    let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, false, "adapter")?;
-    let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, true, "isolation")?;
-    let limitations = parse_array(
-        obj.req("limitations")?,
-        None,
-        None,
-        "limitations",
-        |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
-    )?;
-    obj.finish()?;
-    Ok(EvidenceManifestV5 {
-        schema_version,
-        repository_digest,
-        evidence_context,
-        policy,
-        worlds,
-        candidates,
-        observations,
-        decision,
-        decision_digest,
-        artifact_digest,
-        adapter,
-        isolation,
-        limitations,
-    })
+    Ok(from_parsed_manifest!(EvidenceManifestV5, f))
 }
 
 pub fn validate_evidence_manifest_v6_schema(value: &Value) -> Result<EvidenceManifestV6, String> {
-    let mut obj = StrictObj::new(value, "evidenceManifestV6")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V6,
-        "schemaVersion",
+    let f = parse_evidence_manifest_fields(
+        value,
+        ManifestSchemaSpec {
+            obj_name: "evidenceManifestV6",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V6,
+            allow_bun: true,
+            allow_bun_designated: true,
+            allow_v6_adapters: true,
+        },
+        parse_evidence_context_v5,
+        |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
     )?;
-    let repository_digest =
-        parse_repository_digest_or_invalid(obj.req("repositoryDigest")?, "repositoryDigest")?;
-    let evidence_context =
-        parse_evidence_context_v5(obj.req("evidenceContext")?, "evidenceContext")?;
-    let policy = parse_manifest_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        None,
-        None,
-        "worlds",
-        parse_evidence_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        None,
-        None,
-        "candidates",
-        parse_candidate_assessment,
-    )?;
-    let observations = parse_array(
-        obj.req("observations")?,
-        None,
-        None,
-        "observations",
-        parse_evidence_observation,
-    )?;
-    let decision = parse_manifest_decision(obj.req("decision")?, "decision")?;
-    let decision_digest = parse_sha256_digest(obj.req("decisionDigest")?, "decisionDigest")?;
-    let artifact_digest = parse_sha256_digest(obj.req("artifactDigest")?, "artifactDigest")?;
-    let adapter = parse_final_adapter_summary(obj.req("adapter")?, true, true, true, "adapter")?;
-    let isolation = parse_manifest_isolation_v2_or_v4(obj.req("isolation")?, true, "isolation")?;
-    let limitations = parse_array(
-        obj.req("limitations")?,
-        None,
-        None,
-        "limitations",
-        |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
-    )?;
-    obj.finish()?;
-    Ok(EvidenceManifestV6 {
-        schema_version,
-        repository_digest,
-        evidence_context,
-        policy,
-        worlds,
-        candidates,
-        observations,
-        decision,
-        decision_digest,
-        artifact_digest,
-        adapter,
-        isolation,
-        limitations,
-    })
+    Ok(from_parsed_manifest!(EvidenceManifestV6, f))
 }
 
 // ---- Consistency helpers ----
@@ -1504,74 +1333,100 @@ pub fn parse_evidence_manifest(value: &Value) -> Result<EvidenceManifest, Contra
     Ok(m)
 }
 
-pub fn parse_evidence_manifest_v2(value: &Value) -> Result<EvidenceManifestV2, ContractError> {
-    let m = validate_evidence_manifest_v2_schema(value)
-        .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
+struct ManifestV2ConsistencyInput<'a> {
+    decision: &'a ManifestDecision,
+    repository_digest: &'a str,
+    policy_version: &'a str,
+    adapter: &'a FinalAdapterSummary,
+    ctx_adapter: &'a EvidenceContextAdapter,
+    ctx_execution: &'a EvidenceContextExecutionV2,
+    ctx_worlds: &'a [EvidenceContextWorld],
+    worlds: &'a [EvidenceWorld],
+    candidates: &'a [CandidateAssessment],
+    observations: &'a [EvidenceObservation],
+    isolation: &'a ManifestIsolation,
+}
+
+fn assert_manifest_v2_plus_consistent(
+    input: &ManifestV2ConsistencyInput<'_>,
+) -> Result<(), ContractError> {
     if !manifest_summaries_are_consistent(
-        &m.decision.status,
-        &m.repository_digest,
-        &m.policy.policy_version,
-        &m.adapter,
-        &m.evidence_context.adapter,
-        m.isolation.level(),
-        &m.evidence_context.execution.isolation,
+        &input.decision.status,
+        input.repository_digest,
+        input.policy_version,
+        input.adapter,
+        input.ctx_adapter,
+        input.isolation.level(),
+        &input.ctx_execution.isolation,
     ) || !manifest_references_are_consistent(
-        &m.worlds,
-        &m.evidence_context.worlds,
-        &m.candidates,
-        &m.observations,
-        &m.decision.selected_candidate_ids,
-    ) || !execution_backend_is_consistent(&m.evidence_context.execution, &m.isolation)
+        input.worlds,
+        input.ctx_worlds,
+        input.candidates,
+        input.observations,
+        &input.decision.selected_candidate_ids,
+    ) || !execution_backend_is_consistent(input.ctx_execution, input.isolation)
     {
         return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
     }
+    Ok(())
+}
+
+fn assert_repository_v5_snapshot_consistent(
+    repo: &RepositorySnapshotRecordV5,
+) -> Result<(), ContractError> {
+    let edges: Vec<String> = repo
+        .unbounded_closure_edges
+        .iter()
+        .map(|e| format!("{}\0{}", e.file, e.reason))
+        .collect();
+    if !strictly_sorted_utf16(&repo.omitted_links)
+        || !strictly_sorted_utf16(&repo.include)
+        || !strictly_sorted_utf16(&edges)
+        || (repo.snapshot != "test-closure"
+            && (!repo.include.is_empty() || !repo.unbounded_closure_edges.is_empty()))
+    {
+        return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
+    }
+    Ok(())
+}
+
+macro_rules! assert_v2_manifest {
+    ($m:expr) => {
+        assert_manifest_v2_plus_consistent(&ManifestV2ConsistencyInput {
+            decision: &$m.decision,
+            repository_digest: &$m.repository_digest,
+            policy_version: &$m.policy.policy_version,
+            adapter: &$m.adapter,
+            ctx_adapter: &$m.evidence_context.adapter,
+            ctx_execution: &$m.evidence_context.execution,
+            ctx_worlds: &$m.evidence_context.worlds,
+            worlds: &$m.worlds,
+            candidates: &$m.candidates,
+            observations: &$m.observations,
+            isolation: &$m.isolation,
+        })
+    };
+}
+
+pub fn parse_evidence_manifest_v2(value: &Value) -> Result<EvidenceManifestV2, ContractError> {
+    let m = validate_evidence_manifest_v2_schema(value)
+        .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
+    assert_v2_manifest!(m)?;
     Ok(m)
 }
 
 pub fn parse_evidence_manifest_v3(value: &Value) -> Result<EvidenceManifestV3, ContractError> {
     let m = validate_evidence_manifest_v3_schema(value)
         .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
-    if !manifest_summaries_are_consistent(
-        &m.decision.status,
-        &m.repository_digest,
-        &m.policy.policy_version,
-        &m.adapter,
-        &m.evidence_context.adapter,
-        m.isolation.level(),
-        &m.evidence_context.execution.isolation,
-    ) || !manifest_references_are_consistent(
-        &m.worlds,
-        &m.evidence_context.worlds,
-        &m.candidates,
-        &m.observations,
-        &m.decision.selected_candidate_ids,
-    ) || !execution_backend_is_consistent(&m.evidence_context.execution, &m.isolation)
-    {
-        return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
-    }
+    assert_v2_manifest!(m)?;
     Ok(m)
 }
 
 pub fn parse_evidence_manifest_v4(value: &Value) -> Result<EvidenceManifestV4, ContractError> {
     let m = validate_evidence_manifest_v4_schema(value)
         .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
-    if !manifest_summaries_are_consistent(
-        &m.decision.status,
-        &m.repository_digest,
-        &m.policy.policy_version,
-        &m.adapter,
-        &m.evidence_context.adapter,
-        m.isolation.level(),
-        &m.evidence_context.execution.isolation,
-    ) || !manifest_references_are_consistent(
-        &m.worlds,
-        &m.evidence_context.worlds,
-        &m.candidates,
-        &m.observations,
-        &m.decision.selected_candidate_ids,
-    ) || !execution_backend_is_consistent(&m.evidence_context.execution, &m.isolation)
-        || !strictly_sorted_utf16(&m.evidence_context.repository.omitted_links)
-    {
+    assert_v2_manifest!(m)?;
+    if !strictly_sorted_utf16(&m.evidence_context.repository.omitted_links) {
         return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
     }
     Ok(m)
@@ -1580,70 +1435,16 @@ pub fn parse_evidence_manifest_v4(value: &Value) -> Result<EvidenceManifestV4, C
 pub fn parse_evidence_manifest_v5(value: &Value) -> Result<EvidenceManifestV5, ContractError> {
     let m = validate_evidence_manifest_v5_schema(value)
         .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
-    let repo = &m.evidence_context.repository;
-    let edges: Vec<String> = repo
-        .unbounded_closure_edges
-        .iter()
-        .map(|e| format!("{}\0{}", e.file, e.reason))
-        .collect();
-    if !manifest_summaries_are_consistent(
-        &m.decision.status,
-        &m.repository_digest,
-        &m.policy.policy_version,
-        &m.adapter,
-        &m.evidence_context.adapter,
-        m.isolation.level(),
-        &m.evidence_context.execution.isolation,
-    ) || !manifest_references_are_consistent(
-        &m.worlds,
-        &m.evidence_context.worlds,
-        &m.candidates,
-        &m.observations,
-        &m.decision.selected_candidate_ids,
-    ) || !execution_backend_is_consistent(&m.evidence_context.execution, &m.isolation)
-        || !strictly_sorted_utf16(&repo.omitted_links)
-        || !strictly_sorted_utf16(&repo.include)
-        || !strictly_sorted_utf16(&edges)
-        || (repo.snapshot != "test-closure"
-            && (!repo.include.is_empty() || !repo.unbounded_closure_edges.is_empty()))
-    {
-        return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
-    }
+    assert_v2_manifest!(m)?;
+    assert_repository_v5_snapshot_consistent(&m.evidence_context.repository)?;
     Ok(m)
 }
 
 pub fn parse_evidence_manifest_v6(value: &Value) -> Result<EvidenceManifestV6, ContractError> {
     let m = validate_evidence_manifest_v6_schema(value)
         .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
-    let repo = &m.evidence_context.repository;
-    let edges: Vec<String> = repo
-        .unbounded_closure_edges
-        .iter()
-        .map(|e| format!("{}\0{}", e.file, e.reason))
-        .collect();
-    if !manifest_summaries_are_consistent(
-        &m.decision.status,
-        &m.repository_digest,
-        &m.policy.policy_version,
-        &m.adapter,
-        &m.evidence_context.adapter,
-        m.isolation.level(),
-        &m.evidence_context.execution.isolation,
-    ) || !manifest_references_are_consistent(
-        &m.worlds,
-        &m.evidence_context.worlds,
-        &m.candidates,
-        &m.observations,
-        &m.decision.selected_candidate_ids,
-    ) || !execution_backend_is_consistent(&m.evidence_context.execution, &m.isolation)
-        || !strictly_sorted_utf16(&repo.omitted_links)
-        || !strictly_sorted_utf16(&repo.include)
-        || !strictly_sorted_utf16(&edges)
-        || (repo.snapshot != "test-closure"
-            && (!repo.include.is_empty() || !repo.unbounded_closure_edges.is_empty()))
-    {
-        return Err(ContractError::code_only("EVIDENCE_MANIFEST_INCONSISTENT"));
-    }
+    assert_v2_manifest!(m)?;
+    assert_repository_v5_snapshot_consistent(&m.evidence_context.repository)?;
     Ok(m)
 }
 

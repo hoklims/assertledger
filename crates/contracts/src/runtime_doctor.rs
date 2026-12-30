@@ -189,10 +189,12 @@ fn validate_doctor_invariants(
     if executed.is_empty() || executed.len() > EXECUTED_CHECK_ORDER.len() {
         return Err(RuntimeDoctorError::InvariantInvalid);
     }
-    for (idx, check) in executed.iter().enumerate() {
-        if check.id != EXECUTED_CHECK_ORDER[idx] {
-            return Err(RuntimeDoctorError::InvariantInvalid);
-        }
+    if executed
+        .iter()
+        .zip(EXECUTED_CHECK_ORDER.iter())
+        .any(|(check, expected_id)| check.id != *expected_id)
+    {
+        return Err(RuntimeDoctorError::InvariantInvalid);
     }
     if limitation.id != "repository-campaign"
         || limitation.status != "LIMITATION"

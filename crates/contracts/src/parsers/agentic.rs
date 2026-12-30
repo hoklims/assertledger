@@ -43,6 +43,58 @@ fn assert_unique_strings<'a>(
     Ok(())
 }
 
+fn val_get<'a>(value: &'a Value, key: &str, code: &str) -> Result<&'a Value, ContractError> {
+    value.get(key).ok_or_else(|| ContractError::code_only(code))
+}
+
+fn val_array<'a>(value: &'a Value, key: &str, code: &str) -> Result<&'a [Value], ContractError> {
+    val_get(value, key, code)?
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| ContractError::code_only(code))
+}
+
+fn val_str<'a>(value: &'a Value, key: &str, code: &str) -> Result<&'a str, ContractError> {
+    val_get(value, key, code)?
+        .as_str()
+        .ok_or_else(|| ContractError::code_only(code))
+}
+
+fn val_as_str<'a>(value: &'a Value, code: &str) -> Result<&'a str, ContractError> {
+    value.as_str().ok_or_else(|| ContractError::code_only(code))
+}
+
+fn val_int(value: &Value, key: &str, code: &str) -> Result<i64, ContractError> {
+    parse_js_safe_int(val_get(value, key, code)?).ok_or_else(|| ContractError::code_only(code))
+}
+
+fn collect_strs<'a>(items: &'a [Value], code: &str) -> Result<Vec<&'a str>, ContractError> {
+    items.iter().map(|v| val_as_str(v, code)).collect()
+}
+
+fn collect_field_strs<'a>(
+    items: &'a [Value],
+    key: &str,
+    code: &str,
+) -> Result<Vec<&'a str>, ContractError> {
+    items.iter().map(|v| val_str(v, key, code)).collect()
+}
+
+fn validate_corpus_stratum_head(s: &mut StrictObj<'_>) -> Result<(), String> {
+    parse_identifier(s.req("sourceId")?, &s.field_path("sourceId"))?;
+    parse_sha256_digest(
+        s.req("sourceIdentityDigest")?,
+        &s.field_path("sourceIdentityDigest"),
+    )?;
+    parse_int_range(
+        s.req("calibrationCount")?,
+        1,
+        99_999,
+        &s.field_path("calibrationCount"),
+    )?;
+    Ok(())
+}
+
 // ============================================================================
 // Agentic Corpus: TrustPolicy, Provenance, Allocation, Commitment, Reveal
 // ============================================================================
@@ -106,42 +158,26 @@ pub fn validate_agentic_corpus_trust_policy_schema(value: &Value) -> Result<(), 
 
 /// Port of `parseAgenticCorpusTrustPolicy` (`src/contracts/index.ts:4138`).
 pub fn parse_agentic_corpus_trust_policy(value: &Value) -> Result<Value, ContractError> {
+    let code = "AGENTIC_CORPUS_TRUST_POLICY_INVALID";
     validate_agentic_corpus_trust_policy_schema(value)
-        .map_err(|err| ContractError::with_detail("AGENTIC_CORPUS_TRUST_POLICY_INVALID", err))?;
-    let keys = value["keys"].as_array().unwrap();
-    let sources = value["sources"].as_array().unwrap();
+        .map_err(|err| ContractError::with_detail(code, err))?;
+    let keys = val_array(value, "keys", code)?;
+    let sources = val_array(value, "sources", code)?;
+    assert_unique_strings(collect_field_strs(keys, "keyId", code)?, code)?;
+    assert_unique_strings(collect_field_strs(sources, "sourceId", code)?, code)?;
     assert_unique_strings(
-        keys.iter().map(|k| k["keyId"].as_str().unwrap()),
-        "AGENTIC_CORPUS_TRUST_POLICY_INVALID",
-    )?;
-    assert_unique_strings(
-        sources.iter().map(|s| s["sourceId"].as_str().unwrap()),
-        "AGENTIC_CORPUS_TRUST_POLICY_INVALID",
-    )?;
-    assert_unique_strings(
-        sources
-            .iter()
-            .map(|s| s["sourceIdentityDigest"].as_str().unwrap()),
-        "AGENTIC_CORPUS_TRUST_POLICY_INVALID",
+        collect_field_strs(sources, "sourceIdentityDigest", code)?,
+        code,
     )?;
     for k in keys {
-        let roles = k["roles"].as_array().unwrap();
-        assert_unique_strings(
-            roles.iter().map(|r| r.as_str().unwrap()),
-            "AGENTIC_CORPUS_TRUST_POLICY_INVALID",
-        )?;
+        let roles = val_array(k, "roles", code)?;
+        assert_unique_strings(collect_strs(roles, code)?, code)?;
     }
     for s in sources {
-        let authors = s["authorizedAuthorSubjectIds"].as_array().unwrap();
-        let reviewers = s["authorizedReviewerSubjectIds"].as_array().unwrap();
-        assert_unique_strings(
-            authors.iter().map(|a| a.as_str().unwrap()),
-            "AGENTIC_CORPUS_TRUST_POLICY_INVALID",
-        )?;
-        assert_unique_strings(
-            reviewers.iter().map(|r| r.as_str().unwrap()),
-            "AGENTIC_CORPUS_TRUST_POLICY_INVALID",
-        )?;
+        let authors = val_array(s, "authorizedAuthorSubjectIds", code)?;
+        let reviewers = val_array(s, "authorizedReviewerSubjectIds", code)?;
+        assert_unique_strings(collect_strs(authors, code)?, code)?;
+        assert_unique_strings(collect_strs(reviewers, code)?, code)?;
     }
     Ok(value.clone())
 }
@@ -193,13 +229,12 @@ pub fn validate_agentic_corpus_provenance_schema(value: &Value) -> Result<(), St
 }
 
 pub fn parse_agentic_corpus_provenance(value: &Value) -> Result<Value, ContractError> {
+    let code = "AGENTIC_CORPUS_PROVENANCE_INVALID";
     validate_agentic_corpus_provenance_schema(value)
-        .map_err(|err| ContractError::with_detail("AGENTIC_CORPUS_PROVENANCE_INVALID", err))?;
-    let digests = value["execution"]["evidenceDigests"].as_array().unwrap();
-    assert_unique_strings(
-        digests.iter().map(|d| d.as_str().unwrap()),
-        "AGENTIC_CORPUS_PROVENANCE_INVALID",
-    )?;
+        .map_err(|err| ContractError::with_detail(code, err))?;
+    let execution = val_get(value, "execution", code)?;
+    let digests = val_array(execution, "evidenceDigests", code)?;
+    assert_unique_strings(collect_strs(digests, code)?, code)?;
     Ok(value.clone())
 }
 
@@ -216,17 +251,7 @@ pub fn validate_agentic_corpus_allocation_request_schema(value: &Value) -> Resul
         "strata",
         |item, p| {
             let mut s = StrictObj::new(item, p)?;
-            parse_identifier(s.req("sourceId")?, &s.field_path("sourceId"))?;
-            parse_sha256_digest(
-                s.req("sourceIdentityDigest")?,
-                &s.field_path("sourceIdentityDigest"),
-            )?;
-            parse_int_range(
-                s.req("calibrationCount")?,
-                1,
-                99_999,
-                &s.field_path("calibrationCount"),
-            )?;
+            validate_corpus_stratum_head(&mut s)?;
             parse_array(
                 s.req("caseIds")?,
                 Some(2),
@@ -244,43 +269,25 @@ pub fn validate_agentic_corpus_allocation_request_schema(value: &Value) -> Resul
 
 /// Port of `parseAgenticCorpusAllocationRequest` (`src/contracts/index.ts:4185`).
 pub fn parse_agentic_corpus_allocation_request(value: &Value) -> Result<Value, ContractError> {
-    validate_agentic_corpus_allocation_request_schema(value).map_err(|err| {
-        ContractError::with_detail("AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID", err)
-    })?;
-    let strata = value["strata"].as_array().unwrap();
-    assert_portable_identifier_collection(
-        strata.iter().map(|s| s["sourceId"].as_str().unwrap()),
-        "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID",
-    )?;
+    let code = "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID";
+    validate_agentic_corpus_allocation_request_schema(value)
+        .map_err(|err| ContractError::with_detail(code, err))?;
+    let strata = val_array(value, "strata", code)?;
+    assert_portable_identifier_collection(collect_field_strs(strata, "sourceId", code)?, code)?;
     assert_unique_strings(
-        strata
-            .iter()
-            .map(|s| s["sourceIdentityDigest"].as_str().unwrap()),
-        "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID",
+        collect_field_strs(strata, "sourceIdentityDigest", code)?,
+        code,
     )?;
-    let all_case_ids: Vec<&str> = strata
-        .iter()
-        .flat_map(|s| {
-            s["caseIds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_str().unwrap())
-        })
-        .collect();
-    assert_portable_identifier_collection(
-        all_case_ids,
-        "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID",
-    )?;
+    let mut all_case_ids = Vec::new();
     for s in strata {
-        let cal_count = parse_js_safe_int(&s["calibrationCount"]).unwrap();
-        let case_len = s["caseIds"].as_array().unwrap().len() as i64;
-        if cal_count >= case_len {
-            return Err(ContractError::code_only(
-                "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID",
-            ));
+        let case_ids = val_array(s, "caseIds", code)?;
+        all_case_ids.extend(collect_strs(case_ids, code)?);
+        let cal_count = val_int(s, "calibrationCount", code)?;
+        if cal_count >= case_ids.len() as i64 {
+            return Err(ContractError::code_only(code));
         }
     }
+    assert_portable_identifier_collection(all_case_ids, code)?;
     Ok(value.clone())
 }
 
@@ -309,17 +316,7 @@ pub fn validate_agentic_corpus_allocation_schema(value: &Value) -> Result<(), St
         "strata",
         |item, p| {
             let mut s = StrictObj::new(item, p)?;
-            parse_identifier(s.req("sourceId")?, &s.field_path("sourceId"))?;
-            parse_sha256_digest(
-                s.req("sourceIdentityDigest")?,
-                &s.field_path("sourceIdentityDigest"),
-            )?;
-            parse_int_range(
-                s.req("calibrationCount")?,
-                1,
-                99_999,
-                &s.field_path("calibrationCount"),
-            )?;
+            validate_corpus_stratum_head(&mut s)?;
             parse_array(
                 s.req("sourceCaseIds")?,
                 Some(2),
@@ -388,85 +385,53 @@ pub fn validate_agentic_corpus_allocation_schema(value: &Value) -> Result<(), St
 }
 
 pub fn parse_agentic_corpus_allocation(value: &Value) -> Result<Value, ContractError> {
-    validate_agentic_corpus_allocation_schema(value)
-        .map_err(|err| ContractError::with_detail("AGENTIC_CORPUS_ALLOCATION_INVALID", err))?;
     let code = "AGENTIC_CORPUS_ALLOCATION_INVALID";
-    let cal_count = parse_js_safe_int(&value["calibrationCount"]).unwrap();
-    let src_ids = value["sourceCaseIds"].as_array().unwrap();
-    let cal_ids = value["calibrationCaseIds"].as_array().unwrap();
-    let hold_ids = value["holdoutCaseIds"].as_array().unwrap();
-    let assignments = value["assignments"].as_array().unwrap();
-    let strata = value["strata"].as_array().unwrap();
-    let stratum_cal_sum: i64 = strata
-        .iter()
-        .map(|s| parse_js_safe_int(&s["calibrationCount"]).unwrap())
-        .sum();
-    let stratum_src: Vec<&str> = strata
-        .iter()
-        .flat_map(|s| {
-            s["sourceCaseIds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_str().unwrap())
-        })
-        .collect();
-    let stratum_cal: Vec<&str> = strata
-        .iter()
-        .flat_map(|s| {
-            s["calibrationCaseIds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_str().unwrap())
-        })
-        .collect();
-    let stratum_hold: Vec<&str> = strata
-        .iter()
-        .flat_map(|s| {
-            s["holdoutCaseIds"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|c| c.as_str().unwrap())
-        })
-        .collect();
-    let bad = cal_count != stratum_cal_sum
+    validate_agentic_corpus_allocation_schema(value)
+        .map_err(|err| ContractError::with_detail(code, err))?;
+    let cal_count = val_int(value, "calibrationCount", code)?;
+    let src_ids = val_array(value, "sourceCaseIds", code)?;
+    let cal_ids = val_array(value, "calibrationCaseIds", code)?;
+    let hold_ids = val_array(value, "holdoutCaseIds", code)?;
+    let assignments = val_array(value, "assignments", code)?;
+    let strata = val_array(value, "strata", code)?;
+    let mut stratum_cal_sum = 0i64;
+    let mut stratum_src = Vec::new();
+    let mut stratum_cal = Vec::new();
+    let mut stratum_hold = Vec::new();
+    for s in strata {
+        let sc = val_int(s, "calibrationCount", code)?;
+        let s_src = val_array(s, "sourceCaseIds", code)?;
+        let s_cal = val_array(s, "calibrationCaseIds", code)?;
+        let s_hold = val_array(s, "holdoutCaseIds", code)?;
+        let ss = s_src.len() as i64;
+        if sc >= ss || s_cal.len() as i64 != sc || s_hold.len() as i64 != ss - sc {
+            return Err(ContractError::code_only(code));
+        }
+        stratum_cal_sum += sc;
+        stratum_src.extend(collect_strs(s_src, code)?);
+        stratum_cal.extend(collect_strs(s_cal, code)?);
+        stratum_hold.extend(collect_strs(s_hold, code)?);
+    }
+    if cal_count != stratum_cal_sum
         || cal_ids.len() as i64 != cal_count
         || hold_ids.len() as i64 != (src_ids.len() as i64) - cal_count
         || assignments.len() != src_ids.len()
-        || strata.iter().any(|s| {
-            let sc = parse_js_safe_int(&s["calibrationCount"]).unwrap();
-            let ss = s["sourceCaseIds"].as_array().unwrap().len() as i64;
-            let scal = s["calibrationCaseIds"].as_array().unwrap().len() as i64;
-            let shold = s["holdoutCaseIds"].as_array().unwrap().len() as i64;
-            sc >= ss || scal != sc || shold != ss - sc
-        });
-    if bad {
+    {
         return Err(ContractError::code_only(code));
     }
-    assert_unique_strings(strata.iter().map(|s| s["sourceId"].as_str().unwrap()), code)?;
+    assert_unique_strings(collect_field_strs(strata, "sourceId", code)?, code)?;
     assert_unique_strings(
-        strata
-            .iter()
-            .map(|s| s["sourceIdentityDigest"].as_str().unwrap()),
+        collect_field_strs(strata, "sourceIdentityDigest", code)?,
         code,
     )?;
     assert_unique_strings(stratum_src, code)?;
     assert_unique_strings(stratum_cal, code)?;
     assert_unique_strings(stratum_hold, code)?;
-    assert_portable_identifier_collection(src_ids.iter().map(|v| v.as_str().unwrap()), code)?;
-    assert_portable_identifier_collection(
-        cal_ids
-            .iter()
-            .chain(hold_ids.iter())
-            .map(|v| v.as_str().unwrap()),
-        code,
-    )?;
-    assert_portable_identifier_collection(
-        assignments.iter().map(|a| a["caseId"].as_str().unwrap()),
-        code,
-    )?;
+    assert_portable_identifier_collection(collect_strs(src_ids, code)?, code)?;
+    let mut partition_ids = collect_strs(cal_ids, code)?;
+    partition_ids.extend(collect_strs(hold_ids, code)?);
+    assert_portable_identifier_collection(partition_ids, code)?;
+    assert_portable_identifier_collection(collect_field_strs(assignments, "caseId", code)?, code)?;
     Ok(value.clone())
 }
 
@@ -555,17 +520,7 @@ pub fn parse_agentic_corpus_allocation_commitment(value: &Value) -> Result<Value
             "strata",
             |item, p| {
                 let mut s = StrictObj::new(item, p)?;
-                parse_identifier(s.req("sourceId")?, &s.field_path("sourceId"))?;
-                parse_sha256_digest(
-                    s.req("sourceIdentityDigest")?,
-                    &s.field_path("sourceIdentityDigest"),
-                )?;
-                parse_int_range(
-                    s.req("calibrationCount")?,
-                    1,
-                    99_999,
-                    &s.field_path("calibrationCount"),
-                )?;
+                validate_corpus_stratum_head(&mut s)?;
                 s.finish()?;
                 Ok(())
             },
@@ -597,47 +552,40 @@ pub fn parse_agentic_corpus_allocation_commitment(value: &Value) -> Result<Value
         Ok(())
     };
     validate().map_err(|err| ContractError::with_detail(code, err))?;
-    let case_set = value["caseSet"].as_array().unwrap();
-    let signers = value["signers"].as_array().unwrap();
-    let strata = value["strata"].as_array().unwrap();
-    assert_portable_identifier_collection(
-        case_set.iter().map(|c| c["caseId"].as_str().unwrap()),
-        code,
-    )?;
-    assert_unique_strings(signers.iter().map(|s| s["keyId"].as_str().unwrap()), code)?;
-    assert_unique_strings(signers.iter().map(|s| s["role"].as_str().unwrap()), code)?;
-    assert_portable_identifier_collection(
-        strata.iter().map(|s| s["sourceId"].as_str().unwrap()),
-        code,
-    )?;
+    let case_set = val_array(value, "caseSet", code)?;
+    let signers = val_array(value, "signers", code)?;
+    let strata = val_array(value, "strata", code)?;
+    assert_portable_identifier_collection(collect_field_strs(case_set, "caseId", code)?, code)?;
+    assert_unique_strings(collect_field_strs(signers, "keyId", code)?, code)?;
+    assert_unique_strings(collect_field_strs(signers, "role", code)?, code)?;
+    assert_portable_identifier_collection(collect_field_strs(strata, "sourceId", code)?, code)?;
     assert_unique_strings(
-        strata
-            .iter()
-            .map(|s| s["sourceIdentityDigest"].as_str().unwrap()),
+        collect_field_strs(strata, "sourceIdentityDigest", code)?,
         code,
     )?;
     let mut counts: HashMap<String, i64> = HashMap::new();
     for item in case_set {
         let key = format!(
             "{}\0{}",
-            item["sourceId"].as_str().unwrap(),
-            item["sourceIdentityDigest"].as_str().unwrap()
+            val_str(item, "sourceId", code)?,
+            val_str(item, "sourceIdentityDigest", code)?
         );
         *counts.entry(key).or_insert(0) += 1;
     }
-    if strata.len() != counts.len()
-        || strata.iter().any(|s| {
-            let key = format!(
-                "{}\0{}",
-                s["sourceId"].as_str().unwrap(),
-                s["sourceIdentityDigest"].as_str().unwrap()
-            );
-            let count = counts.get(&key).copied().unwrap_or(0);
-            let cal = parse_js_safe_int(&s["calibrationCount"]).unwrap();
-            count < 2 || cal >= count
-        })
-    {
+    if strata.len() != counts.len() {
         return Err(ContractError::code_only(code));
+    }
+    for s in strata {
+        let key = format!(
+            "{}\0{}",
+            val_str(s, "sourceId", code)?,
+            val_str(s, "sourceIdentityDigest", code)?
+        );
+        let count = counts.get(&key).copied().unwrap_or(0);
+        let cal = val_int(s, "calibrationCount", code)?;
+        if count < 2 || cal >= count {
+            return Err(ContractError::code_only(code));
+        }
     }
     Ok(value.clone())
 }
@@ -661,8 +609,8 @@ pub fn parse_agentic_corpus_allocation_reveal(value: &Value) -> Result<Value, Co
         Ok(())
     };
     validate().map_err(|err| ContractError::with_detail(code, err))?;
-    let shares = value["shares"].as_array().unwrap();
-    assert_unique_strings(shares.iter().map(|s| s["keyId"].as_str().unwrap()), code)?;
+    let shares = val_array(value, "shares", code)?;
+    assert_unique_strings(collect_field_strs(shares, "keyId", code)?, code)?;
     Ok(value.clone())
 }
 
@@ -767,6 +715,202 @@ pub fn parse_agentic_profile_request(value: &Value) -> Result<Value, ContractErr
     Ok(value.clone())
 }
 
+fn validate_profile_target_strength_fields(obj: &mut StrictObj<'_>) -> Result<(), String> {
+    parse_int_range(
+        obj.req("targetWeightKilled")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &obj.field_path("targetWeightKilled"),
+    )?;
+    parse_int_range(
+        obj.req("totalTargetWeight")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &obj.field_path("totalTargetWeight"),
+    )?;
+    parse_int_range(
+        obj.req("targetWeightPermille")?,
+        0,
+        1_000,
+        &obj.field_path("targetWeightPermille"),
+    )?;
+    parse_int_range(
+        obj.req("requiredTargetsKilled")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &obj.field_path("requiredTargetsKilled"),
+    )?;
+    parse_int_range(
+        obj.req("requiredTargetsTotal")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &obj.field_path("requiredTargetsTotal"),
+    )?;
+    parse_array(
+        obj.req("killedTargetIds")?,
+        None,
+        None,
+        &obj.field_path("killedTargetIds"),
+        parse_identifier,
+    )?;
+    Ok(())
+}
+
+fn validate_profile_consistency(
+    value: &Value,
+    path: &str,
+    max_attempts: i64,
+) -> Result<(), String> {
+    let mut con = StrictObj::new(value, path)?;
+    parse_enum_str(
+        con.req("claim")?,
+        &["OBSERVED_CONSISTENT", "OBSERVED_INCONSISTENT"],
+        &con.field_path("claim"),
+    )?;
+    parse_int_range(
+        con.req("attempts")?,
+        0,
+        max_attempts,
+        &con.field_path("attempts"),
+    )?;
+    con.finish()
+}
+
+fn validate_profile_portfolio_coverage_fields(pf: &mut StrictObj<'_>) -> Result<(), String> {
+    parse_int_range(
+        pf.req("targetWeight")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &pf.field_path("targetWeight"),
+    )?;
+    parse_int_range(
+        pf.req("targetWeightPermille")?,
+        0,
+        1_000,
+        &pf.field_path("targetWeightPermille"),
+    )?;
+    parse_int_range(
+        pf.req("requiredTargetsKilled")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &pf.field_path("requiredTargetsKilled"),
+    )?;
+    parse_int_range(
+        pf.req("requiredTargetsTotal")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &pf.field_path("requiredTargetsTotal"),
+    )?;
+    Ok(())
+}
+
+fn validate_profile_v1_candidate(item: &Value, p: &str) -> Result<(), String> {
+    let mut c = StrictObj::new(item, p)?;
+    parse_identifier(c.req("id")?, &c.field_path("id"))?;
+    parse_enum_str(
+        c.req("evidenceStatus")?,
+        &[
+            "ELIGIBLE",
+            "UNSTABLE",
+            "INCONCLUSIVE",
+            "INVALID",
+            "WEAK_ORACLE",
+        ],
+        &c.field_path("evidenceStatus"),
+    )?;
+    parse_enum_str(
+        c.req("classification")?,
+        &[
+            "QUALIFIED",
+            "BUDGET_MISSED",
+            "INSUFFICIENT_TIMING_EVIDENCE",
+            "NOT_QUALIFIED",
+        ],
+        &c.field_path("classification"),
+    )?;
+    parse_array(
+        c.req("satisfiedLaneIds")?,
+        None,
+        None,
+        &c.field_path("satisfiedLaneIds"),
+        parse_identifier,
+    )?;
+    if let Some(v) = c.req_nullable("bestLaneId")? {
+        parse_identifier(v, &c.field_path("bestLaneId"))?;
+    }
+    validate_profile_target_strength_fields(&mut c)?;
+    parse_int_range(
+        c.req("marginalTargetWeight")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &c.field_path("marginalTargetWeight"),
+    )?;
+    validate_profile_consistency(
+        c.req("consistency")?,
+        &c.field_path("consistency"),
+        MAX_SAFE_INTEGER,
+    )?;
+    {
+        let mut lat = StrictObj::new(c.req("latency")?, &c.field_path("latency"))?;
+        parse_literal_str(
+            lat.req("kind")?,
+            "RECORDED_REFERENCE_WALL_TIME",
+            &lat.field_path("kind"),
+        )?;
+        parse_int_range(
+            lat.req("samples")?,
+            0,
+            MAX_SAFE_INTEGER,
+            &lat.field_path("samples"),
+        )?;
+        for nf in ["minimumMs", "p50Ms", "p95Ms", "maximumMs"] {
+            if let Some(v) = lat.req_nullable(nf)? {
+                parse_finite_nonneg_f64(v).ok_or_else(|| {
+                    format!(
+                        "{}: expected finite non-negative number",
+                        lat.field_path(nf)
+                    )
+                })?;
+            }
+        }
+        parse_finite_nonneg_f64(lat.req("totalCandidateDurationMs")?).ok_or_else(|| {
+            format!(
+                "{}: expected finite non-negative number",
+                lat.field_path("totalCandidateDurationMs")
+            )
+        })?;
+        lat.finish()?;
+    }
+    parse_bool(c.req("paretoFrontier")?, &c.field_path("paretoFrontier"))?;
+    c.finish()
+}
+
+fn validate_profile_v1_portfolio(item: &Value, p: &str) -> Result<(), String> {
+    let mut pf = StrictObj::new(item, p)?;
+    parse_identifier(pf.req("laneId")?, &pf.field_path("laneId"))?;
+    parse_int_range(
+        pf.req("budgetMs")?,
+        1,
+        86_400_000,
+        &pf.field_path("budgetMs"),
+    )?;
+    parse_array(
+        pf.req("selectedCandidateIds")?,
+        None,
+        None,
+        &pf.field_path("selectedCandidateIds"),
+        parse_identifier,
+    )?;
+    parse_finite_nonneg_f64(pf.req("totalReferenceP95Ms")?).ok_or_else(|| {
+        format!(
+            "{}: expected finite non-negative number",
+            pf.field_path("totalReferenceP95Ms")
+        )
+    })?;
+    validate_profile_portfolio_coverage_fields(&mut pf)?;
+    pf.finish()
+}
+
 pub fn parse_agentic_profile_report(value: &Value) -> Result<Value, ContractError> {
     let validate = || -> Result<(crate::types::EvidenceManifest, Vec<(String, i64)>), String> {
         let mut obj = StrictObj::new(value, "agenticProfileReport")?;
@@ -791,191 +935,14 @@ pub fn parse_agentic_profile_report(value: &Value) -> Result<Value, ContractErro
             None,
             None,
             "candidates",
-            |item, p| {
-                let mut c = StrictObj::new(item, p)?;
-                parse_identifier(c.req("id")?, &c.field_path("id"))?;
-                parse_enum_str(
-                    c.req("evidenceStatus")?,
-                    &[
-                        "ELIGIBLE",
-                        "UNSTABLE",
-                        "INCONCLUSIVE",
-                        "INVALID",
-                        "WEAK_ORACLE",
-                    ],
-                    &c.field_path("evidenceStatus"),
-                )?;
-                parse_enum_str(
-                    c.req("classification")?,
-                    &[
-                        "QUALIFIED",
-                        "BUDGET_MISSED",
-                        "INSUFFICIENT_TIMING_EVIDENCE",
-                        "NOT_QUALIFIED",
-                    ],
-                    &c.field_path("classification"),
-                )?;
-                parse_array(
-                    c.req("satisfiedLaneIds")?,
-                    None,
-                    None,
-                    &c.field_path("satisfiedLaneIds"),
-                    parse_identifier,
-                )?;
-                if let Some(v) = c.req_nullable("bestLaneId")? {
-                    parse_identifier(v, &c.field_path("bestLaneId"))?;
-                }
-                parse_int_range(
-                    c.req("targetWeightKilled")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &c.field_path("targetWeightKilled"),
-                )?;
-                parse_int_range(
-                    c.req("totalTargetWeight")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &c.field_path("totalTargetWeight"),
-                )?;
-                parse_int_range(
-                    c.req("targetWeightPermille")?,
-                    0,
-                    1_000,
-                    &c.field_path("targetWeightPermille"),
-                )?;
-                parse_int_range(
-                    c.req("requiredTargetsKilled")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &c.field_path("requiredTargetsKilled"),
-                )?;
-                parse_int_range(
-                    c.req("requiredTargetsTotal")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &c.field_path("requiredTargetsTotal"),
-                )?;
-                parse_array(
-                    c.req("killedTargetIds")?,
-                    None,
-                    None,
-                    &c.field_path("killedTargetIds"),
-                    parse_identifier,
-                )?;
-                parse_int_range(
-                    c.req("marginalTargetWeight")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &c.field_path("marginalTargetWeight"),
-                )?;
-                {
-                    let mut con =
-                        StrictObj::new(c.req("consistency")?, &c.field_path("consistency"))?;
-                    parse_enum_str(
-                        con.req("claim")?,
-                        &["OBSERVED_CONSISTENT", "OBSERVED_INCONSISTENT"],
-                        &con.field_path("claim"),
-                    )?;
-                    parse_int_range(
-                        con.req("attempts")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &con.field_path("attempts"),
-                    )?;
-                    con.finish()?;
-                }
-                {
-                    let mut lat = StrictObj::new(c.req("latency")?, &c.field_path("latency"))?;
-                    parse_literal_str(
-                        lat.req("kind")?,
-                        "RECORDED_REFERENCE_WALL_TIME",
-                        &lat.field_path("kind"),
-                    )?;
-                    parse_int_range(
-                        lat.req("samples")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &lat.field_path("samples"),
-                    )?;
-                    for nf in ["minimumMs", "p50Ms", "p95Ms", "maximumMs"] {
-                        if let Some(v) = lat.req_nullable(nf)? {
-                            parse_finite_nonneg_f64(v).ok_or_else(|| {
-                                format!(
-                                    "{}: expected finite non-negative number",
-                                    lat.field_path(nf)
-                                )
-                            })?;
-                        }
-                    }
-                    parse_finite_nonneg_f64(lat.req("totalCandidateDurationMs")?).ok_or_else(
-                        || {
-                            format!(
-                                "{}: expected finite non-negative number",
-                                lat.field_path("totalCandidateDurationMs")
-                            )
-                        },
-                    )?;
-                    lat.finish()?;
-                }
-                parse_bool(c.req("paretoFrontier")?, &c.field_path("paretoFrontier"))?;
-                c.finish()?;
-                Ok(())
-            },
+            validate_profile_v1_candidate,
         )?;
         parse_array(
             obj.req("portfolios")?,
             None,
             None,
             "portfolios",
-            |item, p| {
-                let mut pf = StrictObj::new(item, p)?;
-                parse_identifier(pf.req("laneId")?, &pf.field_path("laneId"))?;
-                parse_int_range(
-                    pf.req("budgetMs")?,
-                    1,
-                    86_400_000,
-                    &pf.field_path("budgetMs"),
-                )?;
-                parse_array(
-                    pf.req("selectedCandidateIds")?,
-                    None,
-                    None,
-                    &pf.field_path("selectedCandidateIds"),
-                    parse_identifier,
-                )?;
-                parse_finite_nonneg_f64(pf.req("totalReferenceP95Ms")?).ok_or_else(|| {
-                    format!(
-                        "{}: expected finite non-negative number",
-                        pf.field_path("totalReferenceP95Ms")
-                    )
-                })?;
-                parse_int_range(
-                    pf.req("targetWeight")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("targetWeight"),
-                )?;
-                parse_int_range(
-                    pf.req("targetWeightPermille")?,
-                    0,
-                    1_000,
-                    &pf.field_path("targetWeightPermille"),
-                )?;
-                parse_int_range(
-                    pf.req("requiredTargetsKilled")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("requiredTargetsKilled"),
-                )?;
-                parse_int_range(
-                    pf.req("requiredTargetsTotal")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("requiredTargetsTotal"),
-                )?;
-                pf.finish()?;
-                Ok(())
-            },
+            validate_profile_v1_portfolio,
         )?;
         parse_array(
             obj.req("qualifiedCandidateIds")?,
@@ -999,14 +966,13 @@ pub fn parse_agentic_profile_report(value: &Value) -> Result<Value, ContractErro
         .map_err(|err| ContractError::with_detail("AGENTIC_PROFILE_REPORT_INVALID", err))?;
     assert_manifest_v1_consistent(&manifest)?;
     check_increasing_lanes(&lanes, "AGENTIC_PROFILE_POLICY_INVALID")?;
-    let cands = value["candidates"].as_array().unwrap();
-    let cand_ids: HashSet<&str> = cands.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    let qual = value["qualifiedCandidateIds"].as_array().unwrap();
-    if cand_ids.len() != cands.len() || qual.iter().any(|q| !cand_ids.contains(q.as_str().unwrap()))
-    {
-        return Err(ContractError::code_only(
-            "AGENTIC_PROFILE_REPORT_INCONSISTENT",
-        ));
+    let inc = "AGENTIC_PROFILE_REPORT_INCONSISTENT";
+    let cands = val_array(value, "candidates", inc)?;
+    let cand_id_list = collect_field_strs(cands, "id", inc)?;
+    let cand_ids: HashSet<&str> = cand_id_list.iter().copied().collect();
+    let qual = collect_strs(val_array(value, "qualifiedCandidateIds", inc)?, inc)?;
+    if cand_ids.len() != cands.len() || qual.iter().any(|q| !cand_ids.contains(q)) {
+        return Err(ContractError::code_only(inc));
     }
     Ok(value.clone())
 }
@@ -1097,12 +1063,12 @@ fn validate_benchmark_protocol(value: &Value, path: &str) -> Result<(), String> 
         .req("phases")?
         .as_array()
         .ok_or_else(|| format!("{}: expected tuple", obj.field_path("phases")))?;
-    if phases.len() != 4 {
+    if phases.len() != BENCHMARK_PHASES.len() {
         return Err(format!("{}: expected 4 phases", obj.field_path("phases")));
     }
-    for (idx, &expected) in BENCHMARK_PHASES.iter().enumerate() {
+    for (idx, (phase_val, &expected)) in phases.iter().zip(BENCHMARK_PHASES.iter()).enumerate() {
         parse_literal_str(
-            &phases[idx],
+            phase_val,
             expected,
             &format!("{}[{idx}]", obj.field_path("phases")),
         )?;
@@ -1298,65 +1264,38 @@ fn validate_benchmark_quantiles(value: &Value, path: &str) -> Result<(), String>
     Ok(())
 }
 
-fn validate_benchmark_inputs(
-    manifest: &crate::types::EvidenceManifest,
-    policy: &Value,
-    fingerprint: &Value,
+fn validate_benchmark_run_timings_and_ordinals(
     runs: &[Value],
+    invalid: &str,
 ) -> Result<(), ContractError> {
-    assert_manifest_v1_consistent(manifest)?;
-    let selected: Vec<&crate::types::CandidateAssessment> = manifest
-        .decision
-        .selected_candidate_ids
-        .iter()
-        .map(|id| manifest.candidates.iter().find(|c| &c.id == id))
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| ContractError::code_only("AGENTIC_BENCHMARK_SOURCE_BINDING_INVALID"))?;
-    let cold = parse_js_safe_int(&policy["coldMeasuredSamples"]).unwrap();
-    let warmup = parse_js_safe_int(&policy["warmupSamples"]).unwrap();
-    let warm = parse_js_safe_int(&policy["warmMeasuredSamples"]).unwrap();
-    let max_exec = parse_js_safe_int(&policy["maximumExecutions"]).unwrap();
-    let planned_per = (cold as i128) + (warmup as i128) + (warm as i128);
-    if (selected.len() as i128) * planned_per > (max_exec as i128) {
-        return Err(ContractError::code_only(
-            "AGENTIC_BENCHMARK_EXECUTION_BUDGET_EXCEEDED",
-        ));
-    }
-    let mut roles = HashSet::new();
-    for t in fingerprint["tools"].as_array().unwrap() {
-        let role = t["role"].as_str().unwrap();
-        if !roles.insert(role) {
-            return Err(ContractError::with_detail(
-                "AGENTIC_BENCHMARK_DUPLICATE_TOOL_ROLE",
-                role,
-            ));
-        }
-    }
     let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
     for run in runs {
-        let regime = run["regime"].as_str().unwrap();
-        let role = run["role"].as_str().unwrap();
+        let regime = val_str(run, "regime", invalid)?;
+        let role = val_str(run, "role", invalid)?;
         if regime == "COLD" && role == "WARMUP" {
             return Err(ContractError::code_only(
                 "AGENTIC_BENCHMARK_COLD_WARMUP_FORBIDDEN",
             ));
         }
-        if run["status"].as_str() == Some("COMPLETE") {
-            let phases = run["phases"].as_array().unwrap();
+        if run.get("status").and_then(Value::as_str) == Some("COMPLETE") {
+            let phases = val_array(run, "phases", "AGENTIC_BENCHMARK_TIMING_INVALID")?;
+            if phases.len() != BENCHMARK_PHASES.len() {
+                return Err(ContractError::code_only("AGENTIC_BENCHMARK_TIMING_INVALID"));
+            }
             let mut sum: i128 = 0;
-            for (idx, ph) in phases.iter().enumerate() {
-                if ph["phase"].as_str() != Some(BENCHMARK_PHASES[idx]) {
+            for (ph, &expected_phase) in phases.iter().zip(BENCHMARK_PHASES.iter()) {
+                if ph.get("phase").and_then(Value::as_str) != Some(expected_phase) {
                     return Err(ContractError::code_only("AGENTIC_BENCHMARK_TIMING_INVALID"));
                 }
-                sum += parse_js_safe_int(&ph["durationUs"]).unwrap() as i128;
+                sum += val_int(ph, "durationUs", "AGENTIC_BENCHMARK_TIMING_INVALID")? as i128;
             }
-            let total_us = parse_js_safe_int(&run["totalUs"]).unwrap() as i128;
+            let total_us = val_int(run, "totalUs", "AGENTIC_BENCHMARK_TIMING_INVALID")? as i128;
             if sum > MAX_SAFE_INTEGER as i128 || total_us != sum {
                 return Err(ContractError::code_only("AGENTIC_BENCHMARK_TIMING_INVALID"));
             }
         }
-        let cid = run["candidateId"].as_str().unwrap();
-        let ord = parse_js_safe_int(&run["ordinal"]).unwrap();
+        let cid = val_str(run, "candidateId", invalid)?;
+        let ord = val_int(run, "ordinal", invalid)?;
         groups
             .entry(format!("{cid}\0{regime}\0{role}"))
             .or_default()
@@ -1374,10 +1313,49 @@ fn validate_benchmark_inputs(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_benchmark_inputs(
+    manifest: &crate::types::EvidenceManifest,
+    policy: &Value,
+    fingerprint: &Value,
+    runs: &[Value],
+) -> Result<(), ContractError> {
+    let invalid = "AGENTIC_BENCHMARK_REQUEST_INVALID";
+    assert_manifest_v1_consistent(manifest)?;
+    let selected: Vec<&crate::types::CandidateAssessment> = manifest
+        .decision
+        .selected_candidate_ids
+        .iter()
+        .map(|id| manifest.candidates.iter().find(|c| &c.id == id))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ContractError::code_only("AGENTIC_BENCHMARK_SOURCE_BINDING_INVALID"))?;
+    let cold = val_int(policy, "coldMeasuredSamples", invalid)?;
+    let warmup = val_int(policy, "warmupSamples", invalid)?;
+    let warm = val_int(policy, "warmMeasuredSamples", invalid)?;
+    let max_exec = val_int(policy, "maximumExecutions", invalid)?;
+    let planned_per = (cold as i128) + (warmup as i128) + (warm as i128);
+    if (selected.len() as i128) * planned_per > (max_exec as i128) {
+        return Err(ContractError::code_only(
+            "AGENTIC_BENCHMARK_EXECUTION_BUDGET_EXCEEDED",
+        ));
+    }
+    let mut roles = HashSet::new();
+    for t in val_array(fingerprint, "tools", invalid)? {
+        let role = val_str(t, "role", invalid)?;
+        if !roles.insert(role) {
+            return Err(ContractError::with_detail(
+                "AGENTIC_BENCHMARK_DUPLICATE_TOOL_ROLE",
+                role,
+            ));
+        }
+    }
+    validate_benchmark_run_timings_and_ordinals(runs, invalid)?;
     let selected_by_id: HashMap<&str, &crate::types::CandidateAssessment> =
         selected.iter().map(|c| (c.id.as_str(), *c)).collect();
     for run in runs {
-        let cid = run["candidateId"].as_str().unwrap();
+        let cid = val_str(run, "candidateId", invalid)?;
         let Some(cand) = selected_by_id.get(cid) else {
             return Err(ContractError::with_detail(
                 "AGENTIC_BENCHMARK_SUBJECT_INVALID",
@@ -1390,7 +1368,7 @@ fn validate_benchmark_inputs(
                 cid,
             ));
         }
-        if run["candidateDigest"].as_str() != Some(cand.digest.as_str()) {
+        if run.get("candidateDigest").and_then(Value::as_str) != Some(cand.digest.as_str()) {
             return Err(ContractError::with_detail(
                 "AGENTIC_BENCHMARK_CANDIDATE_DIGEST_MISMATCH",
                 cid,
@@ -1405,12 +1383,12 @@ fn validate_benchmark_inputs(
         }
         let (mut c_cnt, mut wu_cnt, mut w_cnt) = (0i64, 0i64, 0i64);
         for run in runs {
-            if run["candidateId"].as_str() != Some(cand.id.as_str()) {
+            if run.get("candidateId").and_then(Value::as_str) != Some(cand.id.as_str()) {
                 continue;
             }
-            if run["regime"].as_str() == Some("COLD") {
+            if run.get("regime").and_then(Value::as_str) == Some("COLD") {
                 c_cnt += 1;
-            } else if run["role"].as_str() == Some("WARMUP") {
+            } else if run.get("role").and_then(Value::as_str) == Some("WARMUP") {
                 wu_cnt += 1;
             } else {
                 w_cnt += 1;
@@ -1427,6 +1405,7 @@ fn validate_benchmark_inputs(
 }
 
 pub fn parse_agentic_benchmark_request(value: &Value) -> Result<Value, ContractError> {
+    let code = "AGENTIC_BENCHMARK_REQUEST_INVALID";
     let validate = || -> Result<crate::types::EvidenceManifest, String> {
         let mut obj = StrictObj::new(value, "agenticBenchmarkRequest")?;
         parse_literal_str(obj.req("schemaVersion")?, "1.0.0", "schemaVersion")?;
@@ -1446,13 +1425,12 @@ pub fn parse_agentic_benchmark_request(value: &Value) -> Result<Value, ContractE
         obj.finish()?;
         Ok(manifest)
     };
-    let manifest = validate()
-        .map_err(|err| ContractError::with_detail("AGENTIC_BENCHMARK_REQUEST_INVALID", err))?;
+    let manifest = validate().map_err(|err| ContractError::with_detail(code, err))?;
     validate_benchmark_inputs(
         &manifest,
-        &value["policy"],
-        &value["fingerprint"],
-        value["runs"].as_array().unwrap(),
+        val_get(value, "policy", code)?,
+        val_get(value, "fingerprint", code)?,
+        val_array(value, "runs", code)?,
     )?;
     Ok(value.clone())
 }
@@ -1568,20 +1546,21 @@ fn validate_benchmark_artifact_schema(
 }
 
 pub fn parse_agentic_benchmark_artifact(value: &Value) -> Result<Value, ContractError> {
+    let code = "AGENTIC_BENCHMARK_ARTIFACT_INVALID";
     let manifest = validate_benchmark_artifact_schema(value, "agenticBenchmarkArtifact")
-        .map_err(|err| ContractError::with_detail("AGENTIC_BENCHMARK_ARTIFACT_INVALID", err))?;
+        .map_err(|err| ContractError::with_detail(code, err))?;
     validate_benchmark_inputs(
         &manifest,
-        &value["policy"],
-        &value["fingerprint"],
-        value["runs"].as_array().unwrap(),
+        val_get(value, "policy", code)?,
+        val_get(value, "fingerprint", code)?,
+        val_array(value, "runs", code)?,
     )?;
     let mut keys = HashSet::new();
-    for s in value["summaries"].as_array().unwrap() {
+    for s in val_array(value, "summaries", code)? {
         let key = format!(
             "{}\0{}",
-            s["candidateId"].as_str().unwrap(),
-            s["regime"].as_str().unwrap()
+            val_str(s, "candidateId", code)?,
+            val_str(s, "regime", code)?
         );
         if !keys.insert(key) {
             return Err(ContractError::code_only(
@@ -1654,11 +1633,10 @@ pub fn parse_agentic_benchmark_acquisition_request(value: &Value) -> Result<Valu
         obj.finish()?;
         Ok(())
     };
-    validate().map_err(|err| {
-        ContractError::with_detail("AGENTIC_BENCHMARK_ACQUISITION_REQUEST_INVALID", err)
-    })?;
-    let vr = parse_verification_request(&value["verificationRequest"])?;
-    let ref_id = value["referenceWorldId"].as_str().unwrap();
+    let code = "AGENTIC_BENCHMARK_ACQUISITION_REQUEST_INVALID";
+    validate().map_err(|err| ContractError::with_detail(code, err))?;
+    let vr = parse_verification_request(val_get(value, "verificationRequest", code)?)?;
+    let ref_id = val_str(value, "referenceWorldId", code)?;
     if !vr
         .worlds
         .iter()
@@ -1668,26 +1646,112 @@ pub fn parse_agentic_benchmark_acquisition_request(value: &Value) -> Result<Valu
             "AGENTIC_BENCHMARK_ACQUISITION_REFERENCE_INVALID",
         ));
     }
-    let pol = &value["policy"];
+    let pol = val_get(value, "policy", code)?;
     let max_acq: i128 = (vr.policy.maximum_selected_candidates as i128)
-        * ((parse_js_safe_int(&pol["coldMeasuredSamples"]).unwrap() as i128)
-            + (parse_js_safe_int(&pol["warmupSamples"]).unwrap() as i128)
-            + (parse_js_safe_int(&pol["warmMeasuredSamples"]).unwrap() as i128));
+        * ((val_int(pol, "coldMeasuredSamples", code)? as i128)
+            + (val_int(pol, "warmupSamples", code)? as i128)
+            + (val_int(pol, "warmMeasuredSamples", code)? as i128));
     if max_acq > MAX_SAFE_INTEGER as i128
-        || max_acq > parse_js_safe_int(&pol["maximumExecutions"]).unwrap() as i128
+        || max_acq > val_int(pol, "maximumExecutions", code)? as i128
     {
         return Err(ContractError::code_only(
             "AGENTIC_BENCHMARK_ACQUISITION_EXECUTION_BUDGET_EXCEEDED",
         ));
     }
-    let dep_graph = value["identityFiles"]["dependencyGraph"]
-        .as_array()
-        .unwrap();
+    let identity_files = val_get(value, "identityFiles", code)?;
+    let dep_graph = val_array(identity_files, "dependencyGraph", code)?;
     assert_unique_strings(
-        dep_graph.iter().map(|d| d.as_str().unwrap()),
+        collect_strs(dep_graph, code)?,
         "AGENTIC_BENCHMARK_ACQUISITION_IDENTITY_INVALID",
     )?;
     Ok(value.clone())
+}
+
+fn validate_benchmark_acquisition_context(value: &Value) -> Result<(), String> {
+    let mut ctx = StrictObj::new(value, "acquisitionContext")?;
+    parse_sha256_digest(
+        ctx.req("snapshotRepositoryDigest")?,
+        "acquisitionContext.snapshotRepositoryDigest",
+    )?;
+    parse_identifier(
+        ctx.req("referenceWorldId")?,
+        "acquisitionContext.referenceWorldId",
+    )?;
+    parse_array(
+        ctx.req("candidateIds")?,
+        None,
+        None,
+        "acquisitionContext.candidateIds",
+        parse_identifier,
+    )?;
+    {
+        let mut ad = StrictObj::new(ctx.req("adapter")?, "acquisitionContext.adapter")?;
+        parse_string_bounds(
+            ad.req("executable")?,
+            Some(1),
+            None,
+            "acquisitionContext.adapter.executable",
+        )?;
+        parse_array(
+            ad.req("arguments")?,
+            None,
+            Some(100),
+            "acquisitionContext.adapter.arguments",
+            |v, p| parse_string_bounds(v, None, None, p),
+        )?;
+        parse_sha256_digest(
+            ad.req("executableDigest")?,
+            "acquisitionContext.adapter.executableDigest",
+        )?;
+        parse_string_bounds(
+            ad.req("identityFilePath")?,
+            Some(1),
+            Some(512),
+            "acquisitionContext.adapter.identityFilePath",
+        )?;
+        parse_sha256_digest(
+            ad.req("identityDigest")?,
+            "acquisitionContext.adapter.identityDigest",
+        )?;
+        ad.finish()?;
+    }
+    parse_array(
+        ctx.req("dependencyFiles")?,
+        None,
+        None,
+        "acquisitionContext.dependencyFiles",
+        |item, p| {
+            let mut df = StrictObj::new(item, p)?;
+            parse_string_bounds(df.req("path")?, Some(1), Some(512), &df.field_path("path"))?;
+            parse_sha256_digest(df.req("digest")?, &df.field_path("digest"))?;
+            df.finish()?;
+            Ok(())
+        },
+    )?;
+    parse_sha256_digest(
+        ctx.req("dependencyGraphDigest")?,
+        "acquisitionContext.dependencyGraphDigest",
+    )?;
+    {
+        let mut cp = StrictObj::new(ctx.req("cachePolicy")?, "acquisitionContext.cachePolicy")?;
+        parse_literal_str(
+            cp.req("cold")?,
+            "UNIQUE_EMPTY_DIRECTORY_PER_RUN",
+            "acquisitionContext.cachePolicy.cold",
+        )?;
+        parse_literal_str(
+            cp.req("warm")?,
+            "ONE_INITIALLY_EMPTY_DIRECTORY_PER_CANDIDATE",
+            "acquisitionContext.cachePolicy.warm",
+        )?;
+        parse_literal_bool(
+            cp.req("sharedAcrossCandidates")?,
+            false,
+            "acquisitionContext.cachePolicy.sharedAcrossCandidates",
+        )?;
+        cp.finish()?;
+    }
+    ctx.finish()
 }
 
 pub fn parse_agentic_benchmark_acquisition_result(value: &Value) -> Result<Value, ContractError> {
@@ -1717,98 +1781,7 @@ pub fn parse_agentic_benchmark_acquisition_result(value: &Value) -> Result<Value
         if let Some(v) = obj.req_nullable("benchmarkArtifact")? {
             validate_benchmark_artifact_schema(v, "benchmarkArtifact")?;
         }
-        {
-            let mut ctx = StrictObj::new(obj.req("acquisitionContext")?, "acquisitionContext")?;
-            parse_sha256_digest(
-                ctx.req("snapshotRepositoryDigest")?,
-                "acquisitionContext.snapshotRepositoryDigest",
-            )?;
-            parse_identifier(
-                ctx.req("referenceWorldId")?,
-                "acquisitionContext.referenceWorldId",
-            )?;
-            parse_array(
-                ctx.req("candidateIds")?,
-                None,
-                None,
-                "acquisitionContext.candidateIds",
-                parse_identifier,
-            )?;
-            {
-                let mut ad = StrictObj::new(ctx.req("adapter")?, "acquisitionContext.adapter")?;
-                parse_string_bounds(
-                    ad.req("executable")?,
-                    Some(1),
-                    None,
-                    "acquisitionContext.adapter.executable",
-                )?;
-                parse_array(
-                    ad.req("arguments")?,
-                    None,
-                    Some(100),
-                    "acquisitionContext.adapter.arguments",
-                    |v, p| parse_string_bounds(v, None, None, p),
-                )?;
-                parse_sha256_digest(
-                    ad.req("executableDigest")?,
-                    "acquisitionContext.adapter.executableDigest",
-                )?;
-                parse_string_bounds(
-                    ad.req("identityFilePath")?,
-                    Some(1),
-                    Some(512),
-                    "acquisitionContext.adapter.identityFilePath",
-                )?;
-                parse_sha256_digest(
-                    ad.req("identityDigest")?,
-                    "acquisitionContext.adapter.identityDigest",
-                )?;
-                ad.finish()?;
-            }
-            parse_array(
-                ctx.req("dependencyFiles")?,
-                None,
-                None,
-                "acquisitionContext.dependencyFiles",
-                |item, p| {
-                    let mut df = StrictObj::new(item, p)?;
-                    parse_string_bounds(
-                        df.req("path")?,
-                        Some(1),
-                        Some(512),
-                        &df.field_path("path"),
-                    )?;
-                    parse_sha256_digest(df.req("digest")?, &df.field_path("digest"))?;
-                    df.finish()?;
-                    Ok(())
-                },
-            )?;
-            parse_sha256_digest(
-                ctx.req("dependencyGraphDigest")?,
-                "acquisitionContext.dependencyGraphDigest",
-            )?;
-            {
-                let mut cp =
-                    StrictObj::new(ctx.req("cachePolicy")?, "acquisitionContext.cachePolicy")?;
-                parse_literal_str(
-                    cp.req("cold")?,
-                    "UNIQUE_EMPTY_DIRECTORY_PER_RUN",
-                    "acquisitionContext.cachePolicy.cold",
-                )?;
-                parse_literal_str(
-                    cp.req("warm")?,
-                    "ONE_INITIALLY_EMPTY_DIRECTORY_PER_CANDIDATE",
-                    "acquisitionContext.cachePolicy.warm",
-                )?;
-                parse_literal_bool(
-                    cp.req("sharedAcrossCandidates")?,
-                    false,
-                    "acquisitionContext.cachePolicy.sharedAcrossCandidates",
-                )?;
-                cp.finish()?;
-            }
-            ctx.finish()?;
-        }
+        validate_benchmark_acquisition_context(obj.req("acquisitionContext")?)?;
         parse_array(
             obj.req("limitations")?,
             None,
@@ -1824,11 +1797,12 @@ pub fn parse_agentic_benchmark_acquisition_result(value: &Value) -> Result<Value
         ContractError::with_detail("AGENTIC_BENCHMARK_ACQUISITION_RESULT_INVALID", err)
     })?;
     assert_manifest_v1_consistent(&manifest)?;
-    if !value["benchmarkArtifact"].is_null() {
-        parse_agentic_benchmark_artifact(&value["benchmarkArtifact"])?;
+    let benchmark_artifact = value.get("benchmarkArtifact").unwrap_or(&Value::Null);
+    if !benchmark_artifact.is_null() {
+        parse_agentic_benchmark_artifact(benchmark_artifact)?;
     }
-    if (value["status"].as_str() == Some("SOURCE_NOT_VERIFIED"))
-        != value["benchmarkArtifact"].is_null()
+    if (value.get("status").and_then(Value::as_str) == Some("SOURCE_NOT_VERIFIED"))
+        != benchmark_artifact.is_null()
     {
         return Err(ContractError::code_only(
             "AGENTIC_BENCHMARK_ACQUISITION_RESULT_INCONSISTENT",
@@ -1916,6 +1890,7 @@ fn validate_profile_policy_v2(value: &Value, path: &str) -> Result<Vec<(String, 
 }
 
 pub fn parse_agentic_profile_request_v2(value: &Value) -> Result<Value, ContractError> {
+    let code = "AGENTIC_PROFILE_V2_REQUEST_INVALID";
     let validate = || -> Result<Vec<(String, i64)>, String> {
         let mut obj = StrictObj::new(value, "agenticProfileRequestV2")?;
         parse_literal_str(obj.req("schemaVersion")?, "2.0.0", "schemaVersion")?;
@@ -1924,21 +1899,154 @@ pub fn parse_agentic_profile_request_v2(value: &Value) -> Result<Value, Contract
         obj.finish()?;
         Ok(lanes)
     };
-    let lanes = validate()
-        .map_err(|err| ContractError::with_detail("AGENTIC_PROFILE_V2_REQUEST_INVALID", err))?;
-    parse_agentic_benchmark_artifact(&value["benchmarkArtifact"])?;
+    let lanes = validate().map_err(|err| ContractError::with_detail(code, err))?;
+    parse_agentic_benchmark_artifact(val_get(value, "benchmarkArtifact", code)?)?;
     check_increasing_lanes(&lanes, "AGENTIC_PROFILE_V2_POLICY_INVALID")?;
     Ok(value.clone())
 }
 
+const PROFILE_V2_STATUSES: &[&str] = &[
+    "QUALIFIED",
+    "BUDGET_MISSED",
+    "INSUFFICIENT_TIMING_EVIDENCE",
+    "OBSERVED_BENCHMARK_FAILURE",
+    "COMPARISON_SCOPE_MISMATCH",
+];
+
+fn validate_profile_v2_candidate(item: &Value, p: &str) -> Result<(), String> {
+    let mut c = StrictObj::new(item, p)?;
+    parse_identifier(c.req("id")?, &c.field_path("id"))?;
+    parse_sha256_digest(c.req("candidateDigest")?, &c.field_path("candidateDigest"))?;
+    parse_literal_str(
+        c.req("evidenceStatus")?,
+        "ELIGIBLE",
+        &c.field_path("evidenceStatus"),
+    )?;
+    parse_enum_str(
+        c.req("classification")?,
+        PROFILE_V2_STATUSES,
+        &c.field_path("classification"),
+    )?;
+    parse_enum_str(
+        c.req("status")?,
+        &["MEASURED", "INSUFFICIENT_SAMPLES", "OBSERVED_RUN_FAILURE"],
+        &c.field_path("status"),
+    )?;
+    parse_array(
+        c.req("reasonCodes")?,
+        None,
+        None,
+        &c.field_path("reasonCodes"),
+        |v, rp| parse_string_bounds(v, Some(1), Some(256), rp),
+    )?;
+    {
+        let mut st = StrictObj::new(c.req("strength")?, &c.field_path("strength"))?;
+        validate_profile_target_strength_fields(&mut st)?;
+        st.finish()?;
+    }
+    validate_profile_consistency(c.req("consistency")?, &c.field_path("consistency"), 1_000)?;
+    {
+        let mut cost = StrictObj::new(c.req("cost")?, &c.field_path("cost"))?;
+        parse_literal_str(
+            cost.req("kind")?,
+            "BENCHMARK_WARM_TOTAL_WALL_P95",
+            &cost.field_path("kind"),
+        )?;
+        parse_int_range(
+            cost.req("acceptedSamples")?,
+            0,
+            1_000,
+            &cost.field_path("acceptedSamples"),
+        )?;
+        if let Some(v) = cost.req_nullable("p95Us")? {
+            parse_int_range(v, 0, MAX_SAFE_INTEGER, &cost.field_path("p95Us"))?;
+        }
+        cost.finish()?;
+    }
+    parse_enum_str(
+        c.req("paretoStatus")?,
+        &["ON_FRONTIER", "DOMINATED", "NOT_EVALUATED"],
+        &c.field_path("paretoStatus"),
+    )?;
+    c.finish()
+}
+
+fn validate_profile_v2_portfolio(item: &Value, p: &str) -> Result<(), String> {
+    let mut pf = StrictObj::new(item, p)?;
+    parse_identifier(pf.req("laneId")?, &pf.field_path("laneId"))?;
+    parse_int_range(
+        pf.req("maximumWarmTotalWallP95Us")?,
+        1,
+        MAX_SAFE_INTEGER,
+        &pf.field_path("maximumWarmTotalWallP95Us"),
+    )?;
+    parse_literal_str(
+        pf.req("costModel")?,
+        "SUM_OF_INDIVIDUAL_P95",
+        &pf.field_path("costModel"),
+    )?;
+    parse_array(
+        pf.req("selectedCandidateIds")?,
+        None,
+        None,
+        &pf.field_path("selectedCandidateIds"),
+        parse_identifier,
+    )?;
+    parse_array(
+        pf.req("steps")?,
+        None,
+        None,
+        &pf.field_path("steps"),
+        |si, sp| {
+            let mut s = StrictObj::new(si, sp)?;
+            parse_int_range(s.req("ordinal")?, 1, 2_000, &s.field_path("ordinal"))?;
+            parse_identifier(s.req("candidateId")?, &s.field_path("candidateId"))?;
+            parse_array(
+                s.req("marginalTargetIds")?,
+                None,
+                None,
+                &s.field_path("marginalTargetIds"),
+                parse_identifier,
+            )?;
+            parse_int_range(
+                s.req("marginalTargetWeight")?,
+                0,
+                MAX_SAFE_INTEGER,
+                &s.field_path("marginalTargetWeight"),
+            )?;
+            parse_int_range(
+                s.req("candidateWarmTotalWallP95Us")?,
+                0,
+                MAX_SAFE_INTEGER,
+                &s.field_path("candidateWarmTotalWallP95Us"),
+            )?;
+            parse_int_range(
+                s.req("cumulativeCostUs")?,
+                0,
+                MAX_SAFE_INTEGER,
+                &s.field_path("cumulativeCostUs"),
+            )?;
+            parse_int_range(
+                s.req("cumulativeTargetWeight")?,
+                0,
+                MAX_SAFE_INTEGER,
+                &s.field_path("cumulativeTargetWeight"),
+            )?;
+            s.finish()
+        },
+    )?;
+    parse_int_range(
+        pf.req("sumIndividualWarmTotalWallP95Us")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &pf.field_path("sumIndividualWarmTotalWallP95Us"),
+    )?;
+    validate_profile_portfolio_coverage_fields(&mut pf)?;
+    pf.finish()
+}
+
 pub fn parse_agentic_profile_report_v2(value: &Value) -> Result<Value, ContractError> {
-    let status_vals = &[
-        "QUALIFIED",
-        "BUDGET_MISSED",
-        "INSUFFICIENT_TIMING_EVIDENCE",
-        "OBSERVED_BENCHMARK_FAILURE",
-        "COMPARISON_SCOPE_MISMATCH",
-    ];
+    let invalid = "AGENTIC_PROFILE_V2_REPORT_INVALID";
     let validate = || -> Result<Vec<(String, i64)>, String> {
         let mut obj = StrictObj::new(value, "agenticProfileReportV2")?;
         parse_literal_str(obj.req("schemaVersion")?, "2.0.0", "schemaVersion")?;
@@ -1950,7 +2058,7 @@ pub fn parse_agentic_profile_report_v2(value: &Value) -> Result<Value, ContractE
         parse_sha256_digest(obj.req("comparisonScopeDigest")?, "comparisonScopeDigest")?;
         let lanes = validate_profile_policy_v2(obj.req("policy")?, "policy")?;
         parse_sha256_digest(obj.req("policyDigest")?, "policyDigest")?;
-        parse_enum_str(obj.req("status")?, status_vals, "status")?;
+        parse_enum_str(obj.req("status")?, PROFILE_V2_STATUSES, "status")?;
         {
             let mut cu = StrictObj::new(obj.req("candidateUniverse")?, "candidateUniverse")?;
             parse_literal_str(
@@ -1979,214 +2087,14 @@ pub fn parse_agentic_profile_report_v2(value: &Value) -> Result<Value, ContractE
             None,
             None,
             "candidates",
-            |item, p| {
-                let mut c = StrictObj::new(item, p)?;
-                parse_identifier(c.req("id")?, &c.field_path("id"))?;
-                parse_sha256_digest(c.req("candidateDigest")?, &c.field_path("candidateDigest"))?;
-                parse_literal_str(
-                    c.req("evidenceStatus")?,
-                    "ELIGIBLE",
-                    &c.field_path("evidenceStatus"),
-                )?;
-                parse_enum_str(
-                    c.req("classification")?,
-                    status_vals,
-                    &c.field_path("classification"),
-                )?;
-                parse_enum_str(
-                    c.req("status")?,
-                    &["MEASURED", "INSUFFICIENT_SAMPLES", "OBSERVED_RUN_FAILURE"],
-                    &c.field_path("status"),
-                )?;
-                parse_array(
-                    c.req("reasonCodes")?,
-                    None,
-                    None,
-                    &c.field_path("reasonCodes"),
-                    |v, rp| parse_string_bounds(v, Some(1), Some(256), rp),
-                )?;
-                {
-                    let mut st = StrictObj::new(c.req("strength")?, &c.field_path("strength"))?;
-                    parse_int_range(
-                        st.req("targetWeightKilled")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &st.field_path("targetWeightKilled"),
-                    )?;
-                    parse_int_range(
-                        st.req("totalTargetWeight")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &st.field_path("totalTargetWeight"),
-                    )?;
-                    parse_int_range(
-                        st.req("targetWeightPermille")?,
-                        0,
-                        1_000,
-                        &st.field_path("targetWeightPermille"),
-                    )?;
-                    parse_int_range(
-                        st.req("requiredTargetsKilled")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &st.field_path("requiredTargetsKilled"),
-                    )?;
-                    parse_int_range(
-                        st.req("requiredTargetsTotal")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &st.field_path("requiredTargetsTotal"),
-                    )?;
-                    parse_array(
-                        st.req("killedTargetIds")?,
-                        None,
-                        None,
-                        &st.field_path("killedTargetIds"),
-                        parse_identifier,
-                    )?;
-                    st.finish()?;
-                }
-                {
-                    let mut con =
-                        StrictObj::new(c.req("consistency")?, &c.field_path("consistency"))?;
-                    parse_enum_str(
-                        con.req("claim")?,
-                        &["OBSERVED_CONSISTENT", "OBSERVED_INCONSISTENT"],
-                        &con.field_path("claim"),
-                    )?;
-                    parse_int_range(con.req("attempts")?, 0, 1_000, &con.field_path("attempts"))?;
-                    con.finish()?;
-                }
-                {
-                    let mut cost = StrictObj::new(c.req("cost")?, &c.field_path("cost"))?;
-                    parse_literal_str(
-                        cost.req("kind")?,
-                        "BENCHMARK_WARM_TOTAL_WALL_P95",
-                        &cost.field_path("kind"),
-                    )?;
-                    parse_int_range(
-                        cost.req("acceptedSamples")?,
-                        0,
-                        1_000,
-                        &cost.field_path("acceptedSamples"),
-                    )?;
-                    if let Some(v) = cost.req_nullable("p95Us")? {
-                        parse_int_range(v, 0, MAX_SAFE_INTEGER, &cost.field_path("p95Us"))?;
-                    }
-                    cost.finish()?;
-                }
-                parse_enum_str(
-                    c.req("paretoStatus")?,
-                    &["ON_FRONTIER", "DOMINATED", "NOT_EVALUATED"],
-                    &c.field_path("paretoStatus"),
-                )?;
-                c.finish()?;
-                Ok(())
-            },
+            validate_profile_v2_candidate,
         )?;
         parse_array(
             obj.req("portfolios")?,
             None,
             None,
             "portfolios",
-            |item, p| {
-                let mut pf = StrictObj::new(item, p)?;
-                parse_identifier(pf.req("laneId")?, &pf.field_path("laneId"))?;
-                parse_int_range(
-                    pf.req("maximumWarmTotalWallP95Us")?,
-                    1,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("maximumWarmTotalWallP95Us"),
-                )?;
-                parse_literal_str(
-                    pf.req("costModel")?,
-                    "SUM_OF_INDIVIDUAL_P95",
-                    &pf.field_path("costModel"),
-                )?;
-                parse_array(
-                    pf.req("selectedCandidateIds")?,
-                    None,
-                    None,
-                    &pf.field_path("selectedCandidateIds"),
-                    parse_identifier,
-                )?;
-                parse_array(
-                    pf.req("steps")?,
-                    None,
-                    None,
-                    &pf.field_path("steps"),
-                    |si, sp| {
-                        let mut s = StrictObj::new(si, sp)?;
-                        parse_int_range(s.req("ordinal")?, 1, 2_000, &s.field_path("ordinal"))?;
-                        parse_identifier(s.req("candidateId")?, &s.field_path("candidateId"))?;
-                        parse_array(
-                            s.req("marginalTargetIds")?,
-                            None,
-                            None,
-                            &s.field_path("marginalTargetIds"),
-                            parse_identifier,
-                        )?;
-                        parse_int_range(
-                            s.req("marginalTargetWeight")?,
-                            0,
-                            MAX_SAFE_INTEGER,
-                            &s.field_path("marginalTargetWeight"),
-                        )?;
-                        parse_int_range(
-                            s.req("candidateWarmTotalWallP95Us")?,
-                            0,
-                            MAX_SAFE_INTEGER,
-                            &s.field_path("candidateWarmTotalWallP95Us"),
-                        )?;
-                        parse_int_range(
-                            s.req("cumulativeCostUs")?,
-                            0,
-                            MAX_SAFE_INTEGER,
-                            &s.field_path("cumulativeCostUs"),
-                        )?;
-                        parse_int_range(
-                            s.req("cumulativeTargetWeight")?,
-                            0,
-                            MAX_SAFE_INTEGER,
-                            &s.field_path("cumulativeTargetWeight"),
-                        )?;
-                        s.finish()?;
-                        Ok(())
-                    },
-                )?;
-                parse_int_range(
-                    pf.req("sumIndividualWarmTotalWallP95Us")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("sumIndividualWarmTotalWallP95Us"),
-                )?;
-                parse_int_range(
-                    pf.req("targetWeight")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("targetWeight"),
-                )?;
-                parse_int_range(
-                    pf.req("targetWeightPermille")?,
-                    0,
-                    1_000,
-                    &pf.field_path("targetWeightPermille"),
-                )?;
-                parse_int_range(
-                    pf.req("requiredTargetsKilled")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("requiredTargetsKilled"),
-                )?;
-                parse_int_range(
-                    pf.req("requiredTargetsTotal")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    &pf.field_path("requiredTargetsTotal"),
-                )?;
-                pf.finish()?;
-                Ok(())
-            },
+            validate_profile_v2_portfolio,
         )?;
         parse_array(
             obj.req("limitations")?,
@@ -2199,20 +2107,20 @@ pub fn parse_agentic_profile_report_v2(value: &Value) -> Result<Value, ContractE
         obj.finish()?;
         Ok(lanes)
     };
-    let lanes = validate()
-        .map_err(|err| ContractError::with_detail("AGENTIC_PROFILE_V2_REPORT_INVALID", err))?;
-    parse_agentic_benchmark_artifact(&value["benchmarkArtifact"])?;
+    let lanes = validate().map_err(|err| ContractError::with_detail(invalid, err))?;
+    parse_agentic_benchmark_artifact(val_get(value, "benchmarkArtifact", invalid)?)?;
     check_increasing_lanes(&lanes, "AGENTIC_PROFILE_V2_POLICY_INVALID")?;
-    let u_arr = value["candidateUniverse"]["candidateIds"]
-        .as_array()
-        .unwrap();
-    let e_arr = value["candidateUniverse"]["excludedEligibleCandidateIds"]
-        .as_array()
-        .unwrap();
-    let c_arr = value["candidates"].as_array().unwrap();
-    let u_set: HashSet<&str> = u_arr.iter().map(|v| v.as_str().unwrap()).collect();
-    let e_set: HashSet<&str> = e_arr.iter().map(|v| v.as_str().unwrap()).collect();
-    let c_set: HashSet<&str> = c_arr.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    let inc = "AGENTIC_PROFILE_V2_REPORT_INCONSISTENT";
+    let universe = val_get(value, "candidateUniverse", inc)?;
+    let u_arr = val_array(universe, "candidateIds", inc)?;
+    let e_arr = val_array(universe, "excludedEligibleCandidateIds", inc)?;
+    let c_arr = val_array(value, "candidates", inc)?;
+    let u_list = collect_strs(u_arr, inc)?;
+    let e_list = collect_strs(e_arr, inc)?;
+    let c_list = collect_field_strs(c_arr, "id", inc)?;
+    let u_set: HashSet<&str> = u_list.iter().copied().collect();
+    let e_set: HashSet<&str> = e_list.iter().copied().collect();
+    let c_set: HashSet<&str> = c_list.iter().copied().collect();
     if u_set.len() != u_arr.len()
         || c_set.len() != c_arr.len()
         || e_set.len() != e_arr.len()
@@ -2220,9 +2128,7 @@ pub fn parse_agentic_profile_report_v2(value: &Value) -> Result<Value, ContractE
         || c_set.iter().any(|id| !u_set.contains(id))
         || e_set.iter().any(|id| u_set.contains(id))
     {
-        return Err(ContractError::code_only(
-            "AGENTIC_PROFILE_V2_REPORT_INCONSISTENT",
-        ));
+        return Err(ContractError::code_only(inc));
     }
     Ok(value.clone())
 }
@@ -2279,6 +2185,212 @@ fn validate_experiment_arm(value: &Value, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_experiment_protocol(value: &Value) -> Result<(), String> {
+    let mut pr = StrictObj::new(value, "protocol")?;
+    parse_identifier(pr.req("protocolId")?, "protocol.protocolId")?;
+    parse_literal_str(
+        pr.req("protocolVersion")?,
+        "1.0.0",
+        "protocol.protocolVersion",
+    )?;
+    parse_int_range(
+        pr.req("minimumStableAttempts")?,
+        2,
+        1_000,
+        "protocol.minimumStableAttempts",
+    )?;
+    parse_literal_str(
+        pr.req("taxonomy")?,
+        "TESTFORGE_OBSERVATION_V1",
+        "protocol.taxonomy",
+    )?;
+    parse_literal_str(
+        pr.req("detectionRule")?,
+        "ATTRIBUTED_ASSERTION_FAILURE_ON_BUGGY_PASS_ON_FIXED",
+        "protocol.detectionRule",
+    )?;
+    parse_literal_str(
+        pr.req("nonEvidenceRule")?,
+        "ERRORS_ARE_INSUFFICIENT_NOT_DETECTIONS",
+        "protocol.nonEvidenceRule",
+    )?;
+    parse_int_range(
+        pr.req("maximumDetectionDeficitCases")?,
+        0,
+        100_000,
+        "protocol.maximumDetectionDeficitCases",
+    )?;
+    pr.finish()
+}
+
+fn validate_experiment_subject(item: &Value, p: &str) -> Result<(), String> {
+    let mut s = StrictObj::new(item, p)?;
+    parse_identifier(s.req("caseId")?, &s.field_path("caseId"))?;
+    parse_sha256_digest(s.req("caseDigest")?, &s.field_path("caseDigest"))?;
+    parse_sha256_digest(
+        s.req("provenanceDigest")?,
+        &s.field_path("provenanceDigest"),
+    )?;
+    parse_identifier(s.req("sourceId")?, &s.field_path("sourceId"))?;
+    parse_sha256_digest(
+        s.req("sourceIdentityDigest")?,
+        &s.field_path("sourceIdentityDigest"),
+    )?;
+    parse_sha256_digest(
+        s.req("buggyRevisionDigest")?,
+        &s.field_path("buggyRevisionDigest"),
+    )?;
+    parse_sha256_digest(
+        s.req("fixedRevisionDigest")?,
+        &s.field_path("fixedRevisionDigest"),
+    )?;
+    parse_sha256_digest(
+        s.req("reconstructionDigest")?,
+        &s.field_path("reconstructionDigest"),
+    )?;
+    parse_sha256_digest(
+        s.req("requiredSuiteDigest")?,
+        &s.field_path("requiredSuiteDigest"),
+    )?;
+    parse_sha256_digest(
+        s.req("qualificationReceiptDigest")?,
+        &s.field_path("qualificationReceiptDigest"),
+    )?;
+    s.finish()
+}
+
+fn validate_experiment_adapter(item: &Value, p: &str) -> Result<(), String> {
+    let mut a = StrictObj::new(item, p)?;
+    parse_identifier(a.req("adapterId")?, &a.field_path("adapterId"))?;
+    parse_literal_str(
+        a.req("adapterVersion")?,
+        "1.0.0",
+        &a.field_path("adapterVersion"),
+    )?;
+    parse_sha256_digest(a.req("identityDigest")?, &a.field_path("identityDigest"))?;
+    parse_literal_str(
+        a.req("resultProtocol")?,
+        "TESTFORGE_H3_STRUCTURED_RESULT_V1",
+        &a.field_path("resultProtocol"),
+    )?;
+    a.finish()
+}
+
+fn validate_experiment_command(item: &Value, p: &str) -> Result<(), String> {
+    let mut c = StrictObj::new(item, p)?;
+    parse_identifier(c.req("commandId")?, &c.field_path("commandId"))?;
+    parse_identifier(c.req("adapterId")?, &c.field_path("adapterId"))?;
+    parse_enum_str(
+        c.req("arm")?,
+        &["BASELINE", "PROFILE"],
+        &c.field_path("arm"),
+    )?;
+    parse_sha256_digest(
+        c.req("executableIdentityDigest")?,
+        &c.field_path("executableIdentityDigest"),
+    )?;
+    parse_string_bounds(
+        c.req("executable")?,
+        Some(1),
+        Some(1_024),
+        &c.field_path("executable"),
+    )?;
+    parse_array(
+        c.req("arguments")?,
+        None,
+        Some(1_000),
+        &c.field_path("arguments"),
+        |v, ap| parse_string_bounds(v, None, Some(4_096), ap),
+    )?;
+    parse_enum_str(
+        c.req("subjectState")?,
+        &["BUGGY", "FIXED", "REQUIRED_SUITE"],
+        &c.field_path("subjectState"),
+    )?;
+    parse_sha256_digest(c.req("testSuiteDigest")?, &c.field_path("testSuiteDigest"))?;
+    parse_int_range(
+        c.req("timeoutMs")?,
+        1,
+        86_400_000,
+        &c.field_path("timeoutMs"),
+    )?;
+    parse_int_range(
+        c.req("maxStdoutBytes")?,
+        0,
+        16_777_216,
+        &c.field_path("maxStdoutBytes"),
+    )?;
+    parse_int_range(
+        c.req("maxStderrBytes")?,
+        0,
+        16_777_216,
+        &c.field_path("maxStderrBytes"),
+    )?;
+    c.finish()
+}
+
+fn validate_experiment_schedule_entry(item: &Value, p: &str) -> Result<(), String> {
+    let mut s = StrictObj::new(item, p)?;
+    parse_identifier(s.req("runId")?, &s.field_path("runId"))?;
+    parse_identifier(s.req("caseId")?, &s.field_path("caseId"))?;
+    parse_enum_str(
+        s.req("arm")?,
+        &["BASELINE", "PROFILE"],
+        &s.field_path("arm"),
+    )?;
+    parse_int_range(
+        s.req("attemptOrdinal")?,
+        1,
+        1_000,
+        &s.field_path("attemptOrdinal"),
+    )?;
+    parse_enum_str(
+        s.req("subjectState")?,
+        &["BUGGY", "FIXED", "REQUIRED_SUITE"],
+        &s.field_path("subjectState"),
+    )?;
+    parse_identifier(s.req("commandId")?, &s.field_path("commandId"))?;
+    s.finish()
+}
+
+fn validate_experiment_budget(value: &Value) -> Result<(), String> {
+    let mut b = StrictObj::new(value, "budget")?;
+    parse_literal_str(b.req("unit")?, "PLANNED_PROCESS_EXECUTION", "budget.unit")?;
+    parse_int_range(
+        b.req("baselinePlannedProcessExecutions")?,
+        1,
+        MAX_SAFE_INTEGER,
+        "budget.baselinePlannedProcessExecutions",
+    )?;
+    parse_int_range(
+        b.req("profilePlannedProcessExecutions")?,
+        1,
+        MAX_SAFE_INTEGER,
+        "budget.profilePlannedProcessExecutions",
+    )?;
+    parse_bool(
+        b.req("equalPlannedProcessExecutions")?,
+        "budget.equalPlannedProcessExecutions",
+    )?;
+    parse_int_range(
+        b.req("baselinePlannedTimeoutMs")?,
+        1,
+        MAX_SAFE_INTEGER,
+        "budget.baselinePlannedTimeoutMs",
+    )?;
+    parse_int_range(
+        b.req("profilePlannedTimeoutMs")?,
+        1,
+        MAX_SAFE_INTEGER,
+        "budget.profilePlannedTimeoutMs",
+    )?;
+    parse_bool(
+        b.req("equalPlannedTimeoutBudget")?,
+        "budget.equalPlannedTimeoutBudget",
+    )?;
+    b.finish()
+}
+
 pub fn parse_agentic_corpus_experiment_plan(value: &Value) -> Result<Value, ContractError> {
     let code = "AGENTIC_CORPUS_EXPERIMENT_PLAN_INVALID";
     let validate = || -> Result<(), String> {
@@ -2294,107 +2406,20 @@ pub fn parse_agentic_corpus_experiment_plan(value: &Value) -> Result<Value, Cont
             "allocationCommitmentDigest",
         )?;
         parse_sha256_digest(obj.req("allocationDigest")?, "allocationDigest")?;
-        {
-            let mut pr = StrictObj::new(obj.req("protocol")?, "protocol")?;
-            parse_identifier(pr.req("protocolId")?, "protocol.protocolId")?;
-            parse_literal_str(
-                pr.req("protocolVersion")?,
-                "1.0.0",
-                "protocol.protocolVersion",
-            )?;
-            parse_int_range(
-                pr.req("minimumStableAttempts")?,
-                2,
-                1_000,
-                "protocol.minimumStableAttempts",
-            )?;
-            parse_literal_str(
-                pr.req("taxonomy")?,
-                "TESTFORGE_OBSERVATION_V1",
-                "protocol.taxonomy",
-            )?;
-            parse_literal_str(
-                pr.req("detectionRule")?,
-                "ATTRIBUTED_ASSERTION_FAILURE_ON_BUGGY_PASS_ON_FIXED",
-                "protocol.detectionRule",
-            )?;
-            parse_literal_str(
-                pr.req("nonEvidenceRule")?,
-                "ERRORS_ARE_INSUFFICIENT_NOT_DETECTIONS",
-                "protocol.nonEvidenceRule",
-            )?;
-            parse_int_range(
-                pr.req("maximumDetectionDeficitCases")?,
-                0,
-                100_000,
-                "protocol.maximumDetectionDeficitCases",
-            )?;
-            pr.finish()?;
-        }
+        validate_experiment_protocol(obj.req("protocol")?)?;
         parse_array(
             obj.req("subjects")?,
             Some(1),
             Some(100_000),
             "subjects",
-            |item, p| {
-                let mut s = StrictObj::new(item, p)?;
-                parse_identifier(s.req("caseId")?, &s.field_path("caseId"))?;
-                parse_sha256_digest(s.req("caseDigest")?, &s.field_path("caseDigest"))?;
-                parse_sha256_digest(
-                    s.req("provenanceDigest")?,
-                    &s.field_path("provenanceDigest"),
-                )?;
-                parse_identifier(s.req("sourceId")?, &s.field_path("sourceId"))?;
-                parse_sha256_digest(
-                    s.req("sourceIdentityDigest")?,
-                    &s.field_path("sourceIdentityDigest"),
-                )?;
-                parse_sha256_digest(
-                    s.req("buggyRevisionDigest")?,
-                    &s.field_path("buggyRevisionDigest"),
-                )?;
-                parse_sha256_digest(
-                    s.req("fixedRevisionDigest")?,
-                    &s.field_path("fixedRevisionDigest"),
-                )?;
-                parse_sha256_digest(
-                    s.req("reconstructionDigest")?,
-                    &s.field_path("reconstructionDigest"),
-                )?;
-                parse_sha256_digest(
-                    s.req("requiredSuiteDigest")?,
-                    &s.field_path("requiredSuiteDigest"),
-                )?;
-                parse_sha256_digest(
-                    s.req("qualificationReceiptDigest")?,
-                    &s.field_path("qualificationReceiptDigest"),
-                )?;
-                s.finish()?;
-                Ok(())
-            },
+            validate_experiment_subject,
         )?;
         parse_array(
             obj.req("adapters")?,
             Some(1),
             Some(1_000),
             "adapters",
-            |item, p| {
-                let mut a = StrictObj::new(item, p)?;
-                parse_identifier(a.req("adapterId")?, &a.field_path("adapterId"))?;
-                parse_literal_str(
-                    a.req("adapterVersion")?,
-                    "1.0.0",
-                    &a.field_path("adapterVersion"),
-                )?;
-                parse_sha256_digest(a.req("identityDigest")?, &a.field_path("identityDigest"))?;
-                parse_literal_str(
-                    a.req("resultProtocol")?,
-                    "TESTFORGE_H3_STRUCTURED_RESULT_V1",
-                    &a.field_path("resultProtocol"),
-                )?;
-                a.finish()?;
-                Ok(())
-            },
+            validate_experiment_adapter,
         )?;
         {
             let mut arms = StrictObj::new(obj.req("arms")?, "arms")?;
@@ -2407,127 +2432,16 @@ pub fn parse_agentic_corpus_experiment_plan(value: &Value) -> Result<Value, Cont
             Some(1),
             Some(1_000_000),
             "commands",
-            |item, p| {
-                let mut c = StrictObj::new(item, p)?;
-                parse_identifier(c.req("commandId")?, &c.field_path("commandId"))?;
-                parse_identifier(c.req("adapterId")?, &c.field_path("adapterId"))?;
-                parse_enum_str(
-                    c.req("arm")?,
-                    &["BASELINE", "PROFILE"],
-                    &c.field_path("arm"),
-                )?;
-                parse_sha256_digest(
-                    c.req("executableIdentityDigest")?,
-                    &c.field_path("executableIdentityDigest"),
-                )?;
-                parse_string_bounds(
-                    c.req("executable")?,
-                    Some(1),
-                    Some(1_024),
-                    &c.field_path("executable"),
-                )?;
-                parse_array(
-                    c.req("arguments")?,
-                    None,
-                    Some(1_000),
-                    &c.field_path("arguments"),
-                    |v, ap| parse_string_bounds(v, None, Some(4_096), ap),
-                )?;
-                parse_enum_str(
-                    c.req("subjectState")?,
-                    &["BUGGY", "FIXED", "REQUIRED_SUITE"],
-                    &c.field_path("subjectState"),
-                )?;
-                parse_sha256_digest(c.req("testSuiteDigest")?, &c.field_path("testSuiteDigest"))?;
-                parse_int_range(
-                    c.req("timeoutMs")?,
-                    1,
-                    86_400_000,
-                    &c.field_path("timeoutMs"),
-                )?;
-                parse_int_range(
-                    c.req("maxStdoutBytes")?,
-                    0,
-                    16_777_216,
-                    &c.field_path("maxStdoutBytes"),
-                )?;
-                parse_int_range(
-                    c.req("maxStderrBytes")?,
-                    0,
-                    16_777_216,
-                    &c.field_path("maxStderrBytes"),
-                )?;
-                c.finish()?;
-                Ok(())
-            },
+            validate_experiment_command,
         )?;
         parse_array(
             obj.req("schedule")?,
             Some(1),
             Some(1_000_000),
             "schedule",
-            |item, p| {
-                let mut s = StrictObj::new(item, p)?;
-                parse_identifier(s.req("runId")?, &s.field_path("runId"))?;
-                parse_identifier(s.req("caseId")?, &s.field_path("caseId"))?;
-                parse_enum_str(
-                    s.req("arm")?,
-                    &["BASELINE", "PROFILE"],
-                    &s.field_path("arm"),
-                )?;
-                parse_int_range(
-                    s.req("attemptOrdinal")?,
-                    1,
-                    1_000,
-                    &s.field_path("attemptOrdinal"),
-                )?;
-                parse_enum_str(
-                    s.req("subjectState")?,
-                    &["BUGGY", "FIXED", "REQUIRED_SUITE"],
-                    &s.field_path("subjectState"),
-                )?;
-                parse_identifier(s.req("commandId")?, &s.field_path("commandId"))?;
-                s.finish()?;
-                Ok(())
-            },
+            validate_experiment_schedule_entry,
         )?;
-        {
-            let mut b = StrictObj::new(obj.req("budget")?, "budget")?;
-            parse_literal_str(b.req("unit")?, "PLANNED_PROCESS_EXECUTION", "budget.unit")?;
-            parse_int_range(
-                b.req("baselinePlannedProcessExecutions")?,
-                1,
-                MAX_SAFE_INTEGER,
-                "budget.baselinePlannedProcessExecutions",
-            )?;
-            parse_int_range(
-                b.req("profilePlannedProcessExecutions")?,
-                1,
-                MAX_SAFE_INTEGER,
-                "budget.profilePlannedProcessExecutions",
-            )?;
-            parse_bool(
-                b.req("equalPlannedProcessExecutions")?,
-                "budget.equalPlannedProcessExecutions",
-            )?;
-            parse_int_range(
-                b.req("baselinePlannedTimeoutMs")?,
-                1,
-                MAX_SAFE_INTEGER,
-                "budget.baselinePlannedTimeoutMs",
-            )?;
-            parse_int_range(
-                b.req("profilePlannedTimeoutMs")?,
-                1,
-                MAX_SAFE_INTEGER,
-                "budget.profilePlannedTimeoutMs",
-            )?;
-            parse_bool(
-                b.req("equalPlannedTimeoutBudget")?,
-                "budget.equalPlannedTimeoutBudget",
-            )?;
-            b.finish()?;
-        }
+        validate_experiment_budget(obj.req("budget")?)?;
         parse_array(
             obj.req("limitations")?,
             Some(1),
@@ -2536,68 +2450,45 @@ pub fn parse_agentic_corpus_experiment_plan(value: &Value) -> Result<Value, Cont
             |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
         )?;
         parse_sha256_digest(obj.req("planDigest")?, "planDigest")?;
-        obj.finish()?;
-        Ok(())
+        obj.finish()
     };
     validate().map_err(|err| ContractError::with_detail(code, err))?;
     assert_portable_identifier_collection(
-        value["subjects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["caseId"].as_str().unwrap()),
+        collect_field_strs(val_array(value, "subjects", code)?, "caseId", code)?,
         code,
     )?;
     assert_portable_identifier_collection(
-        value["adapters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a["adapterId"].as_str().unwrap()),
+        collect_field_strs(val_array(value, "adapters", code)?, "adapterId", code)?,
         code,
     )?;
     assert_portable_identifier_collection(
-        value["commands"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["commandId"].as_str().unwrap()),
+        collect_field_strs(val_array(value, "commands", code)?, "commandId", code)?,
         code,
     )?;
     assert_portable_identifier_collection(
-        value["schedule"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["runId"].as_str().unwrap()),
+        collect_field_strs(val_array(value, "schedule", code)?, "runId", code)?,
         code,
     )?;
+    let arms = val_get(value, "arms", code)?;
     for arm_name in ["baseline", "profile"] {
-        let arm = &value["arms"][arm_name];
-        let uni = arm["candidateUniverse"].as_array().unwrap();
-        let sel = arm["selectedCandidates"].as_array().unwrap();
-        assert_portable_identifier_collection(
-            uni.iter().map(|c| c["candidateId"].as_str().unwrap()),
-            code,
-        )?;
-        assert_portable_identifier_collection(
-            sel.iter().map(|c| c["candidateId"].as_str().unwrap()),
-            code,
-        )?;
-        let uni_map: HashMap<&str, &str> = uni
-            .iter()
-            .map(|c| {
-                (
-                    c["candidateId"].as_str().unwrap(),
-                    c["candidateDigest"].as_str().unwrap(),
-                )
-            })
-            .collect();
-        if sel.iter().any(|c| {
-            uni_map.get(c["candidateId"].as_str().unwrap())
-                != Some(&c["candidateDigest"].as_str().unwrap())
-        }) {
-            return Err(ContractError::code_only(code));
+        let arm = val_get(arms, arm_name, code)?;
+        let uni = val_array(arm, "candidateUniverse", code)?;
+        let sel = val_array(arm, "selectedCandidates", code)?;
+        assert_portable_identifier_collection(collect_field_strs(uni, "candidateId", code)?, code)?;
+        assert_portable_identifier_collection(collect_field_strs(sel, "candidateId", code)?, code)?;
+        let mut uni_map = HashMap::with_capacity(uni.len());
+        for c in uni {
+            uni_map.insert(
+                val_str(c, "candidateId", code)?,
+                val_str(c, "candidateDigest", code)?,
+            );
+        }
+        for c in sel {
+            let cid = val_str(c, "candidateId", code)?;
+            let cdig = val_str(c, "candidateDigest", code)?;
+            if uni_map.get(cid) != Some(&cdig) {
+                return Err(ContractError::code_only(code));
+            }
         }
     }
     Ok(value.clone())
@@ -2718,40 +2609,29 @@ fn validate_experiment_request_fields(obj: &mut StrictObj<'_>) -> Result<(), Str
 }
 
 fn validate_experiment_common(value: &Value, code: &str) -> Result<(), ContractError> {
-    let cases = value["payload"]["cases"].as_array().unwrap();
-    let bindings = value["evidenceBindings"].as_array().unwrap();
-    assert_portable_identifier_collection(
-        cases.iter().map(|c| c["caseId"].as_str().unwrap()),
-        code,
-    )?;
-    assert_portable_identifier_collection(
-        bindings.iter().map(|b| b["runId"].as_str().unwrap()),
-        code,
-    )?;
+    let payload = val_get(value, "payload", code)?;
+    let cases = val_array(payload, "cases", code)?;
+    let bindings = val_array(value, "evidenceBindings", code)?;
+    assert_portable_identifier_collection(collect_field_strs(cases, "caseId", code)?, code)?;
+    assert_portable_identifier_collection(collect_field_strs(bindings, "runId", code)?, code)?;
+    assert_unique_strings(collect_field_strs(bindings, "receiptDigest", code)?, code)?;
     assert_unique_strings(
-        bindings
-            .iter()
-            .map(|b| b["receiptDigest"].as_str().unwrap()),
-        code,
-    )?;
-    assert_unique_strings(
-        bindings
-            .iter()
-            .map(|b| b["receiptContentDigest"].as_str().unwrap()),
+        collect_field_strs(bindings, "receiptContentDigest", code)?,
         code,
     )?;
     let mut run_ids: Vec<&str> = Vec::new();
     for item in cases {
         for field in ["baselineAttempts", "profileAttempts"] {
-            let attempts = item[field].as_array().unwrap();
+            let attempts = val_array(item, field, code)?;
             let mut seen_ord = HashSet::new();
             for a in attempts {
-                let ord = parse_js_safe_int(&a["ordinal"]).unwrap();
+                let ord = val_int(a, "ordinal", code)?;
                 if !seen_ord.insert(ord) {
                     return Err(ContractError::code_only(code));
                 }
+                let run_id_obj = val_get(a, "runIds", code)?;
                 for rf in ["buggy", "fixed", "requiredSuite"] {
-                    run_ids.push(a["runIds"][rf].as_str().unwrap());
+                    run_ids.push(val_str(run_id_obj, rf, code)?);
                 }
             }
         }
@@ -2896,16 +2776,15 @@ pub fn parse_agentic_corpus_experiment_artifact(value: &Value) -> Result<Value, 
 pub fn parse_agentic_corpus_experiment_replay_request(
     value: &Value,
 ) -> Result<Value, ContractError> {
+    let code = "AGENTIC_CORPUS_EXPERIMENT_REPLAY_REQUEST_INVALID";
     let validate = || -> Result<(), String> {
         let mut obj = StrictObj::new(value, "agenticCorpusExperimentReplayRequest")?;
         validate_experiment_artifact_schema(obj.req("artifact")?, "artifact")?;
         obj.finish()?;
         Ok(())
     };
-    validate().map_err(|err| {
-        ContractError::with_detail("AGENTIC_CORPUS_EXPERIMENT_REPLAY_REQUEST_INVALID", err)
-    })?;
-    parse_agentic_corpus_experiment_artifact(&value["artifact"])?;
+    validate().map_err(|err| ContractError::with_detail(code, err))?;
+    parse_agentic_corpus_experiment_artifact(val_get(value, "artifact", code)?)?;
     Ok(value.clone())
 }
 
@@ -3019,156 +2898,160 @@ pub fn parse_agentic_corpus_experiment_structured_result(
 // EvidenceProviderManifest & EvidenceExport
 // ============================================================================
 
+fn validate_provider_info(value: &Value) -> Result<(), String> {
+    let mut p = StrictObj::new(value, "provider")?;
+    parse_literal_str(p.req("name")?, "assertledger", "provider.name")?;
+    parse_string_bounds(p.req("version")?, Some(1), Some(128), "provider.version")?;
+    let sr = p.req("sourceRevision")?;
+    match sr
+        .as_object()
+        .and_then(|m| m.get("status"))
+        .and_then(Value::as_str)
+    {
+        Some("RECORDED") => {
+            let mut r = StrictObj::new(sr, "provider.sourceRevision")?;
+            parse_literal_str(
+                r.req("status")?,
+                "RECORDED",
+                "provider.sourceRevision.status",
+            )?;
+            parse_git_object_id(r.req("commit")?, "provider.sourceRevision.commit")?;
+            parse_enum_str(
+                r.req("worktree")?,
+                &["CLEAN", "DIRTY"],
+                "provider.sourceRevision.worktree",
+            )?;
+            r.finish()?;
+        }
+        Some("UNKNOWN") => {
+            let mut r = StrictObj::new(sr, "provider.sourceRevision")?;
+            parse_literal_str(
+                r.req("status")?,
+                "UNKNOWN",
+                "provider.sourceRevision.status",
+            )?;
+            r.finish()?;
+        }
+        _ => return Err("provider.sourceRevision.status: invalid".to_string()),
+    }
+    p.finish()
+}
+
+fn validate_provider_formats(value: &Value) -> Result<(), String> {
+    let mut f = StrictObj::new(value, "formats")?;
+    let parse_fmt = |item: &Value, p: &str| -> Result<(), String> {
+        let mut fm = StrictObj::new(item, p)?;
+        parse_string_bounds(
+            fm.req("schemaId")?,
+            Some(1),
+            Some(512),
+            &fm.field_path("schemaId"),
+        )?;
+        parse_string_bounds(
+            fm.req("schemaVersion")?,
+            Some(1),
+            Some(128),
+            &fm.field_path("schemaVersion"),
+        )?;
+        fm.finish()
+    };
+    parse_array(
+        f.req("accepts")?,
+        None,
+        Some(100),
+        "formats.accepts",
+        parse_fmt,
+    )?;
+    parse_array(f.req("emits")?, None, Some(100), "formats.emits", parse_fmt)?;
+    f.finish()
+}
+
+fn validate_provider_capability(item: &Value, p: &str) -> Result<(), String> {
+    let mut c = StrictObj::new(item, p)?;
+    parse_reason_code(c.req("id")?, &c.field_path("id"))?;
+    parse_enum_str(
+        c.req("status")?,
+        &["SUPPORTED", "SUPPORTED_WHEN_RECORDED", "UNSUPPORTED"],
+        &c.field_path("status"),
+    )?;
+    parse_enum_str(
+        c.req("modality")?,
+        &["TEST_OBSERVED", "RECORDED_METADATA", "NONE"],
+        &c.field_path("modality"),
+    )?;
+    parse_string_bounds(
+        c.req("description")?,
+        Some(1),
+        Some(2_048),
+        &c.field_path("description"),
+    )?;
+    c.finish()
+}
+
+fn validate_provider_adapter(item: &Value, p: &str) -> Result<(), String> {
+    let mut a = StrictObj::new(item, p)?;
+    parse_enum_str(
+        a.req("kind")?,
+        &["node-test", "testforge-command"],
+        &a.field_path("kind"),
+    )?;
+    if let Some(v) = a.req_nullable("profileId")? {
+        parse_string_bounds(v, Some(1), Some(128), &a.field_path("profileId"))?;
+    }
+    if let Some(v) = a.req_nullable("profileVersion")? {
+        parse_string_bounds(v, Some(1), Some(128), &a.field_path("profileVersion"))?;
+    }
+    parse_bool(a.req("official")?, &a.field_path("official"))?;
+    a.finish()
+}
+
+fn validate_provider_cost(value: &Value) -> Result<(), String> {
+    let mut cost = StrictObj::new(value, "cost")?;
+    parse_literal_str(cost.req("unit")?, "PROCESS_EXECUTIONS", "cost.unit")?;
+    parse_string_bounds(cost.req("estimate")?, Some(1), Some(512), "cost.estimate")?;
+    parse_array(
+        cost.req("assumptions")?,
+        None,
+        Some(100),
+        "cost.assumptions",
+        |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
+    )?;
+    cost.finish()
+}
+
 pub fn parse_evidence_provider_manifest(value: &Value) -> Result<Value, ContractError> {
     let validate = || -> Result<(), String> {
         let mut obj = StrictObj::new(value, "evidenceProviderManifest")?;
         parse_literal_str(obj.req("schemaVersion")?, "1.0.0", "schemaVersion")?;
-        {
-            let mut p = StrictObj::new(obj.req("provider")?, "provider")?;
-            parse_literal_str(p.req("name")?, "assertledger", "provider.name")?;
-            parse_string_bounds(p.req("version")?, Some(1), Some(128), "provider.version")?;
-            let sr = p.req("sourceRevision")?;
-            match sr
-                .as_object()
-                .and_then(|m| m.get("status"))
-                .and_then(Value::as_str)
-            {
-                Some("RECORDED") => {
-                    let mut r = StrictObj::new(sr, "provider.sourceRevision")?;
-                    parse_literal_str(
-                        r.req("status")?,
-                        "RECORDED",
-                        "provider.sourceRevision.status",
-                    )?;
-                    parse_git_object_id(r.req("commit")?, "provider.sourceRevision.commit")?;
-                    parse_enum_str(
-                        r.req("worktree")?,
-                        &["CLEAN", "DIRTY"],
-                        "provider.sourceRevision.worktree",
-                    )?;
-                    r.finish()?;
-                }
-                Some("UNKNOWN") => {
-                    let mut r = StrictObj::new(sr, "provider.sourceRevision")?;
-                    parse_literal_str(
-                        r.req("status")?,
-                        "UNKNOWN",
-                        "provider.sourceRevision.status",
-                    )?;
-                    r.finish()?;
-                }
-                _ => return Err("provider.sourceRevision.status: invalid".to_string()),
-            }
-            p.finish()?;
-        }
+        validate_provider_info(obj.req("provider")?)?;
         parse_string_bounds(obj.req("scope")?, Some(1), Some(2_048), "scope")?;
-        {
-            let mut f = StrictObj::new(obj.req("formats")?, "formats")?;
-            let parse_fmt = |item: &Value, p: &str| -> Result<(), String> {
-                let mut fm = StrictObj::new(item, p)?;
-                parse_string_bounds(
-                    fm.req("schemaId")?,
-                    Some(1),
-                    Some(512),
-                    &fm.field_path("schemaId"),
-                )?;
-                parse_string_bounds(
-                    fm.req("schemaVersion")?,
-                    Some(1),
-                    Some(128),
-                    &fm.field_path("schemaVersion"),
-                )?;
-                fm.finish()?;
-                Ok(())
-            };
-            parse_array(
-                f.req("accepts")?,
-                None,
-                Some(100),
-                "formats.accepts",
-                parse_fmt,
-            )?;
-            parse_array(f.req("emits")?, None, Some(100), "formats.emits", parse_fmt)?;
-            f.finish()?;
-        }
+        validate_provider_formats(obj.req("formats")?)?;
         parse_array(
             obj.req("capabilities")?,
             None,
             Some(100),
             "capabilities",
-            |item, p| {
-                let mut c = StrictObj::new(item, p)?;
-                parse_reason_code(c.req("id")?, &c.field_path("id"))?;
-                parse_enum_str(
-                    c.req("status")?,
-                    &["SUPPORTED", "SUPPORTED_WHEN_RECORDED", "UNSUPPORTED"],
-                    &c.field_path("status"),
-                )?;
-                parse_enum_str(
-                    c.req("modality")?,
-                    &["TEST_OBSERVED", "RECORDED_METADATA", "NONE"],
-                    &c.field_path("modality"),
-                )?;
-                parse_string_bounds(
-                    c.req("description")?,
-                    Some(1),
-                    Some(2_048),
-                    &c.field_path("description"),
-                )?;
-                c.finish()?;
-                Ok(())
-            },
+            validate_provider_capability,
         )?;
         parse_array(
             obj.req("adapters")?,
             None,
             Some(100),
             "adapters",
-            |item, p| {
-                let mut a = StrictObj::new(item, p)?;
-                parse_enum_str(
-                    a.req("kind")?,
-                    &["node-test", "testforge-command"],
-                    &a.field_path("kind"),
-                )?;
-                if let Some(v) = a.req_nullable("profileId")? {
-                    parse_string_bounds(v, Some(1), Some(128), &a.field_path("profileId"))?;
-                }
-                if let Some(v) = a.req_nullable("profileVersion")? {
-                    parse_string_bounds(v, Some(1), Some(128), &a.field_path("profileVersion"))?;
-                }
-                parse_bool(a.req("official")?, &a.field_path("official"))?;
-                a.finish()?;
-                Ok(())
-            },
+            validate_provider_adapter,
         )?;
-        {
-            let mut cost = StrictObj::new(obj.req("cost")?, "cost")?;
-            parse_literal_str(cost.req("unit")?, "PROCESS_EXECUTIONS", "cost.unit")?;
-            parse_string_bounds(cost.req("estimate")?, Some(1), Some(512), "cost.estimate")?;
-            parse_array(
-                cost.req("assumptions")?,
-                None,
-                Some(100),
-                "cost.assumptions",
-                |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
-            )?;
-            cost.finish()?;
-        }
+        validate_provider_cost(obj.req("cost")?)?;
         parse_array(obj.req("limits")?, None, Some(100), "limits", |v, p| {
             parse_string_bounds(v, Some(1), Some(2_048), p)
         })?;
         parse_sha256_digest(obj.req("manifestDigest")?, "manifestDigest")?;
-        obj.finish()?;
-        Ok(())
+        obj.finish()
     };
     validate()
         .map_err(|err| ContractError::with_detail("EVIDENCE_PROVIDER_MANIFEST_INVALID", err))?;
-    let caps = value["capabilities"].as_array().unwrap();
-    assert_unique_strings(
-        caps.iter().map(|c| c["id"].as_str().unwrap()),
-        "EVIDENCE_PROVIDER_MANIFEST_INCONSISTENT",
-    )?;
+    let inc = "EVIDENCE_PROVIDER_MANIFEST_INCONSISTENT";
+    let caps = val_array(value, "capabilities", inc)?;
+    assert_unique_strings(collect_field_strs(caps, "id", inc)?, inc)?;
     Ok(value.clone())
 }
 
@@ -3198,6 +3081,7 @@ fn validate_consumer_request(value: &Value, path: &str) -> Result<(), String> {
 }
 
 pub fn parse_evidence_export_request(value: &Value) -> Result<Value, ContractError> {
+    let code = "EVIDENCE_EXPORT_REQUEST_INVALID";
     let validate = || -> Result<crate::types::EvidenceManifest, String> {
         let mut obj = StrictObj::new(value, "evidenceExportRequest")?;
         parse_literal_str(obj.req("schemaVersion")?, "1.0.0", "schemaVersion")?;
@@ -3208,19 +3092,623 @@ pub fn parse_evidence_export_request(value: &Value) -> Result<Value, ContractErr
         obj.finish()?;
         Ok(manifest)
     };
-    let manifest = validate()
-        .map_err(|err| ContractError::with_detail("EVIDENCE_EXPORT_REQUEST_INVALID", err))?;
+    let manifest = validate().map_err(|err| ContractError::with_detail(code, err))?;
     assert_manifest_v1_consistent(&manifest)?;
-    if let Some(obs) = value["consumerRequest"]
-        .as_object()
-        .and_then(|c| c["obligations"].as_array())
+    if let Some(obs) = value
+        .get("consumerRequest")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("obligations"))
+        .and_then(Value::as_array)
     {
-        assert_unique_identifiers(
-            obs.iter().map(|o| o["id"].as_str().unwrap()),
-            "EVIDENCE_EXPORT_REQUEST_INVALID",
-        )?;
+        assert_unique_identifiers(collect_field_strs(obs, "id", code)?, code)?;
     }
     Ok(value.clone())
+}
+
+fn validate_export_candidate_world(wi: &Value, wp: &str) -> Result<(), String> {
+    let mut w = StrictObj::new(wi, wp)?;
+    parse_identifier(w.req("worldId")?, &w.field_path("worldId"))?;
+    parse_enum_str(
+        w.req("kind")?,
+        &["REFERENCE", "TARGET", "NEUTRAL"],
+        &w.field_path("kind"),
+    )?;
+    parse_bool(w.req("required")?, &w.field_path("required"))?;
+    parse_int_range(w.req("weight")?, 0, 1_000_000, &w.field_path("weight"))?;
+    parse_enum_str(
+        w.req("outcome")?,
+        &[
+            "PASS",
+            "ASSERTION_FAILURE",
+            "COLLECTION_FAILURE",
+            "COMPILE_FAILURE",
+            "PROCESS_CRASH",
+            "TIMEOUT",
+            "INFRA_ERROR",
+            "NO_TEST_DISCOVERED",
+            "DIVERGENT",
+            "MISSING",
+        ],
+        &w.field_path("outcome"),
+    )?;
+    parse_int_range(
+        w.req("attempts")?,
+        0,
+        MAX_SAFE_INTEGER,
+        &w.field_path("attempts"),
+    )?;
+    parse_enum_str(
+        w.req("signal")?,
+        &["RED", "GREEN", "NONE"],
+        &w.field_path("signal"),
+    )?;
+    parse_enum_str(
+        w.req("detection")?,
+        &[
+            "OBSERVED",
+            "NOT_OBSERVED",
+            "NOT_ESTABLISHED",
+            "NOT_APPLICABLE",
+        ],
+        &w.field_path("detection"),
+    )?;
+    w.finish()
+}
+
+fn validate_export_candidate(item: &Value, p: &str) -> Result<(), String> {
+    let mut c = StrictObj::new(item, p)?;
+    parse_identifier(c.req("id")?, &c.field_path("id"))?;
+    parse_sha256_digest(c.req("digest")?, &c.field_path("digest"))?;
+    parse_enum_str(
+        c.req("status")?,
+        &[
+            "ELIGIBLE",
+            "UNSTABLE",
+            "INCONCLUSIVE",
+            "INVALID",
+            "WEAK_ORACLE",
+        ],
+        &c.field_path("status"),
+    )?;
+    parse_bool(c.req("selected")?, &c.field_path("selected"))?;
+    parse_array(
+        c.req("reasonCodes")?,
+        None,
+        None,
+        &c.field_path("reasonCodes"),
+        parse_reason_code,
+    )?;
+    parse_array(
+        c.req("worlds")?,
+        None,
+        None,
+        &c.field_path("worlds"),
+        validate_export_candidate_world,
+    )?;
+    c.finish()
+}
+
+fn validate_export_result(value: &Value) -> Result<(), String> {
+    let mut r = StrictObj::new(value, "result")?;
+    parse_enum_str(
+        r.req("detection")?,
+        &["OBSERVED", "NOT_OBSERVED", "NOT_ESTABLISHED"],
+        "result.detection",
+    )?;
+    parse_enum_str(
+        r.req("modality")?,
+        &["TEST_OBSERVED", "NONE"],
+        "result.modality",
+    )?;
+    parse_enum_str(
+        r.req("reasonCode")?,
+        &[
+            "REGRESSION_ASSERTION_OBSERVED",
+            "TARGET_PASSED_WITHOUT_DETECTION",
+            "ENGINE_ERROR",
+            "CONTROL_EVIDENCE_INVALID",
+            "CANDIDATE_EVIDENCE_INCONCLUSIVE",
+            "CANDIDATE_EVIDENCE_INVALID",
+            "TARGET_STRENGTH_INSUFFICIENT",
+            "OPERATIONAL_OUTCOME_NOT_DETECTION",
+        ],
+        "result.reasonCode",
+    )?;
+    {
+        let mut d = StrictObj::new(r.req("decision")?, "result.decision")?;
+        parse_enum_str(
+            d.req("status")?,
+            &["VERIFIED", "REJECTED", "INCONCLUSIVE", "ENGINE_ERROR"],
+            "result.decision.status",
+        )?;
+        parse_array(
+            d.req("selectedCandidateIds")?,
+            None,
+            None,
+            "result.decision.selectedCandidateIds",
+            parse_identifier,
+        )?;
+        parse_array(
+            d.req("reasonCodes")?,
+            None,
+            None,
+            "result.decision.reasonCodes",
+            parse_reason_code,
+        )?;
+        d.finish()?;
+    }
+    parse_array(
+        r.req("candidates")?,
+        None,
+        None,
+        "result.candidates",
+        validate_export_candidate,
+    )?;
+    r.finish()
+}
+
+fn validate_export_integrity(value: &Value) -> Result<(), String> {
+    let mut intg = StrictObj::new(value, "integrity")?;
+    parse_literal_str(intg.req("sourceReplay")?, "VALID", "integrity.sourceReplay")?;
+    let rails = intg
+        .req("verifiedRails")?
+        .as_array()
+        .ok_or_else(|| "integrity.verifiedRails: expected tuple".to_string())?;
+    let expected_rails = [
+        "SCHEMA",
+        "DECISION_DIGEST",
+        "ARTIFACT_DIGEST",
+        "DECISION_SEMANTICS",
+    ];
+    if rails.len() != expected_rails.len() {
+        return Err("integrity.verifiedRails: expected 4 items".to_string());
+    }
+    for (i, (rail, &er)) in rails.iter().zip(expected_rails.iter()).enumerate() {
+        parse_literal_str(rail, er, &format!("integrity.verifiedRails[{i}]"))?;
+    }
+    let mut b = StrictObj::new(intg.req("bindings")?, "integrity.bindings")?;
+    parse_sha256_digest(
+        b.req("artifactDigest")?,
+        "integrity.bindings.artifactDigest",
+    )?;
+    parse_sha256_digest(
+        b.req("decisionDigest")?,
+        "integrity.bindings.decisionDigest",
+    )?;
+    let rd = b.req("repositoryDigest")?;
+    if parse_sha256_digest(rd, "integrity.bindings.repositoryDigest").is_err()
+        && rd.as_str() != Some("invalid")
+    {
+        return Err("integrity.bindings.repositoryDigest: invalid".to_string());
+    }
+    parse_sha256_digest(b.req("policyDigest")?, "integrity.bindings.policyDigest")?;
+    parse_array(
+        b.req("worldDigests")?,
+        None,
+        None,
+        "integrity.bindings.worldDigests",
+        |item, p| {
+            let mut wd = StrictObj::new(item, p)?;
+            parse_identifier(wd.req("worldId")?, &wd.field_path("worldId"))?;
+            parse_sha256_digest(wd.req("digest")?, &wd.field_path("digest"))?;
+            wd.finish()
+        },
+    )?;
+    b.finish()?;
+    intg.finish()
+}
+
+fn validate_export_authenticity(value: &Value) -> Result<(), String> {
+    let mut auth = StrictObj::new(value, "authenticity")?;
+    parse_literal_str(
+        auth.req("status")?,
+        "UNAUTHENTICATED",
+        "authenticity.status",
+    )?;
+    parse_literal_str(auth.req("attestation")?, "NONE", "authenticity.attestation")?;
+    let mut dp = StrictObj::new(
+        auth.req("declaredProducer")?,
+        "authenticity.declaredProducer",
+    )?;
+    parse_string_bounds(
+        dp.req("name")?,
+        Some(1),
+        Some(128),
+        "authenticity.declaredProducer.name",
+    )?;
+    parse_string_bounds(
+        dp.req("version")?,
+        Some(1),
+        Some(128),
+        "authenticity.declaredProducer.version",
+    )?;
+    dp.finish()?;
+    auth.finish()
+}
+
+fn validate_export_environment(value: &Value) -> Result<(), String> {
+    let mut env = StrictObj::new(value, "environment")?;
+    {
+        let mut iso = StrictObj::new(env.req("isolation")?, "environment.isolation")?;
+        parse_literal_str(
+            iso.req("kind")?,
+            "trusted-local",
+            "environment.isolation.kind",
+        )?;
+        parse_literal_str(
+            iso.req("level")?,
+            "UNSANDBOXED",
+            "environment.isolation.level",
+        )?;
+        iso.finish()?;
+    }
+    parse_array(
+        env.req("environmentAllowlist")?,
+        None,
+        Some(100),
+        "environment.environmentAllowlist",
+        |v, p| parse_string_bounds(v, Some(1), Some(128), p),
+    )?;
+    {
+        let mut ad = StrictObj::new(env.req("adapter")?, "environment.adapter")?;
+        parse_enum_str(
+            ad.req("kind")?,
+            &["node-test", "testforge-command"],
+            "environment.adapter.kind",
+        )?;
+        parse_string_bounds(
+            ad.req("name")?,
+            Some(1),
+            Some(128),
+            "environment.adapter.name",
+        )?;
+        parse_string_bounds(
+            ad.req("version")?,
+            Some(1),
+            Some(128),
+            "environment.adapter.version",
+        )?;
+        let fw = ad.req("framework")?;
+        match fw
+            .as_object()
+            .and_then(|m| m.get("status"))
+            .and_then(Value::as_str)
+        {
+            Some("RECORDED") => {
+                let mut f = StrictObj::new(fw, "environment.adapter.framework")?;
+                parse_literal_str(
+                    f.req("status")?,
+                    "RECORDED",
+                    "environment.adapter.framework.status",
+                )?;
+                parse_string_bounds(
+                    f.req("profileId")?,
+                    Some(1),
+                    Some(128),
+                    "environment.adapter.framework.profileId",
+                )?;
+                parse_string_bounds(
+                    f.req("profileVersion")?,
+                    Some(1),
+                    Some(128),
+                    "environment.adapter.framework.profileVersion",
+                )?;
+                parse_bool(f.req("official")?, "environment.adapter.framework.official")?;
+                if let Some(v) = f.req_nullable("nodeVersion")? {
+                    parse_string_bounds(
+                        v,
+                        Some(1),
+                        Some(128),
+                        "environment.adapter.framework.nodeVersion",
+                    )?;
+                }
+                if let Some(v) = f.req_nullable("executableDigest")? {
+                    parse_sha256_digest(v, "environment.adapter.framework.executableDigest")?;
+                }
+                f.finish()?;
+            }
+            Some("UNKNOWN") => {
+                let mut f = StrictObj::new(fw, "environment.adapter.framework")?;
+                parse_literal_str(
+                    f.req("status")?,
+                    "UNKNOWN",
+                    "environment.adapter.framework.status",
+                )?;
+                f.finish()?;
+            }
+            _ => return Err("environment.adapter.framework.status: invalid".to_string()),
+        }
+        ad.finish()?;
+    }
+    env.finish()
+}
+
+fn validate_export_confidence(value: &Value) -> Result<(), String> {
+    let mut conf = StrictObj::new(value, "confidence")?;
+    parse_literal_str(
+        conf.req("level")?,
+        "REPLAY_CONSISTENT_UNAUTHENTICATED",
+        "confidence.level",
+    )?;
+    parse_array(
+        conf.req("established")?,
+        None,
+        None,
+        "confidence.established",
+        |v, p| {
+            parse_enum_str(
+                v,
+                &[
+                    "SOURCE_SCHEMA_VALID",
+                    "DECISION_DIGEST_RECOMPUTED",
+                    "ARTIFACT_DIGEST_RECOMPUTED",
+                    "DECISION_RECOMPUTED_FROM_RECORDED_OBSERVATIONS",
+                ],
+                p,
+            )
+        },
+    )?;
+    parse_array(
+        conf.req("notEstablished")?,
+        None,
+        None,
+        "confidence.notEstablished",
+        |v, p| {
+            parse_enum_str(
+                v,
+                &[
+                    "PRODUCER_AUTHENTICITY",
+                    "OBSERVATION_TRUTHFULNESS",
+                    "EXECUTION_ISOLATION",
+                    "EXECUTION_FRESHNESS",
+                    "WORLD_SEMANTIC_RELEVANCE",
+                ],
+                p,
+            )
+        },
+    )?;
+    conf.finish()
+}
+
+fn validate_export_scope(value: &Value) -> Result<(), String> {
+    let mut sc = StrictObj::new(value, "scope")?;
+    parse_int_range(
+        sc.req("requiredAttempts")?,
+        1,
+        1_000,
+        "scope.requiredAttempts",
+    )?;
+    parse_int_range(
+        sc.req("candidates")?,
+        0,
+        MAX_SAFE_INTEGER,
+        "scope.candidates",
+    )?;
+    parse_int_range(
+        sc.req("observations")?,
+        0,
+        MAX_SAFE_INTEGER,
+        "scope.observations",
+    )?;
+    parse_enum_str(
+        sc.req("gitRevisions")?,
+        &["RECORDED", "PARTIAL", "NOT_RECORDED"],
+        "scope.gitRevisions",
+    )?;
+    parse_array(sc.req("worlds")?, None, None, "scope.worlds", |item, p| {
+        let mut w = StrictObj::new(item, p)?;
+        parse_identifier(w.req("id")?, &w.field_path("id"))?;
+        parse_enum_str(
+            w.req("kind")?,
+            &["REFERENCE", "TARGET", "NEUTRAL"],
+            &w.field_path("kind"),
+        )?;
+        parse_bool(w.req("required")?, &w.field_path("required"))?;
+        parse_int_range(w.req("weight")?, 0, 1_000_000, &w.field_path("weight"))?;
+        parse_sha256_digest(w.req("digest")?, &w.field_path("digest"))?;
+        parse_string_bounds(
+            w.req("declaredProvenance")?,
+            Some(1),
+            Some(1_024),
+            &w.field_path("declaredProvenance"),
+        )?;
+        if let Some(v) = w.req_nullable("git")? {
+            let mut g = StrictObj::new(v, &w.field_path("git"))?;
+            parse_enum_str(
+                g.req("role")?,
+                &["reference", "target", "neutral"],
+                &g.field_path("role"),
+            )?;
+            parse_git_object_id(g.req("commit")?, &g.field_path("commit"))?;
+            parse_git_object_id(g.req("tree")?, &g.field_path("tree"))?;
+            parse_enum_str(
+                g.req("objectFormat")?,
+                &["sha1", "sha256"],
+                &g.field_path("objectFormat"),
+            )?;
+            g.finish()?;
+        }
+        w.finish()
+    })?;
+    sc.finish()
+}
+
+fn validate_export_controls(value: &Value) -> Result<(), String> {
+    let mut ctrl = StrictObj::new(value, "controls")?;
+    parse_array(
+        ctrl.req("executed")?,
+        None,
+        None,
+        "controls.executed",
+        |item, p| {
+            let mut e = StrictObj::new(item, p)?;
+            parse_enum_str(
+                e.req("control")?,
+                &[
+                    "CONTROL_WITHOUT_CANDIDATE",
+                    "REFERENCE_PASS",
+                    "REGRESSION_DETECTION",
+                    "NEUTRAL_PASS",
+                    "STABILITY_REPETITION",
+                ],
+                &e.field_path("control"),
+            )?;
+            parse_enum_str(
+                e.req("status")?,
+                &["EXECUTED", "NOT_EXECUTED"],
+                &e.field_path("status"),
+            )?;
+            parse_int_range(
+                e.req("observations")?,
+                0,
+                MAX_SAFE_INTEGER,
+                &e.field_path("observations"),
+            )?;
+            e.finish()
+        },
+    )?;
+    let req_v = ctrl.req("requested")?;
+    let mut req_ok = false;
+    if let Ok(mut r1) = StrictObj::new(req_v, "controls.requested")
+        && r1.req("status").ok().and_then(Value::as_str) == Some("NOT_SUPPLIED")
+        && r1.finish().is_ok()
+    {
+        req_ok = true;
+    }
+    if !req_ok {
+        let mut r2 = StrictObj::new(req_v, "controls.requested")?;
+        parse_enum_str(
+            r2.req("status")?,
+            &["NO_OBLIGATIONS", "COVERED", "PARTIAL", "NOT_COVERED"],
+            "controls.requested.status",
+        )?;
+        parse_array(
+            r2.req("obligations")?,
+            None,
+            None,
+            "controls.requested.obligations",
+            |item, p| {
+                let mut o = StrictObj::new(item, p)?;
+                parse_identifier(o.req("id")?, &o.field_path("id"))?;
+                parse_reason_code(o.req("control")?, &o.field_path("control"))?;
+                parse_enum_str(
+                    o.req("coverage")?,
+                    &["EXECUTED", "NOT_EXECUTED", "UNSUPPORTED"],
+                    &o.field_path("coverage"),
+                )?;
+                o.finish()
+            },
+        )?;
+        r2.finish()?;
+    }
+    parse_array(
+        ctrl.req("omittedGates")?,
+        None,
+        None,
+        "controls.omittedGates",
+        |item, p| {
+            let mut g = StrictObj::new(item, p)?;
+            parse_identifier(g.req("candidateId")?, &g.field_path("candidateId"))?;
+            parse_enum_str(
+                g.req("gate")?,
+                &[
+                    "COMPLETENESS",
+                    "STABILITY",
+                    "DISCOVERY",
+                    "REFERENCE",
+                    "NEUTRAL",
+                    "TARGET_STRENGTH",
+                ],
+                &g.field_path("gate"),
+            )?;
+            parse_array(
+                g.req("reasonCodes")?,
+                None,
+                None,
+                &g.field_path("reasonCodes"),
+                parse_reason_code,
+            )?;
+            g.finish()
+        },
+    )?;
+    ctrl.finish()
+}
+
+fn validate_export_profile(pv: &Value) -> Result<(), String> {
+    if let Ok(mut p1) = StrictObj::new(pv, "profile")
+        && p1.req("status").ok().and_then(Value::as_str) == Some("NOT_REQUESTED")
+        && p1.finish().is_ok()
+    {
+        return Ok(());
+    }
+    let mut p2 = StrictObj::new(pv, "profile")?;
+    parse_literal_str(p2.req("status")?, "UNKNOWN_PROFILE", "profile.status")?;
+    parse_string_bounds(
+        p2.req("requestedProfileId")?,
+        Some(1),
+        Some(256),
+        "profile.requestedProfileId",
+    )?;
+    p2.finish()
+}
+
+fn validate_export_cost(value: &Value) -> Result<(), String> {
+    let mut cost = StrictObj::new(value, "cost")?;
+    {
+        let mut est = StrictObj::new(cost.req("estimated")?, "cost.estimated")?;
+        parse_literal_str(
+            est.req("unit")?,
+            "PROCESS_EXECUTIONS",
+            "cost.estimated.unit",
+        )?;
+        parse_int_range(
+            est.req("value")?,
+            0,
+            MAX_SAFE_INTEGER,
+            "cost.estimated.value",
+        )?;
+        parse_literal_str(
+            est.req("basis")?,
+            "RECORDED_CAMPAIGN_SHAPE",
+            "cost.estimated.basis",
+        )?;
+        parse_array(
+            est.req("assumptions")?,
+            None,
+            None,
+            "cost.estimated.assumptions",
+            |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
+        )?;
+        est.finish()?;
+    }
+    {
+        let mut obs = StrictObj::new(cost.req("observed")?, "cost.observed")?;
+        parse_literal_str(obs.req("unit")?, "PROCESS_EXECUTIONS", "cost.observed.unit")?;
+        parse_int_range(
+            obs.req("executions")?,
+            0,
+            MAX_SAFE_INTEGER,
+            "cost.observed.executions",
+        )?;
+        if let Some(v) = obs.req_nullable("recordedWallTimeMs")? {
+            parse_finite_nonneg_f64(v).ok_or_else(|| {
+                "cost.observed.recordedWallTimeMs: expected finite non-negative number".to_string()
+            })?;
+        }
+        parse_enum_str(
+            obs.req("wallTimeCoverage")?,
+            &["COMPLETE", "PARTIAL", "NOT_RECORDED"],
+            "cost.observed.wallTimeCoverage",
+        )?;
+        obs.finish()?;
+    }
+    {
+        let mut ex = StrictObj::new(cost.req("execution")?, "cost.execution")?;
+        parse_literal_str(ex.req("freshness")?, "UNKNOWN", "cost.execution.freshness")?;
+        parse_literal_str(ex.req("cache")?, "NOT_RECORDED", "cost.execution.cache")?;
+        ex.finish()?;
+    }
+    cost.finish()
 }
 
 pub fn parse_evidence_export(value: &Value) -> Result<Value, ContractError> {
@@ -3233,560 +3721,14 @@ pub fn parse_evidence_export(value: &Value) -> Result<Value, ContractError> {
         if let Some(v) = obj.req_nullable("consumerRequest")? {
             validate_consumer_request(v, "consumerRequest")?;
         }
-        {
-            let mut r = StrictObj::new(obj.req("result")?, "result")?;
-            parse_enum_str(
-                r.req("detection")?,
-                &["OBSERVED", "NOT_OBSERVED", "NOT_ESTABLISHED"],
-                "result.detection",
-            )?;
-            parse_enum_str(
-                r.req("modality")?,
-                &["TEST_OBSERVED", "NONE"],
-                "result.modality",
-            )?;
-            parse_enum_str(
-                r.req("reasonCode")?,
-                &[
-                    "REGRESSION_ASSERTION_OBSERVED",
-                    "TARGET_PASSED_WITHOUT_DETECTION",
-                    "ENGINE_ERROR",
-                    "CONTROL_EVIDENCE_INVALID",
-                    "CANDIDATE_EVIDENCE_INCONCLUSIVE",
-                    "CANDIDATE_EVIDENCE_INVALID",
-                    "TARGET_STRENGTH_INSUFFICIENT",
-                    "OPERATIONAL_OUTCOME_NOT_DETECTION",
-                ],
-                "result.reasonCode",
-            )?;
-            {
-                let mut d = StrictObj::new(r.req("decision")?, "result.decision")?;
-                parse_enum_str(
-                    d.req("status")?,
-                    &["VERIFIED", "REJECTED", "INCONCLUSIVE", "ENGINE_ERROR"],
-                    "result.decision.status",
-                )?;
-                parse_array(
-                    d.req("selectedCandidateIds")?,
-                    None,
-                    None,
-                    "result.decision.selectedCandidateIds",
-                    parse_identifier,
-                )?;
-                parse_array(
-                    d.req("reasonCodes")?,
-                    None,
-                    None,
-                    "result.decision.reasonCodes",
-                    parse_reason_code,
-                )?;
-                d.finish()?;
-            }
-            parse_array(
-                r.req("candidates")?,
-                None,
-                None,
-                "result.candidates",
-                |item, p| {
-                    let mut c = StrictObj::new(item, p)?;
-                    parse_identifier(c.req("id")?, &c.field_path("id"))?;
-                    parse_sha256_digest(c.req("digest")?, &c.field_path("digest"))?;
-                    parse_enum_str(
-                        c.req("status")?,
-                        &[
-                            "ELIGIBLE",
-                            "UNSTABLE",
-                            "INCONCLUSIVE",
-                            "INVALID",
-                            "WEAK_ORACLE",
-                        ],
-                        &c.field_path("status"),
-                    )?;
-                    parse_bool(c.req("selected")?, &c.field_path("selected"))?;
-                    parse_array(
-                        c.req("reasonCodes")?,
-                        None,
-                        None,
-                        &c.field_path("reasonCodes"),
-                        parse_reason_code,
-                    )?;
-                    parse_array(
-                        c.req("worlds")?,
-                        None,
-                        None,
-                        &c.field_path("worlds"),
-                        |wi, wp| {
-                            let mut w = StrictObj::new(wi, wp)?;
-                            parse_identifier(w.req("worldId")?, &w.field_path("worldId"))?;
-                            parse_enum_str(
-                                w.req("kind")?,
-                                &["REFERENCE", "TARGET", "NEUTRAL"],
-                                &w.field_path("kind"),
-                            )?;
-                            parse_bool(w.req("required")?, &w.field_path("required"))?;
-                            parse_int_range(
-                                w.req("weight")?,
-                                0,
-                                1_000_000,
-                                &w.field_path("weight"),
-                            )?;
-                            parse_enum_str(
-                                w.req("outcome")?,
-                                &[
-                                    "PASS",
-                                    "ASSERTION_FAILURE",
-                                    "COLLECTION_FAILURE",
-                                    "COMPILE_FAILURE",
-                                    "PROCESS_CRASH",
-                                    "TIMEOUT",
-                                    "INFRA_ERROR",
-                                    "NO_TEST_DISCOVERED",
-                                    "DIVERGENT",
-                                    "MISSING",
-                                ],
-                                &w.field_path("outcome"),
-                            )?;
-                            parse_int_range(
-                                w.req("attempts")?,
-                                0,
-                                MAX_SAFE_INTEGER,
-                                &w.field_path("attempts"),
-                            )?;
-                            parse_enum_str(
-                                w.req("signal")?,
-                                &["RED", "GREEN", "NONE"],
-                                &w.field_path("signal"),
-                            )?;
-                            parse_enum_str(
-                                w.req("detection")?,
-                                &[
-                                    "OBSERVED",
-                                    "NOT_OBSERVED",
-                                    "NOT_ESTABLISHED",
-                                    "NOT_APPLICABLE",
-                                ],
-                                &w.field_path("detection"),
-                            )?;
-                            w.finish()?;
-                            Ok(())
-                        },
-                    )?;
-                    c.finish()?;
-                    Ok(())
-                },
-            )?;
-            r.finish()?;
-        }
-        {
-            let mut intg = StrictObj::new(obj.req("integrity")?, "integrity")?;
-            parse_literal_str(intg.req("sourceReplay")?, "VALID", "integrity.sourceReplay")?;
-            let rails = intg
-                .req("verifiedRails")?
-                .as_array()
-                .ok_or_else(|| "integrity.verifiedRails: expected tuple".to_string())?;
-            let expected_rails = [
-                "SCHEMA",
-                "DECISION_DIGEST",
-                "ARTIFACT_DIGEST",
-                "DECISION_SEMANTICS",
-            ];
-            if rails.len() != 4 {
-                return Err("integrity.verifiedRails: expected 4 items".to_string());
-            }
-            for (i, &er) in expected_rails.iter().enumerate() {
-                parse_literal_str(&rails[i], er, &format!("integrity.verifiedRails[{i}]"))?;
-            }
-            let mut b = StrictObj::new(intg.req("bindings")?, "integrity.bindings")?;
-            parse_sha256_digest(
-                b.req("artifactDigest")?,
-                "integrity.bindings.artifactDigest",
-            )?;
-            parse_sha256_digest(
-                b.req("decisionDigest")?,
-                "integrity.bindings.decisionDigest",
-            )?;
-            let rd = b.req("repositoryDigest")?;
-            if parse_sha256_digest(rd, "integrity.bindings.repositoryDigest").is_err()
-                && rd.as_str() != Some("invalid")
-            {
-                return Err("integrity.bindings.repositoryDigest: invalid".to_string());
-            }
-            parse_sha256_digest(b.req("policyDigest")?, "integrity.bindings.policyDigest")?;
-            parse_array(
-                b.req("worldDigests")?,
-                None,
-                None,
-                "integrity.bindings.worldDigests",
-                |item, p| {
-                    let mut wd = StrictObj::new(item, p)?;
-                    parse_identifier(wd.req("worldId")?, &wd.field_path("worldId"))?;
-                    parse_sha256_digest(wd.req("digest")?, &wd.field_path("digest"))?;
-                    wd.finish()?;
-                    Ok(())
-                },
-            )?;
-            b.finish()?;
-            intg.finish()?;
-        }
-        {
-            let mut auth = StrictObj::new(obj.req("authenticity")?, "authenticity")?;
-            parse_literal_str(
-                auth.req("status")?,
-                "UNAUTHENTICATED",
-                "authenticity.status",
-            )?;
-            parse_literal_str(auth.req("attestation")?, "NONE", "authenticity.attestation")?;
-            let mut dp = StrictObj::new(
-                auth.req("declaredProducer")?,
-                "authenticity.declaredProducer",
-            )?;
-            parse_string_bounds(
-                dp.req("name")?,
-                Some(1),
-                Some(128),
-                "authenticity.declaredProducer.name",
-            )?;
-            parse_string_bounds(
-                dp.req("version")?,
-                Some(1),
-                Some(128),
-                "authenticity.declaredProducer.version",
-            )?;
-            dp.finish()?;
-            auth.finish()?;
-        }
-        {
-            let mut env = StrictObj::new(obj.req("environment")?, "environment")?;
-            {
-                let mut iso = StrictObj::new(env.req("isolation")?, "environment.isolation")?;
-                parse_literal_str(
-                    iso.req("kind")?,
-                    "trusted-local",
-                    "environment.isolation.kind",
-                )?;
-                parse_literal_str(
-                    iso.req("level")?,
-                    "UNSANDBOXED",
-                    "environment.isolation.level",
-                )?;
-                iso.finish()?;
-            }
-            parse_array(
-                env.req("environmentAllowlist")?,
-                None,
-                Some(100),
-                "environment.environmentAllowlist",
-                |v, p| parse_string_bounds(v, Some(1), Some(128), p),
-            )?;
-            {
-                let mut ad = StrictObj::new(env.req("adapter")?, "environment.adapter")?;
-                parse_enum_str(
-                    ad.req("kind")?,
-                    &["node-test", "testforge-command"],
-                    "environment.adapter.kind",
-                )?;
-                parse_string_bounds(
-                    ad.req("name")?,
-                    Some(1),
-                    Some(128),
-                    "environment.adapter.name",
-                )?;
-                parse_string_bounds(
-                    ad.req("version")?,
-                    Some(1),
-                    Some(128),
-                    "environment.adapter.version",
-                )?;
-                let fw = ad.req("framework")?;
-                match fw
-                    .as_object()
-                    .and_then(|m| m.get("status"))
-                    .and_then(Value::as_str)
-                {
-                    Some("RECORDED") => {
-                        let mut f = StrictObj::new(fw, "environment.adapter.framework")?;
-                        parse_literal_str(
-                            f.req("status")?,
-                            "RECORDED",
-                            "environment.adapter.framework.status",
-                        )?;
-                        parse_string_bounds(
-                            f.req("profileId")?,
-                            Some(1),
-                            Some(128),
-                            "environment.adapter.framework.profileId",
-                        )?;
-                        parse_string_bounds(
-                            f.req("profileVersion")?,
-                            Some(1),
-                            Some(128),
-                            "environment.adapter.framework.profileVersion",
-                        )?;
-                        parse_bool(f.req("official")?, "environment.adapter.framework.official")?;
-                        if let Some(v) = f.req_nullable("nodeVersion")? {
-                            parse_string_bounds(
-                                v,
-                                Some(1),
-                                Some(128),
-                                "environment.adapter.framework.nodeVersion",
-                            )?;
-                        }
-                        if let Some(v) = f.req_nullable("executableDigest")? {
-                            parse_sha256_digest(
-                                v,
-                                "environment.adapter.framework.executableDigest",
-                            )?;
-                        }
-                        f.finish()?;
-                    }
-                    Some("UNKNOWN") => {
-                        let mut f = StrictObj::new(fw, "environment.adapter.framework")?;
-                        parse_literal_str(
-                            f.req("status")?,
-                            "UNKNOWN",
-                            "environment.adapter.framework.status",
-                        )?;
-                        f.finish()?;
-                    }
-                    _ => return Err("environment.adapter.framework.status: invalid".to_string()),
-                }
-                ad.finish()?;
-            }
-            env.finish()?;
-        }
-        {
-            let mut conf = StrictObj::new(obj.req("confidence")?, "confidence")?;
-            parse_literal_str(
-                conf.req("level")?,
-                "REPLAY_CONSISTENT_UNAUTHENTICATED",
-                "confidence.level",
-            )?;
-            parse_array(
-                conf.req("established")?,
-                None,
-                None,
-                "confidence.established",
-                |v, p| {
-                    parse_enum_str(
-                        v,
-                        &[
-                            "SOURCE_SCHEMA_VALID",
-                            "DECISION_DIGEST_RECOMPUTED",
-                            "ARTIFACT_DIGEST_RECOMPUTED",
-                            "DECISION_RECOMPUTED_FROM_RECORDED_OBSERVATIONS",
-                        ],
-                        p,
-                    )
-                },
-            )?;
-            parse_array(
-                conf.req("notEstablished")?,
-                None,
-                None,
-                "confidence.notEstablished",
-                |v, p| {
-                    parse_enum_str(
-                        v,
-                        &[
-                            "PRODUCER_AUTHENTICITY",
-                            "OBSERVATION_TRUTHFULNESS",
-                            "EXECUTION_ISOLATION",
-                            "EXECUTION_FRESHNESS",
-                            "WORLD_SEMANTIC_RELEVANCE",
-                        ],
-                        p,
-                    )
-                },
-            )?;
-            conf.finish()?;
-        }
-        {
-            let mut sc = StrictObj::new(obj.req("scope")?, "scope")?;
-            parse_int_range(
-                sc.req("requiredAttempts")?,
-                1,
-                1_000,
-                "scope.requiredAttempts",
-            )?;
-            parse_int_range(
-                sc.req("candidates")?,
-                0,
-                MAX_SAFE_INTEGER,
-                "scope.candidates",
-            )?;
-            parse_int_range(
-                sc.req("observations")?,
-                0,
-                MAX_SAFE_INTEGER,
-                "scope.observations",
-            )?;
-            parse_enum_str(
-                sc.req("gitRevisions")?,
-                &["RECORDED", "PARTIAL", "NOT_RECORDED"],
-                "scope.gitRevisions",
-            )?;
-            parse_array(sc.req("worlds")?, None, None, "scope.worlds", |item, p| {
-                let mut w = StrictObj::new(item, p)?;
-                parse_identifier(w.req("id")?, &w.field_path("id"))?;
-                parse_enum_str(
-                    w.req("kind")?,
-                    &["REFERENCE", "TARGET", "NEUTRAL"],
-                    &w.field_path("kind"),
-                )?;
-                parse_bool(w.req("required")?, &w.field_path("required"))?;
-                parse_int_range(w.req("weight")?, 0, 1_000_000, &w.field_path("weight"))?;
-                parse_sha256_digest(w.req("digest")?, &w.field_path("digest"))?;
-                parse_string_bounds(
-                    w.req("declaredProvenance")?,
-                    Some(1),
-                    Some(1_024),
-                    &w.field_path("declaredProvenance"),
-                )?;
-                if let Some(v) = w.req_nullable("git")? {
-                    let mut g = StrictObj::new(v, &w.field_path("git"))?;
-                    parse_enum_str(
-                        g.req("role")?,
-                        &["reference", "target", "neutral"],
-                        &g.field_path("role"),
-                    )?;
-                    parse_git_object_id(g.req("commit")?, &g.field_path("commit"))?;
-                    parse_git_object_id(g.req("tree")?, &g.field_path("tree"))?;
-                    parse_enum_str(
-                        g.req("objectFormat")?,
-                        &["sha1", "sha256"],
-                        &g.field_path("objectFormat"),
-                    )?;
-                    g.finish()?;
-                }
-                w.finish()?;
-                Ok(())
-            })?;
-            sc.finish()?;
-        }
-        {
-            let mut ctrl = StrictObj::new(obj.req("controls")?, "controls")?;
-            parse_array(
-                ctrl.req("executed")?,
-                None,
-                None,
-                "controls.executed",
-                |item, p| {
-                    let mut e = StrictObj::new(item, p)?;
-                    parse_enum_str(
-                        e.req("control")?,
-                        &[
-                            "CONTROL_WITHOUT_CANDIDATE",
-                            "REFERENCE_PASS",
-                            "REGRESSION_DETECTION",
-                            "NEUTRAL_PASS",
-                            "STABILITY_REPETITION",
-                        ],
-                        &e.field_path("control"),
-                    )?;
-                    parse_enum_str(
-                        e.req("status")?,
-                        &["EXECUTED", "NOT_EXECUTED"],
-                        &e.field_path("status"),
-                    )?;
-                    parse_int_range(
-                        e.req("observations")?,
-                        0,
-                        MAX_SAFE_INTEGER,
-                        &e.field_path("observations"),
-                    )?;
-                    e.finish()?;
-                    Ok(())
-                },
-            )?;
-            let req_v = ctrl.req("requested")?;
-            let mut req_ok = false;
-            if let Ok(mut r1) = StrictObj::new(req_v, "controls.requested")
-                && r1.req("status").ok().and_then(Value::as_str) == Some("NOT_SUPPLIED")
-                && r1.finish().is_ok()
-            {
-                req_ok = true;
-            }
-            if !req_ok {
-                let mut r2 = StrictObj::new(req_v, "controls.requested")?;
-                parse_enum_str(
-                    r2.req("status")?,
-                    &["NO_OBLIGATIONS", "COVERED", "PARTIAL", "NOT_COVERED"],
-                    "controls.requested.status",
-                )?;
-                parse_array(
-                    r2.req("obligations")?,
-                    None,
-                    None,
-                    "controls.requested.obligations",
-                    |item, p| {
-                        let mut o = StrictObj::new(item, p)?;
-                        parse_identifier(o.req("id")?, &o.field_path("id"))?;
-                        parse_reason_code(o.req("control")?, &o.field_path("control"))?;
-                        parse_enum_str(
-                            o.req("coverage")?,
-                            &["EXECUTED", "NOT_EXECUTED", "UNSUPPORTED"],
-                            &o.field_path("coverage"),
-                        )?;
-                        o.finish()?;
-                        Ok(())
-                    },
-                )?;
-                r2.finish()?;
-            }
-            parse_array(
-                ctrl.req("omittedGates")?,
-                None,
-                None,
-                "controls.omittedGates",
-                |item, p| {
-                    let mut g = StrictObj::new(item, p)?;
-                    parse_identifier(g.req("candidateId")?, &g.field_path("candidateId"))?;
-                    parse_enum_str(
-                        g.req("gate")?,
-                        &[
-                            "COMPLETENESS",
-                            "STABILITY",
-                            "DISCOVERY",
-                            "REFERENCE",
-                            "NEUTRAL",
-                            "TARGET_STRENGTH",
-                        ],
-                        &g.field_path("gate"),
-                    )?;
-                    parse_array(
-                        g.req("reasonCodes")?,
-                        None,
-                        None,
-                        &g.field_path("reasonCodes"),
-                        parse_reason_code,
-                    )?;
-                    g.finish()?;
-                    Ok(())
-                },
-            )?;
-            ctrl.finish()?;
-        }
-        {
-            let pv = obj.req("profile")?;
-            let mut p_ok = false;
-            if let Ok(mut p1) = StrictObj::new(pv, "profile")
-                && p1.req("status").ok().and_then(Value::as_str) == Some("NOT_REQUESTED")
-                && p1.finish().is_ok()
-            {
-                p_ok = true;
-            }
-            if !p_ok {
-                let mut p2 = StrictObj::new(pv, "profile")?;
-                parse_literal_str(p2.req("status")?, "UNKNOWN_PROFILE", "profile.status")?;
-                parse_string_bounds(
-                    p2.req("requestedProfileId")?,
-                    Some(1),
-                    Some(256),
-                    "profile.requestedProfileId",
-                )?;
-                p2.finish()?;
-            }
-        }
+        validate_export_result(obj.req("result")?)?;
+        validate_export_integrity(obj.req("integrity")?)?;
+        validate_export_authenticity(obj.req("authenticity")?)?;
+        validate_export_environment(obj.req("environment")?)?;
+        validate_export_confidence(obj.req("confidence")?)?;
+        validate_export_scope(obj.req("scope")?)?;
+        validate_export_controls(obj.req("controls")?)?;
+        validate_export_profile(obj.req("profile")?)?;
         {
             let mut pol = StrictObj::new(obj.req("policy")?, "policy")?;
             parse_string_bounds(
@@ -3798,65 +3740,7 @@ pub fn parse_evidence_export(value: &Value) -> Result<Value, ContractError> {
             parse_sha256_digest(pol.req("digest")?, "policy.digest")?;
             pol.finish()?;
         }
-        {
-            let mut cost = StrictObj::new(obj.req("cost")?, "cost")?;
-            {
-                let mut est = StrictObj::new(cost.req("estimated")?, "cost.estimated")?;
-                parse_literal_str(
-                    est.req("unit")?,
-                    "PROCESS_EXECUTIONS",
-                    "cost.estimated.unit",
-                )?;
-                parse_int_range(
-                    est.req("value")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    "cost.estimated.value",
-                )?;
-                parse_literal_str(
-                    est.req("basis")?,
-                    "RECORDED_CAMPAIGN_SHAPE",
-                    "cost.estimated.basis",
-                )?;
-                parse_array(
-                    est.req("assumptions")?,
-                    None,
-                    None,
-                    "cost.estimated.assumptions",
-                    |v, p| parse_string_bounds(v, Some(1), Some(2_048), p),
-                )?;
-                est.finish()?;
-            }
-            {
-                let mut obs = StrictObj::new(cost.req("observed")?, "cost.observed")?;
-                parse_literal_str(obs.req("unit")?, "PROCESS_EXECUTIONS", "cost.observed.unit")?;
-                parse_int_range(
-                    obs.req("executions")?,
-                    0,
-                    MAX_SAFE_INTEGER,
-                    "cost.observed.executions",
-                )?;
-                if let Some(v) = obs.req_nullable("recordedWallTimeMs")? {
-                    parse_finite_nonneg_f64(v).ok_or_else(|| {
-                        "cost.observed.recordedWallTimeMs: expected finite non-negative number"
-                            .to_string()
-                    })?;
-                }
-                parse_enum_str(
-                    obs.req("wallTimeCoverage")?,
-                    &["COMPLETE", "PARTIAL", "NOT_RECORDED"],
-                    "cost.observed.wallTimeCoverage",
-                )?;
-                obs.finish()?;
-            }
-            {
-                let mut ex = StrictObj::new(cost.req("execution")?, "cost.execution")?;
-                parse_literal_str(ex.req("freshness")?, "UNKNOWN", "cost.execution.freshness")?;
-                parse_literal_str(ex.req("cache")?, "NOT_RECORDED", "cost.execution.cache")?;
-                ex.finish()?;
-            }
-            cost.finish()?;
-        }
+        validate_export_cost(obj.req("cost")?)?;
         parse_array(
             obj.req("limitations")?,
             None,
@@ -3871,30 +3755,24 @@ pub fn parse_evidence_export(value: &Value) -> Result<Value, ContractError> {
     let manifest =
         validate().map_err(|err| ContractError::with_detail("EVIDENCE_EXPORT_INVALID", err))?;
     assert_manifest_v1_consistent(&manifest)?;
+    let inc = "EVIDENCE_EXPORT_INCONSISTENT";
+    let result = val_get(value, "result", inc)?;
     assert_unique_identifiers(
-        value["result"]["candidates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["id"].as_str().unwrap()),
-        "EVIDENCE_EXPORT_INCONSISTENT",
+        collect_field_strs(val_array(result, "candidates", inc)?, "id", inc)?,
+        inc,
     )?;
+    let scope = val_get(value, "scope", inc)?;
     assert_unique_identifiers(
-        value["scope"]["worlds"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|w| w["id"].as_str().unwrap()),
-        "EVIDENCE_EXPORT_INCONSISTENT",
+        collect_field_strs(val_array(scope, "worlds", inc)?, "id", inc)?,
+        inc,
     )?;
-    if let Some(obs) = value["consumerRequest"]
-        .as_object()
-        .and_then(|c| c["obligations"].as_array())
+    if let Some(obs) = value
+        .get("consumerRequest")
+        .and_then(Value::as_object)
+        .and_then(|c| c.get("obligations"))
+        .and_then(Value::as_array)
     {
-        assert_unique_identifiers(
-            obs.iter().map(|o| o["id"].as_str().unwrap()),
-            "EVIDENCE_EXPORT_INCONSISTENT",
-        )?;
+        assert_unique_identifiers(collect_field_strs(obs, "id", inc)?, inc)?;
     }
     Ok(value.clone())
 }
@@ -3912,4 +3790,83 @@ pub fn parse_evidence_export_replay_result(value: &Value) -> Result<Value, Contr
         "EVIDENCE_EXPORT_REPLAY_RESULT_INCONSISTENT",
         "evidenceExportReplayResult",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn value_extraction_helpers_return_errors_instead_of_panicking() {
+        let empty = json!({});
+        assert_eq!(
+            val_get(&empty, "missing", "E_GET").unwrap_err().code,
+            "E_GET"
+        );
+        assert_eq!(
+            val_array(&json!({"a": 1}), "a", "E_ARR").unwrap_err().code,
+            "E_ARR"
+        );
+        assert_eq!(
+            val_str(&json!({"a": 1}), "a", "E_STR").unwrap_err().code,
+            "E_STR"
+        );
+        assert_eq!(
+            val_as_str(&json!(42), "E_AS_STR").unwrap_err().code,
+            "E_AS_STR"
+        );
+        assert_eq!(
+            val_int(&json!({"a": "nope"}), "a", "E_INT")
+                .unwrap_err()
+                .code,
+            "E_INT"
+        );
+        assert_eq!(
+            collect_strs(&[json!("ok"), json!(2)], "E_COLL")
+                .unwrap_err()
+                .code,
+            "E_COLL"
+        );
+        assert_eq!(
+            collect_field_strs(&[json!({"id": "ok"}), json!({})], "id", "E_FCOLL")
+                .unwrap_err()
+                .code,
+            "E_FCOLL"
+        );
+    }
+
+    #[test]
+    fn experiment_and_benchmark_helpers_reject_missing_fields_cleanly() {
+        assert_eq!(
+            validate_experiment_common(&json!({}), "E_EXP")
+                .unwrap_err()
+                .code,
+            "E_EXP"
+        );
+        assert_eq!(
+            validate_experiment_common(
+                &json!({"payload": {"cases": [{"caseId": "c1", "baselineAttempts": [{"ordinal": "bad"}]}]}, "evidenceBindings": []}),
+                "E_EXP",
+            )
+            .unwrap_err()
+            .code,
+            "E_EXP"
+        );
+        assert_eq!(
+            validate_benchmark_run_timings_and_ordinals(
+                &[json!({"regime": "WARM", "role": "MEASUREMENT", "status": "COMPLETE", "phases": []})],
+                "E_BENCH",
+            )
+            .unwrap_err()
+            .code,
+            "AGENTIC_BENCHMARK_TIMING_INVALID"
+        );
+        assert_eq!(
+            validate_benchmark_run_timings_and_ordinals(&[json!({})], "E_BENCH")
+                .unwrap_err()
+                .code,
+            "E_BENCH"
+        );
+    }
 }

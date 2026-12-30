@@ -12,12 +12,10 @@ use crate::validate::{
     parse_string_bounds,
 };
 use indexmap::IndexMap;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::OnceLock;
 
 pub const QUALIFICATION_ADAPTER_VERSIONS: &[(&str, &str)] = &[
     ("command", "1.0.0"),
@@ -87,10 +85,8 @@ pub fn is_valid_absolute_tool_path(value: &str) -> bool {
     if bytes.first() == Some(&b'/') {
         return true;
     }
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    if let [first, b':', b'\\' | b'/', ..] = bytes
+        && first.is_ascii_alphabetic()
     {
         return true;
     }
@@ -106,16 +102,22 @@ pub fn is_valid_absolute_tool_path(value: &str) -> bool {
 
 /// `.refine()` #3: `actions[].environment` key (`src/contracts/qualification.ts:143-155`).
 pub fn is_valid_qualification_env_key(key: &str) -> bool {
-    static KEY_RE: OnceLock<Regex> = OnceLock::new();
-    static RESERVED_RE: OnceLock<Regex> = OnceLock::new();
-    let key_re = KEY_RE.get_or_init(|| Regex::new(r"^(?-u)[A-Za-z_][A-Za-z0-9_]*$").unwrap());
-    let reserved_re = RESERVED_RE.get_or_init(|| {
-        Regex::new(
-            r"^(?i)(?-u)(?:NODE_OPTIONS|NODE_TEST_|TESTFORGE_|ASSERTLEDGER_|QUALIFICATION_|HOME$|USERPROFILE$|COMSPEC$|SHELL$)",
-        )
-        .unwrap()
-    });
-    key_re.is_match(key) && !reserved_re.is_match(key)
+    let Some((first, rest)) = key.as_bytes().split_first() else {
+        return false;
+    };
+    let valid_ident = (first.is_ascii_alphabetic() || *first == b'_')
+        && rest.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !valid_ident {
+        return false;
+    }
+    let upper = key.to_ascii_uppercase();
+    let reserved = upper.starts_with("NODE_OPTIONS")
+        || upper.starts_with("NODE_TEST_")
+        || upper.starts_with("TESTFORGE_")
+        || upper.starts_with("ASSERTLEDGER_")
+        || upper.starts_with("QUALIFICATION_")
+        || matches!(upper.as_str(), "HOME" | "USERPROFILE" | "COMSPEC" | "SHELL");
+    !reserved
 }
 
 fn parse_relative_path(value: &Value, path: &str) -> Result<String, String> {
@@ -506,6 +508,342 @@ pub fn validate_qualification_plan_schema(value: &Value) -> Result<Qualification
     validate_qualification_plan_at(value, "qualificationPlan")
 }
 
+fn parse_qualification_subject(value: &Value, path: &str) -> Result<QualificationSubject, String> {
+    let mut s = StrictObj::new(value, path)?;
+    let commit = parse_string_bounds(
+        s.req("commit")?,
+        Some(1),
+        Some(128),
+        &s.field_path("commit"),
+    )?;
+    let base_commit = parse_string_bounds(
+        s.req("baseCommit")?,
+        Some(1),
+        Some(128),
+        &s.field_path("baseCommit"),
+    )?;
+    let candidate_digest =
+        parse_sha256_digest(s.req("candidateDigest")?, &s.field_path("candidateDigest"))?;
+    let input_digest = parse_sha256_digest(s.req("inputDigest")?, &s.field_path("inputDigest"))?;
+    s.finish()?;
+    Ok(QualificationSubject {
+        commit,
+        base_commit,
+        candidate_digest,
+        input_digest,
+    })
+}
+
+fn parse_qualification_ci_trust(value: &Value, path: &str) -> Result<QualificationCiTrust, String> {
+    let mut ct = StrictObj::new(value, path)?;
+    let repository_id = parse_string_bounds(
+        ct.req("repositoryId")?,
+        Some(1),
+        Some(512),
+        &ct.field_path("repositoryId"),
+    )?;
+    let observer_id = parse_identifier(ct.req("observerId")?, &ct.field_path("observerId"))?;
+    let public_key_pem = parse_string_bounds(
+        ct.req("publicKeyPem")?,
+        Some(1),
+        Some(8192),
+        &ct.field_path("publicKeyPem"),
+    )?;
+    let required_steps = parse_array(
+        ct.req("requiredSteps")?,
+        Some(1),
+        Some(1000),
+        &ct.field_path("requiredSteps"),
+        |item, p| {
+            let mut st = StrictObj::new(item, p)?;
+            let id = parse_identifier(st.req("id")?, &st.field_path("id"))?;
+            let command_digest =
+                parse_sha256_digest(st.req("commandDigest")?, &st.field_path("commandDigest"))?;
+            st.finish()?;
+            Ok(QualificationCiRequiredStep { id, command_digest })
+        },
+    )?;
+    ct.finish()?;
+    Ok(QualificationCiTrust {
+        repository_id,
+        observer_id,
+        public_key_pem,
+        required_steps,
+    })
+}
+
+fn parse_qualification_tool(item: &Value, path: &str) -> Result<QualificationTool, String> {
+    let mut t = StrictObj::new(item, path)?;
+    let id = parse_identifier(t.req("id")?, &t.field_path("id"))?;
+    let version = parse_string_bounds(
+        t.req("version")?,
+        Some(1),
+        Some(128),
+        &t.field_path("version"),
+    )?;
+    let digest = parse_sha256_digest(t.req("digest")?, &t.field_path("digest"))?;
+    let identity_path = match t.opt("identityPath")? {
+        None => None,
+        Some(v) => {
+            let s = parse_string_bounds(v, Some(1), Some(4096), &t.field_path("identityPath"))?;
+            if !is_valid_absolute_tool_path(&s) {
+                return Err(format!(
+                    "{}: Tool identity must name an absolute path",
+                    t.field_path("identityPath")
+                ));
+            }
+            Some(s)
+        }
+    };
+    let version_command = match t.opt("versionCommand")? {
+        None => None,
+        Some(v) => {
+            let mut vc = StrictObj::new(v, &t.field_path("versionCommand"))?;
+            let executable = parse_string_bounds(
+                vc.req("executable")?,
+                Some(1),
+                Some(4096),
+                &vc.field_path("executable"),
+            )?;
+            let arguments = parse_array(
+                vc.req("arguments")?,
+                None,
+                Some(100),
+                &vc.field_path("arguments"),
+                |arg, ap| parse_string_bounds(arg, None, Some(8192), ap),
+            )?;
+            vc.finish()?;
+            Some(QualificationVersionCommand {
+                executable,
+                arguments,
+            })
+        }
+    };
+    t.finish()?;
+    Ok(QualificationTool {
+        id,
+        version,
+        digest,
+        identity_path,
+        version_command,
+    })
+}
+
+fn parse_qualification_suite(item: &Value, path: &str) -> Result<QualificationSuite, String> {
+    let mut s = StrictObj::new(item, path)?;
+    let id = parse_identifier(s.req("id")?, &s.field_path("id"))?;
+    let files = parse_array(
+        s.req("files")?,
+        None,
+        Some(1000),
+        &s.field_path("files"),
+        parse_relative_path,
+    )?;
+    let extraction = parse_enum_str(
+        s.req("extraction")?,
+        &["COMPLETE", "UNAVAILABLE", "OMITTED"],
+        &s.field_path("extraction"),
+    )?;
+    s.finish()?;
+    Ok(QualificationSuite {
+        id,
+        files,
+        extraction,
+    })
+}
+
+fn parse_qualification_obligation(
+    item: &Value,
+    path: &str,
+) -> Result<QualificationObligation, String> {
+    let mut o = StrictObj::new(item, path)?;
+    let id = parse_identifier(o.req("id")?, &o.field_path("id"))?;
+    let kind = parse_enum_str(
+        o.req("kind")?,
+        &[
+            "tests",
+            "selection",
+            "cache",
+            "propagation",
+            "wrapper",
+            "ci-config",
+            "ci-local",
+            "ci-live",
+        ],
+        &o.field_path("kind"),
+    )?;
+    let required = parse_bool(o.req("required")?, &o.field_path("required"))?;
+    let suite_ids = parse_array(
+        o.req("suiteIds")?,
+        None,
+        Some(1000),
+        &o.field_path("suiteIds"),
+        parse_identifier,
+    )?;
+    let checks = parse_array(
+        o.req("checks")?,
+        Some(1),
+        Some(1000),
+        &o.field_path("checks"),
+        parse_check,
+    )?;
+    let limits = parse_array(
+        o.req("limits")?,
+        None,
+        Some(100),
+        &o.field_path("limits"),
+        |l, lp| parse_string_bounds(l, Some(1), Some(2048), lp),
+    )?;
+    o.finish()?;
+    Ok(QualificationObligation {
+        id,
+        kind,
+        required,
+        suite_ids,
+        checks,
+        limits,
+    })
+}
+
+fn parse_qualification_action(item: &Value, path: &str) -> Result<QualificationAction, String> {
+    let mut a = StrictObj::new(item, path)?;
+    let id = parse_identifier(a.req("id")?, &a.field_path("id"))?;
+    let adapter = parse_enum_str(
+        a.req("adapter")?,
+        &["command", "turbo", "node-test", "bun-native", "ci-config"],
+        &a.field_path("adapter"),
+    )?;
+    let executable = parse_string_bounds(
+        a.req("executable")?,
+        Some(1),
+        Some(1024),
+        &a.field_path("executable"),
+    )?;
+    let arguments = parse_array(
+        a.req("arguments")?,
+        None,
+        Some(100),
+        &a.field_path("arguments"),
+        |arg, ap| parse_string_bounds(arg, None, Some(8192), ap),
+    )?;
+    let env_val = a.req("environment")?;
+    let env_map = env_val.as_object().ok_or_else(|| {
+        format!(
+            "{}: Invalid input: expected object",
+            a.field_path("environment")
+        )
+    })?;
+    let mut environment = IndexMap::with_capacity(env_map.len());
+    for (k, v) in env_map {
+        if !is_valid_qualification_env_key(k) {
+            return Err(format!(
+                "{}.{k}: Reserved environment key",
+                a.field_path("environment")
+            ));
+        }
+        let val_str = parse_string_bounds(
+            v,
+            None,
+            Some(8192),
+            &format!("{}.{k}", a.field_path("environment")),
+        )?;
+        environment.insert(k.clone(), val_str);
+    }
+    let prepare_files = parse_array(
+        a.req("prepareFiles")?,
+        None,
+        Some(1000),
+        &a.field_path("prepareFiles"),
+        parse_file,
+    )?;
+    let remove_paths = parse_array(
+        a.req("removePaths")?,
+        None,
+        Some(1000),
+        &a.field_path("removePaths"),
+        parse_relative_path,
+    )?;
+    let observe = {
+        let mut obs = StrictObj::new(a.req("observe")?, &a.field_path("observe"))?;
+        let trace = parse_bool(obs.req("trace")?, &obs.field_path("trace"))?;
+        let outputs = parse_array(
+            obs.req("outputs")?,
+            None,
+            Some(1000),
+            &obs.field_path("outputs"),
+            parse_relative_path,
+        )?;
+        let report = match obs.req_nullable("report")? {
+            Some(v) => Some(parse_relative_path(v, &obs.field_path("report"))?),
+            None => None,
+        };
+        obs.finish()?;
+        QualificationActionObserve {
+            trace,
+            outputs,
+            report,
+        }
+    };
+    a.finish()?;
+    Ok(QualificationAction {
+        id,
+        adapter,
+        executable,
+        arguments,
+        environment,
+        prepare_files,
+        remove_paths,
+        observe,
+    })
+}
+
+fn parse_qualification_world(item: &Value, path: &str) -> Result<QualificationWorld, String> {
+    let mut w = StrictObj::new(item, path)?;
+    let id = parse_identifier(w.req("id")?, &w.field_path("id"))?;
+    let kind = parse_enum_str(
+        w.req("kind")?,
+        &["REFERENCE", "TARGET", "NEUTRAL"],
+        &w.field_path("kind"),
+    )?;
+    let files = parse_array(
+        w.req("files")?,
+        None,
+        Some(1000),
+        &w.field_path("files"),
+        parse_file,
+    )?;
+    let discriminants = parse_array(
+        w.req("discriminants")?,
+        None,
+        Some(1000),
+        &w.field_path("discriminants"),
+        |d_item, dp| {
+            let mut d = StrictObj::new(d_item, dp)?;
+            let obligation_id =
+                parse_identifier(d.req("obligationId")?, &d.field_path("obligationId"))?;
+            let check_ids = parse_array(
+                d.req("checkIds")?,
+                Some(1),
+                Some(1000),
+                &d.field_path("checkIds"),
+                parse_identifier,
+            )?;
+            d.finish()?;
+            Ok(QualificationDiscriminant {
+                obligation_id,
+                check_ids,
+            })
+        },
+    )?;
+    w.finish()?;
+    Ok(QualificationWorld {
+        id,
+        kind,
+        files,
+        discriminants,
+    })
+}
+
 fn validate_qualification_plan_at(value: &Value, path: &str) -> Result<QualificationPlan, String> {
     let mut obj = StrictObj::new(value, path)?;
     let schema_version = parse_literal_str(
@@ -514,378 +852,46 @@ fn validate_qualification_plan_at(value: &Value, path: &str) -> Result<Qualifica
         &obj.field_path("schemaVersion"),
     )?;
     let profile_id = parse_identifier(obj.req("profileId")?, &obj.field_path("profileId"))?;
-
-    let subject = {
-        let mut s = StrictObj::new(obj.req("subject")?, &obj.field_path("subject"))?;
-        let commit = parse_string_bounds(
-            s.req("commit")?,
-            Some(1),
-            Some(128),
-            &s.field_path("commit"),
-        )?;
-        let base_commit = parse_string_bounds(
-            s.req("baseCommit")?,
-            Some(1),
-            Some(128),
-            &s.field_path("baseCommit"),
-        )?;
-        let candidate_digest =
-            parse_sha256_digest(s.req("candidateDigest")?, &s.field_path("candidateDigest"))?;
-        let input_digest =
-            parse_sha256_digest(s.req("inputDigest")?, &s.field_path("inputDigest"))?;
-        s.finish()?;
-        QualificationSubject {
-            commit,
-            base_commit,
-            candidate_digest,
-            input_digest,
-        }
-    };
-
+    let subject = parse_qualification_subject(obj.req("subject")?, &obj.field_path("subject"))?;
     let ci_trust = match obj.opt("ciTrust")? {
         None => None,
-        Some(v) => {
-            let mut ct = StrictObj::new(v, &obj.field_path("ciTrust"))?;
-            let repository_id = parse_string_bounds(
-                ct.req("repositoryId")?,
-                Some(1),
-                Some(512),
-                &ct.field_path("repositoryId"),
-            )?;
-            let observer_id =
-                parse_identifier(ct.req("observerId")?, &ct.field_path("observerId"))?;
-            let public_key_pem = parse_string_bounds(
-                ct.req("publicKeyPem")?,
-                Some(1),
-                Some(8192),
-                &ct.field_path("publicKeyPem"),
-            )?;
-            let required_steps = parse_array(
-                ct.req("requiredSteps")?,
-                Some(1),
-                Some(1000),
-                &ct.field_path("requiredSteps"),
-                |item, p| {
-                    let mut st = StrictObj::new(item, p)?;
-                    let id = parse_identifier(st.req("id")?, &st.field_path("id"))?;
-                    let command_digest = parse_sha256_digest(
-                        st.req("commandDigest")?,
-                        &st.field_path("commandDigest"),
-                    )?;
-                    st.finish()?;
-                    Ok(QualificationCiRequiredStep { id, command_digest })
-                },
-            )?;
-            ct.finish()?;
-            Some(QualificationCiTrust {
-                repository_id,
-                observer_id,
-                public_key_pem,
-                required_steps,
-            })
-        }
+        Some(v) => Some(parse_qualification_ci_trust(v, &obj.field_path("ciTrust"))?),
     };
-
     let tools = parse_array(
         obj.req("tools")?,
         Some(1),
         Some(100),
         &obj.field_path("tools"),
-        |item, p| {
-            let mut t = StrictObj::new(item, p)?;
-            let id = parse_identifier(t.req("id")?, &t.field_path("id"))?;
-            let version = parse_string_bounds(
-                t.req("version")?,
-                Some(1),
-                Some(128),
-                &t.field_path("version"),
-            )?;
-            let digest = parse_sha256_digest(t.req("digest")?, &t.field_path("digest"))?;
-            let identity_path = match t.opt("identityPath")? {
-                None => None,
-                Some(v) => {
-                    let s =
-                        parse_string_bounds(v, Some(1), Some(4096), &t.field_path("identityPath"))?;
-                    if !is_valid_absolute_tool_path(&s) {
-                        return Err(format!(
-                            "{}: Tool identity must name an absolute path",
-                            t.field_path("identityPath")
-                        ));
-                    }
-                    Some(s)
-                }
-            };
-            let version_command = match t.opt("versionCommand")? {
-                None => None,
-                Some(v) => {
-                    let mut vc = StrictObj::new(v, &t.field_path("versionCommand"))?;
-                    let executable = parse_string_bounds(
-                        vc.req("executable")?,
-                        Some(1),
-                        Some(4096),
-                        &vc.field_path("executable"),
-                    )?;
-                    let arguments = parse_array(
-                        vc.req("arguments")?,
-                        None,
-                        Some(100),
-                        &vc.field_path("arguments"),
-                        |arg, ap| parse_string_bounds(arg, None, Some(8192), ap),
-                    )?;
-                    vc.finish()?;
-                    Some(QualificationVersionCommand {
-                        executable,
-                        arguments,
-                    })
-                }
-            };
-            t.finish()?;
-            Ok(QualificationTool {
-                id,
-                version,
-                digest,
-                identity_path,
-                version_command,
-            })
-        },
+        parse_qualification_tool,
     )?;
-
     let suites = parse_array(
         obj.req("suites")?,
         None,
         Some(1000),
         &obj.field_path("suites"),
-        |item, p| {
-            let mut s = StrictObj::new(item, p)?;
-            let id = parse_identifier(s.req("id")?, &s.field_path("id"))?;
-            let files = parse_array(
-                s.req("files")?,
-                None,
-                Some(1000),
-                &s.field_path("files"),
-                parse_relative_path,
-            )?;
-            let extraction = parse_enum_str(
-                s.req("extraction")?,
-                &["COMPLETE", "UNAVAILABLE", "OMITTED"],
-                &s.field_path("extraction"),
-            )?;
-            s.finish()?;
-            Ok(QualificationSuite {
-                id,
-                files,
-                extraction,
-            })
-        },
+        parse_qualification_suite,
     )?;
-
     let obligations = parse_array(
         obj.req("obligations")?,
         Some(1),
         Some(1000),
         &obj.field_path("obligations"),
-        |item, p| {
-            let mut o = StrictObj::new(item, p)?;
-            let id = parse_identifier(o.req("id")?, &o.field_path("id"))?;
-            let kind = parse_enum_str(
-                o.req("kind")?,
-                &[
-                    "tests",
-                    "selection",
-                    "cache",
-                    "propagation",
-                    "wrapper",
-                    "ci-config",
-                    "ci-local",
-                    "ci-live",
-                ],
-                &o.field_path("kind"),
-            )?;
-            let required = parse_bool(o.req("required")?, &o.field_path("required"))?;
-            let suite_ids = parse_array(
-                o.req("suiteIds")?,
-                None,
-                Some(1000),
-                &o.field_path("suiteIds"),
-                parse_identifier,
-            )?;
-            let checks = parse_array(
-                o.req("checks")?,
-                Some(1),
-                Some(1000),
-                &o.field_path("checks"),
-                parse_check,
-            )?;
-            let limits = parse_array(
-                o.req("limits")?,
-                None,
-                Some(100),
-                &o.field_path("limits"),
-                |l, lp| parse_string_bounds(l, Some(1), Some(2048), lp),
-            )?;
-            o.finish()?;
-            Ok(QualificationObligation {
-                id,
-                kind,
-                required,
-                suite_ids,
-                checks,
-                limits,
-            })
-        },
+        parse_qualification_obligation,
     )?;
-
     let actions = parse_array(
         obj.req("actions")?,
         Some(1),
         Some(1000),
         &obj.field_path("actions"),
-        |item, p| {
-            let mut a = StrictObj::new(item, p)?;
-            let id = parse_identifier(a.req("id")?, &a.field_path("id"))?;
-            let adapter = parse_enum_str(
-                a.req("adapter")?,
-                &["command", "turbo", "node-test", "bun-native", "ci-config"],
-                &a.field_path("adapter"),
-            )?;
-            let executable = parse_string_bounds(
-                a.req("executable")?,
-                Some(1),
-                Some(1024),
-                &a.field_path("executable"),
-            )?;
-            let arguments = parse_array(
-                a.req("arguments")?,
-                None,
-                Some(100),
-                &a.field_path("arguments"),
-                |arg, ap| parse_string_bounds(arg, None, Some(8192), ap),
-            )?;
-            let env_val = a.req("environment")?;
-            let env_map = env_val.as_object().ok_or_else(|| {
-                format!(
-                    "{}: Invalid input: expected object",
-                    a.field_path("environment")
-                )
-            })?;
-            let mut environment = IndexMap::with_capacity(env_map.len());
-            for (k, v) in env_map {
-                if !is_valid_qualification_env_key(k) {
-                    return Err(format!(
-                        "{}.{k}: Reserved environment key",
-                        a.field_path("environment")
-                    ));
-                }
-                let val_str = parse_string_bounds(
-                    v,
-                    None,
-                    Some(8192),
-                    &format!("{}.{k}", a.field_path("environment")),
-                )?;
-                environment.insert(k.clone(), val_str);
-            }
-            let prepare_files = parse_array(
-                a.req("prepareFiles")?,
-                None,
-                Some(1000),
-                &a.field_path("prepareFiles"),
-                parse_file,
-            )?;
-            let remove_paths = parse_array(
-                a.req("removePaths")?,
-                None,
-                Some(1000),
-                &a.field_path("removePaths"),
-                parse_relative_path,
-            )?;
-            let observe = {
-                let mut obs = StrictObj::new(a.req("observe")?, &a.field_path("observe"))?;
-                let trace = parse_bool(obs.req("trace")?, &obs.field_path("trace"))?;
-                let outputs = parse_array(
-                    obs.req("outputs")?,
-                    None,
-                    Some(1000),
-                    &obs.field_path("outputs"),
-                    parse_relative_path,
-                )?;
-                let report = match obs.req_nullable("report")? {
-                    Some(v) => Some(parse_relative_path(v, &obs.field_path("report"))?),
-                    None => None,
-                };
-                obs.finish()?;
-                QualificationActionObserve {
-                    trace,
-                    outputs,
-                    report,
-                }
-            };
-            a.finish()?;
-            Ok(QualificationAction {
-                id,
-                adapter,
-                executable,
-                arguments,
-                environment,
-                prepare_files,
-                remove_paths,
-                observe,
-            })
-        },
+        parse_qualification_action,
     )?;
-
     let worlds = parse_array(
         obj.req("worlds")?,
         Some(2),
         Some(1000),
         &obj.field_path("worlds"),
-        |item, p| {
-            let mut w = StrictObj::new(item, p)?;
-            let id = parse_identifier(w.req("id")?, &w.field_path("id"))?;
-            let kind = parse_enum_str(
-                w.req("kind")?,
-                &["REFERENCE", "TARGET", "NEUTRAL"],
-                &w.field_path("kind"),
-            )?;
-            let files = parse_array(
-                w.req("files")?,
-                None,
-                Some(1000),
-                &w.field_path("files"),
-                parse_file,
-            )?;
-            let discriminants = parse_array(
-                w.req("discriminants")?,
-                None,
-                Some(1000),
-                &w.field_path("discriminants"),
-                |d_item, dp| {
-                    let mut d = StrictObj::new(d_item, dp)?;
-                    let obligation_id =
-                        parse_identifier(d.req("obligationId")?, &d.field_path("obligationId"))?;
-                    let check_ids = parse_array(
-                        d.req("checkIds")?,
-                        Some(1),
-                        Some(1000),
-                        &d.field_path("checkIds"),
-                        parse_identifier,
-                    )?;
-                    d.finish()?;
-                    Ok(QualificationDiscriminant {
-                        obligation_id,
-                        check_ids,
-                    })
-                },
-            )?;
-            w.finish()?;
-            Ok(QualificationWorld {
-                id,
-                kind,
-                files,
-                discriminants,
-            })
-        },
+        parse_qualification_world,
     )?;
-
     let required_attempts = parse_int_range(
         obj.req("requiredAttempts")?,
         2,
@@ -960,32 +966,9 @@ fn check_unique_ci<'a>(
     Ok(())
 }
 
-/// Port of `parseQualificationPlan` (`src/contracts/qualification.ts:208-300`).
-pub fn parse_qualification_plan(value: &Value) -> Result<QualificationPlan, QualificationError> {
-    let plan = validate_qualification_plan_schema(value).map_err(QualificationError::Schema)?;
-
-    check_unique_ci(plan.tools.iter().map(|t| t.id.as_str()), "tool")?;
-    check_unique_ci(plan.suites.iter().map(|s| s.id.as_str()), "suite")?;
-    check_unique_ci(plan.obligations.iter().map(|o| o.id.as_str()), "obligation")?;
-    check_unique_ci(plan.actions.iter().map(|a| a.id.as_str()), "action")?;
-    check_unique_ci(plan.worlds.iter().map(|w| w.id.as_str()), "world")?;
-    check_unique_ci(
-        plan.allowed_candidate_paths.iter().map(String::as_str),
-        "candidate path",
-    )?;
-    if let Some(ci_trust) = &plan.ci_trust {
-        check_unique_ci(
-            ci_trust.required_steps.iter().map(|s| s.id.as_str()),
-            "CI required step",
-        )?;
-    }
-
+fn validate_plan_obligations(plan: &QualificationPlan) -> Result<(), QualificationError> {
     let actions: HashSet<&str> = plan.actions.iter().map(|a| a.id.as_str()).collect();
     let suites: HashSet<&str> = plan.suites.iter().map(|s| s.id.as_str()).collect();
-
-    for suite in &plan.suites {
-        check_unique_ci(suite.files.iter().map(String::as_str), "suite file")?;
-    }
 
     for obligation in &plan.obligations {
         check_unique_ci(
@@ -1038,22 +1021,10 @@ pub fn parse_qualification_plan(value: &Value) -> Result<QualificationPlan, Qual
             }
         }
     }
+    Ok(())
+}
 
-    for action in &plan.actions {
-        check_unique_ci(
-            action.prepare_files.iter().map(|f| f.path.as_str()),
-            "prepare path",
-        )?;
-        check_unique_ci(
-            action.remove_paths.iter().map(String::as_str),
-            "remove path",
-        )?;
-        check_unique_ci(
-            action.observe.outputs.iter().map(String::as_str),
-            "output path",
-        )?;
-    }
-
+fn validate_plan_worlds(plan: &QualificationPlan) -> Result<(), QualificationError> {
     if !plan.worlds.iter().any(|w| w.kind == "REFERENCE")
         || !plan.worlds.iter().any(|w| w.kind == "NEUTRAL")
     {
@@ -1083,11 +1054,11 @@ pub fn parse_qualification_plan(value: &Value) -> Result<QualificationPlan, Qual
                 discriminant.check_ids.iter().map(String::as_str),
                 "discriminant check",
             )?;
-            let obligation = plan
+            let Some(obligation) = plan
                 .obligations
                 .iter()
-                .find(|o| o.id == discriminant.obligation_id);
-            let Some(obligation) = obligation else {
+                .find(|o| o.id == discriminant.obligation_id)
+            else {
                 return Err(QualificationError::PlanInvariant(
                     "Unknown discriminant reference".to_string(),
                 ));
@@ -1108,6 +1079,47 @@ pub fn parse_qualification_plan(value: &Value) -> Result<QualificationPlan, Qual
             }
         }
     }
+    Ok(())
+}
+
+/// Port of `parseQualificationPlan` (`src/contracts/qualification.ts:208-300`).
+pub fn parse_qualification_plan(value: &Value) -> Result<QualificationPlan, QualificationError> {
+    let plan = validate_qualification_plan_schema(value).map_err(QualificationError::Schema)?;
+
+    check_unique_ci(plan.tools.iter().map(|t| t.id.as_str()), "tool")?;
+    check_unique_ci(plan.suites.iter().map(|s| s.id.as_str()), "suite")?;
+    check_unique_ci(plan.obligations.iter().map(|o| o.id.as_str()), "obligation")?;
+    check_unique_ci(plan.actions.iter().map(|a| a.id.as_str()), "action")?;
+    check_unique_ci(plan.worlds.iter().map(|w| w.id.as_str()), "world")?;
+    check_unique_ci(
+        plan.allowed_candidate_paths.iter().map(String::as_str),
+        "candidate path",
+    )?;
+    if let Some(ci_trust) = &plan.ci_trust {
+        check_unique_ci(
+            ci_trust.required_steps.iter().map(|s| s.id.as_str()),
+            "CI required step",
+        )?;
+    }
+    for suite in &plan.suites {
+        check_unique_ci(suite.files.iter().map(String::as_str), "suite file")?;
+    }
+    validate_plan_obligations(&plan)?;
+    for action in &plan.actions {
+        check_unique_ci(
+            action.prepare_files.iter().map(|f| f.path.as_str()),
+            "prepare path",
+        )?;
+        check_unique_ci(
+            action.remove_paths.iter().map(String::as_str),
+            "remove path",
+        )?;
+        check_unique_ci(
+            action.observe.outputs.iter().map(String::as_str),
+            "output path",
+        )?;
+    }
+    validate_plan_worlds(&plan)?;
 
     Ok(plan)
 }
@@ -1165,6 +1177,76 @@ pub fn validate_qualification_expected_domain(
     })
 }
 
+fn parse_qualification_runtime_tool(
+    value: &Value,
+    path: &str,
+) -> Result<QualificationRuntimeTool, String> {
+    let mut t = StrictObj::new(value, path)?;
+    let executable = parse_string_bounds(
+        t.req("executable")?,
+        Some(1),
+        Some(4096),
+        &t.field_path("executable"),
+    )?;
+    if !is_valid_absolute_tool_path(&executable) {
+        return Err(format!(
+            "{}: Runtime tool identity must name an absolute path",
+            t.field_path("executable")
+        ));
+    }
+    let identity_path = parse_string_bounds(
+        t.req("identityPath")?,
+        Some(1),
+        Some(4096),
+        &t.field_path("identityPath"),
+    )?;
+    if !is_valid_absolute_tool_path(&identity_path) {
+        return Err(format!(
+            "{}: Runtime tool identity must name an absolute path",
+            t.field_path("identityPath")
+        ));
+    }
+    let digest = parse_sha256_digest(t.req("digest")?, &t.field_path("digest"))?;
+    let version = parse_string_bounds(
+        t.req("version")?,
+        Some(1),
+        Some(128),
+        &t.field_path("version"),
+    )?;
+    let version_arguments = parse_array(
+        t.req("versionArguments")?,
+        None,
+        Some(100),
+        &t.field_path("versionArguments"),
+        |arg, ap| parse_string_bounds(arg, None, Some(8192), ap),
+    )?;
+    t.finish()?;
+    Ok(QualificationRuntimeTool {
+        executable,
+        identity_path,
+        digest,
+        version,
+        version_arguments,
+    })
+}
+
+fn parse_snapshot_excludes(value: &Value, path: &str) -> Result<[String; 5], String> {
+    let excludes_arr = value
+        .as_array()
+        .ok_or_else(|| format!("{path}: Invalid input: expected tuple"))?;
+    let [v0, v1, v2, v3, v4] = excludes_arr.as_slice() else {
+        return Err(format!("{path}: Expected 5 snapshotExcludes entries"));
+    };
+    let [e0, e1, e2, e3, e4] = QUALIFICATION_SNAPSHOT_EXCLUDES;
+    Ok([
+        parse_literal_str(v0, e0, &format!("{path}[0]"))?,
+        parse_literal_str(v1, e1, &format!("{path}[1]"))?,
+        parse_literal_str(v2, e2, &format!("{path}[2]"))?,
+        parse_literal_str(v3, e3, &format!("{path}[3]"))?,
+        parse_literal_str(v4, e4, &format!("{path}[4]"))?,
+    ])
+}
+
 pub fn validate_qualification_runtime(
     value: &Value,
     path: &str,
@@ -1206,82 +1288,16 @@ pub fn validate_qualification_runtime(
             return Err(format!("{}.{k}: Invalid tool id", obj.field_path("tools")));
         }
         let tp = format!("{}.{k}", obj.field_path("tools"));
-        let mut t = StrictObj::new(v, &tp)?;
-        let executable = parse_string_bounds(
-            t.req("executable")?,
-            Some(1),
-            Some(4096),
-            &t.field_path("executable"),
-        )?;
-        if !is_valid_absolute_tool_path(&executable) {
-            return Err(format!(
-                "{}: Runtime tool identity must name an absolute path",
-                t.field_path("executable")
-            ));
-        }
-        let identity_path = parse_string_bounds(
-            t.req("identityPath")?,
-            Some(1),
-            Some(4096),
-            &t.field_path("identityPath"),
-        )?;
-        if !is_valid_absolute_tool_path(&identity_path) {
-            return Err(format!(
-                "{}: Runtime tool identity must name an absolute path",
-                t.field_path("identityPath")
-            ));
-        }
-        let digest = parse_sha256_digest(t.req("digest")?, &t.field_path("digest"))?;
-        let version = parse_string_bounds(
-            t.req("version")?,
-            Some(1),
-            Some(128),
-            &t.field_path("version"),
-        )?;
-        let version_arguments = parse_array(
-            t.req("versionArguments")?,
-            None,
-            Some(100),
-            &t.field_path("versionArguments"),
-            |arg, ap| parse_string_bounds(arg, None, Some(8192), ap),
-        )?;
-        t.finish()?;
-        tools.insert(
-            k.clone(),
-            QualificationRuntimeTool {
-                executable,
-                identity_path,
-                digest,
-                version,
-                version_arguments,
-            },
-        );
+        tools.insert(k.clone(), parse_qualification_runtime_tool(v, &tp)?);
     }
     let collector_digest = parse_sha256_digest(
         obj.req("collectorDigest")?,
         &obj.field_path("collectorDigest"),
     )?;
-    let excludes_val = obj.req("snapshotExcludes")?;
-    let excludes_arr = excludes_val.as_array().ok_or_else(|| {
-        format!(
-            "{}: Invalid input: expected tuple",
-            obj.field_path("snapshotExcludes")
-        )
-    })?;
-    if excludes_arr.len() != 5 {
-        return Err(format!(
-            "{}: Expected 5 snapshotExcludes entries",
-            obj.field_path("snapshotExcludes")
-        ));
-    }
-    let mut snapshot_excludes: [String; 5] = Default::default();
-    for (idx, expected) in QUALIFICATION_SNAPSHOT_EXCLUDES.iter().enumerate() {
-        snapshot_excludes[idx] = parse_literal_str(
-            &excludes_arr[idx],
-            expected,
-            &format!("{}[{idx}]", obj.field_path("snapshotExcludes")),
-        )?;
-    }
+    let snapshot_excludes = parse_snapshot_excludes(
+        obj.req("snapshotExcludes")?,
+        &obj.field_path("snapshotExcludes"),
+    )?;
     let dependency_snapshot = parse_literal_str(
         obj.req("dependencySnapshot")?,
         "EXCLUDED_NODE_MODULES",
@@ -1375,6 +1391,78 @@ pub fn validate_qualification_ci_observation(
     })
 }
 
+pub fn validate_qualification_provenance(value: &Value) -> Result<QualificationProvenance, String> {
+    let mut p = StrictObj::new(value, "provenance")?;
+    let engine_version = parse_string_bounds(
+        p.req("engineVersion")?,
+        Some(1),
+        None,
+        "provenance.engineVersion",
+    )?;
+    let av_val = p.req("adapterVersions")?;
+    let av_map = av_val
+        .as_object()
+        .ok_or_else(|| "provenance.adapterVersions: expected object".to_string())?;
+    let mut adapter_versions = IndexMap::with_capacity(av_map.len());
+    for (k, v) in av_map {
+        adapter_versions.insert(
+            k.clone(),
+            parse_string_bounds(v, Some(1), None, &format!("provenance.adapterVersions.{k}"))?,
+        );
+    }
+    let runtime = validate_qualification_runtime(p.req("runtime")?, "provenance.runtime")?;
+    let execution_trust = parse_literal_str(
+        p.req("executionTrust")?,
+        "TRUSTED_LOCAL_UNSANDBOXED",
+        "provenance.executionTrust",
+    )?;
+    p.finish()?;
+    Ok(QualificationProvenance {
+        engine_version,
+        adapter_versions,
+        runtime,
+        execution_trust,
+    })
+}
+
+fn parse_qualification_assessment(
+    item: &Value,
+    path: &str,
+) -> Result<QualificationAssessment, String> {
+    let mut a = StrictObj::new(item, path)?;
+    let obligation_id = parse_identifier(a.req("obligationId")?, &a.field_path("obligationId"))?;
+    let kind = parse_string_bounds(a.req("kind")?, None, None, &a.field_path("kind"))?;
+    let required = parse_bool(a.req("required")?, &a.field_path("required"))?;
+    let status = parse_enum_str(
+        a.req("status")?,
+        &["COVERED", "OPEN", "REJECTED"],
+        &a.field_path("status"),
+    )?;
+    let reasons = parse_array(
+        a.req("reasons")?,
+        None,
+        None,
+        &a.field_path("reasons"),
+        |r, rp| parse_string_bounds(r, None, None, rp),
+    )?;
+    let mismatch_check_ids = parse_array(
+        a.req("mismatchCheckIds")?,
+        None,
+        None,
+        &a.field_path("mismatchCheckIds"),
+        parse_identifier,
+    )?;
+    a.finish()?;
+    Ok(QualificationAssessment {
+        obligation_id,
+        kind,
+        required,
+        status,
+        reasons,
+        mismatch_check_ids,
+    })
+}
+
 pub fn validate_qualification_receipt(value: &Value) -> Result<QualificationReceipt, String> {
     let mut obj = StrictObj::new(value, "qualificationReceipt")?;
     let schema_version = parse_literal_str(obj.req("schemaVersion")?, "1.0.0", "schemaVersion")?;
@@ -1388,39 +1476,7 @@ pub fn validate_qualification_receipt(value: &Value) -> Result<QualificationRece
         "observations",
         validate_qualification_observation,
     )?;
-    let provenance = {
-        let mut p = StrictObj::new(obj.req("provenance")?, "provenance")?;
-        let engine_version = parse_string_bounds(
-            p.req("engineVersion")?,
-            Some(1),
-            None,
-            "provenance.engineVersion",
-        )?;
-        let av_val = p.req("adapterVersions")?;
-        let av_map = av_val
-            .as_object()
-            .ok_or_else(|| "provenance.adapterVersions: expected object".to_string())?;
-        let mut adapter_versions = IndexMap::with_capacity(av_map.len());
-        for (k, v) in av_map {
-            adapter_versions.insert(
-                k.clone(),
-                parse_string_bounds(v, Some(1), None, &format!("provenance.adapterVersions.{k}"))?,
-            );
-        }
-        let runtime = validate_qualification_runtime(p.req("runtime")?, "provenance.runtime")?;
-        let execution_trust = parse_literal_str(
-            p.req("executionTrust")?,
-            "TRUSTED_LOCAL_UNSANDBOXED",
-            "provenance.executionTrust",
-        )?;
-        p.finish()?;
-        QualificationProvenance {
-            engine_version,
-            adapter_versions,
-            runtime,
-            execution_trust,
-        }
-    };
+    let provenance = validate_qualification_provenance(obj.req("provenance")?)?;
     let external_ci = match obj.req_nullable("externalCi")? {
         Some(v) => Some(parse_json_value(v, "externalCi")?),
         None => None,
@@ -1430,41 +1486,7 @@ pub fn validate_qualification_receipt(value: &Value) -> Result<QualificationRece
         None,
         None,
         "assessments",
-        |item, p| {
-            let mut a = StrictObj::new(item, p)?;
-            let obligation_id =
-                parse_identifier(a.req("obligationId")?, &a.field_path("obligationId"))?;
-            let kind = parse_string_bounds(a.req("kind")?, None, None, &a.field_path("kind"))?;
-            let required = parse_bool(a.req("required")?, &a.field_path("required"))?;
-            let status = parse_enum_str(
-                a.req("status")?,
-                &["COVERED", "OPEN", "REJECTED"],
-                &a.field_path("status"),
-            )?;
-            let reasons = parse_array(
-                a.req("reasons")?,
-                None,
-                None,
-                &a.field_path("reasons"),
-                |r, rp| parse_string_bounds(r, None, None, rp),
-            )?;
-            let mismatch_check_ids = parse_array(
-                a.req("mismatchCheckIds")?,
-                None,
-                None,
-                &a.field_path("mismatchCheckIds"),
-                parse_identifier,
-            )?;
-            a.finish()?;
-            Ok(QualificationAssessment {
-                obligation_id,
-                kind,
-                required,
-                status,
-                reasons,
-                mismatch_check_ids,
-            })
-        },
+        parse_qualification_assessment,
     )?;
     let covered_guarantee_ids = parse_array(
         obj.req("coveredGuaranteeIds")?,
@@ -1528,4 +1550,28 @@ pub fn validate_qualification_replay_result(
         reexecuted,
         producer_authenticated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qualification_env_key_and_tool_path_failure_paths() {
+        assert!(is_valid_qualification_env_key("CUSTOM_FLAG_1"));
+        assert!(!is_valid_qualification_env_key(""));
+        assert!(!is_valid_qualification_env_key("1BAD"));
+        assert!(!is_valid_qualification_env_key("node_options_extra"));
+        assert!(!is_valid_qualification_env_key("HOME"));
+        assert!(is_valid_qualification_env_key("HOME_DIR"));
+        assert!(!is_valid_qualification_env_key("TESTFORGE_FOO"));
+        assert!(!is_valid_qualification_env_key("ASSERTLEDGER_BAR"));
+
+        assert!(is_valid_absolute_tool_path("/usr/bin/node"));
+        assert!(is_valid_absolute_tool_path("C:\\Program Files\\node.exe"));
+        assert!(is_valid_absolute_tool_path("\\\\server\\share\\tool"));
+        assert!(!is_valid_absolute_tool_path("relative/node"));
+        assert!(!is_valid_absolute_tool_path("C:"));
+        assert!(!is_valid_absolute_tool_path(""));
+    }
 }

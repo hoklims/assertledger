@@ -1,6 +1,6 @@
 //! Core contract types ported from `src/contracts/index.ts`.
 
-use crate::validate::{OptionalNullable, parse_enum_str};
+use crate::validate::OptionalNullable;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -47,8 +47,10 @@ impl ObservationOutcome {
     ];
 
     pub fn parse_value(value: &Value, path: &str) -> Result<Self, String> {
-        let s = parse_enum_str(value, Self::ALL, path)?;
-        match s.as_str() {
+        let s = value
+            .as_str()
+            .ok_or_else(|| format!("{path}: Invalid input: expected string"))?;
+        match s {
             "PASS" => Ok(Self::Pass),
             "ASSERTION_FAILURE" => Ok(Self::AssertionFailure),
             "COLLECTION_FAILURE" => Ok(Self::CollectionFailure),
@@ -57,7 +59,10 @@ impl ObservationOutcome {
             "TIMEOUT" => Ok(Self::Timeout),
             "INFRA_ERROR" => Ok(Self::InfraError),
             "NO_TEST_DISCOVERED" => Ok(Self::NoTestDiscovered),
-            _ => unreachable!(),
+            _ => Err(format!(
+                "{path}: Invalid option: expected one of {}",
+                Self::ALL.join("|")
+            )),
         }
     }
 
@@ -87,11 +92,16 @@ pub enum WorldKind {
 
 impl WorldKind {
     pub fn parse_value(value: &Value, path: &str) -> Result<Self, String> {
-        match parse_enum_str(value, &["REFERENCE", "TARGET", "NEUTRAL"], path)?.as_str() {
+        let s = value
+            .as_str()
+            .ok_or_else(|| format!("{path}: Invalid input: expected string"))?;
+        match s {
             "REFERENCE" => Ok(Self::Reference),
             "TARGET" => Ok(Self::Target),
             "NEUTRAL" => Ok(Self::Neutral),
-            _ => unreachable!(),
+            _ => Err(format!(
+                "{path}: Invalid option: expected one of REFERENCE|TARGET|NEUTRAL"
+            )),
         }
     }
 }
@@ -820,7 +830,10 @@ pub struct ContainerRuntimeRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Public wire contract enum matching JSON schema without heap indirection"
+)]
 pub enum ExecutionBackendRecord {
     TrustedLocal {
         kind: String,
@@ -932,116 +945,42 @@ pub struct EvidenceContextV5 {
     pub repository: RepositorySnapshotRecordV5,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceManifest {
-    pub schema_version: String,
-    pub repository_digest: String,
-    pub evidence_context: EvidenceContext,
-    pub policy: Policy,
-    pub worlds: Vec<EvidenceWorld>,
-    pub candidates: Vec<CandidateAssessment>,
-    pub observations: Vec<EvidenceObservation>,
-    pub decision: ManifestDecision,
-    pub decision_digest: String,
-    pub artifact_digest: String,
-    pub adapter: FinalAdapterSummary,
-    pub isolation: ManifestIsolationTrustedLocal,
-    pub limitations: Vec<String>,
+macro_rules! define_evidence_manifest {
+    ($name:ident, $ctx:ty, $iso:ty) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct $name {
+            pub schema_version: String,
+            pub repository_digest: String,
+            pub evidence_context: $ctx,
+            pub policy: Policy,
+            pub worlds: Vec<EvidenceWorld>,
+            pub candidates: Vec<CandidateAssessment>,
+            pub observations: Vec<EvidenceObservation>,
+            pub decision: ManifestDecision,
+            pub decision_digest: String,
+            pub artifact_digest: String,
+            pub adapter: FinalAdapterSummary,
+            pub isolation: $iso,
+            pub limitations: Vec<String>,
+        }
+    };
 }
+
+define_evidence_manifest!(
+    EvidenceManifest,
+    EvidenceContext,
+    ManifestIsolationTrustedLocal
+);
 
 /// Alias aligning with `rust/GLOSSARY.md` (`contracts::VerificationManifest`).
 pub type VerificationManifest = EvidenceManifest;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceManifestV2 {
-    pub schema_version: String,
-    pub repository_digest: String,
-    pub evidence_context: EvidenceContextV2,
-    pub policy: Policy,
-    pub worlds: Vec<EvidenceWorld>,
-    pub candidates: Vec<CandidateAssessment>,
-    pub observations: Vec<EvidenceObservation>,
-    pub decision: ManifestDecision,
-    pub decision_digest: String,
-    pub artifact_digest: String,
-    pub adapter: FinalAdapterSummary,
-    pub isolation: ManifestIsolation,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceManifestV3 {
-    pub schema_version: String,
-    pub repository_digest: String,
-    pub evidence_context: EvidenceContextV2,
-    pub policy: Policy,
-    pub worlds: Vec<EvidenceWorld>,
-    pub candidates: Vec<CandidateAssessment>,
-    pub observations: Vec<EvidenceObservation>,
-    pub decision: ManifestDecision,
-    pub decision_digest: String,
-    pub artifact_digest: String,
-    pub adapter: FinalAdapterSummary,
-    pub isolation: ManifestIsolation,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceManifestV4 {
-    pub schema_version: String,
-    pub repository_digest: String,
-    pub evidence_context: EvidenceContextV4,
-    pub policy: Policy,
-    pub worlds: Vec<EvidenceWorld>,
-    pub candidates: Vec<CandidateAssessment>,
-    pub observations: Vec<EvidenceObservation>,
-    pub decision: ManifestDecision,
-    pub decision_digest: String,
-    pub artifact_digest: String,
-    pub adapter: FinalAdapterSummary,
-    pub isolation: ManifestIsolation,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceManifestV5 {
-    pub schema_version: String,
-    pub repository_digest: String,
-    pub evidence_context: EvidenceContextV5,
-    pub policy: Policy,
-    pub worlds: Vec<EvidenceWorld>,
-    pub candidates: Vec<CandidateAssessment>,
-    pub observations: Vec<EvidenceObservation>,
-    pub decision: ManifestDecision,
-    pub decision_digest: String,
-    pub artifact_digest: String,
-    pub adapter: FinalAdapterSummary,
-    pub isolation: ManifestIsolation,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EvidenceManifestV6 {
-    pub schema_version: String,
-    pub repository_digest: String,
-    pub evidence_context: EvidenceContextV5,
-    pub policy: Policy,
-    pub worlds: Vec<EvidenceWorld>,
-    pub candidates: Vec<CandidateAssessment>,
-    pub observations: Vec<EvidenceObservation>,
-    pub decision: ManifestDecision,
-    pub decision_digest: String,
-    pub artifact_digest: String,
-    pub adapter: FinalAdapterSummary,
-    pub isolation: ManifestIsolation,
-    pub limitations: Vec<String>,
-}
+define_evidence_manifest!(EvidenceManifestV2, EvidenceContextV2, ManifestIsolation);
+define_evidence_manifest!(EvidenceManifestV3, EvidenceContextV2, ManifestIsolation);
+define_evidence_manifest!(EvidenceManifestV4, EvidenceContextV4, ManifestIsolation);
+define_evidence_manifest!(EvidenceManifestV5, EvidenceContextV5, ManifestIsolation);
+define_evidence_manifest!(EvidenceManifestV6, EvidenceContextV5, ManifestIsolation);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VersionedEvidenceManifest {

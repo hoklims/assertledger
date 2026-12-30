@@ -308,10 +308,15 @@ impl<'a> StrictObj<'a> {
 // ---- Regex & string predicates (ASCII-only matching JS regexes without Unicode \w/\d) ----
 
 pub fn is_valid_identifier(s: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^(?-u)[A-Za-z0-9][A-Za-z0-9._-]*$").unwrap());
-    let len = code_point_len(s);
-    (1..=128).contains(&len) && re.is_match(s)
+    let bytes = s.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 128
+        && first.is_ascii_alphanumeric()
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub fn parse_identifier(value: &Value, path: &str) -> Result<String, String> {
@@ -340,10 +345,15 @@ pub fn parse_sha256_digest(value: &Value, path: &str) -> Result<String, String> 
 }
 
 pub fn is_valid_reason_code(s: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^(?-u)[A-Z][A-Z0-9_]*$").unwrap());
-    let len = code_point_len(s);
-    (1..=128).contains(&len) && re.is_match(s)
+    let bytes = s.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 128
+        && first.is_ascii_uppercase()
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 pub fn parse_reason_code(value: &Value, path: &str) -> Result<String, String> {
@@ -355,9 +365,15 @@ pub fn parse_reason_code(value: &Value, path: &str) -> Result<String, String> {
 }
 
 pub fn is_valid_diagnostic_code(s: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^(?-u)[A-Z][A-Z0-9_]{0,95}$").unwrap());
-    re.is_match(s)
+    let bytes = s.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 96
+        && first.is_ascii_uppercase()
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
 /// Port of `EnvironmentVariableSchema` (`src/contracts/index.ts:90-96`) without regex lookaround.
@@ -393,13 +409,18 @@ pub fn parse_env_var(value: &Value, path: &str) -> Result<String, String> {
 }
 
 pub fn is_valid_container_image_reference(s: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r"^(?-u)(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$",
-        )
-        .unwrap()
-    });
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| {
+            Regex::new(
+                r"^(?-u)(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)?[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?@sha256:[a-f0-9]{64}$",
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
+        return false;
+    };
     code_point_len(s) <= 512 && re.is_match(s)
 }
 
@@ -454,10 +475,15 @@ pub fn parse_secret_share(value: &Value, path: &str) -> Result<String, String> {
 }
 
 pub fn is_valid_trusted_matcher_name(s: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r"^(?-u)[A-Za-z_$][A-Za-z0-9_$]*$").unwrap());
-    let len = code_point_len(s);
-    (1..=128).contains(&len) && re.is_match(s)
+    let bytes = s.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 128
+        && (first.is_ascii_alphabetic() || matches!(first, b'_' | b'$'))
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
 }
 
 pub fn is_ascii_digits(s: &str) -> bool {
@@ -475,20 +501,41 @@ pub fn parse_ascii_digits(value: &Value, path: &str) -> Result<String, String> {
 }
 
 pub fn is_valid_semver_node(s: &str) -> bool {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(r"^(?-u)[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$").unwrap()
-    });
-    re.is_match(s)
+    let (core, suffix) = match s.find(['-', '+']) {
+        Some(idx) => match s.split_at_checked(idx) {
+            Some((head, tail)) => (head, Some(tail)),
+            None => return false,
+        },
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let valid_core = matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(a), Some(b), Some(c), None)
+            if is_ascii_digits(a) && is_ascii_digits(b) && is_ascii_digits(c)
+    );
+    if !valid_core {
+        return false;
+    }
+    match suffix {
+        None => true,
+        Some(rest) => rest.as_bytes().split_first().is_some_and(|(_, tail)| {
+            !tail.is_empty()
+                && tail
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        }),
+    }
 }
 
 pub fn is_valid_ed25519_base64_sig(s: &str) -> bool {
-    if s.len() != 88 || !s.ends_with("==") {
+    let Some(body) = s.strip_suffix("==") else {
         return false;
-    }
-    s.as_bytes()[..86]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    };
+    body.len() == 86
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
 /// Check that a `serde_json::Value` is valid JSON (`z.json()`):
@@ -505,7 +552,64 @@ pub fn is_valid_json_value(value: &Value) -> bool {
 
 /// Check strictly ascending unique string order (UTF-16 code unit order matching JS `<`).
 pub fn strictly_sorted_utf16(values: &[String]) -> bool {
-    values
-        .windows(2)
-        .all(|w| crate::canonical::compare_utf16(&w[0], &w[1]) == std::cmp::Ordering::Less)
+    values.windows(2).all(|w| match w {
+        [left, right] => crate::canonical::compare_utf16(left, right) == std::cmp::Ordering::Less,
+        _ => true,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_predicate_boundaries_reject_invalid_inputs() {
+        assert!(is_valid_identifier("a0._-"));
+        assert!(!is_valid_identifier(""));
+        assert!(!is_valid_identifier("-bad"));
+        assert!(!is_valid_identifier("a".repeat(129).as_str()));
+
+        assert!(is_valid_reason_code("OK_1"));
+        assert!(!is_valid_reason_code(""));
+        assert!(!is_valid_reason_code("1BAD"));
+        assert!(!is_valid_reason_code("bad"));
+
+        assert!(is_valid_diagnostic_code("A"));
+        assert!(is_valid_diagnostic_code(&"A".repeat(96)));
+        assert!(!is_valid_diagnostic_code(&"A".repeat(97)));
+        assert!(!is_valid_diagnostic_code(""));
+
+        assert!(is_valid_trusted_matcher_name("$toEqual_1"));
+        assert!(!is_valid_trusted_matcher_name(""));
+        assert!(!is_valid_trusted_matcher_name("1match"));
+
+        assert!(is_valid_semver_node("22.14.0"));
+        assert!(is_valid_semver_node("22.14.0-rc.1"));
+        assert!(is_valid_semver_node("22.14.0+build.1"));
+        assert!(!is_valid_semver_node("22.14"));
+        assert!(!is_valid_semver_node("22.14.0-"));
+        assert!(!is_valid_semver_node("22.14.0-rc+build"));
+        assert!(!is_valid_semver_node("v22.14.0"));
+
+        let digest = format!("sha256:{}", "a".repeat(64));
+        assert!(is_valid_container_image_reference(&format!(
+            "ghcr.io:443/org/img:v1@{digest}"
+        )));
+        assert!(!is_valid_container_image_reference(
+            "ghcr.io/org/img:latest"
+        ));
+
+        assert!(is_valid_ed25519_base64_sig(&format!(
+            "{}==",
+            "A".repeat(86)
+        )));
+        assert!(!is_valid_ed25519_base64_sig(&format!(
+            "{}=",
+            "A".repeat(87)
+        )));
+        assert!(!is_valid_ed25519_base64_sig(&format!(
+            "{}===",
+            "A".repeat(85)
+        )));
+    }
 }

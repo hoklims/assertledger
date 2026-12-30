@@ -11,14 +11,12 @@ pub fn is_windows_reserved_device_name(segment: &str) -> bool {
             || stem.eq_ignore_ascii_case("prn")
             || stem.eq_ignore_ascii_case("aux")
             || stem.eq_ignore_ascii_case("nul")
-    } else if stem.len() == 4 {
-        let bytes = stem.as_bytes();
-        let last = bytes[3];
-        if !(b'1'..=b'9').contains(&last) {
+    } else if let [a, b, c, last] = stem.as_bytes() {
+        if !(b'1'..=b'9').contains(last) {
             return false;
         }
-        let prefix = &stem[..3];
-        prefix.eq_ignore_ascii_case("com") || prefix.eq_ignore_ascii_case("lpt")
+        let prefix = [*a, *b, *c];
+        prefix.eq_ignore_ascii_case(b"com") || prefix.eq_ignore_ascii_case(b"lpt")
     } else {
         false
     }

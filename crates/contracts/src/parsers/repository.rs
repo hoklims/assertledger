@@ -10,10 +10,8 @@ use crate::parsers::verification::{
 use crate::port::is_init_portable_path;
 use crate::types::*;
 use crate::validate::*;
-use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
 // ---- Helpers matching `src/contracts/index.ts` ----
@@ -30,16 +28,8 @@ fn is_node_absolute_path(p: &str) -> bool {
     #[cfg(windows)]
     {
         let b = p.as_bytes();
-        if b.is_empty() {
-            return false;
-        }
-        if b[0] == b'/' || b[0] == b'\\' {
-            return true;
-        }
-        b.len() >= 3
-            && b[0].is_ascii_alphabetic()
-            && b[1] == b':'
-            && (b[2] == b'/' || b[2] == b'\\')
+        matches!(b, [b'/' | b'\\', ..])
+            || matches!(b, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
     }
     #[cfg(not(windows))]
     {
@@ -49,8 +39,8 @@ fn is_node_absolute_path(p: &str) -> bool {
 
 fn is_absolute_like(value: &str) -> bool {
     let b = value.as_bytes();
-    let regex_match = (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
-        || b.first().is_some_and(|c| *c == b'/' || *c == b'\\');
+    let regex_match = matches!(b, [drive, b':', ..] if drive.is_ascii_alphabetic())
+        || matches!(b, [b'/' | b'\\', ..]);
     regex_match || is_node_absolute_path(value)
 }
 
@@ -68,12 +58,8 @@ fn is_node_normalized_path(p: &str) -> bool {
         }
         let body = if let Some(rest) = p.strip_prefix("\\\\") {
             rest
-        } else if p.len() >= 3
-            && p.as_bytes()[0].is_ascii_alphabetic()
-            && p.as_bytes()[1] == b':'
-            && p.as_bytes()[2] == b'\\'
-        {
-            &p[3..]
+        } else if matches!(p.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+            p.get(3..).unwrap_or("")
         } else if let Some(rest) = p.strip_prefix('\\') {
             rest
         } else {
@@ -112,9 +98,13 @@ fn is_node_normalized_path(p: &str) -> bool {
     }
 }
 
+fn has_unsafe_exec_char(executable: &str) -> bool {
+    executable
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>' | '`'))
+}
+
 fn init_command_safe(cmd: &StructuredCommand) -> bool {
-    static BAD_EXEC_RE: OnceLock<Regex> = OnceLock::new();
-    let bad_exec = BAD_EXEC_RE.get_or_init(|| Regex::new(r"[\s;&|<>`]").unwrap());
     let has_ctrl = |s: &str| {
         s.chars().any(|c| {
             let cp = c as u32;
@@ -123,12 +113,24 @@ fn init_command_safe(cmd: &StructuredCommand) -> bool {
     };
     !cmd.executable.is_empty()
         && !is_absolute_like(&cmd.executable)
-        && !bad_exec.is_match(&cmd.executable)
+        && !has_unsafe_exec_char(&cmd.executable)
         && !has_ctrl(&cmd.executable)
         && cmd
             .arguments
             .iter()
             .all(|arg| !is_absolute_like(arg) && !has_ctrl(arg))
+}
+
+fn is_test_source_path(evidence_path: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[".js", ".cjs", ".mjs", ".ts", ".cts", ".mts", ".tsx", ".py"];
+    let Some(stem_path) = EXTENSIONS
+        .iter()
+        .find_map(|ext| evidence_path.strip_suffix(ext))
+    else {
+        return false;
+    };
+    let basename = stem_path.rsplit('/').next().unwrap_or(stem_path);
+    basename.starts_with("test") || stem_path.ends_with(".test") || stem_path.ends_with(".spec")
 }
 
 fn expected_init_evidence_kind_for_version(evidence_path: &str, v4: bool) -> Option<&'static str> {
@@ -162,11 +164,7 @@ fn expected_init_evidence_kind_for_version(evidence_path: &str, v4: bool) -> Opt
     {
         return Some("CI_CONFIG");
     }
-    static TEST_SRC_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TEST_SRC_RE.get_or_init(|| {
-        Regex::new(r"((^|/)test[^/]*|\.test|\.spec)\.(?:[cm]?[jt]s|tsx?|py)$").unwrap()
-    });
-    if re.is_match(evidence_path) {
+    if is_test_source_path(evidence_path) {
         return Some("TEST_SOURCE");
     }
     None
@@ -257,6 +255,227 @@ pub fn parse_repository_analysis(value: &Value) -> Result<RepositoryAnalysis, Co
 
 // ---- RepositoryAudit v1 & v2 ----
 
+fn parse_audit_git(value: &Value) -> Result<RepositoryAuditGit, String> {
+    let mut g = StrictObj::new(value, "git")?;
+    let supported = parse_bool(g.req("supported")?, "git.supported")?;
+    let head_timestamp = match g.req_nullable("headTimestamp")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            0,
+            MAX_SAFE_INTEGER,
+            "git.headTimestamp",
+        )?),
+        None => None,
+    };
+    let window_days = parse_literal_int(g.req("windowDays")?, 90, "git.windowDays")?;
+    let maximum_commits = parse_literal_int(g.req("maximumCommits")?, 1_000, "git.maximumCommits")?;
+    let shallow = match g.req_nullable("shallow")? {
+        Some(v) => Some(parse_bool(v, "git.shallow")?),
+        None => None,
+    };
+    let truncated = match g.req_nullable("truncated")? {
+        Some(v) => Some(parse_bool(v, "git.truncated")?),
+        None => None,
+    };
+    g.finish()?;
+    Ok(RepositoryAuditGit {
+        supported,
+        head_timestamp,
+        window_days,
+        maximum_commits,
+        shallow,
+        truncated,
+    })
+}
+
+fn parse_audit_file(item: &Value, p: &str) -> Result<RepositoryAuditFile, String> {
+    let mut f = StrictObj::new(item, p)?;
+    let path = parse_string_bounds(f.req("path")?, Some(1), Some(1_024), &f.field_path("path"))?;
+    let language = match f.req_nullable("language")? {
+        Some(v) => Some(parse_string_bounds(
+            v,
+            Some(1),
+            Some(128),
+            &f.field_path("language"),
+        )?),
+        None => None,
+    };
+    let supported = parse_bool(f.req("supported")?, &f.field_path("supported"))?;
+    let bytes = parse_int_range(f.req("bytes")?, 0, MAX_SAFE_INTEGER, &f.field_path("bytes"))?;
+    let decision_points = match f.req_nullable("decisionPoints")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            0,
+            MAX_SAFE_INTEGER,
+            &f.field_path("decisionPoints"),
+        )?),
+        None => None,
+    };
+    let declared_exports = match f.req_nullable("declaredExports")? {
+        Some(v) => Some(parse_array(
+            v,
+            None,
+            None,
+            &f.field_path("declaredExports"),
+            |iv, ip| parse_string_bounds(iv, Some(1), Some(256), ip),
+        )?),
+        None => None,
+    };
+    let no_observed_test_reference = match f.req_nullable("noObservedTestReference")? {
+        Some(v) => Some(parse_array(
+            v,
+            None,
+            None,
+            &f.field_path("noObservedTestReference"),
+            |iv, ip| parse_string_bounds(iv, Some(1), Some(256), ip),
+        )?),
+        None => None,
+    };
+    let associated_tests = parse_array(
+        f.req("associatedTests")?,
+        None,
+        None,
+        &f.field_path("associatedTests"),
+        |iv, ip| parse_string_bounds(iv, Some(1), Some(1_024), ip),
+    )?;
+    let source_changed_after_associated_test =
+        match f.req_nullable("sourceChangedAfterAssociatedTest")? {
+            Some(v) => Some(parse_bool(
+                v,
+                &f.field_path("sourceChangedAfterAssociatedTest"),
+            )?),
+            None => None,
+        };
+    let commits_in_window = match f.req_nullable("commitsInWindow")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            0,
+            MAX_SAFE_INTEGER,
+            &f.field_path("commitsInWindow"),
+        )?),
+        None => None,
+    };
+    let fix_commits_in_window = match f.req_nullable("fixCommitsInWindow")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            0,
+            MAX_SAFE_INTEGER,
+            &f.field_path("fixCommitsInWindow"),
+        )?),
+        None => None,
+    };
+    let weak_assertions = match f.req_nullable("weakAssertions")? {
+        Some(v) => Some(parse_array(
+            v,
+            None,
+            None,
+            &f.field_path("weakAssertions"),
+            |wi, wp| {
+                let mut w = StrictObj::new(wi, wp)?;
+                let category = parse_enum_str(
+                    w.req("category")?,
+                    &[
+                        "TRUTHINESS_ONLY",
+                        "CONSTANT_BOOLEAN_EQUALITY",
+                        "DEFINEDNESS_ONLY",
+                        "NON_THROW_ONLY",
+                        "TYPE_ONLY",
+                    ],
+                    &w.field_path("category"),
+                )?;
+                let count =
+                    parse_int_range(w.req("count")?, 1, MAX_SAFE_INTEGER, &w.field_path("count"))?;
+                w.finish()?;
+                Ok(WeakAssertionCount { category, count })
+            },
+        )?),
+        None => None,
+    };
+    f.finish()?;
+    Ok(RepositoryAuditFile {
+        path,
+        language,
+        supported,
+        bytes,
+        decision_points,
+        declared_exports,
+        no_observed_test_reference,
+        associated_tests,
+        source_changed_after_associated_test,
+        commits_in_window,
+        fix_commits_in_window,
+        weak_assertions,
+    })
+}
+
+fn parse_audit_module(item: &Value, p: &str) -> Result<RepositoryAuditModule, String> {
+    let mut m = StrictObj::new(item, p)?;
+    let path_prefix = parse_string_bounds(
+        m.req("pathPrefix")?,
+        Some(1),
+        Some(1_024),
+        &m.field_path("pathPrefix"),
+    )?;
+    let rank = parse_int_range(m.req("rank")?, 1, MAX_SAFE_INTEGER, &m.field_path("rank"))?;
+    let file_cnt = parse_int_range(m.req("files")?, 1, MAX_SAFE_INTEGER, &m.field_path("files"))?;
+    let tuple_path = m.field_path("factualTuple");
+    let tuple_arr = m
+        .req("factualTuple")?
+        .as_array()
+        .ok_or_else(|| format!("{tuple_path}: expected tuple"))?;
+    let [v0, v1, v2, v3, v4, v5] = tuple_arr.as_slice() else {
+        return Err(format!("{tuple_path}: expected 6 items"));
+    };
+    let factual_tuple = [
+        parse_int_range(v0, 0, MAX_SAFE_INTEGER, &format!("{tuple_path}[0]"))?,
+        parse_int_range(v1, 0, MAX_SAFE_INTEGER, &format!("{tuple_path}[1]"))?,
+        parse_int_range(v2, 0, MAX_SAFE_INTEGER, &format!("{tuple_path}[2]"))?,
+        parse_int_range(v3, 0, MAX_SAFE_INTEGER, &format!("{tuple_path}[3]"))?,
+        parse_int_range(v4, 0, MAX_SAFE_INTEGER, &format!("{tuple_path}[4]"))?,
+        parse_int_range(v5, 0, MAX_SAFE_INTEGER, &format!("{tuple_path}[5]"))?,
+    ];
+    m.finish()?;
+    Ok(RepositoryAuditModule {
+        path_prefix,
+        rank,
+        files: file_cnt,
+        factual_tuple,
+    })
+}
+
+fn parse_audit_cost(value: &Value) -> Result<RepositoryAuditCost, String> {
+    let mut c = StrictObj::new(value, "cost")?;
+    let candidates = parse_int_range(c.req("candidates")?, 0, MAX_SAFE_INTEGER, "cost.candidates")?;
+    let worlds = parse_int_range(c.req("worlds")?, 0, MAX_SAFE_INTEGER, "cost.worlds")?;
+    let attempts = parse_int_range(c.req("attempts")?, 0, MAX_SAFE_INTEGER, "cost.attempts")?;
+    let executions = parse_ascii_digits(c.req("executions")?, "cost.executions")?;
+    let control_executions =
+        parse_ascii_digits(c.req("controlExecutions")?, "cost.controlExecutions")?;
+    let candidate_executions =
+        parse_ascii_digits(c.req("candidateExecutions")?, "cost.candidateExecutions")?;
+    let overlay_bytes = parse_ascii_digits(c.req("overlayBytes")?, "cost.overlayBytes")?;
+    let materialization_bytes =
+        parse_ascii_digits(c.req("materializationBytes")?, "cost.materializationBytes")?;
+    let timeout_limit_ms = parse_ascii_digits(c.req("timeoutLimitMs")?, "cost.timeoutLimitMs")?;
+    let captured_stream_limit_bytes = parse_ascii_digits(
+        c.req("capturedStreamLimitBytes")?,
+        "cost.capturedStreamLimitBytes",
+    )?;
+    c.finish()?;
+    Ok(RepositoryAuditCost {
+        candidates,
+        worlds,
+        attempts,
+        executions,
+        control_executions,
+        candidate_executions,
+        overlay_bytes,
+        materialization_bytes,
+        timeout_limit_ms,
+        captured_stream_limit_bytes,
+    })
+}
+
 fn parse_audit_fields(
     obj: &mut StrictObj<'_>,
     expected_version: &str,
@@ -279,234 +498,16 @@ fn parse_audit_fields(
         "reasonCodes",
         parse_reason_code,
     )?;
-    let git = {
-        let mut g = StrictObj::new(obj.req("git")?, "git")?;
-        let supported = parse_bool(g.req("supported")?, "git.supported")?;
-        let head_timestamp = match g.req_nullable("headTimestamp")? {
-            Some(v) => Some(parse_int_range(
-                v,
-                0,
-                MAX_SAFE_INTEGER,
-                "git.headTimestamp",
-            )?),
-            None => None,
-        };
-        let window_days = parse_literal_int(g.req("windowDays")?, 90, "git.windowDays")?;
-        let maximum_commits =
-            parse_literal_int(g.req("maximumCommits")?, 1_000, "git.maximumCommits")?;
-        let shallow = match g.req_nullable("shallow")? {
-            Some(v) => Some(parse_bool(v, "git.shallow")?),
-            None => None,
-        };
-        let truncated = match g.req_nullable("truncated")? {
-            Some(v) => Some(parse_bool(v, "git.truncated")?),
-            None => None,
-        };
-        g.finish()?;
-        RepositoryAuditGit {
-            supported,
-            head_timestamp,
-            window_days,
-            maximum_commits,
-            shallow,
-            truncated,
-        }
-    };
-    let files = parse_array(obj.req("files")?, None, None, "files", |item, p| {
-        let mut f = StrictObj::new(item, p)?;
-        let path =
-            parse_string_bounds(f.req("path")?, Some(1), Some(1_024), &f.field_path("path"))?;
-        let language = match f.req_nullable("language")? {
-            Some(v) => Some(parse_string_bounds(
-                v,
-                Some(1),
-                Some(128),
-                &f.field_path("language"),
-            )?),
-            None => None,
-        };
-        let supported = parse_bool(f.req("supported")?, &f.field_path("supported"))?;
-        let bytes = parse_int_range(f.req("bytes")?, 0, MAX_SAFE_INTEGER, &f.field_path("bytes"))?;
-        let decision_points = match f.req_nullable("decisionPoints")? {
-            Some(v) => Some(parse_int_range(
-                v,
-                0,
-                MAX_SAFE_INTEGER,
-                &f.field_path("decisionPoints"),
-            )?),
-            None => None,
-        };
-        let declared_exports = match f.req_nullable("declaredExports")? {
-            Some(v) => Some(parse_array(
-                v,
-                None,
-                None,
-                &f.field_path("declaredExports"),
-                |iv, ip| parse_string_bounds(iv, Some(1), Some(256), ip),
-            )?),
-            None => None,
-        };
-        let no_observed_test_reference = match f.req_nullable("noObservedTestReference")? {
-            Some(v) => Some(parse_array(
-                v,
-                None,
-                None,
-                &f.field_path("noObservedTestReference"),
-                |iv, ip| parse_string_bounds(iv, Some(1), Some(256), ip),
-            )?),
-            None => None,
-        };
-        let associated_tests = parse_array(
-            f.req("associatedTests")?,
-            None,
-            None,
-            &f.field_path("associatedTests"),
-            |iv, ip| parse_string_bounds(iv, Some(1), Some(1_024), ip),
-        )?;
-        let source_changed_after_associated_test =
-            match f.req_nullable("sourceChangedAfterAssociatedTest")? {
-                Some(v) => Some(parse_bool(
-                    v,
-                    &f.field_path("sourceChangedAfterAssociatedTest"),
-                )?),
-                None => None,
-            };
-        let commits_in_window = match f.req_nullable("commitsInWindow")? {
-            Some(v) => Some(parse_int_range(
-                v,
-                0,
-                MAX_SAFE_INTEGER,
-                &f.field_path("commitsInWindow"),
-            )?),
-            None => None,
-        };
-        let fix_commits_in_window = match f.req_nullable("fixCommitsInWindow")? {
-            Some(v) => Some(parse_int_range(
-                v,
-                0,
-                MAX_SAFE_INTEGER,
-                &f.field_path("fixCommitsInWindow"),
-            )?),
-            None => None,
-        };
-        let weak_assertions = match f.req_nullable("weakAssertions")? {
-            Some(v) => Some(parse_array(
-                v,
-                None,
-                None,
-                &f.field_path("weakAssertions"),
-                |wi, wp| {
-                    let mut w = StrictObj::new(wi, wp)?;
-                    let category = parse_enum_str(
-                        w.req("category")?,
-                        &[
-                            "TRUTHINESS_ONLY",
-                            "CONSTANT_BOOLEAN_EQUALITY",
-                            "DEFINEDNESS_ONLY",
-                            "NON_THROW_ONLY",
-                            "TYPE_ONLY",
-                        ],
-                        &w.field_path("category"),
-                    )?;
-                    let count = parse_int_range(
-                        w.req("count")?,
-                        1,
-                        MAX_SAFE_INTEGER,
-                        &w.field_path("count"),
-                    )?;
-                    w.finish()?;
-                    Ok(WeakAssertionCount { category, count })
-                },
-            )?),
-            None => None,
-        };
-        f.finish()?;
-        Ok(RepositoryAuditFile {
-            path,
-            language,
-            supported,
-            bytes,
-            decision_points,
-            declared_exports,
-            no_observed_test_reference,
-            associated_tests,
-            source_changed_after_associated_test,
-            commits_in_window,
-            fix_commits_in_window,
-            weak_assertions,
-        })
-    })?;
-    let modules = parse_array(obj.req("modules")?, None, None, "modules", |item, p| {
-        let mut m = StrictObj::new(item, p)?;
-        let path_prefix = parse_string_bounds(
-            m.req("pathPrefix")?,
-            Some(1),
-            Some(1_024),
-            &m.field_path("pathPrefix"),
-        )?;
-        let rank = parse_int_range(m.req("rank")?, 1, MAX_SAFE_INTEGER, &m.field_path("rank"))?;
-        let file_cnt =
-            parse_int_range(m.req("files")?, 1, MAX_SAFE_INTEGER, &m.field_path("files"))?;
-        let tuple_val = m.req("factualTuple")?;
-        let tuple_arr = tuple_val
-            .as_array()
-            .ok_or_else(|| format!("{}: expected tuple", m.field_path("factualTuple")))?;
-        if tuple_arr.len() != 6 {
-            return Err(format!(
-                "{}: expected 6 items",
-                m.field_path("factualTuple")
-            ));
-        }
-        let mut factual_tuple = [0i64; 6];
-        for (idx, tv) in tuple_arr.iter().enumerate() {
-            factual_tuple[idx] = parse_int_range(
-                tv,
-                0,
-                MAX_SAFE_INTEGER,
-                &format!("{}[{idx}]", m.field_path("factualTuple")),
-            )?;
-        }
-        m.finish()?;
-        Ok(RepositoryAuditModule {
-            path_prefix,
-            rank,
-            files: file_cnt,
-            factual_tuple,
-        })
-    })?;
-    let cost = {
-        let mut c = StrictObj::new(obj.req("cost")?, "cost")?;
-        let candidates =
-            parse_int_range(c.req("candidates")?, 0, MAX_SAFE_INTEGER, "cost.candidates")?;
-        let worlds = parse_int_range(c.req("worlds")?, 0, MAX_SAFE_INTEGER, "cost.worlds")?;
-        let attempts = parse_int_range(c.req("attempts")?, 0, MAX_SAFE_INTEGER, "cost.attempts")?;
-        let executions = parse_ascii_digits(c.req("executions")?, "cost.executions")?;
-        let control_executions =
-            parse_ascii_digits(c.req("controlExecutions")?, "cost.controlExecutions")?;
-        let candidate_executions =
-            parse_ascii_digits(c.req("candidateExecutions")?, "cost.candidateExecutions")?;
-        let overlay_bytes = parse_ascii_digits(c.req("overlayBytes")?, "cost.overlayBytes")?;
-        let materialization_bytes =
-            parse_ascii_digits(c.req("materializationBytes")?, "cost.materializationBytes")?;
-        let timeout_limit_ms = parse_ascii_digits(c.req("timeoutLimitMs")?, "cost.timeoutLimitMs")?;
-        let captured_stream_limit_bytes = parse_ascii_digits(
-            c.req("capturedStreamLimitBytes")?,
-            "cost.capturedStreamLimitBytes",
-        )?;
-        c.finish()?;
-        RepositoryAuditCost {
-            candidates,
-            worlds,
-            attempts,
-            executions,
-            control_executions,
-            candidate_executions,
-            overlay_bytes,
-            materialization_bytes,
-            timeout_limit_ms,
-            captured_stream_limit_bytes,
-        }
-    };
+    let git = parse_audit_git(obj.req("git")?)?;
+    let files = parse_array(obj.req("files")?, None, None, "files", parse_audit_file)?;
+    let modules = parse_array(
+        obj.req("modules")?,
+        None,
+        None,
+        "modules",
+        parse_audit_module,
+    )?;
+    let cost = parse_audit_cost(obj.req("cost")?)?;
     let verification_request = match obj.req_nullable("verificationRequest")? {
         Some(v) => Some(validate_verification_request_v1_at(
             v,
@@ -533,13 +534,10 @@ fn expected_repository_audit_modules(files: &[RepositoryAuditFile]) -> Vec<Repos
     let mut grouped: HashMap<String, Vec<&RepositoryAuditFile>> = HashMap::new();
     for file in files {
         let segs: Vec<&str> = file.path.split('/').collect();
-        let prefix = if segs.len() > 2 {
-            format!("{}/{}", segs[0], segs[1])
-        } else {
-            segs.first()
-                .copied()
-                .unwrap_or(file.path.as_str())
-                .to_string()
+        let prefix = match segs.as_slice() {
+            [first, second, _, ..] => format!("{first}/{second}"),
+            [first, ..] => (*first).to_string(),
+            [] => file.path.clone(),
         };
         grouped.entry(prefix).or_default().push(file);
     }
@@ -582,16 +580,18 @@ fn expected_repository_audit_modules(files: &[RepositoryAuditFile]) -> Vec<Repos
         })
         .collect();
     modules.sort_by(|left, right| {
-        for i in 0..6 {
-            let ord = right.factual_tuple[i].cmp(&left.factual_tuple[i]);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        compare_utf16(
-            &repository_audit_portable_key(&left.path_prefix),
-            &repository_audit_portable_key(&right.path_prefix),
-        )
+        right
+            .factual_tuple
+            .iter()
+            .zip(left.factual_tuple.iter())
+            .map(|(r, l)| r.cmp(l))
+            .find(|ord| *ord != std::cmp::Ordering::Equal)
+            .unwrap_or_else(|| {
+                compare_utf16(
+                    &repository_audit_portable_key(&left.path_prefix),
+                    &repository_audit_portable_key(&right.path_prefix),
+                )
+            })
     });
     for (idx, module) in modules.iter_mut().enumerate() {
         module.rank = (idx + 1) as i64;
@@ -642,31 +642,8 @@ fn expected_repository_audit_cost(audit: &RepositoryAudit) -> RepositoryAuditCos
     }
 }
 
-fn validate_audit_semantics(audit: &RepositoryAudit) -> Result<(), ContractError> {
-    if audit
-        .modules
-        .iter()
-        .enumerate()
-        .any(|(idx, m)| m.rank != (idx + 1) as i64)
-    {
-        return Err(ContractError::known("REPOSITORY_AUDIT_RANKS_INVALID", None));
-    }
-    let total_bytes: i64 = audit.files.iter().map(|f| f.bytes).sum();
-    if audit.file_count != audit.files.len() as i64 || audit.repository_bytes != total_bytes {
-        return Err(ContractError::known(
-            "REPOSITORY_AUDIT_INVENTORY_INCONSISTENT",
-            None,
-        ));
-    }
-    let file_keys: Vec<String> = audit
-        .files
-        .iter()
-        .map(|f| repository_audit_portable_key(&f.path))
-        .collect();
-    if !strictly_sorted_utf16(&file_keys) {
-        return Err(ContractError::known("REPOSITORY_AUDIT_FILES_INVALID", None));
-    }
-    for file in &audit.files {
+fn validate_audit_file_facts(files: &[RepositoryAuditFile]) -> Result<(), ContractError> {
+    for file in files {
         let weak_cats: Vec<String> = file
             .weak_assertions
             .as_ref()
@@ -713,6 +690,10 @@ fn validate_audit_semantics(audit: &RepositoryAudit) -> Result<(), ContractError
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_audit_git_facts(audit: &RepositoryAudit) -> Result<(), ContractError> {
     let git_codes: HashSet<&str> = audit.reason_codes.iter().map(String::as_str).collect();
     let fatal_git = [
         "GIT_DISABLED",
@@ -760,6 +741,35 @@ fn validate_audit_semantics(audit: &RepositoryAudit) -> Result<(), ContractError
             None,
         ));
     }
+    Ok(())
+}
+
+fn validate_audit_semantics(audit: &RepositoryAudit) -> Result<(), ContractError> {
+    if audit
+        .modules
+        .iter()
+        .enumerate()
+        .any(|(idx, m)| m.rank != (idx + 1) as i64)
+    {
+        return Err(ContractError::known("REPOSITORY_AUDIT_RANKS_INVALID", None));
+    }
+    let total_bytes: i64 = audit.files.iter().map(|f| f.bytes).sum();
+    if audit.file_count != audit.files.len() as i64 || audit.repository_bytes != total_bytes {
+        return Err(ContractError::known(
+            "REPOSITORY_AUDIT_INVENTORY_INCONSISTENT",
+            None,
+        ));
+    }
+    let file_keys: Vec<String> = audit
+        .files
+        .iter()
+        .map(|f| repository_audit_portable_key(&f.path))
+        .collect();
+    if !strictly_sorted_utf16(&file_keys) {
+        return Err(ContractError::known("REPOSITORY_AUDIT_FILES_INVALID", None));
+    }
+    validate_audit_file_facts(&audit.files)?;
+    validate_audit_git_facts(audit)?;
     let expected_modules = expected_repository_audit_modules(&audit.files);
     if audit.modules != expected_modules {
         return Err(ContractError::known(
@@ -1076,11 +1086,28 @@ fn assert_init_config_consistent(
     Ok(())
 }
 
-pub fn parse_repository_init_config(value: &Value) -> Result<RepositoryInitConfig, ContractError> {
-    let parse_schema = || -> Result<RepositoryInitConfig, String> {
-        let mut obj = StrictObj::new(value, "repositoryInitConfig")?;
+struct ParsedInitConfigFields<A> {
+    schema_version: String,
+    repository: RepositoryV1,
+    package_manager: String,
+    framework: String,
+    test_command: StructuredCommand,
+    adapter: A,
+    candidate_roots: Vec<String>,
+}
+
+fn parse_init_config_fields<A>(
+    value: &Value,
+    obj_name: &str,
+    expected_version: &str,
+    pm_enum: &[&str],
+    fw_enum: &[&str],
+    parse_adapter: impl FnOnce(&Value, &str) -> Result<A, String>,
+) -> Result<ParsedInitConfigFields<A>, ContractError> {
+    let parse_schema = || -> Result<ParsedInitConfigFields<A>, String> {
+        let mut obj = StrictObj::new(value, obj_name)?;
         let schema_version =
-            parse_literal_str(obj.req("schemaVersion")?, SCHEMA_VERSION, "schemaVersion")?;
+            parse_literal_str(obj.req("schemaVersion")?, expected_version, "schemaVersion")?;
         let repository = {
             let mut r = StrictObj::new(obj.req("repository")?, "repository")?;
             let root = parse_literal_str(r.req("root")?, ".", "repository.root")?;
@@ -1094,14 +1121,11 @@ pub fn parse_repository_init_config(value: &Value) -> Result<RepositoryInitConfi
             r.finish()?;
             RepositoryV1 { root, exclude }
         };
-        let package_manager = parse_enum_str(
-            obj.req("packageManager")?,
-            INIT_PACKAGE_MANAGERS,
-            "packageManager",
-        )?;
-        let framework = parse_enum_str(obj.req("framework")?, INIT_FRAMEWORKS, "framework")?;
+        let package_manager =
+            parse_enum_str(obj.req("packageManager")?, pm_enum, "packageManager")?;
+        let framework = parse_enum_str(obj.req("framework")?, fw_enum, "framework")?;
         let test_command = parse_structured_command(obj.req("testCommand")?, "testCommand")?;
-        let adapter = parse_adapter_v1(obj.req("adapter")?, "adapter")?;
+        let adapter = parse_adapter(obj.req("adapter")?, "adapter")?;
         let candidate_roots = parse_array(
             obj.req("candidateRoots")?,
             Some(1),
@@ -1110,7 +1134,7 @@ pub fn parse_repository_init_config(value: &Value) -> Result<RepositoryInitConfi
             |v, p| parse_string_bounds(v, Some(1), Some(512), p),
         )?;
         obj.finish()?;
-        Ok(RepositoryInitConfig {
+        Ok(ParsedInitConfigFields {
             schema_version,
             repository,
             package_manager,
@@ -1120,169 +1144,114 @@ pub fn parse_repository_init_config(value: &Value) -> Result<RepositoryInitConfi
             candidate_roots,
         })
     };
-    let cfg = parse_schema()
-        .map_err(|err| ContractError::known("REPOSITORY_INIT_CONFIG_INVALID", Some(err)))?;
-    let (ak, aexec, aargs, btf): (&str, &str, &[String], &[String]) = match &cfg.adapter {
-        Adapter::NodeTest(a) => ("node-test", &a.executable, &[], &a.base_test_files),
-        Adapter::StructuredCommand(a) => ("testforge-command", &a.executable, &a.arguments, &[]),
-    };
+    parse_schema().map_err(|err| ContractError::known("REPOSITORY_INIT_CONFIG_INVALID", Some(err)))
+}
+
+fn validate_parsed_init_config<A>(
+    f: &ParsedInitConfigFields<A>,
+    adapter_fields: impl FnOnce(&A) -> Result<(&str, &str, &[String], &[String]), ContractError>,
+) -> Result<(), ContractError> {
+    let (ak, aexec, aargs, btf) = adapter_fields(&f.adapter)?;
     assert_init_config_consistent(&InitConfigConsistencyInput {
-        exclude: &cfg.repository.exclude,
-        candidate_roots: &cfg.candidate_roots,
-        framework: &cfg.framework,
-        test_command: &cfg.test_command,
+        exclude: &f.repository.exclude,
+        candidate_roots: &f.candidate_roots,
+        framework: &f.framework,
+        test_command: &f.test_command,
         adapter_kind: ak,
         adapter_executable: aexec,
         adapter_args: aargs,
         base_test_files: btf,
+    })
+}
+
+pub fn parse_repository_init_config(value: &Value) -> Result<RepositoryInitConfig, ContractError> {
+    let f = parse_init_config_fields(
+        value,
+        "repositoryInitConfig",
+        SCHEMA_VERSION,
+        INIT_PACKAGE_MANAGERS,
+        INIT_FRAMEWORKS,
+        parse_adapter_v1,
+    )?;
+    validate_parsed_init_config(&f, |adapter| match adapter {
+        Adapter::NodeTest(a) => Ok(("node-test", &a.executable, &[], &a.base_test_files)),
+        Adapter::StructuredCommand(a) => {
+            Ok(("testforge-command", &a.executable, &a.arguments, &[]))
+        }
     })?;
-    Ok(cfg)
+    Ok(RepositoryInitConfig {
+        schema_version: f.schema_version,
+        repository: f.repository,
+        package_manager: f.package_manager,
+        framework: f.framework,
+        test_command: f.test_command,
+        adapter: f.adapter,
+        candidate_roots: f.candidate_roots,
+    })
 }
 
 pub fn parse_repository_init_config_v2(
     value: &Value,
 ) -> Result<RepositoryInitConfigV2, ContractError> {
-    let parse_schema = || -> Result<RepositoryInitConfigV2, String> {
-        let mut obj = StrictObj::new(value, "repositoryInitConfigV2")?;
-        let schema_version = parse_literal_str(
-            obj.req("schemaVersion")?,
-            REPOSITORY_INIT_SCHEMA_VERSION_V2,
-            "schemaVersion",
-        )?;
-        let repository = {
-            let mut r = StrictObj::new(obj.req("repository")?, "repository")?;
-            let root = parse_literal_str(r.req("root")?, ".", "repository.root")?;
-            let exclude = parse_array(
-                r.req("exclude")?,
-                None,
-                Some(1_000),
-                "repository.exclude",
-                |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-            )?;
-            r.finish()?;
-            RepositoryV1 { root, exclude }
-        };
-        let package_manager = parse_enum_str(
-            obj.req("packageManager")?,
-            INIT_PACKAGE_MANAGERS,
-            "packageManager",
-        )?;
-        let framework = parse_enum_str(obj.req("framework")?, INIT_FRAMEWORKS, "framework")?;
-        let test_command = parse_structured_command(obj.req("testCommand")?, "testCommand")?;
-        let adapter = parse_adapter_v3(obj.req("adapter")?, "adapter")?;
-        let candidate_roots = parse_array(
-            obj.req("candidateRoots")?,
-            Some(1),
-            Some(100),
-            "candidateRoots",
-            |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-        )?;
-        obj.finish()?;
-        Ok(RepositoryInitConfigV2 {
-            schema_version,
-            repository,
-            package_manager,
-            framework,
-            test_command,
-            adapter,
-            candidate_roots,
-        })
-    };
-    let cfg = parse_schema()
-        .map_err(|err| ContractError::known("REPOSITORY_INIT_CONFIG_INVALID", Some(err)))?;
-    let (ak, aexec, aargs, btf): (&str, &str, &[String], &[String]) = match &cfg.adapter {
-        AdapterV3::NodeTest(a) => ("node-test", &a.executable, &[], &a.base_test_files),
-        AdapterV3::BunTest(a) => ("bun-test", &a.executable, &[], &a.base_test_files),
-        AdapterV3::StructuredCommand(a) => ("testforge-command", &a.executable, &a.arguments, &[]),
-    };
-    assert_init_config_consistent(&InitConfigConsistencyInput {
-        exclude: &cfg.repository.exclude,
-        candidate_roots: &cfg.candidate_roots,
-        framework: &cfg.framework,
-        test_command: &cfg.test_command,
-        adapter_kind: ak,
-        adapter_executable: aexec,
-        adapter_args: aargs,
-        base_test_files: btf,
+    let f = parse_init_config_fields(
+        value,
+        "repositoryInitConfigV2",
+        REPOSITORY_INIT_SCHEMA_VERSION_V2,
+        INIT_PACKAGE_MANAGERS,
+        INIT_FRAMEWORKS,
+        parse_adapter_v3,
+    )?;
+    validate_parsed_init_config(&f, |adapter| match adapter {
+        AdapterV3::NodeTest(a) => Ok(("node-test", &a.executable, &[], &a.base_test_files)),
+        AdapterV3::BunTest(a) => Ok(("bun-test", &a.executable, &[], &a.base_test_files)),
+        AdapterV3::StructuredCommand(a) => {
+            Ok(("testforge-command", &a.executable, &a.arguments, &[]))
+        }
     })?;
-    Ok(cfg)
+    Ok(RepositoryInitConfigV2 {
+        schema_version: f.schema_version,
+        repository: f.repository,
+        package_manager: f.package_manager,
+        framework: f.framework,
+        test_command: f.test_command,
+        adapter: f.adapter,
+        candidate_roots: f.candidate_roots,
+    })
 }
 
 pub fn parse_repository_init_config_v4(
     value: &Value,
 ) -> Result<RepositoryInitConfigV4, ContractError> {
-    let parse_schema = || -> Result<RepositoryInitConfigV4, String> {
-        let mut obj = StrictObj::new(value, "repositoryInitConfigV4")?;
-        let schema_version = parse_literal_str(
-            obj.req("schemaVersion")?,
-            REPOSITORY_INIT_SCHEMA_VERSION_V4,
-            "schemaVersion",
-        )?;
-        let repository = {
-            let mut r = StrictObj::new(obj.req("repository")?, "repository")?;
-            let root = parse_literal_str(r.req("root")?, ".", "repository.root")?;
-            let exclude = parse_array(
-                r.req("exclude")?,
-                None,
-                Some(1_000),
-                "repository.exclude",
-                |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-            )?;
-            r.finish()?;
-            RepositoryV1 { root, exclude }
-        };
-        let package_manager = parse_enum_str(
-            obj.req("packageManager")?,
-            INIT_PACKAGE_MANAGERS_V4,
-            "packageManager",
-        )?;
-        let framework = parse_enum_str(obj.req("framework")?, INIT_FRAMEWORKS_V4, "framework")?;
-        let test_command = parse_structured_command(obj.req("testCommand")?, "testCommand")?;
-        let adapter = parse_adapter_v6(obj.req("adapter")?, "adapter")?;
-        let candidate_roots = parse_array(
-            obj.req("candidateRoots")?,
-            Some(1),
-            Some(100),
-            "candidateRoots",
-            |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-        )?;
-        obj.finish()?;
-        Ok(RepositoryInitConfigV4 {
-            schema_version,
-            repository,
-            package_manager,
-            framework,
-            test_command,
-            adapter,
-            candidate_roots,
-        })
-    };
-    let cfg = parse_schema()
-        .map_err(|err| ContractError::known("REPOSITORY_INIT_CONFIG_INVALID", Some(err)))?;
-    let (ak, aexec, aargs, btf): (&str, &str, &[String], &[String]) = match &cfg.adapter {
-        AdapterV6::NodeTest(a) => ("node-test", &a.executable, &[], &a.base_test_files),
-        AdapterV6::BunTest(a) => ("bun-test", &a.executable, &[], &a.base_test_files),
-        AdapterV6::CargoTest(a) => ("cargo-test", &a.executable, &[], &a.base_tests),
-        AdapterV6::Vitest(a) => ("vitest", &a.executable, &[], &a.base_test_files),
-        AdapterV6::StructuredCommand(a) => ("testforge-command", &a.executable, &a.arguments, &[]),
-        AdapterV6::BunDesignated(_) => {
-            return Err(ContractError::known(
-                "REPOSITORY_INIT_CONFIG_INVALID",
-                Some("adapter.kind: bun-test-designated is not supported in init config".into()),
-            ));
+    let f = parse_init_config_fields(
+        value,
+        "repositoryInitConfigV4",
+        REPOSITORY_INIT_SCHEMA_VERSION_V4,
+        INIT_PACKAGE_MANAGERS_V4,
+        INIT_FRAMEWORKS_V4,
+        parse_adapter_v6,
+    )?;
+    validate_parsed_init_config(&f, |adapter| match adapter {
+        AdapterV6::NodeTest(a) => Ok(("node-test", &a.executable, &[], &a.base_test_files)),
+        AdapterV6::BunTest(a) => Ok(("bun-test", &a.executable, &[], &a.base_test_files)),
+        AdapterV6::CargoTest(a) => Ok(("cargo-test", &a.executable, &[], &a.base_tests)),
+        AdapterV6::Vitest(a) => Ok(("vitest", &a.executable, &[], &a.base_test_files)),
+        AdapterV6::StructuredCommand(a) => {
+            Ok(("testforge-command", &a.executable, &a.arguments, &[]))
         }
-    };
-    assert_init_config_consistent(&InitConfigConsistencyInput {
-        exclude: &cfg.repository.exclude,
-        candidate_roots: &cfg.candidate_roots,
-        framework: &cfg.framework,
-        test_command: &cfg.test_command,
-        adapter_kind: ak,
-        adapter_executable: aexec,
-        adapter_args: aargs,
-        base_test_files: btf,
+        AdapterV6::BunDesignated(_) => Err(ContractError::known(
+            "REPOSITORY_INIT_CONFIG_INVALID",
+            Some("adapter.kind: bun-test-designated is not supported in init config".into()),
+        )),
     })?;
-    Ok(cfg)
+    Ok(RepositoryInitConfigV4 {
+        schema_version: f.schema_version,
+        repository: f.repository,
+        package_manager: f.package_manager,
+        framework: f.framework,
+        test_command: f.test_command,
+        adapter: f.adapter,
+        candidate_roots: f.candidate_roots,
+    })
 }
 
 pub fn parse_versioned_repository_init_config(
@@ -1539,12 +1508,12 @@ fn parse_init_result_fields(
     let req_ops_arr = req_ops_val
         .as_array()
         .ok_or_else(|| "requiredOperatorInputs: expected tuple".to_string())?;
-    if req_ops_arr.len() != 2 {
+    let [op0, op1] = req_ops_arr.as_slice() else {
         return Err("requiredOperatorInputs: expected 2 items".to_string());
-    }
+    };
     let required_operator_inputs = [
-        parse_literal_str(&req_ops_arr[0], "worlds", "requiredOperatorInputs[0]")?,
-        parse_literal_str(&req_ops_arr[1], "candidates", "requiredOperatorInputs[1]")?,
+        parse_literal_str(op0, "worlds", "requiredOperatorInputs[0]")?,
+        parse_literal_str(op1, "candidates", "requiredOperatorInputs[1]")?,
     ];
     let next_commands = parse_array(
         obj.req("nextCommands")?,
@@ -1563,6 +1532,77 @@ fn parse_init_result_fields(
         required_operator_inputs,
         next_commands,
     })
+}
+
+fn is_init_config_lock_inconsistent(
+    res: &RepositoryInitResult,
+    config: Option<&VersionedRepositoryInitConfig>,
+    lock: Option<&RepositoryInitLock>,
+    lock_test_evidence: &HashSet<String>,
+) -> Result<bool, ContractError> {
+    let Some(cfg) = config else {
+        return Ok(false);
+    };
+    let Some(l) = lock else {
+        return Ok(true);
+    };
+    let (cfg_ver, cfg_pm, cfg_fw, cfg_cmd, cfg_digest, base_files): (
+        &str,
+        &str,
+        &str,
+        &StructuredCommand,
+        String,
+        &[String],
+    ) = match cfg {
+        VersionedRepositoryInitConfig::V1(c) => (
+            &c.schema_version,
+            &c.package_manager,
+            &c.framework,
+            &c.test_command,
+            repository_init_config_digest(c)?,
+            match &c.adapter {
+                Adapter::NodeTest(a) => &a.base_test_files,
+                Adapter::StructuredCommand(_) => &[],
+            },
+        ),
+        VersionedRepositoryInitConfig::V2(c) => (
+            &c.schema_version,
+            &c.package_manager,
+            &c.framework,
+            &c.test_command,
+            repository_init_config_v2_digest(c)?,
+            match &c.adapter {
+                AdapterV3::NodeTest(a) => &a.base_test_files,
+                AdapterV3::BunTest(a) => &a.base_test_files,
+                AdapterV3::StructuredCommand(_) => &[],
+            },
+        ),
+        VersionedRepositoryInitConfig::V4(c) => (
+            &c.schema_version,
+            &c.package_manager,
+            &c.framework,
+            &c.test_command,
+            repository_init_config_v4_digest(c)?,
+            match &c.adapter {
+                AdapterV6::NodeTest(a) => &a.base_test_files,
+                AdapterV6::BunTest(a) => &a.base_test_files,
+                AdapterV6::Vitest(a) => &a.base_test_files,
+                AdapterV6::CargoTest(_)
+                | AdapterV6::StructuredCommand(_)
+                | AdapterV6::BunDesignated(_) => &[],
+            },
+        ),
+    };
+    Ok(l.schema_version != res.schema_version
+        || cfg_ver != res.schema_version
+        || l.config_digest != cfg_digest
+        || l.detections.package_manager.as_deref() != Some(cfg_pm)
+        || l.detections.framework.as_deref() != Some(cfg_fw)
+        || l.detections.test_command.as_ref() != Some(cfg_cmd)
+        || l.detections != res.detections
+        || base_files
+            .iter()
+            .any(|bf| !lock_test_evidence.contains(&init_portable_key(bf))))
 }
 
 fn assert_init_result_consistent(res: &RepositoryInitResult) -> Result<(), ContractError> {
@@ -1629,72 +1669,12 @@ fn assert_init_result_consistent(res: &RepositoryInitResult) -> Result<(), Contr
         format!("{c}\n") != f.content
     });
 
-    let config_lock_bad = if let Some(cfg) = &config {
-        match &lock {
-            None => true,
-            Some(l) => {
-                let (cfg_ver, cfg_pm, cfg_fw, cfg_cmd, cfg_digest, base_files): (
-                    &str,
-                    &str,
-                    &str,
-                    &StructuredCommand,
-                    String,
-                    &[String],
-                ) = match cfg {
-                    VersionedRepositoryInitConfig::V1(c) => (
-                        &c.schema_version,
-                        &c.package_manager,
-                        &c.framework,
-                        &c.test_command,
-                        repository_init_config_digest(c)?,
-                        match &c.adapter {
-                            Adapter::NodeTest(a) => &a.base_test_files,
-                            Adapter::StructuredCommand(_) => &[],
-                        },
-                    ),
-                    VersionedRepositoryInitConfig::V2(c) => (
-                        &c.schema_version,
-                        &c.package_manager,
-                        &c.framework,
-                        &c.test_command,
-                        repository_init_config_v2_digest(c)?,
-                        match &c.adapter {
-                            AdapterV3::NodeTest(a) => &a.base_test_files,
-                            AdapterV3::BunTest(a) => &a.base_test_files,
-                            AdapterV3::StructuredCommand(_) => &[],
-                        },
-                    ),
-                    VersionedRepositoryInitConfig::V4(c) => (
-                        &c.schema_version,
-                        &c.package_manager,
-                        &c.framework,
-                        &c.test_command,
-                        repository_init_config_v4_digest(c)?,
-                        match &c.adapter {
-                            AdapterV6::NodeTest(a) => &a.base_test_files,
-                            AdapterV6::BunTest(a) => &a.base_test_files,
-                            AdapterV6::Vitest(a) => &a.base_test_files,
-                            AdapterV6::CargoTest(_)
-                            | AdapterV6::StructuredCommand(_)
-                            | AdapterV6::BunDesignated(_) => &[],
-                        },
-                    ),
-                };
-                l.schema_version != res.schema_version
-                    || cfg_ver != res.schema_version
-                    || l.config_digest != cfg_digest
-                    || l.detections.package_manager.as_deref() != Some(cfg_pm)
-                    || l.detections.framework.as_deref() != Some(cfg_fw)
-                    || l.detections.test_command.as_ref() != Some(cfg_cmd)
-                    || l.detections != res.detections
-                    || base_files
-                        .iter()
-                        .any(|bf| !lock_test_evidence.contains(&init_portable_key(bf)))
-            }
-        }
-    } else {
-        false
-    };
+    let config_lock_bad =
+        is_init_config_lock_inconsistent(res, config.as_ref(), lock.as_ref(), &lock_test_evidence)?;
+    let valid_next_commands = matches!(
+        res.next_commands.as_slice(),
+        [cmd] if cmd.executable == "assertledger" && cmd.arguments == ["audit", ".", "--json"]
+    );
 
     let invalid = !strictly_sorted_utf16(&res.reason_codes)
         || !strictly_sorted_utf16(&paths)
@@ -1712,9 +1692,7 @@ fn assert_init_result_consistent(res: &RepositoryInitResult) -> Result<(), Contr
         || (matches!(res.status.as_str(), "BLOCKED" | "CONFLICT") && !res.files.is_empty())
         || (res.status == "UNCHANGED" && res.files.len() != 2)
         || config_lock_bad
-        || res.next_commands.len() != 1
-        || res.next_commands[0].executable != "assertledger"
-        || res.next_commands[0].arguments != ["audit", ".", "--json"];
+        || !valid_next_commands;
     if invalid {
         return Err(ContractError::known(
             "REPOSITORY_INIT_RESULT_INCONSISTENT",
@@ -1868,5 +1846,28 @@ pub fn parse_versioned_repository_init_result(
         _ => Ok(VersionedRepositoryInitResult::V1(
             parse_repository_init_result(value)?,
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_safety_and_test_source_matching_reject_invalid_cases() {
+        assert!(!has_unsafe_exec_char("node"));
+        assert!(has_unsafe_exec_char("node;rm"));
+        assert!(has_unsafe_exec_char("node --flag"));
+        assert!(has_unsafe_exec_char("sh|cat"));
+
+        assert!(is_test_source_path("test.js"));
+        assert!(is_test_source_path("tests/test_login.py"));
+        assert!(is_test_source_path("src/auth.test.ts"));
+        assert!(is_test_source_path("src/auth.spec.tsx"));
+        assert!(is_test_source_path("src/auth.test.cjs"));
+        assert!(!is_test_source_path("test/helper.js"));
+        assert!(!is_test_source_path("src/mytest.js"));
+        assert!(!is_test_source_path("src/auth.test.jsx"));
+        assert!(!is_test_source_path("src/auth.rs"));
     }
 }

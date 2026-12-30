@@ -131,12 +131,11 @@ pub(crate) fn parse_candidate_v4(value: &Value, path: &str) -> Result<CandidateV
     ))
 }
 
-pub(crate) fn parse_node_test_adapter(
-    value: &Value,
-    path: &str,
-) -> Result<NodeTestAdapter, String> {
-    let mut obj = StrictObj::new(value, path)?;
-    let kind = parse_literal_str(obj.req("kind")?, "node-test", &obj.field_path("kind"))?;
+fn parse_base_test_files_adapter_head(
+    obj: &mut StrictObj<'_>,
+    expected_kind: &str,
+) -> Result<(String, String, Vec<String>), String> {
+    let kind = parse_literal_str(obj.req("kind")?, expected_kind, &obj.field_path("kind"))?;
     let executable = parse_string_bounds(
         obj.req("executable")?,
         Some(1),
@@ -150,6 +149,16 @@ pub(crate) fn parse_node_test_adapter(
         &obj.field_path("baseTestFiles"),
         |v, p| parse_string_bounds(v, Some(1), None, p),
     )?;
+    Ok((kind, executable, base_test_files))
+}
+
+pub(crate) fn parse_node_test_adapter(
+    value: &Value,
+    path: &str,
+) -> Result<NodeTestAdapter, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (kind, executable, base_test_files) =
+        parse_base_test_files_adapter_head(&mut obj, "node-test")?;
     let extra_arguments = match obj.opt("extraArguments")? {
         None => None,
         Some(v) => Some(parse_array(
@@ -171,20 +180,8 @@ pub(crate) fn parse_node_test_adapter(
 
 pub(crate) fn parse_bun_test_adapter(value: &Value, path: &str) -> Result<BunTestAdapter, String> {
     let mut obj = StrictObj::new(value, path)?;
-    let kind = parse_literal_str(obj.req("kind")?, "bun-test", &obj.field_path("kind"))?;
-    let executable = parse_string_bounds(
-        obj.req("executable")?,
-        Some(1),
-        None,
-        &obj.field_path("executable"),
-    )?;
-    let base_test_files = parse_array(
-        obj.req("baseTestFiles")?,
-        Some(1),
-        Some(1_000),
-        &obj.field_path("baseTestFiles"),
-        |v, p| parse_string_bounds(v, Some(1), None, p),
-    )?;
+    let (kind, executable, base_test_files) =
+        parse_base_test_files_adapter_head(&mut obj, "bun-test")?;
     obj.finish()?;
     Ok(BunTestAdapter {
         kind,
@@ -230,11 +227,9 @@ pub(crate) fn parse_structured_command_adapter(
     })
 }
 
-pub(crate) fn parse_bun_designated_adapter(
-    value: &Value,
-    path: &str,
-) -> Result<BunDesignatedTestAdapter, String> {
-    let mut obj = StrictObj::new(value, path)?;
+fn parse_bun_designated_head(
+    obj: &mut StrictObj<'_>,
+) -> Result<(String, String, Option<i64>), String> {
     let kind = parse_literal_str(
         obj.req("kind")?,
         "bun-test-designated",
@@ -255,6 +250,15 @@ pub(crate) fn parse_bun_designated_adapter(
         )?),
         None => None,
     };
+    Ok((kind, executable, test_timeout_ms))
+}
+
+pub(crate) fn parse_bun_designated_adapter(
+    value: &Value,
+    path: &str,
+) -> Result<BunDesignatedTestAdapter, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (kind, executable, test_timeout_ms) = parse_bun_designated_head(&mut obj)?;
     obj.finish()?;
     Ok(BunDesignatedTestAdapter {
         kind,
@@ -268,26 +272,7 @@ pub(crate) fn parse_bun_designated_adapter_v5(
     path: &str,
 ) -> Result<BunDesignatedTestAdapterV5, String> {
     let mut obj = StrictObj::new(value, path)?;
-    let kind = parse_literal_str(
-        obj.req("kind")?,
-        "bun-test-designated",
-        &obj.field_path("kind"),
-    )?;
-    let executable = parse_string_bounds(
-        obj.req("executable")?,
-        Some(1),
-        None,
-        &obj.field_path("executable"),
-    )?;
-    let test_timeout_ms = match obj.req_nullable("testTimeoutMs")? {
-        Some(v) => Some(parse_int_range(
-            v,
-            1,
-            3_600_000,
-            &obj.field_path("testTimeoutMs"),
-        )?),
-        None => None,
-    };
+    let (kind, executable, test_timeout_ms) = parse_bun_designated_head(&mut obj)?;
     let working_directory = parse_enum_str(
         obj.req("workingDirectory")?,
         &["repository-root", "test-package"],
@@ -459,20 +444,8 @@ pub(crate) fn parse_cargo_test_adapter(
 
 pub(crate) fn parse_vitest_adapter(value: &Value, path: &str) -> Result<VitestAdapter, String> {
     let mut obj = StrictObj::new(value, path)?;
-    let kind = parse_literal_str(obj.req("kind")?, "vitest", &obj.field_path("kind"))?;
-    let executable = parse_string_bounds(
-        obj.req("executable")?,
-        Some(1),
-        None,
-        &obj.field_path("executable"),
-    )?;
-    let base_test_files = parse_array(
-        obj.req("baseTestFiles")?,
-        Some(1),
-        Some(1_000),
-        &obj.field_path("baseTestFiles"),
-        |v, p| parse_string_bounds(v, Some(1), None, p),
-    )?;
+    let (kind, executable, base_test_files) =
+        parse_base_test_files_adapter_head(&mut obj, "vitest")?;
     let config = match obj.opt("config")? {
         Some(v) => Some(parse_string_bounds(
             v,
@@ -768,35 +741,43 @@ pub(crate) fn parse_budgets(value: &Value, path: &str) -> Result<Budgets, String
     })
 }
 
-pub(crate) fn parse_policy(value: &Value, path: &str) -> Result<Policy, String> {
+pub(crate) fn parse_policy_with_bounds(
+    value: &Value,
+    path: &str,
+    expected_version: &str,
+    attempts_bounds: (i64, i64),
+    permille_bounds: (i64, i64),
+    max_selected_bounds: (i64, i64),
+    outcomes_bounds: (Option<usize>, Option<usize>),
+) -> Result<Policy, String> {
     let mut obj = StrictObj::new(value, path)?;
     let policy_version = parse_literal_str(
         obj.req("policyVersion")?,
-        POLICY_VERSION,
+        expected_version,
         &obj.field_path("policyVersion"),
     )?;
     let required_attempts = parse_int_range(
         obj.req("requiredAttempts")?,
-        1,
-        1_000,
+        attempts_bounds.0,
+        attempts_bounds.1,
         &obj.field_path("requiredAttempts"),
     )?;
     let minimum_target_weight_permille = parse_int_range(
         obj.req("minimumTargetWeightPermille")?,
-        1,
-        1_000,
+        permille_bounds.0,
+        permille_bounds.1,
         &obj.field_path("minimumTargetWeightPermille"),
     )?;
     let maximum_selected_candidates = parse_int_range(
         obj.req("maximumSelectedCandidates")?,
-        1,
-        1_000,
+        max_selected_bounds.0,
+        max_selected_bounds.1,
         &obj.field_path("maximumSelectedCandidates"),
     )?;
     let accepted_target_outcomes = parse_array(
         obj.req("acceptedTargetOutcomes")?,
-        Some(1),
-        Some(1),
+        outcomes_bounds.0,
+        outcomes_bounds.1,
         &obj.field_path("acceptedTargetOutcomes"),
         |v, p| parse_literal_str(v, "ASSERTION_FAILURE", p),
     )?;
@@ -808,6 +789,18 @@ pub(crate) fn parse_policy(value: &Value, path: &str) -> Result<Policy, String> 
         maximum_selected_candidates,
         accepted_target_outcomes,
     })
+}
+
+pub(crate) fn parse_policy(value: &Value, path: &str) -> Result<Policy, String> {
+    parse_policy_with_bounds(
+        value,
+        path,
+        POLICY_VERSION,
+        (1, 1_000),
+        (1, 1_000),
+        (1, 1_000),
+        (Some(1), Some(1)),
+    )
 }
 
 pub(crate) fn parse_repository_v1(value: &Value, path: &str) -> Result<RepositoryV1, String> {
@@ -824,8 +817,9 @@ pub(crate) fn parse_repository_v1(value: &Value, path: &str) -> Result<Repositor
     Ok(RepositoryV1 { root, exclude })
 }
 
-pub(crate) fn parse_repository_v4(value: &Value, path: &str) -> Result<RepositoryV4, String> {
-    let mut obj = StrictObj::new(value, path)?;
+fn parse_repository_v4_fields(
+    obj: &mut StrictObj<'_>,
+) -> Result<(String, Vec<String>, bool, String), String> {
     let root = parse_string_bounds(obj.req("root")?, Some(1), None, &obj.field_path("root"))?;
     let exclude = parse_array(
         obj.req("exclude")?,
@@ -843,6 +837,12 @@ pub(crate) fn parse_repository_v4(value: &Value, path: &str) -> Result<Repositor
         &["excluded", "synthesized"],
         &obj.field_path("git"),
     )?;
+    Ok((root, exclude, include_dependencies, git))
+}
+
+pub(crate) fn parse_repository_v4(value: &Value, path: &str) -> Result<RepositoryV4, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (root, exclude, include_dependencies, git) = parse_repository_v4_fields(&mut obj)?;
     obj.finish()?;
     Ok(RepositoryV4 {
         root,
@@ -854,23 +854,7 @@ pub(crate) fn parse_repository_v4(value: &Value, path: &str) -> Result<Repositor
 
 pub(crate) fn parse_repository_v5(value: &Value, path: &str) -> Result<RepositoryV5, String> {
     let mut obj = StrictObj::new(value, path)?;
-    let root = parse_string_bounds(obj.req("root")?, Some(1), None, &obj.field_path("root"))?;
-    let exclude = parse_array(
-        obj.req("exclude")?,
-        None,
-        Some(1_000),
-        &obj.field_path("exclude"),
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let include_dependencies = parse_bool(
-        obj.req("includeDependencies")?,
-        &obj.field_path("includeDependencies"),
-    )?;
-    let git = parse_enum_str(
-        obj.req("git")?,
-        &["excluded", "synthesized"],
-        &obj.field_path("git"),
-    )?;
+    let (root, exclude, include_dependencies, git) = parse_repository_v4_fields(&mut obj)?;
     let snapshot = parse_enum_str(
         obj.req("snapshot")?,
         &["repository", "test-closure"],
@@ -896,6 +880,85 @@ pub(crate) fn parse_repository_v5(value: &Value, path: &str) -> Result<Repositor
 
 // ---- Pure schema validators (mirroring `VerificationRequest*Schema.safeParse`) ----
 
+struct ParsedVerificationRequest<R, A, I, C> {
+    schema_version: String,
+    repository: R,
+    adapter: A,
+    isolation: I,
+    candidate_roots: Vec<String>,
+    budgets: Budgets,
+    policy: Policy,
+    worlds: Vec<World>,
+    candidates: Vec<C>,
+}
+
+struct VerificationSchemaSpec<'a> {
+    path: &'a str,
+    expected_version: &'a str,
+    nested_field_paths: bool,
+}
+
+fn parse_verification_request_fields<R, A, I, C>(
+    value: &Value,
+    spec: VerificationSchemaSpec<'_>,
+    parse_repo: impl FnOnce(&Value, &str) -> Result<R, String>,
+    parse_adapter: impl FnOnce(&Value, &str) -> Result<A, String>,
+    parse_isolation: impl FnOnce(&Value, &str) -> Result<I, String>,
+    parse_cand: impl FnMut(&Value, &str) -> Result<C, String>,
+) -> Result<ParsedVerificationRequest<R, A, I, C>, String> {
+    let mut obj = StrictObj::new(value, spec.path)?;
+    let fp = |obj: &StrictObj<'_>, key: &str| {
+        if spec.nested_field_paths {
+            obj.field_path(key)
+        } else {
+            key.to_string()
+        }
+    };
+    let schema_version = parse_literal_str(
+        obj.req("schemaVersion")?,
+        spec.expected_version,
+        &fp(&obj, "schemaVersion"),
+    )?;
+    let repository = parse_repo(obj.req("repository")?, &fp(&obj, "repository"))?;
+    let adapter = parse_adapter(obj.req("adapter")?, &fp(&obj, "adapter"))?;
+    let isolation = parse_isolation(obj.req("isolation")?, &fp(&obj, "isolation"))?;
+    let candidate_roots = parse_array(
+        obj.req("candidateRoots")?,
+        Some(1),
+        Some(100),
+        &fp(&obj, "candidateRoots"),
+        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
+    )?;
+    let budgets = parse_budgets(obj.req("budgets")?, &fp(&obj, "budgets"))?;
+    let policy = parse_policy(obj.req("policy")?, &fp(&obj, "policy"))?;
+    let worlds = parse_array(
+        obj.req("worlds")?,
+        Some(1),
+        Some(1_000),
+        &fp(&obj, "worlds"),
+        parse_world,
+    )?;
+    let candidates = parse_array(
+        obj.req("candidates")?,
+        Some(1),
+        Some(1_000),
+        &fp(&obj, "candidates"),
+        parse_cand,
+    )?;
+    obj.finish()?;
+    Ok(ParsedVerificationRequest {
+        schema_version,
+        repository,
+        adapter,
+        isolation,
+        candidate_roots,
+        budgets,
+        policy,
+        worlds,
+        candidates,
+    })
+}
+
 pub fn validate_verification_request_v1_schema(
     value: &Value,
 ) -> Result<VerificationRequest, String> {
@@ -906,295 +969,168 @@ pub(crate) fn validate_verification_request_v1_at(
     value: &Value,
     path: &str,
 ) -> Result<VerificationRequest, String> {
-    let mut obj = StrictObj::new(value, path)?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        SCHEMA_VERSION,
-        &obj.field_path("schemaVersion"),
-    )?;
-    let repository = parse_repository_v1(obj.req("repository")?, &obj.field_path("repository"))?;
-    let adapter = parse_adapter_v1(obj.req("adapter")?, &obj.field_path("adapter"))?;
-    let isolation =
-        parse_trusted_local_isolation(obj.req("isolation")?, &obj.field_path("isolation"))?;
-    let candidate_roots = parse_array(
-        obj.req("candidateRoots")?,
-        Some(1),
-        Some(100),
-        &obj.field_path("candidateRoots"),
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let budgets = parse_budgets(obj.req("budgets")?, &obj.field_path("budgets"))?;
-    let policy = parse_policy(obj.req("policy")?, &obj.field_path("policy"))?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        Some(1),
-        Some(1_000),
-        &obj.field_path("worlds"),
-        parse_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        Some(1),
-        Some(1_000),
-        &obj.field_path("candidates"),
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path,
+            expected_version: SCHEMA_VERSION,
+            nested_field_paths: true,
+        },
+        parse_repository_v1,
+        parse_adapter_v1,
+        parse_trusted_local_isolation,
         parse_candidate,
     )?;
-    obj.finish()?;
     Ok(VerificationRequest {
-        schema_version,
-        repository,
-        adapter,
-        isolation,
-        candidate_roots,
-        budgets,
-        policy,
-        worlds,
-        candidates,
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
     })
 }
 
 pub fn validate_verification_request_v2_schema(
     value: &Value,
 ) -> Result<VerificationRequestV2, String> {
-    let mut obj = StrictObj::new(value, "verificationRequestV2")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V2,
-        "schemaVersion",
-    )?;
-    let repository = parse_repository_v1(obj.req("repository")?, "repository")?;
-    let adapter = parse_adapter_v1(obj.req("adapter")?, "adapter")?;
-    let isolation = parse_isolation_v2(obj.req("isolation")?, "isolation")?;
-    let candidate_roots = parse_array(
-        obj.req("candidateRoots")?,
-        Some(1),
-        Some(100),
-        "candidateRoots",
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let budgets = parse_budgets(obj.req("budgets")?, "budgets")?;
-    let policy = parse_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        Some(1),
-        Some(1_000),
-        "worlds",
-        parse_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        Some(1),
-        Some(1_000),
-        "candidates",
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path: "verificationRequestV2",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V2,
+            nested_field_paths: false,
+        },
+        parse_repository_v1,
+        parse_adapter_v1,
+        parse_isolation_v2,
         parse_candidate,
     )?;
-    obj.finish()?;
     Ok(VerificationRequestV2 {
-        schema_version,
-        repository,
-        adapter,
-        isolation,
-        candidate_roots,
-        budgets,
-        policy,
-        worlds,
-        candidates,
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
     })
 }
 
 pub fn validate_verification_request_v3_schema(
     value: &Value,
 ) -> Result<VerificationRequestV3, String> {
-    let mut obj = StrictObj::new(value, "verificationRequestV3")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V3,
-        "schemaVersion",
-    )?;
-    let repository = parse_repository_v1(obj.req("repository")?, "repository")?;
-    let adapter = parse_adapter_v3(obj.req("adapter")?, "adapter")?;
-    let isolation = parse_isolation_v2(obj.req("isolation")?, "isolation")?;
-    let candidate_roots = parse_array(
-        obj.req("candidateRoots")?,
-        Some(1),
-        Some(100),
-        "candidateRoots",
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let budgets = parse_budgets(obj.req("budgets")?, "budgets")?;
-    let policy = parse_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        Some(1),
-        Some(1_000),
-        "worlds",
-        parse_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        Some(1),
-        Some(1_000),
-        "candidates",
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path: "verificationRequestV3",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V3,
+            nested_field_paths: false,
+        },
+        parse_repository_v1,
+        parse_adapter_v3,
+        parse_isolation_v2,
         parse_candidate,
     )?;
-    obj.finish()?;
     Ok(VerificationRequestV3 {
-        schema_version,
-        repository,
-        adapter,
-        isolation,
-        candidate_roots,
-        budgets,
-        policy,
-        worlds,
-        candidates,
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
     })
 }
 
 pub fn validate_verification_request_v4_schema(
     value: &Value,
 ) -> Result<VerificationRequestV4, String> {
-    let mut obj = StrictObj::new(value, "verificationRequestV4")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V4,
-        "schemaVersion",
-    )?;
-    let repository = parse_repository_v4(obj.req("repository")?, "repository")?;
-    let adapter = parse_adapter_v4(obj.req("adapter")?, "adapter")?;
-    let isolation = parse_isolation_v4(obj.req("isolation")?, "isolation")?;
-    let candidate_roots = parse_array(
-        obj.req("candidateRoots")?,
-        Some(1),
-        Some(100),
-        "candidateRoots",
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let budgets = parse_budgets(obj.req("budgets")?, "budgets")?;
-    let policy = parse_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        Some(1),
-        Some(1_000),
-        "worlds",
-        parse_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        Some(1),
-        Some(1_000),
-        "candidates",
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path: "verificationRequestV4",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V4,
+            nested_field_paths: false,
+        },
+        parse_repository_v4,
+        parse_adapter_v4,
+        parse_isolation_v4,
         parse_candidate_v4,
     )?;
-    obj.finish()?;
     Ok(VerificationRequestV4 {
-        schema_version,
-        repository,
-        adapter,
-        isolation,
-        candidate_roots,
-        budgets,
-        policy,
-        worlds,
-        candidates,
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
     })
 }
 
 pub fn validate_verification_request_v5_schema(
     value: &Value,
 ) -> Result<VerificationRequestV5, String> {
-    let mut obj = StrictObj::new(value, "verificationRequestV5")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V5,
-        "schemaVersion",
-    )?;
-    let repository = parse_repository_v5(obj.req("repository")?, "repository")?;
-    let adapter = parse_adapter_v5(obj.req("adapter")?, "adapter")?;
-    let isolation = parse_isolation_v4(obj.req("isolation")?, "isolation")?;
-    let candidate_roots = parse_array(
-        obj.req("candidateRoots")?,
-        Some(1),
-        Some(100),
-        "candidateRoots",
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let budgets = parse_budgets(obj.req("budgets")?, "budgets")?;
-    let policy = parse_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        Some(1),
-        Some(1_000),
-        "worlds",
-        parse_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        Some(1),
-        Some(1_000),
-        "candidates",
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path: "verificationRequestV5",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V5,
+            nested_field_paths: false,
+        },
+        parse_repository_v5,
+        parse_adapter_v5,
+        parse_isolation_v4,
         parse_candidate_v4,
     )?;
-    obj.finish()?;
     Ok(VerificationRequestV5 {
-        schema_version,
-        repository,
-        adapter,
-        isolation,
-        candidate_roots,
-        budgets,
-        policy,
-        worlds,
-        candidates,
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
     })
 }
 
 pub fn validate_verification_request_v6_schema(
     value: &Value,
 ) -> Result<VerificationRequestV6, String> {
-    let mut obj = StrictObj::new(value, "verificationRequestV6")?;
-    let schema_version = parse_literal_str(
-        obj.req("schemaVersion")?,
-        VERIFICATION_SCHEMA_VERSION_V6,
-        "schemaVersion",
-    )?;
-    let repository = parse_repository_v5(obj.req("repository")?, "repository")?;
-    let adapter = parse_adapter_v6(obj.req("adapter")?, "adapter")?;
-    let isolation = parse_isolation_v4(obj.req("isolation")?, "isolation")?;
-    let candidate_roots = parse_array(
-        obj.req("candidateRoots")?,
-        Some(1),
-        Some(100),
-        "candidateRoots",
-        |v, p| parse_string_bounds(v, Some(1), Some(512), p),
-    )?;
-    let budgets = parse_budgets(obj.req("budgets")?, "budgets")?;
-    let policy = parse_policy(obj.req("policy")?, "policy")?;
-    let worlds = parse_array(
-        obj.req("worlds")?,
-        Some(1),
-        Some(1_000),
-        "worlds",
-        parse_world,
-    )?;
-    let candidates = parse_array(
-        obj.req("candidates")?,
-        Some(1),
-        Some(1_000),
-        "candidates",
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path: "verificationRequestV6",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V6,
+            nested_field_paths: false,
+        },
+        parse_repository_v5,
+        parse_adapter_v6,
+        parse_isolation_v4,
         parse_candidate_v4,
     )?;
-    obj.finish()?;
     Ok(VerificationRequestV6 {
-        schema_version,
-        repository,
-        adapter,
-        isolation,
-        candidate_roots,
-        budgets,
-        policy,
-        worlds,
-        candidates,
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
     })
 }
 
@@ -1418,21 +1354,92 @@ fn check_schema_version(value: &Value, expected: &str) -> Result<(), ContractErr
     Ok(())
 }
 
+fn assert_common_verification_invariants<'a>(
+    worlds: &[World],
+    candidates: impl IntoIterator<Item = (&'a str, &'a [FileOverlay])> + Clone,
+    budgets: &Budgets,
+    policy: &Policy,
+) -> Result<(), ContractError> {
+    assert_unique_identifiers(worlds.iter().map(|w| w.id.as_str()), "DUPLICATE_WORLD_ID")?;
+    assert_unique_identifiers(
+        candidates.clone().into_iter().map(|(id, _)| id),
+        "DUPLICATE_CANDIDATE_ID",
+    )?;
+    assert_world_kinds(worlds)?;
+    assert_budgets_raw(worlds, candidates, budgets, policy)
+}
+
+fn assert_container_isolation(
+    container: &ContainerIsolation,
+    adapter_kind: &str,
+    forbid_bun_test: bool,
+) -> Result<(), ContractError> {
+    if forbid_bun_test && adapter_kind == "bun-test" {
+        return Err(ContractError::code_only("BUN_TEST_CONTAINER_UNSUPPORTED"));
+    }
+    let mut seen = HashSet::new();
+    if !container
+        .environment
+        .iter()
+        .all(|v| seen.insert(v.name.as_str()))
+    {
+        return Err(ContractError::code_only(
+            "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
+        ));
+    }
+    Ok(())
+}
+
+fn assert_designated_candidates(
+    designated_timeout: Option<Option<i64>>,
+    adapter_kind: &str,
+    candidates: &[CandidateV4],
+    execution_timeout_ms: i64,
+) -> Result<(), ContractError> {
+    let designated_count = candidates.iter().filter(|c| c.is_designated()).count();
+    if let Some(test_timeout_ms) = designated_timeout {
+        if designated_count != candidates.len() {
+            return Err(ContractError::code_only("DESIGNATED_CANDIDATE_REQUIRED"));
+        }
+        assert_designated_test_timeout(test_timeout_ms, execution_timeout_ms)?;
+    } else if designated_count > 0 {
+        return Err(ContractError::with_detail(
+            "DESIGNATED_CANDIDATE_ADAPTER_MISMATCH",
+            adapter_kind,
+        ));
+    }
+    Ok(())
+}
+
+fn assert_v5_repository_snapshot(
+    repository: &RepositoryV5,
+    adapter_kind: &str,
+) -> Result<(), ContractError> {
+    if repository.snapshot == "test-closure" && adapter_kind == "testforge-command" {
+        return Err(ContractError::code_only("TEST_CLOSURE_UNSUPPORTED"));
+    }
+    if !repository.include.is_empty() && repository.snapshot != "test-closure" {
+        return Err(ContractError::code_only(
+            "REPOSITORY_INCLUDE_REQUIRES_TEST_CLOSURE",
+        ));
+    }
+    let mut seen_inc = HashSet::new();
+    if !repository
+        .include
+        .iter()
+        .all(|p| seen_inc.insert(p.as_str()))
+    {
+        return Err(ContractError::code_only("DUPLICATE_REPOSITORY_INCLUDE"));
+    }
+    Ok(())
+}
+
 pub fn parse_verification_request(value: &Value) -> Result<VerificationRequest, ContractError> {
     check_schema_version(value, SCHEMA_VERSION)?;
     assert_verification_request_preconditions(value)?;
     let req = validate_verification_request_v1_schema(value)
         .map_err(|err| ContractError::known("REQUEST_SCHEMA_INVALID", Some(err)))?;
-    assert_unique_identifiers(
-        req.worlds.iter().map(|w| w.id.as_str()),
-        "DUPLICATE_WORLD_ID",
-    )?;
-    assert_unique_identifiers(
-        req.candidates.iter().map(|c| c.id.as_str()),
-        "DUPLICATE_CANDIDATE_ID",
-    )?;
-    assert_world_kinds(&req.worlds)?;
-    assert_budgets_raw(
+    assert_common_verification_invariants(
         &req.worlds,
         req.candidates
             .iter()
@@ -1450,16 +1457,7 @@ pub fn parse_verification_request_v2(
     assert_verification_request_preconditions(value)?;
     let req = validate_verification_request_v2_schema(value)
         .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
-    assert_unique_identifiers(
-        req.worlds.iter().map(|w| w.id.as_str()),
-        "DUPLICATE_WORLD_ID",
-    )?;
-    assert_unique_identifiers(
-        req.candidates.iter().map(|c| c.id.as_str()),
-        "DUPLICATE_CANDIDATE_ID",
-    )?;
-    assert_world_kinds(&req.worlds)?;
-    assert_budgets_raw(
+    assert_common_verification_invariants(
         &req.worlds,
         req.candidates
             .iter()
@@ -1468,12 +1466,7 @@ pub fn parse_verification_request_v2(
         &req.policy,
     )?;
     if let IsolationV2::Container(c) = &req.isolation {
-        let mut seen = HashSet::new();
-        if !c.environment.iter().all(|v| seen.insert(v.name.as_str())) {
-            return Err(ContractError::code_only(
-                "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
-            ));
-        }
+        assert_container_isolation(c, "", false)?;
     }
     Ok(req)
 }
@@ -1485,16 +1478,7 @@ pub fn parse_verification_request_v3(
     assert_verification_request_preconditions(value)?;
     let req = validate_verification_request_v3_schema(value)
         .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
-    assert_unique_identifiers(
-        req.worlds.iter().map(|w| w.id.as_str()),
-        "DUPLICATE_WORLD_ID",
-    )?;
-    assert_unique_identifiers(
-        req.candidates.iter().map(|c| c.id.as_str()),
-        "DUPLICATE_CANDIDATE_ID",
-    )?;
-    assert_world_kinds(&req.worlds)?;
-    assert_budgets_raw(
+    assert_common_verification_invariants(
         &req.worlds,
         req.candidates
             .iter()
@@ -1503,15 +1487,7 @@ pub fn parse_verification_request_v3(
         &req.policy,
     )?;
     if let IsolationV2::Container(c) = &req.isolation {
-        if req.adapter.kind() == "bun-test" {
-            return Err(ContractError::code_only("BUN_TEST_CONTAINER_UNSUPPORTED"));
-        }
-        let mut seen = HashSet::new();
-        if !c.environment.iter().all(|v| seen.insert(v.name.as_str())) {
-            return Err(ContractError::code_only(
-                "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
-            ));
-        }
+        assert_container_isolation(c, req.adapter.kind(), true)?;
     }
     Ok(req)
 }
@@ -1523,43 +1499,24 @@ pub fn parse_verification_request_v4(
     assert_verification_request_preconditions(value)?;
     let req = validate_verification_request_v4_schema(value)
         .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
-    assert_unique_identifiers(
-        req.worlds.iter().map(|w| w.id.as_str()),
-        "DUPLICATE_WORLD_ID",
-    )?;
-    assert_unique_identifiers(
-        req.candidates.iter().map(CandidateV4::id),
-        "DUPLICATE_CANDIDATE_ID",
-    )?;
-    assert_world_kinds(&req.worlds)?;
-    assert_budgets_raw(
+    assert_common_verification_invariants(
         &req.worlds,
         req.candidates.iter().map(|c| (c.id(), c.files())),
         &req.budgets,
         &req.policy,
     )?;
-    let designated_count = req.candidates.iter().filter(|c| c.is_designated()).count();
-    if let AdapterV4::BunDesignated(a) = &req.adapter {
-        if designated_count != req.candidates.len() {
-            return Err(ContractError::code_only("DESIGNATED_CANDIDATE_REQUIRED"));
-        }
-        assert_designated_test_timeout(a.test_timeout_ms, req.budgets.timeout_ms_per_execution)?;
-    } else if designated_count > 0 {
-        return Err(ContractError::with_detail(
-            "DESIGNATED_CANDIDATE_ADAPTER_MISMATCH",
-            req.adapter.kind(),
-        ));
-    }
+    let designated_timeout = match &req.adapter {
+        AdapterV4::BunDesignated(a) => Some(a.test_timeout_ms),
+        _ => None,
+    };
+    assert_designated_candidates(
+        designated_timeout,
+        req.adapter.kind(),
+        &req.candidates,
+        req.budgets.timeout_ms_per_execution,
+    )?;
     if let IsolationV4::Container(c) = &req.isolation {
-        if req.adapter.kind() == "bun-test" {
-            return Err(ContractError::code_only("BUN_TEST_CONTAINER_UNSUPPORTED"));
-        }
-        let mut seen = HashSet::new();
-        if !c.environment.iter().all(|v| seen.insert(v.name.as_str())) {
-            return Err(ContractError::code_only(
-                "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
-            ));
-        }
+        assert_container_isolation(c, req.adapter.kind(), true)?;
     }
     Ok(req)
 }
@@ -1571,61 +1528,26 @@ pub fn parse_verification_request_v5(
     assert_verification_request_preconditions(value)?;
     let req = validate_verification_request_v5_schema(value)
         .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
-    assert_unique_identifiers(
-        req.worlds.iter().map(|w| w.id.as_str()),
-        "DUPLICATE_WORLD_ID",
-    )?;
-    assert_unique_identifiers(
-        req.candidates.iter().map(CandidateV4::id),
-        "DUPLICATE_CANDIDATE_ID",
-    )?;
-    assert_world_kinds(&req.worlds)?;
-    assert_budgets_raw(
+    assert_common_verification_invariants(
         &req.worlds,
         req.candidates.iter().map(|c| (c.id(), c.files())),
         &req.budgets,
         &req.policy,
     )?;
-    let designated_count = req.candidates.iter().filter(|c| c.is_designated()).count();
-    if let AdapterV5::BunDesignated(a) = &req.adapter {
-        if designated_count != req.candidates.len() {
-            return Err(ContractError::code_only("DESIGNATED_CANDIDATE_REQUIRED"));
-        }
-        assert_designated_test_timeout(a.test_timeout_ms, req.budgets.timeout_ms_per_execution)?;
-    } else if designated_count > 0 {
-        return Err(ContractError::with_detail(
-            "DESIGNATED_CANDIDATE_ADAPTER_MISMATCH",
-            req.adapter.kind(),
-        ));
-    }
+    let designated_timeout = match &req.adapter {
+        AdapterV5::BunDesignated(a) => Some(a.test_timeout_ms),
+        _ => None,
+    };
+    assert_designated_candidates(
+        designated_timeout,
+        req.adapter.kind(),
+        &req.candidates,
+        req.budgets.timeout_ms_per_execution,
+    )?;
     if let IsolationV4::Container(c) = &req.isolation {
-        if req.adapter.kind() == "bun-test" {
-            return Err(ContractError::code_only("BUN_TEST_CONTAINER_UNSUPPORTED"));
-        }
-        let mut seen = HashSet::new();
-        if !c.environment.iter().all(|v| seen.insert(v.name.as_str())) {
-            return Err(ContractError::code_only(
-                "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
-            ));
-        }
+        assert_container_isolation(c, req.adapter.kind(), true)?;
     }
-    if req.repository.snapshot == "test-closure" && req.adapter.kind() == "testforge-command" {
-        return Err(ContractError::code_only("TEST_CLOSURE_UNSUPPORTED"));
-    }
-    if !req.repository.include.is_empty() && req.repository.snapshot != "test-closure" {
-        return Err(ContractError::code_only(
-            "REPOSITORY_INCLUDE_REQUIRES_TEST_CLOSURE",
-        ));
-    }
-    let mut seen_inc = HashSet::new();
-    if !req
-        .repository
-        .include
-        .iter()
-        .all(|p| seen_inc.insert(p.as_str()))
-    {
-        return Err(ContractError::code_only("DUPLICATE_REPOSITORY_INCLUDE"));
-    }
+    assert_v5_repository_snapshot(&req.repository, req.adapter.kind())?;
     Ok(req)
 }
 
@@ -1636,58 +1558,26 @@ pub fn parse_verification_request_v6(
     assert_verification_request_preconditions(value)?;
     let req = validate_verification_request_v6_schema(value)
         .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
-    assert_unique_identifiers(
-        req.worlds.iter().map(|w| w.id.as_str()),
-        "DUPLICATE_WORLD_ID",
-    )?;
-    assert_unique_identifiers(
-        req.candidates.iter().map(CandidateV4::id),
-        "DUPLICATE_CANDIDATE_ID",
-    )?;
-    assert_world_kinds(&req.worlds)?;
-    assert_budgets_raw(
+    assert_common_verification_invariants(
         &req.worlds,
         req.candidates.iter().map(|c| (c.id(), c.files())),
         &req.budgets,
         &req.policy,
     )?;
-    let designated_count = req.candidates.iter().filter(|c| c.is_designated()).count();
-    if let AdapterV6::BunDesignated(a) = &req.adapter {
-        if designated_count != req.candidates.len() {
-            return Err(ContractError::code_only("DESIGNATED_CANDIDATE_REQUIRED"));
-        }
-        assert_designated_test_timeout(a.test_timeout_ms, req.budgets.timeout_ms_per_execution)?;
-    } else if designated_count > 0 {
-        return Err(ContractError::with_detail(
-            "DESIGNATED_CANDIDATE_ADAPTER_MISMATCH",
-            req.adapter.kind(),
-        ));
-    }
+    let designated_timeout = match &req.adapter {
+        AdapterV6::BunDesignated(a) => Some(a.test_timeout_ms),
+        _ => None,
+    };
+    assert_designated_candidates(
+        designated_timeout,
+        req.adapter.kind(),
+        &req.candidates,
+        req.budgets.timeout_ms_per_execution,
+    )?;
     if let IsolationV4::Container(c) = &req.isolation {
-        let mut seen = HashSet::new();
-        if !c.environment.iter().all(|v| seen.insert(v.name.as_str())) {
-            return Err(ContractError::code_only(
-                "DUPLICATE_CONTAINER_ENVIRONMENT_VARIABLE",
-            ));
-        }
+        assert_container_isolation(c, req.adapter.kind(), false)?;
     }
-    if req.repository.snapshot == "test-closure" && req.adapter.kind() == "testforge-command" {
-        return Err(ContractError::code_only("TEST_CLOSURE_UNSUPPORTED"));
-    }
-    if !req.repository.include.is_empty() && req.repository.snapshot != "test-closure" {
-        return Err(ContractError::code_only(
-            "REPOSITORY_INCLUDE_REQUIRES_TEST_CLOSURE",
-        ));
-    }
-    let mut seen_inc = HashSet::new();
-    if !req
-        .repository
-        .include
-        .iter()
-        .all(|p| seen_inc.insert(p.as_str()))
-    {
-        return Err(ContractError::code_only("DUPLICATE_REPOSITORY_INCLUDE"));
-    }
+    assert_v5_repository_snapshot(&req.repository, req.adapter.kind())?;
     Ok(req)
 }
 
@@ -1765,14 +1655,32 @@ fn parse_witness_neutral(value: &Value, path: &str) -> Result<WitnessNeutral, St
     Ok(WitnessNeutral { reason, files })
 }
 
-pub fn validate_witness_import_request_v1_schema(
+struct ParsedWitnessImportRequest<R, A> {
+    schema_version: String,
+    provenance: String,
+    repository: R,
+    adapter: A,
+    test: DesignatedTest,
+    expected_failure: String,
+    targets: Vec<WitnessTarget>,
+    neutral: Option<WitnessNeutral>,
+    required_attempts: i64,
+    timeout_ms_per_execution: i64,
+}
+
+fn parse_witness_import_fields<R, A>(
     value: &Value,
-) -> Result<WitnessImportRequest, String> {
-    let mut obj = StrictObj::new(value, "witnessImportRequest")?;
-    let schema_version = parse_literal_str(obj.req("schemaVersion")?, "1.0.0", "schemaVersion")?;
+    obj_name: &str,
+    expected_version: &str,
+    parse_repo: impl FnOnce(&Value, &str) -> Result<R, String>,
+    parse_adapter: impl FnOnce(&Value, &str) -> Result<A, String>,
+) -> Result<ParsedWitnessImportRequest<R, A>, String> {
+    let mut obj = StrictObj::new(value, obj_name)?;
+    let schema_version =
+        parse_literal_str(obj.req("schemaVersion")?, expected_version, "schemaVersion")?;
     let provenance = parse_string_bounds(obj.req("provenance")?, Some(1), Some(512), "provenance")?;
-    let repository = parse_repository_v4(obj.req("repository")?, "repository")?;
-    let adapter = parse_bun_designated_adapter(obj.req("adapter")?, "adapter")?;
+    let repository = parse_repo(obj.req("repository")?, "repository")?;
+    let adapter = parse_adapter(obj.req("adapter")?, "adapter")?;
     let test = parse_designated_test(obj.req("test")?, "test")?;
     let expected_failure = parse_string_bounds(
         obj.req("expectedFailure")?,
@@ -1800,7 +1708,7 @@ pub fn validate_witness_import_request_v1_schema(
         "timeoutMsPerExecution",
     )?;
     obj.finish()?;
-    Ok(WitnessImportRequest {
+    Ok(ParsedWitnessImportRequest {
         schema_version,
         provenance,
         repository,
@@ -1814,53 +1722,47 @@ pub fn validate_witness_import_request_v1_schema(
     })
 }
 
+macro_rules! from_parsed_witness {
+    ($target:ident, $f:ident) => {
+        $target {
+            schema_version: $f.schema_version,
+            provenance: $f.provenance,
+            repository: $f.repository,
+            adapter: $f.adapter,
+            test: $f.test,
+            expected_failure: $f.expected_failure,
+            targets: $f.targets,
+            neutral: $f.neutral,
+            required_attempts: $f.required_attempts,
+            timeout_ms_per_execution: $f.timeout_ms_per_execution,
+        }
+    };
+}
+
+pub fn validate_witness_import_request_v1_schema(
+    value: &Value,
+) -> Result<WitnessImportRequest, String> {
+    let f = parse_witness_import_fields(
+        value,
+        "witnessImportRequest",
+        "1.0.0",
+        parse_repository_v4,
+        parse_bun_designated_adapter,
+    )?;
+    Ok(from_parsed_witness!(WitnessImportRequest, f))
+}
+
 pub fn validate_witness_import_request_v2_schema(
     value: &Value,
 ) -> Result<WitnessImportRequestV2, String> {
-    let mut obj = StrictObj::new(value, "witnessImportRequestV2")?;
-    let schema_version = parse_literal_str(obj.req("schemaVersion")?, "2.0.0", "schemaVersion")?;
-    let provenance = parse_string_bounds(obj.req("provenance")?, Some(1), Some(512), "provenance")?;
-    let repository = parse_repository_v5(obj.req("repository")?, "repository")?;
-    let adapter = parse_bun_designated_adapter_v5(obj.req("adapter")?, "adapter")?;
-    let test = parse_designated_test(obj.req("test")?, "test")?;
-    let expected_failure = parse_string_bounds(
-        obj.req("expectedFailure")?,
-        Some(1),
-        Some(1_024),
-        "expectedFailure",
+    let f = parse_witness_import_fields(
+        value,
+        "witnessImportRequestV2",
+        "2.0.0",
+        parse_repository_v5,
+        parse_bun_designated_adapter_v5,
     )?;
-    let targets = parse_array(
-        obj.req("targets")?,
-        Some(1),
-        Some(100),
-        "targets",
-        parse_witness_target,
-    )?;
-    let neutral = match obj.req_nullable("neutral")? {
-        Some(v) => Some(parse_witness_neutral(v, "neutral")?),
-        None => None,
-    };
-    let required_attempts =
-        parse_int_range(obj.req("requiredAttempts")?, 2, 10, "requiredAttempts")?;
-    let timeout_ms_per_execution = parse_int_range(
-        obj.req("timeoutMsPerExecution")?,
-        1_000,
-        3_600_000,
-        "timeoutMsPerExecution",
-    )?;
-    obj.finish()?;
-    Ok(WitnessImportRequestV2 {
-        schema_version,
-        provenance,
-        repository,
-        adapter,
-        test,
-        expected_failure,
-        targets,
-        neutral,
-        required_attempts,
-        timeout_ms_per_execution,
-    })
+    Ok(from_parsed_witness!(WitnessImportRequestV2, f))
 }
 
 pub fn parse_witness_import_request(value: &Value) -> Result<WitnessImportRequest, ContractError> {

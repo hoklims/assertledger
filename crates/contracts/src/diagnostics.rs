@@ -3,7 +3,7 @@
 use crate::diagnostic_catalogue::DiagnosticSeverity;
 use crate::types::ObservationOutcome;
 use crate::validate::{
-    MAX_SAFE_INTEGER, StrictObj, is_valid_diagnostic_code, parse_array, parse_bool, parse_enum_str,
+    MAX_SAFE_INTEGER, StrictObj, is_valid_diagnostic_code, parse_array, parse_bool,
     parse_int_range, parse_literal_str, parse_string_bounds,
 };
 use serde::{Deserialize, Serialize};
@@ -129,17 +129,8 @@ pub fn parse_diagnostic_report(value: &Value) -> Result<DiagnosticReport, String
             let code =
                 parse_string_bounds(entry.req("code")?, None, None, &entry.field_path("code"))?;
             let known = parse_bool(entry.req("known")?, &entry.field_path("known"))?;
-            let sev_str = parse_enum_str(
-                entry.req("severity")?,
-                &["info", "blocking", "limitation"],
-                &entry.field_path("severity"),
-            )?;
-            let severity = match sev_str.as_str() {
-                "info" => DiagnosticSeverity::Info,
-                "blocking" => DiagnosticSeverity::Blocking,
-                "limitation" => DiagnosticSeverity::Limitation,
-                _ => unreachable!(),
-            };
+            let severity =
+                parse_diagnostic_severity(entry.req("severity")?, &entry.field_path("severity"))?;
             let explanation = parse_string_bounds(
                 entry.req("explanation")?,
                 None,
@@ -169,6 +160,160 @@ pub fn parse_diagnostic_report(value: &Value) -> Result<DiagnosticReport, String
     })
 }
 
+fn parse_diagnostic_severity(value: &Value, path: &str) -> Result<DiagnosticSeverity, String> {
+    let s = value
+        .as_str()
+        .ok_or_else(|| format!("{path}: Invalid input: expected string"))?;
+    match s {
+        "info" => Ok(DiagnosticSeverity::Info),
+        "blocking" => Ok(DiagnosticSeverity::Blocking),
+        "limitation" => Ok(DiagnosticSeverity::Limitation),
+        _ => Err(format!(
+            "{path}: Invalid option: expected one of info|blocking|limitation"
+        )),
+    }
+}
+
+fn parse_bun_preflight_profile(value: &Value, path: &str) -> Result<BunPreflightProfile, String> {
+    let s = value
+        .as_str()
+        .ok_or_else(|| format!("{path}: Invalid input: expected string"))?;
+    match s {
+        "bun-test" => Ok(BunPreflightProfile::BunTest),
+        "bun-test-designated" => Ok(BunPreflightProfile::BunTestDesignated),
+        _ => Err(format!(
+            "{path}: Invalid option: expected one of bun-test|bun-test-designated"
+        )),
+    }
+}
+
+fn parse_bun_preflight_failure(value: &Value, path: &str) -> Result<BunPreflightFailure, String> {
+    let s = value
+        .as_str()
+        .ok_or_else(|| format!("{path}: Invalid input: expected string"))?;
+    match s {
+        "REPORT_MISMATCH" => Ok(BunPreflightFailure::ReportMismatch),
+        "REPORT_UNAVAILABLE" => Ok(BunPreflightFailure::ReportUnavailable),
+        "EXECUTION_ERROR" => Ok(BunPreflightFailure::ExecutionError),
+        _ => Err(format!(
+            "{path}: Invalid option: expected one of REPORT_MISMATCH|REPORT_UNAVAILABLE|EXECUTION_ERROR"
+        )),
+    }
+}
+
+fn parse_bun_preflight_process_outcome(
+    value: &Value,
+    path: &str,
+) -> Result<BunPreflightProcessOutcome, String> {
+    let s = value
+        .as_str()
+        .ok_or_else(|| format!("{path}: Invalid input: expected string"))?;
+    match s {
+        "PASS" => Ok(BunPreflightProcessOutcome::Pass),
+        "PROCESS_CRASH" => Ok(BunPreflightProcessOutcome::ProcessCrash),
+        "TIMEOUT" => Ok(BunPreflightProcessOutcome::Timeout),
+        "INFRA_ERROR" => Ok(BunPreflightProcessOutcome::InfraError),
+        _ => Err(format!(
+            "{path}: Invalid option: expected one of PASS|PROCESS_CRASH|TIMEOUT|INFRA_ERROR"
+        )),
+    }
+}
+
+fn parse_bun_probe_result(value: &Value) -> Result<BunProbeResult, String> {
+    let mut exp = StrictObj::new(value, "expected")?;
+    let outcome = ObservationOutcome::parse_value(exp.req("outcome")?, "expected.outcome")?;
+    let attributed = parse_bool(exp.req("attributed")?, "expected.attributed")?;
+    let tests_discovered = parse_int_range(
+        exp.req("testsDiscovered")?,
+        0,
+        MAX_SAFE_INTEGER,
+        "expected.testsDiscovered",
+    )?;
+    let candidate_tests_discovered = parse_int_range(
+        exp.req("candidateTestsDiscovered")?,
+        0,
+        MAX_SAFE_INTEGER,
+        "expected.candidateTestsDiscovered",
+    )?;
+    exp.finish()?;
+    Ok(BunProbeResult {
+        outcome,
+        attributed,
+        tests_discovered,
+        candidate_tests_discovered,
+    })
+}
+
+fn parse_bun_probe_observed(value: &Value) -> Result<BunProbeObserved, String> {
+    let mut obs = StrictObj::new(value, "observed")?;
+    let outcome = match obs.req_nullable("outcome")? {
+        Some(v) => Some(ObservationOutcome::parse_value(v, "observed.outcome")?),
+        None => None,
+    };
+    let attributed = match obs.req_nullable("attributed")? {
+        Some(v) => Some(parse_bool(v, "observed.attributed")?),
+        None => None,
+    };
+    let tests_discovered = match obs.req_nullable("testsDiscovered")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            0,
+            MAX_SAFE_INTEGER,
+            "observed.testsDiscovered",
+        )?),
+        None => None,
+    };
+    let candidate_tests_discovered = match obs.req_nullable("candidateTestsDiscovered")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            0,
+            MAX_SAFE_INTEGER,
+            "observed.candidateTestsDiscovered",
+        )?),
+        None => None,
+    };
+    obs.finish()?;
+    Ok(BunProbeObserved {
+        outcome,
+        attributed,
+        tests_discovered,
+        candidate_tests_discovered,
+    })
+}
+
+fn parse_bun_preflight_process(value: &Value) -> Result<BunPreflightProcess, String> {
+    let mut proc_obj = StrictObj::new(value, "process")?;
+    let outcome = parse_bun_preflight_process_outcome(proc_obj.req("outcome")?, "process.outcome")?;
+    let exit_code = match proc_obj.req_nullable("exitCode")? {
+        Some(v) => Some(parse_int_range(
+            v,
+            crate::validate::MIN_SAFE_INTEGER,
+            MAX_SAFE_INTEGER,
+            "process.exitCode",
+        )?),
+        None => None,
+    };
+    let signal = match proc_obj.req_nullable("signal")? {
+        Some(v) => Some(parse_string_bounds(v, None, None, "process.signal")?),
+        None => None,
+    };
+    let timed_out = parse_bool(proc_obj.req("timedOut")?, "process.timedOut")?;
+    let duration_ms = parse_int_range(
+        proc_obj.req("durationMs")?,
+        0,
+        MAX_SAFE_INTEGER,
+        "process.durationMs",
+    )?;
+    proc_obj.finish()?;
+    Ok(BunPreflightProcess {
+        outcome,
+        exit_code,
+        signal,
+        timed_out,
+        duration_ms,
+    })
+}
+
 /// Validate `BunPreflightRefusalSchema` (`src/contracts/diagnostics.ts:12`).
 pub fn parse_bun_preflight_refusal(value: &Value) -> Result<BunPreflightRefusal, String> {
     let mut obj = StrictObj::new(value, "bunPreflightRefusal")?;
@@ -179,141 +324,15 @@ pub fn parse_bun_preflight_refusal(value: &Value) -> Result<BunPreflightRefusal,
         "BUN_TEST_PROFILE_PREFLIGHT_FAILED",
         "code",
     )?;
-    let profile = match parse_enum_str(
-        obj.req("profile")?,
-        &["bun-test", "bun-test-designated"],
-        "profile",
-    )?
-    .as_str()
-    {
-        "bun-test" => BunPreflightProfile::BunTest,
-        "bun-test-designated" => BunPreflightProfile::BunTestDesignated,
-        _ => unreachable!(),
-    };
+    let profile = parse_bun_preflight_profile(obj.req("profile")?, "profile")?;
     let probe = parse_string_bounds(obj.req("probe")?, Some(1), None, "probe")?;
-    let failure = match parse_enum_str(
-        obj.req("failure")?,
-        &["REPORT_MISMATCH", "REPORT_UNAVAILABLE", "EXECUTION_ERROR"],
-        "failure",
-    )?
-    .as_str()
-    {
-        "REPORT_MISMATCH" => BunPreflightFailure::ReportMismatch,
-        "REPORT_UNAVAILABLE" => BunPreflightFailure::ReportUnavailable,
-        "EXECUTION_ERROR" => BunPreflightFailure::ExecutionError,
-        _ => unreachable!(),
-    };
-
-    let expected = {
-        let mut exp = StrictObj::new(obj.req("expected")?, "expected")?;
-        let outcome = ObservationOutcome::parse_value(exp.req("outcome")?, "expected.outcome")?;
-        let attributed = parse_bool(exp.req("attributed")?, "expected.attributed")?;
-        let tests_discovered = parse_int_range(
-            exp.req("testsDiscovered")?,
-            0,
-            MAX_SAFE_INTEGER,
-            "expected.testsDiscovered",
-        )?;
-        let candidate_tests_discovered = parse_int_range(
-            exp.req("candidateTestsDiscovered")?,
-            0,
-            MAX_SAFE_INTEGER,
-            "expected.candidateTestsDiscovered",
-        )?;
-        exp.finish()?;
-        BunProbeResult {
-            outcome,
-            attributed,
-            tests_discovered,
-            candidate_tests_discovered,
-        }
-    };
-
-    let observed = {
-        let mut obs = StrictObj::new(obj.req("observed")?, "observed")?;
-        let outcome = match obs.req_nullable("outcome")? {
-            Some(v) => Some(ObservationOutcome::parse_value(v, "observed.outcome")?),
-            None => None,
-        };
-        let attributed = match obs.req_nullable("attributed")? {
-            Some(v) => Some(parse_bool(v, "observed.attributed")?),
-            None => None,
-        };
-        let tests_discovered = match obs.req_nullable("testsDiscovered")? {
-            Some(v) => Some(parse_int_range(
-                v,
-                0,
-                MAX_SAFE_INTEGER,
-                "observed.testsDiscovered",
-            )?),
-            None => None,
-        };
-        let candidate_tests_discovered = match obs.req_nullable("candidateTestsDiscovered")? {
-            Some(v) => Some(parse_int_range(
-                v,
-                0,
-                MAX_SAFE_INTEGER,
-                "observed.candidateTestsDiscovered",
-            )?),
-            None => None,
-        };
-        obs.finish()?;
-        BunProbeObserved {
-            outcome,
-            attributed,
-            tests_discovered,
-            candidate_tests_discovered,
-        }
-    };
-
+    let failure = parse_bun_preflight_failure(obj.req("failure")?, "failure")?;
+    let expected = parse_bun_probe_result(obj.req("expected")?)?;
+    let observed = parse_bun_probe_observed(obj.req("observed")?)?;
     let process = match obj.req_nullable("process")? {
         None => None,
-        Some(v) => {
-            let mut proc_obj = StrictObj::new(v, "process")?;
-            let outcome = match parse_enum_str(
-                proc_obj.req("outcome")?,
-                &["PASS", "PROCESS_CRASH", "TIMEOUT", "INFRA_ERROR"],
-                "process.outcome",
-            )?
-            .as_str()
-            {
-                "PASS" => BunPreflightProcessOutcome::Pass,
-                "PROCESS_CRASH" => BunPreflightProcessOutcome::ProcessCrash,
-                "TIMEOUT" => BunPreflightProcessOutcome::Timeout,
-                "INFRA_ERROR" => BunPreflightProcessOutcome::InfraError,
-                _ => unreachable!(),
-            };
-            let exit_code = match proc_obj.req_nullable("exitCode")? {
-                Some(v) => Some(parse_int_range(
-                    v,
-                    crate::validate::MIN_SAFE_INTEGER,
-                    MAX_SAFE_INTEGER,
-                    "process.exitCode",
-                )?),
-                None => None,
-            };
-            let signal = match proc_obj.req_nullable("signal")? {
-                Some(v) => Some(parse_string_bounds(v, None, None, "process.signal")?),
-                None => None,
-            };
-            let timed_out = parse_bool(proc_obj.req("timedOut")?, "process.timedOut")?;
-            let duration_ms = parse_int_range(
-                proc_obj.req("durationMs")?,
-                0,
-                MAX_SAFE_INTEGER,
-                "process.durationMs",
-            )?;
-            proc_obj.finish()?;
-            Some(BunPreflightProcess {
-                outcome,
-                exit_code,
-                signal,
-                timed_out,
-                duration_ms,
-            })
-        }
+        Some(v) => Some(parse_bun_preflight_process(v)?),
     };
-
     let detail = match obj.req_nullable("detail")? {
         Some(v) => Some(parse_string_bounds(v, None, None, "detail")?),
         None => None,

@@ -63,13 +63,16 @@ fn normalize_ryu_to_ecma(ryu: &str, n: f64) -> String {
     let (int_part, frac_part) = s.split_once('.').unwrap_or((s, ""));
     let digits: String = format!("{int_part}{frac_part}");
     let first_nonzero = digits.find(|c| c != '0').unwrap_or(0);
-    let trimmed = digits[first_nonzero..].trim_end_matches('0');
+    let trimmed = digits
+        .get(first_nonzero..)
+        .unwrap_or("")
+        .trim_end_matches('0');
     let exp: isize = (int_part.len() as isize) - (first_nonzero as isize) - 1;
     let sign = if neg { "-" } else { "" };
-    let mantissa = if trimmed.len() <= 1 {
-        trimmed.to_string()
-    } else {
-        format!("{}.{}", &trimmed[..1], &trimmed[1..])
+    let mut chars = trimmed.chars();
+    let mantissa = match chars.next() {
+        Some(first) if !chars.as_str().is_empty() => format!("{first}.{}", chars.as_str()),
+        _ => trimmed.to_string(),
     };
     if exp >= 0 {
         format!("{sign}{mantissa}e+{exp}")
@@ -105,7 +108,8 @@ fn expand_if_exponential(s: &str) -> Option<String> {
         Some(format!("{sign}{digits}{zeros}"))
     } else {
         let split = decimal_pos as usize;
-        Some(format!("{sign}{}.{}", &digits[..split], &digits[split..]))
+        let (head, tail) = digits.split_at_checked(split)?;
+        Some(format!("{sign}{head}.{tail}"))
     }
 }
 
