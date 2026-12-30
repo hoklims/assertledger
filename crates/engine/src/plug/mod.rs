@@ -498,10 +498,14 @@ enum ParentCheck {
 fn inspect_parent_components(root: &Path, rel_path: &str) -> Result<ParentCheck, String> {
     let segments = validate_safe_rel_path(rel_path)?;
     let mut cur = root.to_path_buf();
+    let mut cur_rel = String::new();
     let parent_count = segments.len().saturating_sub(1);
-    for idx in 0..parent_count {
-        cur.push(&segments[idx]);
-        let cur_rel = segments[..=idx].join("/");
+    for segment in segments.iter().take(parent_count) {
+        cur.push(segment);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(segment);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if crate::scan::is_symlink_or_reparse_dir(&meta) {
@@ -535,18 +539,22 @@ fn inspect_parent_components(root: &Path, rel_path: &str) -> Result<ParentCheck,
 fn check_no_symlink_components(root: &Path, rel_path: &str) -> Result<(), String> {
     let segments = validate_safe_rel_path(rel_path)?;
     let mut cur = root.to_path_buf();
-    let last_idx = segments.len() - 1;
+    let mut cur_rel = String::new();
+    let last_idx = segments.len().saturating_sub(1);
     for (idx, segment) in segments.iter().enumerate() {
         cur.push(segment);
+        if !cur_rel.is_empty() {
+            cur_rel.push('/');
+        }
+        cur_rel.push_str(segment);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if crate::scan::is_symlink_or_reparse_dir(&meta) {
                     return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
                 }
                 if idx < last_idx && !meta.file_type().is_dir() {
-                    let ancestor_rel = segments[..=idx].join("/");
                     return Err(format!(
-                        "PLUG_PARENT_NOT_DIRECTORY: {ancestor_rel} blocks {rel_path}"
+                        "PLUG_PARENT_NOT_DIRECTORY: {cur_rel} blocks {rel_path}"
                     ));
                 }
             }
@@ -622,17 +630,129 @@ fn normalize_crlf_to_lf(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         return std::borrow::Cow::Borrowed(bytes);
     }
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+    let mut iter = bytes.iter().copied().peekable();
+    while let Some(b) = iter.next() {
+        if b == b'\r' && iter.peek() == Some(&b'\n') {
+            iter.next();
             out.push(b'\n');
-            i += 2;
         } else {
-            out.push(bytes[i]);
-            i += 1;
+            out.push(b);
         }
     }
     std::borrow::Cow::Owned(out)
+}
+
+fn preflight_managed_path(
+    root: &Path,
+    rel_path: &str,
+    kind: &str,
+) -> Result<Option<PlannedWrite>, String> {
+    match inspect_parent_components(root, rel_path)? {
+        ParentCheck::Ok => {}
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            return Ok(Some(PlannedWrite::Conflict {
+                rel_path: rel_path.to_string(),
+                kind: kind.to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            }));
+        }
+    }
+    check_no_symlink_components(root, rel_path)?;
+    Ok(None)
+}
+
+enum ExistingJsonState {
+    Missing,
+    Conflict(PlannedWrite),
+    Loaded {
+        existing_bytes: Vec<u8>,
+        parsed: Value,
+    },
+}
+
+fn load_existing_json_file(
+    root: &Path,
+    rel_path: &str,
+    kind: &str,
+    invalid_json_detail: &str,
+    non_object_detail: &str,
+) -> Result<ExistingJsonState, String> {
+    if let Some(conflict) = preflight_managed_path(root, rel_path, kind)? {
+        return Ok(ExistingJsonState::Conflict(conflict));
+    }
+    let full = root.join(rel_path);
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ExistingJsonState::Missing),
+        Err(err) => Err(err.to_string()),
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Ok(ExistingJsonState::Conflict(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: "target exists and is not a regular file".to_string(),
+                }));
+            }
+            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+            let Ok(parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
+                return Ok(ExistingJsonState::Conflict(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: invalid_json_detail.to_string(),
+                }));
+            };
+            if !parsed.is_object() {
+                return Ok(ExistingJsonState::Conflict(PlannedWrite::Conflict {
+                    rel_path: rel_path.to_string(),
+                    kind: kind.to_string(),
+                    detail: non_object_detail.to_string(),
+                }));
+            }
+            Ok(ExistingJsonState::Loaded {
+                existing_bytes,
+                parsed,
+            })
+        }
+    }
+}
+
+fn ensure_hooks_stop_array<'a>(
+    parsed: &'a mut Value,
+    rel_path: &str,
+    kind: &str,
+    stop_key: &str,
+) -> Result<&'a mut Vec<Value>, PlannedWrite> {
+    let Some(root_obj) = parsed.as_object_mut() else {
+        return Err(PlannedWrite::Conflict {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: format!("{rel_path} root is not a JSON object"),
+        });
+    };
+    if !root_obj.contains_key("hooks") {
+        root_obj.insert("hooks".to_string(), Value::Object(Map::new()));
+    }
+    let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Err(PlannedWrite::Conflict {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: format!("'hooks' in {rel_path} is not an object"),
+        });
+    };
+    if !hooks_obj.contains_key(stop_key) {
+        hooks_obj.insert(stop_key.to_string(), Value::Array(Vec::new()));
+    }
+    hooks_obj
+        .get_mut(stop_key)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| PlannedWrite::Conflict {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: format!("'hooks.{stop_key}' in {rel_path} is not an array"),
+        })
 }
 
 fn plan_managed_text_file(
@@ -644,21 +764,9 @@ fn plan_managed_text_file(
     executable: bool,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
-    match inspect_parent_components(root, rel_path)? {
-        ParentCheck::Ok => {}
-        ParentCheck::SymlinkOrJunction { .. } => {
-            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
-        }
-        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
-        | ParentCheck::NonDirectory { ancestor_rel } => {
-            return Ok(PlannedWrite::Conflict {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
-            });
-        }
+    if let Some(conflict) = preflight_managed_path(root, rel_path, kind)? {
+        return Ok(conflict);
     }
-    check_no_symlink_components(root, rel_path)?;
     let full = root.join(rel_path);
     match fs::symlink_metadata(&full) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PlannedWrite::Write {
@@ -837,112 +945,85 @@ fn plan_mcp_json_merge(
     desired_entry: Value,
     prev_lock: &BTreeMap<String, PlugLockEntry>,
 ) -> Result<PlannedWrite, String> {
-    match inspect_parent_components(root, rel_path)? {
-        ParentCheck::Ok => {}
-        ParentCheck::SymlinkOrJunction { .. } => {
-            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
-        }
-        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
-        | ParentCheck::NonDirectory { ancestor_rel } => {
-            return Ok(PlannedWrite::Conflict {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
-            });
-        }
-    }
-    check_no_symlink_components(root, rel_path)?;
-    let full = root.join(rel_path);
-    match fs::symlink_metadata(&full) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let (existing_bytes, mut parsed) = match load_existing_json_file(
+        root,
+        rel_path,
+        kind,
+        "existing file contains invalid JSON",
+        "existing JSON root is not an object",
+    )? {
+        ExistingJsonState::Conflict(conflict) => return Ok(conflict),
+        ExistingJsonState::Missing => {
             let mut servers = Map::new();
             servers.insert("assertledger".to_string(), desired_entry);
             let mut doc = Map::new();
             doc.insert(container_key.to_string(), Value::Object(servers));
             let formatted = format_pretty_json(&Value::Object(doc))?;
-            Ok(PlannedWrite::Write {
+            return Ok(PlannedWrite::Write {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
                 action: "CREATE".to_string(),
                 content: formatted.into_bytes(),
                 executable: false,
                 created_by_assertledger: true,
-            })
+            });
         }
-        Err(err) => Err(err.to_string()),
-        Ok(meta) => {
-            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "target exists and is not a regular file".to_string(),
-                });
-            }
-            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
-            let Ok(mut parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "existing file contains invalid JSON".to_string(),
-                });
-            };
-            let Some(root_obj) = parsed.as_object_mut() else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "existing JSON root is not an object".to_string(),
-                });
-            };
-            if !root_obj.contains_key(container_key) {
-                root_obj.insert(container_key.to_string(), Value::Object(Map::new()));
-            }
-            let Some(servers_obj) = root_obj
-                .get_mut(container_key)
-                .and_then(Value::as_object_mut)
-            else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: format!("'{container_key}' is not a JSON object"),
-                });
-            };
+        ExistingJsonState::Loaded {
+            existing_bytes,
+            parsed,
+        } => (existing_bytes, parsed),
+    };
+    let Some(root_obj) = parsed.as_object_mut() else {
+        return Ok(PlannedWrite::Conflict {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: "existing JSON root is not an object".to_string(),
+        });
+    };
+    if !root_obj.contains_key(container_key) {
+        root_obj.insert(container_key.to_string(), Value::Object(Map::new()));
+    }
+    let Some(servers_obj) = root_obj
+        .get_mut(container_key)
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(PlannedWrite::Conflict {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: format!("'{container_key}' is not a JSON object"),
+        });
+    };
 
-            if let Some(current_entry) = servers_obj.get("assertledger") {
-                if *current_entry == desired_entry {
-                    let created = prev_lock
-                        .get(rel_path)
-                        .map(|e| e.created_by_assertledger)
-                        .unwrap_or(false);
-                    return Ok(PlannedWrite::Unchanged {
-                        rel_path: rel_path.to_string(),
-                        kind: kind.to_string(),
-                        current_bytes: existing_bytes,
-                        created_by_assertledger: created,
-                    });
-                }
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "foreign 'assertledger' MCP entry already exists".to_string(),
-                });
-            }
-
-            servers_obj.insert("assertledger".to_string(), desired_entry);
-            let formatted = format_pretty_json(&parsed)?;
-            let created = prev_lock
-                .get(rel_path)
-                .map(|e| e.created_by_assertledger)
-                .unwrap_or(false);
-            Ok(PlannedWrite::Write {
+    let created = prev_lock
+        .get(rel_path)
+        .map(|e| e.created_by_assertledger)
+        .unwrap_or(false);
+    if let Some(current_entry) = servers_obj.get("assertledger") {
+        if *current_entry == desired_entry {
+            return Ok(PlannedWrite::Unchanged {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
-                action: "MERGE".to_string(),
-                content: formatted.into_bytes(),
-                executable: false,
+                current_bytes: existing_bytes,
                 created_by_assertledger: created,
-            })
+            });
         }
+        return Ok(PlannedWrite::Conflict {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            detail: "foreign 'assertledger' MCP entry already exists".to_string(),
+        });
     }
+
+    servers_obj.insert("assertledger".to_string(), desired_entry);
+    let formatted = format_pretty_json(&parsed)?;
+    Ok(PlannedWrite::Write {
+        rel_path: rel_path.to_string(),
+        kind: kind.to_string(),
+        action: "MERGE".to_string(),
+        content: formatted.into_bytes(),
+        executable: false,
+        created_by_assertledger: created,
+    })
 }
 
 fn claude_stop_has_exact_command(entries: &[Value], expected: &str) -> bool {
@@ -971,137 +1052,84 @@ fn plan_claude_settings_merge(
     } else {
         CLAUDE_HOOK_COMMAND
     };
-    match inspect_parent_components(root, rel_path)? {
-        ParentCheck::Ok => {}
-        ParentCheck::SymlinkOrJunction { .. } => {
-            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
-        }
-        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
-        | ParentCheck::NonDirectory { ancestor_rel } => {
-            return Ok(PlannedWrite::Conflict {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
-            });
-        }
-    }
-    check_no_symlink_components(root, rel_path)?;
-    let full = root.join(rel_path);
-
-    match fs::symlink_metadata(&full) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let (existing_bytes, mut parsed) = match load_existing_json_file(
+        root,
+        rel_path,
+        kind,
+        "existing .claude/settings.json contains invalid JSON",
+        ".claude/settings.json root is not a JSON object",
+    )? {
+        ExistingJsonState::Conflict(conflict) => return Ok(conflict),
+        ExistingJsonState::Missing => {
             let doc = json!({
                 "hooks": {
                     "Stop": [claude_stop_hook_entry(gate)]
                 }
             });
             let formatted = format_pretty_json(&doc)?;
-            Ok(PlannedWrite::Write {
+            return Ok(PlannedWrite::Write {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
                 action: "CREATE".to_string(),
                 content: formatted.into_bytes(),
                 executable: false,
                 created_by_assertledger: true,
-            })
+            });
         }
-        Err(err) => Err(err.to_string()),
-        Ok(meta) => {
-            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "target exists and is not a regular file".to_string(),
-                });
-            }
-            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
-            let Ok(mut parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "existing .claude/settings.json contains invalid JSON".to_string(),
-                });
-            };
-            let Some(root_obj) = parsed.as_object_mut() else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: ".claude/settings.json root is not a JSON object".to_string(),
-                });
-            };
-            if !root_obj.contains_key("hooks") {
-                root_obj.insert("hooks".to_string(), Value::Object(Map::new()));
-            }
-            let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "'hooks' in .claude/settings.json is not an object".to_string(),
-                });
-            };
-            if !hooks_obj.contains_key("Stop") {
-                hooks_obj.insert("Stop".to_string(), Value::Array(Vec::new()));
-            }
-            let Some(stop_arr) = hooks_obj.get_mut("Stop").and_then(Value::as_array_mut) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "'hooks.Stop' in .claude/settings.json is not an array".to_string(),
-                });
-            };
+        ExistingJsonState::Loaded {
+            existing_bytes,
+            parsed,
+        } => (existing_bytes, parsed),
+    };
+    let stop_arr = match ensure_hooks_stop_array(&mut parsed, rel_path, kind, "Stop") {
+        Ok(arr) => arr,
+        Err(conflict) => return Ok(conflict),
+    };
 
-            if claude_stop_has_exact_command(stop_arr, expected_cmd) {
-                let created = prev_lock
-                    .get(rel_path)
-                    .map(|e| e.created_by_assertledger)
-                    .unwrap_or(false);
-                return Ok(PlannedWrite::Unchanged {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    current_bytes: existing_bytes,
-                    created_by_assertledger: created,
-                });
-            }
+    let created = prev_lock
+        .get(rel_path)
+        .map(|e| e.created_by_assertledger)
+        .unwrap_or(false);
+    if claude_stop_has_exact_command(stop_arr, expected_cmd) {
+        return Ok(PlannedWrite::Unchanged {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            current_bytes: existing_bytes,
+            created_by_assertledger: created,
+        });
+    }
 
-            // Update any existing AssertLedger command in place (e.g. switching advisory <-> gate)
-            // without deleting unrelated user hooks grouped in the same Stop entry.
-            let mut updated_in_place = false;
-            for item in stop_arr.iter_mut() {
-                if let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut) {
-                    for hook in inner.iter_mut() {
-                        if let Some(obj) = hook.as_object_mut()
-                            && obj
-                                .get("command")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_assertledger_claude_hook)
-                        {
-                            obj.insert(
-                                "command".to_string(),
-                                Value::String(expected_cmd.to_string()),
-                            );
-                            updated_in_place = true;
-                        }
-                    }
+    let mut updated_in_place = false;
+    for item in stop_arr.iter_mut() {
+        if let Some(inner) = item.get_mut("hooks").and_then(Value::as_array_mut) {
+            for hook in inner.iter_mut() {
+                if let Some(obj) = hook.as_object_mut()
+                    && obj
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_assertledger_claude_hook)
+                {
+                    obj.insert(
+                        "command".to_string(),
+                        Value::String(expected_cmd.to_string()),
+                    );
+                    updated_in_place = true;
                 }
             }
-            if !updated_in_place {
-                stop_arr.push(claude_stop_hook_entry(gate));
-            }
-            let formatted = format_pretty_json(&parsed)?;
-            let created = prev_lock
-                .get(rel_path)
-                .map(|e| e.created_by_assertledger)
-                .unwrap_or(false);
-            Ok(PlannedWrite::Write {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                action: if updated_in_place { "UPDATE" } else { "MERGE" }.to_string(),
-                content: formatted.into_bytes(),
-                executable: false,
-                created_by_assertledger: created,
-            })
         }
     }
+    if !updated_in_place {
+        stop_arr.push(claude_stop_hook_entry(gate));
+    }
+    let formatted = format_pretty_json(&parsed)?;
+    Ok(PlannedWrite::Write {
+        rel_path: rel_path.to_string(),
+        kind: kind.to_string(),
+        action: if updated_in_place { "UPDATE" } else { "MERGE" }.to_string(),
+        content: formatted.into_bytes(),
+        executable: false,
+        created_by_assertledger: created,
+    })
 }
 
 fn cursor_stop_has_exact_command(entries: &[Value], expected: &str) -> bool {
@@ -1124,25 +1152,15 @@ fn plan_cursor_hooks_merge(
     } else {
         CURSOR_HOOK_COMMAND
     };
-    match inspect_parent_components(root, rel_path)? {
-        ParentCheck::Ok => {}
-        ParentCheck::SymlinkOrJunction { .. } => {
-            return Err(format!("PLUG_SYMLINK_REFUSED: {rel_path}"));
-        }
-        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
-        | ParentCheck::NonDirectory { ancestor_rel } => {
-            return Ok(PlannedWrite::Conflict {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
-            });
-        }
-    }
-    check_no_symlink_components(root, rel_path)?;
-    let full = root.join(rel_path);
-
-    match fs::symlink_metadata(&full) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+    let (existing_bytes, mut parsed) = match load_existing_json_file(
+        root,
+        rel_path,
+        kind,
+        "existing .cursor/hooks.json contains invalid JSON",
+        ".cursor/hooks.json root is not a JSON object",
+    )? {
+        ExistingJsonState::Conflict(conflict) => return Ok(conflict),
+        ExistingJsonState::Missing => {
             let doc = json!({
                 "version": 1,
                 "hooks": {
@@ -1150,99 +1168,58 @@ fn plan_cursor_hooks_merge(
                 }
             });
             let formatted = format_pretty_json(&doc)?;
-            Ok(PlannedWrite::Write {
+            return Ok(PlannedWrite::Write {
                 rel_path: rel_path.to_string(),
                 kind: kind.to_string(),
                 action: "CREATE".to_string(),
                 content: formatted.into_bytes(),
                 executable: false,
                 created_by_assertledger: true,
-            })
-        }
-        Err(err) => Err(err.to_string()),
-        Ok(meta) => {
-            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "target exists and is not a regular file".to_string(),
-                });
-            }
-            let existing_bytes = fs::read(&full).map_err(|e| e.to_string())?;
-            let Ok(mut parsed) = serde_json::from_slice::<Value>(&existing_bytes) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "existing .cursor/hooks.json contains invalid JSON".to_string(),
-                });
-            };
-            let Some(root_obj) = parsed.as_object_mut() else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: ".cursor/hooks.json root is not a JSON object".to_string(),
-                });
-            };
-            if !root_obj.contains_key("hooks") {
-                root_obj.insert("hooks".to_string(), Value::Object(Map::new()));
-            }
-            let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(Value::as_object_mut) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "'hooks' in .cursor/hooks.json is not an object".to_string(),
-                });
-            };
-            if !hooks_obj.contains_key("stop") {
-                hooks_obj.insert("stop".to_string(), Value::Array(Vec::new()));
-            }
-            let Some(stop_arr) = hooks_obj.get_mut("stop").and_then(Value::as_array_mut) else {
-                return Ok(PlannedWrite::Conflict {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    detail: "'hooks.stop' in .cursor/hooks.json is not an array".to_string(),
-                });
-            };
-
-            if cursor_stop_has_exact_command(stop_arr, expected_cmd) {
-                let created = prev_lock
-                    .get(rel_path)
-                    .map(|e| e.created_by_assertledger)
-                    .unwrap_or(false);
-                return Ok(PlannedWrite::Unchanged {
-                    rel_path: rel_path.to_string(),
-                    kind: kind.to_string(),
-                    current_bytes: existing_bytes,
-                    created_by_assertledger: created,
-                });
-            }
-
-            let had_prev = stop_arr.iter().any(|item| {
-                item.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_assertledger_cursor_hook)
             });
-            stop_arr.retain(|item| {
-                item.get("command")
-                    .and_then(Value::as_str)
-                    .is_none_or(|c| !is_assertledger_cursor_hook(c))
-            });
-            stop_arr.push(cursor_stop_hook_entry(gate));
-            let formatted = format_pretty_json(&parsed)?;
-            let created = prev_lock
-                .get(rel_path)
-                .map(|e| e.created_by_assertledger)
-                .unwrap_or(false);
-            Ok(PlannedWrite::Write {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                action: if had_prev { "UPDATE" } else { "MERGE" }.to_string(),
-                content: formatted.into_bytes(),
-                executable: false,
-                created_by_assertledger: created,
-            })
         }
+        ExistingJsonState::Loaded {
+            existing_bytes,
+            parsed,
+        } => (existing_bytes, parsed),
+    };
+    let stop_arr = match ensure_hooks_stop_array(&mut parsed, rel_path, kind, "stop") {
+        Ok(arr) => arr,
+        Err(conflict) => return Ok(conflict),
+    };
+
+    let created = prev_lock
+        .get(rel_path)
+        .map(|e| e.created_by_assertledger)
+        .unwrap_or(false);
+    if cursor_stop_has_exact_command(stop_arr, expected_cmd) {
+        return Ok(PlannedWrite::Unchanged {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            current_bytes: existing_bytes,
+            created_by_assertledger: created,
+        });
     }
+
+    let had_prev = stop_arr.iter().any(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(is_assertledger_cursor_hook)
+    });
+    stop_arr.retain(|item| {
+        item.get("command")
+            .and_then(Value::as_str)
+            .is_none_or(|c| !is_assertledger_cursor_hook(c))
+    });
+    stop_arr.push(cursor_stop_hook_entry(gate));
+    let formatted = format_pretty_json(&parsed)?;
+    Ok(PlannedWrite::Write {
+        rel_path: rel_path.to_string(),
+        kind: kind.to_string(),
+        action: if had_prev { "UPDATE" } else { "MERGE" }.to_string(),
+        content: formatted.into_bytes(),
+        executable: false,
+        created_by_assertledger: created,
+    })
 }
 
 struct RollbackEntry {
@@ -1549,7 +1526,7 @@ pub fn plug_repository_for_harnesses(
 
     let unique: BTreeSet<Harness> = selected_harnesses.iter().copied().collect();
     let harnesses: Vec<Harness> = unique.into_iter().collect();
-    let git_only = harnesses.len() == 1 && harnesses[0] == Harness::Git;
+    let git_only = harnesses.as_slice() == [Harness::Git];
     plug_repository_internal(
         &root,
         &harnesses,
@@ -1561,242 +1538,87 @@ pub fn plug_repository_for_harnesses(
     )
 }
 
-fn plug_repository_internal(
+fn plan_git_pre_push_hook(
     root: &Path,
-    harnesses: &[Harness],
-    include_root_mcp_always: bool,
     preserve_existing_git_hook: bool,
     require_git_dir: bool,
-    write: bool,
     gate: bool,
-) -> Result<PlugResult, String> {
-    let harness_set: BTreeSet<Harness> = harnesses.iter().copied().collect();
-    let harness_names: Vec<String> = harnesses.iter().map(|h| h.as_str().to_string()).collect();
-
-    let mut planned: Vec<PlannedWrite> = Vec::new();
-
-    // 0. Pre-flight check on `.assertledger/plug.lock.json` parent directory before reading lock.
-    let existing_lock = match inspect_parent_components(root, PLUG_LOCK_REL_PATH)? {
-        ParentCheck::Ok => read_existing_lock(root)?,
-        ParentCheck::SymlinkOrJunction { .. } => {
-            return Err(format!("PLUG_SYMLINK_REFUSED: {PLUG_LOCK_REL_PATH}"));
-        }
-        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
-        | ParentCheck::NonDirectory { ancestor_rel } => {
-            planned.push(PlannedWrite::Conflict {
-                rel_path: PLUG_LOCK_REL_PATH.to_string(),
-                kind: "plug-lock".to_string(),
-                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
-            });
-            None
-        }
+    prev_lock_map: &BTreeMap<String, PlugLockEntry>,
+) -> Result<Option<PlannedWrite>, String> {
+    let chain_cmd = if gate {
+        "assertledger hook git --strict"
+    } else {
+        "assertledger hook git"
     };
-    let existing_lock_harnesses: Vec<String> = existing_lock
-        .as_ref()
-        .map(|lock| lock.harnesses.clone())
-        .unwrap_or_default();
-    let prev_lock_map: BTreeMap<String, PlugLockEntry> = existing_lock
-        .map(|lock| {
-            lock.entries
-                .into_iter()
-                .map(|e| (e.path.clone(), e))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // 1. Always manage portable skill `.agents/skills/assertledger/SKILL.md`.
-    let portable_skill_plan = plan_managed_text_file(
-        root,
-        SKILL_REL_PATH,
-        "skill",
-        SKILL_MARKER,
-        &portable_skill_content(),
-        false,
-        &prev_lock_map,
-    )?;
-    let portable_skill_available = !matches!(portable_skill_plan, PlannedWrite::Conflict { .. });
-    planned.push(portable_skill_plan);
-
-    // 2. Project-level read-only `.mcp.json` when applicable.
-    let include_root_mcp = include_root_mcp_always
-        || harness_set.contains(&Harness::ClaudeCode)
-        || harness_set.contains(&Harness::Codex)
-        || harness_set.contains(&Harness::Antigravity);
-    if include_root_mcp {
-        planned.push(plan_mcp_json_merge(
-            root,
-            ".mcp.json",
-            "mcp-server",
-            "mcpServers",
-            read_only_mcp_entry(),
-            &prev_lock_map,
-        )?);
-    }
-
-    // 3. Cursor MCP, unified `/assertledger` skill (Cursor 2.4+), & stop hook.
-    if harness_set.contains(&Harness::Cursor) {
-        planned.push(plan_mcp_json_merge(
-            root,
-            ".cursor/mcp.json",
-            "cursor-mcp-server",
-            "mcpServers",
-            read_only_mcp_entry(),
-            &prev_lock_map,
-        )?);
-        planned.push(plan_optional_skill_mirror(
-            root,
-            CURSOR_SKILL_REL_PATH,
-            "cursor-skill",
-            &portable_skill_content(),
-            portable_skill_available,
-            &prev_lock_map,
-        )?);
-        planned.push(plan_cursor_hooks_merge(root, gate, &prev_lock_map)?);
-    }
-
-    // 4. VS Code read-only MCP config & Copilot Chat `/assertledger` prompt file.
-    if harness_set.contains(&Harness::Vscode) {
-        planned.push(plan_mcp_json_merge(
-            root,
-            ".vscode/mcp.json",
-            "vscode-mcp-server",
-            "servers",
-            vscode_read_only_mcp_entry(),
-            &prev_lock_map,
-        )?);
-        planned.push(plan_optional_skill_mirror(
-            root,
-            VSCODE_PROMPT_REL_PATH,
-            "vscode-prompt",
-            &vscode_prompt_content(),
-            portable_skill_available,
-            &prev_lock_map,
-        )?);
-    }
-
-    // 5. Claude Code unified `/assertledger` skill & Stop hook (advisory by default; --strict when gate == true).
-    if harness_set.contains(&Harness::ClaudeCode) {
-        planned.push(plan_optional_skill_mirror(
-            root,
-            CLAUDE_SKILL_REL_PATH,
-            "claude-skill",
-            &portable_skill_content(),
-            portable_skill_available,
-            &prev_lock_map,
-        )?);
-        planned.push(plan_claude_settings_merge(root, gate, &prev_lock_map)?);
-    }
-
-    // 6. Git pre-push hook (handles standard `.git/` directories, Git worktrees, and custom `core.hooksPath`).
-    // When `core.hooksPath` is set (e.g. Husky / `.vite-hooks/_`) or the repo is a Git worktree,
-    // never write a dead `.git/hooks/pre-push` that Git would ignore; emit an explicit notice instead.
-    if harness_set.contains(&Harness::Git) {
-        let chain_cmd = if gate {
-            "assertledger hook git --strict"
-        } else {
-            "assertledger hook git"
-        };
-        if let Some(git_info) = resolve_git_dirs(root) {
-            match resolve_effective_git_hooks_path(&git_info) {
-                EffectiveGitHooksPath::Indeterminate(reason) => {
-                    let detail = format!(
-                        "{reason}; refusing to install .git/hooks/pre-push blindly — chain '{chain_cmd}' in your active Git pre-push hook"
-                    );
-                    if preserve_existing_git_hook {
-                        planned.push(PlannedWrite::SkipExisting {
-                            rel_path: GIT_HOOK_REL_PATH.to_string(),
-                            kind: "git-pre-push-hook".to_string(),
-                            detail,
-                        });
-                    } else {
-                        planned.push(PlannedWrite::Conflict {
-                            rel_path: GIT_HOOK_REL_PATH.to_string(),
-                            kind: "git-pre-push-hook".to_string(),
-                            detail,
-                        });
-                    }
-                }
-                EffectiveGitHooksPath::Custom(custom_hp) => {
-                    let detail = format!(
-                        "custom Git core.hooksPath detected ('{custom_hp}'); .git/hooks/pre-push would be ignored — chain '{chain_cmd}' in {custom_hp}/pre-push"
-                    );
-                    if preserve_existing_git_hook {
-                        planned.push(PlannedWrite::SkipExisting {
-                            rel_path: GIT_HOOK_REL_PATH.to_string(),
-                            kind: "git-pre-push-hook".to_string(),
-                            detail,
-                        });
-                    } else {
-                        planned.push(PlannedWrite::Conflict {
-                            rel_path: GIT_HOOK_REL_PATH.to_string(),
-                            kind: "git-pre-push-hook".to_string(),
-                            detail,
-                        });
-                    }
-                }
-                EffectiveGitHooksPath::Default if git_info.is_worktree => {
-                    let detail = format!(
-                        "Git worktree detected (.git is a file); configure '{chain_cmd}' in the main repository's .git/hooks/pre-push"
-                    );
-                    if preserve_existing_git_hook {
-                        planned.push(PlannedWrite::SkipExisting {
-                            rel_path: GIT_HOOK_REL_PATH.to_string(),
-                            kind: "git-pre-push-hook".to_string(),
-                            detail,
-                        });
-                    } else {
-                        planned.push(PlannedWrite::Conflict {
-                            rel_path: GIT_HOOK_REL_PATH.to_string(),
-                            kind: "git-pre-push-hook".to_string(),
-                            detail,
-                        });
-                    }
-                }
-                EffectiveGitHooksPath::Default => {
-                    let planned_git = plan_managed_text_file(
-                        root,
-                        GIT_HOOK_REL_PATH,
-                        "git-pre-push-hook",
-                        GIT_HOOK_MARKER,
-                        &git_pre_push_hook_content(gate),
-                        true,
-                        &prev_lock_map,
-                    )?;
-                    let planned_git = match planned_git {
-                        PlannedWrite::Conflict {
-                            rel_path,
-                            kind,
-                            detail,
-                        } if preserve_existing_git_hook
-                            && detail == "existing user-owned file without AssertLedger marker" =>
-                        {
-                            PlannedWrite::SkipExisting {
-                                rel_path,
-                                kind,
-                                detail: format!(
-                                    "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
-                                ),
-                            }
-                        }
-                        other => other,
-                    };
-                    planned.push(planned_git);
-                }
-            }
-        } else if require_git_dir {
-            planned.push(PlannedWrite::Conflict {
+    let git_notice = |detail: String| {
+        if preserve_existing_git_hook {
+            PlannedWrite::SkipExisting {
                 rel_path: GIT_HOOK_REL_PATH.to_string(),
                 kind: "git-pre-push-hook".to_string(),
-                detail: ".git directory not found".to_string(),
-            });
+                detail,
+            }
+        } else {
+            PlannedWrite::Conflict {
+                rel_path: GIT_HOOK_REL_PATH.to_string(),
+                kind: "git-pre-push-hook".to_string(),
+                detail,
+            }
+        }
+    };
+    let Some(git_info) = resolve_git_dirs(root) else {
+        return Ok(require_git_dir.then(|| PlannedWrite::Conflict {
+            rel_path: GIT_HOOK_REL_PATH.to_string(),
+            kind: "git-pre-push-hook".to_string(),
+            detail: ".git directory not found".to_string(),
+        }));
+    };
+    match resolve_effective_git_hooks_path(&git_info) {
+        EffectiveGitHooksPath::Indeterminate(reason) => Ok(Some(git_notice(format!(
+            "{reason}; refusing to install .git/hooks/pre-push blindly — chain '{chain_cmd}' in your active Git pre-push hook"
+        )))),
+        EffectiveGitHooksPath::Custom(custom_hp) => Ok(Some(git_notice(format!(
+            "custom Git core.hooksPath detected ('{custom_hp}'); .git/hooks/pre-push would be ignored — chain '{chain_cmd}' in {custom_hp}/pre-push"
+        )))),
+        EffectiveGitHooksPath::Default if git_info.is_worktree => Ok(Some(git_notice(format!(
+            "Git worktree detected (.git is a file); configure '{chain_cmd}' in the main repository's .git/hooks/pre-push"
+        )))),
+        EffectiveGitHooksPath::Default => {
+            let planned_git = plan_managed_text_file(
+                root,
+                GIT_HOOK_REL_PATH,
+                "git-pre-push-hook",
+                GIT_HOOK_MARKER,
+                &git_pre_push_hook_content(gate),
+                true,
+                prev_lock_map,
+            )?;
+            Ok(Some(match planned_git {
+                PlannedWrite::Conflict {
+                    rel_path,
+                    kind,
+                    detail,
+                } if preserve_existing_git_hook
+                    && detail == "existing user-owned file without AssertLedger marker" =>
+                {
+                    PlannedWrite::SkipExisting {
+                        rel_path,
+                        kind,
+                        detail: format!(
+                            "existing user-owned pre-push hook preserved; add '{chain_cmd}' to chain it"
+                        ),
+                    }
+                }
+                other => other,
+            }))
         }
     }
+}
 
+fn collect_plug_actions(planned: &[PlannedWrite]) -> (Vec<PlugActionItem>, Vec<String>, bool) {
     let mut actions = Vec::with_capacity(planned.len());
     let mut conflicts = Vec::new();
     let mut any_change = false;
-
-    for item in &planned {
+    for item in planned {
         match item {
             PlannedWrite::Unchanged { rel_path, kind, .. }
             | PlannedWrite::AlreadyInstalledExternal { rel_path, kind } => {
@@ -1848,7 +1670,161 @@ fn plug_repository_internal(
             }
         }
     }
+    (actions, conflicts, any_change)
+}
 
+struct HarnessPlanOptions {
+    include_root_mcp_always: bool,
+    preserve_existing_git_hook: bool,
+    require_git_dir: bool,
+    gate: bool,
+}
+
+fn plan_harness_writes(
+    root: &Path,
+    harness_set: &BTreeSet<Harness>,
+    opts: &HarnessPlanOptions,
+    prev_lock_map: &BTreeMap<String, PlugLockEntry>,
+    planned: &mut Vec<PlannedWrite>,
+) -> Result<(), String> {
+    let portable_skill_plan = plan_managed_text_file(
+        root,
+        SKILL_REL_PATH,
+        "skill",
+        SKILL_MARKER,
+        &portable_skill_content(),
+        false,
+        prev_lock_map,
+    )?;
+    let portable_skill_available = !matches!(portable_skill_plan, PlannedWrite::Conflict { .. });
+    planned.push(portable_skill_plan);
+
+    let include_root_mcp = opts.include_root_mcp_always
+        || harness_set.contains(&Harness::ClaudeCode)
+        || harness_set.contains(&Harness::Codex)
+        || harness_set.contains(&Harness::Antigravity);
+    if include_root_mcp {
+        planned.push(plan_mcp_json_merge(
+            root,
+            ".mcp.json",
+            "mcp-server",
+            "mcpServers",
+            read_only_mcp_entry(),
+            prev_lock_map,
+        )?);
+    }
+    if harness_set.contains(&Harness::Cursor) {
+        planned.push(plan_mcp_json_merge(
+            root,
+            ".cursor/mcp.json",
+            "cursor-mcp-server",
+            "mcpServers",
+            read_only_mcp_entry(),
+            prev_lock_map,
+        )?);
+        planned.push(plan_optional_skill_mirror(
+            root,
+            CURSOR_SKILL_REL_PATH,
+            "cursor-skill",
+            &portable_skill_content(),
+            portable_skill_available,
+            prev_lock_map,
+        )?);
+        planned.push(plan_cursor_hooks_merge(root, opts.gate, prev_lock_map)?);
+    }
+    if harness_set.contains(&Harness::Vscode) {
+        planned.push(plan_mcp_json_merge(
+            root,
+            ".vscode/mcp.json",
+            "vscode-mcp-server",
+            "servers",
+            vscode_read_only_mcp_entry(),
+            prev_lock_map,
+        )?);
+        planned.push(plan_optional_skill_mirror(
+            root,
+            VSCODE_PROMPT_REL_PATH,
+            "vscode-prompt",
+            &vscode_prompt_content(),
+            portable_skill_available,
+            prev_lock_map,
+        )?);
+    }
+    if harness_set.contains(&Harness::ClaudeCode) {
+        planned.push(plan_optional_skill_mirror(
+            root,
+            CLAUDE_SKILL_REL_PATH,
+            "claude-skill",
+            &portable_skill_content(),
+            portable_skill_available,
+            prev_lock_map,
+        )?);
+        planned.push(plan_claude_settings_merge(root, opts.gate, prev_lock_map)?);
+    }
+    if harness_set.contains(&Harness::Git)
+        && let Some(item) = plan_git_pre_push_hook(
+            root,
+            opts.preserve_existing_git_hook,
+            opts.require_git_dir,
+            opts.gate,
+            prev_lock_map,
+        )?
+    {
+        planned.push(item);
+    }
+    Ok(())
+}
+
+fn plug_repository_internal(
+    root: &Path,
+    harnesses: &[Harness],
+    include_root_mcp_always: bool,
+    preserve_existing_git_hook: bool,
+    require_git_dir: bool,
+    write: bool,
+    gate: bool,
+) -> Result<PlugResult, String> {
+    let harness_set: BTreeSet<Harness> = harnesses.iter().copied().collect();
+    let harness_names: Vec<String> = harnesses.iter().map(|h| h.as_str().to_string()).collect();
+    let mut planned: Vec<PlannedWrite> = Vec::new();
+
+    let existing_lock = match inspect_parent_components(root, PLUG_LOCK_REL_PATH)? {
+        ParentCheck::Ok => read_existing_lock(root)?,
+        ParentCheck::SymlinkOrJunction { .. } => {
+            return Err(format!("PLUG_SYMLINK_REFUSED: {PLUG_LOCK_REL_PATH}"));
+        }
+        ParentCheck::GitTextSymlinkToAgentsSkills { ancestor_rel }
+        | ParentCheck::NonDirectory { ancestor_rel } => {
+            planned.push(PlannedWrite::Conflict {
+                rel_path: PLUG_LOCK_REL_PATH.to_string(),
+                kind: "plug-lock".to_string(),
+                detail: format!("parent path '{ancestor_rel}' exists and is not a directory"),
+            });
+            None
+        }
+    };
+    let existing_lock_harnesses: Vec<String> = existing_lock
+        .as_ref()
+        .map(|lock| lock.harnesses.clone())
+        .unwrap_or_default();
+    let prev_lock_map: BTreeMap<String, PlugLockEntry> = existing_lock
+        .map(|lock| {
+            lock.entries
+                .into_iter()
+                .map(|e| (e.path.clone(), e))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let plan_opts = HarnessPlanOptions {
+        include_root_mcp_always,
+        preserve_existing_git_hook,
+        require_git_dir,
+        gate,
+    };
+    plan_harness_writes(root, &harness_set, &plan_opts, &prev_lock_map, &mut planned)?;
+
+    let (actions, conflicts, any_change) = collect_plug_actions(&planned);
     let mode = if write { "write" } else { "dry-run" }.to_string();
     let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
     let has_blocking_hook = actions.iter().any(|a| {
@@ -1856,42 +1832,33 @@ fn plug_repository_internal(
     });
     let effective_gate = gate && has_blocking_hook;
 
+    let build_result = |status: &str, final_gate: bool| PlugResult {
+        schema_version: "1.0.0".to_string(),
+        operation: "plug".to_string(),
+        mode: mode.clone(),
+        status: status.to_string(),
+        gate: final_gate,
+        repository: root.to_string_lossy().into_owned(),
+        harnesses: harness_names.clone(),
+        actions: actions.clone(),
+        conflicts: conflicts.clone(),
+        lock_path: lock_full.clone(),
+    };
+
     if !conflicts.is_empty() {
-        return Ok(PlugResult {
-            schema_version: "1.0.0".to_string(),
-            operation: "plug".to_string(),
-            mode,
-            status: "CONFLICT".to_string(),
-            gate: effective_gate,
-            repository: root.to_string_lossy().into_owned(),
-            harnesses: harness_names,
-            actions,
-            conflicts,
-            lock_path: lock_full,
-        });
+        return Ok(build_result("CONFLICT", effective_gate));
     }
-
     if !write {
-        return Ok(PlugResult {
-            schema_version: "1.0.0".to_string(),
-            operation: "plug".to_string(),
-            mode,
-            status: if any_change { "DRY_RUN" } else { "UNCHANGED" }.to_string(),
-            gate: effective_gate,
-            repository: root.to_string_lossy().into_owned(),
-            harnesses: harness_names,
-            actions,
-            conflicts,
-            lock_path: lock_full,
-        });
+        return Ok(build_result(
+            if any_change { "DRY_RUN" } else { "UNCHANGED" },
+            effective_gate,
+        ));
     }
 
-    // Apply all writes transactionally and build updated ownership lockfile.
     let mut lock_harnesses: BTreeSet<String> = existing_lock_harnesses.into_iter().collect();
     for h in &harness_names {
         lock_harnesses.insert(h.clone());
     }
-
     let final_gate = apply_planned_writes_transactional(
         root,
         &planned,
@@ -1899,19 +1866,10 @@ fn plug_repository_internal(
         lock_harnesses,
         write_file_safe,
     )?;
-
-    Ok(PlugResult {
-        schema_version: "1.0.0".to_string(),
-        operation: "plug".to_string(),
-        mode,
-        status: if any_change { "WRITTEN" } else { "UNCHANGED" }.to_string(),
-        gate: final_gate,
-        repository: root.to_string_lossy().into_owned(),
-        harnesses: harness_names,
-        actions,
-        conflicts,
-        lock_path: lock_full,
-    })
+    Ok(build_result(
+        if any_change { "WRITTEN" } else { "UNCHANGED" },
+        final_gate,
+    ))
 }
 
 fn entry_matches_selection(entry: &PlugLockEntry, selection: HarnessSelection) -> bool {
@@ -2035,107 +1993,53 @@ enum PlannedUnplug {
     },
 }
 
-/// Executes `assertledger unplug` (dry-run by default; modifies only when `write == true`).
-///
-/// Only removes files/entries recorded in `.assertledger/plug.lock.json` whose SHA-256 still
-/// matches what AssertLedger wrote, guaranteeing user-modified files are NEVER touched.
-pub fn unplug_repository(
-    requested_root: &Path,
-    selection: HarnessSelection,
-    write: bool,
-) -> Result<PlugResult, String> {
-    let root = node_realpath(requested_root).map_err(|e| e.to_string())?;
-    let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
-    if !meta.is_dir() {
-        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+fn plan_unplug_entry(root: &Path, entry: PlugLockEntry) -> Result<PlannedUnplug, String> {
+    if !is_allowed_managed_path(&entry.path) {
+        return Err(format!("PLUG_LOCK_PATH_UNSAFE: {}", entry.path));
     }
-
-    let mode = if write { "write" } else { "dry-run" }.to_string();
-    let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
-
-    let Some(lock) = read_existing_lock(&root)? else {
-        return Ok(PlugResult {
-            schema_version: "1.0.0".to_string(),
-            operation: "unplug".to_string(),
-            mode,
-            status: "UNCHANGED".to_string(),
-            gate: false,
-            repository: root.to_string_lossy().into_owned(),
-            harnesses: Vec::new(),
-            actions: Vec::new(),
-            conflicts: Vec::new(),
-            lock_path: lock_full,
-        });
-    };
-
-    let mut targeted: Vec<PlugLockEntry> = Vec::new();
-    let mut kept_in_lock: Vec<PlugLockEntry> = Vec::new();
-    for entry in lock.entries {
-        if entry_matches_selection(&entry, selection) {
-            targeted.push(entry);
-        } else {
-            kept_in_lock.push(entry);
+    check_no_symlink_components(root, &entry.path)?;
+    let full = root.join(&entry.path);
+    match fs::symlink_metadata(&full) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(PlannedUnplug::AlreadyAbsent { entry })
         }
-    }
-
-    let mut plans: Vec<PlannedUnplug> = Vec::with_capacity(targeted.len());
-    for entry in targeted {
-        if !is_allowed_managed_path(&entry.path) {
-            return Err(format!("PLUG_LOCK_PATH_UNSAFE: {}", entry.path));
-        }
-        check_no_symlink_components(&root, &entry.path)?;
-        let full = root.join(&entry.path);
-        match fs::symlink_metadata(&full) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                plans.push(PlannedUnplug::AlreadyAbsent { entry });
+        Err(err) => Err(err.to_string()),
+        Ok(m) => {
+            if !m.file_type().is_file() || m.file_type().is_symlink() {
+                return Ok(PlannedUnplug::PreservedUserModified {
+                    entry,
+                    detail: "target is no longer a regular file".to_string(),
+                });
             }
-            Err(err) => return Err(err.to_string()),
-            Ok(m) => {
-                if !m.file_type().is_file() || m.file_type().is_symlink() {
-                    plans.push(PlannedUnplug::PreservedUserModified {
-                        entry,
-                        detail: "target is no longer a regular file".to_string(),
-                    });
-                    continue;
-                }
-                let current_bytes = fs::read(&full).map_err(|e| e.to_string())?;
-                let current_hash = sha256_bytes(&current_bytes);
-                let hash_matches = current_hash == entry.sha256
-                    || (entry.kind != "git-pre-push-hook"
-                        && sha256_bytes(normalize_crlf_to_lf(&current_bytes).as_ref())
-                            == entry.sha256);
-                if !hash_matches {
-                    plans.push(PlannedUnplug::PreservedUserModified {
-                        entry,
-                        detail: "file modified by user (SHA-256 differs from plug.lock.json)"
-                            .to_string(),
-                    });
-                    continue;
-                }
-                if entry.created_by_assertledger {
-                    plans.push(PlannedUnplug::DeleteFile { entry });
-                } else {
-                    match remove_managed_json_entry(&entry.kind, &current_bytes) {
-                        Ok(Some(new_bytes)) => {
-                            plans.push(PlannedUnplug::StripJsonEntry { entry, new_bytes });
-                        }
-                        Ok(None) => {
-                            plans.push(PlannedUnplug::DeleteFile { entry });
-                        }
-                        Err(detail) => {
-                            plans.push(PlannedUnplug::PreservedUserModified { entry, detail });
-                        }
-                    }
-                }
+            let current_bytes = fs::read(&full).map_err(|e| e.to_string())?;
+            let current_hash = sha256_bytes(&current_bytes);
+            let hash_matches = current_hash == entry.sha256
+                || (entry.kind != "git-pre-push-hook"
+                    && sha256_bytes(normalize_crlf_to_lf(&current_bytes).as_ref()) == entry.sha256);
+            if !hash_matches {
+                return Ok(PlannedUnplug::PreservedUserModified {
+                    entry,
+                    detail: "file modified by user (SHA-256 differs from plug.lock.json)"
+                        .to_string(),
+                });
+            }
+            if entry.created_by_assertledger {
+                return Ok(PlannedUnplug::DeleteFile { entry });
+            }
+            match remove_managed_json_entry(&entry.kind, &current_bytes) {
+                Ok(Some(new_bytes)) => Ok(PlannedUnplug::StripJsonEntry { entry, new_bytes }),
+                Ok(None) => Ok(PlannedUnplug::DeleteFile { entry }),
+                Err(detail) => Ok(PlannedUnplug::PreservedUserModified { entry, detail }),
             }
         }
     }
+}
 
+fn collect_unplug_actions(plans: &[PlannedUnplug]) -> (Vec<PlugActionItem>, Vec<String>, bool) {
     let mut actions = Vec::with_capacity(plans.len());
     let mut conflicts = Vec::new();
     let mut any_change = false;
-
-    for plan in &plans {
+    for plan in plans {
         match plan {
             PlannedUnplug::DeleteFile { entry } => {
                 any_change = true;
@@ -2174,6 +2078,52 @@ pub fn unplug_repository(
             }
         }
     }
+    (actions, conflicts, any_change)
+}
+
+/// Executes `assertledger unplug` (dry-run by default; modifies only when `write == true`).
+///
+/// Only removes files/entries recorded in `.assertledger/plug.lock.json` whose SHA-256 still
+/// matches what AssertLedger wrote, guaranteeing user-modified files are NEVER touched.
+pub fn unplug_repository(
+    requested_root: &Path,
+    selection: HarnessSelection,
+    write: bool,
+) -> Result<PlugResult, String> {
+    let root = node_realpath(requested_root).map_err(|e| e.to_string())?;
+    let meta = fs::metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+
+    let mode = if write { "write" } else { "dry-run" }.to_string();
+    let lock_full = root.join(PLUG_LOCK_REL_PATH).to_string_lossy().into_owned();
+
+    let Some(lock) = read_existing_lock(&root)? else {
+        return Ok(PlugResult {
+            schema_version: "1.0.0".to_string(),
+            operation: "unplug".to_string(),
+            mode,
+            status: "UNCHANGED".to_string(),
+            gate: false,
+            repository: root.to_string_lossy().into_owned(),
+            harnesses: Vec::new(),
+            actions: Vec::new(),
+            conflicts: Vec::new(),
+            lock_path: lock_full,
+        });
+    };
+
+    let (targeted, kept_in_lock): (Vec<_>, Vec<_>) = lock
+        .entries
+        .into_iter()
+        .partition(|entry| entry_matches_selection(entry, selection));
+
+    let mut plans = Vec::with_capacity(targeted.len());
+    for entry in targeted {
+        plans.push(plan_unplug_entry(&root, entry)?);
+    }
+    let (actions, conflicts, any_change) = collect_unplug_actions(&plans);
 
     if !write {
         let status = if !conflicts.is_empty() {
@@ -2209,11 +2159,7 @@ pub fn unplug_repository(
             PlannedUnplug::StripJsonEntry { entry, new_bytes } => {
                 write_file_safe(&root, &entry.path, new_bytes, false)?;
             }
-            PlannedUnplug::AlreadyAbsent { .. } => {}
-            PlannedUnplug::PreservedUserModified { entry, .. } => {
-                // Keep untouched; retain record or drop ownership? Drop from lock since user owns it now.
-                let _ = entry;
-            }
+            PlannedUnplug::AlreadyAbsent { .. } | PlannedUnplug::PreservedUserModified { .. } => {}
         }
     }
 

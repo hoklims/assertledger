@@ -128,11 +128,8 @@ fn parse_simple_git_config_value(raw: &str) -> Option<String> {
     if trimmed.contains('\\') {
         return None;
     }
-    if trimmed.starts_with('"') {
-        if !trimmed.ends_with('"') || trimmed.len() < 2 {
-            return None;
-        }
-        let inner = &trimmed[1..trimmed.len() - 1];
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let inner = after_open.strip_suffix('"')?;
         if inner.contains('"') {
             return None;
         }
@@ -254,30 +251,28 @@ fn discover_platform_git_system_configs() -> Vec<PathBuf> {
     paths
 }
 
-fn scan_git_config_file_for_hooks_path(
-    path: &Path,
-    depth: usize,
-    conditional: bool,
-    current: &mut EffectiveGitHooksPath,
-    worktree_config_enabled: Option<&mut bool>,
-) {
-    if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
-        return;
-    }
-    // Git explicitly documents setting `GIT_CONFIG_GLOBAL=/dev/null` or `GIT_CONFIG_SYSTEM=/dev/null`
-    // to skip reading that configuration scope.
-    if is_null_device_path(path) {
-        return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitConfigSection {
+    Other,
+    Core,
+    Extensions,
+    Include,
+    IncludeIf,
+}
+
+fn read_git_config_text(path: &Path, current: &mut EffectiveGitHooksPath) -> Option<String> {
+    if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) || is_null_device_path(path) {
+        return None;
     }
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => {
             *current = EffectiveGitHooksPath::Indeterminate(format!(
                 "unreadable Git config '{}'; cannot verify effective core.hooksPath",
                 path.display()
             ));
-            return;
+            return None;
         }
     };
     if crate::scan::is_symlink_or_reparse_dir(&meta)
@@ -288,26 +283,227 @@ fn scan_git_config_file_for_hooks_path(
             "refusing symlink or oversized Git config '{}'; cannot verify effective core.hooksPath",
             path.display()
         ));
-        return;
+        return None;
     }
-    let Ok(text) = fs::read_to_string(path) else {
+    match fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "failed to read Git config '{}'; cannot verify effective core.hooksPath",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
+fn has_unclosed_git_quotes(line: &str) -> bool {
+    let mut in_q = false;
+    let mut esc = false;
+    for ch in line.chars() {
+        if esc {
+            esc = false;
+        } else if ch == '\\' && in_q {
+            esc = true;
+        } else if ch == '"' {
+            in_q = !in_q;
+        }
+    }
+    in_q
+}
+
+fn parse_git_config_section_header(
+    after_open: &str,
+    path: &Path,
+    current: &mut EffectiveGitHooksPath,
+) -> Option<GitConfigSection> {
+    let Some((header_raw, rest_raw)) = after_open.split_once(']') else {
         *current = EffectiveGitHooksPath::Indeterminate(format!(
-            "failed to read Git config '{}'; cannot verify effective core.hooksPath",
+            "malformed Git config section header in '{}'; cannot verify effective core.hooksPath",
             path.display()
         ));
+        return None;
+    };
+    let header_low = header_raw.trim().to_ascii_lowercase();
+    let section = if header_low == "core" {
+        GitConfigSection::Core
+    } else if header_low == "extensions" {
+        GitConfigSection::Extensions
+    } else if header_low == "include" {
+        GitConfigSection::Include
+    } else if header_low == "includeif"
+        || header_low.starts_with("includeif ")
+        || header_low.starts_with("includeif\t")
+    {
+        GitConfigSection::IncludeIf
+    } else {
+        GitConfigSection::Other
+    };
+    if !rest_raw.trim().is_empty() && section != GitConfigSection::Other {
+        *current = EffectiveGitHooksPath::Indeterminate(format!(
+            "unsupported inline Git config syntax in '{}'; cannot verify effective core.hooksPath",
+            path.display()
+        ));
+        return None;
+    }
+    Some(section)
+}
+
+fn apply_git_config_bare_key(
+    section: GitConfigSection,
+    line: &str,
+    path: &Path,
+    conditional: bool,
+    current: &mut EffectiveGitHooksPath,
+    wt_flag: &mut Option<&mut bool>,
+) -> bool {
+    if section == GitConfigSection::Extensions && line.eq_ignore_ascii_case("worktreeconfig") {
+        if let Some(flag_ref) = wt_flag.as_deref_mut() {
+            if conditional {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
+                    path.display()
+                ));
+                return false;
+            }
+            *flag_ref = true;
+        }
+    } else if section == GitConfigSection::Core && line.eq_ignore_ascii_case("hookspath") {
+        *current = EffectiveGitHooksPath::Indeterminate(format!(
+            "Git config '{}' defines bare core.hooksPath without a value",
+            path.display()
+        ));
+        return false;
+    }
+    true
+}
+
+struct GitConfigScanContext<'a> {
+    path: &'a Path,
+    base_dir: &'a Path,
+    depth: usize,
+    conditional: bool,
+}
+
+fn apply_git_config_kv(
+    section: GitConfigSection,
+    key_trimmed: &str,
+    val: &str,
+    ctx: &GitConfigScanContext<'_>,
+    current: &mut EffectiveGitHooksPath,
+    wt_flag: &mut Option<&mut bool>,
+) -> bool {
+    let Some(cleaned) = parse_simple_git_config_value(val) else {
+        if matches!(
+            section,
+            GitConfigSection::Core
+                | GitConfigSection::Extensions
+                | GitConfigSection::Include
+                | GitConfigSection::IncludeIf
+        ) && (key_trimmed.eq_ignore_ascii_case("hookspath")
+            || key_trimmed.eq_ignore_ascii_case("worktreeconfig")
+            || key_trimmed.eq_ignore_ascii_case("path"))
+        {
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "Git config '{}' uses backslash escapes or complex quoting for '{key_trimmed}'; cannot statically verify effective core.hooksPath",
+                ctx.path.display()
+            ));
+            return false;
+        }
+        return true;
+    };
+    if section == GitConfigSection::Core && key_trimmed.eq_ignore_ascii_case("hookspath") {
+        if cleaned.is_empty() {
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "Git config '{}' sets an empty core.hooksPath; default .git/hooks is disabled",
+                ctx.path.display()
+            ));
+            return false;
+        }
+        if ctx.conditional {
+            *current = EffectiveGitHooksPath::Indeterminate(format!(
+                "conditional Git [includeIf] in '{}' sets core.hooksPath ('{cleaned}'); cannot statically prove effective hooksPath",
+                ctx.path.display()
+            ));
+            return false;
+        }
+        *current = EffectiveGitHooksPath::Custom(cleaned);
+        return true;
+    }
+    if section == GitConfigSection::Extensions && key_trimmed.eq_ignore_ascii_case("worktreeconfig")
+    {
+        if let Some(flag_ref) = wt_flag.as_deref_mut() {
+            if ctx.conditional {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
+                    ctx.path.display()
+                ));
+                return false;
+            }
+            if let Some(b) = parse_git_config_bool(&cleaned) {
+                *flag_ref = b;
+            } else {
+                *current = EffectiveGitHooksPath::Indeterminate(format!(
+                    "invalid extensions.worktreeConfig value '{cleaned}' in '{}'",
+                    ctx.path.display()
+                ));
+                return false;
+            }
+        }
+        return true;
+    }
+    if cleaned.is_empty()
+        || !matches!(
+            section,
+            GitConfigSection::Include | GitConfigSection::IncludeIf
+        )
+        || !key_trimmed.eq_ignore_ascii_case("path")
+    {
+        return true;
+    }
+    let inc_conditional = ctx.conditional || section == GitConfigSection::IncludeIf;
+    if ctx.depth >= MAX_GIT_CONFIG_INCLUDE_DEPTH {
+        *current = EffectiveGitHooksPath::Indeterminate(format!(
+            "Git config include depth limit exceeded at '{}'",
+            ctx.path.display()
+        ));
+        return false;
+    }
+    let Some(target) = resolve_git_pathname(ctx.base_dir, &cleaned) else {
+        *current = EffectiveGitHooksPath::Indeterminate(format!(
+            "unsupported tilde pathname '{cleaned}' in Git config '{}'; cannot verify effective core.hooksPath",
+            ctx.path.display()
+        ));
+        return false;
+    };
+    scan_git_config_file_for_hooks_path(
+        &target,
+        ctx.depth + 1,
+        inc_conditional,
+        current,
+        wt_flag.as_deref_mut(),
+    );
+    !matches!(current, EffectiveGitHooksPath::Indeterminate(_))
+}
+
+fn scan_git_config_file_for_hooks_path(
+    path: &Path,
+    depth: usize,
+    conditional: bool,
+    current: &mut EffectiveGitHooksPath,
+    worktree_config_enabled: Option<&mut bool>,
+) {
+    let Some(text) = read_git_config_text(path, current) else {
         return;
     };
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Other,
-        Core,
-        Extensions,
-        Include,
-        IncludeIf,
-    }
-    let mut section = Section::Other;
+    let mut section = GitConfigSection::Other;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let ctx = GitConfigScanContext {
+        path,
+        base_dir,
+        depth,
+        conditional,
+    };
     let mut wt_flag = worktree_config_enabled;
 
     for raw_line in text.lines() {
@@ -317,177 +513,130 @@ fn scan_git_config_file_for_hooks_path(
         if line.is_empty() {
             continue;
         }
-        // Fail closed on Git line continuations (`\` at end of line) or unclosed quotes
-        // spanning multiple lines so continued `core.hooksPath` values can never be misparsed.
-        let unclosed_quotes = {
-            let mut in_q = false;
-            let mut esc = false;
-            for ch in line.chars() {
-                if esc {
-                    esc = false;
-                } else if ch == '\\' && in_q {
-                    esc = true;
-                } else if ch == '"' {
-                    in_q = !in_q;
-                }
-            }
-            in_q
-        };
-        if trimmed_raw.trim_end().ends_with('\\') || unclosed_quotes {
+        if trimmed_raw.trim_end().ends_with('\\') || has_unclosed_git_quotes(line) {
             *current = EffectiveGitHooksPath::Indeterminate(format!(
                 "multi-line or backslash-continued Git config syntax in '{}'; cannot statically verify effective core.hooksPath",
                 path.display()
             ));
             return;
         }
-        if line.starts_with('[') {
-            if let Some(close_idx) = line.find(']') {
-                let header = line[1..close_idx].trim();
-                let header_low = header.to_ascii_lowercase();
-                section = if header_low == "core" {
-                    Section::Core
-                } else if header_low == "extensions" {
-                    Section::Extensions
-                } else if header_low == "include" {
-                    Section::Include
-                } else if header_low == "includeif"
-                    || header_low.starts_with("includeif ")
-                    || header_low.starts_with("includeif\t")
-                {
-                    Section::IncludeIf
-                } else {
-                    Section::Other
-                };
-                let rest = line[close_idx + 1..].trim();
-                if rest.is_empty() {
-                    continue;
-                }
-                // Inline key=value on the same line as a `[section]` header: fail closed if
-                // it belongs to a sensitive section (`core`, `extensions`, `include*`).
-                if section != Section::Other {
-                    *current = EffectiveGitHooksPath::Indeterminate(format!(
-                        "unsupported inline Git config syntax in '{}'; cannot verify effective core.hooksPath",
-                        path.display()
-                    ));
-                    return;
-                }
-                continue;
-            }
-            *current = EffectiveGitHooksPath::Indeterminate(format!(
-                "malformed Git config section header in '{}'; cannot verify effective core.hooksPath",
-                path.display()
-            ));
-            return;
+        if let Some(after_open) = line.strip_prefix('[') {
+            let Some(next_section) = parse_git_config_section_header(after_open, path, current)
+            else {
+                return;
+            };
+            section = next_section;
+            continue;
         }
         let Some((key, val)) = line.split_once('=') else {
-            // In Git config, a bare key without `=` is an implicit boolean `true`.
-            if section == Section::Extensions && line.eq_ignore_ascii_case("worktreeconfig") {
-                if let Some(flag_ref) = wt_flag.as_deref_mut() {
-                    if conditional {
-                        *current = EffectiveGitHooksPath::Indeterminate(format!(
-                            "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
-                            path.display()
+            if !apply_git_config_bare_key(section, line, path, conditional, current, &mut wt_flag) {
+                return;
+            }
+            continue;
+        };
+        if !apply_git_config_kv(section, key.trim(), val, &ctx, current, &mut wt_flag) {
+            return;
+        }
+    }
+}
+
+fn scan_system_git_configs(state: &mut EffectiveGitHooksPath) -> Result<(), EffectiveGitHooksPath> {
+    let nosystem = match std::env::var("GIT_CONFIG_NOSYSTEM") {
+        Ok(raw) => match parse_git_config_bool(&raw) {
+            Some(flag) => flag,
+            None => {
+                return Err(EffectiveGitHooksPath::Indeterminate(format!(
+                    "invalid GIT_CONFIG_NOSYSTEM boolean value '{raw}'; cannot verify effective core.hooksPath"
+                )));
+            }
+        },
+        Err(_) => false,
+    };
+    if nosystem {
+        return Ok(());
+    }
+    if let Ok(sys_path) = std::env::var("GIT_CONFIG_SYSTEM") {
+        let trimmed = sys_path.trim();
+        if !trimmed.is_empty() {
+            scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, state, None);
+        }
+        return Ok(());
+    }
+    for sys_cfg in discover_platform_git_system_configs() {
+        let mut candidate_state = EffectiveGitHooksPath::Default;
+        scan_git_config_file_for_hooks_path(&sys_cfg, 0, false, &mut candidate_state, None);
+        match candidate_state {
+            EffectiveGitHooksPath::Default => {}
+            EffectiveGitHooksPath::Custom(hp) => {
+                *state = EffectiveGitHooksPath::Indeterminate(format!(
+                    "system Git config candidate '{}' sets core.hooksPath ('{hp}') without explicit GIT_CONFIG_SYSTEM; cannot statically verify which system config the active git binary reads",
+                    sys_cfg.display()
+                ));
+                break;
+            }
+            EffectiveGitHooksPath::Indeterminate(reason) => {
+                *state = EffectiveGitHooksPath::Indeterminate(reason);
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_git_config_env_overrides(state: &mut EffectiveGitHooksPath) {
+    if let Ok(count_raw) = std::env::var("GIT_CONFIG_COUNT") {
+        match count_raw.trim().parse::<usize>() {
+            Ok(count) if count <= 256 => {
+                for idx in 0..count {
+                    let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{idx}")) else {
+                        *state = EffectiveGitHooksPath::Indeterminate(format!(
+                            "GIT_CONFIG_COUNT={count} but GIT_CONFIG_KEY_{idx} is missing; cannot verify effective core.hooksPath"
+                        ));
+                        return;
+                    };
+                    let key_lc = k.trim().to_ascii_lowercase();
+                    if key_lc == "core.hookspath" {
+                        match std::env::var(format!("GIT_CONFIG_VALUE_{idx}")) {
+                            Ok(v) if !v.is_empty() => {
+                                *state = EffectiveGitHooksPath::Custom(v);
+                            }
+                            _ => {
+                                *state = EffectiveGitHooksPath::Indeterminate(
+                                    "GIT_CONFIG_KEY specifies core.hooksPath with empty/missing value"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    } else if key_lc == "include.path"
+                        || key_lc.starts_with("includeif.")
+                        || key_lc == "extensions.worktreeconfig"
+                    {
+                        *state = EffectiveGitHooksPath::Indeterminate(format!(
+                            "GIT_CONFIG_KEY_{idx} sets '{k}'; cannot statically verify effective core.hooksPath"
                         ));
                         return;
                     }
-                    *flag_ref = true;
-                }
-            } else if section == Section::Core && line.eq_ignore_ascii_case("hookspath") {
-                *current = EffectiveGitHooksPath::Indeterminate(format!(
-                    "Git config '{}' defines bare core.hooksPath without a value",
-                    path.display()
-                ));
-                return;
-            }
-            continue;
-        };
-        let key_trimmed = key.trim();
-        let Some(cleaned) = parse_simple_git_config_value(val) else {
-            if matches!(
-                section,
-                Section::Core | Section::Extensions | Section::Include | Section::IncludeIf
-            ) && (key_trimmed.eq_ignore_ascii_case("hookspath")
-                || key_trimmed.eq_ignore_ascii_case("worktreeconfig")
-                || key_trimmed.eq_ignore_ascii_case("path"))
-            {
-                *current = EffectiveGitHooksPath::Indeterminate(format!(
-                    "Git config '{}' uses backslash escapes or complex quoting for '{key_trimmed}'; cannot statically verify effective core.hooksPath",
-                    path.display()
-                ));
-                return;
-            }
-            continue;
-        };
-        if section == Section::Core && key_trimmed.eq_ignore_ascii_case("hookspath") {
-            if cleaned.is_empty() {
-                *current = EffectiveGitHooksPath::Indeterminate(format!(
-                    "Git config '{}' sets an empty core.hooksPath; default .git/hooks is disabled",
-                    path.display()
-                ));
-                return;
-            }
-            if conditional {
-                *current = EffectiveGitHooksPath::Indeterminate(format!(
-                    "conditional Git [includeIf] in '{}' sets core.hooksPath ('{cleaned}'); cannot statically prove effective hooksPath",
-                    path.display()
-                ));
-                return;
-            }
-            *current = EffectiveGitHooksPath::Custom(cleaned);
-            continue;
-        }
-        if section == Section::Extensions && key_trimmed.eq_ignore_ascii_case("worktreeconfig") {
-            if let Some(flag_ref) = wt_flag.as_deref_mut() {
-                if conditional {
-                    *current = EffectiveGitHooksPath::Indeterminate(format!(
-                        "conditional Git [includeIf] in '{}' sets extensions.worktreeConfig; cannot statically prove effective hooksPath",
-                        path.display()
-                    ));
-                    return;
-                }
-                if let Some(b) = parse_git_config_bool(&cleaned) {
-                    *flag_ref = b;
-                } else {
-                    *current = EffectiveGitHooksPath::Indeterminate(format!(
-                        "invalid extensions.worktreeConfig value '{cleaned}' in '{}'",
-                        path.display()
-                    ));
-                    return;
                 }
             }
-            continue;
+            _ => {
+                *state = EffectiveGitHooksPath::Indeterminate(format!(
+                    "invalid or excessive GIT_CONFIG_COUNT '{count_raw}'; cannot verify effective core.hooksPath"
+                ));
+                return;
+            }
         }
-        if cleaned.is_empty() {
-            continue;
-        }
-        if matches!(section, Section::Include | Section::IncludeIf)
-            && key_trimmed.eq_ignore_ascii_case("path")
+    }
+    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
+        let params_lc = params.to_ascii_lowercase();
+        if params_lc.contains("hookspath")
+            || params_lc.contains("include.")
+            || params_lc.contains("includeif.")
+            || params_lc.contains("worktreeconfig")
         {
-            let inc_conditional = conditional || section == Section::IncludeIf;
-            if depth >= MAX_GIT_CONFIG_INCLUDE_DEPTH {
-                *current = EffectiveGitHooksPath::Indeterminate(format!(
-                    "Git config include depth limit exceeded at '{}'",
-                    path.display()
-                ));
-                return;
-            }
-            let Some(target) = resolve_git_pathname(base_dir, &cleaned) else {
-                *current = EffectiveGitHooksPath::Indeterminate(format!(
-                    "unsupported tilde pathname '{cleaned}' in Git config '{}'; cannot verify effective core.hooksPath",
-                    path.display()
-                ));
-                return;
-            };
-            scan_git_config_file_for_hooks_path(
-                &target,
-                depth + 1,
-                inc_conditional,
-                current,
-                wt_flag.as_deref_mut(),
+            *state = EffectiveGitHooksPath::Indeterminate(
+                "GIT_CONFIG_PARAMETERS overrides hooksPath, include, or worktreeConfig; cannot statically verify effective hooksPath"
+                    .to_string(),
             );
-            if matches!(current, EffectiveGitHooksPath::Indeterminate(_)) {
-                return;
-            }
         }
     }
 }
@@ -498,52 +647,10 @@ fn scan_git_config_file_for_hooks_path(
 pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksPath {
     let mut state = EffectiveGitHooksPath::Default;
 
-    // 1. System config (unless GIT_CONFIG_NOSYSTEM evaluates to Git boolean true; fail closed on invalid values)
-    let nosystem = match std::env::var("GIT_CONFIG_NOSYSTEM") {
-        Ok(raw) => match parse_git_config_bool(&raw) {
-            Some(flag) => flag,
-            None => {
-                return EffectiveGitHooksPath::Indeterminate(format!(
-                    "invalid GIT_CONFIG_NOSYSTEM boolean value '{raw}'; cannot verify effective core.hooksPath"
-                ));
-            }
-        },
-        Err(_) => false,
-    };
-    if !nosystem {
-        if let Ok(sys_path) = std::env::var("GIT_CONFIG_SYSTEM") {
-            let trimmed = sys_path.trim();
-            if !trimmed.is_empty() {
-                scan_git_config_file_for_hooks_path(Path::new(trimmed), 0, false, &mut state, None);
-            }
-        } else {
-            // Without an explicit `GIT_CONFIG_SYSTEM`, we cannot statically know which platform
-            // system config path the active `git` binary was compiled to read. Scan every
-            // candidate independently and fail closed if ANY candidate defines `core.hooksPath`
-            // (or is indeterminate), so an inactive stale system config can never inject a
-            // contributor-controlled decoy `hooksPath`.
-            for sys_cfg in discover_platform_git_system_configs() {
-                let mut candidate_state = EffectiveGitHooksPath::Default;
-                scan_git_config_file_for_hooks_path(&sys_cfg, 0, false, &mut candidate_state, None);
-                match candidate_state {
-                    EffectiveGitHooksPath::Default => {}
-                    EffectiveGitHooksPath::Custom(hp) => {
-                        state = EffectiveGitHooksPath::Indeterminate(format!(
-                            "system Git config candidate '{}' sets core.hooksPath ('{hp}') without explicit GIT_CONFIG_SYSTEM; cannot statically verify which system config the active git binary reads",
-                            sys_cfg.display()
-                        ));
-                        break;
-                    }
-                    EffectiveGitHooksPath::Indeterminate(reason) => {
-                        state = EffectiveGitHooksPath::Indeterminate(reason);
-                        break;
-                    }
-                }
-            }
-        }
+    if let Err(early) = scan_system_git_configs(&mut state) {
+        return early;
     }
 
-    // 2. Global user config (`GIT_CONFIG_GLOBAL`, or XDG + `~/.gitconfig`)
     if let Ok(global_path) = std::env::var("GIT_CONFIG_GLOBAL") {
         let trimmed = global_path.trim();
         if !trimmed.is_empty() {
@@ -572,7 +679,6 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
         }
     }
 
-    // 3. Repository common config (also resolves `extensions.worktreeConfig`)
     let mut worktree_config_enabled = false;
     scan_git_config_file_for_hooks_path(
         &info.common_dir.join("config"),
@@ -582,7 +688,6 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
         Some(&mut worktree_config_enabled),
     );
 
-    // 4. Worktree-local config (Git ONLY reads `config.worktree` when `extensions.worktreeConfig` is enabled)
     if worktree_config_enabled {
         scan_git_config_file_for_hooks_path(
             &info.git_dir.join("config.worktree"),
@@ -593,60 +698,7 @@ pub fn resolve_effective_git_hooks_path(info: &GitDirInfo) -> EffectiveGitHooksP
         );
     }
 
-    // 5. Environment overrides (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_PARAMETERS`)
-    if let Ok(count_raw) = std::env::var("GIT_CONFIG_COUNT") {
-        match count_raw.trim().parse::<usize>() {
-            Ok(count) if count <= 256 => {
-                for idx in 0..count {
-                    let Ok(k) = std::env::var(format!("GIT_CONFIG_KEY_{idx}")) else {
-                        return EffectiveGitHooksPath::Indeterminate(format!(
-                            "GIT_CONFIG_COUNT={count} but GIT_CONFIG_KEY_{idx} is missing; cannot verify effective core.hooksPath"
-                        ));
-                    };
-                    let key_lc = k.trim().to_ascii_lowercase();
-                    if key_lc == "core.hookspath" {
-                        match std::env::var(format!("GIT_CONFIG_VALUE_{idx}")) {
-                            Ok(v) if !v.is_empty() => {
-                                state = EffectiveGitHooksPath::Custom(v);
-                            }
-                            _ => {
-                                state = EffectiveGitHooksPath::Indeterminate(
-                                    "GIT_CONFIG_KEY specifies core.hooksPath with empty/missing value"
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    } else if key_lc == "include.path"
-                        || key_lc.starts_with("includeif.")
-                        || key_lc == "extensions.worktreeconfig"
-                    {
-                        return EffectiveGitHooksPath::Indeterminate(format!(
-                            "GIT_CONFIG_KEY_{idx} sets '{k}'; cannot statically verify effective core.hooksPath"
-                        ));
-                    }
-                }
-            }
-            _ => {
-                return EffectiveGitHooksPath::Indeterminate(format!(
-                    "invalid or excessive GIT_CONFIG_COUNT '{count_raw}'; cannot verify effective core.hooksPath"
-                ));
-            }
-        }
-    }
-    if let Ok(params) = std::env::var("GIT_CONFIG_PARAMETERS") {
-        let params_lc = params.to_ascii_lowercase();
-        if params_lc.contains("hookspath")
-            || params_lc.contains("include.")
-            || params_lc.contains("includeif.")
-            || params_lc.contains("worktreeconfig")
-        {
-            state = EffectiveGitHooksPath::Indeterminate(
-                "GIT_CONFIG_PARAMETERS overrides hooksPath, include, or worktreeConfig; cannot statically verify effective hooksPath"
-                    .to_string(),
-            );
-        }
-    }
-
+    apply_git_config_env_overrides(&mut state);
     state
 }
 
