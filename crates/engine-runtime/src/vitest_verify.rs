@@ -340,26 +340,7 @@ struct ReporterMeta {
 }
 
 fn summarize_text(text: &str) -> String {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let joined = trimmed
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(3)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    let mut out = String::new();
-    let mut chars = joined.chars();
-    for ch in chars.by_ref().take(240) {
-        out.push(ch);
-    }
-    if chars.next().is_some() {
-        out.push_str("...");
-    }
-    out
+    crate::cargo_verify::summarize_output_lines(text, 3, 240)
 }
 
 fn strip_windows_verbatim_prefix(raw: &str) -> &str {

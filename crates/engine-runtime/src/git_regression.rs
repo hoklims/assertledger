@@ -1607,39 +1607,6 @@ struct InlineRustHostModuleDecl {
     preserved_attrs: Vec<String>,
 }
 
-fn skip_rust_raw_string_bytes(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    if matches!(bytes.get(i), Some(b'b' | b'c')) {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'r') {
-        return None;
-    }
-    i += 1;
-    let mut hashes = 0usize;
-    while bytes.get(i) == Some(&b'#') {
-        hashes += 1;
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b'"') {
-        return None;
-    }
-    i += 1;
-    while let Some(&b) = bytes.get(i) {
-        if b == b'"' {
-            let mut matched = 0usize;
-            while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
-                matched += 1;
-            }
-            if matched == hashes {
-                return Some(i + 1 + hashes);
-            }
-        }
-        i += 1;
-    }
-    Some(bytes.len())
-}
-
 fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     let len = bytes.len();
     let b = *bytes.get(i)?;
@@ -1667,7 +1634,7 @@ fn skip_rust_non_code(bytes: &[u8], i: usize) -> Option<usize> {
         return Some(j);
     }
     if (b == b'r' || (matches!(b, b'b' | b'c') && bytes.get(i + 1) == Some(&b'r')))
-        && let Some(end) = skip_rust_raw_string_bytes(bytes, i)
+        && let Some(end) = crate::cargo_verify::skip_rust_raw_string(bytes, i)
     {
         return Some(end);
     }
