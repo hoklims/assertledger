@@ -13,8 +13,6 @@
 //!   `ASSERTLEDGER_CONFIG_DIR` is explicitly set, so non-TTY scripts, CI pipelines, and
 //!   automated tests remain 100% deterministic.
 
-#![forbid(unsafe_code)]
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

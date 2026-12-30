@@ -1,7 +1,5 @@
 //! Per-subcommand `--help` usage text and help-flag detection.
 
-#![forbid(unsafe_code)]
-
 use super::*;
 
 pub(super) const CHECK_USAGE: &str = "\

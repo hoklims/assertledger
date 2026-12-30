@@ -43,8 +43,8 @@
   "units": [
     {
       "name": "contracts",
-      "crate": "contracts-rs",
-      "path": "../contracts-rs",
+      "crate": "assertledger-contracts",
+      "path": "../contracts",
       "commands": [
         "schema"
       ],
@@ -52,8 +52,8 @@
     },
     {
       "name": "diagnostics",
-      "crate": "diagnostics-rs",
-      "path": "../diagnostics-rs",
+      "crate": "assertledger-diagnostics",
+      "path": "../diagnostics",
       "commands": [
         "explain"
       ],
@@ -61,8 +61,8 @@
     },
     {
       "name": "core",
-      "crate": "core-rs",
-      "path": "../core-rs",
+      "crate": "assertledger-core",
+      "path": "../core",
       "commands": [
         "replay",
         "export",
@@ -85,8 +85,8 @@
     },
     {
       "name": "evaluation",
-      "crate": "evaluation-rs",
-      "path": "../evaluation-rs",
+      "crate": "assertledger-evaluation",
+      "path": "../evaluation",
       "commands": [
         "corpus-experiment-replay",
         "corpus-status",
@@ -97,8 +97,8 @@
     },
     {
       "name": "engine",
-      "crate": "engine-rs",
-      "path": "../engine-rs",
+      "crate": "assertledger-engine",
+      "path": "../engine",
       "commands": [
         "doctor",
         "setup",

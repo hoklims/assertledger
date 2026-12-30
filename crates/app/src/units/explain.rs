@@ -2,8 +2,8 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use assertledger_diagnostics::{explain_reason_codes, render_diagnostics_slice};
 use clap::ArgMatches;
-use diagnostics_rs::{explain_reason_codes, render_diagnostics_slice};
 
 use crate::units::usage::USAGE;
 

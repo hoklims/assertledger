@@ -1,0 +1,27 @@
+[package]
+name = "assertledger-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version = "1.97"
+publish = false
+description = "Pure deterministic evidence, verdict, digest, and qualification logic for AssertLedger"
+
+[dependencies]
+assertledger-contracts = { path = "../contracts" }
+base64 = "0.23"
+ed25519-dalek = { version = "3", features = ["pkcs8", "pem"] }
+indexmap = { version = "2", features = ["serde"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "unbounded_depth"] }
+sha2 = "0.11"
+unicode-normalization = "0.1"
+url = "2"
+
+[dev-dependencies]
+flate2 = "1"
+
+[lints]
+workspace = true

@@ -2,8 +2,8 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use assertledger_contracts::schemas::{format_schema_compact, schema_by_cli_name};
 use clap::ArgMatches;
-use contracts_rs::schemas::{format_schema_compact, schema_by_cli_name};
 
 use crate::units::usage::USAGE;
 

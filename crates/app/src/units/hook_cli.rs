@@ -4,14 +4,12 @@
 //! executes pure-Rust in-memory cryptographic replay, and emits harness-native output.
 //! Advisory (non-blocking) by default unless `--strict` is explicitly requested.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::evidence::replay_evidence_manifest;
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::evidence::replay_evidence_manifest;
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -234,7 +232,7 @@ fn parse_stdin_context(raw: &[u8]) -> StdinHookContext {
 
 fn is_symlink_or_reparse(path: &Path) -> bool {
     fs::symlink_metadata(path)
-        .map(|m| engine_rs::scan::is_symlink_or_reparse_dir(&m))
+        .map(|m| assertledger_engine::scan::is_symlink_or_reparse_dir(&m))
         .unwrap_or(false)
 }
 
@@ -245,7 +243,7 @@ fn read_last_hook_fingerprint(root: &Path) -> Option<String> {
     }
     let state_path = root.join(HOOK_STATE_REL_PATH);
     let meta = fs::symlink_metadata(&state_path).ok()?;
-    if engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+    if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta)
         || !meta.file_type().is_file()
         || meta.len() > MAX_HOOK_STATE_BYTES
     {
@@ -286,7 +284,7 @@ fn manifest_digest_hint(path: &Path) -> String {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return "missing".to_string();
     };
-    if engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+    if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta)
         || !meta.file_type().is_file()
         || meta.len() > MAX_MANIFEST_BYTES as u64
     {
@@ -295,7 +293,7 @@ fn manifest_digest_hint(path: &Path) -> String {
     let Ok(raw) = fs::read(path) else {
         return "unreadable".to_string();
     };
-    engine_rs::common::sha256_bytes(&raw)
+    assertledger_engine::common::sha256_bytes(&raw)
 }
 
 fn read_bounded_stdin_safe() -> Vec<u8> {
@@ -524,7 +522,7 @@ pub fn run_hook_with_io(
             evaluate_manifest_file(&found_path, &rel_label, &effective_root, lang);
         (st, sum, sig, fresh)
     } else {
-        let missing_summary = if engine_rs::plug::resolve_git_dirs(&effective_root)
+        let missing_summary = if assertledger_engine::plug::resolve_git_dirs(&effective_root)
             .is_some_and(|git| git.is_worktree)
         {
             brief::render_missing_worktree_manifest_brief(lang)
@@ -557,7 +555,8 @@ pub fn run_hook_with_io(
     };
     let git_head_sig = format!(
         "{}|{}",
-        engine_rs::plug::read_git_head_oid(&effective_root).unwrap_or_else(|| "no-git".to_string()),
+        assertledger_engine::plug::read_git_head_oid(&effective_root)
+            .unwrap_or_else(|| "no-git".to_string()),
         freshness_sig
     );
 

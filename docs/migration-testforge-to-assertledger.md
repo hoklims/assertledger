@@ -20,12 +20,12 @@ compatibility and are **not** renamed by this migration:
 | Identifier | Value | Where |
 | --- | --- | --- |
 | Schema `$id` domain | `https://testforge.dev/schemas/...` | every published JSON Schema |
-| H3 payload schema domain | `https://testforge.dev/payloads/...` | `crates/contracts-rs` |
+| H3 payload schema domain | `https://testforge.dev/payloads/...` | `crates/contracts` |
 | Structured-command adapter kind | `"testforge-command"` | verification request/manifest `adapter.kind` |
 | Reserved environment prefix | `TESTFORGE_*` | `RESERVED_ENVIRONMENT_VARIABLE` allowlist rejection |
-| Corpus allocation canonicalization domain | `"TESTFORGE_AGENTIC_CORPUS_CASE_V1"` | `crates/contracts-rs` |
-| Observation taxonomy domain | `"TESTFORGE_OBSERVATION_V1"` | `crates/contracts-rs` |
-| H3 structured-result protocol | `"TESTFORGE_H3_STRUCTURED_RESULT_V1"` | `crates/contracts-rs` |
+| Corpus allocation canonicalization domain | `"TESTFORGE_AGENTIC_CORPUS_CASE_V1"` | `crates/contracts` |
+| Observation taxonomy domain | `"TESTFORGE_OBSERVATION_V1"` | `crates/contracts` |
+| H3 structured-result protocol | `"TESTFORGE_H3_STRUCTURED_RESULT_V1"` | `crates/contracts` |
 | Evidence context engine name | `"testforge"` | `evidenceContext.engine.name` in every manifest |
 | Repository-digest exclusion directory | `.testforge` | repository analyzer default excludes |
 | All published schema bytes and conformance bundle digests | unchanged | `schemas/`, `conformance/v1/` |
@@ -42,8 +42,8 @@ compatibility break under [AGENTS.md](../AGENTS.md). This migration deliberately
 | MCP tool names | `assertledger_*` | `testforge_*` — every tool is registered twice with the exact same handler and tool configuration; every pair except the variable schema-document lookup also shares one output-schema object |
 | JS/TS npm package & SDK (`v1`/`v2` only) | — *(retired in v3.0.0)* | `AssertLedger` / `TestForge` SDK classes and `createAssertLedgerServer` / `createTestForgeServer` factories were retired with the Node.js runtime in v3.0.0 |
 
-Every alias pair calls the identical underlying function. None of the facades (`crates/sdk-rs`,
-`crates/app`, `crates/mcp-rs`) reimplement a gate, a schema, or a digest computation for either name.
+Every alias pair calls the identical underlying function. None of the facades (`crates/sdk`,
+`crates/app`, `crates/mcp`) reimplement a gate, a schema, or a digest computation for either name.
 
 ## What operators and integrators should do
 

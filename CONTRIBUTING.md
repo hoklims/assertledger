@@ -17,12 +17,12 @@ end-to-end verification against JS/TS target repositories or container-isolated 
 1. Read `AGENTS.md`, `docs/architecture.md`, `docs/proof-model.md`, and `docs/adr/rust-migration.md`.
 2. Add or update a failing behavioral test for any public contract change.
 3. Respect crate boundaries:
-   - Keep deterministic decision logic in `crates/core-rs` (pure: no I/O, clock, or randomness).
-   - Keep wire contracts and embedded schemas (`schemas/`) in `crates/contracts-rs`.
-   - Keep pure/static analysis and planning in `crates/engine-rs`.
-   - Keep subprocess execution and target test runners in `crates/engine-runtime-rs` using argv-only
+   - Keep deterministic decision logic in `crates/core` (pure: no I/O, clock, or randomness).
+   - Keep wire contracts and embedded schemas (`schemas/`) in `crates/contracts`.
+   - Keep pure/static analysis and planning in `crates/engine`.
+   - Keep subprocess execution and target test runners in `crates/engine-runtime` using argv-only
      `std::process::Command::new` (zero shell strings).
-   - Keep `crates/sdk-rs`, `crates/mcp-rs`, and `crates/app` as thin facades that never reimplement gates.
+   - Keep `crates/sdk`, `crates/mcp`, and `crates/app` as thin facades that never reimplement gates.
 4. Preserve `#![forbid(unsafe_code)]` at the crate root of all 12 workspace crates.
 5. Run the complete local Rust gate and include relevant evidence in the pull request:
 

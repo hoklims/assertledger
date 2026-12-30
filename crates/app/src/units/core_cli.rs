@@ -1,29 +1,29 @@
-#![forbid(unsafe_code)]
-
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::ArgMatches;
-use core_rs::benchmark::{
+use assertledger_core::benchmark::{
     create_agentic_benchmark, replay_agentic_benchmark, replay_agentic_benchmark_acquisition,
 };
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::contracts::qualification::validate_qualification_expected_domain;
-use core_rs::corpus::{create_agentic_corpus_allocation, replay_agentic_corpus_allocation};
-use core_rs::evidence::replay_evidence_manifest;
-use core_rs::export::{
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::contracts::qualification::validate_qualification_expected_domain;
+use assertledger_core::corpus::{
+    create_agentic_corpus_allocation, replay_agentic_corpus_allocation,
+};
+use assertledger_core::evidence::replay_evidence_manifest;
+use assertledger_core::export::{
     create_evidence_export, create_evidence_provider_manifest, replay_evidence_export,
 };
-use core_rs::profile::{
+use assertledger_core::profile::{
     create_agentic_profile, create_agentic_profile_v2, replay_agentic_profile,
     replay_agentic_profile_v2,
 };
-use core_rs::qualification::{
+use assertledger_core::qualification::{
     admit_qualification_ci, replay_qualification_receipt, seal_qualification_plan,
 };
+use clap::ArgMatches;
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -323,10 +323,11 @@ fn qualification_decision_exit_code(decision: &str) -> ExitCode {
 }
 
 fn build_provider_manifest() -> Result<Value, String> {
-    let source_revision = serde_json::to_value(build_info_rs::ASSERTLEDGER_SOURCE_REVISION)
-        .map_err(|err| err.to_string())?;
+    let source_revision =
+        serde_json::to_value(assertledger_build_info::ASSERTLEDGER_SOURCE_REVISION)
+            .map_err(|err| err.to_string())?;
     let identity = json!({
-        "version": version_rs::ASSERTLEDGER_VERSION,
+        "version": assertledger_version::ASSERTLEDGER_VERSION,
         "sourceRevision": source_revision,
         "adapters": [
             {
@@ -965,7 +966,7 @@ mod tests {
         assert_eq!(manifest["provider"]["name"], "assertledger");
         assert_eq!(
             manifest["provider"]["version"],
-            version_rs::ASSERTLEDGER_VERSION
+            assertledger_version::ASSERTLEDGER_VERSION
         );
         assert!(manifest["manifestDigest"].as_str().is_some());
         Ok(())

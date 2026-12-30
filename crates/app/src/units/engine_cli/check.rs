@@ -1,7 +1,5 @@
 //! `assertledger check` argument parsing, auto-discovery, and error formatting.
 
-#![forbid(unsafe_code)]
-
 use super::*;
 
 pub(super) const MAX_AUTO_BASE_TESTS: usize = 5;
@@ -59,7 +57,7 @@ pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &
     let full_test = repository.join(test_path);
     if let Ok(text) = fs::read_to_string(&full_test)
         && let Ok(specs) =
-            engine_rs::test_closure::init_javascript_module_specifiers(&text, test_path)
+            assertledger_engine::test_closure::init_javascript_module_specifiers(&text, test_path)
     {
         if specs.iter().any(|spec| spec == "vitest") {
             return "vitest";
@@ -159,7 +157,9 @@ pub(super) fn emit_check_error(
             "Check the reported world/outcome (for slow Rust builds increase '--timeout-ms', or verify '--base-test' passes on all three revisions).",
         ),
         other => {
-            if let Some(entry) = contracts_rs::diagnostic_catalogue::lookup_diagnostic(other) {
+            if let Some(entry) =
+                assertledger_contracts::diagnostic_catalogue::lookup_diagnostic(other)
+            {
                 let mut next = entry.next_action.to_string();
                 if matches!(
                     other,
@@ -327,9 +327,11 @@ pub(super) fn detect_configured_base_tests(
                             continue;
                         }
                         if let Ok(src) = read_bounded_utf8(&path, 262_144)
-                            && engine_runtime_rs::cargo_verify::extract_rust_test_names(&src)
-                                .iter()
-                                .any(|n| wanted.contains(n.as_str()))
+                            && assertledger_engine_runtime::cargo_verify::extract_rust_test_names(
+                                &src,
+                            )
+                            .iter()
+                            .any(|n| wanted.contains(n.as_str()))
                         {
                             rs_files.push(rel);
                         }
@@ -368,7 +370,7 @@ pub(super) fn detect_configured_base_tests(
                 if is_auto_discoverable_regression_test_path(rel) {
                     candidate_rel_paths.push(rel.clone());
                 } else if target_adapter == "cargo-test"
-                    && engine_runtime_rs::git_regression::is_rust_src_file(rel)
+                    && assertledger_engine_runtime::git_regression::is_rust_src_file(rel)
                 {
                     rust_src_fallback_paths.push(rel.clone());
                 }
@@ -404,7 +406,7 @@ pub(super) fn detect_configured_base_tests(
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
-                if engine_rs::scan::is_symlink_or_reparse_dir(&meta) {
+                if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta) {
                     continue;
                 }
                 if meta.file_type().is_dir() {
@@ -446,7 +448,8 @@ pub(super) fn detect_configured_base_tests(
             let path = repository.join(&rel);
             let has_rust_tests = read_bounded_utf8(&path, 262_144)
                 .map(|src| {
-                    !engine_runtime_rs::cargo_verify::extract_rust_test_names(&src).is_empty()
+                    !assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&src)
+                        .is_empty()
                 })
                 .unwrap_or(false);
             if !has_rust_tests {
@@ -476,7 +479,8 @@ pub(super) fn detect_configured_base_tests(
             let path = repository.join(&rel);
             let has_rust_tests = read_bounded_utf8(&path, 262_144)
                 .map(|src| {
-                    !engine_runtime_rs::cargo_verify::extract_rust_test_names(&src).is_empty()
+                    !assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&src)
+                        .is_empty()
                 })
                 .unwrap_or(false);
             if has_rust_tests {
@@ -649,8 +653,10 @@ pub(super) fn parse_check_arguments(
     } else {
         explicit_tests.drain(1..).collect()
     };
-    let tests =
-        engine_runtime_rs::git_regression::validate_git_regression_test_paths(&test, &extra_tests)?;
+    let tests = assertledger_engine_runtime::git_regression::validate_git_regression_test_paths(
+        &test,
+        &extra_tests,
+    )?;
     let test = tests[0].clone();
     let extra_tests = tests[1..].to_vec();
     let selected_adapter = if extra_tests.is_empty() {
@@ -658,7 +664,7 @@ pub(super) fn parse_check_arguments(
     } else {
         Some(
             block_on_future(
-                engine_runtime_rs::git_regression::detect_git_regression_adapters_at_revision(
+                assertledger_engine_runtime::git_regression::detect_git_regression_adapters_at_revision(
                     &resolved_repo,
                     after.as_deref().unwrap_or("HEAD"),
                     &tests,
@@ -686,10 +692,11 @@ pub(super) fn parse_check_arguments(
             (detected, note)
         }
     };
-    let base_tests = engine_runtime_rs::git_regression::validate_git_regression_base_test_paths(
-        &tests,
-        &base_tests,
-    )?;
+    let base_tests =
+        assertledger_engine_runtime::git_regression::validate_git_regression_base_test_paths(
+            &tests,
+            &base_tests,
+        )?;
     let adapter = if extra_tests.is_empty() && !resolved_repo.join(".git").exists() {
         let adapter = detect_check_adapter_kind(&resolved_repo, &test);
         if base_tests
@@ -701,7 +708,7 @@ pub(super) fn parse_check_arguments(
         adapter
     } else {
         block_on_future(
-            engine_runtime_rs::git_regression::detect_git_regression_adapters_at_revision(
+            assertledger_engine_runtime::git_regression::detect_git_regression_adapters_at_revision(
                 &resolved_repo,
                 after.as_deref().unwrap_or("HEAD"),
                 &tests,

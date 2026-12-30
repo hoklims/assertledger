@@ -1,7 +1,5 @@
 //! Client integration (`connect` / `disconnect` / `setup`) planners and config builders.
 
-#![forbid(unsafe_code)]
-
 use super::*;
 
 // ---- CLIENT CONNECT / DISCONNECT / SETUP (pure-Rust executable launch) ----
@@ -98,13 +96,13 @@ pub(super) fn client_requires_skill(client: &str) -> bool {
 
 pub(super) fn packaged_skill(executable: &Path) -> Result<String, String> {
     let Some(pkg_root) = executable.parent().and_then(Path::parent) else {
-        return Ok(engine_rs::assets::PACKAGED_SKILL_MD.to_string());
+        return Ok(assertledger_engine::assets::PACKAGED_SKILL_MD.to_string());
     };
     let skill_path = pkg_root.join("integrations").join("skill").join("SKILL.md");
     let meta = match fs::symlink_metadata(&skill_path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(engine_rs::assets::PACKAGED_SKILL_MD.to_string());
+            return Ok(assertledger_engine::assets::PACKAGED_SKILL_MD.to_string());
         }
         Err(e) => return Err(e.to_string()),
     };

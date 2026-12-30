@@ -3,13 +3,11 @@
 //! Designed for 3-5 line outputs (< 60 tokens), zero ANSI escape sequences, zero emojis,
 //! and plain-language explanations of AssertLedger reason codes.
 
-#![forbid(unsafe_code)]
-
 use std::collections::HashSet;
 
-use engine_rs::demo::FixtureDemoResult;
-use engine_rs::plug::PlugResult;
-use engine_rs::runtime_doctor::RuntimeDoctorResult;
+use assertledger_engine::demo::FixtureDemoResult;
+use assertledger_engine::plug::PlugResult;
+use assertledger_engine::runtime_doctor::RuntimeDoctorResult;
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

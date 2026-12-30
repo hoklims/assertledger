@@ -1,15 +1,13 @@
-#![forbid(unsafe_code)]
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use clap::ArgMatches;
-use mcp_rs::{
+use assertledger_mcp::{
     AssertLedgerServerOptions, MCP_ROOT_NOT_DIRECTORY, McpCliError, parse_mcp_cli_args,
     resolve_path_like_node, serve_stdio,
 };
+use clap::ArgMatches;
 
 use crate::units::usage::USAGE;
 

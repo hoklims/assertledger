@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 /// Exact `USAGE` string from `src/cli.ts`, using explicit `\n` so line endings stay LF on Windows.
 pub const USAGE: &str = concat!(
     "Usage: assertledger <command> [arguments] [--json]\n",

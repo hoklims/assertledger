@@ -1,17 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/version-rs",
-    "crates/build-info-rs",
-    "crates/contracts-rs",
-    "crates/diagnostics-rs",
-    "crates/core-rs",
-    "crates/proof-planner-rs",
-    "crates/evaluation-rs",
-    "crates/engine-rs",
-    "crates/engine-runtime-rs",
-    "crates/sdk-rs",
-    "crates/mcp-rs",
+    "crates/version",
+    "crates/build-info",
+    "crates/contracts",
+    "crates/diagnostics",
+    "crates/core",
+    "crates/proof-planner",
+    "crates/evaluation",
+    "crates/engine",
+    "crates/engine-runtime",
+    "crates/sdk",
+    "crates/mcp",
     "crates/app",
 ]
 
@@ -20,6 +20,14 @@ version = "3.18.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/hoklims/assertledger"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [profile.release]
 lto = "thin"

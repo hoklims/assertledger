@@ -1,7 +1,5 @@
 //! Standalone Proof Explorer HTML renderer and `assertledger view` command.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};

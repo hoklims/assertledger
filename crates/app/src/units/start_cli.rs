@@ -14,26 +14,24 @@
 //! - Never enables `--allow-unsafe-execution` in MCP configs; `--gate` (`--strict`) is opt-in only.
 //! - ANSI styling is emitted ONLY when stdout is a TTY (or `--color`), never in `--json` or pipes.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::evidence::replay_evidence_manifest;
-use engine_rs::common::node_realpath;
-use engine_rs::demo::run_fixture_demo_with;
-use engine_rs::plug::{
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::evidence::replay_evidence_manifest;
+use assertledger_engine::common::node_realpath;
+use assertledger_engine::demo::run_fixture_demo_with;
+use assertledger_engine::plug::{
     Harness, HarnessSelection, PlugResult, detect_harnesses, plug_repository_for_harnesses,
     plug_repository_with_gate, read_plug_gate_status,
 };
-use engine_rs::scan::{
+use assertledger_engine::scan::{
     LanguageStat, RepositoryScanOptions, SkippedEntry, TestHygieneSummary,
     inspect_repository_universal,
 };
-use engine_runtime_rs::verify::{VerifyCampaignOptions, verify_campaign};
+use assertledger_engine_runtime::verify::{VerifyCampaignOptions, verify_campaign};
 use serde_json::{Value, json};
 
 use std::time::Duration;
@@ -1493,7 +1491,7 @@ pub fn run_start_interactive(
 
         let payload = json!({
             "schemaVersion": "1.0.0",
-            "version": version_rs::ASSERTLEDGER_VERSION,
+            "version": assertledger_version::ASSERTLEDGER_VERSION,
             "tone": tone.as_str(),
             "repository": root.to_string_lossy(),
             "maturity": {
@@ -1711,7 +1709,10 @@ fn render_guided_human(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("repository");
-    let title = format!("AssertLedger {}", version_rs::ASSERTLEDGER_VERSION);
+    let title = format!(
+        "AssertLedger {}",
+        assertledger_version::ASSERTLEDGER_VERSION
+    );
     let bar = style.progress_bar(maturity.score, maturity.max_score, 10);
 
     match lang {
@@ -2523,7 +2524,10 @@ fn render_guided_human_friendly(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("repository");
-    let title = format!("AssertLedger {}", version_rs::ASSERTLEDGER_VERSION);
+    let title = format!(
+        "AssertLedger {}",
+        assertledger_version::ASSERTLEDGER_VERSION
+    );
     let bar = style.progress_bar(maturity.score, maturity.max_score, 10);
     let ai_prompt = build_ai_assistant_prompt(test_hygiene, lang);
 

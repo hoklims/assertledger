@@ -1,7 +1,5 @@
 //! Unit tests for `engine_cli`.
 
-#![forbid(unsafe_code)]
-
 use super::*;
 
 fn s_args(items: &[&str]) -> Vec<String> {
@@ -699,8 +697,10 @@ fn interactive_config_update_prompt_respects_default_no_and_applies_on_affirmati
     let (conflict, _) = initialize_repository_cli(&root_str, &check_opts, &mut diff).unwrap();
     assert_eq!(conflict["status"], "CONFLICT");
     assert!(
-        contracts_rs::parsers::repository::parse_versioned_repository_init_result(&conflict)
-            .is_ok(),
+        assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(
+            &conflict
+        )
+        .is_ok(),
         "CONFLICT result must stay schema-valid: {conflict}"
     );
     assert!(
@@ -1128,8 +1128,8 @@ fn v3_11_check_dry_run_json_errors_proximity_base_tests_audit_and_subpath_exclud
     .unwrap();
 
     // 1. Subpath exclude skips rust/target cleanly
-    let ex = engine_rs::engine::effective_excludes(&["rust/target".to_string()]).unwrap();
-    let inv = engine_rs::engine::walk_files(&repo, &ex, false, None).unwrap();
+    let ex = assertledger_engine::engine::effective_excludes(&["rust/target".to_string()]).unwrap();
+    let inv = assertledger_engine::engine::walk_files(&repo, &ex, false, None).unwrap();
     assert!(
         !inv.files.iter().any(|f| f.contains("rust/target")),
         "subpath exclude must skip rust/target: {:?}",
@@ -1325,7 +1325,10 @@ fn bun_monorepo_root_authority_resolves_primary_framework_and_keeps_ambiguous_re
         json!(["FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY"])
     );
     assert!(
-        contracts_rs::parsers::repository::parse_versioned_repository_init_result(&doc_res).is_ok(),
+        assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(
+            &doc_res
+        )
+        .is_ok(),
         "Bun monorepo doctor result must be strictly schema-valid: {doc_res}"
     );
 

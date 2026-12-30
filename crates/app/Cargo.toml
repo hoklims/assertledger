@@ -12,15 +12,18 @@ name = "assertledger"
 path = "src/main.rs"
 
 [dependencies]
-build-info-rs = { path = "../build-info-rs" }
+assertledger-build-info = { path = "../build-info" }
+assertledger-contracts = { path = "../contracts" }
+assertledger-core = { path = "../core" }
+assertledger-diagnostics = { path = "../diagnostics" }
+assertledger-engine = { path = "../engine" }
+assertledger-engine-runtime = { path = "../engine-runtime" }
+assertledger-evaluation = { path = "../evaluation" }
+assertledger-mcp = { path = "../mcp" }
+assertledger-version = { path = "../version" }
 clap = "4"
-contracts-rs = { path = "../contracts-rs" }
-core-rs = { path = "../core-rs" }
-diagnostics-rs = { path = "../diagnostics-rs" }
-engine-rs = { path = "../engine-rs" }
-engine-runtime-rs = { path = "../engine-runtime-rs" }
-evaluation-rs = { path = "../evaluation-rs" }
-mcp-rs = { path = "../mcp-rs" }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
-version-rs = { path = "../version-rs" }
+
+[lints]
+workspace = true

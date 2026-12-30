@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use core_rs::canonical::sha256_canonical;
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::evidence::{decide_evidence, replay_evidence_manifest, seal_manifest_artifact};
+use assertledger_core::canonical::sha256_canonical;
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::evidence::{
+    decide_evidence, replay_evidence_manifest, seal_manifest_artifact,
+};
 use serde_json::{Value, json};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

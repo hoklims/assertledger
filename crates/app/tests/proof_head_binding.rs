@@ -516,7 +516,7 @@ fn a_submodule_bump_is_a_change_even_when_the_repository_hides_it() {
         "the repository setting must hide the bump for this witness to mean anything"
     );
     assert!(
-        !engine_runtime_rs::head_binding::commits_differ_only_by_evidence(
+        !assertledger_engine_runtime::head_binding::commits_differ_only_by_evidence(
             &repo.path,
             &bound,
             &repo.head()

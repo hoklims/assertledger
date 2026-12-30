@@ -291,7 +291,7 @@ fn multiple_tests_reject_adapter_mismatch_with_base_tests() {
         "exports.first = () => 1; exports.second = () => 2;\n",
     );
     runtime_repo.commit();
-    let options = engine_rs::git_regression::GitRegressionOptions {
+    let options = assertledger_engine::git_regression::GitRegressionOptions {
         repository: runtime_repo.0.to_string_lossy().into_owned(),
         before: "HEAD~1".to_string(),
         after: Some("HEAD".to_string()),
@@ -303,9 +303,9 @@ fn multiple_tests_reject_adapter_mismatch_with_base_tests() {
         allow_unsafe_execution: true,
         container: None,
     };
-    let result = tokio::runtime::Runtime::new().unwrap().block_on(
-        engine_runtime_rs::git_regression::qualify_git_regression(&options),
-    );
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(assertledger_engine_runtime::git_regression::qualify_git_regression(&options));
     assert_eq!(result.unwrap_err(), "GIT_REGRESSION_TEST_ADAPTER_MISMATCH");
     assert!(
         !runtime_repo
@@ -604,7 +604,7 @@ fn executed_worlds(repo: &Repo) -> Value {
         .unwrap(),
     )
     .unwrap();
-    contracts_rs::parsers::parse_verification_request(&request).unwrap();
+    assertledger_contracts::parsers::parse_verification_request(&request).unwrap();
     request["worlds"].clone()
 }
 

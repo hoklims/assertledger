@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -7,16 +5,16 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::ArgMatches;
-use core_rs::corpus::{
+use assertledger_core::corpus::{
     AgenticCorpusAllocationCommitmentSignatureResult, AgenticCorpusExperimentReplayDependencies,
     SubjectEvidenceItem, replay_agentic_corpus_experiment_artifact,
 };
-use evaluation_rs::corpus::{
+use assertledger_evaluation::corpus::{
     CorpusStatusKind, HoldoutEvaluationOutcome, PublicEvaluationOutcome,
     evaluate_agentic_corpus_holdout, evaluate_agentic_corpus_public, inspect_agentic_corpus,
     replay_agentic_corpus_provenance, verify_agentic_corpus_allocation_commitment_signatures_value,
 };
+use clap::ArgMatches;
 use serde_json::{Value, json};
 
 use crate::units::cli_misc::format_v8_json_parse_error;

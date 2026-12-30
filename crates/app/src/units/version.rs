@@ -31,7 +31,11 @@ fn execute(
         let _ = stderr.write_all(USAGE.as_bytes());
         return Some(ExitCode::from(64));
     }
-    let _ = writeln!(stdout, "assertledger {}", version_rs::ASSERTLEDGER_VERSION);
+    let _ = writeln!(
+        stdout,
+        "assertledger {}",
+        assertledger_version::ASSERTLEDGER_VERSION
+    );
     Some(ExitCode::SUCCESS)
 }
 
@@ -66,7 +70,10 @@ mod tests {
             assert_eq!(code, Some(ExitCode::SUCCESS));
             assert_eq!(
                 String::from_utf8_lossy(&out),
-                format!("assertledger {}\n", version_rs::ASSERTLEDGER_VERSION)
+                format!(
+                    "assertledger {}\n",
+                    assertledger_version::ASSERTLEDGER_VERSION
+                )
             );
             assert!(err.is_empty());
         }

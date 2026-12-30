@@ -1,8 +1,6 @@
 //! Handles `help` / `--help` / `-h`, empty invocation, unknown commands, and shared
 //! V8 JSON / Zod v4 error formatting for `rust/app`.
 
-#![forbid(unsafe_code)]
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;

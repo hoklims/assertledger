@@ -1,12 +1,12 @@
 //! CLI handler for `assertledger install` / `uninstall` (applies by default) and
 //! `assertledger plug` / `unplug` (defaults to `--dry-run` preview for backward compatibility).
 
-#![forbid(unsafe_code)]
-
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use engine_rs::plug::{HarnessSelection, PlugResult, plug_repository_with_gate, unplug_repository};
+use assertledger_engine::plug::{
+    HarnessSelection, PlugResult, plug_repository_with_gate, unplug_repository,
+};
 
 use crate::units::brief::{self, Lang};
 use crate::units::prefs;
@@ -743,7 +743,7 @@ mod tests {
             gate_code, 0,
             "install --all --gate must preserve custom Git hook instead of conflicting"
         );
-        assert!(engine_rs::plug::read_plug_gate_status(&base));
+        assert!(assertledger_engine::plug::read_plug_gate_status(&base));
         assert_eq!(
             fs::read_to_string(base.join(".git/hooks/pre-push")).unwrap(),
             custom_hook,
@@ -802,8 +802,8 @@ mod tests {
         fs::write(&inside_src, b"fn main() {}\n").expect("write app.rs");
 
         // Compute exact SHA-256 of outside.txt and plant malicious traversal / unmanaged lock entries
-        let outside_hash = engine_rs::common::sha256_bytes(outside_bytes);
-        let inside_hash = engine_rs::common::sha256_bytes(b"fn main() {}\n");
+        let outside_hash = assertledger_engine::common::sha256_bytes(outside_bytes);
+        let inside_hash = assertledger_engine::common::sha256_bytes(b"fn main() {}\n");
 
         for malicious_path in [
             r"..\outside.txt",

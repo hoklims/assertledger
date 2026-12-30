@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::ffi::OsString;
 
 use clap::{Arg, Command, value_parser};

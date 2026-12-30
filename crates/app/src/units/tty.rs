@@ -4,8 +4,6 @@
 //! `NO_COLOR` is unset or empty, and `TERM` is not `"dumb"`. Machine-readable
 //! `--json` output must never use this module.
 
-#![forbid(unsafe_code)]
-
 use std::io::IsTerminal;
 
 const ANSI_RESET: &str = "\x1b[0m";

@@ -12,8 +12,6 @@
 //! - `prompt` writes ONLY raw prompt text to stdout (status notices go strictly to stderr).
 //! - Non-interactive by default; never blocks stdin in pipes, `--json`, or CI.
 
-#![forbid(unsafe_code)]
-
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -23,16 +21,20 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::evidence::replay_evidence_manifest;
-use engine_rs::common::node_realpath;
-use engine_rs::plug::{
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::evidence::replay_evidence_manifest;
+use assertledger_engine::common::node_realpath;
+use assertledger_engine::plug::{
     HarnessSelection, has_git_head_file, plug_repository_with_gate, read_git_head_oid,
     read_plug_gate_details,
 };
-use engine_rs::scan::{RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal};
-use engine_runtime_rs::git_regression::{GitWorkingTreeStatus, check_git_working_tree_clean};
-use engine_runtime_rs::head_binding::commits_differ_only_by_evidence;
+use assertledger_engine::scan::{
+    RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal,
+};
+use assertledger_engine_runtime::git_regression::{
+    GitWorkingTreeStatus, check_git_working_tree_clean,
+};
+use assertledger_engine_runtime::head_binding::commits_differ_only_by_evidence;
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -1095,7 +1097,10 @@ pub fn run_status_with(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("repository");
-        let title = format!("AssertLedger {}", version_rs::ASSERTLEDGER_VERSION);
+        let title = format!(
+            "AssertLedger {}",
+            assertledger_version::ASSERTLEDGER_VERSION
+        );
         let bar = style.progress_bar(maturity.score, maturity.max_score, 10);
         let check = |ok: bool| {
             if ok {

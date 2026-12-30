@@ -1,7 +1,5 @@
 //! Human-readable renderers for verify, demo, doctor, check dry-run, and interactive prompts.
 
-#![forbid(unsafe_code)]
-
 use super::*;
 
 pub(super) fn serialize_manifest_json(value: &Value) -> Result<String, String> {

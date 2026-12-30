@@ -1,7 +1,5 @@
 //! Pure-Rust command dispatch for lifted `rust/app` (ADR-010): every command is answered in Rust.
 
-#![forbid(unsafe_code)]
-
 use std::process::ExitCode;
 
 use clap::ArgMatches;

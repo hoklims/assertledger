@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -10,57 +8,61 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use clap::ArgMatches;
-use contracts_rs::parsers::agentic::parse_agentic_benchmark_acquisition_request;
-use contracts_rs::parsers::verification::{
+use assertledger_contracts::parsers::agentic::parse_agentic_benchmark_acquisition_request;
+use assertledger_contracts::parsers::verification::{
     parse_verification_request, parse_verification_request_v2, parse_verification_request_v3,
     parse_verification_request_v4, parse_verification_request_v5, parse_verification_request_v6,
     parse_versioned_witness_import_request,
 };
-use contracts_rs::port::is_repository_exclude_name;
-use diagnostics_rs::{
+use assertledger_contracts::port::is_repository_exclude_name;
+use assertledger_diagnostics::{
     quote_repository_entry_str, render_diagnostics_slice, render_repository_link_refusal,
 };
-use engine_rs::common::{
+use assertledger_engine::common::{
     canonicalize, compare_ordinal, json_stringify_string, node_realpath, portable_path_key,
     sha256_bytes, sha256_canonical, sha256_file_streaming, sha256_str,
 };
-use engine_rs::connection::{
+use assertledger_engine::connection::{
     ClientConnectionArtifact, ClientConnectionArtifactState, ClientConnectionResult,
 };
-use engine_rs::container::{
+use assertledger_engine::container::{
     DEFAULT_CONTAINER_RUNTIME_COMMAND, parse_container_runtime_command, parse_container_transport,
 };
-use engine_rs::demo::{FixtureDemoResult, run_fixture_demo_with};
-use engine_rs::engine::{
+use assertledger_engine::demo::{FixtureDemoResult, run_fixture_demo_with};
+use assertledger_engine::engine::{
     RepositoryAuditOptions, RepositoryLinkAssessment, analyze_repository, assess_repository_links,
     audit_repository, effective_excludes,
 };
-use engine_rs::git_regression::{
+use assertledger_engine::git_regression::{
     GitRegressionContainerOptions, GitRegressionOptions, render_git_regression_summary,
 };
-use engine_rs::plug::{HarnessSelection, plug_repository_with_gate, read_plug_gate_status};
-use engine_rs::runtime_doctor::{InitConfigurationSummary, RuntimeDoctorResult};
-use engine_rs::setup::{RepositorySetupArtifact, RepositorySetupResult, RepositorySetupRollback};
-use engine_rs::test_closure::init_javascript_module_specifiers;
-use engine_rs::witness_import::{
+use assertledger_engine::plug::{
+    HarnessSelection, plug_repository_with_gate, read_plug_gate_status,
+};
+use assertledger_engine::runtime_doctor::{InitConfigurationSummary, RuntimeDoctorResult};
+use assertledger_engine::setup::{
+    RepositorySetupArtifact, RepositorySetupResult, RepositorySetupRollback,
+};
+use assertledger_engine::test_closure::init_javascript_module_specifiers;
+use assertledger_engine::witness_import::{
     DEFAULT_WITNESS_ENVIRONMENT_ALLOWLIST, WitnessImportIsolation, WitnessImportOptions,
 };
-use engine_runtime_rs::container::probe_container_runtime;
-use engine_runtime_rs::git_regression::{
+use assertledger_engine_runtime::container::probe_container_runtime;
+use assertledger_engine_runtime::git_regression::{
     GitRegressionExecOptions, discover_changed_regression_tests,
     is_auto_discoverable_regression_test_path, list_common_unchanged_git_files,
     qualify_git_regression_v2_with_exec, qualify_git_regression_with_exec,
 };
-use engine_runtime_rs::head_binding::{
+use assertledger_engine_runtime::head_binding::{
     HeadBinding, bind_reference_to_head, declares_reference_commit,
 };
-use engine_runtime_rs::qualification::qualify_orchestration;
-use engine_runtime_rs::runtime_doctor::doctor_repository_runtime_with_summary;
-use engine_runtime_rs::verify::{
+use assertledger_engine_runtime::qualification::qualify_orchestration;
+use assertledger_engine_runtime::runtime_doctor::doctor_repository_runtime_with_summary;
+use assertledger_engine_runtime::verify::{
     VerifyCampaignOptions, verify_campaign, verify_campaign_with_diagnostics,
 };
-use engine_runtime_rs::witness_import::import_witness;
+use assertledger_engine_runtime::witness_import::import_witness;
+use clap::ArgMatches;
 use serde_json::{Map, Value, json};
 
 use crate::units::brief::{self, Lang};
@@ -1578,7 +1580,7 @@ fn initialize_repository_cli(
         .collect();
     inv_exclude_list.extend(repository_exclude.iter().cloned());
     let inv_excludes = effective_excludes(&inv_exclude_list)?;
-    let resilient = engine_rs::scan::walk_files_resilient(&root, &inv_excludes)?;
+    let resilient = assertledger_engine::scan::walk_files_resilient(&root, &inv_excludes)?;
     if !resilient.unreadable_paths.is_empty() {
         if !options.dry_run {
             let first = &resilient.unreadable_paths[0];
@@ -1604,7 +1606,7 @@ fn initialize_repository_cli(
             suffix
         );
     }
-    let inventory = engine_rs::engine::RepositoryInventory {
+    let inventory = assertledger_engine::engine::RepositoryInventory {
         files: resilient.files,
         directories: Vec::new(),
         links: resilient.links,
@@ -1953,7 +1955,7 @@ fn initialize_repository_cli(
     let has_bun_lock_or_config = in_scope_files
         .iter()
         .any(|f| matches!(f.as_str(), "bun.lock" | "bun.lockb" | "bunfig.toml"));
-    let bun_authority = engine_rs::scan::resolve_authoritative_bun_framework(
+    let bun_authority = assertledger_engine::scan::resolve_authoritative_bun_framework(
         &framework_facts,
         package_doc.as_ref(),
         has_bun_lock_or_config,
@@ -2305,7 +2307,9 @@ fn initialize_repository_cli(
         let mut base_tests: Vec<String> = Vec::new();
         for rel in rs_candidates.into_iter().take(64) {
             if let Ok(text) = read_bounded_utf8(&root.join(rel), 262_144) {
-                for name in engine_runtime_rs::cargo_verify::extract_rust_test_names(&text) {
+                for name in
+                    assertledger_engine_runtime::cargo_verify::extract_rust_test_names(&text)
+                {
                     if !base_tests.contains(&name) {
                         base_tests.push(name);
                     }
@@ -2331,7 +2335,8 @@ fn initialize_repository_cli(
 
     let mut reason_codes: Vec<String> = Vec::new();
     if resolved_by_root_authority {
-        reason_codes.push(engine_rs::scan::FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY.to_string());
+        reason_codes
+            .push(assertledger_engine::scan::FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY.to_string());
     }
     if adapter.is_none() {
         let code = if matches!(
@@ -2742,7 +2747,7 @@ fn write_utf8_no_bom_refusing_symlinks(path: &Path, content: &str) -> Result<(),
     for comp in path.components() {
         cur.push(comp.as_os_str());
         if let Ok(meta) = fs::symlink_metadata(&cur)
-            && engine_rs::scan::is_symlink_or_reparse_dir(&meta)
+            && assertledger_engine::scan::is_symlink_or_reparse_dir(&meta)
         {
             return Err(format!("OUTPUT_SYMLINK_REFUSED: {}", cur.display()));
         }
@@ -2753,7 +2758,8 @@ fn write_utf8_no_bom_refusing_symlinks(path: &Path, content: &str) -> Result<(),
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     if let Ok(meta) = fs::symlink_metadata(path)
-        && (engine_rs::scan::is_symlink_or_reparse_dir(&meta) || meta.file_type().is_dir())
+        && (assertledger_engine::scan::is_symlink_or_reparse_dir(&meta)
+            || meta.file_type().is_dir())
     {
         return Err(format!("OUTPUT_PATH_INVALID: {}", path.display()));
     }
@@ -4569,7 +4575,9 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
                 InputOutcome::Value(v) => v,
                 InputOutcome::Exit(code) => return Some(code),
             };
-            if engine_rs::qualification::validate_qualification_execution_request(&input).is_err() {
+            if assertledger_engine::qualification::validate_qualification_execution_request(&input)
+                .is_err()
+            {
                 if let Some(message) = format_zod_issues_json_object_error(
                     &input,
                     QUALIFICATION_EXECUTION_REQUEST_FIELDS,
