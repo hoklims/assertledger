@@ -19,23 +19,12 @@ fn trim_js(s: &str) -> &str {
 /// Split `source` on `/\r?\n/u`, matching JS `String.prototype.split(/\r?\n/u)`.
 fn split_crlf_lines(source: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    let bytes = source.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            lines.push(source[start..i].to_string());
-            i += 2;
-            start = i;
-        } else if bytes[i] == b'\n' {
-            lines.push(source[start..i].to_string());
-            i += 1;
-            start = i;
-        } else {
-            i += 1;
-        }
+    let mut rest = source;
+    while let Some((before, after)) = rest.split_once('\n') {
+        lines.push(before.strip_suffix('\r').unwrap_or(before).to_string());
+        rest = after;
     }
-    lines.push(source[start..].to_string());
+    lines.push(rest.to_string());
     lines
 }
 
@@ -154,16 +143,14 @@ fn is_indirect_test_preload(line: &str) -> bool {
 
 /// Matches `/^"((?:[^"\\\p{Cc}]|\\["\\btnfr]|\\u[0-9A-Fa-f]{4})*)"/u` and decodes via JSON.
 fn parse_basic_string(rest: &str) -> Option<(String, &str)> {
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut chars = rest[1..].char_indices();
+    let inner = rest.strip_prefix('"')?;
+    let mut chars = inner.char_indices();
     while let Some((idx, ch)) = chars.next() {
         if ch == '"' {
             let end = 1 + idx + 1;
-            let raw_quoted = &rest[..end];
+            let (raw_quoted, after) = rest.split_at_checked(end)?;
             let decoded: String = serde_json::from_str(raw_quoted).ok()?;
-            return Some((decoded, &rest[end..]));
+            return Some((decoded, after));
         }
         if ch.is_control() {
             return None;
@@ -189,13 +176,12 @@ fn parse_basic_string(rest: &str) -> Option<(String, &str)> {
 
 /// Matches `/^'([^'\p{Cc}]*)'/u`.
 fn parse_literal_string(rest: &str) -> Option<(String, &str)> {
-    if !rest.starts_with('\'') {
-        return None;
-    }
-    for (idx, ch) in rest[1..].char_indices() {
+    let after_open = rest.strip_prefix('\'')?;
+    for (idx, ch) in after_open.char_indices() {
         if ch == '\'' {
-            let inner = &rest[1..1 + idx];
-            return Some((inner.to_string(), &rest[1 + idx + 1..]));
+            let (inner, after_quote) = after_open.split_at_checked(idx)?;
+            let after = after_quote.strip_prefix('\'')?;
+            return Some((inner.to_string(), after));
         }
         if ch.is_control() {
             return None;
@@ -208,13 +194,15 @@ fn parse_literal_string(rest: &str) -> Option<(String, &str)> {
 fn parse_preload_value(raw: &str) -> Option<Vec<String>> {
     let mut rest = trim_js(raw);
     let mut strings = Vec::new();
-    let array = rest.starts_with('[');
-    if array {
-        rest = trim_js_start(&rest[1..]);
-    }
+    let array = if let Some(after) = rest.strip_prefix('[') {
+        rest = trim_js_start(after);
+        true
+    } else {
+        false
+    };
     loop {
-        if array && rest.starts_with(']') {
-            rest = &rest[1..];
+        if array && let Some(after) = rest.strip_prefix(']') {
+            rest = after;
             break;
         }
         let (parsed_str, next_rest) =
@@ -252,8 +240,7 @@ pub fn designated_bun_config(source: Option<&str>, preload: &str) -> Result<Stri
     let mut preloads: Vec<String> = Vec::new();
 
     let mut index = 0usize;
-    while index < lines.len() {
-        let line = &lines[index];
+    while let Some(line) = lines.get(index) {
         if is_indirect_test_preload(line) {
             return Err(UNSUPPORTED_ERROR.to_string());
         }
@@ -284,9 +271,11 @@ pub fn designated_bun_config(source: Option<&str>, preload: &str) -> Result<Stri
         let mut value = initial_value.to_string();
         let mut end = index;
         let mut parsed = parse_preload_value(&value);
-        while parsed.is_none() && trim_js(&value).starts_with('[') && end + 1 < lines.len() {
+        while parsed.is_none() && trim_js(&value).starts_with('[') {
+            let Some(next_line) = lines.get(end + 1) else {
+                break;
+            };
             end += 1;
-            let next_line = &lines[end];
             if is_table_header(next_line) && !starts_with_bracket_quote(next_line) {
                 break;
             }

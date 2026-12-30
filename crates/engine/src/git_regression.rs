@@ -65,28 +65,34 @@ pub fn parse_tree(raw: &[u8], oid_length: usize) -> Result<IndexMap<String, GitT
     let mut file_keys: HashSet<String> = HashSet::new();
     let mut directory_keys: HashSet<String> = HashSet::new();
 
-    let mut start = 0usize;
-    while start < raw.len() {
-        let Some(rel_end) = raw[start..].iter().position(|&b| b == 0) else {
+    let mut remaining = raw;
+    while !remaining.is_empty() {
+        let Some(rel_end) = remaining.iter().position(|&b| b == 0) else {
             return Err("GIT_TREE_RECORD_TRUNCATED".to_string());
         };
-        let end = start + rel_end;
-        let record = &raw[start..end];
-        start = end + 1;
+        let Some((record, after_record)) = remaining.split_at_checked(rel_end) else {
+            return Err("GIT_TREE_RECORD_TRUNCATED".to_string());
+        };
+        let Some((_, next_remaining)) = after_record.split_first() else {
+            return Err("GIT_TREE_RECORD_TRUNCATED".to_string());
+        };
+        remaining = next_remaining;
 
         let Some(tab) = record.iter().position(|&b| b == b'\t') else {
             return Err("GIT_TREE_RECORD_INVALID".to_string());
         };
-        let header_bytes = &record[..tab];
+        let Some((header_bytes, after_tab)) = record.split_at_checked(tab) else {
+            return Err("GIT_TREE_RECORD_INVALID".to_string());
+        };
+        let Some((_, path_bytes)) = after_tab.split_first() else {
+            return Err("GIT_TREE_RECORD_INVALID".to_string());
+        };
         let header =
             std::str::from_utf8(header_bytes).map_err(|_| "GIT_TREE_RECORD_INVALID".to_string())?;
         let parts: Vec<&str> = header.split(' ').collect();
-        if parts.len() != 3 {
+        let [mode, obj_type, oid] = parts.as_slice() else {
             return Err("GIT_TREE_RECORD_INVALID".to_string());
-        }
-        let mode = parts[0];
-        let obj_type = parts[1];
-        let oid = parts[2];
+        };
         if mode.len() != 6
             || !mode.bytes().all(|b| b.is_ascii_digit())
             || obj_type.is_empty()
@@ -99,28 +105,32 @@ pub fn parse_tree(raw: &[u8], oid_length: usize) -> Result<IndexMap<String, GitT
             return Err("GIT_TREE_RECORD_INVALID".to_string());
         }
 
-        let entry_path = decode_git_text(&record[tab + 1..], "GIT_PATH_INVALID_UTF8")?;
+        let entry_path = decode_git_text(path_bytes, "GIT_PATH_INVALID_UTF8")?;
         let safe_path = assert_safe_relative_path(&entry_path, &[".".to_string()])?;
         if safe_path != entry_path {
             return Err("GIT_PATH_NOT_CANONICAL".to_string());
         }
 
         let segments: Vec<&str> = safe_path.split('/').collect();
-        for length in 1..=segments.len() {
-            let spelling = segments[..length].join("/");
+        let mut spelling = String::new();
+        for (idx, segment) in segments.iter().enumerate() {
+            if !spelling.is_empty() {
+                spelling.push('/');
+            }
+            spelling.push_str(segment);
             let key = portable_path_key(&spelling)?;
             if let Some(prior) = portable.get(&key)
                 && prior != &spelling
             {
                 return Err("PORTABLE_PATH_COLLISION".to_string());
             }
-            let is_file = length == segments.len();
+            let is_file = idx + 1 == segments.len();
             if (is_file && (directory_keys.contains(&key) || file_keys.contains(&key)))
                 || (!is_file && file_keys.contains(&key))
             {
                 return Err("GIT_PATH_TOPOLOGY_COLLISION".to_string());
             }
-            portable.insert(key.clone(), spelling);
+            portable.insert(key.clone(), spelling.clone());
             if is_file {
                 file_keys.insert(key);
             } else {
@@ -128,16 +138,16 @@ pub fn parse_tree(raw: &[u8], oid_length: usize) -> Result<IndexMap<String, GitT
             }
         }
 
-        if mode != "100644" || obj_type != "blob" {
+        if *mode != "100644" || *obj_type != "blob" {
             return Err("GIT_UNSUPPORTED_ENTRY_MODE".to_string());
         }
 
         entries.insert(
             safe_path.clone(),
             GitTreeEntry {
-                mode: mode.to_string(),
-                entry_type: obj_type.to_string(),
-                oid: oid.to_string(),
+                mode: (*mode).to_string(),
+                entry_type: (*obj_type).to_string(),
+                oid: (*oid).to_string(),
                 path: safe_path,
                 bytes: None,
             },
@@ -231,6 +241,59 @@ fn resolved_world_commit(manifest: &Value, world_id: &str) -> Result<String, Str
         .ok_or_else(|| "GIT_REGRESSION_PROVENANCE_INVALID".to_string())
 }
 
+fn format_known_bug_observations(manifest: &Value) -> String {
+    let observations = manifest
+        .get("observations")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    observations
+        .iter()
+        .filter(|o| {
+            o.get("candidateId").and_then(Value::as_str) == Some("git-regression-candidate")
+                && o.get("worldId").and_then(Value::as_str) == Some("known-bug")
+        })
+        .map(|o| {
+            format!(
+                "attempt {}: {}, attributed={}",
+                o.get("attempt").and_then(Value::as_u64).unwrap_or(0),
+                o.get("outcome").and_then(Value::as_str).unwrap_or(""),
+                o.get("attributed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn format_execution_line(manifest: &Value) -> String {
+    if manifest.get("schemaVersion").and_then(Value::as_str) == Some("2.0.0")
+        && manifest
+            .get("evidenceContext")
+            .and_then(|e| e.get("execution"))
+            .and_then(|e| e.get("backend"))
+            .and_then(|b| b.get("kind"))
+            .and_then(Value::as_str)
+            == Some("container")
+    {
+        let img = manifest
+            .get("evidenceContext")
+            .and_then(|e| e.get("execution"))
+            .and_then(|e| e.get("backend"))
+            .and_then(|b| b.get("image"))
+            .and_then(|i| i.get("reference"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        format!(
+            "- Execution: **CONTAINER** isolation ({}; no network, no host mounts, read-only root filesystem)",
+            inline_code(img)
+        )
+    } else {
+        "- Execution: **UNSANDBOXED trusted-local** (explicit operator opt-in)".to_string()
+    }
+}
+
 /// Port of `renderGitRegressionSummary(manifest, options)` (`src/engine/git-regression.ts:822`).
 pub fn render_git_regression_summary(
     manifest: &Value,
@@ -252,30 +315,7 @@ pub fn render_git_regression_summary(
         "assertledger replay {} --json",
         shell_argument(&manifest_abs.to_string_lossy())
     );
-
-    let observations = manifest
-        .get("observations")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let detection: String = observations
-        .iter()
-        .filter(|o| {
-            o.get("candidateId").and_then(Value::as_str) == Some("git-regression-candidate")
-                && o.get("worldId").and_then(Value::as_str) == Some("known-bug")
-        })
-        .map(|o| {
-            format!(
-                "attempt {}: {}, attributed={}",
-                o.get("attempt").and_then(Value::as_u64).unwrap_or(0),
-                o.get("outcome").and_then(Value::as_str).unwrap_or(""),
-                o.get("attributed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    let detection = format_known_bug_observations(manifest);
 
     let decision_status = manifest
         .get("decision")
@@ -342,32 +382,7 @@ pub fn render_git_regression_summary(
         "- Neutral reason: {}",
         markdown_escape(&options.neutral_reason)
     ));
-
-    let exec_line = if manifest.get("schemaVersion").and_then(Value::as_str) == Some("2.0.0")
-        && manifest
-            .get("evidenceContext")
-            .and_then(|e| e.get("execution"))
-            .and_then(|e| e.get("backend"))
-            .and_then(|b| b.get("kind"))
-            .and_then(Value::as_str)
-            == Some("container")
-    {
-        let img = manifest
-            .get("evidenceContext")
-            .and_then(|e| e.get("execution"))
-            .and_then(|e| e.get("backend"))
-            .and_then(|b| b.get("image"))
-            .and_then(|i| i.get("reference"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        format!(
-            "- Execution: **CONTAINER** isolation ({}; no network, no host mounts, read-only root filesystem)",
-            inline_code(img)
-        )
-    } else {
-        "- Execution: **UNSANDBOXED trusted-local** (explicit operator opt-in)".to_string()
-    };
-    lines.push(exec_line);
+    lines.push(format_execution_line(manifest));
     lines.push(String::new());
     lines.push("## Limitations:".to_string());
     lines.push(String::new());

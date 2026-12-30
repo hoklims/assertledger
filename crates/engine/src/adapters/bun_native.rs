@@ -84,7 +84,7 @@ fn normalize_path_separators(file: &str) -> String {
 pub fn is_canonical_file_list(value: Option<&Value>) -> Option<Vec<String>> {
     let arr = value?.as_array()?;
     let mut out: Vec<String> = Vec::with_capacity(arr.len());
-    for (idx, item) in arr.iter().enumerate() {
+    for item in arr {
         let file = item.as_str()?;
         if file.is_empty() || file.starts_with('-') || Path::new(file).is_absolute() {
             return None;
@@ -98,7 +98,7 @@ pub fn is_canonical_file_list(value: Option<&Value>) -> Option<Vec<String>> {
         if cfg!(windows) && file.to_lowercase() != file {
             return None;
         }
-        if idx > 0 && out[idx - 1].as_str() >= file {
+        if out.last().is_some_and(|prev| prev.as_str() >= file) {
             return None;
         }
         out.push(file.to_string());

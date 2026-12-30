@@ -209,12 +209,19 @@ pub fn validate_container_output_file_name(name: &str) -> Result<(), String> {
 
 // ---- USTAR + PAX TAR ARCHIVE WRITER & STRICT RESULT READER ----
 
+fn copy_bytes_at(dst: &mut [u8], offset: usize, src: &[u8], max_len: usize) {
+    let copy_len = src.len().min(max_len);
+    if let (Some(target), Some(source)) =
+        (dst.get_mut(offset..offset + copy_len), src.get(..copy_len))
+    {
+        target.copy_from_slice(source);
+    }
+}
+
 fn write_octal(header: &mut [u8], offset: usize, length: usize, value: u64) {
     let width = length.saturating_sub(1);
     let formatted = format!("{value:0width$o}\0");
-    let bytes = formatted.as_bytes();
-    let copy_len = bytes.len().min(length);
-    header[offset..offset + copy_len].copy_from_slice(&bytes[..copy_len]);
+    copy_bytes_at(header, offset, formatted.as_bytes(), length);
 }
 
 fn pax_record(key: &str, value: &str) -> String {
@@ -240,24 +247,24 @@ fn ustar_header(
     link_name: &str,
 ) -> [u8; TAR_BLOCK_BYTES] {
     let mut header = [0u8; TAR_BLOCK_BYTES];
-    let name_bytes = name.as_bytes();
-    let n_len = name_bytes.len().min(100);
-    header[..n_len].copy_from_slice(&name_bytes[..n_len]);
-    let link_bytes = link_name.as_bytes();
-    let l_len = link_bytes.len().min(100);
-    header[157..157 + l_len].copy_from_slice(&link_bytes[..l_len]);
+    copy_bytes_at(&mut header, 0, name.as_bytes(), 100);
+    copy_bytes_at(&mut header, 157, link_name.as_bytes(), 100);
     write_octal(&mut header, 100, 8, mode);
     write_octal(&mut header, 108, 8, owner);
     write_octal(&mut header, 116, 8, owner);
     write_octal(&mut header, 124, 12, size);
     write_octal(&mut header, 136, 12, 0);
-    header[148..156].fill(0x20);
-    header[156] = entry_type;
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
+    if let Some(slot) = header.get_mut(148..156) {
+        slot.fill(0x20);
+    }
+    if let Some(slot) = header.get_mut(156) {
+        *slot = entry_type;
+    }
+    copy_bytes_at(&mut header, 257, b"ustar\0", 6);
+    copy_bytes_at(&mut header, 263, b"00", 2);
     let checksum: u64 = header.iter().map(|&b| u64::from(b)).sum();
     let chk_str = format!("{checksum:06o}\0 ");
-    header[148..156].copy_from_slice(&chk_str.as_bytes()[..8]);
+    copy_bytes_at(&mut header, 148, chk_str.as_bytes(), 8);
     header
 }
 
@@ -335,18 +342,16 @@ fn relative_path_components(from: &Path, to: &Path) -> Option<String> {
     if from_comps.first() != to_comps.first() {
         return None;
     }
-    let mut common = 0usize;
-    while common < from_comps.len()
-        && common < to_comps.len()
-        && from_comps[common] == to_comps[common]
-    {
-        common += 1;
-    }
+    let common = from_comps
+        .iter()
+        .zip(to_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
     let mut parts: Vec<String> = Vec::new();
     for _ in common..from_comps.len() {
         parts.push("..".to_string());
     }
-    for comp in &to_comps[common..] {
+    for comp in to_comps.iter().skip(common) {
         parts.push(comp.as_os_str().to_string_lossy().into_owned());
     }
     if parts.is_empty() {
@@ -500,8 +505,8 @@ fn read_octal(header: &[u8], offset: usize, length: usize) -> Option<u64> {
 }
 
 fn nul_terminated(slice: &[u8]) -> String {
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).into_owned()
+    let prefix = slice.split(|&b| b == 0).next().unwrap_or(slice);
+    String::from_utf8_lossy(prefix).into_owned()
 }
 
 /// Port of `readContainerResultArchive(archive, maximumBytes)` (`src/engine/container.ts:598`).
@@ -529,8 +534,7 @@ pub fn read_container_named_file_archive(
     let mut pax_size: Option<usize> = None;
     let mut result: Option<Vec<u8>> = None;
 
-    while offset.saturating_add(TAR_BLOCK_BYTES) <= archive.len() {
-        let header = &archive[offset..offset + TAR_BLOCK_BYTES];
+    while let Some(header) = archive.get(offset..offset.saturating_add(TAR_BLOCK_BYTES)) {
         if header.iter().all(|&b| b == 0) {
             return result;
         }
@@ -557,8 +561,8 @@ pub fn read_container_named_file_archive(
         if next > archive.len() {
             return None;
         }
-        let data = &archive[data_start..data_start + size];
-        let entry_type = header[156];
+        let data = archive.get(data_start..data_start + size)?;
+        let entry_type = *header.get(156)?;
         offset = next;
 
         if entry_type == b'x' || entry_type == b'g' {
@@ -583,8 +587,8 @@ pub fn read_container_named_file_archive(
             continue;
         }
 
-        let prefix = nul_terminated(&header[345..500]);
-        let short_name = nul_terminated(&header[0..100]);
+        let prefix = nul_terminated(header.get(345..500)?);
+        let short_name = nul_terminated(header.get(0..100)?);
         let name = pax_path.take().unwrap_or_else(|| {
             if !prefix.is_empty() {
                 format!("{prefix}/{short_name}")

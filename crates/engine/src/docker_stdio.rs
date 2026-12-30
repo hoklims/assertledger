@@ -85,22 +85,7 @@ pub struct ExpectedContainerIdentity {
     pub security_options: Vec<String>,
 }
 
-/// Port of `buildDockerCreateRequest(args)` (`src/engine/docker-stdio.ts:35`).
-///
-/// Accepts only the engine's hardened invocation; unknown options never silently disappear.
-pub fn build_docker_create_request(args: &[String]) -> Result<Value, String> {
-    if args.first().map(String::as_str) != Some("create") {
-        return Err(unavailable());
-    }
-    let image_index = args
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, arg)| !arg.starts_with("--"))
-        .map(|(idx, _)| idx)
-        .ok_or_else(unavailable)?;
-
-    let flags = &args[1..image_index];
+fn validate_docker_create_flags(flags: &[String]) -> Result<(), String> {
     for arg in flags {
         let key = arg.split('=').next().unwrap_or("");
         let permitted = matches!(
@@ -153,6 +138,43 @@ pub fn build_docker_create_request(args: &[String]) -> Result<Value, String> {
     if read_only_flags.join(",") != "--read-only" {
         return Err(unavailable());
     }
+    Ok(())
+}
+
+fn parse_nano_cpus(cpus: &str) -> Result<u64, String> {
+    let cpu_caps = re_cpus()?.captures(cpus).ok_or_else(unavailable)?;
+    let whole_str = cpu_caps.get(1).ok_or_else(unavailable)?.as_str();
+    let frac_str = cpu_caps.get(2).map(|m| m.as_str()).unwrap_or("");
+    let whole: f64 = whole_str.parse().map_err(|_| unavailable())?;
+    let mut padded = String::from(frac_str);
+    while padded.len() < 9 {
+        padded.push('0');
+    }
+    let frac: f64 = padded.parse().map_err(|_| unavailable())?;
+    let nano_cpus = whole * 1_000_000_000.0 + frac;
+    if !is_safe_integer(nano_cpus) || nano_cpus <= 0.0 {
+        return Err(unavailable());
+    }
+    Ok(nano_cpus as u64)
+}
+
+/// Port of `buildDockerCreateRequest(args)` (`src/engine/docker-stdio.ts:35`).
+///
+/// Accepts only the engine's hardened invocation; unknown options never silently disappear.
+pub fn build_docker_create_request(args: &[String]) -> Result<Value, String> {
+    if args.first().map(String::as_str) != Some("create") {
+        return Err(unavailable());
+    }
+    let image_index = args
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, arg)| !arg.starts_with("--"))
+        .map(|(idx, _)| idx)
+        .ok_or_else(unavailable)?;
+
+    let flags = args.get(1..image_index).ok_or_else(unavailable)?;
+    validate_docker_create_flags(flags)?;
 
     let name = field(flags, "--name")?;
     if !re_name()?.is_match(name) {
@@ -168,20 +190,7 @@ pub fn build_docker_create_request(args: &[String]) -> Result<Value, String> {
     let tmpfs_size_str = tmpfs_caps.get(2).ok_or_else(unavailable)?.as_str();
     let _ = parse_positive_safe_integer(tmpfs_size_str)?;
 
-    let cpus = field(flags, "--cpus")?;
-    let cpu_caps = re_cpus()?.captures(cpus).ok_or_else(unavailable)?;
-    let whole_str = cpu_caps.get(1).ok_or_else(unavailable)?.as_str();
-    let frac_str = cpu_caps.get(2).map(|m| m.as_str()).unwrap_or("");
-    let whole: f64 = whole_str.parse().map_err(|_| unavailable())?;
-    let mut padded = String::from(frac_str);
-    while padded.len() < 9 {
-        padded.push('0');
-    }
-    let frac: f64 = padded.parse().map_err(|_| unavailable())?;
-    let nano_cpus = whole * 1_000_000_000.0 + frac;
-    if !is_safe_integer(nano_cpus) || nano_cpus <= 0.0 {
-        return Err(unavailable());
-    }
+    let nano_cpus = parse_nano_cpus(field(flags, "--cpus")?)?;
 
     let image = args.get(image_index).ok_or_else(unavailable)?;
     if !re_image_pin()?.is_match(image) {
@@ -230,9 +239,10 @@ pub fn build_docker_create_request(args: &[String]) -> Result<Value, String> {
     host_config.insert("PidsLimit".to_string(), Value::from(pids_limit));
     host_config.insert("Memory".to_string(), Value::from(memory));
     host_config.insert("MemorySwap".to_string(), Value::from(memory_swap));
-    host_config.insert("NanoCpus".to_string(), Value::from(nano_cpus as u64));
+    host_config.insert("NanoCpus".to_string(), Value::from(nano_cpus));
     host_config.insert("LogConfig".to_string(), json!({ "Type": "none" }));
 
+    let cmd_args = args.get(image_index + 1..).unwrap_or(&[]);
     let mut root = Map::new();
     root.insert("Image".to_string(), Value::String(image.clone()));
     root.insert(
@@ -241,12 +251,7 @@ pub fn build_docker_create_request(args: &[String]) -> Result<Value, String> {
     );
     root.insert(
         "Cmd".to_string(),
-        Value::Array(
-            args[image_index + 1..]
-                .iter()
-                .map(|s| Value::String(s.clone()))
-                .collect(),
-        ),
+        Value::Array(cmd_args.iter().map(|s| Value::String(s.clone())).collect()),
     );
     root.insert("Env".to_string(), Value::Array(env_list));
     root.insert("AttachStdout".to_string(), Value::Bool(true));

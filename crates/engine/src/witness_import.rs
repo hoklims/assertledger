@@ -67,28 +67,10 @@ fn is_within(candidate: &Path, root: &Path) -> bool {
     }
 }
 
-/// Port of `witnessVerificationRequest(witness, isolation)` (`src/engine/witness-import.ts:90`).
-pub async fn witness_verification_request(
+fn collect_verified_witness_targets(
+    root: &Path,
     witness: &Value,
-    isolation: &WitnessImportIsolation,
-) -> Result<Value, String> {
-    let repo = witness
-        .get("repository")
-        .and_then(Value::as_object)
-        .ok_or_else(|| "WITNESS_REPOSITORY_INVALID".to_string())?;
-    let raw_root = repo
-        .get("root")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "WITNESS_REPOSITORY_INVALID".to_string())?;
-    let root =
-        node_realpath(Path::new(raw_root)).map_err(|_| "WITNESS_REPOSITORY_INVALID".to_string())?;
-    if !std::fs::metadata(&root)
-        .map(|m| m.is_dir())
-        .unwrap_or(false)
-    {
-        return Err("WITNESS_REPOSITORY_INVALID".to_string());
-    }
-
+) -> Result<(Vec<Value>, usize), String> {
     let raw_targets = witness
         .get("targets")
         .and_then(Value::as_array)
@@ -129,8 +111,57 @@ pub async fn witness_verification_request(
         target_overlay_bytes = target_overlay_bytes.saturating_add(content.len());
         targets.push(json!({ "path": safe_path, "content": content }));
     }
+    Ok((targets, target_overlay_bytes))
+}
 
-    let neutral = witness.get("neutral");
+fn build_witness_isolation_value(isolation: &WitnessImportIsolation) -> Value {
+    match isolation {
+        WitnessImportIsolation::Container { image, .. } => json!({
+            "kind": "container",
+            "image": image,
+            "environment": [],
+            "limits": ContainerLimits::default(),
+        }),
+        WitnessImportIsolation::TrustedLocal {
+            environment_allowlist,
+        } => json!({
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": environment_allowlist,
+        }),
+        WitnessImportIsolation::WindowsNative {
+            environment_allowlist,
+        } => json!({
+            "kind": "windows-native",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": environment_allowlist,
+        }),
+    }
+}
+
+fn build_witness_repository_value(
+    root: &Path,
+    repo: &serde_json::Map<String, Value>,
+    schema_v2: bool,
+) -> Value {
+    let mut repo_obj = json!({
+        "root": root.to_string_lossy(),
+        "exclude": repo.get("exclude").cloned().unwrap_or_else(|| json!([])),
+        "includeDependencies": repo.get("includeDependencies").cloned().unwrap_or(Value::Bool(false)),
+        "git": repo.get("git").cloned().unwrap_or_else(|| Value::String("excluded".to_string())),
+    });
+    if schema_v2 && let Some(map) = repo_obj.as_object_mut() {
+        if let Some(snap) = repo.get("snapshot") {
+            map.insert("snapshot".to_string(), snap.clone());
+        }
+        if let Some(inc) = repo.get("include") {
+            map.insert("include".to_string(), inc.clone());
+        }
+    }
+    repo_obj
+}
+
+fn collect_witness_neutral_files(neutral: Option<&Value>) -> (Vec<Value>, usize) {
     let neutral_files: Vec<Value> = neutral
         .and_then(|n| n.get("files"))
         .and_then(Value::as_array)
@@ -149,6 +180,34 @@ pub async fn witness_verification_request(
         .filter_map(|f| f.get("content").and_then(Value::as_str))
         .map(str::len)
         .sum();
+    (neutral_files, neutral_overlay_bytes)
+}
+
+/// Port of `witnessVerificationRequest(witness, isolation)` (`src/engine/witness-import.ts:90`).
+pub async fn witness_verification_request(
+    witness: &Value,
+    isolation: &WitnessImportIsolation,
+) -> Result<Value, String> {
+    let repo = witness
+        .get("repository")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "WITNESS_REPOSITORY_INVALID".to_string())?;
+    let raw_root = repo
+        .get("root")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "WITNESS_REPOSITORY_INVALID".to_string())?;
+    let root =
+        node_realpath(Path::new(raw_root)).map_err(|_| "WITNESS_REPOSITORY_INVALID".to_string())?;
+    if !std::fs::metadata(&root)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        return Err("WITNESS_REPOSITORY_INVALID".to_string());
+    }
+
+    let (targets, target_overlay_bytes) = collect_verified_witness_targets(&root, witness)?;
+    let neutral = witness.get("neutral");
+    let (neutral_files, neutral_overlay_bytes) = collect_witness_neutral_files(neutral);
 
     let attempts = witness
         .get("requiredAttempts")
@@ -178,44 +237,9 @@ pub async fn witness_verification_request(
         .unwrap_or(Value::Null);
     let schema_v2 = witness.get("schemaVersion").and_then(Value::as_str) == Some("2.0.0");
 
-    let mut repo_obj = json!({
-        "root": root.to_string_lossy(),
-        "exclude": repo.get("exclude").cloned().unwrap_or_else(|| json!([])),
-        "includeDependencies": repo.get("includeDependencies").cloned().unwrap_or(Value::Bool(false)),
-        "git": repo.get("git").cloned().unwrap_or_else(|| Value::String("excluded".to_string())),
-    });
-    if schema_v2 && let Some(map) = repo_obj.as_object_mut() {
-        if let Some(snap) = repo.get("snapshot") {
-            map.insert("snapshot".to_string(), snap.clone());
-        }
-        if let Some(inc) = repo.get("include") {
-            map.insert("include".to_string(), inc.clone());
-        }
-    }
-
+    let repo_obj = build_witness_repository_value(&root, repo, schema_v2);
     let adapter_val = witness.get("adapter").cloned().unwrap_or_else(|| json!({}));
-    let isolation_val = match isolation {
-        WitnessImportIsolation::Container { image, .. } => json!({
-            "kind": "container",
-            "image": image,
-            "environment": [],
-            "limits": ContainerLimits::default(),
-        }),
-        WitnessImportIsolation::TrustedLocal {
-            environment_allowlist,
-        } => json!({
-            "kind": "trusted-local",
-            "acknowledgedUnsafeExecution": true,
-            "environmentAllowlist": environment_allowlist,
-        }),
-        WitnessImportIsolation::WindowsNative {
-            environment_allowlist,
-        } => json!({
-            "kind": "windows-native",
-            "acknowledgedUnsafeExecution": true,
-            "environmentAllowlist": environment_allowlist,
-        }),
-    };
+    let isolation_val = build_witness_isolation_value(isolation);
 
     let neutral_prov = match neutral
         .and_then(|n| n.get("reason"))
@@ -286,37 +310,38 @@ pub async fn witness_verification_request(
     }))
 }
 
+fn format_witness_world_observations(observations: &[Value], world_id: &str) -> String {
+    let joined: String = observations
+        .iter()
+        .filter(|r| {
+            r.get("candidateId").and_then(Value::as_str) == Some(WITNESS_CANDIDATE_ID)
+                && r.get("worldId").and_then(Value::as_str) == Some(world_id)
+        })
+        .map(|r| {
+            format!(
+                "attempt {}: {}, attributed={}",
+                r.get("attempt").and_then(Value::as_u64).unwrap_or(0),
+                r.get("outcome").and_then(Value::as_str).unwrap_or(""),
+                r.get("attributed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.is_empty() {
+        "none".to_string()
+    } else {
+        joined
+    }
+}
+
 pub fn render_witness_summary(manifest: &Value, witness: &Value, manifest_path: &str) -> String {
     let observations = manifest
         .get("observations")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let runs = |world_id: &str| -> String {
-        let joined: String = observations
-            .iter()
-            .filter(|r| {
-                r.get("candidateId").and_then(Value::as_str) == Some(WITNESS_CANDIDATE_ID)
-                    && r.get("worldId").and_then(Value::as_str) == Some(world_id)
-            })
-            .map(|r| {
-                format!(
-                    "attempt {}: {}, attributed={}",
-                    r.get("attempt").and_then(Value::as_u64).unwrap_or(0),
-                    r.get("outcome").and_then(Value::as_str).unwrap_or(""),
-                    r.get("attributed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        if joined.is_empty() {
-            "none".to_string()
-        } else {
-            joined
-        }
-    };
 
     let test_file = witness
         .get("test")
@@ -376,8 +401,14 @@ pub fn render_witness_summary(manifest: &Value, witness: &Value, manifest_path: 
             json_stringify_string(test_file)
         ),
         format!("- Expected failure line: {expected_failure}"),
-        format!("- Mutant observations: {}", runs("mutant")),
-        format!("- Reference observations: {}", runs("reference")),
+        format!(
+            "- Mutant observations: {}",
+            format_witness_world_observations(&observations, "mutant")
+        ),
+        format!(
+            "- Reference observations: {}",
+            format_witness_world_observations(&observations, "reference")
+        ),
         format!(
             "- Reason codes: {}",
             if reason_codes.is_empty() {

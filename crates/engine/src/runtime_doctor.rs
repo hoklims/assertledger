@@ -148,6 +148,117 @@ fn finish_node_doctor(
     }
 }
 
+struct RuntimeProbeMessages {
+    dep_fail_summary: &'static str,
+    dep_fail_code: &'static str,
+    dep_fail_action: &'static str,
+    dep_pass_summary: &'static str,
+    ws_fail_summary: &'static str,
+    ws_fail_action: &'static str,
+    ws_pass_summary: &'static str,
+    preflight_fail_summary: &'static str,
+    preflight_fail_code: &'static str,
+    preflight_fail_action: &'static str,
+    preflight_pass_summary: &'static str,
+}
+
+async fn run_runtime_probe_steps<F2, Fut2, F3, Fut3, F4, Fut4>(
+    checks: &mut Vec<RuntimeDoctorCheck>,
+    msgs: &RuntimeProbeMessages,
+    probe_dependencies: F2,
+    probe_temporary_workspace: F3,
+    run_synthetic_preflight: F4,
+) where
+    F2: FnOnce() -> Fut2,
+    Fut2: Future<Output = Result<(), String>>,
+    F3: FnOnce() -> Fut3,
+    Fut3: Future<Output = Result<(), String>>,
+    F4: FnOnce() -> Fut4,
+    Fut4: Future<Output = Result<(), String>>,
+{
+    if probe_dependencies().await.is_err() {
+        checks.push(make_check(
+            "dependencies",
+            "BLOCKED",
+            msgs.dep_fail_summary,
+            Some(msgs.dep_fail_code),
+            Some(msgs.dep_fail_action),
+        ));
+        return;
+    }
+    checks.push(make_check(
+        "dependencies",
+        "PASS",
+        msgs.dep_pass_summary,
+        None,
+        None,
+    ));
+
+    if probe_temporary_workspace().await.is_err() {
+        checks.push(make_check(
+            "temporary-workspace",
+            "BLOCKED",
+            msgs.ws_fail_summary,
+            Some("RUNTIME_TEMPORARY_WORKSPACE_UNAVAILABLE"),
+            Some(msgs.ws_fail_action),
+        ));
+        return;
+    }
+    checks.push(make_check(
+        "temporary-workspace",
+        "PASS",
+        msgs.ws_pass_summary,
+        None,
+        None,
+    ));
+
+    if run_synthetic_preflight().await.is_err() {
+        checks.push(make_check(
+            "synthetic-preflight",
+            "BLOCKED",
+            msgs.preflight_fail_summary,
+            Some(msgs.preflight_fail_code),
+            Some(msgs.preflight_fail_action),
+        ));
+        return;
+    }
+    checks.push(make_check(
+        "synthetic-preflight",
+        "PASS",
+        msgs.preflight_pass_summary,
+        None,
+        None,
+    ));
+}
+
+const BUN_PROBE_MESSAGES: RuntimeProbeMessages = RuntimeProbeMessages {
+    dep_fail_summary: "The Bun test module could not be loaded.",
+    dep_fail_code: "RUNTIME_BUN_DEPENDENCY_UNAVAILABLE",
+    dep_fail_action: "Repair the Bun installation and rerun runtime doctor.",
+    dep_pass_summary: "bun:test is available.",
+    ws_fail_summary: "A disposable runtime workspace could not be created and cleaned up.",
+    ws_fail_action: "Grant access to the operating-system temporary directory.",
+    ws_pass_summary: "Disposable workspace is available.",
+    preflight_fail_summary: "Bun callback or assertion probes failed.",
+    preflight_fail_code: "RUNTIME_BUN_PREFLIGHT_FAILED",
+    preflight_fail_action: "Reinstall AssertLedger and rerun runtime doctor.",
+    preflight_pass_summary: "Bun callback probes passed.",
+};
+
+const NODE_PROBE_MESSAGES: RuntimeProbeMessages = RuntimeProbeMessages {
+    dep_fail_summary: "The built-in node:test dependency could not be loaded by the resolved executable.",
+    dep_fail_code: "RUNTIME_DEPENDENCY_UNAVAILABLE",
+    dep_fail_action: "Repair the Node.js installation and rerun runtime doctor.",
+    dep_pass_summary: "The built-in node:test dependency is available.",
+    ws_fail_summary: "A disposable runtime workspace could not be created, written, and cleaned up.",
+    ws_fail_action: "Grant the current user access to the operating-system temporary directory.",
+    ws_pass_summary: "A disposable workspace was created and cleaned up.",
+    preflight_fail_summary: "Controlled reporter, discovery, liveness, or attribution probes failed.",
+    preflight_fail_code: "RUNTIME_PREFLIGHT_FAILED",
+    preflight_fail_action: "Reinstall AssertLedger and rerun runtime doctor before starting a campaign.",
+    preflight_pass_summary: "Controlled discovery and liveness passed; assertion failure was attributed and generic throw was not.",
+};
+
 /// Port of `runBunRuntimeDoctorChecks` (`src/engine/runtime-doctor.ts:81`).
 pub async fn run_bun_runtime_doctor_checks<F1, Fut1, F2, Fut2, F3, Fut3, F4, Fut4>(
     repository_root: &str,
@@ -246,60 +357,68 @@ where
         None,
     ));
 
-    if probe_dependencies().await.is_err() {
-        checks.push(make_check(
-            "dependencies",
-            "BLOCKED",
-            "The Bun test module could not be loaded.",
-            Some("RUNTIME_BUN_DEPENDENCY_UNAVAILABLE"),
-            Some("Repair the Bun installation and rerun runtime doctor."),
-        ));
-        return finish_bun_doctor(repository_root, checks, Some("bun:test"), Some(bun_version));
-    }
-    checks.push(make_check(
-        "dependencies",
-        "PASS",
-        "bun:test is available.",
-        None,
-        None,
-    ));
-
-    if probe_temporary_workspace().await.is_err() {
-        checks.push(make_check(
-            "temporary-workspace",
-            "BLOCKED",
-            "A disposable runtime workspace could not be created and cleaned up.",
-            Some("RUNTIME_TEMPORARY_WORKSPACE_UNAVAILABLE"),
-            Some("Grant access to the operating-system temporary directory."),
-        ));
-        return finish_bun_doctor(repository_root, checks, Some("bun:test"), Some(bun_version));
-    }
-    checks.push(make_check(
-        "temporary-workspace",
-        "PASS",
-        "Disposable workspace is available.",
-        None,
-        None,
-    ));
-
-    if run_synthetic_preflight().await.is_err() {
-        checks.push(make_check(
-            "synthetic-preflight",
-            "BLOCKED",
-            "Bun callback or assertion probes failed.",
-            Some("RUNTIME_BUN_PREFLIGHT_FAILED"),
-            Some("Reinstall AssertLedger and rerun runtime doctor."),
-        ));
-        return finish_bun_doctor(repository_root, checks, Some("bun:test"), Some(bun_version));
-    }
-    checks.push(make_check(
-        "synthetic-preflight",
-        "PASS",
-        "Bun callback probes passed.",
-        None,
-        None,
-    ));
+    run_runtime_probe_steps(
+        &mut checks,
+        &BUN_PROBE_MESSAGES,
+        probe_dependencies,
+        probe_temporary_workspace,
+        run_synthetic_preflight,
+    )
+    .await;
     finish_bun_doctor(repository_root, checks, Some("bun:test"), Some(bun_version))
+}
+
+fn check_node_configuration_and_adapter(
+    configuration: &InitConfigurationSummary,
+    checks: &mut Vec<RuntimeDoctorCheck>,
+) -> bool {
+    if configuration.status != "UNCHANGED" {
+        let stale = configuration.status == "WOULD_CREATE" || configuration.status == "CREATED";
+        checks.push(make_check(
+            "configuration",
+            "BLOCKED",
+            if stale {
+                "AssertLedger configuration does not match the current repository evidence."
+            } else {
+                "AssertLedger configuration is blocked or conflicted."
+            },
+            Some(if stale {
+                "RUNTIME_CONFIGURATION_STALE"
+            } else {
+                "RUNTIME_CONFIGURATION_BLOCKED"
+            }),
+            Some("Run assertledger doctor --json, then apply or repair the reported initialization plan."),
+        ));
+        return false;
+    }
+    checks.push(make_check(
+        "configuration",
+        "PASS",
+        "AssertLedger configuration and lock evidence are current.",
+        None,
+        None,
+    ));
+
+    if configuration.framework.as_deref() != Some("node:test")
+        || configuration.adapter_recommendation != "node-test"
+    {
+        checks.push(make_check(
+            "adapter",
+            "BLOCKED",
+            "Runtime doctor 1.0 supports only the generated official node:test adapter.",
+            Some("RUNTIME_ADAPTER_UNSUPPORTED"),
+            Some("Use static doctor output or configure a supported node:test repository."),
+        ));
+        return false;
+    }
+    checks.push(make_check(
+        "adapter",
+        "PASS",
+        "The generated official node:test adapter is supported.",
+        None,
+        None,
+    ));
+    true
 }
 
 /// Port of `runRuntimeDoctorChecks` (`src/engine/runtime-doctor.ts:255`).
@@ -356,52 +475,9 @@ where
             return finish_node_doctor(repository_root, checks, None, None);
         }
     };
-    if configuration.status != "UNCHANGED" {
-        let stale = configuration.status == "WOULD_CREATE" || configuration.status == "CREATED";
-        checks.push(make_check(
-            "configuration",
-            "BLOCKED",
-            if stale {
-                "AssertLedger configuration does not match the current repository evidence."
-            } else {
-                "AssertLedger configuration is blocked or conflicted."
-            },
-            Some(if stale {
-                "RUNTIME_CONFIGURATION_STALE"
-            } else {
-                "RUNTIME_CONFIGURATION_BLOCKED"
-            }),
-            Some("Run assertledger doctor --json, then apply or repair the reported initialization plan."),
-        ));
+    if !check_node_configuration_and_adapter(&configuration, &mut checks) {
         return finish_node_doctor(repository_root, checks, None, None);
     }
-    checks.push(make_check(
-        "configuration",
-        "PASS",
-        "AssertLedger configuration and lock evidence are current.",
-        None,
-        None,
-    ));
-
-    if configuration.framework.as_deref() != Some("node:test")
-        || configuration.adapter_recommendation != "node-test"
-    {
-        checks.push(make_check(
-            "adapter",
-            "BLOCKED",
-            "Runtime doctor 1.0 supports only the generated official node:test adapter.",
-            Some("RUNTIME_ADAPTER_UNSUPPORTED"),
-            Some("Use static doctor output or configure a supported node:test repository."),
-        ));
-        return finish_node_doctor(repository_root, checks, None, None);
-    }
-    checks.push(make_check(
-        "adapter",
-        "PASS",
-        "The generated official node:test adapter is supported.",
-        None,
-        None,
-    ));
 
     let node_version = match probe_executable().await {
         Ok(v) => v,
@@ -433,75 +509,14 @@ where
         None,
     ));
 
-    if probe_dependencies().await.is_err() {
-        checks.push(make_check(
-            "dependencies",
-            "BLOCKED",
-            "The built-in node:test dependency could not be loaded by the resolved executable.",
-            Some("RUNTIME_DEPENDENCY_UNAVAILABLE"),
-            Some("Repair the Node.js installation and rerun runtime doctor."),
-        ));
-        return finish_node_doctor(
-            repository_root,
-            checks,
-            Some("node:test"),
-            Some(node_version),
-        );
-    }
-    checks.push(make_check(
-        "dependencies",
-        "PASS",
-        "The built-in node:test dependency is available.",
-        None,
-        None,
-    ));
-
-    if probe_temporary_workspace().await.is_err() {
-        checks.push(make_check(
-            "temporary-workspace",
-            "BLOCKED",
-            "A disposable runtime workspace could not be created, written, and cleaned up.",
-            Some("RUNTIME_TEMPORARY_WORKSPACE_UNAVAILABLE"),
-            Some("Grant the current user access to the operating-system temporary directory."),
-        ));
-        return finish_node_doctor(
-            repository_root,
-            checks,
-            Some("node:test"),
-            Some(node_version),
-        );
-    }
-    checks.push(make_check(
-        "temporary-workspace",
-        "PASS",
-        "A disposable workspace was created and cleaned up.",
-        None,
-        None,
-    ));
-
-    if run_synthetic_preflight().await.is_err() {
-        checks.push(make_check(
-            "synthetic-preflight",
-            "BLOCKED",
-            "Controlled reporter, discovery, liveness, or attribution probes failed.",
-            Some("RUNTIME_PREFLIGHT_FAILED"),
-            Some("Reinstall AssertLedger and rerun runtime doctor before starting a campaign."),
-        ));
-        return finish_node_doctor(
-            repository_root,
-            checks,
-            Some("node:test"),
-            Some(node_version),
-        );
-    }
-    checks.push(make_check(
-        "synthetic-preflight",
-        "PASS",
-        "Controlled discovery and liveness passed; assertion failure was attributed and generic throw was not.",
-        None,
-        None,
-    ));
-
+    run_runtime_probe_steps(
+        &mut checks,
+        &NODE_PROBE_MESSAGES,
+        probe_dependencies,
+        probe_temporary_workspace,
+        run_synthetic_preflight,
+    )
+    .await;
     finish_node_doctor(
         repository_root,
         checks,
