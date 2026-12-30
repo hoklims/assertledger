@@ -47,14 +47,170 @@ struct UnresolvedConcern {
     surfaces: Option<IndexSet<String>>,
 }
 
-/// Port of `carryOverEvidence` (`src/proof-planner/carry-over.ts:29`).
-pub fn carry_over_evidence(previous: &AssurancePlan, next: &AssurancePlan) -> EvidenceCarryOver {
-    let mut reusable: Vec<CarryOverEntry> = Vec::new();
-    let mut must_produce: Vec<CarryOverEntry> = Vec::new();
-    let same_baseline = previous.subject.baseline == next.subject.baseline;
-    let same_revision = previous.subject.revision == next.subject.revision;
-    let runtime_tree = same_runtime_tree(previous, next);
+struct CarryOverContext<'a> {
+    previous: &'a AssurancePlan,
+    next: &'a AssurancePlan,
+    same_baseline: bool,
+    same_revision: bool,
+    runtime_tree: bool,
+    unresolved: Vec<UnresolvedConcern>,
+}
 
+impl<'a> CarryOverContext<'a> {
+    fn new(previous: &'a AssurancePlan, next: &'a AssurancePlan) -> Self {
+        let same_baseline = previous.subject.baseline == next.subject.baseline;
+        let same_revision = previous.subject.revision == next.subject.revision;
+        let runtime_tree = same_runtime_tree(previous, next);
+        let unresolved = collect_unresolved_concerns(previous, next, same_revision);
+        Self {
+            previous,
+            next,
+            same_baseline,
+            same_revision,
+            runtime_tree,
+            unresolved,
+        }
+    }
+
+    fn unresolved_on(&self, surface: Option<&str>) -> Option<String> {
+        let blocking: Vec<&str> = self
+            .unresolved
+            .iter()
+            .filter(|entry| match (surface, &entry.surfaces) {
+                (None, _) | (_, None) => true,
+                (Some(s), Some(set)) => set.contains(s),
+            })
+            .map(|entry| entry.id.as_str())
+            .collect();
+        if blocking.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "a signal is unresolved ({})",
+                sorted_unique(blocking).join(", ")
+            ))
+        }
+    }
+
+    fn answers_other(
+        &self,
+        requirement: &EvidenceRequirement,
+        earlier: &EvidenceRequirement,
+        surface: Option<&str>,
+    ) -> Option<String> {
+        let Some(seen) = observations_behind(self.previous, earlier, surface) else {
+            return Some("an observation behind it is not in the plan".to_string());
+        };
+        let Some(behind) = observations_behind(self.next, requirement, surface) else {
+            return Some("an observation behind it is not in the plan".to_string());
+        };
+        if behind.iter().any(|key| !seen.contains(key)) {
+            Some("it answers an observation the earlier evidence did not".to_string())
+        } else {
+            None
+        }
+    }
+
+    fn classify_requirement(
+        &self,
+        requirement: &EvidenceRequirement,
+        reusable: &mut Vec<CarryOverEntry>,
+        must_produce: &mut Vec<CarryOverEntry>,
+    ) {
+        let earlier = self.previous.required_evidence.iter().find(|candidate| {
+            candidate.kind == requirement.kind
+                && candidate.semantic_digest == requirement.semantic_digest
+        });
+        let make_entry = |surfaces: Vec<String>, reason: String| CarryOverEntry {
+            kind: requirement.kind.clone(),
+            binding: requirement.binding,
+            surfaces: sorted_unique(surfaces),
+            reason,
+        };
+        let Some(earlier) = earlier else {
+            must_produce.push(make_entry(
+                requirement.surfaces.clone(),
+                "not required with the same meaning before".to_string(),
+            ));
+            return;
+        };
+        if !self.same_baseline {
+            must_produce.push(make_entry(
+                requirement.surfaces.clone(),
+                "the merge-base changed".to_string(),
+            ));
+            return;
+        }
+        if requirement.binding == EvidenceBinding::RuntimeTree {
+            let blocker = if self.runtime_tree {
+                self.unresolved_on(None)
+                    .or_else(|| self.answers_other(requirement, earlier, None))
+            } else {
+                Some("runtime tree changed or unknown".to_string())
+            };
+            match blocker {
+                None => reusable.push(make_entry(
+                    requirement.surfaces.clone(),
+                    "runtime tree unchanged".to_string(),
+                )),
+                Some(reason) => must_produce.push(make_entry(requirement.surfaces.clone(), reason)),
+            }
+            return;
+        }
+        if requirement.binding == EvidenceBinding::ExactRevision || requirement.surfaces.is_empty()
+        {
+            let blocker = if !self.same_revision {
+                Some("bound to the exact revision".to_string())
+            } else if requirement.binding == EvidenceBinding::ExactRevision {
+                None
+            } else {
+                self.unresolved_on(None)
+                    .or_else(|| self.answers_other(requirement, earlier, None))
+            };
+            match blocker {
+                None => reusable.push(make_entry(
+                    requirement.surfaces.clone(),
+                    "same revision".to_string(),
+                )),
+                Some(reason) => must_produce.push(make_entry(requirement.surfaces.clone(), reason)),
+            }
+            return;
+        }
+        let mut kept: Vec<String> = Vec::new();
+        let mut changed: IndexMap<String, Vec<String>> = IndexMap::new();
+        for surface in &requirement.surfaces {
+            let reason = surface_reuse_blocker(
+                self.previous,
+                self.next,
+                requirement,
+                earlier,
+                surface,
+                self.runtime_tree,
+            )
+            .or_else(|| self.unresolved_on(Some(surface.as_str())))
+            .or_else(|| self.answers_other(requirement, earlier, Some(surface.as_str())));
+            match reason {
+                None => kept.push(surface.clone()),
+                Some(reason) => changed.entry(reason).or_default().push(surface.clone()),
+            }
+        }
+        if !kept.is_empty() {
+            reusable.push(make_entry(
+                kept,
+                "scoped surfaces and their tests unchanged".to_string(),
+            ));
+        }
+        for (reason, surfaces) in changed {
+            must_produce.push(make_entry(surfaces, reason));
+        }
+    }
+}
+
+fn collect_unresolved_concerns(
+    previous: &AssurancePlan,
+    next: &AssurancePlan,
+    same_revision: bool,
+) -> Vec<UnresolvedConcern> {
     let previous_unresolved: Vec<&SignalClassification> = previous
         .signals
         .iter()
@@ -84,122 +240,17 @@ pub fn carry_over_evidence(previous: &AssurancePlan, next: &AssurancePlan) -> Ev
             });
         }
     }
+    unresolved
+}
 
-    let unresolved_on = |surface: Option<&str>| -> Option<String> {
-        let blocking: Vec<&str> = unresolved
-            .iter()
-            .filter(|entry| match (surface, &entry.surfaces) {
-                (None, _) | (_, None) => true,
-                (Some(s), Some(set)) => set.contains(s),
-            })
-            .map(|entry| entry.id.as_str())
-            .collect();
-        if blocking.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "a signal is unresolved ({})",
-                sorted_unique(blocking).join(", ")
-            ))
-        }
-    };
-
-    let answers_other = |requirement: &EvidenceRequirement,
-                         earlier: &EvidenceRequirement,
-                         surface: Option<&str>|
-     -> Option<String> {
-        let Some(seen) = observations_behind(previous, earlier, surface) else {
-            return Some("an observation behind it is not in the plan".to_string());
-        };
-        let Some(behind) = observations_behind(next, requirement, surface) else {
-            return Some("an observation behind it is not in the plan".to_string());
-        };
-        if behind.iter().any(|key| !seen.contains(key)) {
-            Some("it answers an observation the earlier evidence did not".to_string())
-        } else {
-            None
-        }
-    };
+/// Port of `carryOverEvidence` (`src/proof-planner/carry-over.ts:29`).
+pub fn carry_over_evidence(previous: &AssurancePlan, next: &AssurancePlan) -> EvidenceCarryOver {
+    let ctx = CarryOverContext::new(previous, next);
+    let mut reusable: Vec<CarryOverEntry> = Vec::new();
+    let mut must_produce: Vec<CarryOverEntry> = Vec::new();
 
     for requirement in &next.required_evidence {
-        let earlier = previous.required_evidence.iter().find(|candidate| {
-            candidate.kind == requirement.kind
-                && candidate.semantic_digest == requirement.semantic_digest
-        });
-        let make_entry = |surfaces: Vec<String>, reason: String| CarryOverEntry {
-            kind: requirement.kind.clone(),
-            binding: requirement.binding,
-            surfaces: sorted_unique(surfaces),
-            reason,
-        };
-        let Some(earlier) = earlier else {
-            must_produce.push(make_entry(
-                requirement.surfaces.clone(),
-                "not required with the same meaning before".to_string(),
-            ));
-            continue;
-        };
-        if !same_baseline {
-            must_produce.push(make_entry(
-                requirement.surfaces.clone(),
-                "the merge-base changed".to_string(),
-            ));
-            continue;
-        }
-        if requirement.binding == EvidenceBinding::RuntimeTree {
-            let blocker = if runtime_tree {
-                unresolved_on(None).or_else(|| answers_other(requirement, earlier, None))
-            } else {
-                Some("runtime tree changed or unknown".to_string())
-            };
-            match blocker {
-                None => reusable.push(make_entry(
-                    requirement.surfaces.clone(),
-                    "runtime tree unchanged".to_string(),
-                )),
-                Some(reason) => must_produce.push(make_entry(requirement.surfaces.clone(), reason)),
-            }
-            continue;
-        }
-        if requirement.binding == EvidenceBinding::ExactRevision || requirement.surfaces.is_empty()
-        {
-            let blocker = if !same_revision {
-                Some("bound to the exact revision".to_string())
-            } else if requirement.binding == EvidenceBinding::ExactRevision {
-                None
-            } else {
-                unresolved_on(None).or_else(|| answers_other(requirement, earlier, None))
-            };
-            match blocker {
-                None => reusable.push(make_entry(
-                    requirement.surfaces.clone(),
-                    "same revision".to_string(),
-                )),
-                Some(reason) => must_produce.push(make_entry(requirement.surfaces.clone(), reason)),
-            }
-            continue;
-        }
-        let mut kept: Vec<String> = Vec::new();
-        let mut changed: IndexMap<String, Vec<String>> = IndexMap::new();
-        for surface in &requirement.surfaces {
-            let reason =
-                surface_reuse_blocker(previous, next, requirement, earlier, surface, runtime_tree)
-                    .or_else(|| unresolved_on(Some(surface.as_str())))
-                    .or_else(|| answers_other(requirement, earlier, Some(surface.as_str())));
-            match reason {
-                None => kept.push(surface.clone()),
-                Some(reason) => changed.entry(reason).or_default().push(surface.clone()),
-            }
-        }
-        if !kept.is_empty() {
-            reusable.push(make_entry(
-                kept,
-                "scoped surfaces and their tests unchanged".to_string(),
-            ));
-        }
-        for (reason, surfaces) in changed {
-            must_produce.push(make_entry(surfaces, reason));
-        }
+        ctx.classify_requirement(requirement, &mut reusable, &mut must_produce);
     }
 
     let order = |left: &CarryOverEntry, right: &CarryOverEntry| {

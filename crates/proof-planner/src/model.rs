@@ -969,12 +969,13 @@ pub const fn level_index(level: AssuranceLevel) -> usize {
 
 /// Port of `levelAt` (`src/proof-planner/model.ts:234`).
 pub const fn level_at(index: isize) -> AssuranceLevel {
-    if index <= 0 {
-        AssuranceLevel::P0
-    } else if index >= 5 {
-        AssuranceLevel::P5
-    } else {
-        ASSURANCE_LEVELS[index as usize]
+    match index {
+        ..=0 => AssuranceLevel::P0,
+        1 => AssuranceLevel::P1,
+        2 => AssuranceLevel::P2,
+        3 => AssuranceLevel::P3,
+        4 => AssuranceLevel::P4,
+        _ => AssuranceLevel::P5,
     }
 }
 
@@ -1030,12 +1031,12 @@ pub(crate) fn is_lower_hex(s: &str, expected_len: usize) -> bool {
 }
 
 pub(crate) fn is_valid_identifier(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 160 {
+    let Some((&first, rest)) = s.as_bytes().split_first() else {
         return false;
-    }
-    bytes[0].is_ascii_alphanumeric()
-        && bytes[1..].iter().all(|b| {
+    };
+    s.len() <= 160
+        && first.is_ascii_alphanumeric()
+        && rest.iter().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
         })
 }
@@ -1060,12 +1061,12 @@ pub(crate) fn is_valid_content_digest(s: &str) -> bool {
 }
 
 pub(crate) fn is_valid_evidence_kind_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 96 {
+    let Some((&first, rest)) = s.as_bytes().split_first() else {
         return false;
-    }
-    bytes[0].is_ascii_uppercase()
-        && bytes[1..]
+    };
+    s.len() <= 96
+        && first.is_ascii_uppercase()
+        && rest
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }

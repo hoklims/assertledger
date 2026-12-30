@@ -206,16 +206,13 @@ const COMPATIBILITY_BOUNDARIES: [Boundary; 3] = [
 ];
 const EVALUATION_BOUNDARIES: [Boundary; 2] = [Boundary::Benchmark, Boundary::Holdout];
 
-/// Port of `DEFAULT_ASSURANCE_POLICY` (`src/proof-planner/policy.ts:155`).
-pub fn default_assurance_policy() -> AssurancePolicy {
-    use AssuranceLevel::*;
-    use AttributionBasis::*;
+fn default_targeted_evidence_specs() -> Vec<EvidenceKindSpec> {
     use EvidenceBinding::*;
     use EvidenceSubject::*;
     use EvidenceVerification::*;
     use EvidenceWeight::*;
 
-    let evidence = vec![
+    vec![
         kind(
             "STATIC_CHECKS",
             "Static checks",
@@ -297,6 +294,16 @@ pub fn default_assurance_policy() -> AssurancePolicy {
             &[Product],
             Executed,
         ),
+    ]
+}
+
+fn default_targeted_verification_evidence_specs() -> Vec<EvidenceKindSpec> {
+    use EvidenceBinding::*;
+    use EvidenceSubject::*;
+    use EvidenceVerification::*;
+    use EvidenceWeight::*;
+
+    vec![
         kind(
             "TARGETED_INTEGRATION",
             "Targeted integration",
@@ -378,6 +385,16 @@ pub fn default_assurance_policy() -> AssurancePolicy {
             &[Product],
             Attested,
         ),
+    ]
+}
+
+fn default_broad_and_ceremony_evidence_specs() -> Vec<EvidenceKindSpec> {
+    use EvidenceBinding::*;
+    use EvidenceSubject::*;
+    use EvidenceVerification::*;
+    use EvidenceWeight::*;
+
+    vec![
         kind(
             "FULL_TEST_SUITE",
             "Full test suite",
@@ -477,19 +494,11 @@ pub fn default_assurance_policy() -> AssurancePolicy {
             &[Evaluation],
             Attested,
         ),
-    ];
+    ]
+}
 
-    let baselines = vec![
-        baseline(P1, "STATIC_CHECKS"),
-        baseline(P1, "AFFECTED_TESTS"),
-        baseline(P2, "TARGETED_REGRESSION"),
-        baseline(P2, "REVISION_IDENTITY"),
-        baseline(P3, "TARGETED_INTEGRATION"),
-        baseline(P3, "PRODUCTION_PATH_TEST"),
-        baseline(P4, "INDEPENDENT_REVIEW"),
-        baseline(P5, "PREREGISTRATION"),
-        baseline(P5, "PROVENANCE_ATTESTATION"),
-    ];
+fn default_policy_floors() -> Vec<PolicyFloor> {
+    use AssuranceLevel::*;
 
     let mut floors = vec![
         floor("documentation:changed", P0),
@@ -535,17 +544,10 @@ pub fn default_assurance_policy() -> AssurancePolicy {
         floor("observed:live-runtime", P4),
         floor("observed:corpus-divergence", P4),
     ]);
+    floors
+}
 
-    let raises = PolicyRaises {
-        facts: vec![
-            "uncertainty:high".to_string(),
-            "witness:infeasible".to_string(),
-            "observed:unexpected-behavior".to_string(),
-            "observed:witness-not-causal".to_string(),
-        ],
-        cap: P4,
-    };
-
+fn default_boundary_and_surface_triggers() -> Vec<PolicyTrigger> {
     let mut triggers = vec![
         trigger("documentation:changed", &["DOCUMENTATION_CHECK"], &[]),
         trigger("tests:changed", &["AFFECTED_JOB_RERUN"], &[]),
@@ -599,7 +601,11 @@ pub fn default_assurance_policy() -> AssurancePolicy {
             ));
         }
     }
-    triggers.extend([
+    triggers
+}
+
+fn default_claim_and_observed_triggers() -> Vec<PolicyTrigger> {
+    vec![
         trigger(
             "boundary:benchmark:transitive",
             &[],
@@ -715,7 +721,44 @@ pub fn default_assurance_policy() -> AssurancePolicy {
             &["FAILURE_ATTRIBUTION"],
             &[],
         ),
-    ]);
+    ]
+}
+
+/// Port of `DEFAULT_ASSURANCE_POLICY` (`src/proof-planner/policy.ts:155`).
+pub fn default_assurance_policy() -> AssurancePolicy {
+    use AssuranceLevel::*;
+    use AttributionBasis::*;
+
+    let mut evidence = default_targeted_evidence_specs();
+    evidence.extend(default_targeted_verification_evidence_specs());
+    evidence.extend(default_broad_and_ceremony_evidence_specs());
+
+    let baselines = vec![
+        baseline(P1, "STATIC_CHECKS"),
+        baseline(P1, "AFFECTED_TESTS"),
+        baseline(P2, "TARGETED_REGRESSION"),
+        baseline(P2, "REVISION_IDENTITY"),
+        baseline(P3, "TARGETED_INTEGRATION"),
+        baseline(P3, "PRODUCTION_PATH_TEST"),
+        baseline(P4, "INDEPENDENT_REVIEW"),
+        baseline(P5, "PREREGISTRATION"),
+        baseline(P5, "PROVENANCE_ATTESTATION"),
+    ];
+
+    let floors = default_policy_floors();
+
+    let raises = PolicyRaises {
+        facts: vec![
+            "uncertainty:high".to_string(),
+            "witness:infeasible".to_string(),
+            "observed:unexpected-behavior".to_string(),
+            "observed:witness-not-causal".to_string(),
+        ],
+        cap: P4,
+    };
+
+    let mut triggers = default_boundary_and_surface_triggers();
+    triggers.extend(default_claim_and_observed_triggers());
 
     let status = PolicyStatus {
         hold: vec![
@@ -753,12 +796,12 @@ pub fn default_assurance_policy() -> AssurancePolicy {
 }
 
 fn is_valid_policy_id(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
+    let Some((&first, rest)) = s.as_bytes().split_first() else {
         return false;
-    }
-    (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes[1..]
+    };
+    s.len() <= 128
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && rest
             .iter()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
 }
@@ -806,6 +849,123 @@ fn parse_level_value(value: &Value, ctx: &str) -> Result<AssuranceLevel, String>
     AssuranceLevel::parse_str(s).ok_or_else(|| format!("{ctx}: invalid assurance level `{s}`"))
 }
 
+fn parse_fact_id_list(
+    map: &serde_json::Map<String, Value>,
+    field: &str,
+    max_len: usize,
+    ctx: &str,
+) -> Result<Vec<String>, String> {
+    let arr = require_array(map, field, 0, max_len, ctx)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        out.push(parse_fact_id_value(item, &format!("{ctx}.{field}[{idx}]"))?);
+    }
+    Ok(out)
+}
+
+fn parse_policy_baselines(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Vec<PolicyBaseline>, String> {
+    let baselines_arr = require_array(map, "baselines", 0, 256, "policy")?;
+    let mut baselines = Vec::with_capacity(baselines_arr.len());
+    for (idx, item) in baselines_arr.iter().enumerate() {
+        let bctx = format!("policy.baselines[{idx}]");
+        let bmap = expect_strict_object(item, &["level", "kind"], &bctx)?;
+        let level = parse_level_value(
+            require_field(bmap, "level", &bctx)?,
+            &format!("{bctx}.level"),
+        )?;
+        let kind = parse_evidence_kind_id_value(
+            require_field(bmap, "kind", &bctx)?,
+            &format!("{bctx}.kind"),
+        )?;
+        baselines.push(PolicyBaseline { level, kind });
+    }
+    Ok(baselines)
+}
+
+fn parse_policy_floors(map: &serde_json::Map<String, Value>) -> Result<Vec<PolicyFloor>, String> {
+    let floors_arr = require_array(map, "floors", 0, 512, "policy")?;
+    let mut floors = Vec::with_capacity(floors_arr.len());
+    for (idx, item) in floors_arr.iter().enumerate() {
+        let fctx = format!("policy.floors[{idx}]");
+        let fmap = expect_strict_object(item, &["fact", "level"], &fctx)?;
+        let fact =
+            parse_fact_id_value(require_field(fmap, "fact", &fctx)?, &format!("{fctx}.fact"))?;
+        let level = parse_level_value(
+            require_field(fmap, "level", &fctx)?,
+            &format!("{fctx}.level"),
+        )?;
+        floors.push(PolicyFloor { fact, level });
+    }
+    Ok(floors)
+}
+
+fn parse_policy_triggers(
+    map: &serde_json::Map<String, Value>,
+) -> Result<Vec<PolicyTrigger>, String> {
+    let triggers_arr = require_array(map, "triggers", 0, 512, "policy")?;
+    let mut triggers = Vec::with_capacity(triggers_arr.len());
+    for (idx, item) in triggers_arr.iter().enumerate() {
+        let tctx = format!("policy.triggers[{idx}]");
+        let tmap = expect_strict_object(item, &["fact", "require", "recommend"], &tctx)?;
+        let fact =
+            parse_fact_id_value(require_field(tmap, "fact", &tctx)?, &format!("{tctx}.fact"))?;
+        let req_arr = require_array(tmap, "require", 0, 32, &tctx)?;
+        let mut require = Vec::with_capacity(req_arr.len());
+        for (ridx, ritem) in req_arr.iter().enumerate() {
+            require.push(parse_evidence_kind_id_value(
+                ritem,
+                &format!("{tctx}.require[{ridx}]"),
+            )?);
+        }
+        let rec_arr = require_array(tmap, "recommend", 0, 32, &tctx)?;
+        let mut recommend = Vec::with_capacity(rec_arr.len());
+        for (ridx, ritem) in rec_arr.iter().enumerate() {
+            recommend.push(parse_evidence_kind_id_value(
+                ritem,
+                &format!("{tctx}.recommend[{ridx}]"),
+            )?);
+        }
+        triggers.push(PolicyTrigger {
+            fact,
+            require,
+            recommend,
+        });
+    }
+    Ok(triggers)
+}
+
+fn parse_policy_attribution(
+    map: &serde_json::Map<String, Value>,
+) -> Result<PolicyAttribution, String> {
+    let attr_map = expect_strict_object(
+        require_field(map, "attribution", "policy")?,
+        &["admissibleOutsideImpact"],
+        "policy.attribution",
+    )?;
+    let adm_arr = require_array(
+        attr_map,
+        "admissibleOutsideImpact",
+        0,
+        ATTRIBUTION_BASES.len(),
+        "policy.attribution",
+    )?;
+    let mut admissible_outside_impact = Vec::with_capacity(adm_arr.len());
+    for (idx, item) in adm_arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            format!("policy.attribution.admissibleOutsideImpact[{idx}]: expected string")
+        })?;
+        let basis = AttributionBasis::parse_str(s).ok_or_else(|| {
+            format!("policy.attribution.admissibleOutsideImpact[{idx}]: invalid basis `{s}`")
+        })?;
+        admissible_outside_impact.push(basis);
+    }
+    Ok(PolicyAttribution {
+        admissible_outside_impact,
+    })
+}
+
 fn parse_policy_structure(value: &Value) -> Result<AssurancePolicy, String> {
     let map = expect_strict_object(
         value,
@@ -847,136 +1007,35 @@ fn parse_policy_structure(value: &Value) -> Result<AssurancePolicy, String> {
         )?);
     }
 
-    let baselines_arr = require_array(map, "baselines", 0, 256, "policy")?;
-    let mut baselines = Vec::with_capacity(baselines_arr.len());
-    for (idx, item) in baselines_arr.iter().enumerate() {
-        let bctx = format!("policy.baselines[{idx}]");
-        let bmap = expect_strict_object(item, &["level", "kind"], &bctx)?;
-        let level = parse_level_value(
-            require_field(bmap, "level", &bctx)?,
-            &format!("{bctx}.level"),
-        )?;
-        let kind = parse_evidence_kind_id_value(
-            require_field(bmap, "kind", &bctx)?,
-            &format!("{bctx}.kind"),
-        )?;
-        baselines.push(PolicyBaseline { level, kind });
-    }
-
-    let floors_arr = require_array(map, "floors", 0, 512, "policy")?;
-    let mut floors = Vec::with_capacity(floors_arr.len());
-    for (idx, item) in floors_arr.iter().enumerate() {
-        let fctx = format!("policy.floors[{idx}]");
-        let fmap = expect_strict_object(item, &["fact", "level"], &fctx)?;
-        let fact =
-            parse_fact_id_value(require_field(fmap, "fact", &fctx)?, &format!("{fctx}.fact"))?;
-        let level = parse_level_value(
-            require_field(fmap, "level", &fctx)?,
-            &format!("{fctx}.level"),
-        )?;
-        floors.push(PolicyFloor { fact, level });
-    }
+    let baselines = parse_policy_baselines(map)?;
+    let floors = parse_policy_floors(map)?;
 
     let raises_map = expect_strict_object(
         require_field(map, "raises", "policy")?,
         &["facts", "cap"],
         "policy.raises",
     )?;
-    let raises_facts_arr = require_array(raises_map, "facts", 0, 64, "policy.raises")?;
-    let mut raises_facts = Vec::with_capacity(raises_facts_arr.len());
-    for (idx, item) in raises_facts_arr.iter().enumerate() {
-        raises_facts.push(parse_fact_id_value(
-            item,
-            &format!("policy.raises.facts[{idx}]"),
-        )?);
-    }
-    let raises_cap = parse_level_value(
-        require_field(raises_map, "cap", "policy.raises")?,
-        "policy.raises.cap",
-    )?;
     let raises = PolicyRaises {
-        facts: raises_facts,
-        cap: raises_cap,
+        facts: parse_fact_id_list(raises_map, "facts", 64, "policy.raises")?,
+        cap: parse_level_value(
+            require_field(raises_map, "cap", "policy.raises")?,
+            "policy.raises.cap",
+        )?,
     };
 
-    let triggers_arr = require_array(map, "triggers", 0, 512, "policy")?;
-    let mut triggers = Vec::with_capacity(triggers_arr.len());
-    for (idx, item) in triggers_arr.iter().enumerate() {
-        let tctx = format!("policy.triggers[{idx}]");
-        let tmap = expect_strict_object(item, &["fact", "require", "recommend"], &tctx)?;
-        let fact =
-            parse_fact_id_value(require_field(tmap, "fact", &tctx)?, &format!("{tctx}.fact"))?;
-        let req_arr = require_array(tmap, "require", 0, 32, &tctx)?;
-        let mut require = Vec::with_capacity(req_arr.len());
-        for (ridx, ritem) in req_arr.iter().enumerate() {
-            require.push(parse_evidence_kind_id_value(
-                ritem,
-                &format!("{tctx}.require[{ridx}]"),
-            )?);
-        }
-        let rec_arr = require_array(tmap, "recommend", 0, 32, &tctx)?;
-        let mut recommend = Vec::with_capacity(rec_arr.len());
-        for (ridx, ritem) in rec_arr.iter().enumerate() {
-            recommend.push(parse_evidence_kind_id_value(
-                ritem,
-                &format!("{tctx}.recommend[{ridx}]"),
-            )?);
-        }
-        triggers.push(PolicyTrigger {
-            fact,
-            require,
-            recommend,
-        });
-    }
+    let triggers = parse_policy_triggers(map)?;
 
     let status_map = expect_strict_object(
         require_field(map, "status", "policy")?,
         &["hold", "block"],
         "policy.status",
     )?;
-    let hold_arr = require_array(status_map, "hold", 0, 64, "policy.status")?;
-    let mut hold = Vec::with_capacity(hold_arr.len());
-    for (idx, item) in hold_arr.iter().enumerate() {
-        hold.push(parse_fact_id_value(
-            item,
-            &format!("policy.status.hold[{idx}]"),
-        )?);
-    }
-    let block_arr = require_array(status_map, "block", 0, 64, "policy.status")?;
-    let mut block = Vec::with_capacity(block_arr.len());
-    for (idx, item) in block_arr.iter().enumerate() {
-        block.push(parse_fact_id_value(
-            item,
-            &format!("policy.status.block[{idx}]"),
-        )?);
-    }
-    let status = PolicyStatus { hold, block };
-
-    let attr_map = expect_strict_object(
-        require_field(map, "attribution", "policy")?,
-        &["admissibleOutsideImpact"],
-        "policy.attribution",
-    )?;
-    let adm_arr = require_array(
-        attr_map,
-        "admissibleOutsideImpact",
-        0,
-        ATTRIBUTION_BASES.len(),
-        "policy.attribution",
-    )?;
-    let mut admissible_outside_impact = Vec::with_capacity(adm_arr.len());
-    for (idx, item) in adm_arr.iter().enumerate() {
-        let s = item.as_str().ok_or_else(|| {
-            format!("policy.attribution.admissibleOutsideImpact[{idx}]: expected string")
-        })?;
-        let basis = AttributionBasis::parse_str(s).ok_or_else(|| {
-            format!("policy.attribution.admissibleOutsideImpact[{idx}]: invalid basis `{s}`")
-        })?;
-        admissible_outside_impact.push(basis);
-    }
-    let attribution = PolicyAttribution {
-        admissible_outside_impact,
+    let status = PolicyStatus {
+        hold: parse_fact_id_list(status_map, "hold", 64, "policy.status")?,
+        block: parse_fact_id_list(status_map, "block", 64, "policy.status")?,
     };
+
+    let attribution = parse_policy_attribution(map)?;
 
     Ok(AssurancePolicy {
         schema_version: sv.to_string(),

@@ -612,77 +612,44 @@ pub fn plan_assurance_value(input: &Value) -> Result<AssurancePlan, ProofPlanner
     })
 }
 
-fn normalize_input_value(input: &Value) -> Result<NormalizedInput, ProofPlannerError> {
-    let map = input.as_object().ok_or_else(|| {
-        ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", "input: expected object")
-    })?;
-    let impact_val = map.get("impact").unwrap_or(&Value::Null);
-    let raw = parse_change_impact_value(impact_val)
-        .map_err(|detail| ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", detail))?;
-
-    let claims_raw = match map.get("claims") {
-        None | Some(Value::Null) => Vec::new(),
+fn parse_optional_input_list<T, F>(
+    map: &serde_json::Map<String, Value>,
+    field: &str,
+    max_len: usize,
+    parse_item: F,
+) -> Result<Vec<T>, ProofPlannerError>
+where
+    F: Fn(&Value, &str) -> Result<T, String>,
+{
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
         Some(v) => {
             let arr = v.as_array().ok_or_else(|| {
                 ProofPlannerError::with_detail(
                     "PROOF_PLANNER_INPUT_INVALID",
-                    "claims: expected array",
+                    format!("{field}: expected array"),
                 )
             })?;
-            if arr.len() > 1_024 {
+            if arr.len() > max_len {
                 return Err(ProofPlannerError::with_detail(
                     "PROOF_PLANNER_INPUT_INVALID",
-                    format!("claims: length {} > 1024", arr.len()),
+                    format!("{field}: length {} > {max_len}", arr.len()),
                 ));
             }
             let mut out = Vec::with_capacity(arr.len());
             for (idx, item) in arr.iter().enumerate() {
                 out.push(
-                    parse_assurance_claim_value(item, &format!("claims[{idx}]")).map_err(
-                        |detail| {
-                            ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", detail)
-                        },
-                    )?,
+                    parse_item(item, &format!("{field}[{idx}]")).map_err(|detail| {
+                        ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", detail)
+                    })?,
                 );
             }
-            out
+            Ok(out)
         }
-    };
+    }
+}
 
-    let signals_raw = match map.get("signals") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => {
-            let arr = v.as_array().ok_or_else(|| {
-                ProofPlannerError::with_detail(
-                    "PROOF_PLANNER_INPUT_INVALID",
-                    "signals: expected array",
-                )
-            })?;
-            if arr.len() > 256 {
-                return Err(ProofPlannerError::with_detail(
-                    "PROOF_PLANNER_INPUT_INVALID",
-                    format!("signals: length {} > 256", arr.len()),
-                ));
-            }
-            let mut out = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                out.push(
-                    parse_proof_signal_value(item, &format!("signals[{idx}]")).map_err(
-                        |detail| {
-                            ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", detail)
-                        },
-                    )?,
-                );
-            }
-            out
-        }
-    };
-
-    let policy = match map.get("policy") {
-        None | Some(Value::Null) => default_assurance_policy(),
-        Some(v) => parse_assurance_policy_value(v)?,
-    };
-
+fn normalize_change_impact(raw: ChangeImpact) -> Result<ChangeImpact, ProofPlannerError> {
     let mut surfaces: Vec<Surface> = raw
         .surfaces
         .into_iter()
@@ -738,6 +705,26 @@ fn normalize_input_value(input: &Value) -> Result<NormalizedInput, ProofPlannerE
         causal_witness: raw.causal_witness,
     };
     assert_unique_ids(impact.surfaces.iter().map(|s| s.id.as_str()), "surface")?;
+    Ok(impact)
+}
+
+fn normalize_input_value(input: &Value) -> Result<NormalizedInput, ProofPlannerError> {
+    let map = input.as_object().ok_or_else(|| {
+        ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", "input: expected object")
+    })?;
+    let impact_val = map.get("impact").unwrap_or(&Value::Null);
+    let raw = parse_change_impact_value(impact_val)
+        .map_err(|detail| ProofPlannerError::with_detail("PROOF_PLANNER_INPUT_INVALID", detail))?;
+
+    let claims_raw = parse_optional_input_list(map, "claims", 1_024, parse_assurance_claim_value)?;
+    let signals_raw = parse_optional_input_list(map, "signals", 256, parse_proof_signal_value)?;
+
+    let policy = match map.get("policy") {
+        None | Some(Value::Null) => default_assurance_policy(),
+        Some(v) => parse_assurance_policy_value(v)?,
+    };
+
+    let impact = normalize_change_impact(raw)?;
 
     let mut claims: Vec<AssuranceClaim> = claims_raw
         .into_iter()
@@ -873,114 +860,35 @@ fn describe_surfaces(surfaces: &[&Surface], what: &str) -> String {
     format!("{}: {what}", ids_of(surfaces).join(", "))
 }
 
-fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
-    let direct: Vec<&Surface> = impact
-        .surfaces
-        .iter()
-        .filter(|surface| surface.reach == SurfaceReach::Direct)
-        .collect();
-    let direct_of = |role: SurfaceRole| -> Vec<&Surface> {
-        direct
-            .iter()
-            .copied()
-            .filter(|surface| surface.role == role)
-            .collect()
-    };
-    let add = |facts: &mut FactSet,
-               id: &str,
-               subject: EvidenceSubject,
-               surfaces: &[&Surface],
-               what: &str| {
-        if !surfaces.is_empty() {
-            facts.add(
-                id,
-                subject,
-                ids_of(surfaces),
-                Vec::<String>::new(),
-                describe_surfaces(surfaces, what),
-            );
-        }
-    };
+fn add_surface_fact(
+    facts: &mut FactSet,
+    id: &str,
+    subject: EvidenceSubject,
+    surfaces: &[&Surface],
+    what: &str,
+) {
+    if !surfaces.is_empty() {
+        facts.add(
+            id,
+            subject,
+            ids_of(surfaces),
+            Vec::<String>::new(),
+            describe_surfaces(surfaces, what),
+        );
+    }
+}
 
-    let runtime: Vec<&Surface> = impact
-        .surfaces
-        .iter()
-        .filter(|surface| is_product_runtime_role(surface.role))
-        .collect();
-    let direct_runtime: Vec<&Surface> = runtime
-        .iter()
-        .copied()
-        .filter(|surface| surface.reach == SurfaceReach::Direct)
-        .collect();
-    let direct_runtime_ids: IndexSet<&str> = direct_runtime.iter().map(|s| s.id.as_str()).collect();
-
-    add(
-        facts,
-        "documentation:changed",
-        EvidenceSubject::Documentation,
-        &direct_of(SurfaceRole::Documentation),
-        "documentation changed",
-    );
-    let tests_changed: Vec<&Surface> = direct_of(SurfaceRole::Test)
-        .into_iter()
-        .filter(|surface| {
-            !surface.exercises.as_ref().is_some_and(|list| {
-                list.iter()
-                    .any(|id| direct_runtime_ids.contains(id.as_str()))
-            })
-        })
-        .collect();
-    add(
-        facts,
-        "tests:changed",
-        EvidenceSubject::ProofInfrastructure,
-        &tests_changed,
-        "tests changed that the product evidence does not run",
-    );
-    let oracle_changed: Vec<&Surface> = direct_of(SurfaceRole::Test)
-        .into_iter()
-        .filter(|surface| surface.behavior_change != BehaviorChange::None)
-        .collect();
-    add(
-        facts,
-        "oracle:changed",
-        EvidenceSubject::ProofInfrastructure,
-        &oracle_changed,
-        "an existing test oracle, budget or selection changed",
-    );
-    add(
-        facts,
-        "proof-infrastructure:changed",
-        EvidenceSubject::ProofInfrastructure,
-        &direct_of(SurfaceRole::ProofInfrastructure),
-        "proof infrastructure changed",
-    );
-    add(
-        facts,
-        "execution-context:changed",
-        EvidenceSubject::Product,
-        &direct_of(SurfaceRole::ExecutionContext),
-        "execution context (dependencies, build or runtime configuration) changed",
-    );
-    add(
-        facts,
-        "evaluation:touched",
-        EvidenceSubject::Evaluation,
-        &direct_of(SurfaceRole::Evaluation),
-        "evaluation surface changed",
-    );
-
-    let product = direct_of(SurfaceRole::Product);
+fn derive_product_behavior_facts(product: &[&Surface], impact: &ChangeImpact, facts: &mut FactSet) {
     if !product.is_empty()
         && product
             .iter()
             .all(|surface| surface.behavior_change == BehaviorChange::None)
     {
-        add(
+        add_surface_fact(
             facts,
             "product:refactor",
             EvidenceSubject::Product,
-            &product,
+            product,
             "product changed without declared behavior change",
         );
     }
@@ -989,7 +897,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
         .copied()
         .filter(|surface| surface.behavior_change != BehaviorChange::None)
         .collect();
-    add(
+    add_surface_fact(
         facts,
         "product:behavior-change",
         EvidenceSubject::Product,
@@ -1001,7 +909,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
         .copied()
         .filter(|surface| surface.behavior_change == BehaviorChange::Suspected)
         .collect();
-    add(
+    add_surface_fact(
         facts,
         "product:behavior-suspected",
         EvidenceSubject::Product,
@@ -1014,7 +922,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
         .filter(|surface| surface.behavior_change == BehaviorChange::Fix)
         .collect();
     if impact.causal_witness == CausalWitness::Infeasible {
-        add(
+        add_surface_fact(
             facts,
             "witness:infeasible",
             EvidenceSubject::Product,
@@ -1022,7 +930,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
             "fix declared without a reproducible witness",
         );
     } else {
-        add(
+        add_surface_fact(
             facts,
             "product:fix",
             EvidenceSubject::Product,
@@ -1035,7 +943,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
         .copied()
         .filter(|surface| surface.behavior_change == BehaviorChange::Feature)
         .collect();
-    add(
+    add_surface_fact(
         facts,
         "product:new-behavior",
         EvidenceSubject::Product,
@@ -1043,39 +951,43 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
         "new behavior",
     );
 
-    let live_capable: Vec<&Surface> = impact
-        .surfaces
+    let missing_coverage: Vec<&Surface> = product
         .iter()
+        .copied()
         .filter(|surface| {
-            (surface.role == SurfaceRole::Product || surface.role == SurfaceRole::ExecutionContext)
-                && surface.runtime == SurfaceRuntime::Live
+            surface.coverage == Coverage::Untested
+                || (surface.coverage == Coverage::Unknown
+                    && surface.behavior_change != BehaviorChange::None)
         })
         .collect();
-    let live_touched: Vec<&Surface> = live_capable
-        .iter()
-        .copied()
-        .filter(|surface| surface.reach == SurfaceReach::Direct)
-        .collect();
-    add(
+    add_surface_fact(
         facts,
-        "runtime:live:touched",
+        "coverage:missing",
         EvidenceSubject::Product,
-        &live_touched,
-        "live runtime surface changed",
-    );
-    let live_behavior: Vec<&Surface> = live_capable
-        .iter()
-        .copied()
-        .filter(|surface| surface.behavior_change != BehaviorChange::None)
-        .collect();
-    add(
-        facts,
-        "runtime:live:behavior",
-        EvidenceSubject::Product,
-        &live_behavior,
-        "live runtime behavior may change",
+        &missing_coverage,
+        "no test covers a changed product surface",
     );
 
+    let env_sensitive: Vec<&Surface> = product
+        .iter()
+        .copied()
+        .filter(|surface| {
+            surface.environment_sensitive
+                && surface.behavior_change != BehaviorChange::None
+                && (surface.runtime == SurfaceRuntime::OfflineAnalysis
+                    || surface.runtime == SurfaceRuntime::Live)
+        })
+        .collect();
+    add_surface_fact(
+        facts,
+        "environment:sensitive",
+        EvidenceSubject::Product,
+        &env_sensitive,
+        "environment-sensitive behavior may change",
+    );
+}
+
+fn derive_boundary_facts(impact: &ChangeImpact, facts: &mut FactSet) {
     for boundary in BOUNDARIES {
         let evaluation_boundary = is_evaluation_boundary(boundary);
         let with_boundary: Vec<&Surface> = impact
@@ -1104,7 +1016,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
                         mapped == subject
                     })
                     .collect();
-                add(facts, id, subject, &matching, what);
+                add_surface_fact(facts, id, subject, &matching, what);
             }
         };
         let b_str = boundary.as_str();
@@ -1148,49 +1060,54 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
             &format!("{b_str} boundary reached transitively"),
         );
     }
+}
 
-    let missing_coverage: Vec<&Surface> = product
+fn derive_live_and_reversibility_facts(
+    impact: &ChangeImpact,
+    runtime: &[&Surface],
+    direct_runtime: &[&Surface],
+    facts: &mut FactSet,
+) {
+    let live_capable: Vec<&Surface> = impact
+        .surfaces
         .iter()
-        .copied()
         .filter(|surface| {
-            surface.coverage == Coverage::Untested
-                || (surface.coverage == Coverage::Unknown
-                    && surface.behavior_change != BehaviorChange::None)
+            (surface.role == SurfaceRole::Product || surface.role == SurfaceRole::ExecutionContext)
+                && surface.runtime == SurfaceRuntime::Live
         })
         .collect();
-    add(
+    let live_touched: Vec<&Surface> = live_capable
+        .iter()
+        .copied()
+        .filter(|surface| surface.reach == SurfaceReach::Direct)
+        .collect();
+    add_surface_fact(
         facts,
-        "coverage:missing",
+        "runtime:live:touched",
         EvidenceSubject::Product,
-        &missing_coverage,
-        "no test covers a changed product surface",
+        &live_touched,
+        "live runtime surface changed",
     );
-
-    let env_sensitive: Vec<&Surface> = product
+    let live_behavior: Vec<&Surface> = live_capable
         .iter()
         .copied()
-        .filter(|surface| {
-            surface.environment_sensitive
-                && surface.behavior_change != BehaviorChange::None
-                && (surface.runtime == SurfaceRuntime::OfflineAnalysis
-                    || surface.runtime == SurfaceRuntime::Live)
-        })
+        .filter(|surface| surface.behavior_change != BehaviorChange::None)
         .collect();
-    add(
+    add_surface_fact(
         facts,
-        "environment:sensitive",
+        "runtime:live:behavior",
         EvidenceSubject::Product,
-        &env_sensitive,
-        "environment-sensitive behavior may change",
+        &live_behavior,
+        "live runtime behavior may change",
     );
 
     let reversibility_scope = if !direct_runtime.is_empty() {
-        &direct_runtime
+        direct_runtime
     } else {
-        &runtime
+        runtime
     };
     if impact.reversibility == Reversibility::Costly {
-        add(
+        add_surface_fact(
             facts,
             "reversibility:costly",
             EvidenceSubject::Product,
@@ -1199,7 +1116,7 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
         );
     }
     if impact.reversibility == Reversibility::Irreversible {
-        add(
+        add_surface_fact(
             facts,
             "reversibility:irreversible",
             EvidenceSubject::Product,
@@ -1207,6 +1124,94 @@ fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
             "the change is irreversible",
         );
     }
+}
+
+fn derive_surface_facts(impact: &ChangeImpact, facts: &mut FactSet) {
+    let direct: Vec<&Surface> = impact
+        .surfaces
+        .iter()
+        .filter(|surface| surface.reach == SurfaceReach::Direct)
+        .collect();
+    let direct_of = |role: SurfaceRole| -> Vec<&Surface> {
+        direct
+            .iter()
+            .copied()
+            .filter(|surface| surface.role == role)
+            .collect()
+    };
+
+    let runtime: Vec<&Surface> = impact
+        .surfaces
+        .iter()
+        .filter(|surface| is_product_runtime_role(surface.role))
+        .collect();
+    let direct_runtime: Vec<&Surface> = runtime
+        .iter()
+        .copied()
+        .filter(|surface| surface.reach == SurfaceReach::Direct)
+        .collect();
+    let direct_runtime_ids: IndexSet<&str> = direct_runtime.iter().map(|s| s.id.as_str()).collect();
+
+    add_surface_fact(
+        facts,
+        "documentation:changed",
+        EvidenceSubject::Documentation,
+        &direct_of(SurfaceRole::Documentation),
+        "documentation changed",
+    );
+    let tests_changed: Vec<&Surface> = direct_of(SurfaceRole::Test)
+        .into_iter()
+        .filter(|surface| {
+            !surface.exercises.as_ref().is_some_and(|list| {
+                list.iter()
+                    .any(|id| direct_runtime_ids.contains(id.as_str()))
+            })
+        })
+        .collect();
+    add_surface_fact(
+        facts,
+        "tests:changed",
+        EvidenceSubject::ProofInfrastructure,
+        &tests_changed,
+        "tests changed that the product evidence does not run",
+    );
+    let oracle_changed: Vec<&Surface> = direct_of(SurfaceRole::Test)
+        .into_iter()
+        .filter(|surface| surface.behavior_change != BehaviorChange::None)
+        .collect();
+    add_surface_fact(
+        facts,
+        "oracle:changed",
+        EvidenceSubject::ProofInfrastructure,
+        &oracle_changed,
+        "an existing test oracle, budget or selection changed",
+    );
+    add_surface_fact(
+        facts,
+        "proof-infrastructure:changed",
+        EvidenceSubject::ProofInfrastructure,
+        &direct_of(SurfaceRole::ProofInfrastructure),
+        "proof infrastructure changed",
+    );
+    add_surface_fact(
+        facts,
+        "execution-context:changed",
+        EvidenceSubject::Product,
+        &direct_of(SurfaceRole::ExecutionContext),
+        "execution context (dependencies, build or runtime configuration) changed",
+    );
+    add_surface_fact(
+        facts,
+        "evaluation:touched",
+        EvidenceSubject::Evaluation,
+        &direct_of(SurfaceRole::Evaluation),
+        "evaluation surface changed",
+    );
+
+    let product = direct_of(SurfaceRole::Product);
+    derive_product_behavior_facts(&product, impact, facts);
+    derive_boundary_facts(impact, facts);
+    derive_live_and_reversibility_facts(impact, &runtime, &direct_runtime, facts);
 }
 
 struct SignalOutcome<'a> {
@@ -1363,12 +1368,11 @@ fn classify_product_signal<'a>(
     }
 }
 
-fn classify_infrastructure_signal<'a>(
-    signal: &'a ProofSignal,
-    input: &NormalizedInput,
+fn resolve_infrastructure_exercises(
+    signal: &ProofSignal,
+    impact: &ChangeImpact,
     bound: ImpactBound,
-) -> SignalOutcome<'a> {
-    let impact = &input.impact;
+) -> (ExercisesImpacted, &'static str) {
     let runtime_ids: IndexSet<&str> = impact
         .surfaces
         .iter()
@@ -1395,7 +1399,7 @@ fn classify_infrastructure_signal<'a>(
         ImpactBound::BoundedConfident | ImpactBound::NoProductRuntime
     );
 
-    let (exercises, note) = if overlapping {
+    if overlapping {
         let note = if signal.exercises_impacted_surfaces == ExercisesImpacted::No {
             "; declared outside the impact but its surfaces exercise the change"
         } else {
@@ -1418,7 +1422,15 @@ fn classify_infrastructure_signal<'a>(
         }
     } else {
         (signal.exercises_impacted_surfaces, "")
-    };
+    }
+}
+
+fn classify_infrastructure_signal<'a>(
+    signal: &'a ProofSignal,
+    input: &NormalizedInput,
+    bound: ImpactBound,
+) -> SignalOutcome<'a> {
+    let (exercises, note) = resolve_infrastructure_exercises(signal, &input.impact, bound);
 
     let basis: Vec<AttributionBasis> = if exercises == ExercisesImpacted::No {
         signal
@@ -1519,30 +1531,13 @@ fn classify_infrastructure_signal<'a>(
     }
 }
 
-fn compute_bound(
-    input: &NormalizedInput,
-    product_runtime_touched: bool,
-    facts: &mut FactSet,
-) -> (ImpactBound, Vec<String>) {
-    let impact = &input.impact;
-    let claims = &input.claims;
+fn collect_unbounded_reasons(
+    impact: &ChangeImpact,
+    claims: &[AssuranceClaim],
+    localized: &IndexSet<&str>,
+    facts: &FactSet,
+) -> Vec<String> {
     let analysis = &impact.analysis;
-    let analysis_subjects: Vec<EvidenceSubject> = sorted_unique_by_str(
-        impact
-            .surfaces
-            .iter()
-            .filter(|surface| {
-                if product_runtime_touched {
-                    is_product_runtime_role(surface.role)
-                } else {
-                    surface.reach == SurfaceReach::Direct
-                }
-            })
-            .map(|surface| subject_of_role(surface.role)),
-        EvidenceSubject::as_str,
-    );
-    let high_uncertainty = "the impact analysis reports high uncertainty";
-
     let mut unbounded: Vec<String> = Vec::new();
     if facts.has("observed:unknown-dependency") {
         unbounded.push("an unknown dependency was observed".to_string());
@@ -1574,11 +1569,6 @@ fn compute_bound(
             .push("the execution context changed, which static analysis cannot bound".to_string());
     }
 
-    let localized: IndexSet<&str> = analysis
-        .unknowns
-        .iter()
-        .flat_map(|unknown| unknown.surfaces.iter().map(String::as_str))
-        .collect();
     let mut sensitive: IndexSet<&str> = impact
         .surfaces
         .iter()
@@ -1598,7 +1588,38 @@ fn compute_bound(
     if localized.iter().any(|surface| sensitive.contains(surface)) {
         unbounded.push("an unknown touches a live surface or a high or critical claim".to_string());
     }
+    unbounded
+}
 
+fn compute_bound(
+    input: &NormalizedInput,
+    product_runtime_touched: bool,
+    facts: &mut FactSet,
+) -> (ImpactBound, Vec<String>) {
+    let impact = &input.impact;
+    let analysis = &impact.analysis;
+    let analysis_subjects: Vec<EvidenceSubject> = sorted_unique_by_str(
+        impact
+            .surfaces
+            .iter()
+            .filter(|surface| {
+                if product_runtime_touched {
+                    is_product_runtime_role(surface.role)
+                } else {
+                    surface.reach == SurfaceReach::Direct
+                }
+            })
+            .map(|surface| subject_of_role(surface.role)),
+        EvidenceSubject::as_str,
+    );
+    let high_uncertainty = "the impact analysis reports high uncertainty";
+    let localized: IndexSet<&str> = analysis
+        .unknowns
+        .iter()
+        .flat_map(|unknown| unknown.surfaces.iter().map(String::as_str))
+        .collect();
+
+    let unbounded = collect_unbounded_reasons(impact, &input.claims, &localized, facts);
     if !unbounded.is_empty() {
         facts.add(
             "impact:unbounded",
@@ -1698,6 +1719,155 @@ struct ClaimOutcome {
     outside_impact: Vec<String>,
 }
 
+fn derive_documentation_claim(
+    claim: &AssuranceClaim,
+    runtime_by_id: &IndexMap<&str, &Surface>,
+    facts: &mut FactSet,
+    unaffected: &mut Vec<ClaimNote>,
+) {
+    let stale: Vec<String> = claim
+        .surfaces
+        .iter()
+        .filter(|id| {
+            runtime_by_id
+                .get(id.as_str())
+                .is_some_and(|surface| surface.behavior_change != BehaviorChange::None)
+        })
+        .cloned()
+        .collect();
+    if !stale.is_empty() {
+        let detail = format!(
+            "documentation claim {} describes {}, whose behavior may change",
+            claim.id,
+            stale.join(", ")
+        );
+        facts.add(
+            "claim:documentation",
+            EvidenceSubject::Documentation,
+            stale,
+            vec![claim.id.clone()],
+            detail,
+        );
+    } else {
+        unaffected.push(ClaimNote {
+            id: claim.id.clone(),
+            reason: "no surface it documents changes behavior within the impact".to_string(),
+        });
+    }
+}
+
+fn record_reached_claim_facts(
+    claim: &AssuranceClaim,
+    reach: SurfaceReach,
+    surfaces: Vec<String>,
+    runtime_by_id: &IndexMap<&str, &Surface>,
+    facts: &mut FactSet,
+) {
+    let detail = format!(
+        "claim {} ({}, {}, {}) reached {}ly",
+        claim.id,
+        claim.criticality.as_str(),
+        claim.scope.as_str(),
+        claim.kind.as_str(),
+        reach.as_str()
+    );
+
+    if claim.kind == ClaimKind::Empirical {
+        let fact_id = if reach == SurfaceReach::Direct {
+            "claim:empirical"
+        } else {
+            "claim:empirical:transitive"
+        };
+        facts.add(
+            fact_id,
+            EvidenceSubject::Evaluation,
+            surfaces,
+            vec![claim.id.clone()],
+            detail,
+        );
+        return;
+    }
+
+    for subject in [EvidenceSubject::Product, EvidenceSubject::Evaluation] {
+        let scoped: Vec<String> = surfaces
+            .iter()
+            .filter(|id| {
+                let mapped = runtime_by_id
+                    .get(id.as_str())
+                    .map(|surface| subject_of_role(surface.role))
+                    .unwrap_or(EvidenceSubject::Product);
+                mapped == subject
+            })
+            .cloned()
+            .collect();
+        if scoped.is_empty() {
+            continue;
+        }
+        if matches!(
+            claim.criticality,
+            ClaimCriticality::High | ClaimCriticality::Critical
+        ) {
+            facts.add(
+                format!("claim:{}:{}", claim.criticality.as_str(), reach.as_str()),
+                subject,
+                scoped.clone(),
+                vec![claim.id.clone()],
+                detail.clone(),
+            );
+        }
+        if reach == SurfaceReach::Direct && claim.scope != ClaimScope::Local {
+            facts.add(
+                format!("claim:scope:{}", claim.scope.as_str()),
+                subject,
+                scoped,
+                vec![claim.id.clone()],
+                detail.clone(),
+            );
+        }
+    }
+}
+
+fn record_oracle_protection_facts<'a>(
+    claim: &AssuranceClaim,
+    changed_proof: &[&'a Surface],
+    critical: bool,
+    facts: &mut FactSet,
+) -> Vec<&'a Surface> {
+    let protectors: Vec<&Surface> = changed_proof
+        .iter()
+        .copied()
+        .filter(|surface| {
+            claim.surfaces.iter().any(|id| id == &surface.id)
+                || surface
+                    .exercises
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|id| claim.surfaces.contains(id)))
+        })
+        .collect();
+    if !protectors.is_empty() && critical {
+        let fact_id = if claim.criticality == ClaimCriticality::Critical {
+            "claim:critical:oracle"
+        } else {
+            "claim:high:oracle"
+        };
+        let protector_ids = ids_of(&protectors);
+        let detail = format!(
+            "claim {} ({}) is checked by changed proof surfaces {}",
+            claim.id,
+            claim.criticality.as_str(),
+            protector_ids.join(", ")
+        );
+        facts.add(
+            fact_id,
+            EvidenceSubject::ProofInfrastructure,
+            protector_ids,
+            vec![claim.id.clone()],
+            detail,
+        );
+    }
+    protectors
+}
+
 fn derive_claim_facts(
     input: &NormalizedInput,
     bound: ImpactBound,
@@ -1730,76 +1900,15 @@ fn derive_claim_facts(
     );
 
     for claim in &input.claims {
+        if claim.kind == ClaimKind::Documentation {
+            derive_documentation_claim(claim, &runtime_by_id, facts, &mut unaffected);
+            continue;
+        }
         let critical = matches!(
             claim.criticality,
             ClaimCriticality::High | ClaimCriticality::Critical
         );
-        if claim.kind == ClaimKind::Documentation {
-            let stale: Vec<String> = claim
-                .surfaces
-                .iter()
-                .filter(|id| {
-                    runtime_by_id
-                        .get(id.as_str())
-                        .is_some_and(|surface| surface.behavior_change != BehaviorChange::None)
-                })
-                .cloned()
-                .collect();
-            if !stale.is_empty() {
-                let detail = format!(
-                    "documentation claim {} describes {}, whose behavior may change",
-                    claim.id,
-                    stale.join(", ")
-                );
-                facts.add(
-                    "claim:documentation",
-                    EvidenceSubject::Documentation,
-                    stale,
-                    vec![claim.id.clone()],
-                    detail,
-                );
-            } else {
-                unaffected.push(ClaimNote {
-                    id: claim.id.clone(),
-                    reason: "no surface it documents changes behavior within the impact"
-                        .to_string(),
-                });
-            }
-            continue;
-        }
-
-        let protectors: Vec<&Surface> = changed_proof
-            .iter()
-            .copied()
-            .filter(|surface| {
-                claim.surfaces.iter().any(|id| id == &surface.id)
-                    || surface
-                        .exercises
-                        .as_ref()
-                        .is_some_and(|list| list.iter().any(|id| claim.surfaces.contains(id)))
-            })
-            .collect();
-        if !protectors.is_empty() && critical {
-            let fact_id = if claim.criticality == ClaimCriticality::Critical {
-                "claim:critical:oracle"
-            } else {
-                "claim:high:oracle"
-            };
-            let protector_ids = ids_of(&protectors);
-            let detail = format!(
-                "claim {} ({}) is checked by changed proof surfaces {}",
-                claim.id,
-                claim.criticality.as_str(),
-                protector_ids.join(", ")
-            );
-            facts.add(
-                fact_id,
-                EvidenceSubject::ProofInfrastructure,
-                protector_ids,
-                vec![claim.id.clone()],
-                detail,
-            );
-        }
+        let protectors = record_oracle_protection_facts(claim, &changed_proof, critical, facts);
 
         let in_impact: Vec<String> = claim
             .surfaces
@@ -1856,68 +1965,7 @@ fn derive_claim_facts(
             (SurfaceReach::Transitive, claim.surfaces.clone())
         };
 
-        let detail = format!(
-            "claim {} ({}, {}, {}) reached {}ly",
-            claim.id,
-            claim.criticality.as_str(),
-            claim.scope.as_str(),
-            claim.kind.as_str(),
-            reach.as_str()
-        );
-
-        if claim.kind == ClaimKind::Empirical {
-            let fact_id = if reach == SurfaceReach::Direct {
-                "claim:empirical"
-            } else {
-                "claim:empirical:transitive"
-            };
-            facts.add(
-                fact_id,
-                EvidenceSubject::Evaluation,
-                surfaces,
-                vec![claim.id.clone()],
-                detail,
-            );
-            continue;
-        }
-
-        for subject in [EvidenceSubject::Product, EvidenceSubject::Evaluation] {
-            let scoped: Vec<String> = surfaces
-                .iter()
-                .filter(|id| {
-                    let mapped = runtime_by_id
-                        .get(id.as_str())
-                        .map(|surface| subject_of_role(surface.role))
-                        .unwrap_or(EvidenceSubject::Product);
-                    mapped == subject
-                })
-                .cloned()
-                .collect();
-            if scoped.is_empty() {
-                continue;
-            }
-            if matches!(
-                claim.criticality,
-                ClaimCriticality::High | ClaimCriticality::Critical
-            ) {
-                facts.add(
-                    format!("claim:{}:{}", claim.criticality.as_str(), reach.as_str()),
-                    subject,
-                    scoped.clone(),
-                    vec![claim.id.clone()],
-                    detail.clone(),
-                );
-            }
-            if reach == SurfaceReach::Direct && claim.scope != ClaimScope::Local {
-                facts.add(
-                    format!("claim:scope:{}", claim.scope.as_str()),
-                    subject,
-                    scoped,
-                    vec![claim.id.clone()],
-                    detail.clone(),
-                );
-            }
-        }
+        record_reached_claim_facts(claim, reach, surfaces, &runtime_by_id, facts);
     }
 
     ClaimOutcome {
@@ -1963,126 +2011,44 @@ fn accumulate(
     entry.because.insert(because);
 }
 
-fn plan_core(input: &NormalizedInput) -> CoreResult {
-    let impact = &input.impact;
-    let policy = &input.policy;
-    let mut facts = FactSet::new();
-    let mut rationale: Vec<PlannerDecision> = Vec::new();
-    let product_runtime_touched = impact
-        .surfaces
-        .iter()
-        .any(|surface| is_product_runtime_role(surface.role));
-
-    derive_surface_facts(impact, &mut facts);
-
-    // 1. Product signals first.
-    let mut classifications: Vec<SignalClassification> = Vec::new();
-    let mut infrastructure_signals: Vec<&ProofSignal> = Vec::new();
-
-    let record = |outcome: SignalOutcome<'_>,
-                  facts: &mut FactSet,
-                  classifications: &mut Vec<SignalClassification>| {
-        let carried = outcome.source.revision != impact.revision.id;
-        if carried && !is_unresolved_signal(&outcome.classification) {
-            classifications.push(other_revision(
-                outcome.source,
-                format!(
-                    "observed on revision {} and resolved there",
-                    outcome.source.revision
-                ),
-            ));
-            return;
-        }
-        for fact in outcome.facts {
-            facts.add(fact.id, fact.subject, fact.surfaces, fact.refs, fact.detail);
-        }
-        let mut classification = outcome.classification;
-        classification.revision = outcome.source.revision.clone();
-        if carried {
-            classification.reason = format!(
-                "carried from revision {}, same baseline and runtime tree: {}",
-                outcome.source.revision, classification.reason
-            );
-        }
-        classifications.push(classification);
-    };
-
-    for signal in &input.signals {
-        if signal.revision != impact.revision.id && !observed_same_product(signal, impact) {
-            classifications.push(other_revision(
-                signal,
-                format!(
-                    "observed on revision {}, not on the planned revision",
-                    signal.revision
-                ),
-            ));
-            continue;
-        }
-        match signal.signal.as_product() {
-            Some(product_name) => {
-                let outcome = classify_product_signal(signal, product_name, impact);
-                record(outcome, &mut facts, &mut classifications);
-            }
-            None => infrastructure_signals.push(signal),
-        }
-    }
-
-    // 2. Impact bound, after product signals.
-    let (bound, bound_reasons) = compute_bound(input, product_runtime_touched, &mut facts);
-    rationale.push(PlannerDecision {
-        step: PlannerDecisionStep::Impact,
-        subject: None,
-        fact: None,
-        level: None,
-        detail: if bound_reasons.is_empty() {
-            bound.as_str().to_string()
-        } else {
-            format!("{}: {}", bound.as_str(), bound_reasons.join("; "))
-        },
-    });
-
-    // 3. Claims.
-    let claim_outcome = derive_claim_facts(input, bound, &mut facts);
-    for note in claim_outcome
-        .unaffected
-        .iter()
-        .chain(claim_outcome.through_proof.iter())
-    {
-        rationale.push(PlannerDecision {
-            step: PlannerDecisionStep::Claim,
-            subject: None,
-            fact: None,
-            level: None,
-            detail: format!("{}: {}", note.id, note.reason),
-        });
-    }
-
-    // 4. Infrastructure signals last, with the final bound.
-    for signal in infrastructure_signals {
-        let outcome = classify_infrastructure_signal(signal, input, bound);
-        record(outcome, &mut facts, &mut classifications);
-    }
-    classifications.sort_by(|left, right| compare_ordinal(&left.id, &right.id));
-    for classification in &classifications {
-        rationale.push(PlannerDecision {
-            step: PlannerDecisionStep::Signal,
-            subject: None,
-            fact: None,
-            level: None,
-            detail: format!(
-                "{} ({}) -> {}: {}",
-                classification.id,
-                classification.signal,
-                classification.classification,
-                classification.reason
+fn record_signal_outcome(
+    outcome: SignalOutcome<'_>,
+    revision_id: &str,
+    facts: &mut FactSet,
+    classifications: &mut Vec<SignalClassification>,
+) {
+    let carried = outcome.source.revision != revision_id;
+    if carried && !is_unresolved_signal(&outcome.classification) {
+        classifications.push(other_revision(
+            outcome.source,
+            format!(
+                "observed on revision {} and resolved there",
+                outcome.source.revision
             ),
-        });
+        ));
+        return;
     }
+    for fact in outcome.facts {
+        facts.add(fact.id, fact.subject, fact.surfaces, fact.refs, fact.detail);
+    }
+    let mut classification = outcome.classification;
+    classification.revision = outcome.source.revision.clone();
+    if carried {
+        classification.reason = format!(
+            "carried from revision {}, same baseline and runtime tree: {}",
+            outcome.source.revision, classification.reason
+        );
+    }
+    classifications.push(classification);
+}
 
-    // 5. Levels per subject.
-    let facts_list = facts.list();
+fn derive_subject_levels(
+    facts_list: &[PlannerFact],
+    policy: &AssurancePolicy,
+    rationale: &mut Vec<PlannerDecision>,
+) -> (IndexMap<EvidenceSubject, usize>, usize) {
     let mut floors: IndexMap<EvidenceSubject, usize> = IndexMap::new();
-    for fact in &facts_list {
+    for fact in facts_list {
         for floor in policy.floors.iter().filter(|entry| entry.fact == fact.id) {
             let idx = level_index(floor.level);
             let current = floors.get(&fact.subject).copied().unwrap_or(0);
@@ -2099,7 +2065,7 @@ fn plan_core(input: &NormalizedInput) -> CoreResult {
     }
 
     let mut raised: IndexSet<EvidenceSubject> = IndexSet::new();
-    for fact in &facts_list {
+    for fact in facts_list {
         if policy.raises.facts.contains(&fact.id) {
             raised.insert(fact.subject);
             rationale.push(PlannerDecision {
@@ -2141,8 +2107,15 @@ fn plan_core(input: &NormalizedInput) -> CoreResult {
         });
     }
     let overall = level_by_subject.values().copied().max().unwrap_or(0);
+    (level_by_subject, overall)
+}
 
-    // 6. Evidence from level baselines and fact triggers.
+fn collect_evidence_requirements(
+    impact: &ChangeImpact,
+    facts_list: &[PlannerFact],
+    level_by_subject: &IndexMap<EvidenceSubject, usize>,
+    policy: &AssurancePolicy,
+) -> (IndexMap<String, Accumulator>, IndexMap<String, Accumulator>) {
     let mut required: IndexMap<String, Accumulator> = IndexMap::new();
     let mut recommended: IndexMap<String, Accumulator> = IndexMap::new();
     let catalog: IndexMap<&str, &EvidenceKindSpec> = policy
@@ -2169,7 +2142,7 @@ fn plan_core(input: &NormalizedInput) -> CoreResult {
             if let Some(&subject_level) = level_by_subject.get(&subject)
                 && subject_level >= level_index(baseline.level)
             {
-                let surfs = subject_surfaces(impact, &facts_list, subject);
+                let surfs = subject_surfaces(impact, facts_list, subject);
                 let scoped_surfs = scoped(&baseline.kind, &surfs);
                 accumulate(
                     &mut required,
@@ -2181,7 +2154,7 @@ fn plan_core(input: &NormalizedInput) -> CoreResult {
         }
     }
 
-    for fact in &facts_list {
+    for fact in facts_list {
         for entry in policy
             .triggers
             .iter()
@@ -2200,8 +2173,14 @@ fn plan_core(input: &NormalizedInput) -> CoreResult {
     for kind in required.keys() {
         recommended.shift_remove(kind);
     }
+    (required, recommended)
+}
 
-    // 7. Status.
+fn derive_plan_status(
+    facts_list: &[PlannerFact],
+    policy: &AssurancePolicy,
+    rationale: &mut Vec<PlannerDecision>,
+) -> PlanStatus {
     let blocking = sorted_unique(
         facts_list
             .iter()
@@ -2238,7 +2217,107 @@ fn plan_core(input: &NormalizedInput) -> CoreResult {
         level: None,
         detail: status_detail,
     });
+    status
+}
 
+fn plan_core(input: &NormalizedInput) -> CoreResult {
+    let impact = &input.impact;
+    let policy = &input.policy;
+    let mut facts = FactSet::new();
+    let mut rationale: Vec<PlannerDecision> = Vec::new();
+    let product_runtime_touched = impact
+        .surfaces
+        .iter()
+        .any(|surface| is_product_runtime_role(surface.role));
+
+    derive_surface_facts(impact, &mut facts);
+
+    let mut classifications: Vec<SignalClassification> = Vec::new();
+    let mut infrastructure_signals: Vec<&ProofSignal> = Vec::new();
+    for signal in &input.signals {
+        if signal.revision != impact.revision.id && !observed_same_product(signal, impact) {
+            classifications.push(other_revision(
+                signal,
+                format!(
+                    "observed on revision {}, not on the planned revision",
+                    signal.revision
+                ),
+            ));
+            continue;
+        }
+        match signal.signal.as_product() {
+            Some(product_name) => {
+                let outcome = classify_product_signal(signal, product_name, impact);
+                record_signal_outcome(
+                    outcome,
+                    &impact.revision.id,
+                    &mut facts,
+                    &mut classifications,
+                );
+            }
+            None => infrastructure_signals.push(signal),
+        }
+    }
+
+    let (bound, bound_reasons) = compute_bound(input, product_runtime_touched, &mut facts);
+    rationale.push(PlannerDecision {
+        step: PlannerDecisionStep::Impact,
+        subject: None,
+        fact: None,
+        level: None,
+        detail: if bound_reasons.is_empty() {
+            bound.as_str().to_string()
+        } else {
+            format!("{}: {}", bound.as_str(), bound_reasons.join("; "))
+        },
+    });
+
+    let claim_outcome = derive_claim_facts(input, bound, &mut facts);
+    for note in claim_outcome
+        .unaffected
+        .iter()
+        .chain(claim_outcome.through_proof.iter())
+    {
+        rationale.push(PlannerDecision {
+            step: PlannerDecisionStep::Claim,
+            subject: None,
+            fact: None,
+            level: None,
+            detail: format!("{}: {}", note.id, note.reason),
+        });
+    }
+
+    for signal in infrastructure_signals {
+        let outcome = classify_infrastructure_signal(signal, input, bound);
+        record_signal_outcome(
+            outcome,
+            &impact.revision.id,
+            &mut facts,
+            &mut classifications,
+        );
+    }
+    classifications.sort_by(|left, right| compare_ordinal(&left.id, &right.id));
+    for classification in &classifications {
+        rationale.push(PlannerDecision {
+            step: PlannerDecisionStep::Signal,
+            subject: None,
+            fact: None,
+            level: None,
+            detail: format!(
+                "{} ({}) -> {}: {}",
+                classification.id,
+                classification.signal,
+                classification.classification,
+                classification.reason
+            ),
+        });
+    }
+
+    let facts_list = facts.list();
+    let (level_by_subject, overall) = derive_subject_levels(&facts_list, policy, &mut rationale);
+    let (required, recommended) =
+        collect_evidence_requirements(impact, &facts_list, &level_by_subject, policy);
+    let status = derive_plan_status(&facts_list, policy, &mut rationale);
     let fact_ids: IndexSet<String> = facts_list.iter().map(|fact| fact.id.clone()).collect();
 
     CoreResult {
@@ -2651,6 +2730,56 @@ fn compute_escalations(input: &NormalizedInput, core: &CoreResult) -> Vec<Escala
     rows
 }
 
+fn append_claim_and_proof_uncertainties(
+    impact: &ChangeImpact,
+    core: &CoreResult,
+    entries: &mut Vec<Uncertainty>,
+) {
+    for claim in &core.claims_outside_impact {
+        entries.push(Uncertainty {
+            id: format!("claim.{claim}.outside-impact"),
+            statement: if core.bound == ImpactBound::Unbounded {
+                format!("Claim {claim} references surfaces outside an unbounded impact; it is treated as transitively reached.")
+            } else {
+                format!("Claim {claim} references surfaces outside an impact bounded with uncertainty; a high or critical one earns a recommended invariant check.")
+            },
+            mitigated_by: if core.bound == ImpactBound::Unbounded {
+                vec!["INVARIANT_CHECK".to_string()]
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    let unnamed: Vec<&Surface> = impact
+        .surfaces
+        .iter()
+        .filter(|surface| {
+            surface.reach == SurfaceReach::Direct
+                && (surface.role == SurfaceRole::Test
+                    || surface.role == SurfaceRole::ProofInfrastructure)
+                && surface.behavior_change != BehaviorChange::None
+                && surface.exercises.is_none()
+        })
+        .collect();
+    if !unnamed.is_empty() {
+        entries.push(Uncertainty {
+            id: "proof.exercises-unknown".to_string(),
+            statement: format!(
+                "Changed proof surfaces {} name no exercised surface; only the claims that list them are known to depend on them.",
+                ids_of(&unnamed).join(", ")
+            ),
+            mitigated_by: vec!["GATE_DELTA_REVIEW".to_string()],
+        });
+    }
+    if core.fact_ids.contains("claim:empirical:transitive") {
+        entries.push(Uncertainty {
+            id: "claim.empirical.transitive".to_string(),
+            statement: "An empirical claim depends on changed code; results established before this revision may not hold for it.".to_string(),
+            mitigated_by: vec!["BENCHMARK_PROTOCOL".to_string()],
+        });
+    }
+}
+
 fn compute_uncertainty(
     input: &NormalizedInput,
     core: &CoreResult,
@@ -2725,49 +2854,7 @@ fn compute_uncertainty(
             ],
         });
     }
-    for claim in &core.claims_outside_impact {
-        entries.push(Uncertainty {
-            id: format!("claim.{claim}.outside-impact"),
-            statement: if core.bound == ImpactBound::Unbounded {
-                format!("Claim {claim} references surfaces outside an unbounded impact; it is treated as transitively reached.")
-            } else {
-                format!("Claim {claim} references surfaces outside an impact bounded with uncertainty; a high or critical one earns a recommended invariant check.")
-            },
-            mitigated_by: if core.bound == ImpactBound::Unbounded {
-                vec!["INVARIANT_CHECK".to_string()]
-            } else {
-                Vec::new()
-            },
-        });
-    }
-    let unnamed: Vec<&Surface> = impact
-        .surfaces
-        .iter()
-        .filter(|surface| {
-            surface.reach == SurfaceReach::Direct
-                && (surface.role == SurfaceRole::Test
-                    || surface.role == SurfaceRole::ProofInfrastructure)
-                && surface.behavior_change != BehaviorChange::None
-                && surface.exercises.is_none()
-        })
-        .collect();
-    if !unnamed.is_empty() {
-        entries.push(Uncertainty {
-            id: "proof.exercises-unknown".to_string(),
-            statement: format!(
-                "Changed proof surfaces {} name no exercised surface; only the claims that list them are known to depend on them.",
-                ids_of(&unnamed).join(", ")
-            ),
-            mitigated_by: vec!["GATE_DELTA_REVIEW".to_string()],
-        });
-    }
-    if core.fact_ids.contains("claim:empirical:transitive") {
-        entries.push(Uncertainty {
-            id: "claim.empirical.transitive".to_string(),
-            statement: "An empirical claim depends on changed code; results established before this revision may not hold for it.".to_string(),
-            mitigated_by: vec!["BENCHMARK_PROTOCOL".to_string()],
-        });
-    }
+    append_claim_and_proof_uncertainties(impact, core, &mut entries);
     for signal in &core.signals {
         if matches!(
             signal.classification,
