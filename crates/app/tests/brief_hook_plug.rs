@@ -4,6 +4,13 @@
 //! - `assertledger plug` / `assertledger unplug` (dry-run, write, brief, json)
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::cognitive_complexity,
+    reason = "Integration test fixture helpers and multi-assertion CLI scenarios"
+)]
 
 use std::fs;
 use std::io::Write;

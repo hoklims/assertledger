@@ -6,6 +6,11 @@
 //! - strict turn-end (`Stop`) hooks block on broken evidence, not on work in progress.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "Integration test fixture helpers"
+)]
 
 use std::fs;
 use std::io::Write;

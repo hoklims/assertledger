@@ -5,6 +5,11 @@
 //! 4. `runtime-doctor`, `diagnostics`, `diagnostic-catalogue`, and `canonical` UTF-16/number semantics
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "Integration test helper functions"
+)]
 
 use assertledger_contracts::canonical::{canonicalize_value, sha256_bytes};
 use assertledger_contracts::diagnostic_catalogue::{

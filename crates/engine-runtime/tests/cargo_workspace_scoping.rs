@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![expect(clippy::expect_used, reason = "Integration test fixture helpers")]
 
 use assertledger_engine::git_regression::GitRegressionOptions;
 use assertledger_engine_runtime::git_regression::{

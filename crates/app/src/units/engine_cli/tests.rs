@@ -204,6 +204,10 @@ fn temp_cli_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Multi-assertion CLI scenario test"
+)]
 fn cli_connect_setup_disconnect_support_mcp_json_cursor_and_vscode() {
     let repo = temp_cli_dir("connectors");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -656,6 +660,10 @@ fn summarize_config_diff_reports_nested_and_array_changes_and_invalid_json() {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Multi-assertion interactive CLI scenario test"
+)]
 fn interactive_config_update_prompt_respects_default_no_and_applies_on_affirmative() {
     let repo = temp_cli_dir("interactive-config-update");
     fs::write(

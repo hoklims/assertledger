@@ -144,15 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_and_non_directory_root_with_node_parity_exit_5() -> Result<(), String> {
+    fn reports_missing_and_non_directory_root_with_node_parity_exit_5() {
         let dir = std::env::temp_dir().join(format!(
             "assertledger-app-mcp-cli-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).expect("create temp dir");
         let file = dir.join("not-a-dir.txt");
-        std::fs::write(&file, "x").map_err(|e| e.to_string())?;
+        std::fs::write(&file, "x").expect("write temp file");
 
         let mut err_file = Vec::new();
         let res_file = parse_for_cli(
@@ -180,6 +180,5 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&err_missing), expected_missing);
 
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
     }
 }

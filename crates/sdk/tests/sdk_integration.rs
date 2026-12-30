@@ -3,6 +3,7 @@
 //! setup/connect/disconnect, proof-planner delegation, and opt-in unsafe-execution refusals.
 
 #![forbid(unsafe_code)]
+#![expect(clippy::expect_used, reason = "Integration test fixture helpers")]
 
 use std::collections::HashMap;
 use std::fs;

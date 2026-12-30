@@ -197,8 +197,7 @@ impl<'a> Json16Parser<'a> {
         }
         self.pos += 1;
         let mut out = Vec::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        while let Some(&b) = self.bytes.get(self.pos) {
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
@@ -232,8 +231,11 @@ impl<'a> Json16Parser<'a> {
                     other => return Err(format!("invalid escape \\{}", other as char)),
                 }
             } else {
-                let rest =
-                    std::str::from_utf8(&self.bytes[self.pos..]).map_err(|e| e.to_string())?;
+                let tail = self
+                    .bytes
+                    .get(self.pos..)
+                    .ok_or_else(|| "eof".to_string())?;
+                let rest = std::str::from_utf8(tail).map_err(|e| e.to_string())?;
                 let ch = rest.chars().next().ok_or_else(|| "eof".to_string())?;
                 self.pos += ch.len_utf8();
                 let mut buf = [0u16; 2];
@@ -251,7 +253,11 @@ impl<'a> Json16Parser<'a> {
         while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
             self.pos += 1;
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
+        let slice = self
+            .bytes
+            .get(start..self.pos)
+            .ok_or_else(|| "invalid number bounds".to_string())?;
+        let s = std::str::from_utf8(slice).map_err(|e| e.to_string())?;
         let n = s.parse::<i64>().map_err(|e| e.to_string())?;
         Ok(Json16::Number(n))
     }

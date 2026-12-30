@@ -28,6 +28,17 @@ trivial_numeric_casts = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+panic_in_result_fn = "deny"
+unwrap_in_result = "deny"
+exit = "deny"
+string_slice = "deny"
+indexing_slicing = "deny"
+cognitive_complexity = "warn"
 
 [profile.release]
 lto = "thin"

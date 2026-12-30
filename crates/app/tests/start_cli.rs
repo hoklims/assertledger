@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::cognitive_complexity,
+    reason = "Integration test fixture helpers and multi-assertion CLI scenarios"
+)]
 
 use std::fs;
 use std::path::PathBuf;

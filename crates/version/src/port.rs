@@ -104,29 +104,35 @@ mod tests {
     }
 
     #[test]
-    fn constant_matches_cargo_pkg_version_and_runtime_accessor() -> Result<(), Box<dyn Error>> {
-        let from_runtime = read_package_version()?;
+    fn constant_matches_cargo_pkg_version_and_runtime_accessor() {
+        let from_runtime = read_package_version().expect("read package version");
 
         assert_eq!(ASSERTLEDGER_VERSION, "3.18.0");
         assert_eq!(ASSERTLEDGER_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(ASSERTLEDGER_VERSION, from_runtime);
-        Ok(())
     }
 
     #[test]
-    fn accepts_non_empty_string_versions_without_trimming() -> Result<(), Box<dyn Error>> {
-        assert_eq!(parse_package_version(r#"{"version":"3.0.0"}"#)?, "3.0.0");
+    fn accepts_non_empty_string_versions_without_trimming() {
         assert_eq!(
-            parse_package_version(r#"{"name":"x","version":"0.0.1-alpha.1+build.7"}"#)?,
+            parse_package_version(r#"{"version":"3.0.0"}"#).expect("parse 3.0.0"),
+            "3.0.0"
+        );
+        assert_eq!(
+            parse_package_version(r#"{"name":"x","version":"0.0.1-alpha.1+build.7"}"#)
+                .expect("parse prerelease"),
             "0.0.1-alpha.1+build.7"
         );
         // Preserves non-empty string semantics without trimming whitespace.
-        assert_eq!(parse_package_version(r#"{"version":" "}"#)?, " ");
         assert_eq!(
-            parse_package_version(r#"{"version":"3.0.0-\u00e9-\ud83d\ude80"}"#)?,
+            parse_package_version(r#"{"version":" "}"#).expect("parse whitespace"),
+            " "
+        );
+        assert_eq!(
+            parse_package_version(r#"{"version":"3.0.0-\u00e9-\ud83d\ude80"}"#)
+                .expect("parse unicode"),
             "3.0.0-é-🚀"
         );
-        Ok(())
     }
 
     #[test]
@@ -187,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_temp_file_and_reports_missing_or_malformed_files() -> Result<(), Box<dyn Error>> {
+    fn reads_temp_file_and_reports_missing_or_malformed_files() {
         let missing = unique_temp_path("missing");
         let missing_err = read_package_version_from_path(&missing);
         assert!(matches!(missing_err, Err(VersionError::Io(_))));
@@ -196,13 +202,13 @@ mod tests {
         }
 
         let valid_path = unique_temp_path("valid");
-        fs::write(&valid_path, r#"{"version":"9.8.7"}"#)?;
+        fs::write(&valid_path, r#"{"version":"9.8.7"}"#).expect("write valid");
         let read_result = read_package_version_from_path(&valid_path);
         let _ = fs::remove_file(&valid_path);
-        assert_eq!(read_result?, "9.8.7");
+        assert_eq!(read_result.expect("read valid"), "9.8.7");
 
         let invalid_path = unique_temp_path("invalid");
-        fs::write(&invalid_path, r#"{"version":""}"#)?;
+        fs::write(&invalid_path, r#"{"version":""}"#).expect("write invalid");
         let invalid_result = read_package_version_from_path(&invalid_path);
         let _ = fs::remove_file(&invalid_path);
         assert!(matches!(
@@ -211,11 +217,9 @@ mod tests {
         ));
 
         let corrupt_path = unique_temp_path("corrupt");
-        fs::write(&corrupt_path, "{not valid json")?;
+        fs::write(&corrupt_path, "{not valid json").expect("write corrupt");
         let corrupt_result = read_package_version_from_path(&corrupt_path);
         let _ = fs::remove_file(&corrupt_path);
         assert!(matches!(corrupt_result, Err(VersionError::InvalidJson(_))));
-
-        Ok(())
     }
 }

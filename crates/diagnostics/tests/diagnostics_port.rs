@@ -6,13 +6,14 @@ use assertledger_diagnostics::{
 };
 
 #[test]
-fn explains_known_codes_sorted_and_deduplicated() -> Result<(), String> {
+fn explains_known_codes_sorted_and_deduplicated() {
     let report = explain_reason_codes(&[
         "TARGET_STRENGTH_INSUFFICIENT",
         "TIMEOUT",
         "POLICY_SATISFIED",
         "TIMEOUT",
-    ])?;
+    ])
+    .expect("explain known codes");
     assert_eq!(report.catalogue_version, "1.0.0");
     let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
     assert_eq!(
@@ -30,12 +31,11 @@ fn explains_known_codes_sorted_and_deduplicated() -> Result<(), String> {
             .contains("attributed assertion")
     );
     assert!(report.diagnostics[2].next_action.contains("does not count"));
-    Ok(())
 }
 
 #[test]
-fn handles_unknown_code_and_rejects_invalid_codes_or_overflow() -> Result<(), String> {
-    let report = explain_reason_codes(&["FUTURE_CODE", "FUTURE_CODE"])?;
+fn handles_unknown_code_and_rejects_invalid_codes_or_overflow() {
+    let report = explain_reason_codes(&["FUTURE_CODE", "FUTURE_CODE"]).expect("explain unknown");
     assert_eq!(report.diagnostics.len(), 1);
     assert!(!report.diagnostics[0].known);
     assert_eq!(
@@ -54,11 +54,25 @@ fn handles_unknown_code_and_rejects_invalid_codes_or_overflow() -> Result<(), St
     );
 
     let max_ok: Vec<&str> = vec!["TIMEOUT"; 128];
-    assert_eq!(explain_reason_codes(&max_ok)?.diagnostics.len(), 1);
+    assert_eq!(
+        explain_reason_codes(&max_ok)
+            .expect("explain max")
+            .diagnostics
+            .len(),
+        1
+    );
 
-    assert_eq!(explain_reason_codes(&[] as &[&str])?.diagnostics.len(), 0);
-    assert_eq!(render_diagnostics_slice(&[] as &[&str])?, "");
-    Ok(())
+    assert_eq!(
+        explain_reason_codes(&[] as &[&str])
+            .expect("explain empty")
+            .diagnostics
+            .len(),
+        0
+    );
+    assert_eq!(
+        render_diagnostics_slice(&[] as &[&str]).expect("render empty"),
+        ""
+    );
 }
 
 #[test]

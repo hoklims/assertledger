@@ -645,6 +645,10 @@ mod tests {
     use std::fs;
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "Multi-assertion install/uninstall scenario test"
+    )]
     fn install_and_uninstall_manage_native_slash_command_skills_and_respect_dry_run_and_gate() {
         let base =
             std::env::temp_dir().join(format!("assertledger-install-test-{}", std::process::id()));

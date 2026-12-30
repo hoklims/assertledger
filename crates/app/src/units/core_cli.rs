@@ -685,8 +685,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_provider_manifest_with_embedded_version_and_build_info() -> Result<(), String> {
-        let manifest = build_provider_manifest()?;
+    fn builds_valid_provider_manifest_with_embedded_version_and_build_info() {
+        let manifest = build_provider_manifest().expect("build provider manifest");
         assert_eq!(manifest["schemaVersion"], "1.0.0");
         assert_eq!(manifest["provider"]["name"], "assertledger");
         assert_eq!(
@@ -694,7 +694,6 @@ mod tests {
             assertledger_version::ASSERTLEDGER_VERSION
         );
         assert!(manifest["manifestDigest"].as_str().is_some());
-        Ok(())
     }
 
     #[test]

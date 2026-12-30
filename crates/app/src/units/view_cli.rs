@@ -343,8 +343,13 @@ mod tests {
 
         let marker = "window.__ASSERTLEDGER_MANIFEST__ = ";
         let start = html.find(marker).expect("manifest assignment present") + marker.len();
-        let end = html[start..].find(";\n").expect("assignment terminator") + start;
-        let injected = &html[start..end];
+        let end = html
+            .get(start..)
+            .expect("html tail")
+            .find(";\n")
+            .expect("assignment terminator")
+            + start;
+        let injected = html.get(start..end).expect("injected manifest json");
 
         assert!(!injected.contains("</script>"));
         assert!(!injected.contains('<'));

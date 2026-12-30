@@ -225,6 +225,7 @@ fn resolves_path_renamed_host_module_for_inline_candidate() {
 }
 
 #[test]
+#[expect(clippy::cognitive_complexity, reason = "Multi-assertion scenario test")]
 fn extracts_qualified_rust_test_names_and_rejects_stdout_spoofing() {
     let src = r#"
 // #[test] fn commented_out() {}
@@ -1032,6 +1033,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 }
 
 #[test]
+#[expect(clippy::cognitive_complexity, reason = "Multi-assertion scenario test")]
 fn extracts_inline_test_attribute_and_rejects_flag_injection() {
     let src = "#[test] fn inline_regression() { assert_eq!(1, 1); }\n";
     assert_eq!(extract_rust_test_names(src), vec!["inline_regression"]);
@@ -1449,6 +1451,7 @@ async fn live_cargo_test_v6_campaign_verifies_rejects_panics_and_prevents_name_c
 }
 
 #[test]
+#[expect(clippy::cognitive_complexity, reason = "Multi-assertion scenario test")]
 fn unrelated_sibling_workspace_lib_does_not_block_integration_test_relative_frame() {
     let dir = std::env::temp_dir().join(format!(
         "assertledger-cargo-sibling-unreachable-{}",

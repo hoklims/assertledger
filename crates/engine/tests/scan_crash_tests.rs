@@ -6,6 +6,10 @@
 //! files, and multi-language ecosystems (Python, Rust, Go, TypeScript/Vitest, .NET).
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    reason = "Integration test TempRepo fixture helper"
+)]
 
 use std::collections::HashSet;
 use std::fs;

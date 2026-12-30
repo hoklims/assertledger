@@ -13,6 +13,10 @@
 //!   opt-in `assertledger_qualify`, and opt-in `assertledger_doctor_runtime`
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "Integration tests use Result ergonomics with assertions"
+)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -521,7 +521,8 @@ mod tests {
         let head = head.trim();
 
         assert!(commits_differ_only_by_evidence(root, head, head));
-        for reference in ["--output=written-by-option", "HEAD", "", &head[..12]] {
+        let short_head = head.get(..12).expect("12-char commit prefix");
+        for reference in ["--output=written-by-option", "HEAD", "", short_head] {
             assert!(
                 !commits_differ_only_by_evidence(root, reference, head),
                 "{reference:?}"

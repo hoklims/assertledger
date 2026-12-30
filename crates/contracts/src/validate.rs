@@ -582,7 +582,10 @@ mod tests {
         assert!(is_valid_trusted_matcher_name("$toEqual_1"));
         assert!(!is_valid_trusted_matcher_name(""));
         assert!(!is_valid_trusted_matcher_name("1match"));
+    }
 
+    #[test]
+    fn semver_container_and_signature_boundaries_reject_invalid_inputs() {
         assert!(is_valid_semver_node("22.14.0"));
         assert!(is_valid_semver_node("22.14.0-rc.1"));
         assert!(is_valid_semver_node("22.14.0+build.1"));

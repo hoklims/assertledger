@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "Integration test fixture helpers"
+)]
 
 use serde_json::{Value, json};
 use std::fs;

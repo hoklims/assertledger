@@ -2,6 +2,8 @@
 //! runtime trace safety, git regression, witness import, qualification, connection, setup,
 //! runtime doctor, preflight, demo, static analyze/audit/init, and campaign verification.
 
+#![expect(clippy::expect_used, reason = "Integration test fixture helper")]
+
 use assertledger_engine::adapters::bun_test_designated_profile::{
     bun_test_designated_adapter_profile, is_windows_x64_bun_143, permits_windows_x64_bun_143,
     windows_x64_bun_143_designated_profile,

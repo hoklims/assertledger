@@ -97,7 +97,6 @@ pub fn read_source_revision(path: impl AsRef<Path>) -> SourceRevision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::error::Error;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,17 +111,16 @@ mod tests {
     }
 
     #[test]
-    fn default_constant_is_valid_source_revision() -> Result<(), Box<dyn Error>> {
-        let serialized = serde_json::to_value(&ASSERTLEDGER_SOURCE_REVISION)?;
+    fn default_constant_is_valid_source_revision() {
+        let serialized = serde_json::to_value(&ASSERTLEDGER_SOURCE_REVISION).expect("serialize");
         assert_eq!(
             validate_source_revision_value(&serialized),
             Some(ASSERTLEDGER_SOURCE_REVISION.clone())
         );
-        Ok(())
     }
 
     #[test]
-    fn read_source_revision_handles_temp_files_and_invalid_inputs() -> Result<(), Box<dyn Error>> {
+    fn read_source_revision_handles_temp_files_and_invalid_inputs() {
         let sha1 = "c".repeat(40);
         let sha256 = "0123456789abcdef".repeat(4);
 
@@ -160,7 +158,7 @@ mod tests {
 
         for (path, content) in &temp_cases {
             if let Some(body) = content {
-                fs::write(path, body)?;
+                fs::write(path, body).expect("write temp case");
             }
         }
 
@@ -189,8 +187,6 @@ mod tests {
             }
             assert_eq!(&val, expected, "mismatch on case {idx}");
         }
-
-        Ok(())
     }
 
     #[test]
@@ -287,19 +283,18 @@ mod tests {
     }
 
     #[test]
-    fn serializes_with_exact_contract_key_order() -> Result<(), Box<dyn Error>> {
+    fn serializes_with_exact_contract_key_order() {
         let recorded = SourceRevision::Recorded {
             commit: Cow::Borrowed("0123456789abcdef0123456789abcdef01234567"),
             worktree: WorktreeState::Clean,
         };
         assert_eq!(
-            serde_json::to_string(&recorded)?,
+            serde_json::to_string(&recorded).expect("serialize recorded"),
             r#"{"status":"RECORDED","commit":"0123456789abcdef0123456789abcdef01234567","worktree":"CLEAN"}"#
         );
         assert_eq!(
-            serde_json::to_string(&SourceRevision::Unknown)?,
+            serde_json::to_string(&SourceRevision::Unknown).expect("serialize unknown"),
             r#"{"status":"UNKNOWN"}"#
         );
-        Ok(())
     }
 }

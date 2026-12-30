@@ -1,4 +1,11 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "Integration test fixture helpers"
+)]
 
 use assertledger_core::canonical::sha256_str;
 use assertledger_core::evidence::{decide_evidence, select_candidates, verify_decision_digest};

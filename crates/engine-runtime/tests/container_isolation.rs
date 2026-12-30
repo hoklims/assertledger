@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "Integration test fixture helpers"
+)]
 
 use assertledger_core::evidence::replay_evidence_manifest;
 use assertledger_engine::container::read_container_named_file_archive;

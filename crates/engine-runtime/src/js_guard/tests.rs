@@ -22,6 +22,10 @@ fn stub_global_name_is_not_aliased_or_read_for_test(
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Exhaustive assertion-guard regression matrix"
+)]
 fn vitest_source_site_and_shadow_guards_block_forged_errors_and_allow_real_assertions() {
     // Real Vitest / Chai / node:assert call sites (both matcher column and root column)
     let real_src = concat!(
@@ -1680,6 +1684,10 @@ export const Timeline: FC<Props> = ({ window, children }) => {
 }
 
 #[test]
+#[expect(
+    clippy::cognitive_complexity,
+    reason = "Exhaustive workspace assertion-guard regression matrix"
+)]
 fn js_guard_preserves_workspace_inline_require_global_assertions_and_non_js_extensionless_files() {
     // 1. Inline trusted `require(...)` assertions in workspace helpers MUST pass,
     //    while escaping/mutating/plugin calls remain blocked.

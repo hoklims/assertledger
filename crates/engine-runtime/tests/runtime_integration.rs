@@ -5,6 +5,8 @@
 //! `import_witness` safety refusals, live `doctor_repository_runtime`,
 //! `qualification_mechanism_digest` / `qualify_orchestration` refusal, and `DockerStdioControl` refusal.
 
+#![expect(clippy::expect_used, reason = "Integration test fixture helpers")]
+
 use assertledger_contracts::parsers::manifest::parse_versioned_evidence_manifest;
 use assertledger_core::evidence::replay_evidence_manifest;
 use assertledger_engine::common::sha256_bytes;

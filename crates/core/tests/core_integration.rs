@@ -7,6 +7,12 @@
 //! - Agentic profile v1/v2, evidence export, benchmark, and corpus allocation/experiment flows
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::cognitive_complexity,
+    reason = "Integration test helpers and multi-assertion scenarios"
+)]
 
 use assertledger_core::benchmark::{create_agentic_benchmark, replay_agentic_benchmark};
 use assertledger_core::canonical::{
