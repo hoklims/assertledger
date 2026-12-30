@@ -56,7 +56,7 @@ pub struct BunNativeCollection {
     pub runtime: BunNativeRuntime,
 }
 
-fn normalize_path_separators(file: &str) -> String {
+pub fn normalize_path_separators(file: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for seg in file.split(['/', '\\']) {
         if seg.is_empty() || seg == "." {

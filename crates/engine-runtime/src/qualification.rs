@@ -12,8 +12,9 @@ use assertledger_engine::common::{
 };
 use assertledger_engine::qualification::{
     ASSERTLEDGER_VERSION, QUALIFICATION_ADAPTER_VERSIONS, QUALIFICATION_SNAPSHOT_EXCLUDES,
-    qualification_binding, qualification_file_digest, qualification_repository_digest,
-    qualification_tool_digest, snapshot_inputs_from_root, validate_qualification_execution_request,
+    ValidatedQualificationInputs, confined_path, qualification_binding, qualification_file_digest,
+    qualification_repository_digest, qualification_tool_digest,
+    validate_qualify_orchestration_inputs,
 };
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
@@ -146,24 +147,6 @@ pub async fn qualification_mechanism_digest() -> Result<String, String> {
         }),
     ];
     sha256_canonical(&Value::Array(identities))
-}
-
-fn confined_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
-    if relative.is_empty()
-        || relative.contains('\\')
-        || relative.starts_with('/')
-        || relative.contains(':')
-    {
-        return Err("QUALIFICATION_PATH_INVALID".to_string());
-    }
-    let mut out = root.to_path_buf();
-    for part in relative.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err("QUALIFICATION_PATH_INVALID".to_string());
-        }
-        out.push(part);
-    }
-    Ok(out)
 }
 
 fn bounded_file(file: &Path, limit: usize) -> Result<String, String> {
@@ -1488,74 +1471,15 @@ async fn execute_qualification_worlds(
 
 /// Full live orchestration qualification runner (`src/engine/qualification.ts:648`).
 pub async fn qualify_orchestration(value: Value, options: Option<Value>) -> Result<Value, String> {
-    let allow_unsafe = options
-        .as_ref()
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("allowUnsafeExecution"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    if !allow_unsafe {
-        return Err("QUALIFICATION_UNSAFE_EXECUTION_NOT_AUTHORIZED".to_string());
-    }
-    validate_qualification_execution_request(&value)?;
-
-    let plan = value
-        .get("plan")
-        .ok_or_else(|| "Invalid plan".to_string())?;
-    let plan_digest = value
-        .get("planDigest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Invalid planDigest".to_string())?;
-    if sha256_canonical(plan)? != plan_digest {
-        return Err("QUALIFICATION_PLAN_DIGEST_MISMATCH".to_string());
-    }
-
-    let cand_files = value
-        .get("candidate")
-        .and_then(|c| c.get("files"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Invalid candidate".to_string())?;
-    let candidate_digest = sha256_canonical(&Value::Array(cand_files.clone()))?;
-    let expected_cand = plan
-        .get("subject")
-        .and_then(|s| s.get("candidateDigest"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if candidate_digest != expected_cand {
-        return Err("QUALIFICATION_CANDIDATE_DIGEST_MISMATCH".to_string());
-    }
-
-    let allowed_paths: Vec<&str> = plan
-        .get("allowedCandidatePaths")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    for f in cand_files {
-        let p = f.get("path").and_then(Value::as_str).unwrap_or("");
-        if !allowed_paths.contains(&p) {
-            return Err("QUALIFICATION_CANDIDATE_SCOPE".to_string());
-        }
-    }
-
-    let raw_root = value
-        .get("root")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Invalid root".to_string())?;
-    let root = node_realpath(Path::new(raw_root)).map_err(|e| e.to_string())?;
-    let inputs = snapshot_inputs_from_root(&root)?;
-    let input_entries: Vec<Value> = inputs
-        .iter()
-        .map(|f| json!({ "path": f.path, "digest": f.digest }))
-        .collect();
-    let input_digest = sha256_canonical(&Value::Array(input_entries))?;
-    let expected_input = plan
-        .get("subject")
-        .and_then(|s| s.get("inputDigest"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if input_digest != expected_input {
-        return Err("QUALIFICATION_INPUT_DIGEST_MISMATCH".to_string());
-    }
+    let ValidatedQualificationInputs {
+        plan,
+        plan_digest,
+        cand_files,
+        candidate_digest,
+        root,
+        inputs,
+        input_digest,
+    } = validate_qualify_orchestration_inputs(&value, options.as_ref())?;
 
     let actions = plan
         .get("actions")

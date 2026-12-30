@@ -3,7 +3,7 @@
 use crate::process::{ProcessInput, ProcessOutcome, run_process};
 use assertledger_engine::adapters::bun_native::{
     BUN_NATIVE_ADAPTER_VERSION, BunNativeCollection, BunNativeFacts, BunNativeInput,
-    BunNativeRuntime, is_canonical_file_list,
+    BunNativeRuntime, is_canonical_file_list, normalize_path_separators,
 };
 use assertledger_engine::assets::{BUN_NATIVE_DRIVER_MJS, BUN_NATIVE_PRELOAD_MJS};
 use assertledger_engine::common::{compare_ordinal, is_safe_integer, node_realpath, sha256_hex};
@@ -30,31 +30,6 @@ fn is_supported_bun_version(version_or_rev: &str) -> bool {
     let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
     let patch = parts.next().and_then(|p| p.parse::<u64>().ok());
     matches!((major, minor, patch), (Some(maj), Some(_), Some(_)) if maj >= BUN_NATIVE_MIN_MAJOR)
-}
-
-fn normalize_path_separators(file: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in file.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if let Some(last) = parts.last()
-                && *last != ".."
-            {
-                parts.pop();
-                continue;
-            }
-            parts.push("..");
-        } else {
-            parts.push(seg);
-        }
-    }
-    if parts.is_empty() {
-        ".".to_string()
-    } else {
-        parts.join(std::path::MAIN_SEPARATOR_STR)
-    }
 }
 
 fn empty_collection(state: &str, runtime: BunNativeRuntime) -> BunNativeCollection {

@@ -308,7 +308,7 @@ fn resolve_repository_root(requested_root: &str) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-fn packaged_skill(cli_entry: &Path) -> Result<String, String> {
+pub fn packaged_skill(cli_entry: &Path) -> Result<String, String> {
     let Some(pkg_root) = cli_entry.parent().and_then(Path::parent) else {
         return Ok(crate::assets::PACKAGED_SKILL_MD.to_string());
     };
@@ -332,11 +332,11 @@ fn packaged_skill(cli_entry: &Path) -> Result<String, String> {
     }
 }
 
-fn client_requires_skill(client: &str) -> bool {
+pub fn client_requires_skill(client: &str) -> bool {
     matches!(client, "codex" | "claude-code")
 }
 
-fn client_artifacts(
+pub fn client_artifacts(
     client: &str,
     root: &Path,
     cli_entry: &Path,
@@ -428,7 +428,11 @@ fn client_artifacts(
     }
 }
 
-fn validate_parent_path(root: &Path, target_path: &Path, error_code: &str) -> Result<(), String> {
+pub fn validate_parent_path(
+    root: &Path,
+    target_path: &Path,
+    error_code: &str,
+) -> Result<(), String> {
     let parent = target_path.parent().ok_or_else(|| error_code.to_string())?;
     let rel = parent
         .strip_prefix(root)
@@ -458,7 +462,7 @@ fn validate_parent_path(root: &Path, target_path: &Path, error_code: &str) -> Re
     Ok(())
 }
 
-fn inspect_artifact(
+pub fn inspect_artifact(
     artifact: &ClientConnectionArtifact,
     error_code: &str,
 ) -> Result<ClientConnectionArtifactState, String> {
@@ -485,7 +489,7 @@ fn inspect_artifact(
     }
 }
 
-fn create_safe_parents(root: &Path, target_path: &Path) -> Result<(), String> {
+pub fn create_safe_parents(root: &Path, target_path: &Path) -> Result<(), String> {
     let parent = target_path
         .parent()
         .ok_or_else(|| "CONNECT_CONFIG_PATH_UNSAFE".to_string())?;
@@ -512,22 +516,13 @@ fn create_safe_parents(root: &Path, target_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Port of `planClientConnection` (`src/engine/connection.ts:470`).
-pub async fn plan_client_connection(
-    requested_root: &str,
-    requested_cli_entry: &str,
+pub fn plan_client_connection_for_resolved(
+    root: &Path,
+    cli_entry: &Path,
     client: &str,
 ) -> Result<ClientConnectionPlan, String> {
-    if !matches!(
-        client,
-        "codex" | "claude-code" | "mcp" | "mcp-json" | "cursor" | "vscode"
-    ) {
-        return Err("CONNECT_CLIENT_UNSUPPORTED".to_string());
-    }
-    let root = resolve_repository_root(requested_root)?;
-    let cli_entry = resolve_built_entry(requested_cli_entry)?;
     if client == "mcp" {
-        let artifacts = client_artifacts(client, &root, &cli_entry, None)?;
+        let artifacts = client_artifacts(client, root, cli_entry, None)?;
         return Ok(ClientConnectionPlan {
             result: ClientConnectionResult {
                 client: client.to_string(),
@@ -542,11 +537,11 @@ pub async fn plan_client_connection(
         });
     }
     let skill = if client_requires_skill(client) {
-        Some(packaged_skill(&cli_entry)?)
+        Some(packaged_skill(cli_entry)?)
     } else {
         None
     };
-    let artifacts = client_artifacts(client, &root, &cli_entry, skill)?;
+    let artifacts = client_artifacts(client, root, cli_entry, skill)?;
     let mut states = Vec::with_capacity(artifacts.len());
     let mut unsafe_paths = Vec::new();
     let mut conflict_paths = Vec::new();
@@ -554,7 +549,7 @@ pub async fn plan_client_connection(
         let Some(ref path_str) = artifact.path else {
             continue;
         };
-        match validate_parent_path(&root, Path::new(path_str), "CONNECT_CONFIG_PATH_UNSAFE")
+        match validate_parent_path(root, Path::new(path_str), "CONNECT_CONFIG_PATH_UNSAFE")
             .and_then(|()| inspect_artifact(artifact, "CONNECT_CONFIG_PATH_UNSAFE"))
         {
             Ok(state) => {
@@ -605,6 +600,23 @@ pub async fn plan_client_connection(
         reason_codes: rc_opt,
         diagnostic_paths: dp_opt,
     })
+}
+
+/// Port of `planClientConnection` (`src/engine/connection.ts:470`).
+pub async fn plan_client_connection(
+    requested_root: &str,
+    requested_cli_entry: &str,
+    client: &str,
+) -> Result<ClientConnectionPlan, String> {
+    if !matches!(
+        client,
+        "codex" | "claude-code" | "mcp" | "mcp-json" | "cursor" | "vscode"
+    ) {
+        return Err("CONNECT_CLIENT_UNSUPPORTED".to_string());
+    }
+    let root = resolve_repository_root(requested_root)?;
+    let cli_entry = resolve_built_entry(requested_cli_entry)?;
+    plan_client_connection_for_resolved(&root, &cli_entry, client)
 }
 
 /// Port of `connectClient` (`src/engine/connection.ts:391`).
@@ -728,33 +740,24 @@ pub async fn connect_client(
     })
 }
 
-/// Port of `disconnectClient` (`src/engine/connection.ts:524`).
-pub async fn disconnect_client(
-    requested_root: &str,
-    requested_cli_entry: &str,
+pub fn disconnect_client_for_resolved(
+    root: &Path,
+    cli_entry: &Path,
     client: &str,
     write: bool,
 ) -> Result<ClientConnectionResult, String> {
-    if !matches!(
-        client,
-        "codex" | "claude-code" | "mcp-json" | "cursor" | "vscode"
-    ) {
-        return Err("DISCONNECT_CLIENT_UNSUPPORTED".to_string());
-    }
-    let root = resolve_repository_root(requested_root)?;
-    let cli_entry = resolve_built_entry(requested_cli_entry)?;
     let skill = if client_requires_skill(client) {
-        Some(packaged_skill(&cli_entry)?)
+        Some(packaged_skill(cli_entry)?)
     } else {
         None
     };
-    let artifacts = client_artifacts(client, &root, &cli_entry, skill)?;
+    let artifacts = client_artifacts(client, root, cli_entry, skill)?;
     let mut states = Vec::with_capacity(artifacts.len());
     for artifact in &artifacts {
         let Some(ref path_str) = artifact.path else {
             continue;
         };
-        validate_parent_path(&root, Path::new(path_str), "DISCONNECT_PATH_UNSAFE")?;
+        validate_parent_path(root, Path::new(path_str), "DISCONNECT_PATH_UNSAFE")?;
         states.push(inspect_artifact(artifact, "DISCONNECT_PATH_UNSAFE")?);
     }
     if states.contains(&ClientConnectionArtifactState::Conflict) {
@@ -819,4 +822,22 @@ pub async fn disconnect_client(
         reason_codes: None,
         diagnostic_paths: None,
     })
+}
+
+/// Port of `disconnectClient` (`src/engine/connection.ts:524`).
+pub async fn disconnect_client(
+    requested_root: &str,
+    requested_cli_entry: &str,
+    client: &str,
+    write: bool,
+) -> Result<ClientConnectionResult, String> {
+    if !matches!(
+        client,
+        "codex" | "claude-code" | "mcp-json" | "cursor" | "vscode"
+    ) {
+        return Err("DISCONNECT_CLIENT_UNSUPPORTED".to_string());
+    }
+    let root = resolve_repository_root(requested_root)?;
+    let cli_entry = resolve_built_entry(requested_cli_entry)?;
+    disconnect_client_for_resolved(&root, &cli_entry, client, write)
 }

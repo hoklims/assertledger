@@ -9,11 +9,11 @@ use std::process::ExitCode;
 use assertledger_diagnostics::{
     quote_repository_entry_str, render_diagnostics_slice, render_repository_link_refusal,
 };
-use assertledger_engine::common::{json_stringify_string, node_realpath, portable_path_key};
+use assertledger_engine::common::{node_realpath, portable_path_key};
 #[cfg(test)]
 use assertledger_engine::common::{sha256_bytes, sha256_file_streaming};
 use assertledger_engine::connection::{
-    ClientConnectionArtifact, ClientConnectionArtifactState, ClientConnectionResult,
+    ClientConnectionArtifactState, ClientConnectionPlan, ClientConnectionResult,
 };
 use assertledger_engine::demo::FixtureDemoResult;
 use assertledger_engine::engine::RepositoryLinkAssessment;
@@ -22,7 +22,9 @@ use assertledger_engine::plug::{
 };
 use assertledger_engine::runtime_doctor::RuntimeDoctorResult;
 use assertledger_engine::setup::{
-    RepositorySetupArtifact, RepositorySetupResult, RepositorySetupRollback,
+    RepositorySetupArtifact, RepositorySetupResult, SETUP_LIMITATIONS, SetupDiagnostics,
+    collect_planned_setup_artifacts, collect_setup_diagnostics, extract_init_plan_summary,
+    no_rollback, setup_init_result,
 };
 use assertledger_engine_runtime::git_regression::{
     discover_changed_regression_tests, is_auto_discoverable_regression_test_path,
@@ -69,12 +71,6 @@ use render::*;
 use repo_commands::*;
 use usage::*;
 use verify_commands::*;
-
-const SETUP_LIMITATIONS: &[&str] = &[
-    "Setup configures static initialization and a read-only client connection only.",
-    "It does not authorize UNSANDBOXED execution, reload the client, or prove repository behavior.",
-    "Setup has no cross-process filesystem lock. Concurrent edits can be overwritten during lock regeneration or removed between a rollback byte check and unlink; run only while the trusted repository tree is stable.",
-];
 
 const VALIDATION_ERROR_CODES: &[&str] = &[
     "DIAGNOSTIC_CODES_INVALID",

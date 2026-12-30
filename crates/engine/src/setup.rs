@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-const SETUP_LIMITATIONS: &[&str] = &[
+pub const SETUP_LIMITATIONS: &[&str] = &[
     "Setup configures static initialization and a read-only client connection only.",
     "It does not authorize UNSANDBOXED execution, reload the client, or prove repository behavior.",
     "Setup has no cross-process filesystem lock. Concurrent edits can be overwritten during lock regeneration or removed between a rollback byte check and unlink; run only while the trusted repository tree is stable.",
@@ -74,7 +74,26 @@ fn failed_init_preflight() -> Value {
     })
 }
 
-fn setup_init_result(mut result: Value) -> Value {
+pub fn extract_init_plan_summary(init_plan: &Value) -> (String, Vec<String>) {
+    let status = init_plan
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("CONFLICT")
+        .to_string();
+    let reason_codes: Vec<String> = init_plan
+        .get("reasonCodes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    (status, reason_codes)
+}
+
+pub fn setup_init_result(mut result: Value) -> Value {
     if result.get("schemaVersion").and_then(Value::as_str) == Some("3.0.0")
         && let Some(obj) = result.as_object_mut()
     {
@@ -242,7 +261,7 @@ fn rollback_artifact_state(
     }
 }
 
-fn no_rollback() -> RepositorySetupRollback {
+pub fn no_rollback() -> RepositorySetupRollback {
     RepositorySetupRollback {
         status: "NOT_REQUIRED".to_string(),
         removed: Vec::new(),
@@ -292,13 +311,13 @@ impl SetupEnvelope {
     }
 }
 
-type SetupDiagnostics = (
+pub type SetupDiagnostics = (
     Option<Vec<String>>,
     Option<Vec<String>>,
     Option<Vec<String>>,
 );
 
-fn collect_setup_diagnostics(
+pub fn collect_setup_diagnostics(
     init_status: &str,
     init_reason_codes: &[String],
     conn_plan: &ClientConnectionPlan,
@@ -359,7 +378,7 @@ fn collect_setup_diagnostics(
     (Some(combined_reasons), Some(next_actions), Some(diag_paths))
 }
 
-fn collect_planned_setup_artifacts(
+pub fn collect_planned_setup_artifacts(
     init_plan: &Value,
     init_status: &str,
     resolved_root: &Path,
@@ -743,21 +762,7 @@ where
         }
     };
 
-    let init_status = init_plan
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("CONFLICT")
-        .to_string();
-    let init_reason_codes: Vec<String> = init_plan
-        .get("reasonCodes")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let (init_status, init_reason_codes) = extract_init_plan_summary(&init_plan);
 
     if init_status == "CONFLICT"
         && init_reason_codes

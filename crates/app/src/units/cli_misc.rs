@@ -101,13 +101,7 @@ fn run_with_writers(
 }
 
 pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command != crate::cli::ROOT {
-        argv.push(OsString::from(command));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
+    let argv = crate::units::cli_common::collect_command_argv(command, matches);
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();

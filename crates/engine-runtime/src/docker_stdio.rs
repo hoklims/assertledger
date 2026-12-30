@@ -4,7 +4,9 @@ use crate::process::{
     BoundedProcessResult, CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult,
 };
 use assertledger_engine::common::sha256_hex;
-use assertledger_engine::docker_stdio::{ExpectedContainerIdentity, build_docker_create_request};
+use assertledger_engine::docker_stdio::{
+    ExpectedContainerIdentity, build_docker_create_request, field, unavailable,
+};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -19,24 +21,6 @@ const HANDSHAKE_BYTES: usize = 1_048_576;
 const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 const CLOSE_TIMEOUT_MS: u64 = 5_000;
 const MAX_HEADER_BYTES: usize = 16_384;
-
-fn unavailable() -> String {
-    "CONTAINER_STDIO_UNAVAILABLE".to_string()
-}
-
-fn field<'a>(args: &'a [String], key: &str) -> Result<&'a str, String> {
-    let prefix = format!("{key}=");
-    let mut found: Option<&'a str> = None;
-    for arg in args {
-        if let Some(rest) = arg.strip_prefix(&prefix) {
-            if found.is_some() {
-                return Err(unavailable());
-            }
-            found = Some(rest);
-        }
-    }
-    found.ok_or_else(unavailable)
-}
 
 fn re_name() -> Result<&'static Regex, String> {
     static RE: OnceLock<Result<Regex, String>> = OnceLock::new();

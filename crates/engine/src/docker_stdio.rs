@@ -8,11 +8,11 @@ use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::OnceLock;
 
-fn unavailable() -> String {
+pub fn unavailable() -> String {
     "CONTAINER_STDIO_UNAVAILABLE".to_string()
 }
 
-fn field<'a>(args: &'a [String], key: &str) -> Result<&'a str, String> {
+pub fn field<'a>(args: &'a [String], key: &str) -> Result<&'a str, String> {
     let prefix = format!("{key}=");
     let mut found: Option<&'a str> = None;
     for arg in args {

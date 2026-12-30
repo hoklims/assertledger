@@ -75,13 +75,7 @@ fn parse_for_cli(
 }
 
 pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command != crate::cli::ROOT {
-        argv.push(OsString::from(command));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
+    let argv = crate::units::cli_common::collect_command_argv(command, matches);
 
     if !is_mcp_command(&argv) {
         return None;

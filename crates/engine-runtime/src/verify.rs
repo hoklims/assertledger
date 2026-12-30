@@ -1872,7 +1872,6 @@ pub async fn verify_campaign_with_diagnostics(
     Ok((sealed, diagnostics))
 }
 
-#[allow(clippy::too_many_arguments)]
 const NODE_CANDIDATE_DISCOVERY_REPORTER_ASSET: &str = "assertledger-node-discovery.mjs";
 const NODE_CANDIDATE_DISCOVERY_REPORT_NAME: &str = "assertledger-node-discovery.json";
 const NODE_CANDIDATE_DISCOVERY_REPORTER_SOURCE: &str = r#"

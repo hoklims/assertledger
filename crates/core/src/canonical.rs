@@ -42,7 +42,7 @@ pub fn sha256_str(input: &str) -> String {
 }
 
 /// Escape a well-formed Rust `&str` identically to JS `JSON.stringify(string)`.
-fn write_json_str(s: &str, out: &mut String) {
+pub fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
         match ch {

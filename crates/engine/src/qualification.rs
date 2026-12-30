@@ -46,7 +46,7 @@ pub async fn qualification_tool_digest(identity_path: &str) -> Result<String, St
     }
 }
 
-fn confined_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
+pub fn confined_path(root: &Path, relative: &str) -> Result<PathBuf, String> {
     if relative.is_empty()
         || relative.contains('\\')
         || relative.starts_with('/')
@@ -287,16 +287,29 @@ pub fn validate_qualification_execution_request(value: &Value) -> Result<(), Str
 /// Enforces explicit opt-in (`allowUnsafeExecution: true`), validates request schema, plan digest,
 /// candidate digest, allowed candidate paths, and repository input digest without spawning any
 /// subprocesses. Full live execution lives in `assertledger-engine-runtime::qualification::qualify_orchestration`.
-pub async fn qualify_orchestration(value: Value, options: Option<Value>) -> Result<Value, String> {
+pub struct ValidatedQualificationInputs<'a> {
+    pub plan: &'a Value,
+    pub plan_digest: &'a str,
+    pub cand_files: &'a [Value],
+    pub candidate_digest: String,
+    pub root: PathBuf,
+    pub inputs: Vec<SnapshotFile>,
+    pub input_digest: String,
+}
+
+pub fn validate_qualify_orchestration_inputs<'a>(
+    value: &'a Value,
+    options: Option<&Value>,
+) -> Result<ValidatedQualificationInputs<'a>, String> {
     let allow = options
-        .as_ref()
+        .and_then(Value::as_object)
         .and_then(|o| o.get("allowUnsafeExecution"))
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        == Some(true);
     if !allow {
         return Err("QUALIFICATION_UNSAFE_EXECUTION_NOT_AUTHORIZED".to_string());
     }
-    validate_qualification_execution_request(&value)?;
+    validate_qualification_execution_request(value)?;
 
     let plan = value
         .get("plan")
@@ -356,5 +369,18 @@ pub async fn qualify_orchestration(value: Value, options: Option<Value>) -> Resu
         return Err("QUALIFICATION_INPUT_DIGEST_MISMATCH".to_string());
     }
 
+    Ok(ValidatedQualificationInputs {
+        plan,
+        plan_digest,
+        cand_files,
+        candidate_digest,
+        root,
+        inputs,
+        input_digest,
+    })
+}
+
+pub async fn qualify_orchestration(value: Value, options: Option<Value>) -> Result<Value, String> {
+    let _validated = validate_qualify_orchestration_inputs(&value, options.as_ref())?;
     Err("QUALIFICATION_RUNTIME_REQUIRED".to_string())
 }

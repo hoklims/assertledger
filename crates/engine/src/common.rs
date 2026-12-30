@@ -4,7 +4,7 @@
 
 pub use assertledger_core::canonical::{
     canonicalize, compare_ordinal, sha256_bytes, sha256_canonical, sha256_hex, sha256_str,
-    write_json_utf16,
+    write_json_str, write_json_utf16,
 };
 pub use assertledger_core::contracts::is_windows_reserved_device_name;
 pub use assertledger_core::paths::{
@@ -37,27 +37,6 @@ pub fn sha256_file_streaming(path: &std::path::Path) -> std::io::Result<String> 
         let _ = write!(&mut out, "{byte:02x}");
     }
     Ok(out)
-}
-
-/// Escape a well-formed Rust `&str` identically to JS `JSON.stringify(string)`.
-pub fn write_json_str(s: &str, out: &mut String) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 pub fn json_stringify_string(s: &str) -> String {
