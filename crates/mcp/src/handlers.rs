@@ -68,7 +68,7 @@ use crate::tools::ToolKind;
 
 /// Normalizes integral `f64` JSON numbers so `serde_json::to_string` matches JS `JSON.stringify`
 /// (e.g. `1.0` -> `1`, `-0.0` -> `0`).
-fn normalize_js_numbers(value: &mut Value) {
+pub fn normalize_js_numbers(value: &mut Value) {
     match value {
         Value::Number(num) => {
             if let Some(f) = num.as_f64()
@@ -303,6 +303,47 @@ async fn dispatch_tool_inner(
     }
 
     match kind {
+        ToolKind::QualificationPlan
+        | ToolKind::QualificationCi
+        | ToolKind::QualificationReplay
+        | ToolKind::Qualify => {
+            dispatch_qualification_tool(kind, tool_name, args, allowed_repository_roots).await
+        }
+        ToolKind::Explain
+        | ToolKind::Analyze
+        | ToolKind::Doctor
+        | ToolKind::DoctorRuntime
+        | ToolKind::Check
+        | ToolKind::Verify
+        | ToolKind::VerifyV3
+        | ToolKind::BenchmarkAcquire => {
+            dispatch_repository_and_execution_tool(kind, tool_name, args, allowed_repository_roots)
+                .await
+        }
+        ToolKind::Replay
+        | ToolKind::Benchmark
+        | ToolKind::BenchmarkReplay
+        | ToolKind::BenchmarkAcquireReplay
+        | ToolKind::CorpusAllocate
+        | ToolKind::CorpusAllocationReplay
+        | ToolKind::Profile
+        | ToolKind::ProfileReplay
+        | ToolKind::ProfileV2
+        | ToolKind::ProfileV2Replay
+        | ToolKind::Export
+        | ToolKind::ExportReplay
+        | ToolKind::Provider
+        | ToolKind::Schema => dispatch_replay_and_artifact_tool(kind, tool_name, args),
+    }
+}
+
+async fn dispatch_qualification_tool(
+    kind: ToolKind,
+    tool_name: &str,
+    args: &JsonObject,
+    allowed_repository_roots: &[PathBuf],
+) -> Result<Value, String> {
+    match kind {
         ToolKind::QualificationPlan => {
             check_allowed_keys(args, &["plan"], tool_name)?;
             let plan = require_field(args, "plan", tool_name)?;
@@ -348,12 +389,63 @@ async fn dispatch_tool_inner(
             let raw_receipt =
                 qualify_orchestration(confined_req, Some(json!({ "allowUnsafeExecution": true })))
                     .await?;
-            // Seal the executed observations and provenance through the authoritative `assertledger-core`
-            // decision/digest engine (`src/core/qualification.ts:createQualificationReceipt`).
             let sealed_receipt =
                 create_qualification_receipt(&raw_receipt).map_err(|e| e.to_string())?;
             serde_json::to_value(sealed_receipt).map_err(|e| e.to_string())
         }
+        _ => Err(format!("Tool {tool_name} not found")),
+    }
+}
+
+async fn dispatch_verify_tool(
+    tool_name: &str,
+    args: &JsonObject,
+    allowed_repository_roots: &[PathBuf],
+    v3: bool,
+) -> Result<Value, String> {
+    check_allowed_keys(args, &["request"], tool_name)?;
+    let request = require_field(args, "request", tool_name)?;
+    let requested_root = request
+        .get("repository")
+        .and_then(|r| r.get("root"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| input_err(tool_name, "request.repository.root is required"))?;
+    let mut authorized = request.clone();
+    let should_ack = !v3
+        || authorized
+            .get("isolation")
+            .and_then(|i| i.get("kind"))
+            .and_then(Value::as_str)
+            == Some("trusted-local");
+    if should_ack
+        && let Some(iso) = authorized
+            .get_mut("isolation")
+            .and_then(Value::as_object_mut)
+    {
+        iso.insert("acknowledgedUnsafeExecution".to_string(), Value::Bool(true));
+    }
+    if v3 {
+        parse_verification_request_v3(&authorized).map_err(|e| input_err(tool_name, e))?;
+    } else {
+        parse_verification_request(&authorized).map_err(|e| input_err(tool_name, e))?;
+    }
+    let confined = confined_repository_root(requested_root, allowed_repository_roots)?;
+    if let Some(repo) = authorized
+        .get_mut("repository")
+        .and_then(Value::as_object_mut)
+    {
+        repo.insert("root".to_string(), Value::String(confined));
+    }
+    verify_campaign(authorized, &VerifyCampaignOptions::default()).await
+}
+
+async fn dispatch_repository_and_execution_tool(
+    kind: ToolKind,
+    tool_name: &str,
+    args: &JsonObject,
+    allowed_repository_roots: &[PathBuf],
+) -> Result<Value, String> {
+    match kind {
         ToolKind::Explain => {
             check_allowed_keys(args, &["codes"], tool_name)?;
             let codes_val = require_field(args, "codes", tool_name)?;
@@ -423,63 +515,10 @@ async fn dispatch_tool_inner(
             .await
         }
         ToolKind::Verify => {
-            check_allowed_keys(args, &["request"], tool_name)?;
-            let request = require_field(args, "request", tool_name)?;
-            let requested_root = request
-                .get("repository")
-                .and_then(|r| r.get("root"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| input_err(tool_name, "request.repository.root is required"))?;
-            // Inject operator-owned acknowledgment before strict verification parsing, matching
-            // `src/mcp/index.ts:342-354`.
-            let mut authorized = request.clone();
-            if let Some(iso) = authorized
-                .get_mut("isolation")
-                .and_then(Value::as_object_mut)
-            {
-                iso.insert("acknowledgedUnsafeExecution".to_string(), Value::Bool(true));
-            }
-            parse_verification_request(&authorized).map_err(|e| input_err(tool_name, e))?;
-            let confined = confined_repository_root(requested_root, allowed_repository_roots)?;
-            if let Some(repo) = authorized
-                .get_mut("repository")
-                .and_then(Value::as_object_mut)
-            {
-                repo.insert("root".to_string(), Value::String(confined));
-            }
-            verify_campaign(authorized, &VerifyCampaignOptions::default()).await
+            dispatch_verify_tool(tool_name, args, allowed_repository_roots, false).await
         }
         ToolKind::VerifyV3 => {
-            check_allowed_keys(args, &["request"], tool_name)?;
-            let request = require_field(args, "request", tool_name)?;
-            let requested_root = request
-                .get("repository")
-                .and_then(|r| r.get("root"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| input_err(tool_name, "request.repository.root is required"))?;
-            let mut authorized = request.clone();
-            // Inject `acknowledgedUnsafeExecution: true` ONLY for `trusted-local` isolation;
-            // leave container isolation untouched (`src/mcp/index.ts:371-375`).
-            if authorized
-                .get("isolation")
-                .and_then(|i| i.get("kind"))
-                .and_then(Value::as_str)
-                == Some("trusted-local")
-                && let Some(iso) = authorized
-                    .get_mut("isolation")
-                    .and_then(Value::as_object_mut)
-            {
-                iso.insert("acknowledgedUnsafeExecution".to_string(), Value::Bool(true));
-            }
-            parse_verification_request_v3(&authorized).map_err(|e| input_err(tool_name, e))?;
-            let confined = confined_repository_root(requested_root, allowed_repository_roots)?;
-            if let Some(repo) = authorized
-                .get_mut("repository")
-                .and_then(Value::as_object_mut)
-            {
-                repo.insert("root".to_string(), Value::String(confined));
-            }
-            verify_campaign(authorized, &VerifyCampaignOptions::default()).await
+            dispatch_verify_tool(tool_name, args, allowed_repository_roots, true).await
         }
         ToolKind::BenchmarkAcquire => {
             check_allowed_keys(args, &["request"], tool_name)?;
@@ -513,6 +552,16 @@ async fn dispatch_tool_inner(
             }
             acquire_agentic_benchmark(&authorized).await
         }
+        _ => Err(format!("Tool {tool_name} not found")),
+    }
+}
+
+fn dispatch_replay_and_artifact_tool(
+    kind: ToolKind,
+    tool_name: &str,
+    args: &JsonObject,
+) -> Result<Value, String> {
+    match kind {
         ToolKind::Replay => {
             check_allowed_keys(args, &["manifest"], tool_name)?;
             let manifest = require_field(args, "manifest", tool_name)?;
@@ -616,5 +665,6 @@ async fn dispatch_tool_inner(
                 )),
             }
         }
+        _ => Err(format!("Tool {tool_name} not found")),
     }
 }

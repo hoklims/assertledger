@@ -117,8 +117,7 @@ pub fn parse_mcp_cli_args(
     let mut requested_root: Option<&str> = None;
 
     let mut index = 0usize;
-    while index < args.len() {
-        let argument = args[index].as_str();
+    while let Some(argument) = args.get(index).map(String::as_str) {
         match argument {
             "--root" => {
                 if root_seen {

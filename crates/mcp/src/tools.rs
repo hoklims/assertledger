@@ -188,10 +188,21 @@ fn register_pair(
 /// - When `allow_unsafe_execution == true`: registers **48** tools (37 read-only + 11 unsafe).
 pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> {
     let mut tools = Vec::with_capacity(if allow_unsafe_execution { 48 } else { 37 });
+    register_qualification_and_repository_tools(&mut tools, allow_unsafe_execution);
+    if allow_unsafe_execution {
+        register_unsafe_execution_tools(&mut tools);
+    }
+    register_replay_and_benchmark_tools(&mut tools);
+    register_profile_export_and_meta_tools(&mut tools);
+    tools
+}
 
-    // 1. assertledger_qualification_plan (read-only, no legacy alias)
+fn register_qualification_and_repository_tools(
+    tools: &mut Vec<RegisteredTool>,
+    allow_unsafe_execution: bool,
+) {
     register_one(
-        &mut tools,
+        tools,
         ToolKind::QualificationPlan,
         "assertledger_qualification_plan",
         "Seal a qualification plan",
@@ -201,9 +212,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 2. assertledger_qualification_ci (read-only, no legacy alias)
     register_one(
-        &mut tools,
+        tools,
         ToolKind::QualificationCi,
         "assertledger_qualification_ci",
         "Admit signed CI observations",
@@ -215,9 +225,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 3. assertledger_qualification_replay (read-only, no legacy alias)
     register_one(
-        &mut tools,
+        tools,
         ToolKind::QualificationReplay,
         "assertledger_qualification_replay",
         "Replay scoped qualification",
@@ -229,10 +238,9 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 4. assertledger_qualify (UNSAFE opt-in only, no legacy alias)
     if allow_unsafe_execution {
         register_one(
-            &mut tools,
+            tools,
             ToolKind::Qualify,
             "assertledger_qualify",
             "Execute scoped orchestration qualification",
@@ -248,9 +256,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         );
     }
 
-    // 5. assertledger_explain / testforge_explain
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Explain,
         "assertledger_explain",
         "testforge_explain",
@@ -261,9 +268,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 6. assertledger_analyze / testforge_analyze (annotations omitted per src/mcp/index.ts:213-218)
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Analyze,
         "assertledger_analyze",
         "testforge_analyze",
@@ -276,9 +282,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         None,
     );
 
-    // 7. assertledger_doctor / testforge_doctor
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Doctor,
         "assertledger_doctor",
         "testforge_doctor",
@@ -288,87 +293,84 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(mcp_schemas::doctor_output_schema()),
         Some(read_only_annotations()),
     );
+}
 
-    // 8-12. Opt-in UNSAFE execution tools
-    if allow_unsafe_execution {
-        register_pair(
-            &mut tools,
-            ToolKind::DoctorRuntime,
-            "assertledger_doctor_runtime",
-            "testforge_doctor_runtime",
-            "Check the controlled Node runtime",
-            "UNSANDBOXED trusted-local: check the generated node:test runtime with controlled synthetic probes. Does not run repository tests or prove campaign evidence. Available only with server-operator authorization.",
-            mcp_schemas::root_only_input_schema(),
-            Some(mcp_schemas::runtime_doctor_output_schema()),
-            Some(unsafe_annotations()),
-        );
-
-        register_pair(
-            &mut tools,
-            ToolKind::Check,
-            "assertledger_check",
-            "testforge_check",
-            "Qualify a committed regression test",
-            "UNSANDBOXED trusted-local: execute the same node:test candidate on fixed, buggy and declared neutral Git revisions. Publish evidence in a new repository-relative directory. Available only with server-operator authorization.",
-            mcp_schemas::check_input_schema(),
-            Some(mcp_schemas::contract_output_schema(
-                schemas::evidence_manifest_json_schema,
-            )),
-            Some(unsafe_annotations()),
-        );
-
-        register_pair(
-            &mut tools,
-            ToolKind::Verify,
-            "assertledger_verify",
-            "testforge_verify",
-            "Verify candidate tests",
-            "DANGEROUS: execute untrusted candidate code locally, then deterministically evaluate the evidence. This tool exists only when enabled by the server operator.",
-            mcp_schemas::wrapper_input_schema("request", schemas::verification_request_json_schema),
-            Some(mcp_schemas::contract_output_schema(
-                schemas::evidence_manifest_json_schema,
-            )),
-            Some(unsafe_annotations()),
-        );
-
-        register_pair(
-            &mut tools,
-            ToolKind::VerifyV3,
-            "assertledger_verify_v3",
-            "testforge_verify_v3",
-            "Verify v3 candidate tests",
-            "DANGEROUS: execute untrusted candidate code locally, then deterministically evaluate the evidence. This tool exists only when enabled by the server operator.",
-            mcp_schemas::wrapper_input_schema(
-                "request",
-                schemas::verification_request_v3_json_schema,
-            ),
-            Some(mcp_schemas::contract_output_schema(
-                schemas::evidence_manifest_v3_json_schema,
-            )),
-            Some(unsafe_annotations()),
-        );
-
-        register_pair(
-            &mut tools,
-            ToolKind::BenchmarkAcquire,
-            "assertledger_benchmark_acquire",
-            "testforge_benchmark_acquire",
-            "Acquire phase-aware benchmark evidence",
-            "DANGEROUS: execute a fresh verification campaign and strict phase-aware benchmark runs in UNSANDBOXED trusted-local workspaces. This tool exists only when enabled by the server operator.",
-            mcp_schemas::wrapper_input_schema(
-                "request",
-                schemas::agentic_benchmark_acquisition_request_json_schema,
-            ),
-            Some(mcp_schemas::contract_output_schema(
-                schemas::agentic_benchmark_acquisition_result_json_schema,
-            )),
-            Some(unsafe_annotations()),
-        );
-    }
-
-    // 13. assertledger_replay / testforge_replay (annotations omitted per src/mcp/index.ts:428-434)
+fn register_unsafe_execution_tools(tools: &mut Vec<RegisteredTool>) {
     register_pair(
-        &mut tools,
+        tools,
+        ToolKind::DoctorRuntime,
+        "assertledger_doctor_runtime",
+        "testforge_doctor_runtime",
+        "Check the controlled Node runtime",
+        "UNSANDBOXED trusted-local: check the generated node:test runtime with controlled synthetic probes. Does not run repository tests or prove campaign evidence. Available only with server-operator authorization.",
+        mcp_schemas::root_only_input_schema(),
+        Some(mcp_schemas::runtime_doctor_output_schema()),
+        Some(unsafe_annotations()),
+    );
+
+    register_pair(
+        tools,
+        ToolKind::Check,
+        "assertledger_check",
+        "testforge_check",
+        "Qualify a committed regression test",
+        "UNSANDBOXED trusted-local: execute the same node:test candidate on fixed, buggy and declared neutral Git revisions. Publish evidence in a new repository-relative directory. Available only with server-operator authorization.",
+        mcp_schemas::check_input_schema(),
+        Some(mcp_schemas::contract_output_schema(
+            schemas::evidence_manifest_json_schema,
+        )),
+        Some(unsafe_annotations()),
+    );
+
+    register_pair(
+        tools,
+        ToolKind::Verify,
+        "assertledger_verify",
+        "testforge_verify",
+        "Verify candidate tests",
+        "DANGEROUS: execute untrusted candidate code locally, then deterministically evaluate the evidence. This tool exists only when enabled by the server operator.",
+        mcp_schemas::wrapper_input_schema("request", schemas::verification_request_json_schema),
+        Some(mcp_schemas::contract_output_schema(
+            schemas::evidence_manifest_json_schema,
+        )),
+        Some(unsafe_annotations()),
+    );
+
+    register_pair(
+        tools,
+        ToolKind::VerifyV3,
+        "assertledger_verify_v3",
+        "testforge_verify_v3",
+        "Verify v3 candidate tests",
+        "DANGEROUS: execute untrusted candidate code locally, then deterministically evaluate the evidence. This tool exists only when enabled by the server operator.",
+        mcp_schemas::wrapper_input_schema("request", schemas::verification_request_v3_json_schema),
+        Some(mcp_schemas::contract_output_schema(
+            schemas::evidence_manifest_v3_json_schema,
+        )),
+        Some(unsafe_annotations()),
+    );
+
+    register_pair(
+        tools,
+        ToolKind::BenchmarkAcquire,
+        "assertledger_benchmark_acquire",
+        "testforge_benchmark_acquire",
+        "Acquire phase-aware benchmark evidence",
+        "DANGEROUS: execute a fresh verification campaign and strict phase-aware benchmark runs in UNSANDBOXED trusted-local workspaces. This tool exists only when enabled by the server operator.",
+        mcp_schemas::wrapper_input_schema(
+            "request",
+            schemas::agentic_benchmark_acquisition_request_json_schema,
+        ),
+        Some(mcp_schemas::contract_output_schema(
+            schemas::agentic_benchmark_acquisition_result_json_schema,
+        )),
+        Some(unsafe_annotations()),
+    );
+}
+
+fn register_replay_and_benchmark_tools(tools: &mut Vec<RegisteredTool>) {
+    register_pair(
+        tools,
         ToolKind::Replay,
         "assertledger_replay",
         "testforge_replay",
@@ -381,9 +383,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         None,
     );
 
-    // 14. assertledger_benchmark / testforge_benchmark
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Benchmark,
         "assertledger_benchmark",
         "testforge_benchmark",
@@ -399,9 +400,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 15. assertledger_benchmark_replay / testforge_benchmark_replay
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::BenchmarkReplay,
         "assertledger_benchmark_replay",
         "testforge_benchmark_replay",
@@ -417,9 +417,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 16. assertledger_benchmark_acquire_replay / testforge_benchmark_acquire_replay
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::BenchmarkAcquireReplay,
         "assertledger_benchmark_acquire_replay",
         "testforge_benchmark_acquire_replay",
@@ -435,9 +434,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 17. assertledger_corpus_allocate / testforge_corpus_allocate
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::CorpusAllocate,
         "assertledger_corpus_allocate",
         "testforge_corpus_allocate",
@@ -453,9 +451,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 18. assertledger_corpus_allocation_replay / testforge_corpus_allocation_replay
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::CorpusAllocationReplay,
         "assertledger_corpus_allocation_replay",
         "testforge_corpus_allocation_replay",
@@ -470,10 +467,11 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         )),
         Some(read_only_annotations()),
     );
+}
 
-    // 19. assertledger_profile / testforge_profile
+fn register_profile_export_and_meta_tools(tools: &mut Vec<RegisteredTool>) {
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Profile,
         "assertledger_profile",
         "testforge_profile",
@@ -486,9 +484,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 20. assertledger_profile_replay / testforge_profile_replay
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::ProfileReplay,
         "assertledger_profile_replay",
         "testforge_profile_replay",
@@ -501,9 +498,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 21. assertledger_profile_v2 / testforge_profile_v2
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::ProfileV2,
         "assertledger_profile_v2",
         "testforge_profile_v2",
@@ -519,9 +515,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 22. assertledger_profile_v2_replay / testforge_profile_v2_replay
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::ProfileV2Replay,
         "assertledger_profile_v2_replay",
         "testforge_profile_v2_replay",
@@ -534,9 +529,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 23. assertledger_export / testforge_export
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Export,
         "assertledger_export",
         "testforge_export",
@@ -549,9 +543,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 24. assertledger_export_replay / testforge_export_replay
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::ExportReplay,
         "assertledger_export_replay",
         "testforge_export_replay",
@@ -564,9 +557,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 25. assertledger_provider / testforge_provider
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Provider,
         "assertledger_provider",
         "testforge_provider",
@@ -579,9 +571,8 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         Some(read_only_annotations()),
     );
 
-    // 26. assertledger_schema / testforge_schema (no outputSchema, no annotations per src/mcp/index.ts:741-745)
     register_pair(
-        &mut tools,
+        tools,
         ToolKind::Schema,
         "assertledger_schema",
         "testforge_schema",
@@ -591,6 +582,4 @@ pub fn build_tool_registry(allow_unsafe_execution: bool) -> Vec<RegisteredTool> 
         None,
         None,
     );
-
-    tools
 }
