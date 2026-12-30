@@ -39,9 +39,12 @@ pub struct DiagnosticReport {
 /// Exact match for `DiagnosticCodesSchema` item regex `/^[A-Z][A-Z0-9_]{0,95}$/`.
 pub fn is_valid_diagnostic_code(code: &str) -> bool {
     let bytes = code.as_bytes();
-    (1..=96).contains(&bytes.len())
-        && bytes[0].is_ascii_uppercase()
-        && bytes[1..]
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= 96
+        && first.is_ascii_uppercase()
+        && rest
             .iter()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }

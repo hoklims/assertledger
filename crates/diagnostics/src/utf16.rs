@@ -20,7 +20,7 @@ pub fn slice(units: &[u16], start: usize, end: usize) -> String {
 pub fn slice_units(units: &[u16], start: usize, end: usize) -> &[u16] {
     let end = end.min(units.len());
     let start = start.min(end);
-    &units[start..end]
+    units.get(start..end).unwrap_or(&[])
 }
 
 /// JS `haystack.indexOf(needle, from)`, in UTF-16 code units.
@@ -29,7 +29,8 @@ pub fn index_of(haystack: &[u16], needle: &[u16], from: usize) -> Option<usize> 
     if needle.is_empty() {
         return Some(from);
     }
-    haystack[from..]
+    haystack
+        .get(from..)?
         .windows(needle.len())
         .position(|w| w == needle)
         .map(|i| i + from)
@@ -57,7 +58,15 @@ pub fn byte_offset(s: &str, utf16_offset: usize) -> usize {
 
 /// UTF-16 offset of a UTF-8 byte offset in `s`, for returning ranges to JS.
 pub fn utf16_offset(s: &str, byte_offset: usize) -> usize {
-    s[..byte_offset.min(s.len())].encode_utf16().count()
+    let clamped = byte_offset.min(s.len());
+    match s.get(..clamped) {
+        Some(prefix) => prefix.encode_utf16().count(),
+        None => s
+            .char_indices()
+            .take_while(|(idx, _)| *idx < clamped)
+            .map(|(_, c)| c.len_utf16())
+            .sum(),
+    }
 }
 
 #[cfg(test)]
@@ -76,5 +85,15 @@ mod tests {
         assert_eq!(slice(&units("😀"), 0, 1), "\u{FFFD}");
         assert_eq!(byte_offset("a👍b", 3), 5);
         assert_eq!(utf16_offset("a👍b", 5), 3);
+    }
+
+    #[test]
+    fn handles_out_of_bounds_and_mid_char_offsets_without_panicking() {
+        let s = units("a👍b");
+        assert_eq!(slice_units(&s, 10, 2), &[] as &[u16]);
+        assert_eq!(slice_units(&s, 2, 99), &s[2..]);
+        assert_eq!(index_of(&s, &units("b"), 99), None);
+        assert_eq!(utf16_offset("a👍b", 2), 3);
+        assert_eq!(utf16_offset("a👍b", 99), 4);
     }
 }
