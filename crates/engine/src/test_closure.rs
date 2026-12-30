@@ -121,8 +121,7 @@ pub fn scan_module_specifiers(source: &str, file: Option<&str>) -> Result<Specif
     let mut specifiers = IndexSet::new();
     let mut non_literal = false;
 
-    for index in 0..tokens.len() {
-        let token = &tokens[index];
+    for (index, token) in tokens.iter().enumerate() {
         let previous = index.checked_sub(1).and_then(|i| tokens.get(i));
         let next = tokens.get(index + 1);
         let call = next.is_some_and(|t| t.kind == SyntaxKind::OpenParenToken);
@@ -182,8 +181,7 @@ pub fn scan_module_specifiers(source: &str, file: Option<&str>) -> Result<Specif
             specifiers.insert(nxt.value.clone());
             continue;
         }
-        for cursor in (index + 1)..tokens.len() {
-            let candidate = &tokens[cursor];
+        for (cursor, candidate) in tokens.iter().enumerate().skip(index + 1) {
             if matches!(
                 candidate.kind,
                 SyntaxKind::SemicolonToken | SyntaxKind::ImportKeyword | SyntaxKind::ExportKeyword
@@ -214,8 +212,7 @@ pub fn init_javascript_module_specifiers(source: &str, file: &str) -> Result<Vec
     let tokens = scan_javascript_tokens(source, file)?;
     let mut specifiers = IndexSet::new();
 
-    for index in 0..tokens.len() {
-        let token = &tokens[index];
+    for (index, token) in tokens.iter().enumerate() {
         let previous = index.checked_sub(1).and_then(|i| tokens.get(i));
         let next = tokens.get(index + 1);
         let arg = tokens.get(index + 2);
@@ -248,8 +245,7 @@ pub fn init_javascript_module_specifiers(source: &str, file: &str) -> Result<Vec
             specifiers.insert(a.value.clone());
             continue;
         }
-        for cursor in (index + 1)..tokens.len() {
-            let candidate = &tokens[cursor];
+        for (cursor, candidate) in tokens.iter().enumerate().skip(index + 1) {
             if matches!(
                 candidate.kind,
                 SyntaxKind::SemicolonToken | SyntaxKind::ImportKeyword | SyntaxKind::ExportKeyword
@@ -283,9 +279,10 @@ pub fn bun_test_preloads(bunfig: &str) -> Option<Vec<String>> {
             && rest.starts_with('[')
             && rest.ends_with(']')
             && let Ok(entries) = serde_json::from_str::<Vec<String>>(rest)
-            && entries.first().map(String::as_str) == Some(MARKER)
+            && let Some((first, tail)) = entries.split_first()
+            && first == MARKER
         {
-            return Some(entries[1..].to_vec());
+            return Some(tail.to_vec());
         }
     }
     None
@@ -397,9 +394,12 @@ impl RepositoryIndex {
 
     pub fn link_on_path(&self, candidate: &str) -> Result<Option<&str>, String> {
         let key = portable_path_key(candidate)?;
-        let segments: Vec<&str> = key.split('/').collect();
-        for len in 1..=segments.len() {
-            let prefix = segments[..len].join("/");
+        let mut prefix = String::with_capacity(key.len());
+        for segment in key.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(segment);
             if let Some(link) = self.link_by_key.get(&prefix) {
                 return Ok(Some(link.as_str()));
             }
@@ -451,18 +451,9 @@ impl RepositoryIndex {
 
     fn under(&self, keys: &[String], directory: &str) -> Result<Vec<String>, String> {
         let prefix = format!("{}/", portable_path_key(directory)?);
-        let mut low = 0usize;
-        let mut high = keys.len();
-        while low < high {
-            let middle = low + ((high - low) >> 1);
-            if compare_ordinal(&keys[middle], &prefix) == Ordering::Less {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
+        let low = keys.partition_point(|key| compare_ordinal(key, &prefix) == Ordering::Less);
         let mut found = Vec::new();
-        for key in &keys[low..] {
+        for key in keys.iter().skip(low) {
             if !key.starts_with(&prefix) {
                 break;
             }
@@ -571,11 +562,11 @@ fn posix_dirname(p: &str) -> String {
             ".".to_string()
         };
     }
-    match trimmed.rfind('/') {
+    match trimmed.rsplit_once('/') {
         None => ".".to_string(),
-        Some(0) => "/".to_string(),
-        Some(slash) => {
-            let parent = trimmed[..slash].trim_end_matches('/');
+        Some(("", _)) => "/".to_string(),
+        Some((head, _)) => {
+            let parent = head.trim_end_matches('/');
             if parent.is_empty() && has_root {
                 "/".to_string()
             } else {
@@ -587,18 +578,15 @@ fn posix_dirname(p: &str) -> String {
 
 fn posix_basename(p: &str) -> &str {
     let trimmed = p.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(idx) => &trimmed[idx + 1..],
-        None => trimmed,
-    }
+    trimmed.rsplit_once('/').map_or(trimmed, |(_, tail)| tail)
 }
 
 fn posix_extname(p: &str) -> &str {
     let base = posix_basename(p);
-    match base.rfind('.') {
-        Some(idx) if idx > 0 => &base[idx..],
-        _ => "",
-    }
+    base.rsplit_once('.')
+        .filter(|(head, _)| !head.is_empty())
+        .and_then(|(head, _)| base.get(head.len()..))
+        .unwrap_or("")
 }
 
 fn within_node_modules(file: &str) -> bool {
@@ -610,18 +598,18 @@ fn package_name(specifier: &str) -> (String, String) {
     let segments: Vec<&str> = specifier.split('/').collect();
     let count = if specifier.starts_with('@') { 2 } else { 1 };
     let split = count.min(segments.len());
-    (segments[..split].join("/"), segments[split..].join("/"))
+    let (head, tail) = segments.split_at_checked(split).unwrap_or((&segments, &[]));
+    (head.join("/"), tail.join("/"))
 }
 
 fn is_url_scheme_specifier(specifier: &str) -> bool {
-    let bytes = specifier.as_bytes();
-    let Some(&first) = bytes.first() else {
+    let Some((&first, rest)) = specifier.as_bytes().split_first() else {
         return false;
     };
     if !first.is_ascii_alphabetic() {
         return false;
     }
-    for &b in &bytes[1..] {
+    for &b in rest {
         if b == b':' {
             return true;
         }
@@ -637,29 +625,32 @@ fn parse_json_with_comments(text: &str) -> Result<Value, String> {
     let mut output = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0usize;
-    while index < chars.len() {
-        let current = chars[index];
+    while let Some(&current) = chars.get(index) {
         let next = chars.get(index + 1).copied();
         if current == '"' {
             let start = index;
             index += 1;
-            while index < chars.len() && chars[index] != '"' {
-                index += if chars[index] == '\\' { 2 } else { 1 };
-            }
-            if index < chars.len() {
-                index += 1;
+            while let Some(&ch) = chars.get(index) {
+                if ch == '"' {
+                    index += 1;
+                    break;
+                }
+                index += if ch == '\\' { 2 } else { 1 };
             }
             let end = index.min(chars.len());
-            for &c in &chars[start..end] {
-                output.push(c);
+            if let Some(slice) = chars.get(start..end) {
+                output.extend(slice.iter().copied());
             }
         } else if current == '/' && next == Some('/') {
-            while index < chars.len() && chars[index] != '\n' {
+            while chars.get(index).is_some_and(|&ch| ch != '\n') {
                 index += 1;
             }
         } else if current == '/' && next == Some('*') {
             index += 2;
-            while index + 1 < chars.len() && !(chars[index] == '*' && chars[index + 1] == '/') {
+            while let (Some(&a), Some(&b)) = (chars.get(index), chars.get(index + 1)) {
+                if a == '*' && b == '/' {
+                    break;
+                }
                 index += 1;
             }
             index = if index + 1 < chars.len() {
@@ -673,22 +664,21 @@ fn parse_json_with_comments(text: &str) -> Result<Value, String> {
         }
     }
 
-    // Strip trailing commas before `}` or `]` (matching `output.replace(/,(\s*[}\]])/gu, "$1")`).
     let out_chars: Vec<char> = output.chars().collect();
     let mut cleaned = String::with_capacity(output.len());
     let mut i = 0usize;
-    while i < out_chars.len() {
-        if out_chars[i] == ',' {
+    while let Some(&ch) = out_chars.get(i) {
+        if ch == ',' {
             let mut j = i + 1;
-            while j < out_chars.len() && is_js_ws(out_chars[j]) {
+            while out_chars.get(j).is_some_and(|&c| is_js_ws(c)) {
                 j += 1;
             }
-            if j < out_chars.len() && matches!(out_chars[j], '}' | ']') {
+            if out_chars.get(j).is_some_and(|&c| matches!(c, '}' | ']')) {
                 i += 1;
                 continue;
             }
         }
-        cleaned.push(out_chars[i]);
+        cleaned.push(ch);
         i += 1;
     }
 
@@ -764,7 +754,8 @@ fn bun_jsx_import_source(text: &str) -> Result<Option<String>, String> {
 }
 
 fn parse_bunfig_jsx_basic(value: &str) -> Option<String> {
-    let mut chars = value[1..].char_indices();
+    let inner = value.strip_prefix('"')?;
+    let mut chars = inner.char_indices();
     let mut end_quote = None;
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
@@ -775,39 +766,40 @@ fn parse_bunfig_jsx_basic(value: &str) -> Option<String> {
         }
     }
     let end = end_quote?;
-    let trailing = trim_js_start(&value[end..]);
+    let (quoted, after) = value.split_at_checked(end)?;
+    let trailing = trim_js_start(after);
     if !(trailing.is_empty() || trailing.starts_with('#')) {
         return None;
     }
-    serde_json::from_str::<String>(&value[..end]).ok()
+    serde_json::from_str::<String>(quoted).ok()
 }
 
 fn parse_bunfig_jsx_literal(value: &str) -> Option<String> {
-    let inner_end = value[1..].find('\'')?;
-    let trailing = trim_js_start(&value[1 + inner_end + 1..]);
+    let after_open = value.strip_prefix('\'')?;
+    let (inner, after_close) = after_open.split_once('\'')?;
+    let trailing = trim_js_start(after_close);
     if !(trailing.is_empty() || trailing.starts_with('#')) {
         return None;
     }
-    Some(value[1..1 + inner_end].to_string())
+    Some(inner.to_string())
 }
 
 fn extract_jsx_import_source_directives(text: &str) -> Vec<String> {
     const NEEDLE: &str = "@jsxImportSource";
     let mut found = Vec::new();
-    let mut offset = 0usize;
-    while let Some(rel) = text[offset..].find(NEEDLE) {
-        let after_needle = offset + rel + NEEDLE.len();
-        offset = after_needle;
-        let rest = &text[after_needle..];
-        let trimmed = trim_js_start(rest);
-        if trimmed.len() == rest.len() {
+    let mut remaining = text;
+    while let Some((_, after_needle)) = remaining.split_once(NEEDLE) {
+        remaining = after_needle;
+        let trimmed = trim_js_start(after_needle);
+        if trimmed.len() == after_needle.len() {
             continue;
         }
-        let end = trimmed
-            .find(|c: char| is_js_ws(c) || c == '*')
-            .unwrap_or(trimmed.len());
-        if end > 0 {
-            found.push(trimmed[..end].to_string());
+        let token = trimmed
+            .split(|c: char| is_js_ws(c) || c == '*')
+            .next()
+            .unwrap_or("");
+        if !token.is_empty() {
+            found.push(token.to_string());
         }
     }
     found
@@ -959,8 +951,9 @@ impl<'a> ClosureWalk<'a> {
         let extension = posix_extname(&base);
         let mut candidates = Vec::new();
         candidates.push(base.clone());
-        if JS_EXTENSIONS.contains(&extension) {
-            let stem = &base[..base.len() - extension.len()];
+        if JS_EXTENSIONS.contains(&extension)
+            && let Some(stem) = base.strip_suffix(extension)
+        {
             for replacement in TS_REPLACEMENTS {
                 candidates.push(format!("{stem}{replacement}"));
             }
@@ -1094,13 +1087,12 @@ impl<'a> ClosureWalk<'a> {
                         .ok_or_else(|| "TEST_CLOSURE_PACKAGE_IMPORT_UNSUPPORTED".to_string())?;
                     let mut matching: Vec<&String> = imports
                         .keys()
-                        .filter(|key| match key.find('*') {
+                        .filter(|key| match key.split_once('*') {
                             None => key.as_str() == specifier,
-                            Some(star) => {
-                                specifier.starts_with(&key[..star])
-                                    && specifier.ends_with(&key[star + 1..])
-                                    && specifier.len() >= key.len() - 1
-                            }
+                            Some((prefix, suffix)) => specifier
+                                .strip_prefix(prefix)
+                                .and_then(|rest| rest.strip_suffix(suffix))
+                                .is_some(),
                         })
                         .collect();
                     matching.sort_by(|a, b| {
@@ -1111,12 +1103,12 @@ impl<'a> ClosureWalk<'a> {
                             return Ordering::Greater;
                         }
                         let a_star = a
-                            .find('*')
-                            .map(|i| a[..i].encode_utf16().count() as isize)
+                            .split_once('*')
+                            .map(|(head, _)| head.encode_utf16().count() as isize)
                             .unwrap_or(-1);
                         let b_star = b
-                            .find('*')
-                            .map(|i| b[..i].encode_utf16().count() as isize)
+                            .split_once('*')
+                            .map(|(head, _)| head.encode_utf16().count() as isize)
                             .unwrap_or(-1);
                         b_star
                             .cmp(&a_star)
@@ -1125,12 +1117,12 @@ impl<'a> ClosureWalk<'a> {
                     let Some(&key) = matching.first() else {
                         return Err("TEST_CLOSURE_PACKAGE_IMPORT_UNSUPPORTED".to_string());
                     };
-                    let capture = match key.find('*') {
+                    let capture = match key.split_once('*') {
                         None => "",
-                        Some(star) => {
-                            let suffix_len = key.len() - star - 1;
-                            &specifier[star..specifier.len() - suffix_len]
-                        }
+                        Some((prefix, suffix)) => specifier
+                            .strip_prefix(prefix)
+                            .and_then(|rest| rest.strip_suffix(suffix))
+                            .unwrap_or(""),
                     };
                     let mut resolved = Vec::new();
                     if let Some(target_val) = imports.get(key) {
@@ -1204,20 +1196,11 @@ impl<'a> ClosureWalk<'a> {
         let mut mapped = false;
         let mut matched_targets: Vec<String> = Vec::new();
         for mapping in &self.mappings {
-            let capture: Option<&str> = match mapping.pattern.find('*') {
+            let capture: Option<&str> = match mapping.pattern.split_once('*') {
                 None => (specifier == mapping.pattern).then_some(""),
-                Some(star) => {
-                    let prefix = &mapping.pattern[..star];
-                    let suffix = &mapping.pattern[star + 1..];
-                    if specifier.len() >= prefix.len() + suffix.len()
-                        && specifier.starts_with(prefix)
-                        && specifier.ends_with(suffix)
-                    {
-                        Some(&specifier[prefix.len()..specifier.len() - suffix.len()])
-                    } else {
-                        None
-                    }
-                }
+                Some((prefix, suffix)) => specifier
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_suffix(suffix)),
             };
             let Some(capture) = capture else {
                 continue;
@@ -1281,10 +1264,8 @@ where
 
     let mut seen = IndexSet::new();
     let mut inherited_configs: IndexMap<String, IndexSet<String>> = IndexMap::new();
-    let mut idx = 0usize;
-    while idx < configs.len() {
-        let config = configs[idx].clone();
-        idx += 1;
+    let mut queue: VecDeque<String> = configs.into_iter().collect();
+    while let Some(config) = queue.pop_front() {
         if seen.contains(&config) {
             continue;
         }
@@ -1319,7 +1300,7 @@ where
                     directory = posix_dirname(&directory);
                 }
                 if let Some(inh) = inherited {
-                    configs.push(inh.clone());
+                    queue.push_back(inh.clone());
                     inherited_configs
                         .entry(config.clone())
                         .or_default()
@@ -1415,6 +1396,99 @@ where
     Ok(packages)
 }
 
+async fn walk_ancestor_configurations<F, Fut>(
+    file: &str,
+    index: &RepositoryIndex,
+    walk: &mut ClosureWalk<'_>,
+    configurations: &mut IndexSet<String>,
+    jsx_sources: &mut IndexSet<String>,
+    read: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    let mut directory = posix_dirname(file);
+    loop {
+        for name in [
+            "package.json",
+            "tsconfig.json",
+            "jsconfig.json",
+            "bunfig.toml",
+        ] {
+            let configuration = if directory == "." {
+                name.to_string()
+            } else {
+                format!("{directory}/{name}")
+            };
+            let _ = walk.include(&configuration)?;
+            if name != "bunfig.toml" {
+                continue;
+            }
+            let Some(found) = index.file(&configuration)?.map(str::to_string) else {
+                continue;
+            };
+            if !configurations.insert(found.clone()) {
+                continue;
+            }
+            for text in read(found.clone()).await? {
+                if let Some(jsx_src) = bun_jsx_import_source(&text)? {
+                    jsx_sources.insert(jsx_src);
+                }
+                let Some(preloads) = bun_test_preloads(&text) else {
+                    walk.mark_unbounded(&found, "TEST_PRELOAD_UNREADABLE");
+                    continue;
+                };
+                for preload in preloads {
+                    walk.resolve(&found, &preload, read).await?;
+                }
+            }
+        }
+        if directory == "." {
+            break;
+        }
+        directory = posix_dirname(&directory);
+    }
+    Ok(())
+}
+
+async fn walk_source_file_specifiers<F, Fut>(
+    file: &str,
+    ext_lower: &str,
+    jsx_sources: &IndexSet<String>,
+    walk: &mut ClosureWalk<'_>,
+    read: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    for text in read(file.to_string()).await? {
+        let scan = scan_module_specifiers(&text, Some(file))?;
+        if scan.non_literal {
+            walk.mark_unbounded(file, "NON_LITERAL_MODULE_SPECIFIER");
+        }
+        let mut file_jsx_sources = jsx_sources.clone();
+        for directive in extract_jsx_import_source_directives(&text) {
+            file_jsx_sources.insert(directive);
+        }
+        let is_jsx = ext_lower == ".tsx" || ext_lower == ".jsx";
+        let mut combined_specifiers: IndexSet<String> = scan.specifiers.into_iter().collect();
+        if is_jsx {
+            for src in &file_jsx_sources {
+                combined_specifiers.insert(format!("{src}/jsx-dev-runtime"));
+                combined_specifiers.insert(format!("{src}/jsx-runtime"));
+            }
+        }
+        let mut sorted_specifiers: Vec<String> = combined_specifiers.into_iter().collect();
+        sorted_specifiers.sort_by(|a, b| compare_ordinal(a, b));
+        for specifier in sorted_specifiers {
+            walk.resolve(file, &specifier, read).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Async port of `computeTestClosure(input)` (`src/engine/test-closure.ts:665-755`).
 pub async fn compute_test_closure_async<F, Fut>(
     input: &TestClosureInput,
@@ -1443,54 +1517,18 @@ where
     let mut compiler_configurations = IndexSet::new();
 
     while let Some(file) = walk.queue.pop_front() {
-        if scanned.contains(&file) {
+        if !scanned.insert(file.clone()) {
             continue;
         }
-        scanned.insert(file.clone());
-
-        let mut directory = posix_dirname(&file);
-        loop {
-            for name in [
-                "package.json",
-                "tsconfig.json",
-                "jsconfig.json",
-                "bunfig.toml",
-            ] {
-                let configuration = if directory == "." {
-                    name.to_string()
-                } else {
-                    format!("{directory}/{name}")
-                };
-                let _ = walk.include(&configuration)?;
-                let found = index.file(&configuration)?.map(str::to_string);
-                if name != "bunfig.toml" {
-                    continue;
-                }
-                let Some(found) = found else {
-                    continue;
-                };
-                if configurations.contains(&found) {
-                    continue;
-                }
-                configurations.insert(found.clone());
-                for text in read(found.clone()).await? {
-                    if let Some(jsx_src) = bun_jsx_import_source(&text)? {
-                        jsx_sources.insert(jsx_src);
-                    }
-                    let Some(preloads) = bun_test_preloads(&text) else {
-                        walk.mark_unbounded(&found, "TEST_PRELOAD_UNREADABLE");
-                        continue;
-                    };
-                    for preload in preloads {
-                        walk.resolve(&found, &preload, &mut read).await?;
-                    }
-                }
-            }
-            if directory == "." {
-                break;
-            }
-            directory = posix_dirname(&directory);
-        }
+        walk_ancestor_configurations(
+            &file,
+            &index,
+            &mut walk,
+            &mut configurations,
+            &mut jsx_sources,
+            &mut read,
+        )
+        .await?;
 
         if is_project_configuration(&file) || compiler_configurations.contains(&file) {
             if unresolved_configs.contains(&file) {
@@ -1511,31 +1549,9 @@ where
         }
 
         let ext_lower = posix_extname(&file).to_lowercase();
-        if !SCANNED_EXTENSIONS.contains(&ext_lower.as_str()) {
-            continue;
-        }
-        for text in read(file.clone()).await? {
-            let scan = scan_module_specifiers(&text, Some(&file))?;
-            if scan.non_literal {
-                walk.mark_unbounded(&file, "NON_LITERAL_MODULE_SPECIFIER");
-            }
-            let mut file_jsx_sources = jsx_sources.clone();
-            for directive in extract_jsx_import_source_directives(&text) {
-                file_jsx_sources.insert(directive);
-            }
-            let is_jsx = ext_lower == ".tsx" || ext_lower == ".jsx";
-            let mut combined_specifiers: IndexSet<String> = scan.specifiers.into_iter().collect();
-            if is_jsx {
-                for src in &file_jsx_sources {
-                    combined_specifiers.insert(format!("{src}/jsx-dev-runtime"));
-                    combined_specifiers.insert(format!("{src}/jsx-runtime"));
-                }
-            }
-            let mut sorted_specifiers: Vec<String> = combined_specifiers.into_iter().collect();
-            sorted_specifiers.sort_by(|a, b| compare_ordinal(a, b));
-            for specifier in sorted_specifiers {
-                walk.resolve(&file, &specifier, &mut read).await?;
-            }
+        if SCANNED_EXTENSIONS.contains(&ext_lower.as_str()) {
+            walk_source_file_specifiers(&file, &ext_lower, &jsx_sources, &mut walk, &mut read)
+                .await?;
         }
     }
 

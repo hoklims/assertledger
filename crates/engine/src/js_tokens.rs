@@ -180,8 +180,102 @@ pub enum SyntaxKind {
 }
 
 impl SyntaxKind {
+    fn keyword_ts_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::BreakKeyword => "BreakKeyword",
+            Self::CaseKeyword => "CaseKeyword",
+            Self::CatchKeyword => "CatchKeyword",
+            Self::ClassKeyword => "ClassKeyword",
+            Self::ConstKeyword => "ConstKeyword",
+            Self::ContinueKeyword => "ContinueKeyword",
+            Self::DebuggerKeyword => "DebuggerKeyword",
+            Self::DefaultKeyword => "DefaultKeyword",
+            Self::DeleteKeyword => "DeleteKeyword",
+            Self::DoKeyword => "DoKeyword",
+            Self::ElseKeyword => "ElseKeyword",
+            Self::EnumKeyword => "EnumKeyword",
+            Self::ExportKeyword => "ExportKeyword",
+            Self::ExtendsKeyword => "ExtendsKeyword",
+            Self::FalseKeyword => "FalseKeyword",
+            Self::FinallyKeyword => "FinallyKeyword",
+            Self::ForKeyword => "ForKeyword",
+            Self::FunctionKeyword => "FunctionKeyword",
+            Self::IfKeyword => "IfKeyword",
+            Self::ImportKeyword => "ImportKeyword",
+            Self::InKeyword => "InKeyword",
+            Self::InstanceOfKeyword => "InstanceOfKeyword",
+            Self::NewKeyword => "NewKeyword",
+            Self::NullKeyword => "NullKeyword",
+            Self::ReturnKeyword => "ReturnKeyword",
+            Self::SuperKeyword => "SuperKeyword",
+            Self::SwitchKeyword => "SwitchKeyword",
+            Self::ThisKeyword => "ThisKeyword",
+            Self::ThrowKeyword => "ThrowKeyword",
+            Self::TrueKeyword => "TrueKeyword",
+            Self::TryKeyword => "TryKeyword",
+            Self::TypeOfKeyword => "TypeOfKeyword",
+            Self::VarKeyword => "VarKeyword",
+            Self::VoidKeyword => "VoidKeyword",
+            Self::WhileKeyword => "WhileKeyword",
+            Self::WithKeyword => "WithKeyword",
+            Self::ImplementsKeyword => "ImplementsKeyword",
+            Self::InterfaceKeyword => "InterfaceKeyword",
+            Self::LetKeyword => "LetKeyword",
+            Self::PackageKeyword => "PackageKeyword",
+            Self::PrivateKeyword => "PrivateKeyword",
+            Self::ProtectedKeyword => "ProtectedKeyword",
+            Self::PublicKeyword => "PublicKeyword",
+            Self::StaticKeyword => "StaticKeyword",
+            Self::YieldKeyword => "YieldKeyword",
+            Self::AbstractKeyword => "AbstractKeyword",
+            Self::AccessorKeyword => "AccessorKeyword",
+            Self::AsKeyword => "AsKeyword",
+            Self::AssertsKeyword => "AssertsKeyword",
+            Self::AssertKeyword => "AssertKeyword",
+            Self::AnyKeyword => "AnyKeyword",
+            Self::AsyncKeyword => "AsyncKeyword",
+            Self::AwaitKeyword => "AwaitKeyword",
+            Self::BooleanKeyword => "BooleanKeyword",
+            Self::ConstructorKeyword => "ConstructorKeyword",
+            Self::DeclareKeyword => "DeclareKeyword",
+            Self::GetKeyword => "GetKeyword",
+            Self::ImmediateKeyword => "ImmediateKeyword",
+            Self::InferKeyword => "InferKeyword",
+            Self::IntrinsicKeyword => "IntrinsicKeyword",
+            Self::IsKeyword => "IsKeyword",
+            Self::KeyOfKeyword => "KeyOfKeyword",
+            Self::ModuleKeyword => "ModuleKeyword",
+            Self::NamespaceKeyword => "NamespaceKeyword",
+            Self::NeverKeyword => "NeverKeyword",
+            Self::OutKeyword => "OutKeyword",
+            Self::ReadonlyKeyword => "ReadonlyKeyword",
+            Self::RequireKeyword => "RequireKeyword",
+            Self::NumberKeyword => "NumberKeyword",
+            Self::ObjectKeyword => "ObjectKeyword",
+            Self::SatisfiesKeyword => "SatisfiesKeyword",
+            Self::SetKeyword => "SetKeyword",
+            Self::StringKeyword => "StringKeyword",
+            Self::SymbolKeyword => "SymbolKeyword",
+            Self::TypeKeyword => "TypeKeyword",
+            Self::UndefinedKeyword => "UndefinedKeyword",
+            Self::UniqueKeyword => "UniqueKeyword",
+            Self::UnknownKeyword => "UnknownKeyword",
+            Self::UsingKeyword => "UsingKeyword",
+            Self::FromKeyword => "FromKeyword",
+            Self::GlobalKeyword => "GlobalKeyword",
+            Self::BigIntKeyword => "BigIntKeyword",
+            Self::OverrideKeyword => "OverrideKeyword",
+            Self::OfKeyword => "OfKeyword",
+            Self::DeferKeyword => "DeferKeyword",
+            _ => return None,
+        })
+    }
+
     /// Returns the exact TypeScript `SyntaxKind[kind]` name.
     pub fn as_ts_name(self) -> &'static str {
+        if let Some(kw) = self.keyword_ts_name() {
+            return kw;
+        }
         match self {
             Self::Unknown => "Unknown",
             Self::EndOfFile => "EndOfFile",
@@ -269,91 +363,7 @@ impl SyntaxKind {
             Self::Identifier => "Identifier",
             Self::PrivateIdentifier => "PrivateIdentifier",
             Self::JSDocCommentTextToken => "JSDocCommentTextToken",
-            Self::BreakKeyword => "BreakKeyword",
-            Self::CaseKeyword => "CaseKeyword",
-            Self::CatchKeyword => "CatchKeyword",
-            Self::ClassKeyword => "ClassKeyword",
-            Self::ConstKeyword => "ConstKeyword",
-            Self::ContinueKeyword => "ContinueKeyword",
-            Self::DebuggerKeyword => "DebuggerKeyword",
-            Self::DefaultKeyword => "DefaultKeyword",
-            Self::DeleteKeyword => "DeleteKeyword",
-            Self::DoKeyword => "DoKeyword",
-            Self::ElseKeyword => "ElseKeyword",
-            Self::EnumKeyword => "EnumKeyword",
-            Self::ExportKeyword => "ExportKeyword",
-            Self::ExtendsKeyword => "ExtendsKeyword",
-            Self::FalseKeyword => "FalseKeyword",
-            Self::FinallyKeyword => "FinallyKeyword",
-            Self::ForKeyword => "ForKeyword",
-            Self::FunctionKeyword => "FunctionKeyword",
-            Self::IfKeyword => "IfKeyword",
-            Self::ImportKeyword => "ImportKeyword",
-            Self::InKeyword => "InKeyword",
-            Self::InstanceOfKeyword => "InstanceOfKeyword",
-            Self::NewKeyword => "NewKeyword",
-            Self::NullKeyword => "NullKeyword",
-            Self::ReturnKeyword => "ReturnKeyword",
-            Self::SuperKeyword => "SuperKeyword",
-            Self::SwitchKeyword => "SwitchKeyword",
-            Self::ThisKeyword => "ThisKeyword",
-            Self::ThrowKeyword => "ThrowKeyword",
-            Self::TrueKeyword => "TrueKeyword",
-            Self::TryKeyword => "TryKeyword",
-            Self::TypeOfKeyword => "TypeOfKeyword",
-            Self::VarKeyword => "VarKeyword",
-            Self::VoidKeyword => "VoidKeyword",
-            Self::WhileKeyword => "WhileKeyword",
-            Self::WithKeyword => "WithKeyword",
-            Self::ImplementsKeyword => "ImplementsKeyword",
-            Self::InterfaceKeyword => "InterfaceKeyword",
-            Self::LetKeyword => "LetKeyword",
-            Self::PackageKeyword => "PackageKeyword",
-            Self::PrivateKeyword => "PrivateKeyword",
-            Self::ProtectedKeyword => "ProtectedKeyword",
-            Self::PublicKeyword => "PublicKeyword",
-            Self::StaticKeyword => "StaticKeyword",
-            Self::YieldKeyword => "YieldKeyword",
-            Self::AbstractKeyword => "AbstractKeyword",
-            Self::AccessorKeyword => "AccessorKeyword",
-            Self::AsKeyword => "AsKeyword",
-            Self::AssertsKeyword => "AssertsKeyword",
-            Self::AssertKeyword => "AssertKeyword",
-            Self::AnyKeyword => "AnyKeyword",
-            Self::AsyncKeyword => "AsyncKeyword",
-            Self::AwaitKeyword => "AwaitKeyword",
-            Self::BooleanKeyword => "BooleanKeyword",
-            Self::ConstructorKeyword => "ConstructorKeyword",
-            Self::DeclareKeyword => "DeclareKeyword",
-            Self::GetKeyword => "GetKeyword",
-            Self::ImmediateKeyword => "ImmediateKeyword",
-            Self::InferKeyword => "InferKeyword",
-            Self::IntrinsicKeyword => "IntrinsicKeyword",
-            Self::IsKeyword => "IsKeyword",
-            Self::KeyOfKeyword => "KeyOfKeyword",
-            Self::ModuleKeyword => "ModuleKeyword",
-            Self::NamespaceKeyword => "NamespaceKeyword",
-            Self::NeverKeyword => "NeverKeyword",
-            Self::OutKeyword => "OutKeyword",
-            Self::ReadonlyKeyword => "ReadonlyKeyword",
-            Self::RequireKeyword => "RequireKeyword",
-            Self::NumberKeyword => "NumberKeyword",
-            Self::ObjectKeyword => "ObjectKeyword",
-            Self::SatisfiesKeyword => "SatisfiesKeyword",
-            Self::SetKeyword => "SetKeyword",
-            Self::StringKeyword => "StringKeyword",
-            Self::SymbolKeyword => "SymbolKeyword",
-            Self::TypeKeyword => "TypeKeyword",
-            Self::UndefinedKeyword => "UndefinedKeyword",
-            Self::UniqueKeyword => "UniqueKeyword",
-            Self::UnknownKeyword => "UnknownKeyword",
-            Self::UsingKeyword => "UsingKeyword",
-            Self::FromKeyword => "FromKeyword",
-            Self::GlobalKeyword => "GlobalKeyword",
-            Self::BigIntKeyword => "BigIntKeyword",
-            Self::OverrideKeyword => "OverrideKeyword",
-            Self::OfKeyword => "OfKeyword",
-            Self::DeferKeyword => "DeferKeyword",
+            _ => "Unknown",
         }
     }
 }
@@ -690,7 +700,7 @@ fn parse_pseudo_bigint(string_value: &str) -> String {
             while non_zero < n_index && bytes.get(non_zero) == Some(&b'0') {
                 non_zero += 1;
             }
-            let slice = &string_value[non_zero..n_index];
+            let slice = string_value.get(non_zero..n_index).unwrap_or("");
             return if slice.is_empty() {
                 "0".to_string()
             } else {
@@ -712,7 +722,9 @@ fn parse_pseudo_bigint(string_value: &str) -> String {
     let mut bit_offset = 0usize;
     for i in (start_index..end_index).rev() {
         let segment = bit_offset >> 4;
-        let digit_char = bytes[i];
+        let Some(&digit_char) = bytes.get(i) else {
+            continue;
+        };
         let digit: u32 = if digit_char <= b'9' {
             u32::from(digit_char - b'0')
         } else if digit_char <= b'F' {
@@ -739,13 +751,15 @@ fn parse_pseudo_bigint(string_value: &str) -> String {
         let mut mod10: u32 = 0;
         segments_remaining = false;
         for seg_idx in (0..=first_nonzero).rev() {
-            let new_seg = (mod10 << 16) | u32::from(segments[seg_idx]);
-            let seg_val = new_seg / 10;
-            segments[seg_idx] = seg_val as u16;
-            mod10 = new_seg - seg_val * 10;
-            if seg_val != 0 && !segments_remaining {
-                first_nonzero = seg_idx;
-                segments_remaining = true;
+            if let Some(slot) = segments.get_mut(seg_idx) {
+                let new_seg = (mod10 << 16) | u32::from(*slot);
+                let seg_val = new_seg / 10;
+                *slot = seg_val as u16;
+                mod10 = new_seg - seg_val * 10;
+                if seg_val != 0 && !segments_remaining {
+                    first_nonzero = seg_idx;
+                    segments_remaining = true;
+                }
             }
         }
         digits_rev.push((b'0' + (mod10 as u8)) as char);
@@ -783,6 +797,10 @@ impl<'a> Scanner<'a> {
         self.token = SyntaxKind::Unknown;
         self.token_value.clear();
         self.token_flags = TF_NONE;
+    }
+
+    fn slice(&self, start: usize, end: usize) -> &'a [u16] {
+        self.units.get(start..end).unwrap_or(&[])
     }
 
     fn char_code_unchecked(&self, pos: usize) -> i32 {
@@ -881,7 +899,7 @@ impl<'a> Scanner<'a> {
                 self.token_flags |= TF_CONTAINS_SEPARATOR;
                 if allow_separator {
                     allow_separator = false;
-                    result.push_str(&ascii_from_utf16(&self.units[start..self.pos]));
+                    result.push_str(&ascii_from_utf16(self.slice(start, self.pos)));
                 } else {
                     self.token_flags |= TF_CONTAINS_INVALID_SEPARATOR;
                 }
@@ -899,7 +917,7 @@ impl<'a> Scanner<'a> {
         if self.pos > 0 && self.char_code_unchecked(self.pos - 1) == 0x5F {
             self.token_flags |= TF_CONTAINS_INVALID_SEPARATOR;
         }
-        result.push_str(&ascii_from_utf16(&self.units[start..self.pos]));
+        result.push_str(&ascii_from_utf16(self.slice(start, self.pos)));
         result
     }
 
@@ -912,7 +930,7 @@ impl<'a> Scanner<'a> {
             }
             self.pos += 1;
         }
-        let digits = ascii_from_utf16(&self.units[start..self.pos]);
+        let digits = ascii_from_utf16(self.slice(start, self.pos));
         self.token_value.clear();
         push_ascii_utf16(&mut self.token_value, &digits);
         (is_octal, digits)
@@ -975,7 +993,7 @@ impl<'a> Scanner<'a> {
             let pre_numeric_part = self.pos;
             let final_fragment = self.scan_number_fragment();
             if !final_fragment.is_empty() {
-                let mut sci = ascii_from_utf16(&self.units[num_end..pre_numeric_part]);
+                let mut sci = ascii_from_utf16(self.slice(num_end, pre_numeric_part));
                 sci.push_str(&final_fragment);
                 scientific_fragment = Some(sci);
                 num_end = self.pos;
@@ -995,7 +1013,7 @@ impl<'a> Scanner<'a> {
             }
             r
         } else {
-            ascii_from_utf16(&self.units[start..num_end])
+            ascii_from_utf16(self.slice(start, num_end))
         };
 
         if (self.token_flags & TF_CONTAINS_LEADING_ZERO) != 0 {
@@ -1145,7 +1163,7 @@ impl<'a> Scanner<'a> {
         }
         if is_invalid {
             self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
-            return self.units[start..self.pos].to_vec();
+            return self.slice(start, self.pos).to_vec();
         }
         self.token_flags |= TF_EXTENDED_UNICODE_ESCAPE;
         let mut out = Vec::with_capacity(2);
@@ -1189,6 +1207,45 @@ impl<'a> Scanner<'a> {
         -1
     }
 
+    fn scan_legacy_octal_escape(
+        &mut self,
+        start: usize,
+        max_extra_digits: usize,
+        flags: u32,
+    ) -> Vec<u16> {
+        for _ in 0..max_extra_digits {
+            if self.pos < self.end && is_octal_digit(self.char_code_unchecked(self.pos)) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
+        if (flags & ESF_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
+            let oct = ascii_from_utf16(self.slice(start + 1, self.pos));
+            let code = u16::from_str_radix(&oct, 8).unwrap_or(0);
+            return vec![code];
+        }
+        self.slice(start, self.pos).to_vec()
+    }
+
+    fn scan_fixed_hex_escape(&mut self, start: usize, end_pos: usize, valid_flag: u32) -> Vec<u16> {
+        let mut val: u16 = 0;
+        while self.pos < end_pos {
+            if self.pos < self.end && is_hex_digit(self.char_code_unchecked(self.pos)) {
+                if let Some(d) = self.units.get(self.pos).copied().and_then(hex_value) {
+                    val = (val << 4) | (d as u16);
+                }
+                self.pos += 1;
+            } else {
+                self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
+                return self.slice(start, self.pos).to_vec();
+            }
+        }
+        self.token_flags |= valid_flag;
+        vec![val]
+    }
+
     fn scan_escape_sequence(&mut self, flags: u32) -> Vec<u16> {
         let start = self.pos;
         self.pos += 1;
@@ -1202,62 +1259,25 @@ impl<'a> Scanner<'a> {
                 if self.pos >= self.end || !is_digit(self.char_code_unchecked(self.pos)) {
                     return vec![0];
                 }
-                if self.pos < self.end && is_octal_digit(self.char_code_unchecked(self.pos)) {
-                    self.pos += 1;
-                }
-                if self.pos < self.end && is_octal_digit(self.char_code_unchecked(self.pos)) {
-                    self.pos += 1;
-                }
-                self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
-                if (flags & ESF_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
-                    let oct = ascii_from_utf16(&self.units[start + 1..self.pos]);
-                    let code = u16::from_str_radix(&oct, 8).unwrap_or(0);
-                    return vec![code];
-                }
-                self.units[start..self.pos].to_vec()
+                self.scan_legacy_octal_escape(start, 2, flags)
             }
-            0x31..=0x33 => {
-                if self.pos < self.end && is_octal_digit(self.char_code_unchecked(self.pos)) {
-                    self.pos += 1;
-                }
-                if self.pos < self.end && is_octal_digit(self.char_code_unchecked(self.pos)) {
-                    self.pos += 1;
-                }
-                self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
-                if (flags & ESF_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
-                    let oct = ascii_from_utf16(&self.units[start + 1..self.pos]);
-                    let code = u16::from_str_radix(&oct, 8).unwrap_or(0);
-                    return vec![code];
-                }
-                self.units[start..self.pos].to_vec()
-            }
-            0x34..=0x37 => {
-                if self.pos < self.end && is_octal_digit(self.char_code_unchecked(self.pos)) {
-                    self.pos += 1;
-                }
-                self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
-                if (flags & ESF_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
-                    let oct = ascii_from_utf16(&self.units[start + 1..self.pos]);
-                    let code = u16::from_str_radix(&oct, 8).unwrap_or(0);
-                    return vec![code];
-                }
-                self.units[start..self.pos].to_vec()
-            }
+            0x31..=0x33 => self.scan_legacy_octal_escape(start, 2, flags),
+            0x34..=0x37 => self.scan_legacy_octal_escape(start, 1, flags),
             0x38 | 0x39 => {
                 self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
                 if (flags & ESF_REPORT_INVALID_ESCAPE_ERRORS) != 0 {
                     return vec![ch as u16];
                 }
-                self.units[start..self.pos].to_vec()
+                self.slice(start, self.pos).to_vec()
             }
-            0x62 => vec![0x0008], // \b
-            0x74 => vec![0x0009], // \t
-            0x6E => vec![0x000A], // \n
-            0x76 => vec![0x000B], // \v
-            0x66 => vec![0x000C], // \f
-            0x72 => vec![0x000D], // \r
-            0x27 => vec![0x0027], // \'
-            0x22 => vec![0x0022], // \"
+            0x62 => vec![0x0008],
+            0x74 => vec![0x0009],
+            0x6E => vec![0x000A],
+            0x76 => vec![0x000B],
+            0x66 => vec![0x000C],
+            0x72 => vec![0x000D],
+            0x27 => vec![0x0027],
+            0x22 => vec![0x0022],
             0x75 => {
                 if self.pos < self.end && self.char_code_unchecked(self.pos) == 0x7B {
                     self.pos -= 2;
@@ -1267,37 +1287,9 @@ impl<'a> Scanner<'a> {
                     }
                     return result;
                 }
-                let mut val: u16 = 0;
-                while self.pos < start + 6 {
-                    if self.pos < self.end && is_hex_digit(self.char_code_unchecked(self.pos)) {
-                        if let Some(d) = hex_value(self.units[self.pos]) {
-                            val = (val << 4) | (d as u16);
-                        }
-                        self.pos += 1;
-                    } else {
-                        self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
-                        return self.units[start..self.pos].to_vec();
-                    }
-                }
-                self.token_flags |= TF_UNICODE_ESCAPE;
-                vec![val]
+                self.scan_fixed_hex_escape(start, start + 6, TF_UNICODE_ESCAPE)
             }
-            0x78 => {
-                let mut val: u16 = 0;
-                while self.pos < start + 4 {
-                    if self.pos < self.end && is_hex_digit(self.char_code_unchecked(self.pos)) {
-                        if let Some(d) = hex_value(self.units[self.pos]) {
-                            val = (val << 4) | (d as u16);
-                        }
-                        self.pos += 1;
-                    } else {
-                        self.token_flags |= TF_CONTAINS_INVALID_ESCAPE;
-                        return self.units[start..self.pos].to_vec();
-                    }
-                }
-                self.token_flags |= TF_HEX_ESCAPE;
-                vec![val]
-            }
+            0x78 => self.scan_fixed_hex_escape(start, start + 4, TF_HEX_ESCAPE),
             0x000D => {
                 if self.pos < self.end && self.char_code_unchecked(self.pos) == 0x000A {
                     self.pos += 1;
@@ -1316,25 +1308,25 @@ impl<'a> Scanner<'a> {
         let mut start = self.pos;
         loop {
             if self.pos >= self.end {
-                result.extend_from_slice(&self.units[start..self.pos]);
+                result.extend_from_slice(self.slice(start, self.pos));
                 self.token_flags |= TF_UNTERMINATED;
                 break;
             }
             let ch = self.char_code_unchecked(self.pos);
             if ch == quote {
-                result.extend_from_slice(&self.units[start..self.pos]);
+                result.extend_from_slice(self.slice(start, self.pos));
                 self.pos += 1;
                 break;
             }
             if ch == 0x5C {
-                result.extend_from_slice(&self.units[start..self.pos]);
+                result.extend_from_slice(self.slice(start, self.pos));
                 let esc = self.scan_escape_sequence(ESF_STRING | ESF_REPORT_ERRORS);
                 result.extend_from_slice(&esc);
                 start = self.pos;
                 continue;
             }
             if ch == 0x000A || ch == 0x000D {
-                result.extend_from_slice(&self.units[start..self.pos]);
+                result.extend_from_slice(self.slice(start, self.pos));
                 self.token_flags |= TF_UNTERMINATED;
                 break;
             }
@@ -1354,7 +1346,7 @@ impl<'a> Scanner<'a> {
         let resulting_token;
         loop {
             if self.pos >= self.end {
-                contents.extend_from_slice(&self.units[start..self.pos]);
+                contents.extend_from_slice(self.slice(start, self.pos));
                 self.token_flags |= TF_UNTERMINATED;
                 resulting_token = if started_with_backtick {
                     SyntaxKind::NoSubstitutionTemplateLiteral
@@ -1365,7 +1357,7 @@ impl<'a> Scanner<'a> {
             }
             let curr = self.char_code_unchecked(self.pos);
             if curr == 0x60 {
-                contents.extend_from_slice(&self.units[start..self.pos]);
+                contents.extend_from_slice(self.slice(start, self.pos));
                 self.pos += 1;
                 resulting_token = if started_with_backtick {
                     SyntaxKind::NoSubstitutionTemplateLiteral
@@ -1378,7 +1370,7 @@ impl<'a> Scanner<'a> {
                 && self.pos + 1 < self.end
                 && self.char_code_unchecked(self.pos + 1) == 0x7B
             {
-                contents.extend_from_slice(&self.units[start..self.pos]);
+                contents.extend_from_slice(self.slice(start, self.pos));
                 self.pos += 2;
                 resulting_token = if started_with_backtick {
                     SyntaxKind::TemplateHead
@@ -1388,7 +1380,7 @@ impl<'a> Scanner<'a> {
                 break;
             }
             if curr == 0x5C {
-                contents.extend_from_slice(&self.units[start..self.pos]);
+                contents.extend_from_slice(self.slice(start, self.pos));
                 let flags = ESF_STRING
                     | if should_emit_invalid_escape_error {
                         ESF_REPORT_ERRORS
@@ -1401,7 +1393,7 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             if curr == 0x000D {
-                contents.extend_from_slice(&self.units[start..self.pos]);
+                contents.extend_from_slice(self.slice(start, self.pos));
                 self.pos += 1;
                 if self.pos < self.end && self.char_code_unchecked(self.pos) == 0x000A {
                     self.pos += 1;
@@ -1432,7 +1424,7 @@ impl<'a> Scanner<'a> {
             } else if ch == 0x5C {
                 ch = self.peek_extended_unicode_escape();
                 if ch >= 0 && is_identifier_part(ch) {
-                    result.extend_from_slice(&self.units[start..self.pos]);
+                    result.extend_from_slice(self.slice(start, self.pos));
                     let esc = self.scan_extended_unicode_escape();
                     result.extend_from_slice(&esc);
                     start = self.pos;
@@ -1443,7 +1435,7 @@ impl<'a> Scanner<'a> {
                     break;
                 }
                 self.token_flags |= TF_UNICODE_ESCAPE;
-                result.extend_from_slice(&self.units[start..self.pos]);
+                result.extend_from_slice(self.slice(start, self.pos));
                 push_code_point_utf16(&mut result, ch as u32);
                 self.pos += 6;
                 start = self.pos;
@@ -1451,22 +1443,21 @@ impl<'a> Scanner<'a> {
                 break;
             }
         }
-        result.extend_from_slice(&self.units[start..self.pos]);
+        result.extend_from_slice(self.slice(start, self.pos));
         result
     }
 
     fn get_identifier_token(&mut self) -> SyntaxKind {
         let len = self.token_value.len();
-        if (2..=12).contains(&len) {
-            let first = self.token_value[0];
-            if (0x61..=0x7A).contains(&first)
-                && self.token_value.iter().all(|&u| (0x61..=0x7A).contains(&u))
-            {
-                let ascii = ascii_from_utf16(&self.token_value);
-                if let Some(kw) = lookup_keyword(&ascii) {
-                    self.token = kw;
-                    return kw;
-                }
+        if (2..=12).contains(&len)
+            && let Some(&first) = self.token_value.first()
+            && (0x61..=0x7A).contains(&first)
+            && self.token_value.iter().all(|&u| (0x61..=0x7A).contains(&u))
+        {
+            let ascii = ascii_from_utf16(&self.token_value);
+            if let Some(kw) = lookup_keyword(&ascii) {
+                self.token = kw;
+                return kw;
             }
         }
         self.token = SyntaxKind::Identifier;
@@ -1485,7 +1476,7 @@ impl<'a> Scanner<'a> {
                     break;
                 }
             }
-            self.token_value = self.units[self.token_start..self.pos].to_vec();
+            self.token_value = self.slice(self.token_start, self.pos).to_vec();
             if self.pos < self.end && ch == 0x5C {
                 let parts = self.scan_identifier_parts();
                 self.token_value.extend_from_slice(&parts);
@@ -1493,6 +1484,219 @@ impl<'a> Scanner<'a> {
             return Some(self.get_identifier_token());
         }
         None
+    }
+
+    fn scan_slash_or_comment(&mut self) -> Option<SyntaxKind> {
+        if self.char_code_unchecked(self.pos + 1) == 0x2F {
+            self.pos += 2;
+            while self.pos < self.end {
+                if is_line_break(self.char_code_unchecked(self.pos)) {
+                    break;
+                }
+                self.pos += 1;
+            }
+            return None;
+        }
+        if self.char_code_unchecked(self.pos + 1) == 0x2A {
+            self.pos += 2;
+            while self.pos < self.end {
+                let cur = self.char_code_unchecked(self.pos);
+                if cur == 0x2A && self.char_code_unchecked(self.pos + 1) == 0x2F {
+                    self.pos += 2;
+                    break;
+                }
+                self.pos += 1;
+                if is_line_break(cur) {
+                    self.token_flags |= TF_PRECEDING_LINE_BREAK;
+                }
+            }
+            return None;
+        }
+        if self.char_code_unchecked(self.pos + 1) == 0x3D {
+            self.pos += 2;
+            Some(SyntaxKind::SlashEqualsToken)
+        } else {
+            self.pos += 1;
+            Some(SyntaxKind::SlashToken)
+        }
+    }
+
+    fn scan_zero_prefixed_number(&mut self) -> SyntaxKind {
+        let next = self.char_code_unchecked(self.pos + 1);
+        if self.pos + 2 < self.end && (next == 0x58 || next == 0x78) {
+            self.pos += 2;
+            let mut hex = self.scan_hex_digits(1, true, true);
+            if hex.is_empty() {
+                hex.push('0');
+            }
+            let full = format!("0x{hex}");
+            self.token_value.clear();
+            push_ascii_utf16(&mut self.token_value, &full);
+            self.token_flags |= TF_HEX_SPECIFIER;
+            return self.check_bigint_suffix();
+        }
+        if self.pos + 2 < self.end && (next == 0x42 || next == 0x62) {
+            self.pos += 2;
+            let mut bin = self.scan_binary_or_octal_digits(2);
+            if bin.is_empty() {
+                bin.push('0');
+            }
+            let full = format!("0b{bin}");
+            self.token_value.clear();
+            push_ascii_utf16(&mut self.token_value, &full);
+            self.token_flags |= TF_BINARY_SPECIFIER;
+            return self.check_bigint_suffix();
+        }
+        if self.pos + 2 < self.end && (next == 0x4F || next == 0x6F) {
+            self.pos += 2;
+            let mut oct = self.scan_binary_or_octal_digits(8);
+            if oct.is_empty() {
+                oct.push('0');
+            }
+            let full = format!("0o{oct}");
+            self.token_value.clear();
+            push_ascii_utf16(&mut self.token_value, &full);
+            self.token_flags |= TF_OCTAL_SPECIFIER;
+            return self.check_bigint_suffix();
+        }
+        self.scan_number()
+    }
+
+    fn scan_backslash_token(&mut self) -> SyntaxKind {
+        let extended = self.peek_extended_unicode_escape();
+        if extended >= 0 && is_identifier_start(extended) {
+            let mut val = self.scan_extended_unicode_escape();
+            val.extend_from_slice(&self.scan_identifier_parts());
+            self.token_value = val;
+            return self.get_identifier_token();
+        }
+        let cooked = self.peek_unicode_escape();
+        if cooked >= 0 && is_identifier_start(cooked) {
+            self.pos += 6;
+            self.token_flags |= TF_UNICODE_ESCAPE;
+            let mut val = vec![cooked as u16];
+            val.extend_from_slice(&self.scan_identifier_parts());
+            self.token_value = val;
+            return self.get_identifier_token();
+        }
+        self.pos += 1;
+        SyntaxKind::Unknown
+    }
+
+    fn scan_hash_token(&mut self) -> SyntaxKind {
+        if self.pos != 0 && self.char_code_unchecked(self.pos + 1) == 0x21 {
+            self.pos += 1;
+            return SyntaxKind::Unknown;
+        }
+        let char_after_hash = self.code_point_unchecked(self.pos + 1);
+        if char_after_hash == 0x5C {
+            self.pos += 1;
+            let extended = self.peek_extended_unicode_escape();
+            if extended >= 0 && is_identifier_start(extended) {
+                let mut val = vec![0x23];
+                val.extend_from_slice(&self.scan_extended_unicode_escape());
+                val.extend_from_slice(&self.scan_identifier_parts());
+                self.token_value = val;
+                return SyntaxKind::PrivateIdentifier;
+            }
+            let cooked = self.peek_unicode_escape();
+            if cooked >= 0 && is_identifier_start(cooked) {
+                self.pos += 6;
+                self.token_flags |= TF_UNICODE_ESCAPE;
+                let mut val = vec![0x23, cooked as u16];
+                val.extend_from_slice(&self.scan_identifier_parts());
+                self.token_value = val;
+                return SyntaxKind::PrivateIdentifier;
+            }
+            self.pos -= 1;
+        }
+        if is_identifier_start(char_after_hash) {
+            self.pos += 1;
+            let _ = self.scan_identifier(char_after_hash);
+        } else {
+            self.token_value = vec![0x23];
+        }
+        SyntaxKind::PrivateIdentifier
+    }
+
+    fn scan_compound_operator(&mut self, ch: i32) -> Option<SyntaxKind> {
+        let next = self.char_code_unchecked(self.pos + 1);
+        let next2 = self.char_code_unchecked(self.pos + 2);
+        let (advance, kind) = match (ch, next, next2) {
+            (0x21, 0x3D, 0x3D) => (3, SyntaxKind::ExclamationEqualsEqualsToken),
+            (0x21, 0x3D, _) => (2, SyntaxKind::ExclamationEqualsToken),
+            (0x21, _, _) => (1, SyntaxKind::ExclamationToken),
+            (0x25, 0x3D, _) => (2, SyntaxKind::PercentEqualsToken),
+            (0x25, _, _) => (1, SyntaxKind::PercentToken),
+            (0x26, 0x26, 0x3D) => (3, SyntaxKind::AmpersandAmpersandEqualsToken),
+            (0x26, 0x26, _) => (2, SyntaxKind::AmpersandAmpersandToken),
+            (0x26, 0x3D, _) => (2, SyntaxKind::AmpersandEqualsToken),
+            (0x26, _, _) => (1, SyntaxKind::AmpersandToken),
+            (0x2A, 0x3D, _) => (2, SyntaxKind::AsteriskEqualsToken),
+            (0x2A, 0x2A, 0x3D) => (3, SyntaxKind::AsteriskAsteriskEqualsToken),
+            (0x2A, 0x2A, _) => (2, SyntaxKind::AsteriskAsteriskToken),
+            (0x2A, _, _) => (1, SyntaxKind::AsteriskToken),
+            (0x2B, 0x2B, _) => (2, SyntaxKind::PlusPlusToken),
+            (0x2B, 0x3D, _) => (2, SyntaxKind::PlusEqualsToken),
+            (0x2B, _, _) => (1, SyntaxKind::PlusToken),
+            (0x2D, 0x2D, _) => (2, SyntaxKind::MinusMinusToken),
+            (0x2D, 0x3D, _) => (2, SyntaxKind::MinusEqualsToken),
+            (0x2D, _, _) => (1, SyntaxKind::MinusToken),
+            (0x3C, 0x3C, 0x3D) => (3, SyntaxKind::LessThanLessThanEqualsToken),
+            (0x3C, 0x3C, _) => (2, SyntaxKind::LessThanLessThanToken),
+            (0x3C, 0x3D, _) => (2, SyntaxKind::LessThanEqualsToken),
+            (0x3C, _, _) => (1, SyntaxKind::LessThanToken),
+            (0x3D, 0x3D, 0x3D) => (3, SyntaxKind::EqualsEqualsEqualsToken),
+            (0x3D, 0x3D, _) => (2, SyntaxKind::EqualsEqualsToken),
+            (0x3D, 0x3E, _) => (2, SyntaxKind::EqualsGreaterThanToken),
+            (0x3D, _, _) => (1, SyntaxKind::EqualsToken),
+            (0x3F, 0x2E, n2) if !is_digit(n2) => (2, SyntaxKind::QuestionDotToken),
+            (0x3F, 0x3F, 0x3D) => (3, SyntaxKind::QuestionQuestionEqualsToken),
+            (0x3F, 0x3F, _) => (2, SyntaxKind::QuestionQuestionToken),
+            (0x3F, _, _) => (1, SyntaxKind::QuestionToken),
+            (0x5E, 0x3D, _) => (2, SyntaxKind::CaretEqualsToken),
+            (0x5E, _, _) => (1, SyntaxKind::CaretToken),
+            (0x7C, 0x7C, 0x3D) => (3, SyntaxKind::BarBarEqualsToken),
+            (0x7C, 0x7C, _) => (2, SyntaxKind::BarBarToken),
+            (0x7C, 0x3D, _) => (2, SyntaxKind::BarEqualsToken),
+            (0x7C, _, _) => (1, SyntaxKind::BarToken),
+            _ => return None,
+        };
+        self.pos += advance;
+        Some(kind)
+    }
+
+    fn single_char_punctuator(ch: i32) -> Option<SyntaxKind> {
+        Some(match ch {
+            0x28 => SyntaxKind::OpenParenToken,
+            0x29 => SyntaxKind::CloseParenToken,
+            0x2C => SyntaxKind::CommaToken,
+            0x3A => SyntaxKind::ColonToken,
+            0x3B => SyntaxKind::SemicolonToken,
+            0x3E => SyntaxKind::GreaterThanToken,
+            0x40 => SyntaxKind::AtToken,
+            0x5B => SyntaxKind::OpenBracketToken,
+            0x5D => SyntaxKind::CloseBracketToken,
+            0x7B => SyntaxKind::OpenBraceToken,
+            0x7D => SyntaxKind::CloseBraceToken,
+            0x7E => SyntaxKind::TildeToken,
+            _ => return None,
+        })
+    }
+
+    fn scan_dot_token(&mut self) -> SyntaxKind {
+        if is_digit(self.char_code_unchecked(self.pos + 1)) {
+            self.scan_number();
+            SyntaxKind::NumericLiteral
+        } else if self.char_code_unchecked(self.pos + 1) == 0x2E
+            && self.char_code_unchecked(self.pos + 2) == 0x2E
+        {
+            self.pos += 3;
+            SyntaxKind::DotDotDotToken
+        } else {
+            self.pos += 1;
+            SyntaxKind::DotToken
+        }
     }
 
     fn scan(&mut self) -> SyntaxKind {
@@ -1529,21 +1733,6 @@ impl<'a> Scanner<'a> {
                     self.pos += 1;
                     continue;
                 }
-                0x21 => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::ExclamationEqualsEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::ExclamationEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::ExclamationToken;
-                    return self.token;
-                }
                 0x22 | 0x27 => {
                     self.token_value = self.scan_string();
                     self.token = SyntaxKind::StringLiteral;
@@ -1553,412 +1742,35 @@ impl<'a> Scanner<'a> {
                     self.token = self.scan_template_and_set_token_value(false);
                     return self.token;
                 }
-                0x25 => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::PercentEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::PercentToken;
-                    return self.token;
-                }
-                0x26 => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x26 {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::AmpersandAmpersandEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::AmpersandAmpersandToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::AmpersandEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::AmpersandToken;
-                    return self.token;
-                }
-                0x28 => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::OpenParenToken;
-                    return self.token;
-                }
-                0x29 => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::CloseParenToken;
-                    return self.token;
-                }
-                0x2A => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::AsteriskEqualsToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x2A {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::AsteriskAsteriskEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::AsteriskAsteriskToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::AsteriskToken;
-                    return self.token;
-                }
-                0x2B => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x2B {
-                        self.pos += 2;
-                        self.token = SyntaxKind::PlusPlusToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::PlusEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::PlusToken;
-                    return self.token;
-                }
-                0x2C => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::CommaToken;
-                    return self.token;
-                }
-                0x2D => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x2D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::MinusMinusToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::MinusEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::MinusToken;
-                    return self.token;
-                }
                 0x2E => {
-                    if is_digit(self.char_code_unchecked(self.pos + 1)) {
-                        self.scan_number();
-                        self.token = SyntaxKind::NumericLiteral;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x2E
-                        && self.char_code_unchecked(self.pos + 2) == 0x2E
-                    {
-                        self.pos += 3;
-                        self.token = SyntaxKind::DotDotDotToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::DotToken;
+                    self.token = self.scan_dot_token();
                     return self.token;
                 }
                 0x2F => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x2F {
-                        self.pos += 2;
-                        while self.pos < self.end {
-                            if is_line_break(self.char_code_unchecked(self.pos)) {
-                                break;
-                            }
-                            self.pos += 1;
-                        }
-                        continue;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x2A {
-                        self.pos += 2;
-                        while self.pos < self.end {
-                            let cur = self.char_code_unchecked(self.pos);
-                            if cur == 0x2A && self.char_code_unchecked(self.pos + 1) == 0x2F {
-                                self.pos += 2;
-                                break;
-                            }
-                            self.pos += 1;
-                            if is_line_break(cur) {
-                                self.token_flags |= TF_PRECEDING_LINE_BREAK;
-                            }
-                        }
-                        continue;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::SlashEqualsToken;
+                    if let Some(kind) = self.scan_slash_or_comment() {
+                        self.token = kind;
                         return self.token;
                     }
-                    self.pos += 1;
-                    self.token = SyntaxKind::SlashToken;
-                    return self.token;
+                    continue;
                 }
                 0x30 => {
-                    let next = self.char_code_unchecked(self.pos + 1);
-                    if self.pos + 2 < self.end && (next == 0x58 || next == 0x78) {
-                        self.pos += 2;
-                        let mut hex = self.scan_hex_digits(1, true, true);
-                        if hex.is_empty() {
-                            hex.push('0');
-                        }
-                        let full = format!("0x{hex}");
-                        self.token_value.clear();
-                        push_ascii_utf16(&mut self.token_value, &full);
-                        self.token_flags |= TF_HEX_SPECIFIER;
-                        self.token = self.check_bigint_suffix();
-                        return self.token;
-                    }
-                    if self.pos + 2 < self.end && (next == 0x42 || next == 0x62) {
-                        self.pos += 2;
-                        let mut bin = self.scan_binary_or_octal_digits(2);
-                        if bin.is_empty() {
-                            bin.push('0');
-                        }
-                        let full = format!("0b{bin}");
-                        self.token_value.clear();
-                        push_ascii_utf16(&mut self.token_value, &full);
-                        self.token_flags |= TF_BINARY_SPECIFIER;
-                        self.token = self.check_bigint_suffix();
-                        return self.token;
-                    }
-                    if self.pos + 2 < self.end && (next == 0x4F || next == 0x6F) {
-                        self.pos += 2;
-                        let mut oct = self.scan_binary_or_octal_digits(8);
-                        if oct.is_empty() {
-                            oct.push('0');
-                        }
-                        let full = format!("0o{oct}");
-                        self.token_value.clear();
-                        push_ascii_utf16(&mut self.token_value, &full);
-                        self.token_flags |= TF_OCTAL_SPECIFIER;
-                        self.token = self.check_bigint_suffix();
-                        return self.token;
-                    }
-                    self.token = self.scan_number();
+                    self.token = self.scan_zero_prefixed_number();
                     return self.token;
                 }
                 0x31..=0x39 => {
                     self.token = self.scan_number();
                     return self.token;
                 }
-                0x3A => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::ColonToken;
-                    return self.token;
-                }
-                0x3B => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::SemicolonToken;
-                    return self.token;
-                }
-                0x3C => {
-                    if self.is_conflict_marker_trivia(self.pos) {
-                        self.pos = self.scan_conflict_marker_trivia(self.pos);
-                        continue;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3C {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::LessThanLessThanEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::LessThanLessThanToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::LessThanEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::LessThanToken;
-                    return self.token;
-                }
-                0x3D => {
-                    if self.is_conflict_marker_trivia(self.pos) {
-                        self.pos = self.scan_conflict_marker_trivia(self.pos);
-                        continue;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::EqualsEqualsEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::EqualsEqualsToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3E {
-                        self.pos += 2;
-                        self.token = SyntaxKind::EqualsGreaterThanToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::EqualsToken;
-                    return self.token;
-                }
-                0x3E => {
-                    if self.is_conflict_marker_trivia(self.pos) {
-                        self.pos = self.scan_conflict_marker_trivia(self.pos);
-                        continue;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::GreaterThanToken;
-                    return self.token;
-                }
-                0x3F => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x2E
-                        && !is_digit(self.char_code_unchecked(self.pos + 2))
-                    {
-                        self.pos += 2;
-                        self.token = SyntaxKind::QuestionDotToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3F {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::QuestionQuestionEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::QuestionQuestionToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::QuestionToken;
-                    return self.token;
-                }
-                0x5B => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::OpenBracketToken;
-                    return self.token;
-                }
-                0x5D => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::CloseBracketToken;
-                    return self.token;
-                }
-                0x5E => {
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::CaretEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::CaretToken;
-                    return self.token;
-                }
-                0x7B => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::OpenBraceToken;
-                    return self.token;
-                }
-                0x7C => {
-                    if self.is_conflict_marker_trivia(self.pos) {
-                        self.pos = self.scan_conflict_marker_trivia(self.pos);
-                        continue;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x7C {
-                        if self.char_code_unchecked(self.pos + 2) == 0x3D {
-                            self.pos += 3;
-                            self.token = SyntaxKind::BarBarEqualsToken;
-                            return self.token;
-                        }
-                        self.pos += 2;
-                        self.token = SyntaxKind::BarBarToken;
-                        return self.token;
-                    }
-                    if self.char_code_unchecked(self.pos + 1) == 0x3D {
-                        self.pos += 2;
-                        self.token = SyntaxKind::BarEqualsToken;
-                        return self.token;
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::BarToken;
-                    return self.token;
-                }
-                0x7D => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::CloseBraceToken;
-                    return self.token;
-                }
-                0x7E => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::TildeToken;
-                    return self.token;
-                }
-                0x40 => {
-                    self.pos += 1;
-                    self.token = SyntaxKind::AtToken;
-                    return self.token;
+                0x3C | 0x3D | 0x3E | 0x7C if self.is_conflict_marker_trivia(self.pos) => {
+                    self.pos = self.scan_conflict_marker_trivia(self.pos);
+                    continue;
                 }
                 0x5C => {
-                    let extended = self.peek_extended_unicode_escape();
-                    if extended >= 0 && is_identifier_start(extended) {
-                        let mut val = self.scan_extended_unicode_escape();
-                        val.extend_from_slice(&self.scan_identifier_parts());
-                        self.token_value = val;
-                        return self.get_identifier_token();
-                    }
-                    let cooked = self.peek_unicode_escape();
-                    if cooked >= 0 && is_identifier_start(cooked) {
-                        self.pos += 6;
-                        self.token_flags |= TF_UNICODE_ESCAPE;
-                        let mut val = vec![cooked as u16];
-                        val.extend_from_slice(&self.scan_identifier_parts());
-                        self.token_value = val;
-                        return self.get_identifier_token();
-                    }
-                    self.pos += 1;
-                    self.token = SyntaxKind::Unknown;
+                    self.token = self.scan_backslash_token();
                     return self.token;
                 }
                 0x23 => {
-                    if self.pos != 0 && self.char_code_unchecked(self.pos + 1) == 0x21 {
-                        self.pos += 1;
-                        self.token = SyntaxKind::Unknown;
-                        return self.token;
-                    }
-                    let char_after_hash = self.code_point_unchecked(self.pos + 1);
-                    if char_after_hash == 0x5C {
-                        self.pos += 1;
-                        let extended = self.peek_extended_unicode_escape();
-                        if extended >= 0 && is_identifier_start(extended) {
-                            let mut val = vec![0x23];
-                            val.extend_from_slice(&self.scan_extended_unicode_escape());
-                            val.extend_from_slice(&self.scan_identifier_parts());
-                            self.token_value = val;
-                            self.token = SyntaxKind::PrivateIdentifier;
-                            return self.token;
-                        }
-                        let cooked = self.peek_unicode_escape();
-                        if cooked >= 0 && is_identifier_start(cooked) {
-                            self.pos += 6;
-                            self.token_flags |= TF_UNICODE_ESCAPE;
-                            let mut val = vec![0x23, cooked as u16];
-                            val.extend_from_slice(&self.scan_identifier_parts());
-                            self.token_value = val;
-                            self.token = SyntaxKind::PrivateIdentifier;
-                            return self.token;
-                        }
-                        self.pos -= 1;
-                    }
-                    if is_identifier_start(char_after_hash) {
-                        self.pos += 1;
-                        let _ = self.scan_identifier(char_after_hash);
-                    } else {
-                        self.token_value = vec![0x23];
-                    }
-                    self.token = SyntaxKind::PrivateIdentifier;
+                    self.token = self.scan_hash_token();
                     return self.token;
                 }
                 0xFFFD => {
@@ -1967,6 +1779,15 @@ impl<'a> Scanner<'a> {
                     return self.token;
                 }
                 _ => {
+                    if let Some(kind) = Self::single_char_punctuator(ch) {
+                        self.pos += 1;
+                        self.token = kind;
+                        return self.token;
+                    }
+                    if let Some(kind) = self.scan_compound_operator(ch) {
+                        self.token = kind;
+                        return self.token;
+                    }
                     if let Some(kind) = self.scan_identifier(ch) {
                         self.token = kind;
                         return self.token;
@@ -2045,7 +1866,7 @@ pub fn scan_javascript_tokens_utf16(
         position = end;
         tokens.push(Utf16JavaScriptToken {
             kind,
-            text: units[start..end].to_vec(),
+            text: units.get(start..end).unwrap_or(&[]).to_vec(),
             value: scanner.token_value.clone(),
             start,
             end,
