@@ -196,7 +196,7 @@ fn path_contains_noisy_dir(rel: &str) -> bool {
     rel.split(['/', '\\']).any(is_standard_noisy_dir_name)
 }
 
-fn to_portable_rel(root: &Path, path: &Path) -> Option<String> {
+pub(crate) fn to_portable_rel(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {
@@ -250,8 +250,7 @@ fn read_bounded_utf8_text_with_truncation(
     if was_truncated {
         buf.truncate(max_bytes as usize);
     }
-    let probe_len = buf.len().min(512);
-    if buf[..probe_len].contains(&0) {
+    if buf.iter().take(512).any(|&b| b == 0) {
         return Ok(None);
     }
     Ok(Some((
@@ -265,18 +264,17 @@ fn read_bounded_utf8_text(path: &Path, max_bytes: u64) -> Result<Option<String>,
 }
 
 fn contains_word_prefixed_token(haystack: &str, token: &str) -> bool {
-    let mut start = 0;
-    while let Some(offset) = haystack[start..].find(token) {
-        let idx = start + offset;
-        let prev_ok = idx == 0
-            || !haystack[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    let mut rest = haystack;
+    let mut prev_char: Option<char> = None;
+    while let Some((before, after)) = rest.split_once(token) {
+        let immediate_prev = before.chars().next_back().or(prev_char);
+        let prev_ok =
+            !immediate_prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
         if prev_ok {
             return true;
         }
-        start = idx + token.len();
+        prev_char = token.chars().next_back();
+        rest = after;
     }
     false
 }
@@ -335,6 +333,102 @@ enum MultiLineState {
     JsTemplateString,
 }
 
+fn advance_multiline_state(
+    bytes: &[u8],
+    i: usize,
+    out: &mut String,
+    state: &mut MultiLineState,
+) -> usize {
+    match *state {
+        MultiLineState::BlockComment => {
+            if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                *state = MultiLineState::Code;
+                i + 2
+            } else {
+                i + 1
+            }
+        }
+        MultiLineState::RustRawString(hashes) => {
+            if bytes.get(i) == Some(&b'"') {
+                let mut h = 0;
+                while h < hashes && bytes.get(i + 1 + h) == Some(&b'#') {
+                    h += 1;
+                }
+                if h == hashes {
+                    out.push('"');
+                    *state = MultiLineState::Code;
+                    return i + 1 + hashes;
+                }
+            }
+            i + 1
+        }
+        MultiLineState::PythonTripleQuote(quote) => {
+            if bytes.get(i) == Some(&quote)
+                && bytes.get(i + 1) == Some(&quote)
+                && bytes.get(i + 2) == Some(&quote)
+            {
+                out.push(quote as char);
+                *state = MultiLineState::Code;
+                i + 3
+            } else if bytes.get(i) == Some(&b'\\') && i + 1 < bytes.len() {
+                i + 2
+            } else {
+                i + 1
+            }
+        }
+        MultiLineState::JsTemplateString => {
+            if bytes.get(i) == Some(&b'\\') && i + 1 < bytes.len() {
+                i + 2
+            } else if bytes.get(i) == Some(&b'`') {
+                out.push('`');
+                *state = MultiLineState::Code;
+                i + 1
+            } else {
+                i + 1
+            }
+        }
+        MultiLineState::Code => i + 1,
+    }
+}
+
+fn try_start_rust_raw_string(bytes: &[u8], i: usize, b: u8) -> Option<(usize, usize)> {
+    let starts_raw = b == b'r' || (b == b'b' && bytes.get(i + 1) == Some(&b'r'));
+    if !starts_raw {
+        return None;
+    }
+    let prev_is_ident = i
+        .checked_sub(1)
+        .and_then(|p| bytes.get(p))
+        .is_some_and(|prev| prev.is_ascii_alphanumeric() || *prev == b'_');
+    if prev_is_ident {
+        return None;
+    }
+    let r_pos = if b == b'b' { i + 1 } else { i };
+    let mut j = r_pos + 1;
+    let mut hashes = 0;
+    while bytes.get(j) == Some(&b'#') {
+        hashes += 1;
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b'"')).then_some((hashes, j + 1))
+}
+
+fn skip_quoted_string_literal(bytes: &[u8], mut i: usize, quote: u8, out: &mut String) -> usize {
+    out.push(quote as char);
+    i += 1;
+    while let Some(&cur) = bytes.get(i) {
+        if cur == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if cur == quote {
+            out.push(quote as char);
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
 /// Strips string literal bodies and comments from a single source line while tracking multi-line
 /// block comments, Rust raw strings (`r#"..."#`), Python triple-quoted strings, and JS/TS template
 /// literals. String delimiters are preserved as empty quotes so call shapes like `test.skip("")`
@@ -351,141 +445,158 @@ fn strip_strings_and_comments_line(
     let mut out = String::with_capacity(len);
     let mut i = 0;
 
-    while i < len {
-        match *state {
-            MultiLineState::BlockComment => {
-                if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    *state = MultiLineState::Code;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            MultiLineState::RustRawString(hashes) => {
-                if bytes[i] == b'"' {
-                    let mut h = 0;
-                    while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
-                        h += 1;
-                    }
-                    if h == hashes {
-                        out.push('"');
-                        *state = MultiLineState::Code;
-                        i += 1 + hashes;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-            MultiLineState::PythonTripleQuote(quote) => {
-                if i + 2 < len
-                    && bytes[i] == quote
-                    && bytes[i + 1] == quote
-                    && bytes[i + 2] == quote
-                {
-                    out.push(quote as char);
-                    *state = MultiLineState::Code;
-                    i += 3;
-                } else if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            MultiLineState::JsTemplateString => {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                } else if bytes[i] == b'`' {
-                    out.push('`');
-                    *state = MultiLineState::Code;
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-            MultiLineState::Code => {
-                let b = bytes[i];
-                // Line comments
-                if is_py && b == b'#' {
-                    break;
-                }
-                if !is_py && i + 1 < len && b == b'/' && bytes[i + 1] == b'/' {
-                    break;
-                }
-                // Block comment start (JS/TS, Rust, Go)
-                if !is_py && i + 1 < len && b == b'/' && bytes[i + 1] == b'*' {
-                    *state = MultiLineState::BlockComment;
-                    i += 2;
-                    continue;
-                }
-                // Rust raw string start: `r"..."`, `r#"..."#`, `br#"..."#`
-                if is_rs && (b == b'r' || (b == b'b' && i + 1 < len && bytes[i + 1] == b'r')) {
-                    let prev_is_ident =
-                        i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-                    if !prev_is_ident {
-                        let r_pos = if b == b'b' { i + 1 } else { i };
-                        let mut j = r_pos + 1;
-                        let mut hashes = 0;
-                        while j < len && bytes[j] == b'#' {
-                            hashes += 1;
-                            j += 1;
-                        }
-                        if j < len && bytes[j] == b'"' {
-                            out.push('"');
-                            *state = MultiLineState::RustRawString(hashes);
-                            i = j + 1;
-                            continue;
-                        }
-                    }
-                }
-                // Python triple-quoted strings (`"""` or `'''`)
-                if is_py
-                    && (b == b'"' || b == b'\'')
-                    && i + 2 < len
-                    && bytes[i + 1] == b
-                    && bytes[i + 2] == b
-                {
-                    out.push(b as char);
-                    *state = MultiLineState::PythonTripleQuote(b);
-                    i += 3;
-                    continue;
-                }
-                // JS/TS template literal (`` `...` ``)
-                if is_js_ts && b == b'`' {
-                    out.push('`');
-                    *state = MultiLineState::JsTemplateString;
-                    i += 1;
-                    continue;
-                }
-                // Single-line string literal (`"..."`, and `'...'` in JS/TS/Python; skip `'a` in Rust)
-                if b == b'"' || (!is_rs && b == b'\'') {
-                    let quote = b;
-                    out.push(quote as char);
-                    i += 1;
-                    while i < len {
-                        if bytes[i] == b'\\' && i + 1 < len {
-                            i += 2;
-                        } else if bytes[i] == quote {
-                            out.push(quote as char);
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    continue;
-                }
-                // Copy UTF-8 character safely
-                if let Some(ch) = line[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
+    while let Some(&b) = bytes.get(i) {
+        if !matches!(*state, MultiLineState::Code) {
+            i = advance_multiline_state(bytes, i, &mut out, state);
+            continue;
+        }
+        if is_py && b == b'#' {
+            break;
+        }
+        if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if !is_py && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            *state = MultiLineState::BlockComment;
+            i += 2;
+            continue;
+        }
+        if is_rs && let Some((hashes, next_i)) = try_start_rust_raw_string(bytes, i, b) {
+            out.push('"');
+            *state = MultiLineState::RustRawString(hashes);
+            i = next_i;
+            continue;
+        }
+        if is_py
+            && (b == b'"' || b == b'\'')
+            && bytes.get(i + 1) == Some(&b)
+            && bytes.get(i + 2) == Some(&b)
+        {
+            out.push(b as char);
+            *state = MultiLineState::PythonTripleQuote(b);
+            i += 3;
+            continue;
+        }
+        if is_js_ts && b == b'`' {
+            out.push('`');
+            *state = MultiLineState::JsTemplateString;
+            i += 1;
+            continue;
+        }
+        if b == b'"' || (!is_rs && b == b'\'') {
+            i = skip_quoted_string_literal(bytes, i, b, &mut out);
+            continue;
+        }
+        if let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
         }
     }
 
     out
+}
+
+fn line_declares_test(
+    trimmed: &str,
+    is_js_ts: bool,
+    is_py: bool,
+    is_rs: bool,
+    is_go: bool,
+) -> bool {
+    (is_js_ts
+        && (contains_word_prefixed_token(trimmed, "test(")
+            || contains_word_prefixed_token(trimmed, "it(")
+            || contains_word_prefixed_token(trimmed, "test.each(")
+            || contains_word_prefixed_token(trimmed, "it.each(")))
+        || (is_py && trimmed.starts_with("def test_"))
+        || (is_rs && (trimmed.contains("#[test]") || trimmed.contains("::test]")))
+        || (is_go && trimmed.starts_with("func Test"))
+}
+
+fn line_has_assertion_token(lower: &str) -> bool {
+    lower.contains("expect(")
+        || lower.contains("assert")
+        || lower.contains("should")
+        || lower.contains(".tobe")
+        || lower.contains(".toequal")
+        || lower.contains(".tomatch")
+        || lower.contains(".tothrow")
+        || lower.contains("rejects")
+        || lower.contains("resolves")
+        || lower.contains("panic!(")
+        || lower.contains("should_panic")
+        || lower.contains("t.error")
+        || lower.contains("t.fatal")
+        || lower.contains("t.fail")
+        || lower.contains("require.")
+        || lower.contains("pytest.raises")
+        || lower.contains("pytest.warns")
+        || lower.contains("pytest.fail")
+        || lower.contains("pytest.deprecated_call")
+        || lower.contains("fail(")
+}
+
+fn is_skipped_test_line(
+    trimmed: &str,
+    is_js_ts: bool,
+    is_py: bool,
+    is_rs: bool,
+    is_go: bool,
+) -> bool {
+    if is_js_ts {
+        trimmed.contains("test.skip(")
+            || trimmed.contains("it.skip(")
+            || trimmed.contains("describe.skip(")
+            || trimmed.contains("test.todo(")
+            || trimmed.contains("it.todo(")
+            || contains_word_prefixed_token(trimmed, "xit(")
+            || contains_word_prefixed_token(trimmed, "xtest(")
+            || contains_word_prefixed_token(trimmed, "xdescribe(")
+    } else if is_py {
+        is_unconditional_python_skip(trimmed)
+    } else if is_rs {
+        trimmed.starts_with("#[ignore")
+    } else if is_go {
+        trimmed.contains("t.Skip(")
+            || trimmed.contains("t.Skipf(")
+            || trimmed.contains("t.SkipNow(")
+    } else {
+        false
+    }
+}
+
+fn is_trivial_assertion_line(
+    trimmed: &str,
+    compact: &str,
+    is_js_ts: bool,
+    is_py: bool,
+    is_rs: bool,
+) -> bool {
+    if is_js_ts {
+        compact.contains("expect(true).tobe(true)")
+            || compact.contains("expect(false).tobe(false)")
+            || compact.contains("expect(1).tobe(1)")
+            || compact.contains("expect(true).toequal(true)")
+            || compact.contains("expect(true).tobetruthy()")
+            || compact.contains("assert.ok(true)")
+            || compact.contains("assert.strictequal(true,true)")
+            || compact.contains("assert.strictequal(1,1)")
+    } else if is_py {
+        trimmed == "assert True"
+            || trimmed.starts_with("assert True,")
+            || trimmed == "assert 1 == 1"
+            || compact.contains("self.asserttrue(true)")
+            || compact.contains("self.assertequal(1,1)")
+    } else if is_rs {
+        compact.contains("assert!(true)")
+            || compact.contains("assert_eq!(true,true)")
+            || compact.contains("assert_eq!(1,1)")
+            || compact.contains("assert_eq!(0,0)")
+    } else {
+        false
+    }
 }
 
 /// Read-only static test-hygiene analyzer across JS/TS, Python, Rust, and Go test files.
@@ -534,105 +645,23 @@ fn analyze_test_file_hygiene(
             .to_ascii_lowercase();
         let lower = trimmed.to_ascii_lowercase();
 
-        // Detect test declarations (to distinguish real test files from helpers/fixtures).
-        if !has_test_decl {
-            let line_declares_test = (is_js_ts
-                && (contains_word_prefixed_token(trimmed, "test(")
-                    || contains_word_prefixed_token(trimmed, "it(")
-                    || contains_word_prefixed_token(trimmed, "test.each(")
-                    || contains_word_prefixed_token(trimmed, "it.each(")))
-                || (is_py && trimmed.starts_with("def test_"))
-                || (is_rs && (trimmed.contains("#[test]") || trimmed.contains("::test]")))
-                || (is_go && trimmed.starts_with("func Test"));
-            if line_declares_test {
-                has_test_decl = true;
-            }
+        if !has_test_decl && line_declares_test(trimmed, is_js_ts, is_py, is_rs, is_go) {
+            has_test_decl = true;
         }
-
-        // Detect recognizable assertion tokens (broad to keep empty-file alerts conservative).
-        if !has_assertion_token
-            && (lower.contains("expect(")
-                || lower.contains("assert")
-                || lower.contains("should")
-                || lower.contains(".tobe")
-                || lower.contains(".toequal")
-                || lower.contains(".tomatch")
-                || lower.contains(".tothrow")
-                || lower.contains("rejects")
-                || lower.contains("resolves")
-                || lower.contains("panic!(")
-                || lower.contains("should_panic")
-                || lower.contains("t.error")
-                || lower.contains("t.fatal")
-                || lower.contains("t.fail")
-                || lower.contains("require.")
-                || lower.contains("pytest.raises")
-                || lower.contains("pytest.warns")
-                || lower.contains("pytest.fail")
-                || lower.contains("pytest.deprecated_call")
-                || lower.contains("fail("))
-        {
+        if !has_assertion_token && line_has_assertion_token(&lower) {
             has_assertion_token = true;
         }
-
-        // 1. Skipped / disabled tests
-        let is_skipped = if is_js_ts {
-            trimmed.contains("test.skip(")
-                || trimmed.contains("it.skip(")
-                || trimmed.contains("describe.skip(")
-                || trimmed.contains("test.todo(")
-                || trimmed.contains("it.todo(")
-                || contains_word_prefixed_token(trimmed, "xit(")
-                || contains_word_prefixed_token(trimmed, "xtest(")
-                || contains_word_prefixed_token(trimmed, "xdescribe(")
-        } else if is_py {
-            is_unconditional_python_skip(trimmed)
-        } else if is_rs {
-            trimmed.starts_with("#[ignore")
-        } else if is_go {
-            trimmed.contains("t.Skip(")
-                || trimmed.contains("t.Skipf(")
-                || trimmed.contains("t.SkipNow(")
-        } else {
-            false
-        };
-        if is_skipped {
+        if is_skipped_test_line(trimmed, is_js_ts, is_py, is_rs, is_go) {
             summary.skipped_tests += 1;
             push_hygiene_sample(summary, "SKIPPED_TEST", rel, line_no, raw_trimmed);
             continue;
         }
-
-        // 2. Trivially weak / tautological assertions
-        let is_trivial = if is_js_ts {
-            compact.contains("expect(true).tobe(true)")
-                || compact.contains("expect(false).tobe(false)")
-                || compact.contains("expect(1).tobe(1)")
-                || compact.contains("expect(true).toequal(true)")
-                || compact.contains("expect(true).tobetruthy()")
-                || compact.contains("assert.ok(true)")
-                || compact.contains("assert.strictequal(true,true)")
-                || compact.contains("assert.strictequal(1,1)")
-        } else if is_py {
-            trimmed == "assert True"
-                || trimmed.starts_with("assert True,")
-                || trimmed == "assert 1 == 1"
-                || compact.contains("self.asserttrue(true)")
-                || compact.contains("self.assertequal(1,1)")
-        } else if is_rs {
-            compact.contains("assert!(true)")
-                || compact.contains("assert_eq!(true,true)")
-                || compact.contains("assert_eq!(1,1)")
-                || compact.contains("assert_eq!(0,0)")
-        } else {
-            false
-        };
-        if is_trivial {
+        if is_trivial_assertion_line(trimmed, &compact, is_js_ts, is_py, is_rs) {
             summary.trivial_assertions += 1;
             push_hygiene_sample(summary, "TRIVIAL_ASSERTION", rel, line_no, raw_trimmed);
         }
     }
 
-    // 3. Test file with test declarations but zero recognizable assertions
     if has_test_decl && !has_assertion_token && !file_truncated {
         summary.empty_test_files += 1;
         push_hygiene_sample(
@@ -795,6 +824,101 @@ fn detect_package_manager_from_path(rel: &str, managers: &mut BTreeSet<String>) 
     }
 }
 
+pub(crate) fn detect_package_json_frameworks(
+    text: &str,
+    frameworks: &mut BTreeSet<String>,
+    include_extended: bool,
+) {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return;
+    };
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(deps) = obj.get(section).and_then(serde_json::Value::as_object) {
+            if deps.contains_key("vitest") {
+                frameworks.insert("vitest".to_string());
+            }
+            if deps.contains_key("jest") || deps.contains_key("@jest/globals") {
+                frameworks.insert("jest".to_string());
+            }
+            if include_extended {
+                if deps.contains_key("mocha") {
+                    frameworks.insert("mocha".to_string());
+                }
+                if deps.contains_key("@playwright/test") || deps.contains_key("playwright") {
+                    frameworks.insert("playwright".to_string());
+                }
+                if deps.contains_key("cypress") {
+                    frameworks.insert("cypress".to_string());
+                }
+            }
+        }
+    }
+    if let Some(test_script) = obj
+        .get("scripts")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|s| s.get("test"))
+        .and_then(serde_json::Value::as_str)
+    {
+        if test_script.contains("node --test") {
+            frameworks.insert("node:test".to_string());
+        }
+        if test_script.contains("bun test") {
+            frameworks.insert("bun:test".to_string());
+        }
+        if test_script.contains("vitest") {
+            frameworks.insert("vitest".to_string());
+        }
+        if test_script.contains("jest") {
+            frameworks.insert("jest".to_string());
+        }
+        if include_extended {
+            if test_script.contains("mocha") {
+                frameworks.insert("mocha".to_string());
+            }
+            if test_script.contains("playwright") {
+                frameworks.insert("playwright".to_string());
+            }
+        }
+    }
+}
+
+fn has_jvm_junit_dependency(text: &str) -> bool {
+    text.lines().any(|raw| {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("<!--")
+        {
+            return false;
+        }
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        trimmed.contains("org.junit")
+            || trimmed.contains("junit:junit")
+            || trimmed.contains("junit-jupiter")
+            || trimmed.contains("junit-vintage")
+            || trimmed.contains("junit-platform")
+            || trimmed.contains("<artifactid>junit")
+            || trimmed.contains("usejunit")
+            || compact.contains("group:'junit'")
+            || compact.contains("group:\"junit\"")
+            || compact.contains("group='junit'")
+            || compact.contains("group=\"junit\"")
+            || compact.contains("name:'junit'")
+            || compact.contains("name:\"junit\"")
+            || compact.contains("name='junit'")
+            || compact.contains("name=\"junit\"")
+    })
+}
+
 fn detect_frameworks_from_manifest(
     rel: &str,
     text: &str,
@@ -804,195 +928,129 @@ fn detect_frameworks_from_manifest(
     let lower = rel.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
 
-    if base == "package.json" {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text)
-            && let Some(obj) = parsed.as_object()
-        {
-            for section in [
-                "dependencies",
-                "devDependencies",
-                "peerDependencies",
-                "optionalDependencies",
-            ] {
-                if let Some(deps) = obj.get(section).and_then(serde_json::Value::as_object) {
-                    if deps.contains_key("vitest") {
-                        frameworks.insert("vitest".to_string());
-                    }
-                    if deps.contains_key("jest") || deps.contains_key("@jest/globals") {
-                        frameworks.insert("jest".to_string());
-                    }
-                    if deps.contains_key("mocha") {
-                        frameworks.insert("mocha".to_string());
-                    }
-                    if deps.contains_key("@playwright/test") || deps.contains_key("playwright") {
-                        frameworks.insert("playwright".to_string());
-                    }
-                    if deps.contains_key("cypress") {
-                        frameworks.insert("cypress".to_string());
-                    }
-                }
-            }
-            if let Some(test_script) = obj
-                .get("scripts")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|s| s.get("test"))
-                .and_then(serde_json::Value::as_str)
-            {
-                if test_script.contains("node --test") {
-                    frameworks.insert("node:test".to_string());
-                }
-                if test_script.contains("bun test") {
-                    frameworks.insert("bun:test".to_string());
-                }
-                if test_script.contains("vitest") {
-                    frameworks.insert("vitest".to_string());
-                }
-                if test_script.contains("jest") {
-                    frameworks.insert("jest".to_string());
-                }
-                if test_script.contains("mocha") {
-                    frameworks.insert("mocha".to_string());
-                }
-                if test_script.contains("playwright") {
-                    frameworks.insert("playwright".to_string());
-                }
-            }
-        }
-        return;
-    }
-
-    if base.starts_with("vitest.config.") {
-        frameworks.insert("vitest".to_string());
-        return;
-    }
-    if base.starts_with("jest.config.") {
-        frameworks.insert("jest".to_string());
-        return;
-    }
-    if base.starts_with("playwright.config.") {
-        frameworks.insert("playwright".to_string());
-        return;
-    }
-    if base.starts_with("cypress.config.") {
-        frameworks.insert("cypress".to_string());
-        return;
-    }
-
-    if base == "pytest.ini" || base == "conftest.py" {
-        frameworks.insert("pytest".to_string());
-        return;
-    }
-
-    if base == "pyproject.toml" || base == "setup.cfg" || base == "tox.ini" || base == "setup.py" {
-        let low = text.to_ascii_lowercase();
-        if low.contains("[tool.pytest") || low.contains("pytest") {
+    match base {
+        "package.json" => detect_package_json_frameworks(text, frameworks, true),
+        "pytest.ini" | "conftest.py" => {
             frameworks.insert("pytest".to_string());
         }
-        if low.contains("[tool.uv") {
-            managers.insert("uv".to_string());
+        "pyproject.toml" | "setup.cfg" | "tox.ini" | "setup.py" => {
+            let low = text.to_ascii_lowercase();
+            if low.contains("[tool.pytest") || low.contains("pytest") {
+                frameworks.insert("pytest".to_string());
+            }
+            if low.contains("[tool.uv") {
+                managers.insert("uv".to_string());
+            }
+            if low.contains("[tool.poetry") {
+                managers.insert("poetry".to_string());
+            }
         }
-        if low.contains("[tool.poetry") {
-            managers.insert("poetry".to_string());
+        "cargo.toml" => {
+            frameworks.insert("cargo test".to_string());
         }
-        return;
-    }
-
-    if base.starts_with("requirements") && base.ends_with(".txt") {
-        let low = text.to_ascii_lowercase();
-        if low.lines().any(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with('#')
-                && (trimmed == "pytest"
-                    || trimmed.starts_with("pytest==")
-                    || trimmed.starts_with("pytest>=")
-                    || trimmed.starts_with("pytest<")
-                    || trimmed.starts_with("pytest~=")
-                    || trimmed.starts_with("pytest[")
-                    || trimmed.starts_with("pytest-"))
-        }) {
-            frameworks.insert("pytest".to_string());
+        "nextest.toml" => {
+            frameworks.insert("cargo nextest".to_string());
         }
-        return;
-    }
-
-    if base == "cargo.toml" {
-        frameworks.insert("cargo test".to_string());
-        return;
-    }
-    if base == "nextest.toml" {
-        frameworks.insert("cargo nextest".to_string());
-        return;
-    }
-    if base == "go.mod" {
-        frameworks.insert("go test".to_string());
-        return;
-    }
-    if base == "phpunit.xml" || base == "phpunit.xml.dist" {
-        frameworks.insert("phpunit".to_string());
-        return;
-    }
-    if base == "composer.json" {
-        let low = text.to_ascii_lowercase();
-        if low.contains("pestphp/pest") {
-            frameworks.insert("pest".to_string());
+        "go.mod" => {
+            frameworks.insert("go test".to_string());
         }
-        if low.contains("phpunit/phpunit") {
+        "phpunit.xml" | "phpunit.xml.dist" => {
             frameworks.insert("phpunit".to_string());
         }
-        return;
-    }
-    if base == "gemfile" {
-        let low = text.to_ascii_lowercase();
-        if low.contains("rspec") {
-            frameworks.insert("rspec".to_string());
-        }
-        if low.contains("minitest") {
-            frameworks.insert("minitest".to_string());
-        }
-        return;
-    }
-    if base == "pom.xml" || base == "build.gradle" || base == "build.gradle.kts" {
-        let has_junit_dep = text.lines().any(|raw| {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            if trimmed.is_empty()
-                || trimmed.starts_with("//")
-                || trimmed.starts_with('*')
-                || trimmed.starts_with("<!--")
-            {
-                return false;
+        "composer.json" => {
+            let low = text.to_ascii_lowercase();
+            if low.contains("pestphp/pest") {
+                frameworks.insert("pest".to_string());
             }
-            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-            trimmed.contains("org.junit")
-                || trimmed.contains("junit:junit")
-                || trimmed.contains("junit-jupiter")
-                || trimmed.contains("junit-vintage")
-                || trimmed.contains("junit-platform")
-                || trimmed.contains("<artifactid>junit")
-                || trimmed.contains("usejunit")
-                || compact.contains("group:'junit'")
-                || compact.contains("group:\"junit\"")
-                || compact.contains("group='junit'")
-                || compact.contains("group=\"junit\"")
-                || compact.contains("name:'junit'")
-                || compact.contains("name:\"junit\"")
-                || compact.contains("name='junit'")
-                || compact.contains("name=\"junit\"")
-        });
-        if has_junit_dep {
-            frameworks.insert("junit".to_string());
+            if low.contains("phpunit/phpunit") {
+                frameworks.insert("phpunit".to_string());
+            }
         }
-        return;
+        "gemfile" => {
+            let low = text.to_ascii_lowercase();
+            if low.contains("rspec") {
+                frameworks.insert("rspec".to_string());
+            }
+            if low.contains("minitest") {
+                frameworks.insert("minitest".to_string());
+            }
+        }
+        "pom.xml" | "build.gradle" | "build.gradle.kts" => {
+            if has_jvm_junit_dependency(text) {
+                frameworks.insert("junit".to_string());
+            }
+        }
+        _ if base.starts_with("vitest.config.") => {
+            frameworks.insert("vitest".to_string());
+        }
+        _ if base.starts_with("jest.config.") => {
+            frameworks.insert("jest".to_string());
+        }
+        _ if base.starts_with("playwright.config.") => {
+            frameworks.insert("playwright".to_string());
+        }
+        _ if base.starts_with("cypress.config.") => {
+            frameworks.insert("cypress".to_string());
+        }
+        _ if base.starts_with("requirements") && base.ends_with(".txt") => {
+            let low = text.to_ascii_lowercase();
+            if low.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#')
+                    && (trimmed == "pytest"
+                        || trimmed.starts_with("pytest==")
+                        || trimmed.starts_with("pytest>=")
+                        || trimmed.starts_with("pytest<")
+                        || trimmed.starts_with("pytest~=")
+                        || trimmed.starts_with("pytest[")
+                        || trimmed.starts_with("pytest-"))
+            }) {
+                frameworks.insert("pytest".to_string());
+            }
+        }
+        _ if base.ends_with(".csproj") => {
+            let low = text.to_ascii_lowercase();
+            if low.contains("xunit") {
+                frameworks.insert("xunit".to_string());
+            } else if low.contains("nunit") {
+                frameworks.insert("nunit".to_string());
+            } else if low.contains("mstest") {
+                frameworks.insert("mstest".to_string());
+            } else if low.contains("microsoft.net.test.sdk") {
+                frameworks.insert("dotnet test".to_string());
+            }
+        }
+        _ => {}
     }
-    if base.ends_with(".csproj") {
-        let low = text.to_ascii_lowercase();
-        if low.contains("xunit") {
-            frameworks.insert("xunit".to_string());
-        } else if low.contains("nunit") {
-            frameworks.insert("nunit".to_string());
-        } else if low.contains("mstest") {
-            frameworks.insert("mstest".to_string());
-        } else if low.contains("microsoft.net.test.sdk") {
-            frameworks.insert("dotnet test".to_string());
+}
+
+pub(crate) fn detect_js_test_frameworks(
+    text: &str,
+    rel: &str,
+    frameworks: &mut BTreeSet<String>,
+    include_playwright: bool,
+) {
+    let Ok(specifiers) = init_javascript_module_specifiers(text, rel) else {
+        return;
+    };
+    for spec in specifiers {
+        match spec.as_str() {
+            "node:test" => {
+                frameworks.insert("node:test".to_string());
+            }
+            "bun:test" => {
+                frameworks.insert("bun:test".to_string());
+            }
+            "vitest" => {
+                frameworks.insert("vitest".to_string());
+            }
+            "@jest/globals" => {
+                frameworks.insert("jest".to_string());
+            }
+            "@playwright/test" if include_playwright => {
+                frameworks.insert("playwright".to_string());
+            }
+            _ => {}
         }
     }
 }
@@ -1012,28 +1070,8 @@ fn detect_frameworks_from_code_sample(
     if matches!(
         ext,
         "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
-    ) && let Ok(specifiers) = init_javascript_module_specifiers(text, rel)
-    {
-        for spec in specifiers {
-            match spec.as_str() {
-                "node:test" => {
-                    frameworks.insert("node:test".to_string());
-                }
-                "bun:test" => {
-                    frameworks.insert("bun:test".to_string());
-                }
-                "vitest" => {
-                    frameworks.insert("vitest".to_string());
-                }
-                "@jest/globals" => {
-                    frameworks.insert("jest".to_string());
-                }
-                "@playwright/test" => {
-                    frameworks.insert("playwright".to_string());
-                }
-                _ => {}
-            }
-        }
+    ) {
+        detect_js_test_frameworks(text, rel, frameworks, true);
         return;
     }
 
@@ -1062,33 +1100,8 @@ fn normalize_exclude_key(name: &str) -> String {
     crate::common::portable_path_key(name).unwrap_or_else(|_| name.to_lowercase())
 }
 
-/// Inspects any repository root safely without crashing on `.venv`, `target/`, symlinks,
-/// Windows NTFS junctions/reparse points, `PermissionDenied` (`os error 5`), or giant binaries.
-pub fn inspect_repository_universal(
-    root_input: &Path,
-    options: &RepositoryScanOptions,
-) -> Result<RepositoryScanReport, String> {
-    let started = Instant::now();
-    let root = node_realpath(root_input).map_err(|e| format!("{}: {e}", root_input.display()))?;
-    if !fs::metadata(&root).map(|m| m.is_dir()).unwrap_or(false) {
-        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
-    }
-
-    let has_git = root.join(".git").exists();
-    let has_gitignore = root.join(".gitignore").is_file();
-    let extra_excludes_lower: BTreeSet<String> = options
-        .extra_excludes
-        .iter()
-        .map(|s| normalize_exclude_key(s))
-        .collect();
-
-    let mut files = Vec::new();
-    let mut skipped_symlinks = BTreeSet::new();
-    let mut skipped_noisy_dirs = BTreeSet::new();
-    let mut unreadable_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut truncated = false;
-
-    let mut builder = WalkBuilder::new(&root);
+fn build_resilient_walk_builder(root: &Path) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
         .ignore(true)
@@ -1101,16 +1114,29 @@ pub fn inspect_repository_universal(
         .follow_links(false)
         .same_file_system(true)
         .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
+    builder
+}
 
-    let noisy_ref = Arc::new(Mutex::new(BTreeSet::<String>::new()));
-    let symlink_ref = Arc::new(Mutex::new(BTreeSet::<String>::new()));
-    let unreadable_ref = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
-    let noisy_cb = Arc::clone(&noisy_ref);
-    let symlink_cb = Arc::clone(&symlink_ref);
-    let unreadable_cb = Arc::clone(&unreadable_ref);
-    let root_for_filter = root.clone();
+struct ResilientWalkCollectors {
+    noisy: Option<Arc<Mutex<BTreeSet<String>>>>,
+    symlinks: Arc<Mutex<BTreeSet<String>>>,
+    unreadable: Arc<Mutex<BTreeMap<String, String>>>,
+    skip_noisy_symlinks: bool,
+}
 
-    let walker = builder.filter_entry(move |entry| {
+fn attach_resilient_filter(
+    builder: &mut WalkBuilder,
+    root: &Path,
+    extra_excludes_lower: BTreeSet<String>,
+    collectors: &ResilientWalkCollectors,
+) {
+    let noisy_cb = collectors.noisy.as_ref().map(Arc::clone);
+    let symlink_cb = Arc::clone(&collectors.symlinks);
+    let unreadable_cb = Arc::clone(&collectors.unreadable);
+    let skip_noisy_symlinks = collectors.skip_noisy_symlinks;
+    let root_for_filter = root.to_path_buf();
+
+    builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
@@ -1120,25 +1146,19 @@ pub fn inspect_repository_universal(
         let name = entry.file_name().to_string_lossy();
         let name_key = normalize_exclude_key(&name);
 
-        // Explicit caller exclusions apply to both files and directories (matching walk_visit).
         if extra_excludes_lower.contains(&name_key) {
             return false;
         }
-
-        // Fast path: regular non-symlink files do not need an extra symlink_metadata syscall.
         if let Some(ft) = entry.file_type()
             && ft.is_file()
             && !ft.is_symlink()
         {
             return true;
         }
-
-        // Check symlink_metadata for directories/symlinks so Windows NTFS junctions / reparse points
-        // are NEVER descended into (preventing `os error 5` / Access Denied).
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if is_symlink_or_reparse_dir(&meta) {
-                    if !is_standard_noisy_dir_name(&name)
+                    if (!skip_noisy_symlinks || !is_standard_noisy_dir_name(&name))
                         && let Ok(mut guard) = symlink_cb.lock()
                     {
                         guard.insert(rel);
@@ -1146,8 +1166,9 @@ pub fn inspect_repository_universal(
                     return false;
                 }
                 if meta.file_type().is_dir() && is_standard_noisy_dir_name(&name) {
-                    if !matches!(name_key.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
-                        && let Ok(mut guard) = noisy_cb.lock()
+                    if let Some(ref noisy) = noisy_cb
+                        && !matches!(name_key.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
+                        && let Ok(mut guard) = noisy.lock()
                     {
                         guard.insert(rel);
                     }
@@ -1157,8 +1178,9 @@ pub fn inspect_repository_universal(
             }
             Err(err) => {
                 if is_standard_noisy_dir_name(&name) || path_contains_noisy_dir(&rel) {
-                    if !matches!(name_key.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
-                        && let Ok(mut guard) = noisy_cb.lock()
+                    if let Some(ref noisy) = noisy_cb
+                        && !matches!(name_key.as_str(), ".git" | ".hg" | ".svn" | ".bzr")
+                        && let Ok(mut guard) = noisy.lock()
                     {
                         guard.insert(rel);
                     }
@@ -1169,17 +1191,66 @@ pub fn inspect_repository_universal(
             }
         }
     });
+}
 
-    for result in walker.build() {
+fn build_resilient_walk(
+    root: &Path,
+    extra_excludes_lower: BTreeSet<String>,
+    collectors: &ResilientWalkCollectors,
+) -> ignore::Walk {
+    let mut builder = build_resilient_walk_builder(root);
+    attach_resilient_filter(&mut builder, root, extra_excludes_lower, collectors);
+    builder.build()
+}
+
+fn resilient_entry_rel(root: &Path, entry: &ignore::DirEntry) -> Option<String> {
+    if entry.depth() == 0 {
+        return None;
+    }
+    to_portable_rel(root, entry.path())
+}
+
+struct UniversalWalkOutput {
+    files: Vec<String>,
+    skipped_symlinks: BTreeSet<String>,
+    skipped_noisy_dirs: BTreeSet<String>,
+    unreadable_map: BTreeMap<String, String>,
+    truncated: bool,
+}
+
+fn walk_universal_repository_files(
+    root: &Path,
+    options: &RepositoryScanOptions,
+) -> UniversalWalkOutput {
+    let extra_excludes_lower: BTreeSet<String> = options
+        .extra_excludes
+        .iter()
+        .map(|s| normalize_exclude_key(s))
+        .collect();
+
+    let mut files = Vec::new();
+    let mut skipped_symlinks = BTreeSet::new();
+    let mut skipped_noisy_dirs = BTreeSet::new();
+    let mut unreadable_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut truncated = false;
+
+    let noisy_ref = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let symlink_ref = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let unreadable_ref = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+    let collectors = ResilientWalkCollectors {
+        noisy: Some(Arc::clone(&noisy_ref)),
+        symlinks: Arc::clone(&symlink_ref),
+        unreadable: Arc::clone(&unreadable_ref),
+        skip_noisy_symlinks: true,
+    };
+
+    for result in build_resilient_walk(root, extra_excludes_lower, &collectors) {
         match result {
             Ok(entry) => {
-                if entry.depth() == 0 {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(rel) = to_portable_rel(&root, path) else {
+                let Some(rel) = resilient_entry_rel(root, &entry) else {
                     continue;
                 };
+                let path = entry.path();
                 if let Some(ft) = entry.file_type()
                     && ft.is_file()
                     && !ft.is_symlink()
@@ -1215,7 +1286,7 @@ pub fn inspect_repository_universal(
                 }
             }
             Err(err) => {
-                let rel = extract_error_path(&root, &err);
+                let rel = extract_error_path(root, &err);
                 if path_contains_noisy_dir(&rel) {
                     skipped_noisy_dirs.insert(rel);
                 } else {
@@ -1229,38 +1300,145 @@ pub fn inspect_repository_universal(
         }
     }
 
-    // Drain filter_entry collectors.
     if let Ok(guard) = noisy_ref.lock() {
-        for s in guard.iter() {
-            skipped_noisy_dirs.insert(s.clone());
-        }
+        skipped_noisy_dirs.extend(guard.iter().cloned());
     }
     if let Ok(guard) = symlink_ref.lock() {
-        for s in guard.iter() {
-            skipped_symlinks.insert(s.clone());
-        }
+        skipped_symlinks.extend(guard.iter().cloned());
     }
     if let Ok(guard) = unreadable_ref.lock() {
         for (k, v) in guard.iter() {
             unreadable_map.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
-
     files.sort_by(|a, b| compare_ordinal(a, b));
+    UniversalWalkOutput {
+        files,
+        skipped_symlinks,
+        skipped_noisy_dirs,
+        unreadable_map,
+        truncated,
+    }
+}
 
+struct UniversalContentAnalysis {
+    lang_counts: BTreeMap<&'static str, usize>,
+    frameworks: BTreeSet<String>,
+    managers: BTreeSet<String>,
+    source_file_count: usize,
+    test_file_count: usize,
+    test_hygiene: TestHygieneSummary,
+}
+
+struct ContentSampleState<'a> {
+    sampled_code_files: usize,
+    sampled_by_ext: BTreeMap<String, usize>,
+    hygiene_bytes_read: usize,
+    frameworks: BTreeSet<String>,
+    test_hygiene: TestHygieneSummary,
+    deferred_code_samples: Vec<&'a str>,
+}
+
+fn sample_test_or_deferred_file<'a>(
+    root: &Path,
+    rel: &'a str,
+    is_test: bool,
+    max_inspect_bytes: u64,
+    state: &mut ContentSampleState<'a>,
+    unreadable_map: &mut BTreeMap<String, String>,
+) {
+    let lower = rel.to_ascii_lowercase();
+    let file_ext = Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let is_samplable_code = matches!(
+        file_ext,
+        "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "py" | "rs" | "go"
+    );
+    if is_test && is_samplable_code {
+        let ext_count = state.sampled_by_ext.get(file_ext).copied().unwrap_or(0);
+        let need_framework_sample = state.sampled_code_files < MAX_CONTENT_SAMPLE_FILES
+            && ext_count < MAX_CONTENT_SAMPLE_PER_EXT;
+        let can_hygiene_scan = state.test_hygiene.scanned_test_files < MAX_HYGIENE_TEST_FILES
+            && state.hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
+        if !(need_framework_sample || can_hygiene_scan) {
+            state.test_hygiene.budget_reached = true;
+            return;
+        }
+        if need_framework_sample {
+            state.sampled_code_files += 1;
+            *state
+                .sampled_by_ext
+                .entry(file_ext.to_string())
+                .or_insert(0) += 1;
+        }
+        let sample_cap = max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
+        match read_bounded_utf8_text_with_truncation(&root.join(rel), sample_cap) {
+            Ok(Some((text, file_truncated))) => {
+                if need_framework_sample {
+                    let mut inline_rust = false;
+                    detect_frameworks_from_code_sample(
+                        rel,
+                        &text,
+                        &mut state.frameworks,
+                        &mut inline_rust,
+                    );
+                }
+                if can_hygiene_scan {
+                    state.hygiene_bytes_read = state.hygiene_bytes_read.saturating_add(text.len());
+                    analyze_test_file_hygiene(rel, &text, file_truncated, &mut state.test_hygiene);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                unreadable_map.insert(rel.to_string(), classify_io_reason(&err));
+            }
+        }
+    } else if is_test && state.sampled_code_files < MAX_CONTENT_SAMPLE_FILES {
+        state.sampled_code_files += 1;
+        let sample_cap = max_inspect_bytes.min(64 * 1024);
+        match read_bounded_utf8_text(&root.join(rel), sample_cap) {
+            Ok(Some(text)) => {
+                let mut inline_rust = false;
+                detect_frameworks_from_code_sample(
+                    rel,
+                    &text,
+                    &mut state.frameworks,
+                    &mut inline_rust,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                unreadable_map.insert(rel.to_string(), classify_io_reason(&err));
+            }
+        }
+    } else if is_samplable_code {
+        state.deferred_code_samples.push(rel);
+    }
+}
+
+fn analyze_universal_repository_files(
+    root: &Path,
+    files: &[String],
+    max_inspect_bytes: u64,
+    unreadable_map: &mut BTreeMap<String, String>,
+) -> UniversalContentAnalysis {
     let mut lang_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    let mut frameworks: BTreeSet<String> = BTreeSet::new();
     let mut managers: BTreeSet<String> = BTreeSet::new();
     let mut source_file_count = 0usize;
     let mut test_file_count = 0usize;
-    let mut sampled_code_files = 0usize;
-    let mut sampled_by_ext: BTreeMap<String, usize> = BTreeMap::new();
     let mut inline_rust_test_files = 0usize;
-    let mut test_hygiene = TestHygieneSummary::default();
-    let mut hygiene_bytes_read = 0usize;
+    let mut state = ContentSampleState {
+        sampled_code_files: 0,
+        sampled_by_ext: BTreeMap::new(),
+        hygiene_bytes_read: 0,
+        frameworks: BTreeSet::new(),
+        test_hygiene: TestHygieneSummary::default(),
+        deferred_code_samples: Vec::new(),
+    };
 
-    let mut deferred_code_samples: Vec<&str> = Vec::new();
-    for rel in &files {
+    for rel in files {
         detect_package_manager_from_path(rel, &mut managers);
         if let Some(lang) = language_for_file(rel) {
             *lang_counts.entry(lang).or_insert(0) += 1;
@@ -1271,11 +1449,15 @@ pub fn inspect_repository_universal(
         } else if is_source_code_path(rel) {
             source_file_count += 1;
         }
-
         if is_manifest_file(rel) {
-            match read_bounded_utf8_text(&root.join(rel), options.max_inspect_bytes) {
+            match read_bounded_utf8_text(&root.join(rel), max_inspect_bytes) {
                 Ok(Some(text)) => {
-                    detect_frameworks_from_manifest(rel, &text, &mut frameworks, &mut managers);
+                    detect_frameworks_from_manifest(
+                        rel,
+                        &text,
+                        &mut state.frameworks,
+                        &mut managers,
+                    );
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1284,101 +1466,47 @@ pub fn inspect_repository_universal(
             }
             continue;
         }
-
-        let lower = rel.to_ascii_lowercase();
-        let file_ext = Path::new(&lower)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("");
-        let is_samplable_code = matches!(
-            file_ext,
-            "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx" | "py" | "rs" | "go"
+        sample_test_or_deferred_file(
+            root,
+            rel,
+            is_test,
+            max_inspect_bytes,
+            &mut state,
+            unreadable_map,
         );
-        if is_test && is_samplable_code {
-            let ext_count = sampled_by_ext.get(file_ext).copied().unwrap_or(0);
-            let need_framework_sample = sampled_code_files < MAX_CONTENT_SAMPLE_FILES
-                && ext_count < MAX_CONTENT_SAMPLE_PER_EXT;
-            let can_hygiene_scan = test_hygiene.scanned_test_files < MAX_HYGIENE_TEST_FILES
-                && hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
-            if need_framework_sample || can_hygiene_scan {
-                if need_framework_sample {
-                    sampled_code_files += 1;
-                    *sampled_by_ext.entry(file_ext.to_string()).or_insert(0) += 1;
-                }
-                let sample_cap = options.max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
-                match read_bounded_utf8_text_with_truncation(&root.join(rel), sample_cap) {
-                    Ok(Some((text, file_truncated))) => {
-                        if need_framework_sample {
-                            let mut inline_rust = false;
-                            detect_frameworks_from_code_sample(
-                                rel,
-                                &text,
-                                &mut frameworks,
-                                &mut inline_rust,
-                            );
-                        }
-                        if can_hygiene_scan {
-                            hygiene_bytes_read = hygiene_bytes_read.saturating_add(text.len());
-                            analyze_test_file_hygiene(
-                                rel,
-                                &text,
-                                file_truncated,
-                                &mut test_hygiene,
-                            );
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        unreadable_map.insert(rel.clone(), classify_io_reason(&err));
-                    }
-                }
-            } else {
-                test_hygiene.budget_reached = true;
-            }
-        } else if is_test && sampled_code_files < MAX_CONTENT_SAMPLE_FILES {
-            sampled_code_files += 1;
-            let sample_cap = options.max_inspect_bytes.min(64 * 1024);
-            match read_bounded_utf8_text(&root.join(rel), sample_cap) {
-                Ok(Some(text)) => {
-                    let mut inline_rust = false;
-                    detect_frameworks_from_code_sample(
-                        rel,
-                        &text,
-                        &mut frameworks,
-                        &mut inline_rust,
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    unreadable_map.insert(rel.clone(), classify_io_reason(&err));
-                }
-            }
-        } else if is_samplable_code {
-            deferred_code_samples.push(rel.as_str());
-        }
     }
 
-    // Sample non-conventionally named code files (e.g. root `test.js`, inline Rust `#[cfg(test)]`)
-    // within the remaining bounded sample budget.
-    for rel in deferred_code_samples {
-        if sampled_code_files >= MAX_CONTENT_SAMPLE_FILES {
+    for rel in state.deferred_code_samples {
+        if state.sampled_code_files >= MAX_CONTENT_SAMPLE_FILES {
             break;
         }
-        sampled_code_files += 1;
-        let sample_cap = options.max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
+        state.sampled_code_files += 1;
+        let sample_cap = max_inspect_bytes.min(MAX_HYGIENE_FILE_BYTES);
         match read_bounded_utf8_text_with_truncation(&root.join(rel), sample_cap) {
             Ok(Some((text, file_truncated))) => {
                 let mut inline_rust = false;
-                detect_frameworks_from_code_sample(rel, &text, &mut frameworks, &mut inline_rust);
+                detect_frameworks_from_code_sample(
+                    rel,
+                    &text,
+                    &mut state.frameworks,
+                    &mut inline_rust,
+                );
                 if inline_rust {
                     inline_rust_test_files += 1;
-                    let can_hygiene_scan = test_hygiene.scanned_test_files < MAX_HYGIENE_TEST_FILES
-                        && hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
+                    let can_hygiene_scan = state.test_hygiene.scanned_test_files
+                        < MAX_HYGIENE_TEST_FILES
+                        && state.hygiene_bytes_read < MAX_HYGIENE_TOTAL_BYTES;
                     if can_hygiene_scan {
-                        hygiene_bytes_read = hygiene_bytes_read.saturating_add(text.len());
-                        analyze_test_file_hygiene(rel, &text, file_truncated, &mut test_hygiene);
+                        state.hygiene_bytes_read =
+                            state.hygiene_bytes_read.saturating_add(text.len());
+                        analyze_test_file_hygiene(
+                            rel,
+                            &text,
+                            file_truncated,
+                            &mut state.test_hygiene,
+                        );
                     } else {
-                        test_hygiene.budget_reached = true;
+                        state.test_hygiene.budget_reached = true;
                     }
                 }
             }
@@ -1388,11 +1516,55 @@ pub fn inspect_repository_universal(
             }
         }
     }
-
-    // Inline Rust `#[cfg(test)]` modules count as tests when no standalone test file exists.
     if inline_rust_test_files > 0 {
         test_file_count += inline_rust_test_files;
     }
+
+    UniversalContentAnalysis {
+        lang_counts,
+        frameworks: state.frameworks,
+        managers,
+        source_file_count,
+        test_file_count,
+        test_hygiene: state.test_hygiene,
+    }
+}
+
+/// Inspects any repository root safely without crashing on `.venv`, `target/`, symlinks,
+/// Windows NTFS junctions/reparse points, `PermissionDenied` (`os error 5`), or giant binaries.
+pub fn inspect_repository_universal(
+    root_input: &Path,
+    options: &RepositoryScanOptions,
+) -> Result<RepositoryScanReport, String> {
+    let started = Instant::now();
+    let root = node_realpath(root_input).map_err(|e| format!("{}: {e}", root_input.display()))?;
+    if !fs::metadata(&root).map(|m| m.is_dir()).unwrap_or(false) {
+        return Err("REPOSITORY_ROOT_NOT_DIRECTORY".to_string());
+    }
+
+    let has_git = root.join(".git").exists();
+    let has_gitignore = root.join(".gitignore").is_file();
+    let UniversalWalkOutput {
+        files,
+        skipped_symlinks,
+        skipped_noisy_dirs,
+        mut unreadable_map,
+        truncated,
+    } = walk_universal_repository_files(&root, options);
+
+    let UniversalContentAnalysis {
+        lang_counts,
+        frameworks,
+        managers,
+        source_file_count,
+        test_file_count,
+        test_hygiene,
+    } = analyze_universal_repository_files(
+        &root,
+        &files,
+        options.max_inspect_bytes,
+        &mut unreadable_map,
+    );
 
     let mut languages: Vec<LanguageStat> = lang_counts
         .into_iter()
@@ -1550,8 +1722,7 @@ fn normalized_command_name(token: &str) -> String {
 }
 
 fn skip_wrapper_flags(tokens: &[String], mut idx: usize, value_flags: &[&str]) -> usize {
-    while idx < tokens.len() {
-        let tok = tokens[idx].as_str();
+    while let Some(tok) = tokens.get(idx).map(String::as_str) {
         if tok == "--" {
             return idx + 1;
         }
@@ -1570,14 +1741,14 @@ fn skip_wrapper_flags(tokens: &[String], mut idx: usize, value_flags: &[&str]) -
 fn segment_invokes_competing_test_runner(tokens: &[String]) -> bool {
     let mut idx = 0;
     loop {
-        while idx < tokens.len() && is_shell_env_assignment(&tokens[idx]) {
+        while tokens.get(idx).is_some_and(|t| is_shell_env_assignment(t)) {
             idx += 1;
         }
-        if idx >= tokens.len() {
+        let Some(cmd_tok) = tokens.get(idx) else {
             return false;
-        }
+        };
 
-        let cmd = normalized_command_name(&tokens[idx]);
+        let cmd = normalized_command_name(cmd_tok);
         match cmd.as_str() {
             "env" | "cross-env" => {
                 idx = skip_wrapper_flags(tokens, idx + 1, &["-u", "--unset", "-C", "--chdir"]);
@@ -1648,7 +1819,9 @@ fn segment_invokes_competing_test_runner(tokens: &[String]) -> bool {
             }
             "vitest" | "jest" | "pytest" | "py.test" => return true,
             "node" => {
-                return tokens[idx + 1..]
+                return tokens
+                    .get(idx + 1..)
+                    .unwrap_or(&[])
                     .iter()
                     .take_while(|t| t.as_str() != "--")
                     .any(|t| {
@@ -1657,10 +1830,17 @@ fn segment_invokes_competing_test_runner(tokens: &[String]) -> bool {
                     });
             }
             "python" | "python3" | "py" => {
-                let rest = &tokens[idx + 1..];
+                let rest = tokens.get(idx + 1..).unwrap_or(&[]);
                 return rest.windows(2).any(|w| {
-                    w[0] == "-m"
-                        && matches!(w[1].to_ascii_lowercase().as_str(), "pytest" | "unittest")
+                    matches!(
+                        w,
+                        [flag, mod_name]
+                            if flag == "-m"
+                                && matches!(
+                                    mod_name.to_ascii_lowercase().as_str(),
+                                    "pytest" | "unittest"
+                                )
+                    )
                 });
             }
             _ => return false,
@@ -1765,83 +1945,22 @@ pub fn walk_files_resilient(
     let mut unreadable_map: BTreeMap<String, String> = BTreeMap::new();
     let mut spellings: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .ignore(true)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .parents(false)
-        .require_git(false)
-        .add_custom_ignore_filename(".assertledgerignore")
-        .follow_links(false)
-        .same_file_system(true)
-        .sort_by_file_name(|a, b| compare_ordinal(&a.to_string_lossy(), &b.to_string_lossy()));
-
     let symlink_ref = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let unreadable_ref = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
-    let symlink_cb = Arc::clone(&symlink_ref);
-    let unreadable_cb = Arc::clone(&unreadable_ref);
-    let root_for_filter = root.to_path_buf();
+    let collectors = ResilientWalkCollectors {
+        noisy: None,
+        symlinks: Arc::clone(&symlink_ref),
+        unreadable: Arc::clone(&unreadable_ref),
+        skip_noisy_symlinks: false,
+    };
 
-    let walker = builder.filter_entry(move |entry| {
-        if entry.depth() == 0 {
-            return true;
-        }
-        let path = entry.path();
-        let rel = to_portable_rel(&root_for_filter, path)
-            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
-        let name = entry.file_name().to_string_lossy();
-        let name_key = normalize_exclude_key(&name);
-
-        // Explicit caller exclusions apply to both files and directories (matching walk_visit).
-        if extra_excludes_lower.contains(&name_key) {
-            return false;
-        }
-
-        // Fast path: regular non-symlink files do not need an extra symlink_metadata syscall.
-        if let Some(ft) = entry.file_type()
-            && ft.is_file()
-            && !ft.is_symlink()
-        {
-            return true;
-        }
-
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if is_symlink_or_reparse_dir(&meta) {
-                    // Always collect non-explicitly-excluded symlinks for link assessment
-                    // (even if named like a noisy directory), without descending into them.
-                    if let Ok(mut guard) = symlink_cb.lock() {
-                        guard.insert(rel);
-                    }
-                    return false;
-                }
-                !(meta.file_type().is_dir() && is_standard_noisy_dir_name(&name))
-            }
-            Err(err) => {
-                if !is_standard_noisy_dir_name(&name)
-                    && !path_contains_noisy_dir(&rel)
-                    && let Ok(mut guard) = unreadable_cb.lock()
-                {
-                    guard.insert(rel, classify_io_reason(&err));
-                }
-                false
-            }
-        }
-    });
-
-    for result in walker.build() {
+    for result in build_resilient_walk(root, extra_excludes_lower, &collectors) {
         match result {
             Ok(entry) => {
-                if entry.depth() == 0 {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(rel) = to_portable_rel(root, path) else {
+                let Some(rel) = resilient_entry_rel(root, &entry) else {
                     continue;
                 };
+                let path = entry.path();
                 let key = crate::common::portable_path_key(&rel)?;
                 if let Some(existing) = spellings.get(&key)
                     && existing != &rel
@@ -1887,9 +2006,7 @@ pub fn walk_files_resilient(
     }
 
     if let Ok(guard) = symlink_ref.lock() {
-        for s in guard.iter() {
-            links.insert(s.clone());
-        }
+        links.extend(guard.iter().cloned());
     }
     if let Ok(guard) = unreadable_ref.lock() {
         for (k, v) in guard.iter() {

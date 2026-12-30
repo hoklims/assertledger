@@ -13,9 +13,7 @@ use crate::common::{
 };
 use crate::js;
 use crate::js_tokens::{SyntaxKind, scan_javascript_tokens};
-use crate::test_closure::{
-    TestClosureInput, UnboundedClosureEdge, compute_test_closure, init_javascript_module_specifiers,
-};
+use crate::test_closure::{TestClosureInput, UnboundedClosureEdge, compute_test_closure};
 use ignore::WalkBuilder;
 use indexmap::IndexMap;
 use regex::Regex;
@@ -77,6 +75,25 @@ pub struct RepositoryInventory {
     pub total_bytes: u64,
 }
 
+impl RepositoryInventory {
+    fn sorted(
+        mut files: Vec<String>,
+        mut directories: Vec<String>,
+        mut links: Vec<String>,
+        total_bytes: u64,
+    ) -> Self {
+        files.sort_by(|a, b| compare_portable_paths(a, b));
+        directories.sort_by(|a, b| compare_portable_paths(a, b));
+        links.sort_by(|a, b| compare_portable_paths(a, b));
+        Self {
+            files,
+            directories,
+            links,
+            total_bytes,
+        }
+    }
+}
+
 pub fn effective_excludes(request_excludes: &[String]) -> Result<HashSet<String>, String> {
     let mut out = HashSet::new();
     for item in DEFAULT_EXCLUDES {
@@ -107,50 +124,30 @@ pub fn walk_files(
     collect_links: bool,
     filter: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<RepositoryInventory, String> {
-    let mut files = Vec::new();
-    let mut directories = Vec::new();
-    let mut links = Vec::new();
-    let mut spellings: HashMap<String, String> = HashMap::new();
-    let mut total_bytes = 0u64;
-
-    walk_visit(
+    let mut state = WalkVisitState {
         root,
-        "",
         excludes,
         collect_links,
         filter,
-        &mut files,
-        &mut directories,
-        &mut links,
-        &mut spellings,
-        &mut total_bytes,
-    )?;
+        files: Vec::new(),
+        directories: Vec::new(),
+        links: Vec::new(),
+        spellings: HashMap::new(),
+        total_bytes: 0,
+    };
 
-    files.sort_by(|a, b| compare_portable_paths(a, b));
-    directories.sort_by(|a, b| compare_portable_paths(a, b));
-    links.sort_by(|a, b| compare_portable_paths(a, b));
-    Ok(RepositoryInventory {
-        files,
-        directories,
-        links,
-        total_bytes,
-    })
+    walk_visit(&mut state, "")?;
+
+    Ok(RepositoryInventory::sorted(
+        state.files,
+        state.directories,
+        state.links,
+        state.total_bytes,
+    ))
 }
 
 fn portable_rel_from_root(root: &Path, path: &Path) -> Option<String> {
-    let rel = path.strip_prefix(root).ok()?;
-    let mut parts = Vec::new();
-    for comp in rel.components() {
-        let s = comp.as_os_str().to_string_lossy();
-        if !s.is_empty() && s != "." {
-            parts.push(s.into_owned());
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    crate::scan::to_portable_rel(root, path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,24 +244,111 @@ fn read_git_index_tracked_files(root: &Path) -> Option<Vec<String>> {
     parse_git_index_bytes(&bytes)
 }
 
+fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_be_bytes(slice))
+}
+
 fn parse_git_index_bytes(bytes: &[u8]) -> Option<Vec<String>> {
-    if bytes.len() < 12 || &bytes[0..4] != b"DIRC" {
+    if bytes.get(0..4) != Some(b"DIRC") {
         return None;
     }
-    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let version = read_be_u32(bytes, 4)?;
     if !matches!(version, 2..=4) {
         return None;
     }
-    let entry_count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
-    // Support standard 20-byte SHA-1 object IDs and 32-byte SHA-256 object IDs.
-    // Even when `entry_count == 0`, we MUST still validate trailing extensions and checksum
-    // so split indexes (`link` extension) fail closed instead of looking empty.
+    let entry_count = read_be_u32(bytes, 8)? as usize;
     for oid_len in [20usize, 32usize] {
         if let Some(paths) = parse_git_index_entries(bytes, version, entry_count, oid_len) {
             return Some(paths);
         }
     }
     None
+}
+
+fn validate_git_index_extensions(
+    bytes: &[u8],
+    mut pos: usize,
+    checksum_start: usize,
+) -> Option<()> {
+    while pos < checksum_start {
+        if pos.checked_add(8)? > checksum_start {
+            return None;
+        }
+        let sig = bytes.get(pos..pos + 4)?;
+        if !sig.iter().all(|b| b.is_ascii_alphabetic()) || sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_size = read_be_u32(bytes, pos + 4)? as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_size)?;
+        if pos > checksum_start {
+            return None;
+        }
+    }
+    (pos == checksum_start).then_some(())
+}
+
+fn read_git_index_entry_path(
+    bytes: &[u8],
+    version: u32,
+    entry_start: usize,
+    mut pos: usize,
+    checksum_start: usize,
+    name_len_hint: usize,
+    prev_path: &mut Vec<u8>,
+) -> Option<(Vec<u8>, usize)> {
+    if version == 4 {
+        let mut b = *bytes.get(pos)?;
+        pos += 1;
+        let mut strip_len = (b & 0x7f) as usize;
+        while (b & 0x80) != 0 {
+            b = *bytes.get(pos)?;
+            pos += 1;
+            strip_len = strip_len
+                .checked_add(1)?
+                .checked_shl(7)?
+                .checked_add((b & 0x7f) as usize)?;
+        }
+        let nul_rel = bytes
+            .get(pos..checksum_start)?
+            .iter()
+            .position(|&c| c == 0)?;
+        let suffix = bytes.get(pos..pos + nul_rel)?;
+        pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+        let prefix_len = prev_path.len().checked_sub(strip_len)?;
+        let mut full = Vec::with_capacity(prefix_len.checked_add(suffix.len())?);
+        full.extend_from_slice(prev_path.get(..prefix_len)?);
+        full.extend_from_slice(suffix);
+        if name_len_hint < 0x0fff && full.len() != name_len_hint {
+            return None;
+        }
+        *prev_path = full.clone();
+        Some((full, pos))
+    } else {
+        let nul_rel = bytes
+            .get(pos..checksum_start)?
+            .iter()
+            .position(|&c| c == 0)?;
+        if name_len_hint < 0x0fff && nul_rel != name_len_hint {
+            return None;
+        }
+        let raw = bytes.get(pos..pos + nul_rel)?.to_vec();
+        pos = pos.checked_add(nul_rel)?.checked_add(1)?;
+        let entry_len = pos - entry_start;
+        let rem = entry_len % 8;
+        if rem != 0 {
+            pos = pos.checked_add(8 - rem)?;
+        }
+        if pos > checksum_start {
+            return None;
+        }
+        Some((raw, pos))
+    }
 }
 
 fn parse_git_index_entries(
@@ -277,7 +361,6 @@ fn parse_git_index_entries(
     if checksum_start < 12 {
         return None;
     }
-    // Fixed prefix per entry: 40 bytes stat fields + `oid_len` bytes OID + 2 bytes flags.
     let fixed_len = 40usize.checked_add(oid_len)?.checked_add(2)?;
     let mut pos = 12usize;
     let mut tracked = Vec::with_capacity(entry_count.min(4096));
@@ -289,7 +372,7 @@ fn parse_git_index_entries(
         if flags_offset.checked_add(2)? > checksum_start {
             return None;
         }
-        let flags = u16::from_be_bytes([bytes[flags_offset], bytes[flags_offset + 1]]);
+        let flags = read_be_u16(bytes, flags_offset)?;
         pos = entry_start.checked_add(fixed_len)?;
         if version >= 3 && (flags & 0x4000) != 0 {
             if pos.checked_add(2)? > checksum_start {
@@ -299,66 +382,21 @@ fn parse_git_index_entries(
         }
 
         let name_len_hint = (flags & 0x0fff) as usize;
-        let path_bytes: Vec<u8> = if version == 4 {
-            let mut b = *bytes.get(pos)?;
-            pos += 1;
-            let mut strip_len = (b & 0x7f) as usize;
-            while (b & 0x80) != 0 {
-                b = *bytes.get(pos)?;
-                pos += 1;
-                strip_len = strip_len
-                    .checked_add(1)?
-                    .checked_shl(7)?
-                    .checked_add((b & 0x7f) as usize)?;
-            }
-            let nul_rel = bytes
-                .get(pos..checksum_start)?
-                .iter()
-                .position(|&c| c == 0)?;
-            let suffix = &bytes[pos..pos + nul_rel];
-            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
-            let prefix_len = prev_path.len().checked_sub(strip_len)?;
-            // Reconstruct the full v4 pathname as raw bytes BEFORE UTF-8 decoding because Git's
-            // byte-level prefix compression can split a multi-byte UTF-8 character across entries
-            // (e.g. `src/é.js` followed by `src/ê.js`).
-            let mut full = Vec::with_capacity(prefix_len.checked_add(suffix.len())?);
-            full.extend_from_slice(&prev_path[..prefix_len]);
-            full.extend_from_slice(suffix);
-            if name_len_hint < 0x0fff && full.len() != name_len_hint {
-                return None;
-            }
-            prev_path = full.clone();
-            full
-        } else {
-            let nul_rel = bytes
-                .get(pos..checksum_start)?
-                .iter()
-                .position(|&c| c == 0)?;
-            if name_len_hint < 0x0fff && nul_rel != name_len_hint {
-                return None;
-            }
-            let raw = bytes[pos..pos + nul_rel].to_vec();
-            pos = pos.checked_add(nul_rel)?.checked_add(1)?;
-            let entry_len = pos - entry_start;
-            let rem = entry_len % 8;
-            if rem != 0 {
-                pos = pos.checked_add(8 - rem)?;
-            }
-            if pos > checksum_start {
-                return None;
-            }
-            raw
-        };
+        let (path_bytes, next_pos) = read_git_index_entry_path(
+            bytes,
+            version,
+            entry_start,
+            pos,
+            checksum_start,
+            name_len_hint,
+            &mut prev_path,
+        )?;
+        pos = next_pos;
 
-        // Split-index replacement entries carry an empty path, and non-UTF-8 index paths
-        // cannot be losslessly reconstructed as Rust strings; fail closed to disk fallback.
         if path_bytes.is_empty() {
             return None;
         }
-        let path = std::str::from_utf8(&path_bytes).ok()?.to_string();
-        // Git index paths always use `/` as the directory separator; preserve literal backslashes
-        // in Unix filenames instead of rewriting them to `/`.
-        let rel = path;
+        let rel = std::str::from_utf8(&path_bytes).ok()?.to_string();
         if rel.starts_with('/')
             || (cfg!(windows) && rel.contains('\\'))
             || rel
@@ -370,34 +408,7 @@ fn parse_git_index_entries(
         tracked.push(rel);
     }
 
-    // Walk trailing Git index extensions up to the checksum boundary and fail closed on
-    // split-index (`link`) or sparse-directory (`sdir`) extensions whose full tracked file set
-    // is not self-contained in `.git/index`.
-    while pos < checksum_start {
-        if pos.checked_add(8)? > checksum_start {
-            return None;
-        }
-        let sig = &bytes[pos..pos + 4];
-        if !sig.iter().all(|b| b.is_ascii_alphabetic()) {
-            return None;
-        }
-        if sig == b"link" || sig == b"sdir" {
-            return None;
-        }
-        let ext_size = u32::from_be_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
-        ]) as usize;
-        pos = pos.checked_add(8)?.checked_add(ext_size)?;
-        if pos > checksum_start {
-            return None;
-        }
-    }
-    if pos != checksum_start {
-        return None;
-    }
+    validate_git_index_extensions(bytes, pos, checksum_start)?;
     Some(tracked)
 }
 
@@ -470,10 +481,9 @@ fn git_config_core_ignorecase(root: &Path) -> bool {
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('[')
-            && let Some(end) = rest.find(']')
+            && let Some((header, _)) = rest.split_once(']')
         {
-            let header = rest[..end].trim();
-            in_core = header.eq_ignore_ascii_case("core");
+            in_core = header.trim().eq_ignore_ascii_case("core");
             continue;
         }
         if !in_core {
@@ -566,9 +576,7 @@ fn resolve_case_insensitive_disk_path(root: &Path, rel: &str) -> Result<Option<S
                 Err(e) => return Err(format!("{rel}: {e}")),
             };
             if crate::scan::is_symlink_or_reparse_dir(&meta) {
-                // Never traverse into a symlink; return the path with the symlink ancestor so the
-                // caller's ancestor check enforces `UNSUPPORTED_REPOSITORY_SYMLINK` / `links`.
-                for rest in &parts[idx + 1..] {
+                for rest in parts.iter().skip(idx + 1) {
                     resolved_parts.push((*rest).to_string());
                 }
                 return Ok(Some(resolved_parts.join("/")));
@@ -581,39 +589,187 @@ fn resolve_case_insensitive_disk_path(root: &Path, rel: &str) -> Result<Option<S
     Ok(Some(resolved_parts.join("/")))
 }
 
-/// Walks a verified Git repository respecting root + nested `.gitignore`, `.git/info/exclude`,
-/// and `.assertledgerignore` deterministically across machines (`git_global(false)`,
-/// `parents(false)`, `require_git(true)`), while retaining all Git-tracked files from
-/// `tracked_paths` and strictly preserving fail-closed `UNSUPPORTED_REPOSITORY_SYMLINK` and
-/// `PORTABLE_PATH_COLLISION` guarantees.
-fn walk_files_gitignore_aware_with_tracked(
+enum AncestorCheck {
+    Ok,
+    Skip,
+}
+
+fn check_tracked_ancestors(
+    root: &Path,
+    rel: &str,
+    collect_links: bool,
+    links: &mut Vec<String>,
+    spellings: &mut HashMap<String, String>,
+) -> Result<AncestorCheck, String> {
+    let mut prefix = String::new();
+    let parts: Vec<&str> = rel.split('/').collect();
+    for dir_part in parts.iter().take(parts.len().saturating_sub(1)) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(dir_part);
+        let ancestor_full = root.join(&prefix);
+        match std::fs::symlink_metadata(&ancestor_full) {
+            Ok(m) => {
+                if crate::scan::is_symlink_or_reparse_dir(&m) {
+                    if !collect_links {
+                        return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+                    }
+                    if !links.contains(&prefix) {
+                        links.push(prefix.clone());
+                    }
+                    return Ok(AncestorCheck::Skip);
+                }
+                if !m.file_type().is_dir() {
+                    return Ok(AncestorCheck::Skip);
+                }
+                let dir_key = portable_path_key(&prefix)?;
+                if let Some(existing) = spellings.get(&dir_key) {
+                    if existing != &prefix {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        let same_disk_entry = node_realpath(&root.join(existing))
+                            .ok()
+                            .zip(node_realpath(&ancestor_full).ok())
+                            .is_some_and(|(a, b)| a == b);
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        let same_disk_entry = false;
+                        if !same_disk_entry {
+                            return Err("PORTABLE_PATH_COLLISION".to_string());
+                        }
+                    }
+                } else {
+                    spellings.insert(dir_key, prefix.clone());
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(AncestorCheck::Skip);
+            }
+            Err(e) => return Err(format!("{prefix}: {e}")),
+        }
+    }
+    Ok(AncestorCheck::Ok)
+}
+
+struct TrackedMergeState<'a> {
+    files: &'a mut Vec<String>,
+    links: &'a mut Vec<String>,
+    spellings: &'a mut HashMap<String, String>,
+    total_bytes: &'a mut u64,
+}
+
+fn merge_tracked_git_files(
     root: &Path,
     excludes: &HashSet<String>,
     collect_links: bool,
+    core_ignorecase: bool,
     tracked_paths: &[String],
-) -> Result<RepositoryInventory, String> {
-    // Reject symlinked or non-regular (e.g. FIFO/socket/dir) root ignore files before
-    // `ignore::WalkBuilder` can open them (opening a Unix FIFO would block indefinitely).
-    match inspect_dir_ignore_files(root) {
-        DirIgnoreFilesStatus::Ok => {}
-        DirIgnoreFilesStatus::Symlink => {
+    state: &mut TrackedMergeState<'_>,
+) -> Result<(), String> {
+    let mut seen_files: HashSet<String> = state.files.iter().cloned().collect();
+    for raw_rel in tracked_paths {
+        if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
+            continue;
+        }
+        let rel = if core_ignorecase {
+            let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
+                continue;
+            };
+            disk_rel
+        } else {
+            match std::fs::symlink_metadata(root.join(raw_rel)) {
+                Ok(_) => raw_rel.clone(),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(format!("{raw_rel}: {e}")),
+            }
+        };
+        if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
+            continue;
+        }
+        if matches!(
+            check_tracked_ancestors(root, &rel, collect_links, state.links, state.spellings)?,
+            AncestorCheck::Skip
+        ) {
+            continue;
+        }
+        let full = root.join(&rel);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(m) => m,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("{rel}: {e}")),
+        };
+        if crate::scan::is_symlink_or_reparse_dir(&meta) {
             if !collect_links {
                 return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
             }
-            return walk_files(root, excludes, collect_links, None);
+            let key = portable_path_key(&rel)?;
+            if let Some(existing) = state.spellings.get(&key)
+                && existing != &rel
+            {
+                return Err("PORTABLE_PATH_COLLISION".to_string());
+            }
+            state.spellings.insert(key, rel.clone());
+            if !state.links.contains(&rel) {
+                state.links.push(rel);
+            }
+            continue;
         }
-        DirIgnoreFilesStatus::NonRegular => {
-            return walk_files(root, excludes, collect_links, None);
+        if !meta.file_type().is_file() {
+            continue;
         }
+        let key = portable_path_key(&rel)?;
+        if let Some(existing) = state.spellings.get(&key) {
+            if existing == &rel {
+                continue;
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                if let (Ok(a), Ok(b)) = (node_realpath(&root.join(existing)), node_realpath(&full))
+                    && a == b
+                {
+                    continue;
+                }
+            }
+            return Err("PORTABLE_PATH_COLLISION".to_string());
+        }
+        state.spellings.insert(key, rel.clone());
+        *state.total_bytes = state.total_bytes.saturating_add(meta.len());
+        seen_files.insert(rel.clone());
+        state.files.push(rel);
     }
+    Ok(())
+}
 
-    let mut files = Vec::new();
-    let mut directories = Vec::new();
-    let mut links = Vec::new();
-    let mut spellings: HashMap<String, String> = HashMap::new();
-    let mut total_bytes = 0u64;
+struct GitIgnoreWalkerHandles {
+    fatal_err: Arc<Mutex<Option<String>>>,
+    fallback_to_disk: Arc<std::sync::atomic::AtomicBool>,
+    collected_links: Arc<Mutex<Vec<String>>>,
+}
 
-    let core_ignorecase = git_config_core_ignorecase(root);
+fn configure_gitignore_walk_builder(
+    root: &Path,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    core_ignorecase: bool,
+) -> (WalkBuilder, GitIgnoreWalkerHandles) {
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -639,7 +795,7 @@ fn walk_files_gitignore_aware_with_tracked(
     let fallback_cb = Arc::clone(&fallback_to_disk);
     let links_cb = Arc::clone(&collected_links);
 
-    let walker = builder.filter_entry(move |entry| {
+    builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
@@ -717,269 +873,200 @@ fn walk_files_gitignore_aware_with_tracked(
         true
     });
 
-    for result in walker.build() {
-        if let Some(err) = fatal_err.lock().ok().and_then(|mut g| g.take()) {
-            return Err(err);
-        }
-        if fallback_to_disk.load(std::sync::atomic::Ordering::Acquire) {
-            return walk_files(root, excludes, collect_links, None);
-        }
-        match result {
-            Ok(entry) => {
-                if entry.depth() == 0 {
-                    continue;
-                }
-                let path = entry.path();
-                let Some(relative) = portable_rel_from_root(root, path) else {
-                    continue;
-                };
-                let key = portable_path_key(&relative)?;
-                if let Some(existing) = spellings.get(&key)
-                    && existing != &relative
-                {
-                    return Err("PORTABLE_PATH_COLLISION".to_string());
-                }
-                spellings.insert(key, relative.clone());
+    (
+        builder,
+        GitIgnoreWalkerHandles {
+            fatal_err,
+            fallback_to_disk,
+            collected_links,
+        },
+    )
+}
 
-                let meta = match std::fs::symlink_metadata(path) {
-                    Ok(m) => m,
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::PermissionDenied
-                            && path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(crate::scan::is_standard_noisy_dir_name) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(format!("{relative}: {e}")),
-                };
-                if crate::scan::is_symlink_or_reparse_dir(&meta) {
-                    if !collect_links {
-                        return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
-                    }
-                    links.push(relative);
-                    continue;
-                }
-                let ft = meta.file_type();
-                if ft.is_dir() {
-                    directories.push(relative);
-                } else if ft.is_file() {
-                    total_bytes = total_bytes.saturating_add(meta.len());
-                    files.push(relative);
-                }
+struct GitignoreWalkAccumulator {
+    files: Vec<String>,
+    directories: Vec<String>,
+    links: Vec<String>,
+    spellings: HashMap<String, String>,
+    total_bytes: u64,
+}
+
+fn process_gitignore_walk_result(
+    root: &Path,
+    collect_links: bool,
+    result: Result<ignore::DirEntry, ignore::Error>,
+    acc: &mut GitignoreWalkAccumulator,
+) -> Result<(), String> {
+    match result {
+        Ok(entry) => {
+            if entry.depth() == 0 {
+                return Ok(());
             }
-            Err(err) => {
-                if let Some(io_err) = err.io_error() {
-                    let is_noisy_perm = io_err.kind() == std::io::ErrorKind::PermissionDenied
-                        && err.to_string().split(['/', '\\']).any(|seg| {
-                            crate::scan::is_standard_noisy_dir_name(seg.trim_end_matches(':'))
-                        });
-                    if !is_noisy_perm {
-                        return Err(err.to_string());
-                    }
-                }
-            }
-        }
-    }
-    if let Some(err) = fatal_err.lock().ok().and_then(|mut g| g.take()) {
-        return Err(err);
-    }
-    if fallback_to_disk.load(std::sync::atomic::Ordering::Acquire) {
-        return walk_files(root, excludes, collect_links, None);
-    }
-    if collect_links && let Ok(mut guard) = collected_links.lock() {
-        for link in guard.drain(..) {
-            let key = portable_path_key(&link)?;
-            if let Some(existing) = spellings.get(&key)
-                && existing != &link
+            let path = entry.path();
+            let Some(relative) = portable_rel_from_root(root, path) else {
+                return Ok(());
+            };
+            let key = portable_path_key(&relative)?;
+            if let Some(existing) = acc.spellings.get(&key)
+                && existing != &relative
             {
                 return Err("PORTABLE_PATH_COLLISION".to_string());
             }
-            spellings.insert(key, link.clone());
-            links.push(link);
-        }
-    }
+            acc.spellings.insert(key, relative.clone());
 
-    // Preserve Git-tracked files even when they match `.gitignore` / `.git/info/exclude`
-    // patterns (per `docs/repository-audit.md`: ignore rules apply only to untracked files,
-    // while explicit `excludes`, symlink refusal, and portable-path checks still apply).
-    {
-        let mut seen_files: HashSet<String> = files.iter().cloned().collect();
-        for raw_rel in tracked_paths {
-            if seen_files.contains(raw_rel) || path_matches_excludes(raw_rel, excludes) {
-                continue;
-            }
-            let rel = if core_ignorecase {
-                let Some(disk_rel) = resolve_case_insensitive_disk_path(root, raw_rel)? else {
-                    continue;
-                };
-                disk_rel
-            } else {
-                match std::fs::symlink_metadata(root.join(raw_rel)) {
-                    Ok(_) => raw_rel.clone(),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(format!("{raw_rel}: {e}")),
-                }
-            };
-            if seen_files.contains(&rel) || path_matches_excludes(&rel, excludes) {
-                continue;
-            }
-            // Check every ancestor directory component for symlinks / NTFS junctions and
-            // register its portable path spelling so case-colliding directories (e.g.
-            // `generated/A/one.js` and `generated/a/two.js` under ignored `generated/`) still
-            // fail closed with `PORTABLE_PATH_COLLISION`.
-            let mut ancestor_missing = false;
-            let mut ancestor_symlink = false;
-            let mut prefix = String::new();
-            let parts: Vec<&str> = rel.split('/').collect();
-            for dir_part in &parts[..parts.len().saturating_sub(1)] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(dir_part);
-                let ancestor_full = root.join(&prefix);
-                match std::fs::symlink_metadata(&ancestor_full) {
-                    Ok(m) => {
-                        if crate::scan::is_symlink_or_reparse_dir(&m) {
-                            if !collect_links {
-                                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
-                            }
-                            if !links.contains(&prefix) {
-                                links.push(prefix.clone());
-                            }
-                            ancestor_symlink = true;
-                            break;
-                        }
-                        if !m.file_type().is_dir() {
-                            // Unstaged directory-to-file replacement: tracked descendants beneath
-                            // the former directory are absent on disk.
-                            ancestor_missing = true;
-                            break;
-                        }
-                        let dir_key = portable_path_key(&prefix)?;
-                        if let Some(existing) = spellings.get(&dir_key) {
-                            if existing != &prefix {
-                                #[cfg(any(windows, target_os = "macos"))]
-                                let same_disk_entry = node_realpath(&root.join(existing))
-                                    .ok()
-                                    .zip(node_realpath(&ancestor_full).ok())
-                                    .is_some_and(|(a, b)| a == b);
-                                #[cfg(not(any(windows, target_os = "macos")))]
-                                let same_disk_entry = false;
-                                if !same_disk_entry {
-                                    return Err("PORTABLE_PATH_COLLISION".to_string());
-                                }
-                            }
-                        } else {
-                            spellings.insert(dir_key, prefix.clone());
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        ancestor_missing = true;
-                        break;
-                    }
-                    Err(e) => return Err(format!("{prefix}: {e}")),
-                }
-            }
-            if ancestor_missing || ancestor_symlink {
-                continue;
-            }
-            let full = root.join(&rel);
-            let meta = match std::fs::symlink_metadata(&full) {
+            let meta = match std::fs::symlink_metadata(path) {
                 Ok(m) => m,
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                    ) =>
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(crate::scan::is_standard_noisy_dir_name) =>
                 {
-                    continue;
+                    return Ok(());
                 }
-                Err(e) => return Err(format!("{rel}: {e}")),
+                Err(e) => return Err(format!("{relative}: {e}")),
             };
             if crate::scan::is_symlink_or_reparse_dir(&meta) {
                 if !collect_links {
                     return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
                 }
-                let key = portable_path_key(&rel)?;
-                if let Some(existing) = spellings.get(&key)
-                    && existing != &rel
-                {
-                    return Err("PORTABLE_PATH_COLLISION".to_string());
-                }
-                spellings.insert(key, rel.clone());
-                if !links.contains(&rel) {
-                    links.push(rel);
-                }
-                continue;
+                acc.links.push(relative);
+                return Ok(());
             }
-            if !meta.file_type().is_file() {
-                continue;
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                acc.directories.push(relative);
+            } else if ft.is_file() {
+                acc.total_bytes = acc.total_bytes.saturating_add(meta.len());
+                acc.files.push(relative);
             }
-            let key = portable_path_key(&rel)?;
-            if let Some(existing) = spellings.get(&key) {
-                if existing == &rel {
-                    continue;
+        }
+        Err(err) => {
+            if let Some(io_err) = err.io_error() {
+                let is_noisy_perm = io_err.kind() == std::io::ErrorKind::PermissionDenied
+                    && err.to_string().split(['/', '\\']).any(|seg| {
+                        crate::scan::is_standard_noisy_dir_name(seg.trim_end_matches(':'))
+                    });
+                if !is_noisy_perm {
+                    return Err(err.to_string());
                 }
-                #[cfg(any(windows, target_os = "macos"))]
-                {
-                    if let (Ok(a), Ok(b)) =
-                        (node_realpath(&root.join(existing)), node_realpath(&full))
-                        && a == b
-                    {
-                        continue;
-                    }
-                }
-                return Err("PORTABLE_PATH_COLLISION".to_string());
             }
-            spellings.insert(key, rel.clone());
-            total_bytes = total_bytes.saturating_add(meta.len());
-            seen_files.insert(rel.clone());
-            files.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// Walks a verified Git repository respecting root + nested `.gitignore`, `.git/info/exclude`,
+/// and `.assertledgerignore` deterministically across machines (`git_global(false)`,
+/// `parents(false)`, `require_git(true)`), while retaining all Git-tracked files from
+/// `tracked_paths` and strictly preserving fail-closed `UNSUPPORTED_REPOSITORY_SYMLINK` and
+/// `PORTABLE_PATH_COLLISION` guarantees.
+fn walk_files_gitignore_aware_with_tracked(
+    root: &Path,
+    excludes: &HashSet<String>,
+    collect_links: bool,
+    tracked_paths: &[String],
+) -> Result<RepositoryInventory, String> {
+    match inspect_dir_ignore_files(root) {
+        DirIgnoreFilesStatus::Ok => {}
+        DirIgnoreFilesStatus::Symlink => {
+            if !collect_links {
+                return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
+            }
+            return walk_files(root, excludes, collect_links, None);
+        }
+        DirIgnoreFilesStatus::NonRegular => {
+            return walk_files(root, excludes, collect_links, None);
         }
     }
 
-    files.sort_by(|a, b| compare_portable_paths(a, b));
-    directories.sort_by(|a, b| compare_portable_paths(a, b));
-    links.sort_by(|a, b| compare_portable_paths(a, b));
-    Ok(RepositoryInventory {
-        files,
-        directories,
-        links,
-        total_bytes,
-    })
+    let mut acc = GitignoreWalkAccumulator {
+        files: Vec::new(),
+        directories: Vec::new(),
+        links: Vec::new(),
+        spellings: HashMap::new(),
+        total_bytes: 0,
+    };
+
+    let core_ignorecase = git_config_core_ignorecase(root);
+    let (builder, handles) =
+        configure_gitignore_walk_builder(root, excludes, collect_links, core_ignorecase);
+
+    for result in builder.build() {
+        if let Some(err) = handles.fatal_err.lock().ok().and_then(|mut g| g.take()) {
+            return Err(err);
+        }
+        if handles
+            .fallback_to_disk
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return walk_files(root, excludes, collect_links, None);
+        }
+        process_gitignore_walk_result(root, collect_links, result, &mut acc)?;
+    }
+    if let Some(err) = handles.fatal_err.lock().ok().and_then(|mut g| g.take()) {
+        return Err(err);
+    }
+    if handles
+        .fallback_to_disk
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return walk_files(root, excludes, collect_links, None);
+    }
+    if collect_links && let Ok(mut guard) = handles.collected_links.lock() {
+        for link in guard.drain(..) {
+            let key = portable_path_key(&link)?;
+            if let Some(existing) = acc.spellings.get(&key)
+                && existing != &link
+            {
+                return Err("PORTABLE_PATH_COLLISION".to_string());
+            }
+            acc.spellings.insert(key, link.clone());
+            acc.links.push(link);
+        }
+    }
+
+    let mut merge_state = TrackedMergeState {
+        files: &mut acc.files,
+        links: &mut acc.links,
+        spellings: &mut acc.spellings,
+        total_bytes: &mut acc.total_bytes,
+    };
+    merge_tracked_git_files(
+        root,
+        excludes,
+        collect_links,
+        core_ignorecase,
+        tracked_paths,
+        &mut merge_state,
+    )?;
+
+    Ok(RepositoryInventory::sorted(
+        acc.files,
+        acc.directories,
+        acc.links,
+        acc.total_bytes,
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk_visit(
-    root: &Path,
-    rel_dir: &str,
-    excludes: &HashSet<String>,
+struct WalkVisitState<'a> {
+    root: &'a Path,
+    excludes: &'a HashSet<String>,
     collect_links: bool,
-    filter: Option<&dyn Fn(&str) -> bool>,
-    files: &mut Vec<String>,
-    directories: &mut Vec<String>,
-    links: &mut Vec<String>,
-    spellings: &mut HashMap<String, String>,
-    total_bytes: &mut u64,
-) -> Result<(), String> {
+    filter: Option<&'a dyn Fn(&str) -> bool>,
+    files: Vec<String>,
+    directories: Vec<String>,
+    links: Vec<String>,
+    spellings: HashMap<String, String>,
+    total_bytes: u64,
+}
+
+fn walk_visit(state: &mut WalkVisitState<'_>, rel_dir: &str) -> Result<(), String> {
     let dir = if rel_dir.is_empty() {
-        root.to_path_buf()
+        state.root.to_path_buf()
     } else {
-        root.join(rel_dir)
+        state.root.join(rel_dir)
     };
     let dir_label = if rel_dir.is_empty() { "." } else { rel_dir };
     let mut names: Vec<String> = Vec::new();
@@ -1009,23 +1096,23 @@ fn walk_visit(
         } else {
             format!("{rel_dir}/{name}")
         };
-        if let Some(f) = filter
+        if let Some(f) = state.filter
             && !f(&relative)
         {
             continue;
         }
         if let Ok(entry_key) = portable_path_key(&name)
-            && excludes.contains(&entry_key)
+            && state.excludes.contains(&entry_key)
         {
             continue;
         }
         if relative.contains('/')
             && let Ok(rel_key) = portable_path_key(&relative)
-            && excludes.contains(&rel_key)
+            && state.excludes.contains(&rel_key)
         {
             continue;
         }
-        let full = root.join(&relative);
+        let full = state.root.join(&relative);
         let meta = match std::fs::symlink_metadata(&full) {
             Ok(m) => m,
             Err(e)
@@ -1037,38 +1124,27 @@ fn walk_visit(
             Err(e) => return Err(format!("{relative}: {e}")),
         };
         let key = portable_path_key(&relative)?;
-        if let Some(existing) = spellings.get(&key)
+        if let Some(existing) = state.spellings.get(&key)
             && existing != &relative
         {
             return Err("PORTABLE_PATH_COLLISION".to_string());
         }
-        spellings.insert(key, relative.clone());
+        state.spellings.insert(key, relative.clone());
 
         let ft = meta.file_type();
         if crate::scan::is_symlink_or_reparse_dir(&meta) {
-            if !collect_links {
+            if !state.collect_links {
                 return Err("UNSUPPORTED_REPOSITORY_SYMLINK".to_string());
             }
-            links.push(relative);
+            state.links.push(relative);
             continue;
         }
         if ft.is_dir() {
-            directories.push(relative.clone());
-            walk_visit(
-                root,
-                &relative,
-                excludes,
-                collect_links,
-                filter,
-                files,
-                directories,
-                links,
-                spellings,
-                total_bytes,
-            )?;
+            state.directories.push(relative.clone());
+            walk_visit(state, &relative)?;
         } else if ft.is_file() {
-            *total_bytes = total_bytes.saturating_add(meta.len());
-            files.push(relative);
+            state.total_bytes = state.total_bytes.saturating_add(meta.len());
+            state.files.push(relative);
         }
     }
     Ok(())
@@ -1130,9 +1206,9 @@ pub fn assess_repository_links(
         omitted: Vec::new(),
         unbounded: Vec::new(),
     };
-    if links.is_empty() {
+    let Some(first_link) = links.first() else {
         return Ok(assessment);
-    }
+    };
     for link in links {
         if link_escapes_root(root, link) {
             assessment.refused = Some((link.clone(), "REPOSITORY_LINK_ESCAPES_ROOT".to_string()));
@@ -1140,7 +1216,7 @@ pub fn assess_repository_links(
         }
     }
     let Some(closure_roots) = roots else {
-        assessment.refused = Some((links[0].clone(), "TEST_CLOSURE_UNSUPPORTED".to_string()));
+        assessment.refused = Some((first_link.clone(), "TEST_CLOSURE_UNSUPPORTED".to_string()));
         return Ok(assessment);
     };
     let input = TestClosureInput {
@@ -1164,7 +1240,7 @@ pub fn assess_repository_links(
         return Ok(assessment);
     }
     if strict_unbounded && !assessment.unbounded.is_empty() {
-        assessment.refused = Some((links[0].clone(), "TEST_CLOSURE_UNBOUNDED".to_string()));
+        assessment.refused = Some((first_link.clone(), "TEST_CLOSURE_UNBOUNDED".to_string()));
         return Ok(assessment);
     }
     assessment.omitted = links.to_vec();
@@ -1192,67 +1268,12 @@ fn language_for_file(file: &str) -> Option<&'static str> {
 fn detect_framework_evidence(file: &str, text: &str, frameworks: &mut BTreeSet<String>) {
     let lower = file.to_ascii_lowercase();
     if lower == "package.json" || lower.ends_with("/package.json") {
-        if let Ok(parsed) = serde_json::from_str::<Value>(text)
-            && let Some(obj) = parsed.as_object()
-        {
-            for section in [
-                "dependencies",
-                "devDependencies",
-                "peerDependencies",
-                "optionalDependencies",
-            ] {
-                if let Some(deps) = obj.get(section).and_then(Value::as_object) {
-                    if deps.contains_key("vitest") {
-                        frameworks.insert("vitest".to_string());
-                    }
-                    if deps.contains_key("jest") || deps.contains_key("@jest/globals") {
-                        frameworks.insert("jest".to_string());
-                    }
-                }
-            }
-            if let Some(test_script) = obj
-                .get("scripts")
-                .and_then(Value::as_object)
-                .and_then(|s| s.get("test"))
-                .and_then(Value::as_str)
-            {
-                if test_script.contains("node --test") {
-                    frameworks.insert("node:test".to_string());
-                }
-                if test_script.contains("bun test") {
-                    frameworks.insert("bun:test".to_string());
-                }
-                if test_script.contains("vitest") {
-                    frameworks.insert("vitest".to_string());
-                }
-                if test_script.contains("jest") {
-                    frameworks.insert("jest".to_string());
-                }
-            }
-        }
+        crate::scan::detect_package_json_frameworks(text, frameworks, false);
         return;
     }
 
-    if is_audit_javascript(file)
-        && let Ok(specifiers) = init_javascript_module_specifiers(text, file)
-    {
-        for spec in specifiers {
-            match spec.as_str() {
-                "node:test" => {
-                    frameworks.insert("node:test".to_string());
-                }
-                "bun:test" => {
-                    frameworks.insert("bun:test".to_string());
-                }
-                "vitest" => {
-                    frameworks.insert("vitest".to_string());
-                }
-                "@jest/globals" => {
-                    frameworks.insert("jest".to_string());
-                }
-                _ => {}
-            }
-        }
+    if is_audit_javascript(file) {
+        crate::scan::detect_js_test_frameworks(text, file, frameworks, false);
     }
     if lower.ends_with(".py") && (text.contains("import pytest") || text.contains("from pytest")) {
         frameworks.insert("pytest".to_string());
@@ -1570,11 +1591,11 @@ fn associated_audit_tests(source: &str, tests: &[String]) -> Vec<String> {
 }
 
 fn audit_module_prefix(file: &str) -> String {
-    let segs: Vec<&str> = file.split('/').collect();
-    if segs.len() > 2 {
-        format!("{}/{}", segs[0], segs[1])
-    } else {
-        segs.first().copied().unwrap_or(file).to_string()
+    let mut segs = file.split('/');
+    match (segs.next(), segs.next(), segs.next()) {
+        (Some(first), Some(second), Some(_)) => format!("{first}/{second}"),
+        (Some(first), _, _) => first.to_string(),
+        _ => file.to_string(),
     }
 }
 
@@ -1582,6 +1603,90 @@ fn audit_module_prefix(file: &str) -> String {
 pub struct RepositoryAuditOptions {
     pub no_git: bool,
     pub excludes: Option<Vec<String>>,
+}
+
+fn build_audit_files_and_modules(
+    files: &[String],
+    file_contents: &IndexMap<String, Vec<u8>>,
+    ast_by_file: &HashMap<String, AuditAstResult>,
+    test_identifiers: &HashSet<String>,
+) -> (Vec<Value>, Vec<Value>) {
+    let test_files: Vec<String> = files.iter().filter(|f| is_audit_test(f)).cloned().collect();
+    let mut audit_files: Vec<Value> = Vec::with_capacity(files.len());
+    let mut module_buckets: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
+
+    for file in files {
+        let ast = ast_by_file.get(file);
+        let assoc = if is_audit_test(file) {
+            Vec::new()
+        } else {
+            associated_audit_tests(file, &test_files)
+        };
+        let bytes_len = file_contents.get(file).map_or(0, Vec::len);
+        let no_obs: Option<Vec<String>> = ast.map(|a| {
+            a.exports
+                .iter()
+                .filter(|name| name.as_str() != "default" && !test_identifiers.contains(*name))
+                .cloned()
+                .collect()
+        });
+        let weak_list: Option<Vec<Value>> = ast.map(|a| {
+            a.weak
+                .iter()
+                .map(|(cat, cnt)| json!({ "category": cat, "count": cnt }))
+                .collect()
+        });
+        let weak_sum: usize = ast.map_or(0, |a| a.weak.values().sum());
+        let dp = ast.map_or(0, |a| a.decision_points);
+        let no_obs_len = no_obs.as_ref().map_or(0, Vec::len);
+        module_buckets
+            .entry(audit_module_prefix(file))
+            .or_default()
+            .push((dp, no_obs_len, weak_sum));
+
+        audit_files.push(json!({
+            "path": file,
+            "language": language_for_file(file),
+            "supported": ast.is_some(),
+            "bytes": bytes_len,
+            "decisionPoints": ast.map(|a| a.decision_points),
+            "declaredExports": ast.map(|a| &a.exports),
+            "noObservedTestReference": no_obs,
+            "associatedTests": assoc,
+            "sourceChangedAfterAssociatedTest": Value::Null,
+            "commitsInWindow": Value::Null,
+            "fixCommitsInWindow": Value::Null,
+            "weakAssertions": weak_list,
+        }));
+    }
+
+    let mut ranked: Vec<(String, usize, [usize; 6])> = module_buckets
+        .into_iter()
+        .map(|(prefix, members)| {
+            let dp: usize = members.iter().map(|m| m.0).sum();
+            let unref: usize = members.iter().map(|m| m.1).sum();
+            let weak: usize = members.iter().map(|m| m.2).sum();
+            (prefix, members.len(), [dp, unref, 0, 0, 0, weak])
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| compare_portable_paths(&a.0, &b.0))
+    });
+    let modules: Vec<Value> = ranked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (prefix, count, tuple))| {
+            json!({
+                "pathPrefix": prefix,
+                "files": count,
+                "factualTuple": tuple,
+                "rank": idx + 1,
+            })
+        })
+        .collect();
+
+    (audit_files, modules)
 }
 
 /// Port of `auditRepository(rootInput, options)` (`src/engine/index.ts:4535`).
@@ -1642,91 +1747,8 @@ pub async fn audit_repository(
     }
     reason_codes.insert("VERIFICATION_REQUEST_UNAVAILABLE".to_string());
 
-    let test_files: Vec<String> = inv
-        .files
-        .iter()
-        .filter(|f| is_audit_test(f))
-        .cloned()
-        .collect();
-
-    let mut audit_files: Vec<Value> = Vec::with_capacity(inv.files.len());
-    let mut module_buckets: HashMap<String, Vec<(usize, usize, usize)>> = HashMap::new();
-
-    for file in &inv.files {
-        let ast = ast_by_file.get(file);
-        let assoc = if is_audit_test(file) {
-            Vec::new()
-        } else {
-            associated_audit_tests(file, &test_files)
-        };
-        let bytes_len = file_contents.get(file).map_or(0, Vec::len);
-        let no_obs: Option<Vec<String>> = ast.map(|a| {
-            a.exports
-                .iter()
-                .filter(|name| name.as_str() != "default" && !test_identifiers.contains(*name))
-                .cloned()
-                .collect()
-        });
-        let weak_list: Option<Vec<Value>> = ast.map(|a| {
-            a.weak
-                .iter()
-                .map(|(cat, cnt)| json!({ "category": cat, "count": cnt }))
-                .collect()
-        });
-        let weak_sum: usize = ast.map_or(0, |a| a.weak.values().sum());
-        let dp = ast.map_or(0, |a| a.decision_points);
-        let no_obs_len = no_obs.as_ref().map_or(0, Vec::len);
-        module_buckets
-            .entry(audit_module_prefix(file))
-            .or_default()
-            .push((dp, no_obs_len, weak_sum));
-
-        audit_files.push(json!({
-            "path": file,
-            "language": language_for_file(file),
-            "supported": ast.is_some(),
-            "bytes": bytes_len,
-            "decisionPoints": ast.map(|a| a.decision_points),
-            "declaredExports": ast.map(|a| &a.exports),
-            "noObservedTestReference": no_obs,
-            "associatedTests": assoc,
-            "sourceChangedAfterAssociatedTest": Value::Null,
-            "commitsInWindow": Value::Null,
-            "fixCommitsInWindow": Value::Null,
-            "weakAssertions": weak_list,
-        }));
-    }
-
-    let mut ranked: Vec<(String, usize, [usize; 6])> = module_buckets
-        .into_iter()
-        .map(|(prefix, members)| {
-            let dp: usize = members.iter().map(|m| m.0).sum();
-            let unref: usize = members.iter().map(|m| m.1).sum();
-            let weak: usize = members.iter().map(|m| m.2).sum();
-            (prefix, members.len(), [dp, unref, 0, 0, 0, weak])
-        })
-        .collect();
-    ranked.sort_by(|a, b| {
-        for i in 0..6 {
-            let ord = b.2[i].cmp(&a.2[i]);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        compare_portable_paths(&a.0, &b.0)
-    });
-    let modules: Vec<Value> = ranked
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (prefix, count, tuple))| {
-            json!({
-                "pathPrefix": prefix,
-                "files": count,
-                "factualTuple": tuple,
-                "rank": idx + 1,
-            })
-        })
-        .collect();
+    let (audit_files, modules) =
+        build_audit_files_and_modules(&inv.files, &file_contents, &ast_by_file, &test_identifiers);
 
     let final_inv = walk_repository_inventory(&root, &eff, false, !options.no_git)?;
     let final_digest = repository_inventory_digest(&root, &final_inv.files)?;
@@ -1800,43 +1822,38 @@ fn detect_package_manager(files: &[String]) -> Option<&'static str> {
     }
 }
 
-/// Port of static `initializeRepository` (`src/engine/index.ts:3497`).
-/// Never executes target tests; writes ONLY when `options.dry_run == false`.
-pub async fn initialize_repository(
-    requested_root: &str,
-    options: &RepositoryInitOptions,
-) -> Result<Value, String> {
-    let root = match node_realpath(Path::new(requested_root)) {
-        Ok(p) if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) => p,
-        _ => {
-            return Ok(json!({
-                "schemaVersion": "1.0.0",
-                "status": "CONFLICT",
-                "reasonCodes": ["REPOSITORY_ROOT_INVALID"],
-                "detections": {
-                    "packageManager": Value::Null,
-                    "framework": Value::Null,
-                    "testCommand": Value::Null,
-                    "ciProviders": [],
-                    "adapterRecommendation": "unavailable",
-                    "reasonCodes": ["REPOSITORY_ROOT_INVALID"],
-                },
-                "actions": [],
-                "files": [],
-                "requiredOperatorInputs": ["worlds", "candidates"],
-                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-            }));
-        }
-    };
+fn init_response_json(
+    schema_ver: &str,
+    status: &str,
+    reason_codes: &[String],
+    detections: &Value,
+    actions: Vec<Value>,
+    files: Vec<Value>,
+) -> Value {
+    json!({
+        "schemaVersion": schema_ver,
+        "status": status,
+        "reasonCodes": reason_codes,
+        "detections": detections,
+        "actions": actions,
+        "files": files,
+        "requiredOperatorInputs": ["worlds", "candidates"],
+        "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
+    })
+}
 
-    let declared = options.excludes.clone().unwrap_or_default();
-    let eff = effective_excludes(&declared)?;
-    let inv = walk_repository_inventory(&root, &eff, true, true)?;
-    let mut pkg_mgr = detect_package_manager(&inv.files);
+struct InitDetectionSummary {
+    framework: Option<String>,
+    adapter_rec: &'static str,
+    reason_codes: Vec<String>,
+    detections: Value,
+}
 
+fn detect_init_summary(root: &Path, inv_files: &[String]) -> InitDetectionSummary {
+    let mut pkg_mgr = detect_package_manager(inv_files);
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
     let mut root_package_doc: Option<serde_json::Map<String, Value>> = None;
-    for file in &inv.files {
+    for file in inv_files {
         if let Ok(bytes) = std::fs::read(root.join(file)) {
             let text = String::from_utf8_lossy(&bytes);
             if file == "package.json"
@@ -1862,22 +1879,21 @@ pub async fn initialize_repository(
         }
     }
 
-    let has_bun_lock_or_config = inv
-        .files
+    let has_bun_lock_or_config = inv_files
         .iter()
         .any(|f| matches!(f.as_str(), "bun.lock" | "bun.lockb" | "bunfig.toml"));
     let fw_list: Vec<String> = frameworks.iter().cloned().collect();
-    let (framework, adapter_rec, mut reason_codes) = match fw_list.len() {
-        0 => (
+    let (framework, adapter_rec, reason_codes) = match fw_list.as_slice() {
+        [] => (
             None,
             "unavailable",
             vec!["TEST_FRAMEWORK_NOT_DETECTED".to_string()],
         ),
-        1 => match fw_list[0].as_str() {
-            "node:test" => (Some("node:test"), "node-test", Vec::new()),
-            "bun:test" => (Some("bun:test"), "bun-test", Vec::new()),
+        [only] => match only.as_str() {
+            "node:test" => (Some("node:test".to_string()), "node-test", Vec::new()),
+            "bun:test" => (Some("bun:test".to_string()), "bun-test", Vec::new()),
             other => (
-                Some(other),
+                Some(other.to_string()),
                 "unavailable",
                 vec!["TEST_FRAMEWORK_UNSUPPORTED".to_string()],
             ),
@@ -1891,7 +1907,7 @@ pub async fn initialize_repository(
             .is_some()
             {
                 (
-                    Some("bun:test"),
+                    Some("bun:test".to_string()),
                     "bun-test",
                     vec![crate::scan::FRAMEWORK_RESOLVED_BY_ROOT_AUTHORITY.to_string()],
                 )
@@ -1905,7 +1921,7 @@ pub async fn initialize_repository(
         }
     };
 
-    let test_command = match framework {
+    let test_command = match framework.as_deref() {
         Some("node:test") => Some(json!({ "executable": "node", "arguments": ["--test"] })),
         Some("bun:test") => Some(json!({ "executable": "bun", "arguments": ["test"] })),
         _ => None,
@@ -1920,29 +1936,41 @@ pub async fn initialize_repository(
         "reasonCodes": reason_codes,
     });
 
-    if adapter_rec == "unavailable" {
-        return Ok(json!({
-            "schemaVersion": "1.0.0",
-            "status": "BLOCKED",
-            "reasonCodes": reason_codes,
-            "detections": detections,
-            "actions": [],
-            "files": [],
-            "requiredOperatorInputs": ["worlds", "candidates"],
-            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-        }));
+    InitDetectionSummary {
+        framework,
+        adapter_rec,
+        reason_codes,
+        detections,
     }
+}
 
-    let bun_built_in = adapter_rec == "bun-test";
+fn read_managed_init_file(root: &Path, name: &str) -> Result<Option<String>, String> {
+    let p = root.join(name);
+    match std::fs::symlink_metadata(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(m) if !m.file_type().is_file() || m.file_type().is_symlink() => {
+            Err("INIT_MANAGED_PATH_UNSAFE".to_string())
+        }
+        Ok(_) => std::fs::read_to_string(&p)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn build_init_config_and_lock(
+    summary: &InitDetectionSummary,
+) -> Result<(&'static str, String, String, Vec<Value>), String> {
+    let bun_built_in = summary.adapter_rec == "bun-test";
     let schema_ver = if bun_built_in { "2.0.0" } else { "1.0.0" };
     let config_doc = json!({
         "schemaVersion": schema_ver,
-        "framework": framework,
+        "framework": summary.framework,
         "repository": {
             "exclude": ["node_modules", ".git", ".testforge"],
         },
         "adapter": {
-            "kind": adapter_rec,
+            "kind": summary.adapter_rec,
             "executable": if bun_built_in { "bun" } else { "node" },
         },
     });
@@ -1957,7 +1985,7 @@ pub async fn initialize_repository(
         "configDigest": config_digest,
         "detector": { "name": "assertledger-init", "version": schema_ver },
         "evidence": [],
-        "detections": detections,
+        "detections": summary.detections,
     });
     let lock_digest = sha256_canonical(&lock_base)?;
     if let Some(obj) = lock_base.as_object_mut() {
@@ -1980,51 +2008,102 @@ pub async fn initialize_repository(
             "content": lock_content,
         }),
     ];
+    Ok((schema_ver, config_content, lock_content, planned_files))
+}
 
-    let read_managed = |name: &str| -> Result<Option<String>, String> {
-        let p = root.join(name);
-        match std::fs::symlink_metadata(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.to_string()),
-            Ok(m) if !m.file_type().is_file() || m.file_type().is_symlink() => {
-                Err("INIT_MANAGED_PATH_UNSAFE".to_string())
-            }
-            Ok(_) => std::fs::read_to_string(&p)
-                .map(Some)
-                .map_err(|e| e.to_string()),
+fn read_init_managed_files(root: &Path) -> Result<(Option<String>, Option<String>), String> {
+    let existing_config = read_managed_init_file(root, INIT_CONFIG_FILE)?;
+    let existing_lock = read_managed_init_file(root, INIT_LOCK_FILE)?;
+    Ok((existing_config, existing_lock))
+}
+
+fn write_init_managed_files(
+    root: &Path,
+    existing_config: Option<&str>,
+    existing_lock: Option<&str>,
+    config_content: &str,
+    lock_content: &str,
+) -> Result<(), String> {
+    if existing_config.is_none() {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join(INIT_CONFIG_FILE))
+            .map_err(|e| e.to_string())?;
+        f.write_all(config_content.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    if existing_lock != Some(lock_content) {
+        let tmp = root.join(format!(
+            ".assertledger-lock-{}.tmp",
+            ENGINE_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp, lock_content.as_bytes()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, root.join(INIT_LOCK_FILE)).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Port of static `initializeRepository` (`src/engine/index.ts:3497`).
+/// Never executes target tests; writes ONLY when `options.dry_run == false`.
+pub async fn initialize_repository(
+    requested_root: &str,
+    options: &RepositoryInitOptions,
+) -> Result<Value, String> {
+    let root = match node_realpath(Path::new(requested_root)) {
+        Ok(p) if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) => p,
+        _ => {
+            let reasons = vec!["REPOSITORY_ROOT_INVALID".to_string()];
+            let detections = json!({
+                "packageManager": Value::Null,
+                "framework": Value::Null,
+                "testCommand": Value::Null,
+                "ciProviders": [],
+                "adapterRecommendation": "unavailable",
+                "reasonCodes": reasons,
+            });
+            return Ok(init_response_json(
+                "1.0.0",
+                "CONFLICT",
+                &reasons,
+                &detections,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
     };
 
-    let existing_config = match read_managed(INIT_CONFIG_FILE) {
-        Ok(v) => v,
+    let declared = options.excludes.clone().unwrap_or_default();
+    let eff = effective_excludes(&declared)?;
+    let inv = walk_repository_inventory(&root, &eff, true, true)?;
+    let mut summary = detect_init_summary(&root, &inv.files);
+
+    if summary.adapter_rec == "unavailable" {
+        return Ok(init_response_json(
+            "1.0.0",
+            "BLOCKED",
+            &summary.reason_codes,
+            &summary.detections,
+            Vec::new(),
+            Vec::new(),
+        ));
+    }
+
+    let (schema_ver, config_content, lock_content, planned_files) =
+        build_init_config_and_lock(&summary)?;
+
+    let (existing_config, existing_lock) = match read_init_managed_files(&root) {
+        Ok(pair) => pair,
         Err(code) => {
-            reason_codes.push(code);
-            return Ok(json!({
-                "schemaVersion": schema_ver,
-                "status": "CONFLICT",
-                "reasonCodes": reason_codes,
-                "detections": detections,
-                "actions": [],
-                "files": [],
-                "requiredOperatorInputs": ["worlds", "candidates"],
-                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-            }));
-        }
-    };
-    let existing_lock = match read_managed(INIT_LOCK_FILE) {
-        Ok(v) => v,
-        Err(code) => {
-            reason_codes.push(code);
-            return Ok(json!({
-                "schemaVersion": schema_ver,
-                "status": "CONFLICT",
-                "reasonCodes": reason_codes,
-                "detections": detections,
-                "actions": [],
-                "files": [],
-                "requiredOperatorInputs": ["worlds", "candidates"],
-                "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-            }));
+            summary.reason_codes.push(code);
+            return Ok(init_response_json(
+                schema_ver,
+                "CONFLICT",
+                &summary.reason_codes,
+                &summary.detections,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
     };
 
@@ -2032,31 +2111,27 @@ pub async fn initialize_repository(
         .as_deref()
         .is_some_and(|c| c != config_content.as_str())
     {
-        return Ok(json!({
-            "schemaVersion": schema_ver,
-            "status": "CONFLICT",
-            "reasonCodes": ["CONFIG_CONFLICT"],
-            "detections": detections,
-            "actions": [],
-            "files": [],
-            "requiredOperatorInputs": ["worlds", "candidates"],
-            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-        }));
+        return Ok(init_response_json(
+            schema_ver,
+            "CONFLICT",
+            &["CONFIG_CONFLICT".to_string()],
+            &summary.detections,
+            Vec::new(),
+            Vec::new(),
+        ));
     }
 
     if existing_config.as_deref() == Some(config_content.as_str())
         && existing_lock.as_deref() == Some(lock_content.as_str())
     {
-        return Ok(json!({
-            "schemaVersion": schema_ver,
-            "status": "UNCHANGED",
-            "reasonCodes": reason_codes,
-            "detections": detections,
-            "actions": [],
-            "files": planned_files,
-            "requiredOperatorInputs": ["worlds", "candidates"],
-            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-        }));
+        return Ok(init_response_json(
+            schema_ver,
+            "UNCHANGED",
+            &summary.reason_codes,
+            &summary.detections,
+            Vec::new(),
+            planned_files,
+        ));
     }
 
     let mut actions = Vec::new();
@@ -2070,33 +2145,25 @@ pub async fn initialize_repository(
     }
 
     if !options.dry_run {
-        if existing_config.is_none() {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(root.join(INIT_CONFIG_FILE))
-                .map_err(|e| e.to_string())?;
-            f.write_all(config_content.as_bytes())
-                .map_err(|e| e.to_string())?;
-        }
-        if existing_lock.as_deref() != Some(lock_content.as_str()) {
-            let tmp = root.join(format!(
-                ".assertledger-lock-{}.tmp",
-                ENGINE_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::write(&tmp, lock_content.as_bytes()).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, root.join(INIT_LOCK_FILE)).map_err(|e| e.to_string())?;
-        }
+        write_init_managed_files(
+            &root,
+            existing_config.as_deref(),
+            existing_lock.as_deref(),
+            &config_content,
+            &lock_content,
+        )?;
     }
 
-    Ok(json!({
-        "schemaVersion": schema_ver,
-        "status": if options.dry_run { "WOULD_CREATE" } else { "CREATED" },
-        "reasonCodes": reason_codes,
-        "detections": detections,
-        "actions": actions,
-        "files": planned_files,
-        "requiredOperatorInputs": ["worlds", "candidates"],
-        "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }],
-    }))
+    Ok(init_response_json(
+        schema_ver,
+        if options.dry_run {
+            "WOULD_CREATE"
+        } else {
+            "CREATED"
+        },
+        &summary.reason_codes,
+        &summary.detections,
+        actions,
+        planned_files,
+    ))
 }

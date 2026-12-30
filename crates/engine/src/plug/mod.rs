@@ -615,6 +615,20 @@ enum PlannedWrite {
     },
 }
 
+impl PlannedWrite {
+    fn create_json(rel_path: &str, kind: &str, doc: &Value) -> Result<Self, String> {
+        let formatted = format_pretty_json(doc)?;
+        Ok(Self::Write {
+            rel_path: rel_path.to_string(),
+            kind: kind.to_string(),
+            action: "CREATE".to_string(),
+            content: formatted.into_bytes(),
+            executable: false,
+            created_by_assertledger: true,
+        })
+    }
+}
+
 fn is_existing_assertledger_skill(content: &str) -> bool {
     let normalized = content.replace("\r\n", "\n");
     normalized.starts_with("---\n")
@@ -958,15 +972,7 @@ fn plan_mcp_json_merge(
             servers.insert("assertledger".to_string(), desired_entry);
             let mut doc = Map::new();
             doc.insert(container_key.to_string(), Value::Object(servers));
-            let formatted = format_pretty_json(&Value::Object(doc))?;
-            return Ok(PlannedWrite::Write {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                action: "CREATE".to_string(),
-                content: formatted.into_bytes(),
-                executable: false,
-                created_by_assertledger: true,
-            });
+            return PlannedWrite::create_json(rel_path, kind, &Value::Object(doc));
         }
         ExistingJsonState::Loaded {
             existing_bytes,
@@ -1066,15 +1072,7 @@ fn plan_claude_settings_merge(
                     "Stop": [claude_stop_hook_entry(gate)]
                 }
             });
-            let formatted = format_pretty_json(&doc)?;
-            return Ok(PlannedWrite::Write {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                action: "CREATE".to_string(),
-                content: formatted.into_bytes(),
-                executable: false,
-                created_by_assertledger: true,
-            });
+            return PlannedWrite::create_json(rel_path, kind, &doc);
         }
         ExistingJsonState::Loaded {
             existing_bytes,
@@ -1167,15 +1165,7 @@ fn plan_cursor_hooks_merge(
                     "stop": [cursor_stop_hook_entry(gate)]
                 }
             });
-            let formatted = format_pretty_json(&doc)?;
-            return Ok(PlannedWrite::Write {
-                rel_path: rel_path.to_string(),
-                kind: kind.to_string(),
-                action: "CREATE".to_string(),
-                content: formatted.into_bytes(),
-                executable: false,
-                created_by_assertledger: true,
-            });
+            return PlannedWrite::create_json(rel_path, kind, &doc);
         }
         ExistingJsonState::Loaded {
             existing_bytes,
