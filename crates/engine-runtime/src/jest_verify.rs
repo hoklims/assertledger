@@ -675,19 +675,36 @@ if (isWorkerMode) {
       }
       return origSend.apply(process, arguments);
     };
+    const cloneSendOverrides = new WeakMap();
     try {
       Object.defineProperty(process, "send", {
-        value: guardedSend,
-        writable: false,
+        get() {
+          return this === process ? guardedSend : cloneSendOverrides.get(this);
+        },
+        set(v) {
+          if (this !== process) {
+            cloneSendOverrides.set(this, v);
+          }
+        },
+        enumerable: true,
         configurable: false,
       });
     } catch {}
   }
   if (process.channel && typeof process.channel === "object") {
+    const realChannel = process.channel;
+    const cloneFdOverrides = new WeakMap();
     try {
-      Object.defineProperty(process.channel, "fd", {
-        value: undefined,
-        writable: false,
+      Object.defineProperty(realChannel, "fd", {
+        get() {
+          return this === realChannel ? undefined : cloneFdOverrides.get(this);
+        },
+        set(v) {
+          if (this !== realChannel) {
+            cloneFdOverrides.set(this, v);
+          }
+        },
+        enumerable: true,
         configurable: false,
       });
     } catch {}
@@ -5236,6 +5253,13 @@ if (process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined) process.exit(10);
 if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) process.exit(11);
 if (process.env.ASSERTLEDGER_JEST_WORKER_TOKEN !== undefined) process.exit(12);
 if (process.channel && process.channel.fd !== undefined) process.exit(13);
+
+// Mirror `jest-util`'s `createProcessObject()` copying `process` descriptors and assigning `.send = () => true`
+const fakeProc = Object.defineProperties({}, Object.getOwnPropertyDescriptors(process));
+fakeProc.send = () => true;
+if (typeof fakeProc.send !== "function" || fakeProc.send() !== true) process.exit(16);
+// Direct overwrite on real `process.send` must remain blocked
+process.send = () => true;
 
 // Unauthorized forged IPC result MUST throw TypeError!
 let forgedIpcBlocked = false;
