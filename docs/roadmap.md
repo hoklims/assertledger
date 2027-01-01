@@ -1,5 +1,9 @@
 # Roadmap
 
+> **Historical document:** This page records the original v0.1 / 1.0 milestone plan and is kept
+> for context only. For the active Rust v3.x roadmap and current priorities, see Linear
+> `P-HOK-39` and [GitHub issue #62](https://github.com/hoklims/assertledger/issues/62).
+
 This roadmap separates locally implemented v0.1 behavior from the agreed 1.0 delivery scope.
 See the [intent assessment](project-intent.md) and [1.0 release contract](release-1.0.md) for the
 regression-test qualification workflow, acceptance criteria, and evidence boundaries.

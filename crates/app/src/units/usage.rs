@@ -23,7 +23,7 @@ pub(crate) const USAGE: &str = concat!(
     "        --test PATH [--base-test PATH ...] [--out RELATIVE_DIRECTORY]\n",
     "        (--dry-run\n",
     "         | --container-image NAME@sha256:DIGEST [--container-runtime JSON_ARGV] [--container-transport MODE]\n",
-    "         | --allow-unsafe-execution)            Qualify (or preview) one committed node:test regression\n",
+    "         | --allow-unsafe-execution)            Qualify (or preview) committed regression tests (node:test, bun:test, vitest, cargo-test)\n",
     "  doctor [repository] [--framework ID] [--package-manager ID] [--test-command-json PATH]\n",
     "         [--adapter-config PATH] [--exclude NAME ...] [--brief|--json] [--lang fr|en]\n",
     "                                               Inspect static repository readiness without writing\n",

@@ -1,5 +1,9 @@
 # Intention et cap d’AssertLedger
 
+> **Document historique :** Cette note conserve l’intention et le cap 1.0 initiaux (septembre 2026)
+> à titre de contexte. Pour la feuille de route Rust v3.x active et les priorités en cours,
+> consultez Linear `P-HOK-39` et l’[issue GitHub #62](https://github.com/hoklims/assertledger/issues/62).
+
 État des lieux et cap ratifié le 8 septembre 2026. Le propriétaire a demandé d’aligner Linear et
 les issues sur la qualification de tests de correction, puis de poursuivre jusqu’à une release
 1.0 avec une prise en main soignée. Les contrats de preuve existants restent applicables.
