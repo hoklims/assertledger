@@ -553,6 +553,7 @@ jobs:
           test("regression catches bug inside isolated jest container", () => {
             expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();
             expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
+            expect(() => fs.writeFileSync(require.resolve("../src/calc.js"), "tamper")).toThrow();
             expect(multiply(6, 7)).toBe(42);
           });
 

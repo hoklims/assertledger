@@ -10,9 +10,10 @@ use assertledger_engine::container::{
     ArchiveFileEntry, CONTAINER_OUT_DIR, CONTAINER_RESULT_FILE, CONTAINER_ROOT,
     CONTAINER_WORKSPACE, CachedUploadArchive, ContainerAsset, ContainerBackendRecord,
     ContainerControlsRecord, ContainerImageRecord, ContainerIsolation, ContainerRuntimeRecord,
-    ContainerUploadArchives, build_upload_archive, build_upload_archive_from_entries,
-    parse_container_runtime_command, read_container_named_file_archive,
-    read_container_result_archive, validate_container_output_file_name,
+    ContainerUploadArchives, build_upload_archive_from_entries_with_readonly,
+    build_upload_archive_with_readonly, parse_container_runtime_command,
+    read_container_named_file_archive, read_container_result_archive,
+    validate_container_output_file_name,
 };
 use assertledger_engine::js;
 use assertledger_engine::runtime_trace::{
@@ -91,6 +92,10 @@ pub struct ContainerExecution {
     /// individually via bounded `cp` archives. When empty, falls back to the legacy single
     /// `/assertledger/out/result.json` file.
     pub result_files: Vec<String>,
+    /// When true, archive `/assertledger/repository` owned by `root:root` with read-only
+    /// permissions (`0555` dirs / `0444` files) so the unprivileged sandbox UID (`65534:65534`)
+    /// cannot rewrite workspace modules prior to importing them.
+    pub readonly_workspace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -745,18 +750,20 @@ fn build_upload_bytes_for_backend(
                 bytes: &f.bytes,
             });
         }
-        return build_upload_archive_from_entries(
+        return build_upload_archive_from_entries_with_readonly(
             &entries,
             execution.reporter_source.as_deref(),
             &execution.assets,
             compress,
+            execution.readonly_workspace,
         );
     }
-    build_upload_archive(
+    build_upload_archive_with_readonly(
         Path::new(&execution.workspace),
         execution.reporter_source.as_deref(),
         &execution.assets,
         compress,
+        execution.readonly_workspace,
     )
 }
 
@@ -858,6 +865,7 @@ async fn prepare_upload_bytes(
     let key_json = json!({
         "workspace": ws_id,
         "compress": compress,
+        "readonlyWorkspace": execution.readonly_workspace,
         "reporter": execution.reporter_source,
         "assets": execution.assets.iter().map(|a| json!({ "name": a.name, "content": a.content })).collect::<Vec<_>>(),
     });

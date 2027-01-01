@@ -335,6 +335,7 @@ async fn run_cargo_metadata_process(
             maximum_output_bytes: CARGO_METADATA_MAX_OUTPUT_BYTES,
             result_maximum_bytes: None,
             result_files: Vec::new(),
+            readonly_workspace: false,
         };
         match run_container_execution(&backend, &exec, &cwd_str).await {
             Ok(r) => r.process,

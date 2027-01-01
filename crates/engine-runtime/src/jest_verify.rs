@@ -535,7 +535,6 @@ struct ReporterSuiteMeta {
 
 #[derive(Debug, Clone, Default)]
 struct JestReporterMeta {
-    report_success: bool,
     was_interrupted: bool,
     num_runtime_error_test_suites: u64,
     open_handle_count: u64,
@@ -857,7 +856,16 @@ fn verify_report_matches_sealed_meta(
     workspace: &Path,
     case_insensitive: bool,
 ) -> Result<(), &'static str> {
-    if report.get("success").and_then(Value::as_bool) != Some(meta.report_success) {
+    // Jest 29's `TestScheduler` invokes `onRunComplete` before `runJest` finalizes
+    // `aggregatedResults.success`, so derive expected success from the sealed per-suite results.
+    let expected_success = !meta.was_interrupted
+        && meta.num_runtime_error_test_suites == 0
+        && !meta.suites_by_file.is_empty()
+        && meta
+            .suites_by_file
+            .values()
+            .all(|s| !s.has_test_exec_error && s.failed_tests.is_empty());
+    if report.get("success").and_then(Value::as_bool) != Some(expected_success) {
         return Err(
             "jest JSON report diverged from HMAC-authenticated reporter metadata (success)",
         );
@@ -983,10 +991,6 @@ fn parse_jest_reporter_meta_with_case(
     if obj.get("reporterRan").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let report_success = obj
-        .get("reportSuccess")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let was_interrupted = obj
         .get("wasInterrupted")
         .and_then(Value::as_bool)
@@ -1009,7 +1013,6 @@ fn parse_jest_reporter_meta_with_case(
         }
     }
     Some(JestReporterMeta {
-        report_success,
         was_interrupted,
         num_runtime_error_test_suites,
         open_handle_count,
@@ -1184,6 +1187,7 @@ async fn run_jest_in_container(
         maximum_output_bytes: req.max_output_bytes,
         result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
         result_files: vec![JEST_REPORT_NAME.to_string(), JEST_META_NAME.to_string()],
+        readonly_workspace: true,
     };
     let mut exec_res =
         run_container_execution(backend, &exec, &req.run_dir.to_string_lossy()).await?;
@@ -1410,6 +1414,46 @@ fn validate_jest_inputs(
     Ok((safe_cfg, normalized_test_files))
 }
 
+fn collect_workspace_file_digests(
+    root: &Path,
+    dir: &Path,
+    out: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some("node_modules" | ".git" | ".assertledger")
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_workspace_file_digests(root, &path, out)?;
+        } else if meta.file_type().is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            out.insert(rel, sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_local_workspace(workspace: &Path) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    collect_workspace_file_digests(workspace, workspace, &mut out)?;
+    Ok(out)
+}
+
 pub async fn execute_jest_observation(
     req: &JestVerifyRequest<'_>,
 ) -> Result<JestVerifyOutcome, String> {
@@ -1445,6 +1489,12 @@ pub async fn execute_jest_observation(
     let hmac_key = generate_hmac_key();
     let hmac_key_hex = hex_encode(&hmac_key);
 
+    let pre_local_workspace = if is_container {
+        None
+    } else {
+        Some(snapshot_local_workspace(&canonical_workspace)?)
+    };
+
     let run_out = match req.container_backend {
         Some(backend) => {
             run_jest_in_container(
@@ -1468,6 +1518,16 @@ pub async fn execute_jest_observation(
         }
     };
     let proc_res = &run_out.proc_res;
+
+    if let Some(pre_digests) = pre_local_workspace {
+        let post_digests = snapshot_local_workspace(&canonical_workspace)?;
+        if pre_digests != post_digests {
+            return Ok(infra_with_diag(
+                proc_res,
+                "jest workspace files were mutated during execution",
+            ));
+        }
+    }
 
     if proc_res.outcome == ProcessOutcome::Timeout {
         return Ok(jest_outcome_from_process("TIMEOUT", proc_res, None));
@@ -3884,5 +3944,72 @@ process.exit(anyFail ? 1 : 0);
         assert!(
             verify_report_matches_sealed_meta(&tampered_status_report, &meta, ws, false).is_err()
         );
+
+        // 3. Passing suite where Jest 29's `onRunComplete` still had `reportSuccess: false`
+        //    must verify against the final `report.success: true`, and reject a flipped `false`.
+        let pass_payload = serde_json::to_string(&json!({
+            "reporterRan": true,
+            "reportSuccess": false,
+            "wasInterrupted": false,
+            "numRuntimeErrorTestSuites": 0,
+            "openHandleCount": 0,
+            "suitesByFile": {
+                "/assertledger/repository/tests/base.test.js": {
+                    "hasTestExecError": false,
+                    "testExecErrorMessage": "",
+                    "leaks": false,
+                    "openHandleCount": 0,
+                    "passedTests": 1,
+                    "totalTests": 1,
+                    "failedTests": []
+                }
+            }
+        }))
+        .expect("serialize pass payload");
+        let pass_mac = hmac_sha256_hex(&hmac_key, pass_payload.as_bytes());
+        let pass_signed = serde_json::to_vec(&json!({ "payload": pass_payload, "mac": pass_mac }))
+            .expect("serialize pass envelope");
+        let pass_val =
+            verify_signed_jest_meta_envelope(&pass_signed, &hmac_key).expect("verify pass HMAC");
+        let pass_meta =
+            parse_jest_reporter_meta_with_case(&pass_val, ws, false).expect("parse pass meta");
+        let pass_report = json!({
+            "success": true,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [{
+                "name": "/assertledger/repository/tests/base.test.js",
+                "status": "passed",
+                "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+            }]
+        });
+        assert!(verify_report_matches_sealed_meta(&pass_report, &pass_meta, ws, false).is_ok());
+
+        let flipped_pass_report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [{
+                "name": "/assertledger/repository/tests/base.test.js",
+                "status": "passed",
+                "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+            }]
+        });
+        assert!(
+            verify_report_matches_sealed_meta(&flipped_pass_report, &pass_meta, ws, false).is_err()
+        );
+    }
+
+    #[test]
+    fn snapshot_local_workspace_detects_module_mutation() {
+        let dir =
+            std::env::temp_dir().join(format!("assertledger-jest-ws-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::write(dir.join("src/calc.js"), "module.exports = 1;\n").expect("write calc");
+        let pre = snapshot_local_workspace(&dir).expect("pre snapshot");
+        assert_eq!(pre, snapshot_local_workspace(&dir).expect("unchanged"));
+        std::fs::write(dir.join("src/calc.js"), "module.exports = 2;\n").expect("mutate calc");
+        let post = snapshot_local_workspace(&dir).expect("post snapshot");
+        assert_ne!(pre, post, "workspace module mutation must be detected");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
