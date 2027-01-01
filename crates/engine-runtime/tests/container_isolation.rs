@@ -377,6 +377,10 @@ if (cmd === "start") {{
       process.stderr.write("missing NODE_OPTIONS jest freeze require\n");
       process.exit(4);
     }}
+    if (!String(state.env.NODE_OPTIONS || "").includes("--no-enable-source-maps")) {{
+      process.stderr.write("missing NODE_OPTIONS --no-enable-source-maps\n");
+      process.exit(4);
+    }}
     if (state.env.ASSERTLEDGER_JEST_META_FILE !== "/assertledger/out/jest-meta.json") {{
       process.stderr.write("missing ASSERTLEDGER_JEST_META_FILE\n");
       process.exit(4);

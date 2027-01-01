@@ -1815,4 +1815,63 @@ impl<'a> PolicyCtx<'a> {
             .iter()
             .any(|s| span.start >= s.start && span.end <= s.end)
     }
+
+    pub(super) fn has_dangerous_source_map_or_env_directive(&self) -> bool {
+        if !self.is_candidate {
+            return false;
+        }
+        if has_source_map_directive_in_text(self.source) {
+            return true;
+        }
+        self.profile == crate::js_guard::JsGuardProfile::Jest
+            && self.has_dangerous_jest_env_pragma()
+    }
+
+    fn has_dangerous_jest_env_pragma(&self) -> bool {
+        for comment in self.comments {
+            let start = comment.span.start as usize;
+            let end = comment.span.end as usize;
+            let Some(mut rest) = self.source.get(start..end) else {
+                continue;
+            };
+            while let Some((_, after)) = rest.split_once("@jest-environment") {
+                if after.starts_with("-options") {
+                    return true;
+                }
+                if let Some(first_ch) = after.chars().next()
+                    && first_ch.is_ascii_whitespace()
+                {
+                    let arg = after
+                        .trim_start()
+                        .split(|c: char| c.is_ascii_whitespace() || c == '*' || c == '/')
+                        .next()
+                        .unwrap_or("");
+                    if !matches!(arg, "node" | "jsdom" | "happy-dom") {
+                        return true;
+                    }
+                }
+                rest = after;
+            }
+        }
+        false
+    }
+}
+
+fn has_source_map_directive_in_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for needle in ["sourcemappingurl", "sourceurl"] {
+        for (idx, _) in lower.match_indices(needle) {
+            let prefix = lower.get(..idx).unwrap_or("").trim_end_matches([' ', '\t']);
+            let has_pragma_sigil = prefix.ends_with('#') || prefix.ends_with('@');
+            let after_start = idx.saturating_add(needle.len());
+            let suffix = lower
+                .get(after_start..)
+                .unwrap_or("")
+                .trim_start_matches([' ', '\t']);
+            if has_pragma_sigil && suffix.starts_with('=') {
+                return true;
+            }
+        }
+    }
+    false
 }

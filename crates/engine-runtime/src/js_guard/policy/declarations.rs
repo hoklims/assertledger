@@ -377,8 +377,13 @@ impl<'a> PolicyCtx<'a> {
             if flags.is_type() && !flags.is_value() {
                 continue;
             }
+            if name == "JestAssertionError" {
+                self.rejected = true;
+                return;
+            }
             if self.is_candidate
-                && is_protected_js_binding_name(name)
+                && (is_protected_js_binding_name(name)
+                    || matches!(name, "AssertionError" | "ChaiAssertionError"))
                 && !self.imported_assertion_symbols.contains(&sym_id)
             {
                 self.rejected = true;

@@ -326,8 +326,10 @@ impl<'a> PolicyCtx<'a> {
             return;
         }
 
-        // Check JSX compiler pragmas (`@jsx`, `@jsxFrag`, `@jsxImportSource`) in comments.
-        if self.has_dangerous_jsx_pragma() {
+        // Check JSX compiler pragmas (`@jsx`, `@jsxFrag`, `@jsxImportSource`), candidate
+        // source-map directives (`sourceMappingURL`, `sourceURL`), and custom Jest
+        // docblock `@jest-environment` pragmas.
+        if self.has_dangerous_jsx_pragma() || self.has_dangerous_source_map_or_env_directive() {
             self.rejected = true;
             return;
         }

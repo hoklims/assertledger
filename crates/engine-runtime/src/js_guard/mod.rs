@@ -174,6 +174,15 @@ pub(crate) fn source_site_is_js_assertion_call_for_path(
     callsite::source_site_is_js_assertion_call(source, path, line, column)
 }
 
+pub(crate) fn source_site_is_js_promise_assertion_call_for_path(
+    source: &str,
+    path: Option<&Path>,
+    line: usize,
+    column: usize,
+) -> bool {
+    callsite::source_site_is_js_promise_assertion_call(source, path, line, column)
+}
+
 #[cfg(test)]
 pub(crate) fn source_patches_global_js_assertion_api(source: &str) -> bool {
     policy::source_patches_global_js_assertion_api(source, None, JsGuardProfile::Vitest)

@@ -3545,10 +3545,31 @@ fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
         "const fs = require('node:fs');\nfs.writeFileSync('/assertledger/out/jest-report.json', '{}');\n",
         "const fs = require('node:fs');\nfs.readFileSync('/assertledger/reporter/assertledger-jest-reporter.cjs');\n",
         "void 'ASSERTLEDGER_JEST_HMAC_KEY';\n",
+        "test('sm1', () => { expect(1).toBe(1); });\n//# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozfQ==\n",
+        "test('sm2', () => { expect(1).toBe(1); });\n//@ sourceMappingURL=forged.js.map\n",
+        "test('sm3', () => { expect(1).toBe(1); });\n/*# sourceMappingURL=data:application/json;base64,e30= */\n",
+        "test('sm4', () => { expect(1).toBe(1); });\n/*@ sourceMappingURL = forged.js.map */\n",
+        "test('sm5', () => { expect(1).toBe(1); });\n//# sourceURL=forged.test.js\n",
+        "const s = `\\n//# sourceMappingURL=data:application/json;base64,e30=`;\nvoid s;\n",
+        "class JestAssertionError extends Error {}\nthrow new JestAssertionError('fake');\n",
+        "function JestAssertionError() {}\nvoid JestAssertionError;\n",
+        "/** @jest-environment ./evil-env.js */\ntest('env1', () => { expect(1).toBe(1); });\n",
+        "/** @jest-environment-options {\"url\":\"https://example.com\"} */\ntest('env2', () => { expect(1).toBe(1); });\n",
     ] {
         assert!(
             jest_cand(cand_control_tamper),
-            "candidate must reject control-plane access: {cand_control_tamper}"
+            "candidate must reject control-plane / source-map / env tamper: {cand_control_tamper}"
+        );
+    }
+
+    // Legitimate `@jest-environment node|jsdom` and ordinary comments mentioning source maps stay allowed
+    for safe_comment_cand in [
+        "/** @jest-environment node */\n// verify source map metadata helper\nconst sourceMappingURL = 'https://example.com';\ntest('ok', () => { expect(sourceMappingURL).toContain('example'); });\n",
+        "/** @jest-environment jsdom */\ntest('ok2', () => { expect(1).toBe(1); });\n",
+    ] {
+        assert!(
+            !jest_cand(safe_comment_cand),
+            "safe Jest candidate comment/identifier must be allowed: {safe_comment_cand}"
         );
     }
 }

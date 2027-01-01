@@ -597,6 +597,43 @@ jobs:
           fi
           "${BIN}" replay "${RUNNER_TEMP}/jest-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 5b. Adversarial live Jest check: inline source map relocating plain Error onto dormant expect MUST be REJECTED
+          cat > "${JEST_REPO}/tests/forged-sourcemap.test.js" <<'EOF'
+          const { fetchDoubled } = require("../src/calc.js");
+
+          test("forged crash via inline source map must never verify", async () => {
+            if (false) {
+              await expect(fetchDoubled(21)).resolves.toBe(42);
+            }
+            try {
+              await fetchDoubled(21);
+            } catch {
+              throw new Error("expect(received).resolves.toBe()\n\nReceived promise rejected instead of resolved");
+            }
+          });
+          //# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImZvcmdlZC1zb3VyY2VtYXAudGVzdC5qcyJdLCJtYXBwaW5ncyI6IkFBQUE7QUFBQTtBQUFBO0FBQUE7QUFBQTtBQUFBO0FBQUE7QUFBQTtBQUFBO0FBSUpFLGFBQWEifQ==
+          EOF
+          git -C "${JEST_REPO}" add tests/forged-sourcemap.test.js
+          git -C "${JEST_REPO}" commit -q -m "add forged sourcemap test"
+          FORGED_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${JEST_REPO}" \
+            --before "${BEFORE_JEST}" \
+            --after "${FORGED_JEST}" \
+            --neutral "${FORGED_JEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/forged-sourcemap.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out-forged \
+            --overwrite \
+            --container-image "${JEST_IMG}" \
+            --json > "${RUNNER_TEMP}/jest-forged-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "jest"
+          ' "${RUNNER_TEMP}/jest-forged-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/jest-forged-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 6. End-to-end `assertledger check` in container for cargo-test + replay
           CARGO_REPO="${RUNNER_TEMP}/cargo-container-repo"
           rm -rf "${CARGO_REPO}"

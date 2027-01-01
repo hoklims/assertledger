@@ -27,6 +27,7 @@
 use crate::container::{ContainerBackend, ContainerExecution, run_container_execution};
 use crate::js_guard::{
     JsGuardProfile, source_site_is_js_assertion_call_for_path,
+    source_site_is_js_promise_assertion_call_for_path,
     workspace_shadows_js_assertion_api_with_profile,
 };
 use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
@@ -61,14 +62,220 @@ const JEST_REPORTER_ASSET: &str = "assertledger-jest-reporter.cjs";
 const JEST_FREEZE_ASSET: &str = "assertledger-jest-freeze.cjs";
 
 /// Controlled CommonJS preload loaded via `node --require` before `jest.js`.
-/// Freezes Node's built-in `node:assert` / `node:assert/strict` namespaces before any
-/// workspace or candidate code runs so mutating `assert.equal` fails immediately.
+/// 1. Freezes Node's built-in `node:assert` / `node:assert/strict` namespaces before any
+///    workspace or candidate code runs so mutating `assert.equal` fails immediately.
+/// 2. Wraps `jest-util`'s `deepCyclicCopy` in the host Node realm so genuine unstripped
+///    `JestAssertionError` instances (including `.resolves`/`.rejects` promise-state failures
+///    without `matcherResult`) are cryptographically/object-identity authenticated BEFORE
+///    `jest-circus` strips their prototypes via `deepCyclicCopy(results, { keepPrototype: false })`.
 const JEST_FREEZE_PRELOAD_SOURCE: &str = r#""use strict";
+const Module = require("node:module");
+const { types: utilTypes } = require("node:util");
 const nodeAssert = require("node:assert");
 const nodeAssertStrict = require("node:assert/strict");
 try { Object.freeze(nodeAssertStrict); } catch {}
 try { Object.freeze(nodeAssert); } catch {}
 try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } catch {}
+
+const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+const getProto = Object.getPrototypeOf;
+const hasOwn = Object.prototype.hasOwnProperty;
+const authenticatedJestAssertionCopies = new WeakSet();
+const wrappedDeepCyclicFns = new WeakSet();
+
+function hasProxyInChain(obj) {
+  let cur = obj;
+  let hops = 0;
+  while (cur && (typeof cur === "object" || typeof cur === "function") && hops < 32) {
+    if (utilTypes.isProxy(cur)) return true;
+    try {
+      cur = getProto(cur);
+    } catch {
+      return true;
+    }
+    hops++;
+  }
+  return false;
+}
+
+function getOwnDataProperty(obj, key) {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
+  let cur = obj;
+  let hops = 0;
+  while (cur && (typeof cur === "object" || typeof cur === "function") && hops < 32) {
+    if (utilTypes.isProxy(cur)) return undefined;
+    let desc;
+    try {
+      desc = getOwnPropDesc(cur, key);
+    } catch {
+      return undefined;
+    }
+    if (desc) {
+      if ("get" in desc || "set" in desc) return undefined;
+      return desc.value;
+    }
+    try {
+      cur = getProto(cur);
+    } catch {
+      return undefined;
+    }
+    hops++;
+  }
+  return undefined;
+}
+
+function isGenuineUnstrippedJestAssertionError(err) {
+  if (!err || typeof err !== "object" || hasProxyInChain(err)) return false;
+  if (hasOwn.call(err, "constructor")) return false;
+  let proto;
+  try {
+    proto = getProto(err);
+  } catch {
+    return false;
+  }
+  if (!proto || proto === Object.prototype || typeof proto !== "object" || hasProxyInChain(proto)) {
+    return false;
+  }
+  const ctor = getOwnDataProperty(proto, "constructor");
+  if (typeof ctor !== "function" || hasProxyInChain(ctor)) return false;
+  if (getOwnDataProperty(ctor, "name") !== "JestAssertionError") return false;
+  let parentProto;
+  try {
+    parentProto = getProto(proto);
+  } catch {
+    return false;
+  }
+  if (!parentProto || typeof parentProto !== "object" || hasProxyInChain(parentProto)) {
+    return false;
+  }
+  const parentCtor = getOwnDataProperty(parentProto, "constructor");
+  if (typeof parentCtor !== "function" || hasProxyInChain(parentCtor)) return false;
+  return getOwnDataProperty(parentCtor, "name") === "Error";
+}
+
+function collectGenuineJestAssertionCoords(value) {
+  const coords = [];
+  if (!value || typeof value !== "object" || hasProxyInChain(value)) return coords;
+  if (typeof getOwnDataProperty(value, "testFilePath") !== "string") return coords;
+  const testResults = getOwnDataProperty(value, "testResults");
+  if (!Array.isArray(testResults)) return coords;
+  for (let tcIdx = 0; tcIdx < testResults.length; tcIdx++) {
+    const tc = testResults[tcIdx];
+    if (!tc || typeof tc !== "object" || hasProxyInChain(tc)) continue;
+    const details = getOwnDataProperty(tc, "failureDetails");
+    if (!Array.isArray(details)) continue;
+    for (let detailIdx = 0; detailIdx < details.length; detailIdx++) {
+      const detail = details[detailIdx];
+      if (!detail || typeof detail !== "object" || hasProxyInChain(detail)) continue;
+      const inner = getOwnDataProperty(detail, "error");
+      const detailOk = isGenuineUnstrippedJestAssertionError(detail);
+      const innerOk = Boolean(
+        inner && typeof inner === "object" && isGenuineUnstrippedJestAssertionError(inner)
+      );
+      if (detailOk || innerOk) {
+        coords.push({ tcIdx, detailIdx, markDetail: detailOk, markInner: innerOk });
+      }
+    }
+  }
+  return coords;
+}
+
+function wrapDeepCyclicCopyFn(origFn) {
+  if (typeof origFn !== "function") return origFn;
+  if (wrappedDeepCyclicFns.has(origFn)) return origFn;
+  const wrapped = function assertledgerDeepCyclicCopy(value) {
+    const authCoords = collectGenuineJestAssertionCoords(value);
+    const copied = origFn.apply(this, arguments);
+    if (authCoords.length > 0 && copied && typeof copied === "object") {
+      const copiedResults = getOwnDataProperty(copied, "testResults");
+      if (Array.isArray(copiedResults)) {
+        for (const coord of authCoords) {
+          const copiedTc = copiedResults[coord.tcIdx];
+          if (!copiedTc || typeof copiedTc !== "object") continue;
+          const copiedDetails = getOwnDataProperty(copiedTc, "failureDetails");
+          if (!Array.isArray(copiedDetails)) continue;
+          const copiedDetail = copiedDetails[coord.detailIdx];
+          if (!copiedDetail || typeof copiedDetail !== "object") continue;
+          if (coord.markDetail) {
+            authenticatedJestAssertionCopies.add(copiedDetail);
+          }
+          if (coord.markInner) {
+            const copiedInner = getOwnDataProperty(copiedDetail, "error");
+            if (copiedInner && typeof copiedInner === "object") {
+              authenticatedJestAssertionCopies.add(copiedInner);
+            }
+          }
+        }
+      }
+    }
+    return copied;
+  };
+  wrappedDeepCyclicFns.add(wrapped);
+  return wrapped;
+}
+
+const origModuleLoad = Module._load;
+if (typeof origModuleLoad === "function") {
+  Module._load = function assertledgerModuleLoad(request, parent, isMain) {
+    const loaded = origModuleLoad.apply(this, arguments);
+    if (
+      typeof request === "string" &&
+      (request === "jest-util" ||
+        request.includes("jest-util") ||
+        request.includes("deepCyclicCopy"))
+    ) {
+      let resolved = "";
+      try {
+        resolved = Module._resolveFilename(request, parent, isMain);
+      } catch {}
+      const norm = typeof resolved === "string" ? resolved.replace(/\\/g, "/") : "";
+      const isDeepCyclicCopyFile =
+        norm.endsWith("/jest-util/build/deepCyclicCopy.js") ||
+        norm.endsWith("/jest-util/build/deepCyclicCopy.cjs");
+      const isJestUtilIndex =
+        request === "jest-util" ||
+        norm.endsWith("/jest-util/build/index.js") ||
+        norm.endsWith("/jest-util/build/index.cjs");
+      if (isDeepCyclicCopyFile) {
+        if (typeof loaded === "function") {
+          return wrapDeepCyclicCopyFn(loaded);
+        }
+        if (loaded && typeof loaded === "object") {
+          const desc = getOwnPropDesc(loaded, "default");
+          if (
+            desc &&
+            "value" in desc &&
+            typeof desc.value === "function" &&
+            (desc.writable || desc.configurable)
+          ) {
+            try {
+              loaded.default = wrapDeepCyclicCopyFn(desc.value);
+            } catch {}
+          }
+        }
+      } else if (isJestUtilIndex && loaded && typeof loaded === "object") {
+        const desc = getOwnPropDesc(loaded, "deepCyclicCopy");
+        if (
+          desc &&
+          "value" in desc &&
+          typeof desc.value === "function" &&
+          (desc.writable || desc.configurable)
+        ) {
+          try {
+            loaded.deepCyclicCopy = wrapDeepCyclicCopyFn(desc.value);
+          } catch {}
+        }
+      }
+    }
+    return loaded;
+  };
+}
+
+module.exports = Object.freeze({
+  isAuthenticatedJestAssertionCopy(obj) {
+    return Boolean(obj && typeof obj === "object" && authenticatedJestAssertionCopies.has(obj));
+  },
+});
 "#;
 
 /// Controlled CommonJS Jest reporter attached via `--reporters=default --reporters=<path>`.
@@ -94,6 +301,17 @@ const evidenceKey =
   typeof hmacKeyHex === "string" && /^[0-9a-f]{64}$/u.test(hmacKeyHex)
     ? bufferFrom(hmacKeyHex, "hex")
     : null;
+const freezeBridge = (() => {
+  try {
+    return require("./assertledger-jest-freeze.cjs");
+  } catch {
+    return null;
+  }
+})();
+const isAuthenticatedJestAssertionCopy =
+  freezeBridge && typeof freezeBridge.isAuthenticatedJestAssertionCopy === "function"
+    ? freezeBridge.isAuthenticatedJestAssertionCopy
+    : () => false;
 let outFd = outPath && evidenceKey ? openSync(outPath, "wx", 0o600) : null;
 
 function hasProxyInChain(obj) {
@@ -171,10 +389,24 @@ function isJestPromiseStateAssertionError(err) {
     return false;
   }
   if (!proto || typeof proto !== "object" || hasProxyInChain(proto)) return false;
-  if (proto !== Object.prototype) {
+  if (proto === Object.prototype) {
+    if (!isAuthenticatedJestAssertionCopy(err)) return false;
+  } else {
     const ctor = getOwnDataProperty(proto, "constructor");
     if (typeof ctor !== "function" || hasProxyInChain(ctor)) return false;
     if (getOwnDataProperty(ctor, "name") !== "JestAssertionError") return false;
+    let parentProto;
+    try {
+      parentProto = Object.getPrototypeOf(proto);
+    } catch {
+      return false;
+    }
+    if (!parentProto || typeof parentProto !== "object" || hasProxyInChain(parentProto)) {
+      return false;
+    }
+    const parentCtor = getOwnDataProperty(parentProto, "constructor");
+    if (typeof parentCtor !== "function" || hasProxyInChain(parentCtor)) return false;
+    if (getOwnDataProperty(parentCtor, "name") !== "Error") return false;
   }
   const ownName = getOwnDataProperty(err, "name");
   if (ownName !== undefined && ownName !== "Error" && ownName !== "JestAssertionError") {
@@ -200,32 +432,33 @@ function isJestPromiseStateAssertionError(err) {
   );
 }
 
-function isStructuredAssertionError(detail) {
+function classifyStructuredAssertion(detail) {
   const pair = unwrapFailureError(detail);
-  if (!pair) return false;
+  if (!pair) return "none";
   const { err, outer } = pair;
   if (hasValidMatcherResult(err) || (outer !== err && hasValidMatcherResult(outer))) {
-    return true;
+    return "matcher";
+  }
+  const name = getOwnDataProperty(err, "name");
+  if (name === "AssertionError" || name === "ChaiAssertionError") {
+    if (getOwnDataProperty(err, "code") === "ERR_ASSERTION") return "matcher";
+    if (typeof getOwnDataProperty(err, "showDiff") === "boolean") return "matcher";
+    if (
+      Object.prototype.hasOwnProperty.call(err, "actual") &&
+      Object.prototype.hasOwnProperty.call(err, "expected")
+    ) {
+      return "matcher";
+    }
+    const op = getOwnDataProperty(err, "operator");
+    if (typeof op === "string" && op.length > 0) return "matcher";
   }
   if (
     isJestPromiseStateAssertionError(err) ||
     (outer !== err && isJestPromiseStateAssertionError(outer))
   ) {
-    return true;
+    return "promise_state";
   }
-  const name = getOwnDataProperty(err, "name");
-  if (name !== "AssertionError" && name !== "ChaiAssertionError") return false;
-  if (getOwnDataProperty(err, "code") === "ERR_ASSERTION") return true;
-  if (typeof getOwnDataProperty(err, "showDiff") === "boolean") return true;
-  if (
-    Object.prototype.hasOwnProperty.call(err, "actual") &&
-    Object.prototype.hasOwnProperty.call(err, "expected")
-  ) {
-    return true;
-  }
-  const op = getOwnDataProperty(err, "operator");
-  if (typeof op === "string" && op.length > 0) return true;
-  return false;
+  return "none";
 }
 
 function parseFrameLine(trimmed) {
@@ -401,8 +634,8 @@ class AssertLedgerJestReporter {
       const failureMessagesDigest = createHash("sha256")
         .update(safeMsgs.join("\x1f"), "utf8")
         .digest("hex");
-      const allStructured =
-        details.length > 0 && details.every((d) => isStructuredAssertionError(d));
+      const kinds = details.map((d) => classifyStructuredAssertion(d));
+      const allStructured = details.length > 0 && kinds.every((k) => k !== "none");
       const frameLocations = [];
       let allHaveFrames = details.length > 0;
       for (let i = 0; i < details.length; i++) {
@@ -419,6 +652,7 @@ class AssertLedgerJestReporter {
             file: frame.file,
             line: frame.line,
             column: frame.column,
+            promiseStateOnly: kinds[i] === "promise_state",
           });
         }
       }
@@ -521,6 +755,7 @@ struct ReporterFrameLocation {
     file: String,
     line: usize,
     column: usize,
+    promise_state_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -719,10 +954,15 @@ fn parse_frame_locations(
             if line == 0 || column == 0 {
                 return None;
             }
+            let promise_state_only = loc
+                .get("promiseStateOnly")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Some(ReporterFrameLocation {
                 file: canonical_rel_key_with_case(file, workspace, case_insensitive),
                 line,
                 column,
+                promise_state_only,
             })
         })
         .collect()
@@ -1087,14 +1327,15 @@ fn resolve_jest_entry_script(
 }
 
 fn format_node_options_require(existing: Option<&str>, preload_path: &str) -> String {
-    let flag = if preload_path.contains(' ') {
+    let req_flag = if preload_path.contains(' ') {
         format!("--require=\"{preload_path}\"")
     } else {
         format!("--require={preload_path}")
     };
+    let flags = format!("--no-enable-source-maps {req_flag}");
     match existing.map(str::trim) {
-        Some(prev) if !prev.is_empty() => format!("{prev} {flag}"),
-        _ => flag,
+        Some(prev) if !prev.is_empty() => format!("{prev} {flags}"),
+        _ => flags,
     }
 }
 
@@ -1258,6 +1499,7 @@ async fn run_jest_locally(
         (
             "node".to_string(),
             vec![
+                "--no-enable-source-maps".to_string(),
                 "--require".to_string(),
                 preload_path.to_string_lossy().into_owned(),
                 jest_js.to_string_lossy().into_owned(),
@@ -1645,16 +1887,30 @@ fn authenticate_frame_locations(
             ));
         }
         let is_assertion_site = cand_sources.get(&loc.file).is_some_and(|src| {
-            source_site_is_js_assertion_call_for_path(
-                src,
-                Some(Path::new(&loc.file)),
-                loc.line,
-                loc.column,
-            )
+            if loc.promise_state_only {
+                source_site_is_js_promise_assertion_call_for_path(
+                    src,
+                    Some(Path::new(&loc.file)),
+                    loc.line,
+                    loc.column,
+                )
+            } else {
+                source_site_is_js_assertion_call_for_path(
+                    src,
+                    Some(Path::new(&loc.file)),
+                    loc.line,
+                    loc.column,
+                )
+            }
         });
         if !is_assertion_site {
+            let kind_label = if loc.promise_state_only {
+                "an expect(...).resolves/rejects promise assertion"
+            } else {
+                "an expect/assert assertion"
+            };
             return Err(format!(
-                "candidate '{suite_key}': call site {}:{}:{} is not an expect/assert assertion",
+                "candidate '{suite_key}': call site {}:{}:{} is not {kind_label}",
                 loc.file, loc.line, loc.column
             ));
         }
@@ -2622,57 +2878,102 @@ rep.onRunComplete(new Set(), {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::create_dir_all(dir.join("node_modules/jest-util/build")).expect("mkdir jest-util");
         let reporter_path = dir.join(JEST_REPORTER_ASSET);
+        let preload_path = dir.join(JEST_FREEZE_ASSET);
         let out_path = dir.join(JEST_META_NAME);
         std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).expect("write reporter");
+        std::fs::write(&preload_path, JEST_FREEZE_PRELOAD_SOURCE).expect("write preload");
+
+        // Mirror Jest 29's Babel-compiled `jest-util/build/deepCyclicCopy.js` + non-configurable
+        // lazy getter re-export in `jest-util/build/index.js`.
+        std::fs::write(
+            dir.join("node_modules/jest-util/build/deepCyclicCopy.js"),
+            r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.default = deepCyclicCopy;
+function deepCyclicCopy(value, options = { keepPrototype: false }, cycles = new WeakMap()) {
+  if (typeof value !== "object" || value === null || Buffer.isBuffer(value)) return value;
+  if (cycles.has(value)) return cycles.get(value);
+  if (Array.isArray(value)) {
+    const arr = [];
+    cycles.set(value, arr);
+    for (let i = 0; i < value.length; i++) arr[i] = deepCyclicCopy(value[i], options, cycles);
+    return arr;
+  }
+  const obj = options && options.keepPrototype ? Object.create(Object.getPrototypeOf(value)) : {};
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  cycles.set(value, obj);
+  for (const key of Object.keys(descriptors)) {
+    const desc = descriptors[key];
+    if (typeof desc.value !== "undefined") {
+      desc.value = deepCyclicCopy(desc.value, options, cycles);
+    }
+    desc.configurable = true;
+  }
+  return Object.defineProperties(obj, descriptors);
+}
+"#,
+        )
+        .expect("write mock jest-util deepCyclicCopy.js");
+        std::fs::write(
+            dir.join("node_modules/jest-util/build/index.js"),
+            r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+Object.defineProperty(exports, "deepCyclicCopy", {
+  enumerable: true,
+  get: function () { return _deepCyclicCopy().default; },
+});
+function _deepCyclicCopy() {
+  const data = require("./deepCyclicCopy");
+  _deepCyclicCopy = function () { return data; };
+  return data;
+}
+"#,
+        )
+        .expect("write mock jest-util index.js");
+        std::fs::write(
+            dir.join("node_modules/jest-util/package.json"),
+            r#"{"name":"jest-util","main":"build/index.js"}"#,
+        )
+        .expect("write mock jest-util package.json");
 
         let harness = r#"
 "use strict";
 const assert = require("node:assert/strict");
+const { deepCyclicCopy } = require("jest-util");
 const Reporter = require("./assertledger-jest-reporter.cjs");
 const ws = process.argv[2];
 const realFile = `${ws}/tests/promise.test.js`;
-
-// Mirror jest-circus `deepCyclicCopy(err, { keepPrototype: false })`:
-// strips Error prototype and leaves V8's internal `stack` getter returning undefined.
-function deepCyclicCopyStripProto(err) {
-  const descriptors = Object.getOwnPropertyDescriptors(err);
-  return Object.defineProperties({}, descriptors);
-}
 
 class JestAssertionError extends Error {}
 
 const matcherErr = new JestAssertionError("expect(received).toBe(expected)\n\nExpected: 42\nReceived: 13");
 matcherErr.matcherResult = { pass: false, message: "Expected 42", name: "toBe" };
 const matcherStack = `Error: ${matcherErr.message}\n    at Object.toBe (${realFile}:5:24)`;
-const copiedMatcherErr = deepCyclicCopyStripProto(matcherErr);
 
 const rejectsErr = new JestAssertionError(
   "\x1b[2mexpect(\x1b[22m\x1b[31mreceived\x1b[39m\x1b[2m).\x1b[22mrejects\x1b[2m.\x1b[22mtoThrow\x1b[2m()\x1b[22m\n\nReceived promise resolved instead of rejected\nResolved to value: -1"
 );
 const rejectsStack = `Error: ${rejectsErr.message}\n    at Object.expect (${realFile}:2:9)`;
-const copiedRejectsErr = deepCyclicCopyStripProto(rejectsErr);
 
 const resolvesErr = new JestAssertionError(
   "expect(received).resolves.toBe()\n\nReceived promise rejected instead of resolved\nRejected to value: [Error: boom]"
 );
 const resolvesStack = `Error: ${resolvesErr.message}\n    at Object.expect (${realFile}:3:9)`;
-const copiedResolvesErr = deepCyclicCopyStripProto(resolvesErr);
 
-let copiedNodeAssert;
+let nodeAssertErr;
 let nodeAssertStack = "";
 try {
   assert.equal(1, 2);
 } catch (e) {
   nodeAssertStack = `AssertionError [ERR_ASSERTION]: ${e.message}\n    at Object.equal (${realFile}:4:10)`;
-  copiedNodeAssert = deepCyclicCopyStripProto(e);
+  nodeAssertErr = e;
 }
 
 const spoofMsgErr = new JestAssertionError(`expect(1).toBe(2)\n    at Object.toBe (${realFile}:2:9)`);
 spoofMsgErr.matcherResult = { pass: false, message: "spoof" };
 const spoofMsgStack = `Error: ${spoofMsgErr.message}\n    at ${ws}/src/calc.js:9:3`;
-const copiedSpoofMsgErr = deepCyclicCopyStripProto(spoofMsgErr);
 
 const plainPromiseSpoof = new Error(
   "expect(received).rejects.toThrow()\n\nReceived promise resolved instead of rejected\nResolved to value: -1"
@@ -2684,31 +2985,41 @@ const ownCtorSpoof = Object.assign(
   { constructor: { name: "JestAssertionError" } }
 );
 
-const genericJestErr = deepCyclicCopyStripProto(new JestAssertionError("generic boom"));
+const genericJestErr = new JestAssertionError("generic boom");
+
+// Simulate jest-circus `jestAdapter`: deepCyclicCopy(results, { keepPrototype: false })
+const copiedSuite = deepCyclicCopy(
+  {
+    testFilePath: realFile,
+    testExecError: null,
+    leaks: false,
+    openHandles: [],
+    testResults: [
+      { status: "failed", failureDetails: [matcherErr], failureMessages: [matcherStack] },
+      { status: "failed", failureDetails: [rejectsErr], failureMessages: [rejectsStack] },
+      { status: "failed", failureDetails: [resolvesErr], failureMessages: [resolvesStack] },
+      { status: "failed", failureDetails: [nodeAssertErr], failureMessages: [nodeAssertStack] },
+      { status: "failed", failureDetails: [spoofMsgErr], failureMessages: [spoofMsgStack] },
+      { status: "failed", failureDetails: [plainPromiseSpoof], failureMessages: [plainPromiseSpoofStack] },
+      { status: "failed", failureDetails: [ownCtorSpoof], failureMessages: [plainPromiseSpoofStack] },
+      { status: "failed", failureDetails: [genericJestErr], failureMessages: [`Error: generic boom\n    at Object.expect (${realFile}:2:9)`] },
+    ],
+  },
+  { keepPrototype: false }
+);
+// Also append a synthetic prototype-stripped object that never came from a genuine JestAssertionError
+copiedSuite.testResults.push({
+  status: "failed",
+  failureDetails: [{ message: plainPromiseSpoof.message }],
+  failureMessages: [plainPromiseSpoofStack],
+});
 
 const rep = new Reporter();
 rep.onRunComplete(new Set(), {
   wasInterrupted: false,
   numRuntimeErrorTestSuites: 0,
   openHandles: [],
-  testResults: [
-    {
-      testFilePath: realFile,
-      testExecError: null,
-      leaks: false,
-      openHandles: [],
-      testResults: [
-        { status: "failed", failureDetails: [copiedMatcherErr], failureMessages: [matcherStack] },
-        { status: "failed", failureDetails: [copiedRejectsErr], failureMessages: [rejectsStack] },
-        { status: "failed", failureDetails: [copiedResolvesErr], failureMessages: [resolvesStack] },
-        { status: "failed", failureDetails: [copiedNodeAssert], failureMessages: [nodeAssertStack] },
-        { status: "failed", failureDetails: [copiedSpoofMsgErr], failureMessages: [spoofMsgStack] },
-        { status: "failed", failureDetails: [plainPromiseSpoof], failureMessages: [plainPromiseSpoofStack] },
-        { status: "failed", failureDetails: [ownCtorSpoof], failureMessages: [plainPromiseSpoofStack] },
-        { status: "failed", failureDetails: [genericJestErr], failureMessages: [`Error: generic boom\n    at Object.expect (${realFile}:2:9)`] },
-      ],
-    },
-  ],
+  testResults: [copiedSuite],
 });
 "#;
         let harness_path = dir.join("harness-dcc.cjs");
@@ -2718,6 +3029,8 @@ rep.onRunComplete(new Set(), {
         let key_path = dir.join(JEST_KEY_NAME);
         std::fs::write(&key_path, &test_key_hex).expect("write dcc key file");
         let output = std::process::Command::new("node")
+            .arg("--require")
+            .arg(&preload_path)
             .arg(&harness_path)
             .arg(&dir)
             .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
@@ -2745,10 +3058,15 @@ rep.onRunComplete(new Set(), {
             .next()
             .expect("suite");
         let failed = suite["failedTests"].as_array().expect("failedTests");
-        assert_eq!(failed.len(), 8);
+        assert_eq!(failed.len(), 9);
 
         // 0..3: deepCyclicCopy matcherResult, .rejects, .resolves, and node:assert -> authenticated with frames
-        for (idx, exp_line, exp_col) in [(0, 5, 24), (1, 2, 9), (2, 3, 9), (3, 4, 10)] {
+        for (idx, exp_line, exp_col, exp_promise_only) in [
+            (0, 5, 24, false),
+            (1, 2, 9, true),
+            (2, 3, 9, true),
+            (3, 4, 10, false),
+        ] {
             assert_eq!(
                 failed[idx]["allStructuredAssertions"],
                 json!(true),
@@ -2765,6 +3083,11 @@ rep.onRunComplete(new Set(), {
                 json!(exp_col),
                 "idx={idx}"
             );
+            assert_eq!(
+                failed[idx]["frameLocations"][0]["promiseStateOnly"],
+                json!(exp_promise_only),
+                "idx={idx}"
+            );
         }
 
         // 4: message-embedded spoofed frame stripped even when stack comes from failureMessages
@@ -2775,29 +3098,113 @@ rep.onRunComplete(new Set(), {
                 .is_some_and(|s| s.ends_with("src/calc.js"))
         );
 
-        // 5..7: plain Error spoof, own-constructor spoof, non-promise JestAssertionError -> rejected
-        for idx in [5, 6, 7] {
+        // 5..8: prototype-stripped plain Error spoof, own-constructor spoof, non-promise
+        // JestAssertionError, and direct plain-object spoof -> ALL rejected!
+        for idx in [5, 6, 7, 8] {
             assert_eq!(
                 failed[idx]["allStructuredAssertions"],
                 json!(false),
                 "idx={idx}"
             );
         }
+    }
 
-        // Verify callsite AST check accepts `.rejects` / `.resolves` at `expect` and matcher columns
-        let promise_src = "test('p', async () => {\n  await expect(op(-1)).rejects.toThrow('invalid');\n  await expect(op(21)).resolves.toBe(42);\n});\n";
-        let promise_path = Path::new("tests/promise.test.js");
+    #[test]
+    fn jest_promise_state_callsite_rejects_dormant_sync_expect() {
+        let src = concat!(
+            "test('p', async () => {\n",
+            "  await expect(op(-1)).rejects.toThrow('invalid');\n",
+            "  await expect(op(21)).resolves.toBe(42);\n",
+            "  expect(1).toBe(2);\n",
+            "});\n",
+        );
+        let path = Path::new("tests/promise.test.js");
         for (line, col) in [(2, 9), (2, 32), (3, 9), (3, 33)] {
             assert!(
-                source_site_is_js_assertion_call_for_path(
-                    promise_src,
-                    Some(promise_path),
-                    line,
-                    col
-                ),
-                "expected ({line}, {col}) to authenticate"
+                source_site_is_js_promise_assertion_call_for_path(src, Some(path), line, col),
+                "expected promise callsite ({line}, {col}) to authenticate"
             );
         }
+        // Dormant sync `expect(1).toBe(2)` MUST be accepted for normal matcherResult,
+        // but REJECTED for `promiseStateOnly` failures!
+        assert!(source_site_is_js_assertion_call_for_path(
+            src,
+            Some(path),
+            4,
+            3
+        ));
+        assert!(!source_site_is_js_promise_assertion_call_for_path(
+            src,
+            Some(path),
+            4,
+            3
+        ));
+        assert!(!source_site_is_js_promise_assertion_call_for_path(
+            src,
+            Some(path),
+            4,
+            13
+        ));
+
+        // End-to-end classifier check: promiseStateOnly frame on sync expect -> PROCESS_CRASH!
+        let ws = Path::new("/repo");
+        let cand_file = "tests/promise.test.js";
+        let cand_sources = HashMap::from([(cand_file.to_string(), src.to_string())]);
+        let proc_res = dummy_proc(1);
+        let report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [{
+                "name": "/repo/tests/promise.test.js",
+                "status": "failed",
+                "assertionResults": [{
+                    "status": "failed",
+                    "failureMessages": ["Error: expect(received).rejects.toThrow()\n\nReceived promise resolved instead of rejected"]
+                }]
+            }]
+        });
+        let meta = JestReporterMeta {
+            suites_by_file: HashMap::from([(
+                cand_file.to_string(),
+                ReporterSuiteMeta {
+                    total_tests: 1,
+                    failed_tests: vec![ReporterFailedTest {
+                        all_structured_assertions: true,
+                        all_have_user_frames: true,
+                        frame_locations: vec![ReporterFrameLocation {
+                            file: cand_file.to_string(),
+                            line: 4,
+                            column: 3,
+                            promise_state_only: true,
+                        }],
+                        failure_messages_digest: String::new(),
+                    }],
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let res = classify_jest_report(&JestClassifyInput {
+            report: &report,
+            meta: &meta,
+            cand_rel_paths: &[cand_file.to_string()],
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: false,
+            proc_res: &proc_res,
+        })
+        .expect("classify");
+        assert_eq!(res.outcome, "PROCESS_CRASH");
+        assert!(!res.attributed);
+        assert!(
+            res.diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains("promise assertion")),
+            "diag={:?}",
+            res.diagnostic
+        );
     }
 
     #[test]
@@ -3269,14 +3676,14 @@ process.exit(anyFail ? 1 : 0);
                 None,
                 "/assertledger/reporter/assertledger-jest-freeze.cjs"
             ),
-            "--require=/assertledger/reporter/assertledger-jest-freeze.cjs"
+            "--no-enable-source-maps --require=/assertledger/reporter/assertledger-jest-freeze.cjs"
         );
         assert_eq!(
             format_node_options_require(
                 Some("--experimental-vm-modules"),
                 "/tmp/dir with spaces/freeze.cjs"
             ),
-            "--experimental-vm-modules --require=\"/tmp/dir with spaces/freeze.cjs\""
+            "--experimental-vm-modules --no-enable-source-maps --require=\"/tmp/dir with spaces/freeze.cjs\""
         );
 
         let ws = Path::new("/repo/ws");
