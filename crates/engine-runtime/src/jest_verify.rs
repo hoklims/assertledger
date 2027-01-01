@@ -592,6 +592,16 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
     }
     readArgs.push("--allow-fs-read=/assertledger/repository");
     readArgs.push("--allow-fs-read=/assertledger/reporter");
+    readArgs.push("--allow-fs-read=/assertledger/node_modules");
+    readArgs.push("--allow-fs-read=/assertledger/node_modules/*");
+    readArgs.push("--allow-fs-read=/assertledger/package.json");
+    readArgs.push("--allow-fs-read=/assertledger/.pnp.cjs");
+    readArgs.push("--allow-fs-read=/assertledger/.pnp.js");
+    readArgs.push("--allow-fs-read=/node_modules");
+    readArgs.push("--allow-fs-read=/node_modules/*");
+    readArgs.push("--allow-fs-read=/package.json");
+    readArgs.push("--allow-fs-read=/.pnp.cjs");
+    readArgs.push("--allow-fs-read=/.pnp.js");
     return [
       permFlag,
       ...readArgs,
@@ -607,6 +617,9 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
       if (entry === "proc") continue;
       readArgs.push(`--allow-fs-read=/${entry}`);
     }
+    readArgs.push("--allow-fs-read=/node_modules");
+    readArgs.push("--allow-fs-read=/node_modules/*");
+    readArgs.push("--allow-fs-read=/package.json");
     const tmp = os.tmpdir();
     const writeArgs = [`--allow-fs-write=${tmp}`];
     try {
@@ -2787,10 +2800,18 @@ fn format_jest_diagnostic(
             } else if has_unhandled {
                 Some(format!("jest {outcome}: unhandled runner error detected"))
             } else if tally.non_candidate_failure_count > 0 {
-                Some(format!(
-                    "jest {outcome}: {} non-candidate test failure(s) (candTests={})",
-                    tally.non_candidate_failure_count, tally.candidate_tests_discovered
-                ))
+                let stderr_hint = summarize_text(&proc_res.stderr.text);
+                if stderr_hint.is_empty() {
+                    Some(format!(
+                        "jest {outcome}: {} non-candidate test failure(s) (candTests={})",
+                        tally.non_candidate_failure_count, tally.candidate_tests_discovered
+                    ))
+                } else {
+                    Some(format!(
+                        "jest {outcome}: {} non-candidate test failure(s) (candTests={}); stderr: {stderr_hint}",
+                        tally.non_candidate_failure_count, tally.candidate_tests_discovered
+                    ))
+                }
             } else {
                 let stderr_hint = summarize_text(&proc_res.stderr.text);
                 if stderr_hint.is_empty() {
