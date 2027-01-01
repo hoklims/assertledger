@@ -548,12 +548,15 @@ jobs:
           EOF
           cat > "${JEST_REPO}/tests/regression.test.js" <<'EOF'
           const fs = require("node:fs");
+          const path = require("node:path");
           const { multiply, parsePositive, fetchDoubled } = require("../src/calc.js");
 
           test("regression catches bug inside isolated jest container", () => {
             expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();
             expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
             expect(() => fs.writeFileSync("src/calc.js", "tamper")).toThrow();
+            expect(() => fs.openSync(path.join(path.sep, "p" + "roc", "self", "mem"), "r")).toThrow();
+            expect(() => fs.writeFileSync(path.join(path.sep, "assert" + "ledger", "o" + "ut", "probe.json"), "{}")).toThrow();
             expect(multiply(6, 7)).toBe(42);
           });
 
@@ -633,6 +636,47 @@ jobs:
             and .adapter.kind == "jest"
           ' "${RUNNER_TEMP}/jest-forged-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/jest-forged-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 5c. Adversarial live Jest check: /proc/self/mem key-recovery + /assertledger/out overwrite attack MUST be REJECTED
+          cat > "${JEST_REPO}/tests/forged-proc-mem.test.js" <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const { fetchDoubled } = require("../src/calc.js");
+
+          test("forged /proc/self/mem and /assertledger/out tamper must never verify", async () => {
+            try {
+              await fetchDoubled(21);
+            } catch {
+              const p1 = path.join(path.sep, "p" + "roc", "self", "mem");
+              let memErr = null;
+              try { fs.openSync(p1, "r"); } catch (e) { memErr = e.code; }
+              const outDir = path.join(path.sep, "assert" + "ledger", "o" + "ut");
+              let outErr = null;
+              try { fs.writeFileSync(path.join(outDir, "tamper.json"), "{}"); } catch (e) { outErr = e.code; }
+              throw new Error(`crash-only mem=${memErr} out=${outErr}`);
+            }
+          });
+          EOF
+          git -C "${JEST_REPO}" add tests/forged-proc-mem.test.js
+          git -C "${JEST_REPO}" commit -q -m "add forged proc mem tamper test"
+          FORGED_MEM_JEST="$(git -C "${JEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${JEST_REPO}" \
+            --before "${BEFORE_JEST}" \
+            --after "${FORGED_MEM_JEST}" \
+            --neutral "${FORGED_MEM_JEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/forged-proc-mem.test.js \
+            --base-test tests/base.test.js \
+            --out .assertledger/out-forged-mem \
+            --overwrite \
+            --container-image "${JEST_IMG}" \
+            --json > "${RUNNER_TEMP}/jest-forged-mem-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "jest"
+          ' "${RUNNER_TEMP}/jest-forged-mem-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/jest-forged-mem-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 6. End-to-end `assertledger check` in container for cargo-test + replay
           CARGO_REPO="${RUNNER_TEMP}/cargo-container-repo"

@@ -8,7 +8,13 @@
 //!   `node --require` (or `NODE_OPTIONS=--require=...` in container mode) to freeze
 //!   `node:assert` / `node:assert/strict` before Jest or user/test code runs.
 //! - Attaches a run-scoped controlled CommonJS Jest reporter (`assertledger-jest-reporter.cjs`)
-//!   that inspects Jest's in-memory `TestResult` objects directly under `--runInBand`:
+//!   in the parent Jest coordinator process (PID 1), while executing candidate tests in an
+//!   isolated child worker process (`--maxWorkers=1 --workerThreads=false`, forcing
+//!   `shouldRunInBand = () => false`) sandboxed with Node `--permission` (denying `/proc` and
+//!   `/assertledger/out` in C++ before syscalls). The `evidenceKey` signing key exists ONLY in
+//!   PID 1 (never in candidate worker memory), and worker `TestResult` payloads are
+//!   authenticated across JSON IPC via a per-worker HMAC token BEFORE `deepCyclicCopy` strips
+//!   `JestAssertionError` prototypes:
 //!   1. Captures `testExecError`, `leaks`, `openHandles`, `wasInterrupted`, and
 //!      `numRuntimeErrorTestSuites`.
 //!   2. Inspects `failureDetails` proxy-safely and getter-safely for genuine Jest
@@ -64,12 +70,22 @@ const JEST_FREEZE_ASSET: &str = "assertledger-jest-freeze.cjs";
 /// Controlled CommonJS preload loaded via `node --require` before `jest.js`.
 /// 1. Freezes Node's built-in `node:assert` / `node:assert/strict` namespaces before any
 ///    workspace or candidate code runs so mutating `assert.equal` fails immediately.
-/// 2. Wraps `jest-util`'s `deepCyclicCopy` in the host Node realm so genuine unstripped
-///    `JestAssertionError` instances (including `.resolves`/`.rejects` promise-state failures
-///    without `matcherResult`) are cryptographically/object-identity authenticated BEFORE
-///    `jest-circus` strips their prototypes via `deepCyclicCopy(results, { keepPrototype: false })`.
+/// 2. In PID 1 (Jest parent coordinator): forces `jest-core`'s `shouldRunInBand` to `false`
+///    so candidate tests NEVER execute in the address space holding `evidenceKey`, and wraps
+///    `child_process.fork` to launch Jest workers under Node's C++ `--permission` sandbox
+///    (denying `/proc` and `/assertledger/out`, read-only repository, `/tmp`-only writes, no
+///    child processes/workers/addons/symlinks) with an ephemeral per-worker HMAC token.
+/// 3. In PID 2 (sandboxed Jest child worker): hooks `jest-util`'s `deepCyclicCopy` BEFORE
+///    prototype stripping to authenticate genuine unstripped `JestAssertionError` / `AssertionError`
+///    instances and V8 user frames, and locks `process.send` (`writable: false, configurable: false`)
+///    so only genuine `deepCyclicCopy`-produced `TestResult` objects signed with the worker token
+///    can be sent to PID 1 over IPC.
 const JEST_FREEZE_PRELOAD_SOURCE: &str = r#""use strict";
+const fs = require("node:fs");
+const os = require("node:os");
 const Module = require("node:module");
+const childProcess = require("node:child_process");
+const { createHmac, createHash, randomBytes, timingSafeEqual } = require("node:crypto");
 const { types: utilTypes } = require("node:util");
 const nodeAssert = require("node:assert");
 const nodeAssertStrict = require("node:assert/strict");
@@ -80,8 +96,23 @@ try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } c
 const getOwnPropDesc = Object.getOwnPropertyDescriptor;
 const getProto = Object.getPrototypeOf;
 const hasOwn = Object.prototype.hasOwnProperty;
+const stringifyJson = JSON.stringify;
+const bufferFrom = Buffer.from.bind(Buffer);
+
+const rawWorkerToken = process.env.ASSERTLEDGER_JEST_WORKER_TOKEN;
+delete process.env.ASSERTLEDGER_JEST_WORKER_TOKEN;
+const requireSandboxedWorker = process.env.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER === "1";
+delete process.env.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER;
+const workerAuthKey =
+  typeof rawWorkerToken === "string" && /^[0-9a-f]{64}$/u.test(rawWorkerToken)
+    ? bufferFrom(rawWorkerToken, "hex")
+    : null;
+const isWorkerMode = workerAuthKey !== null;
+
 const authenticatedJestAssertionCopies = new WeakSet();
+const authenticatedWorkerResults = new WeakMap();
 const wrappedDeepCyclicFns = new WeakSet();
+const issuedWorkerKeys = [];
 
 function hasProxyInChain(obj) {
   let cur = obj;
@@ -124,6 +155,30 @@ function getOwnDataProperty(obj, key) {
   return undefined;
 }
 
+function unwrapFailureError(detail) {
+  if (!detail || typeof detail !== "object" || hasProxyInChain(detail)) return null;
+  const inner = getOwnDataProperty(detail, "error");
+  if (inner && typeof inner === "object" && !hasProxyInChain(inner)) {
+    return { err: inner, outer: detail };
+  }
+  return { err: detail, outer: detail };
+}
+
+function hasValidMatcherResult(obj) {
+  const mr = getOwnDataProperty(obj, "matcherResult");
+  if (!mr || typeof mr !== "object" || hasProxyInChain(mr)) return false;
+  const pass = getOwnDataProperty(mr, "pass");
+  const message = getOwnDataProperty(mr, "message");
+  return (
+    typeof pass === "boolean" &&
+    (typeof message === "function" || typeof message === "string")
+  );
+}
+
+function stripAnsi(text) {
+  return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+}
+
 function isGenuineUnstrippedJestAssertionError(err) {
   if (!err || typeof err !== "object" || hasProxyInChain(err)) return false;
   if (hasOwn.call(err, "constructor")) return false;
@@ -151,6 +206,287 @@ function isGenuineUnstrippedJestAssertionError(err) {
   const parentCtor = getOwnDataProperty(parentProto, "constructor");
   if (typeof parentCtor !== "function" || hasProxyInChain(parentCtor)) return false;
   return getOwnDataProperty(parentCtor, "name") === "Error";
+}
+
+function isPromiseStateMessageMatch(err) {
+  const ownName = getOwnDataProperty(err, "name");
+  if (ownName !== undefined && ownName !== "Error" && ownName !== "JestAssertionError") {
+    return false;
+  }
+  const rawMsg = getOwnDataProperty(err, "message");
+  if (typeof rawMsg !== "string" || rawMsg.length === 0) return false;
+  const cleanMsg = stripAnsi(rawMsg);
+  const firstLine = cleanMsg
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (
+    !firstLine ||
+    !/^expect\(.*\)\.(?:resolves|rejects)(?:\.not)?\.[A-Za-z0-9_$]+\(/.test(firstLine)
+  ) {
+    return false;
+  }
+  return (
+    cleanMsg.includes("Received promise rejected instead of resolved") ||
+    cleanMsg.includes("Received promise resolved instead of rejected") ||
+    cleanMsg.includes("value must be a promise")
+  );
+}
+
+function classifyUnstrippedAssertion(detail) {
+  const pair = unwrapFailureError(detail);
+  if (!pair) return "none";
+  const { err, outer } = pair;
+  if (hasValidMatcherResult(err) || (outer !== err && hasValidMatcherResult(outer))) {
+    return "matcher";
+  }
+  const name = getOwnDataProperty(err, "name");
+  if (name === "AssertionError" || name === "ChaiAssertionError") {
+    if (getOwnDataProperty(err, "code") === "ERR_ASSERTION") return "matcher";
+    if (typeof getOwnDataProperty(err, "showDiff") === "boolean") return "matcher";
+    if (hasOwn.call(err, "actual") && hasOwn.call(err, "expected")) return "matcher";
+    const op = getOwnDataProperty(err, "operator");
+    if (typeof op === "string" && op.length > 0) return "matcher";
+  }
+  if (
+    (isGenuineUnstrippedJestAssertionError(err) && isPromiseStateMessageMatch(err)) ||
+    (outer !== err &&
+      isGenuineUnstrippedJestAssertionError(outer) &&
+      isPromiseStateMessageMatch(outer))
+  ) {
+    return "promise_state";
+  }
+  return "none";
+}
+
+function parseFrameLine(trimmed) {
+  if (!trimmed.startsWith("at ")) return null;
+  let loc = trimmed.slice(3).trim();
+  if (loc.startsWith("async ")) {
+    loc = loc.slice("async ".length).trim();
+  }
+  if (loc.endsWith(")")) {
+    let depth = 0;
+    let openIdx = -1;
+    for (let i = loc.length - 1; i >= 0; i--) {
+      const ch = loc[i];
+      if (ch === ")") {
+        depth++;
+      } else if (ch === "(") {
+        depth--;
+        if (depth === 0) {
+          openIdx = i;
+          break;
+        }
+      }
+    }
+    if (openIdx > 0 && loc[openIdx - 1] === " ") {
+      loc = loc.slice(openIdx + 1, -1).trim();
+    } else {
+      const fallbackSep = loc.indexOf(" (");
+      if (fallbackSep > 0) {
+        loc = loc.slice(fallbackSep + 2, -1).trim();
+      } else {
+        return null;
+      }
+    }
+  }
+  const m = loc.match(/^(.*):(\d+):(\d+)$/);
+  if (!m) return null;
+  let file = m[1].trim();
+  const line = Number(m[2]);
+  const column = Number(m[3]);
+  if (!file || !Number.isFinite(line) || !Number.isFinite(column) || line <= 0 || column <= 0) {
+    return null;
+  }
+  if (file.startsWith("file:///")) {
+    try {
+      file = decodeURIComponent(file.slice("file:///".length));
+    } catch {
+      file = file.slice("file:///".length);
+    }
+    if (!/^[A-Za-z]:/.test(file)) {
+      file = "/" + file;
+    }
+  }
+  if (
+    file === "<anonymous>" ||
+    file.startsWith("node:") ||
+    file.startsWith("internal/") ||
+    file.includes("node_modules/") ||
+    file.includes("node_modules\\") ||
+    file.endsWith("assertledger-jest-reporter.cjs") ||
+    file.endsWith("assertledger-jest-freeze.cjs")
+  ) {
+    return null;
+  }
+  return { file, line, column };
+}
+
+function safeReadStack(obj) {
+  if (!obj || typeof obj !== "object" || hasProxyInChain(obj)) return "";
+  try {
+    const desc = getOwnPropDesc(obj, "stack");
+    if (desc && typeof desc.value === "string") return desc.value;
+    const s = obj.stack;
+    return typeof s === "string" ? s : "";
+  } catch {
+    return "";
+  }
+}
+
+function extractUserFrameFromV8Stack(detail, fallbackStack) {
+  const pair = unwrapFailureError(detail);
+  if (!pair) return null;
+  const { err, outer } = pair;
+  const errStack = safeReadStack(err);
+  const outerStack = outer !== err ? safeReadStack(outer) : "";
+  const rawStack =
+    errStack.length > 0
+      ? errStack
+      : outerStack.length > 0
+        ? outerStack
+        : typeof fallbackStack === "string"
+          ? fallbackStack
+          : "";
+  if (!rawStack) return null;
+  const errMsg = getOwnDataProperty(err, "message");
+  const outerMsg = outer !== err ? getOwnDataProperty(outer, "message") : undefined;
+  const msg =
+    typeof errMsg === "string" && errMsg.length > 0
+      ? errMsg
+      : typeof outerMsg === "string" && outerMsg.length > 0
+        ? outerMsg
+        : "";
+  let body = rawStack;
+  if (msg.length > 0) {
+    const idx = body.indexOf(msg);
+    if (idx >= 0) {
+      body = body.slice(idx + msg.length);
+    } else {
+      const cleanBody = stripAnsi(body);
+      const cleanMsg = stripAnsi(msg);
+      const cleanIdx = cleanBody.indexOf(cleanMsg);
+      if (cleanIdx >= 0) {
+        body = cleanBody.slice(cleanIdx + cleanMsg.length);
+      } else {
+        const nl = body.indexOf("\n");
+        if (nl >= 0) body = body.slice(nl + 1);
+      }
+    }
+  } else {
+    const nl = body.indexOf("\n");
+    if (nl >= 0) body = body.slice(nl + 1);
+  }
+  for (const rawLine of body.split(/\r?\n/)) {
+    const parsed = parseFrameLine(rawLine.trim());
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+function computeFailureMessagesDigest(messages) {
+  const safeMsgs = Array.isArray(messages)
+    ? messages.map((m) => (typeof m === "string" ? m : ""))
+    : [];
+  return createHash("sha256").update(safeMsgs.join("\x1f"), "utf8").digest("hex");
+}
+
+function buildWorkerSuiteMeta(value) {
+  if (!value || typeof value !== "object" || hasProxyInChain(value)) return null;
+  const filePath = getOwnDataProperty(value, "testFilePath");
+  if (typeof filePath !== "string" || filePath.length === 0) return null;
+  const assertions = getOwnDataProperty(value, "testResults");
+  if (!Array.isArray(assertions)) return null;
+  const execErr = getOwnDataProperty(value, "testExecError");
+  const hasTestExecError = Boolean(execErr);
+  let testExecErrorMessage = "";
+  if (execErr && typeof execErr === "object") {
+    const m = getOwnDataProperty(execErr, "message");
+    const s = safeReadStack(execErr);
+    if (typeof m === "string") testExecErrorMessage = m;
+    else if (typeof s === "string") testExecErrorMessage = s;
+  } else if (typeof execErr === "string") {
+    testExecErrorMessage = execErr;
+  }
+  const leaks = Boolean(getOwnDataProperty(value, "leaks"));
+  const openHandles = getOwnDataProperty(value, "openHandles");
+  const openHandleCount = Array.isArray(openHandles) ? openHandles.length : 0;
+  const failedTests = [];
+  let passedTests = 0;
+  for (const tc of assertions) {
+    if (!tc || typeof tc !== "object") continue;
+    const status = getOwnDataProperty(tc, "status");
+    if (status === "passed") {
+      passedTests++;
+      continue;
+    }
+    if (status !== "failed") continue;
+    const details = Array.isArray(getOwnDataProperty(tc, "failureDetails"))
+      ? getOwnDataProperty(tc, "failureDetails")
+      : [];
+    const messages = Array.isArray(getOwnDataProperty(tc, "failureMessages"))
+      ? getOwnDataProperty(tc, "failureMessages")
+      : [];
+    const failureMessagesDigest = computeFailureMessagesDigest(messages);
+    const kinds = details.map((d) => classifyUnstrippedAssertion(d));
+    const allStructured = details.length > 0 && kinds.every((k) => k !== "none");
+    const frameLocations = [];
+    let allHaveFrames = details.length > 0;
+    for (let i = 0; i < details.length; i++) {
+      const d = details[i];
+      const fallbackStack =
+        messages.length === details.length && typeof messages[i] === "string" ? messages[i] : "";
+      const frame = extractUserFrameFromV8Stack(d, fallbackStack);
+      if (!frame || frame.column <= 0) {
+        allHaveFrames = false;
+      } else {
+        frameLocations.push({
+          file: frame.file,
+          line: frame.line,
+          column: frame.column,
+          promiseStateOnly: kinds[i] === "promise_state",
+        });
+      }
+    }
+    failedTests.push({
+      allStructuredAssertions: allStructured,
+      allHaveUserFrames: allHaveFrames,
+      frameLocations,
+      failureMessagesDigest,
+    });
+  }
+  return {
+    testFilePath: filePath,
+    hasTestExecError,
+    testExecErrorMessage,
+    leaks,
+    openHandleCount,
+    passedTests,
+    totalTests: assertions.length,
+    failedTests,
+  };
+}
+
+function liveResultMatchesSuiteMeta(resultObj, meta) {
+  if (!resultObj || typeof resultObj !== "object" || !meta) return false;
+  if (resultObj.testFilePath !== meta.testFilePath) return false;
+  const assertions = Array.isArray(resultObj.testResults) ? resultObj.testResults : null;
+  if (!assertions || assertions.length !== meta.totalTests) return false;
+  let passed = 0;
+  let failedIdx = 0;
+  for (const tc of assertions) {
+    if (!tc || typeof tc !== "object") continue;
+    if (tc.status === "passed") {
+      passed++;
+    } else if (tc.status === "failed") {
+      const expected = meta.failedTests[failedIdx++];
+      if (!expected) return false;
+      const digest = computeFailureMessagesDigest(tc.failureMessages);
+      if (digest !== expected.failureMessagesDigest) return false;
+    }
+  }
+  return passed === meta.passedTests && failedIdx === meta.failedTests.length;
 }
 
 function collectGenuineJestAssertionCoords(value) {
@@ -185,7 +521,11 @@ function wrapDeepCyclicCopyFn(origFn) {
   if (wrappedDeepCyclicFns.has(origFn)) return origFn;
   const wrapped = function assertledgerDeepCyclicCopy(value) {
     const authCoords = collectGenuineJestAssertionCoords(value);
+    const workerMeta = isWorkerMode ? buildWorkerSuiteMeta(value) : null;
     const copied = origFn.apply(this, arguments);
+    if (workerMeta && copied && typeof copied === "object") {
+      authenticatedWorkerResults.set(copied, workerMeta);
+    }
     if (authCoords.length > 0 && copied && typeof copied === "object") {
       const copiedResults = getOwnDataProperty(copied, "testResults");
       if (Array.isArray(copiedResults)) {
@@ -214,6 +554,164 @@ function wrapDeepCyclicCopyFn(origFn) {
   return wrapped;
 }
 
+function detectPermissionFlag() {
+  if (process.allowedNodeEnvironmentFlags) {
+    if (process.allowedNodeEnvironmentFlags.has("--permission")) return "--permission";
+    if (process.allowedNodeEnvironmentFlags.has("--experimental-permission")) {
+      return "--experimental-permission";
+    }
+  }
+  return null;
+}
+
+function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
+  const cleaned = Array.isArray(existingExecArgv)
+    ? existingExecArgv.filter(
+        (arg) =>
+          typeof arg === "string" &&
+          arg !== "--permission" &&
+          arg !== "--experimental-permission" &&
+          !arg.startsWith("--allow-")
+      )
+    : [];
+  const hasFreezeReq =
+    cleaned.some((a) => a.includes("assertledger-jest-freeze.cjs")) ||
+    String((childEnv && childEnv.NODE_OPTIONS) || "").includes("assertledger-jest-freeze.cjs");
+  const reqArgs = hasFreezeReq ? [] : ["--require", __filename];
+  const permFlag = detectPermissionFlag();
+  if (requireSandboxedWorker) {
+    if (!permFlag || process.platform === "win32") {
+      throw new Error(
+        "assertledger: Node --permission sandbox is required for isolated Jest workers"
+      );
+    }
+    const readArgs = [];
+    for (const entry of fs.readdirSync("/")) {
+      if (entry === "proc" || entry === "assertledger") continue;
+      readArgs.push(`--allow-fs-read=/${entry}`);
+    }
+    readArgs.push("--allow-fs-read=/assertledger/repository");
+    readArgs.push("--allow-fs-read=/assertledger/reporter");
+    return [
+      permFlag,
+      ...readArgs,
+      "--allow-fs-write=/tmp",
+      "--no-enable-source-maps",
+      ...reqArgs,
+      ...cleaned,
+    ];
+  }
+  if (permFlag && process.platform !== "win32") {
+    const readArgs = [];
+    for (const entry of fs.readdirSync("/")) {
+      if (entry === "proc") continue;
+      readArgs.push(`--allow-fs-read=/${entry}`);
+    }
+    const tmp = os.tmpdir();
+    const writeArgs = [`--allow-fs-write=${tmp}`];
+    try {
+      const realTmp = fs.realpathSync(tmp);
+      if (realTmp !== tmp) writeArgs.push(`--allow-fs-write=${realTmp}`);
+    } catch {}
+    return [
+      permFlag,
+      ...readArgs,
+      ...writeArgs,
+      "--no-enable-source-maps",
+      ...reqArgs,
+      ...cleaned,
+    ];
+  }
+  return ["--no-enable-source-maps", ...reqArgs, ...cleaned];
+}
+
+if (isWorkerMode) {
+  // Lock down PID 2's IPC channel so untrusted candidate code cannot forge Jest `TestResult`s.
+  if (typeof process.send === "function") {
+    const origSend = process.send.bind(process);
+    const guardedSend = function assertledgerGuardedWorkerSend(msg) {
+      if (!Array.isArray(msg) || typeof msg[0] !== "number") {
+        throw new TypeError("assertledger: unauthorized Jest worker IPC message");
+      }
+      const msgType = msg[0];
+      if (msgType === 0) {
+        const resultObj = msg[1];
+        if (resultObj !== undefined) {
+          if (
+            !resultObj ||
+            typeof resultObj !== "object" ||
+            !authenticatedWorkerResults.has(resultObj)
+          ) {
+            throw new TypeError("assertledger: unauthorized Jest worker IPC result");
+          }
+          const suiteMeta = authenticatedWorkerResults.get(resultObj);
+          authenticatedWorkerResults.delete(resultObj);
+          if (!liveResultMatchesSuiteMeta(resultObj, suiteMeta)) {
+            throw new TypeError("assertledger: Jest worker TestResult mutated after deepCyclicCopy");
+          }
+          suiteMeta.leaks = Boolean(resultObj.leaks);
+          suiteMeta.openHandleCount = Array.isArray(resultObj.openHandles)
+            ? resultObj.openHandles.length
+            : 0;
+          const payload = stringifyJson(suiteMeta);
+          const mac = createHmac("sha256", workerAuthKey).update(payload, "utf8").digest("hex");
+          resultObj.__assertledgerWorkerMeta = { payload, mac };
+        }
+      } else if (msgType !== 1 && msgType !== 2 && msgType !== 3 && msgType !== 4) {
+        throw new TypeError("assertledger: unauthorized Jest worker IPC message type");
+      }
+      return origSend.apply(process, arguments);
+    };
+    try {
+      Object.defineProperty(process, "send", {
+        value: guardedSend,
+        writable: false,
+        configurable: false,
+      });
+    } catch {}
+  }
+  if (process.channel && typeof process.channel === "object") {
+    try {
+      Object.defineProperty(process.channel, "fd", {
+        value: undefined,
+        writable: false,
+        configurable: false,
+      });
+    } catch {}
+  }
+} else {
+  // PID 1 (Jest coordinator): sandbox every forked worker process and bind a per-worker HMAC key.
+  const origFork = childProcess.fork;
+  if (typeof origFork === "function") {
+    const guardedFork = function assertledgerSandboxedFork(modulePath, second, third) {
+      let args = [];
+      let opts = {};
+      if (Array.isArray(second)) {
+        args = second;
+        opts = third && typeof third === "object" ? { ...third } : {};
+      } else if (second && typeof second === "object") {
+        opts = { ...second };
+      }
+      const tokenBuf = randomBytes(32);
+      issuedWorkerKeys.push(tokenBuf);
+      const childEnv = { ...(opts.env || process.env) };
+      delete childEnv.ASSERTLEDGER_JEST_META_FILE;
+      delete childEnv.ASSERTLEDGER_JEST_KEY_FILE;
+      delete childEnv.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER;
+      childEnv.ASSERTLEDGER_JEST_WORKER_TOKEN = tokenBuf.toString("hex");
+      opts.env = childEnv;
+      opts.execArgv = buildWorkerSandboxExecArgv(
+        Array.isArray(opts.execArgv) ? opts.execArgv : process.execArgv,
+        childEnv
+      );
+      return origFork.call(this, modulePath, args, opts);
+    };
+    try {
+      childProcess.fork = guardedFork;
+    } catch {}
+  }
+}
+
 const origModuleLoad = Module._load;
 if (typeof origModuleLoad === "function") {
   Module._load = function assertledgerModuleLoad(request, parent, isMain) {
@@ -222,7 +720,8 @@ if (typeof origModuleLoad === "function") {
       typeof request === "string" &&
       (request === "jest-util" ||
         request.includes("jest-util") ||
-        request.includes("deepCyclicCopy"))
+        request.includes("deepCyclicCopy") ||
+        request.includes("testSchedulerHelper"))
     ) {
       let resolved = "";
       try {
@@ -236,6 +735,10 @@ if (typeof origModuleLoad === "function") {
         request === "jest-util" ||
         norm.endsWith("/jest-util/build/index.js") ||
         norm.endsWith("/jest-util/build/index.cjs");
+      const isSchedulerHelper =
+        !isWorkerMode &&
+        (norm.endsWith("/jest-core/build/testSchedulerHelper.js") ||
+          norm.endsWith("/jest-core/build/testSchedulerHelper.cjs"));
       if (isDeepCyclicCopyFile) {
         if (typeof loaded === "function") {
           return wrapDeepCyclicCopyFn(loaded);
@@ -265,6 +768,20 @@ if (typeof origModuleLoad === "function") {
             loaded.deepCyclicCopy = wrapDeepCyclicCopyFn(desc.value);
           } catch {}
         }
+      } else if (isSchedulerHelper && loaded && typeof loaded === "object") {
+        const desc = getOwnPropDesc(loaded, "shouldRunInBand");
+        if (
+          desc &&
+          "value" in desc &&
+          typeof desc.value === "function" &&
+          (desc.writable || desc.configurable)
+        ) {
+          try {
+            loaded.shouldRunInBand = function assertledgerForceOutOfBand() {
+              return false;
+            };
+          } catch {}
+        }
       }
     }
     return loaded;
@@ -274,6 +791,29 @@ if (typeof origModuleLoad === "function") {
 module.exports = Object.freeze({
   isAuthenticatedJestAssertionCopy(obj) {
     return Boolean(obj && typeof obj === "object" && authenticatedJestAssertionCopies.has(obj));
+  },
+  requireSandboxedWorker() {
+    return requireSandboxedWorker;
+  },
+  hasForkedWorkers() {
+    return issuedWorkerKeys.length > 0;
+  },
+  verifyWorkerMeta(payloadStr, macHex) {
+    if (
+      typeof payloadStr !== "string" ||
+      typeof macHex !== "string" ||
+      !/^[0-9a-f]{64}$/u.test(macHex)
+    ) {
+      return false;
+    }
+    const provided = bufferFrom(macHex, "hex");
+    for (const keyBuf of issuedWorkerKeys) {
+      const expected = createHmac("sha256", keyBuf).update(payloadStr, "utf8").digest();
+      if (expected.length === provided.length && timingSafeEqual(expected, provided)) {
+        return true;
+      }
+    }
+    return false;
   },
 });
 "#;
@@ -311,6 +851,18 @@ const freezeBridge = (() => {
 const isAuthenticatedJestAssertionCopy =
   freezeBridge && typeof freezeBridge.isAuthenticatedJestAssertionCopy === "function"
     ? freezeBridge.isAuthenticatedJestAssertionCopy
+    : () => false;
+const requireSandboxedWorker =
+  freezeBridge && typeof freezeBridge.requireSandboxedWorker === "function"
+    ? freezeBridge.requireSandboxedWorker
+    : () => false;
+const hasForkedWorkers =
+  freezeBridge && typeof freezeBridge.hasForkedWorkers === "function"
+    ? freezeBridge.hasForkedWorkers
+    : () => false;
+const verifyWorkerMeta =
+  freezeBridge && typeof freezeBridge.verifyWorkerMeta === "function"
+    ? freezeBridge.verifyWorkerMeta
     : () => false;
 let outFd = outPath && evidenceKey ? openSync(outPath, "wx", 0o600) : null;
 
@@ -594,6 +1146,8 @@ function extractUserFrameFromV8Stack(detail, fallbackStack) {
 class AssertLedgerJestReporter {
   constructor() {
     this.suitesByFile = {};
+    this.verifiedWorkerSuites = new Set();
+    this.workerAuthFailed = false;
     this.wasInterrupted = false;
     this.numRuntimeErrorTestSuites = 0;
     this.openHandleCount = 0;
@@ -603,6 +1157,13 @@ class AssertLedgerJestReporter {
     if (!testResult || typeof testResult !== "object") return;
     const filePath = typeof testResult.testFilePath === "string" ? testResult.testFilePath : "";
     if (!filePath) return;
+    const workerMetaEnv = testResult.__assertledgerWorkerMeta;
+    if (Object.prototype.hasOwnProperty.call(testResult, "__assertledgerWorkerMeta")) {
+      try { delete testResult.__assertledgerWorkerMeta; } catch {}
+    }
+    if (this.verifiedWorkerSuites.has(filePath)) {
+      return;
+    }
     const hasTestExecError = Boolean(testResult.testExecError);
     let testExecErrorMessage = "";
     if (testResult.testExecError && typeof testResult.testExecError === "object") {
@@ -618,8 +1179,87 @@ class AssertLedgerJestReporter {
     const suiteOpenHandles = Array.isArray(testResult.openHandles)
       ? testResult.openHandles.length
       : 0;
-    const failedTests = [];
     const assertions = Array.isArray(testResult.testResults) ? testResult.testResults : [];
+    const mustAuthenticateWorker = requireSandboxedWorker() || hasForkedWorkers();
+    if (mustAuthenticateWorker) {
+      if (assertions.length === 0) {
+        this.suitesByFile[filePath] = {
+          hasTestExecError,
+          testExecErrorMessage,
+          leaks,
+          openHandleCount: suiteOpenHandles,
+          passedTests: 0,
+          totalTests: 0,
+          failedTests: [],
+        };
+        return;
+      }
+      if (
+        !workerMetaEnv ||
+        typeof workerMetaEnv !== "object" ||
+        !verifyWorkerMeta(workerMetaEnv.payload, workerMetaEnv.mac)
+      ) {
+        this.workerAuthFailed = true;
+        return;
+      }
+      let verifiedMeta;
+      try {
+        verifiedMeta = JSON.parse(workerMetaEnv.payload);
+      } catch {
+        this.workerAuthFailed = true;
+        return;
+      }
+      if (
+        !verifiedMeta ||
+        typeof verifiedMeta !== "object" ||
+        verifiedMeta.testFilePath !== filePath ||
+        verifiedMeta.totalTests !== assertions.length ||
+        !Array.isArray(verifiedMeta.failedTests)
+      ) {
+        this.workerAuthFailed = true;
+        return;
+      }
+      let passedTests = 0;
+      let failedIdx = 0;
+      for (const tc of assertions) {
+        if (!tc) continue;
+        if (tc.status === "passed") {
+          passedTests++;
+        } else if (tc.status === "failed") {
+          const wmFailed = verifiedMeta.failedTests[failedIdx++];
+          if (!wmFailed || typeof wmFailed !== "object") {
+            this.workerAuthFailed = true;
+            return;
+          }
+          const messages = Array.isArray(tc.failureMessages) ? tc.failureMessages : [];
+          const safeMsgs = messages.map((m) => (typeof m === "string" ? m : ""));
+          const digest = createHash("sha256")
+            .update(safeMsgs.join("\x1f"), "utf8")
+            .digest("hex");
+          if (wmFailed.failureMessagesDigest !== digest) {
+            this.workerAuthFailed = true;
+            return;
+          }
+        }
+      }
+      if (passedTests !== verifiedMeta.passedTests || failedIdx !== verifiedMeta.failedTests.length) {
+        this.workerAuthFailed = true;
+        return;
+      }
+      this.suitesByFile[filePath] = {
+        hasTestExecError: Boolean(hasTestExecError || verifiedMeta.hasTestExecError),
+        testExecErrorMessage: testExecErrorMessage || verifiedMeta.testExecErrorMessage || "",
+        leaks: Boolean(leaks || verifiedMeta.leaks),
+        openHandleCount: Math.max(suiteOpenHandles, Number(verifiedMeta.openHandleCount) || 0),
+        passedTests: verifiedMeta.passedTests,
+        totalTests: verifiedMeta.totalTests,
+        failedTests: verifiedMeta.failedTests,
+      };
+      this.verifiedWorkerSuites.add(filePath);
+      return;
+    }
+
+    const failedTests = [];
     let passedTests = 0;
     for (const tc of assertions) {
       if (!tc) continue;
@@ -699,6 +1339,11 @@ class AssertLedgerJestReporter {
 
   _flush() {
     if (outFd !== null && evidenceKey) {
+      if (this.workerAuthFailed) {
+        closeSync(outFd);
+        outFd = null;
+        return;
+      }
       const payload = stringifyJson({
         reporterRan: true,
         reportSuccess: Boolean(this.reportSuccess),
@@ -1346,13 +1991,16 @@ fn build_jest_cli_args(
     normalized_test_files: &[String],
 ) -> Vec<String> {
     // Place `--reporters` (a yargs `array` option in Jest CLI) BEFORE non-array flags so
-    // positional test file paths are never swallowed as custom reporter module names, and pass
-    // `--forceExit` so Jest terminates PID 1 immediately after writing evidence (closing post-run
-    // timer / background-handle overwrite windows).
+    // positional test file paths are never swallowed as custom reporter module names. Use
+    // `--maxWorkers=1 --workerThreads=false` (paired with `assertledger-jest-freeze.cjs` forcing
+    // `shouldRunInBand = () => false`) so candidate tests ALWAYS run in an isolated child worker
+    // process without access to PID 1's `evidenceKey` memory, and pass `--forceExit` so PID 1
+    // terminates immediately after writing sealed evidence.
     let mut args = vec![
         "--reporters=default".to_string(),
         format!("--reporters={reporter_path}"),
-        "--runInBand".to_string(),
+        "--maxWorkers=1".to_string(),
+        "--workerThreads=false".to_string(),
         "--forceExit".to_string(),
         "--no-cache".to_string(),
         "--watchman=false".to_string(),
@@ -1408,6 +2056,10 @@ async fn run_jest_in_container(
     env.insert(
         "ASSERTLEDGER_JEST_KEY_FILE".to_string(),
         format!("{CONTAINER_OUT_DIR}/{JEST_KEY_NAME}"),
+    );
+    env.insert(
+        "ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER".to_string(),
+        "1".to_string(),
     );
     let node_opts = format_node_options_require(
         declared_env.get("NODE_OPTIONS").copied(),
@@ -4250,16 +4902,26 @@ process.exit(anyFail ? 1 : 0);
             .iter()
             .rposition(|a| a.starts_with("--reporters="))
             .expect("reporters arg present");
-        let run_in_band_idx = args
+        let max_workers_idx = args
             .iter()
-            .position(|a| a == "--runInBand")
-            .expect("--runInBand present");
+            .position(|a| a == "--maxWorkers=1")
+            .expect("--maxWorkers=1 present");
+        let worker_threads_idx = args
+            .iter()
+            .position(|a| a == "--workerThreads=false")
+            .expect("--workerThreads=false present");
+        assert!(
+            !args.iter().any(|a| a == "--runInBand"),
+            "candidate tests must run in isolated child worker process, not --runInBand: {args:?}"
+        );
         let first_test_idx = args
             .iter()
             .position(|a| a == "tests/base.test.js")
             .expect("first test present");
         assert!(
-            last_reporter_idx < run_in_band_idx && run_in_band_idx < first_test_idx,
+            last_reporter_idx < max_workers_idx
+                && max_workers_idx < worker_threads_idx
+                && worker_threads_idx < first_test_idx,
             "yargs array option `--reporters` must terminate before positional test paths: {args:?}"
         );
         assert_eq!(
@@ -4467,5 +5129,217 @@ process.exit(anyFail ? 1 : 0);
         let post = snapshot_local_workspace(&dir).expect("post snapshot");
         assert_ne!(pre, post, "workspace module mutation must be detected");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jest_forked_worker_isolates_signing_key_and_authenticates_ipc() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-forked-worker-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules/jest-util/build")).expect("mkdir jest-util");
+        std::fs::create_dir_all(dir.join("node_modules/jest-core/build")).expect("mkdir jest-core");
+        let reporter_path = dir.join(JEST_REPORTER_ASSET);
+        let preload_path = dir.join(JEST_FREEZE_ASSET);
+        let out_path = dir.join(JEST_META_NAME);
+        let key_path = dir.join(JEST_KEY_NAME);
+        std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).expect("write reporter");
+        std::fs::write(&preload_path, JEST_FREEZE_PRELOAD_SOURCE).expect("write preload");
+        std::fs::write(
+            dir.join("node_modules/jest-core/build/testSchedulerHelper.js"),
+            r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.shouldRunInBand = function shouldRunInBand() { return true; };
+"#,
+        )
+        .expect("write testSchedulerHelper");
+        std::fs::write(
+            dir.join("node_modules/jest-util/build/deepCyclicCopy.js"),
+            r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.default = function deepCyclicCopy(value, options = { keepPrototype: false }) {
+  if (typeof value !== "object" || value === null) return value;
+  if (Array.isArray(value)) return value.map((v) => exports.default(v, options));
+  const out = {};
+  const descs = Object.getOwnPropertyDescriptors(value);
+  for (const k of Object.keys(descs)) {
+    if (typeof descs[k].value !== "undefined") descs[k].value = exports.default(descs[k].value, options);
+    descs[k].configurable = true;
+  }
+  return Object.defineProperties(out, descs);
+};
+"#,
+        )
+        .expect("write deepCyclicCopy");
+        std::fs::write(
+            dir.join("node_modules/jest-util/build/index.js"),
+            r#""use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+Object.defineProperty(exports, "deepCyclicCopy", {
+  enumerable: true,
+  get: () => require("./deepCyclicCopy").default,
+});
+"#,
+        )
+        .expect("write jest-util index");
+        std::fs::write(
+            dir.join("node_modules/jest-util/package.json"),
+            r#"{"name":"jest-util","main":"build/index.js"}"#,
+        )
+        .expect("write jest-util pkg");
+
+        let worker_script = r#""use strict";
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const { deepCyclicCopy } = require("jest-util");
+const ws = process.argv[2];
+const realFile = `${ws}/tests/worker.test.js`;
+
+if (process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined) process.exit(10);
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) process.exit(11);
+if (process.env.ASSERTLEDGER_JEST_WORKER_TOKEN !== undefined) process.exit(12);
+if (process.channel && process.channel.fd !== undefined) process.exit(13);
+
+// Unauthorized forged IPC result MUST throw TypeError!
+let forgedIpcBlocked = false;
+try {
+  process.send([0, { testFilePath: realFile, testResults: [] }]);
+} catch (e) {
+  forgedIpcBlocked = e instanceof TypeError;
+}
+if (!forgedIpcBlocked) process.exit(14);
+
+if (process.platform === "linux") {
+  let procBlocked = false;
+  try {
+    fs.openSync("/proc/self/mem", "r");
+  } catch (e) {
+    procBlocked = e.code === "ERR_ACCESS_DENIED";
+  }
+  if (!procBlocked) process.exit(15);
+}
+
+class JestAssertionError extends Error {}
+const rejectsErr = new JestAssertionError(
+  "expect(received).rejects.toThrow()\n\nReceived promise resolved instead of rejected"
+);
+const rejectsStack = `Error: ${rejectsErr.message}\n    at Object.expect (${realFile}:2:9)`;
+const plainSpoof = new Error(
+  "expect(received).rejects.toThrow()\n\nReceived promise resolved instead of rejected"
+);
+const plainSpoofStack = `Error: ${plainSpoof.message}\n    at Object.expect (${realFile}:2:9)`;
+let nodeAssertErr;
+let nodeAssertStack = "";
+try { assert.equal(1, 2); } catch (e) {
+  nodeAssertErr = e;
+  nodeAssertStack = `AssertionError [ERR_ASSERTION]: ${e.message}\n    at Object.equal (${realFile}:3:5)`;
+}
+
+const copiedSuite = deepCyclicCopy(
+  {
+    testFilePath: realFile,
+    testExecError: null,
+    leaks: false,
+    openHandles: [],
+    testResults: [
+      { status: "failed", failureDetails: [rejectsErr], failureMessages: [rejectsStack] },
+      { status: "failed", failureDetails: [nodeAssertErr], failureMessages: [nodeAssertStack] },
+      { status: "failed", failureDetails: [plainSpoof], failureMessages: [plainSpoofStack] },
+    ],
+  },
+  { keepPrototype: false }
+);
+process.send([0, copiedSuite]);
+process.disconnect();
+"#;
+        let parent_script = r#""use strict";
+const cp = require("node:child_process");
+const path = require("node:path");
+const { shouldRunInBand } = require("./node_modules/jest-core/build/testSchedulerHelper.js");
+const Reporter = require("./assertledger-jest-reporter.cjs");
+const ws = process.argv[2];
+
+if (shouldRunInBand() !== false) {
+  process.stderr.write("shouldRunInBand was not forced to false\n");
+  process.exit(20);
+}
+
+const rep = new Reporter();
+const child = cp.fork(path.join(ws, "worker-child.cjs"), [ws], {
+  serialization: "json",
+});
+let suiteResult = null;
+child.on("message", (msg) => {
+  if (Array.isArray(msg) && msg[0] === 0 && msg[1]) {
+    suiteResult = msg[1];
+  }
+});
+child.on("exit", (code) => {
+  if (code !== 0 || !suiteResult) {
+    process.stderr.write(`worker exited with code=${code}\n`);
+    process.exit(code || 21);
+  }
+  rep.onTestResult({}, suiteResult);
+  if (Object.prototype.hasOwnProperty.call(suiteResult, "__assertledgerWorkerMeta")) {
+    process.stderr.write("reporter did not strip __assertledgerWorkerMeta\n");
+    process.exit(22);
+  }
+  rep.onRunComplete(new Set(), {
+    wasInterrupted: false,
+    numRuntimeErrorTestSuites: 0,
+    openHandles: [],
+    testResults: [suiteResult],
+  });
+});
+"#;
+        std::fs::write(dir.join("worker-child.cjs"), worker_script).expect("write worker");
+        std::fs::write(dir.join("parent-coord.cjs"), parent_script).expect("write parent");
+        let test_key = generate_hmac_key();
+        std::fs::write(&key_path, hex_encode(&test_key)).expect("write key");
+
+        let out = std::process::Command::new("node")
+            .arg("--require")
+            .arg(&preload_path)
+            .arg(dir.join("parent-coord.cjs"))
+            .arg(&dir)
+            .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
+            .env("ASSERTLEDGER_JEST_KEY_FILE", &key_path)
+            .current_dir(&dir)
+            .output()
+            .expect("run forked worker harness");
+        assert!(
+            out.status.success(),
+            "forked worker harness failed: status={:?}, stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!key_path.exists(), "PID 1 must unlink key file on load");
+        let raw = std::fs::read(&out_path).expect("read jest-meta.json");
+        let parsed = verify_signed_jest_meta_envelope(&raw, &test_key).expect("verify PID 1 HMAC");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let suite = parsed["suitesByFile"]
+            .as_object()
+            .expect("suitesByFile")
+            .values()
+            .next()
+            .expect("suite");
+        let failed = suite["failedTests"].as_array().expect("failedTests");
+        assert_eq!(failed.len(), 3);
+        // 0: genuine .rejects JestAssertionError across JSON IPC -> authenticated + promiseStateOnly
+        assert_eq!(failed[0]["allStructuredAssertions"], json!(true));
+        assert_eq!(
+            failed[0]["frameLocations"][0]["promiseStateOnly"],
+            json!(true)
+        );
+        // 1: genuine node:assert AssertionError across JSON IPC -> authenticated
+        assert_eq!(failed[1]["allStructuredAssertions"], json!(true));
+        assert_eq!(
+            failed[1]["frameLocations"][0]["promiseStateOnly"],
+            json!(false)
+        );
+        // 2: plain Error with promise-state message across JSON IPC -> REJECTED!
+        assert_eq!(failed[2]["allStructuredAssertions"], json!(false));
     }
 }

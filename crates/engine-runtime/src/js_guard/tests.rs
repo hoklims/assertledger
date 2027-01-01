@@ -3555,6 +3555,8 @@ fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
         "function JestAssertionError() {}\nvoid JestAssertionError;\n",
         "/** @jest-environment ./evil-env.js */\ntest('env1', () => { expect(1).toBe(1); });\n",
         "/** @jest-environment-options {\"url\":\"https://example.com\"} */\ntest('env2', () => { expect(1).toBe(1); });\n",
+        "test('ipc1', () => { process.send([0, {}]); });\n",
+        "test('ipc2', () => { void process.channel; });\n",
     ] {
         assert!(
             jest_cand(cand_control_tamper),

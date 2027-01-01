@@ -393,6 +393,19 @@ if (cmd === "start") {{
       process.stderr.write("missing ASSERTLEDGER_JEST_KEY_FILE\n");
       process.exit(4);
     }}
+    if (state.env.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER !== "1") {{
+      process.stderr.write("missing ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER=1\n");
+      process.exit(4);
+    }}
+    const cargsCheck = state.containerArgs || [];
+    if (
+      !cargsCheck.includes("--maxWorkers=1") ||
+      !cargsCheck.includes("--workerThreads=false") ||
+      cargsCheck.includes("--runInBand")
+    ) {{
+      process.stderr.write("jest container must use --maxWorkers=1 --workerThreads=false (not --runInBand)\n");
+      process.exit(4);
+    }}
     const hmacKeyHex = String(files["out/jest-hmac.key"] || "").trim();
     if (!/^[0-9a-f]{{64}}$/.test(hmacKeyHex)) {{
       process.stderr.write("missing staged out/jest-hmac.key\n");

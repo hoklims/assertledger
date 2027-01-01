@@ -96,6 +96,16 @@ impl<'a> PolicyCtx<'a> {
                     | "rawListeners"
                     | "setUncaughtExceptionCaptureCallback"
                     | "valueOf"
+                    | "send"
+                    | "disconnect"
+                    | "channel"
+                    | "_channel"
+                    | "kill"
+                    | "abort"
+                    | "chdir"
+                    | "umask"
+                    | "dlopen"
+                    | "reallyExit"
             )
         {
             return true;
