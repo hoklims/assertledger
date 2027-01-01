@@ -654,6 +654,8 @@ struct ProofMetadataSummary {
     current_git_head: Option<String>,
     freshness: &'static str,
     stale: bool,
+    required_attempts: Option<u64>,
+    dev_mode: bool,
 }
 
 fn extract_reference_commit_from_manifest(manifest: &Value) -> Option<String> {
@@ -792,6 +794,8 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
     let isolation_kind = extract_isolation_kind_from_manifest(manifest);
     let (freshness, stale, reference_revision, current_git_head) =
         assess_manifest_git_freshness(manifest, root);
+    let required_attempts = crate::units::brief::manifest_required_attempts(manifest);
+    let dev_mode = crate::units::brief::is_dev_mode_manifest(manifest);
     Some(ProofMetadataSummary {
         selected_candidates,
         adapter_name,
@@ -801,6 +805,8 @@ fn extract_proof_metadata(proof: &ProofStepResult, root: &Path) -> Option<ProofM
         current_git_head,
         freshness,
         stale,
+        required_attempts,
+        dev_mode,
     })
 }
 
@@ -884,6 +890,7 @@ struct StatusReportContext<'a> {
     proof_unverified_decision: bool,
     proof_freshness: Option<&'a str>,
     proof_stale: bool,
+    proof_dev_mode: bool,
     proof_meta: Option<&'a ProofMetadataSummary>,
     next_commands: &'a [String],
 }
@@ -891,6 +898,7 @@ struct StatusReportContext<'a> {
 fn build_status_next_commands(
     is_plugged: bool,
     proof_stale: bool,
+    proof_dev_mode: bool,
     has_valid_proof: bool,
     gate_enabled: bool,
     gate_details: &PlugGateDetails,
@@ -901,6 +909,10 @@ fn build_status_next_commands(
     }
     if proof_stale {
         next_commands.push("/assertledger start   (refresh proof for current HEAD)".to_string());
+    } else if proof_dev_mode {
+        next_commands.push(
+            "assertledger check --changed   (seal release proof with 2 attempts)".to_string(),
+        );
     } else if !has_valid_proof {
         next_commands.push("/assertledger start   (in your AI assistant)".to_string());
         next_commands.push("assertledger watch .".to_string());
@@ -933,6 +945,9 @@ fn emit_status_json(ctx: &StatusReportContext<'_>, stdout: &mut impl Write) {
             "currentGitHead": m.current_git_head,
             "freshness": m.freshness,
             "stale": m.stale,
+            "requiredAttempts": m.required_attempts,
+            "devMode": m.dev_mode,
+            "releaseSealed": !m.dev_mode,
         })
     });
     let payload = json!({
@@ -960,6 +975,7 @@ fn emit_status_json(ctx: &StatusReportContext<'_>, stdout: &mut impl Write) {
         "proofUnverifiedDecision": ctx.proof_unverified_decision,
         "proofFreshness": ctx.proof_freshness,
         "proofStale": ctx.proof_stale,
+        "proofDevMode": ctx.proof_dev_mode,
         "proofSummary": proof_summary_json,
         "plugStatus": ctx.plug.status,
         "customGitHooksPath": ctx.gate_details.custom_git_hooks_path,
@@ -1005,6 +1021,20 @@ fn format_status_proof_value(ctx: &StatusReportContext<'_>, lang: Lang, style: S
             (_, Lang::En) => "stale: HEAD has moved since proof",
         };
         return style.yellow(&format!("{label} ({detail})"));
+    }
+    if ctx.proof_dev_mode && !ctx.proof_unverified_decision && !ctx.proof_error {
+        let label = ctx.proof_label.unwrap_or(match lang {
+            Lang::Fr => "preuve",
+            Lang::En => "manifest",
+        });
+        return format!(
+            "{}{}",
+            style.yellow(&format!(
+                "{label} {}",
+                crate::units::brief::DEV_MODE_MANIFEST_LABEL
+            )),
+            style.dim(&proof_tag)
+        );
     }
     if ctx.proof_unverified_decision {
         let (label, msg) = match lang {
@@ -1250,7 +1280,8 @@ pub(crate) fn run_status_with(
     let proof_meta = extract_proof_metadata(&proof, &root);
     let proof_freshness = proof_meta.as_ref().map(|m| m.freshness);
     let proof_stale = proof_meta.as_ref().is_some_and(|m| m.stale);
-    let has_valid_proof = has_valid_proof_raw && !proof_stale;
+    let proof_dev_mode = proof_meta.as_ref().is_some_and(|m| m.dev_mode);
+    let has_valid_proof = has_valid_proof_raw && !proof_stale && !proof_dev_mode;
 
     let maturity = MaturityAssessment::compute(
         !scan.detected_test_frameworks.is_empty(),
@@ -1263,6 +1294,7 @@ pub(crate) fn run_status_with(
     let next_commands = build_status_next_commands(
         is_plugged,
         proof_stale,
+        proof_dev_mode,
         has_valid_proof,
         gate_enabled,
         &gate_details,
@@ -1281,6 +1313,7 @@ pub(crate) fn run_status_with(
         proof_unverified_decision,
         proof_freshness,
         proof_stale,
+        proof_dev_mode,
         proof_meta: proof_meta.as_ref(),
         next_commands: &next_commands,
     };

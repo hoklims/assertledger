@@ -338,6 +338,16 @@ pub fn render_git_regression_summary(
         "# AssertLedger Git regression qualification".to_string(),
         String::new(),
         format!("- Verdict: **{decision_status}**"),
+    ];
+    if manifest
+        .get("policy")
+        .and_then(|p| p.get("requiredAttempts"))
+        .and_then(Value::as_u64)
+        .is_some_and(|attempts| attempts < 2)
+    {
+        lines.push("- Mode: **[DEV / 1 attempt — not release-sealed]**".to_string());
+    }
+    lines.extend([
         format!("- Candidate: {}", inline_code(&options.test)),
         format!("- Known bug commit: `{target_commit}`"),
         format!("- Fixed commit: `{reference_commit}`"),
@@ -357,7 +367,7 @@ pub fn render_git_regression_summary(
                 decision_reasons.join(", ")
             }
         ),
-    ];
+    ]);
 
     if let Some(candidates) = manifest.get("candidates").and_then(Value::as_array) {
         for cand in candidates {

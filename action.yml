@@ -27,13 +27,17 @@ inputs:
     required: false
     default: ""
   neutral:
-    description: "Neutral Git commit/ref unrelated to the bug (required when command is 'check')."
+    description: "Neutral Git commit/ref unrelated to the bug, or 'auto' for fail-closed disjoint-ancestor selection (defaults to 'auto' on pull_request events when command is 'check')."
     required: false
     default: ""
   neutral-reason:
-    description: "Short explanation of why the neutral ref is unrelated to the bug (used by 'check')."
+    description: "Short explanation of why the neutral ref is unrelated to the bug (used by 'check'; optional when neutral is 'auto')."
     required: false
-    default: "Neutral baseline commit unrelated to the fix"
+    default: ""
+  mode:
+    description: "Proof sealing mode for 'check': 'release' (default, 2 attempts) or 'dev' (1 attempt, not release-sealed)."
+    required: false
+    default: "release"
   test:
     description: "Optional regression test file path for 'check' (auto-detected from before..after diff if omitted)."
     required: false
@@ -279,6 +283,7 @@ runs:
         INPUT_AFTER: ${{ inputs.after }}
         INPUT_NEUTRAL: ${{ inputs.neutral }}
         INPUT_NEUTRAL_REASON: ${{ inputs.neutral-reason }}
+        INPUT_MODE: ${{ inputs.mode }}
         INPUT_TEST: ${{ inputs.test }}
         INPUT_BASE_TEST: ${{ inputs.base-test }}
         INPUT_OUT: ${{ inputs.out }}
@@ -309,8 +314,17 @@ runs:
 
         case "${INPUT_COMMAND}" in
           check)
-            if [[ -z "${INPUT_NEUTRAL}" ]]; then
-              echo "::error::Input 'neutral' is required when command is 'check'."
+            MODE_VAL="${INPUT_MODE:-release}"
+            if [[ "${MODE_VAL}" != "release" && "${MODE_VAL}" != "dev" ]]; then
+              echo "::error::Invalid input 'mode'='${MODE_VAL}'. Expected 'release' or 'dev'."
+              exit 1
+            fi
+            EFFECTIVE_NEUTRAL="${INPUT_NEUTRAL}"
+            if [[ -z "${EFFECTIVE_NEUTRAL}" && "${GITHUB_EVENT_NAME:-}" == "pull_request" ]]; then
+              EFFECTIVE_NEUTRAL="auto"
+            fi
+            if [[ -z "${EFFECTIVE_NEUTRAL}" ]]; then
+              echo "::error::Input 'neutral' is required when command is 'check' (pass a Git ref or 'auto'; defaults to 'auto' on pull_request events)."
               exit 1
             fi
             BEFORE_REF="${INPUT_BEFORE}"
@@ -331,17 +345,24 @@ runs:
             fi
             BEFORE_REF="${BEFORE_REF:-HEAD~1}"
             OUT_DIR="${INPUT_OUT:-.assertledger/check-evidence}"
-            NEUTRAL_REASON="${INPUT_NEUTRAL_REASON:-Neutral baseline commit unrelated to the fix}"
 
             CMD=(
               "${ASSERTLEDGER_BIN}" "check" "${INPUT_REPOSITORY}"
               "--before" "${BEFORE_REF}"
               "--after" "${AFTER_REF}"
-              "--neutral" "${INPUT_NEUTRAL}"
-              "--neutral-reason" "${NEUTRAL_REASON}"
+              "--neutral" "${EFFECTIVE_NEUTRAL}"
+              "--mode" "${MODE_VAL}"
               "--out" "${OUT_DIR}"
               "--json"
             )
+            if [[ "${EFFECTIVE_NEUTRAL}" == "auto" ]]; then
+              if [[ -n "${INPUT_NEUTRAL_REASON}" ]]; then
+                CMD+=("--neutral-reason" "${INPUT_NEUTRAL_REASON}")
+              fi
+            else
+              NEUTRAL_REASON="${INPUT_NEUTRAL_REASON:-Neutral baseline commit unrelated to the fix}"
+              CMD+=("--neutral-reason" "${NEUTRAL_REASON}")
+            fi
             if [[ -n "${INPUT_TEST}" ]]; then
               CMD+=("--test" "${INPUT_TEST}")
             fi
@@ -484,6 +505,7 @@ runs:
                 DECISION_DIGEST="$(jq -r '.decisionDigest // "n/a"' "${MANIFEST_PATH}")"
                 ARTIFACT_DIGEST="$(jq -r '.artifactDigest // "n/a"' "${MANIFEST_PATH}")"
                 SCHEMA_VER="$(jq -r '.schemaVersion // "n/a"' "${MANIFEST_PATH}")"
+                REQ_ATTEMPTS="$(jq -r '.policy.requiredAttempts // empty' "${MANIFEST_PATH}")"
                 echo "| Field | Value |"
                 echo "| --- | --- |"
                 if [[ "${INPUT_COMMAND}" == "replay" ]]; then
@@ -491,6 +513,9 @@ runs:
                   echo "| Replay Integrity | \`${VERDICT:-unknown}\` |"
                 else
                   echo "| Verdict | \`${VERDICT:-unknown}\` |"
+                fi
+                if [[ -n "${REQ_ATTEMPTS}" && "${REQ_ATTEMPTS}" =~ ^[0-9]+$ && "${REQ_ATTEMPTS}" -lt 2 ]]; then
+                  echo "| Proof Mode | \`[DEV / 1 attempt — not release-sealed]\` |"
                 fi
                 echo "| Schema | \`${SCHEMA_VER}\` |"
                 echo "| \`decisionDigest\` | \`${DECISION_DIGEST}\` |"

@@ -8,11 +8,17 @@ Usage: assertledger check [repository] [options]
 Prove that a regression test catches a real bug across 3 Git worlds:
   1. FIXED CODE  (--after REF, default HEAD)   : your test must PASS
   2. KNOWN BUG   (--before REF, default HEAD~1): your test must CATCH the bug
-  3. NEUTRAL     (--neutral REF)               : unrelated code must stay PASS
+  3. NEUTRAL     (--neutral REF|auto)          : unrelated code must stay PASS
 
-Required options:
-  --neutral <git-ref>            Neutral Git commit/ref unrelated to the bug
-  --neutral-reason <text>        Short explanation of why the neutral ref is unrelated
+Daily zero-plumbing loop:
+  --changed                      Auto-resolve base (--base auto), changed regression test(s),
+                                 and fail-closed disjoint neutral ancestor (--neutral auto)
+  --base <git-ref|auto>          Resolve buggy base via merge-base or auto (@{upstream} / default branch / HEAD~1)
+  --mode <release|dev>           Proof sealing mode: release (default, 2 attempts) or dev (1 attempt, refused by hook git --strict)
+
+Neutral control (required unless --changed is passed):
+  --neutral <git-ref|auto>       Neutral Git commit/ref unrelated to the bug, or 'auto' (fail-closed disjoint ancestor)
+  --neutral-reason <text>        Short explanation of why the neutral ref is unrelated (optional with --neutral auto)
 
 Execution mode (choose one):
   --dry-run                      Preview the 3-world plan without running any code
@@ -20,9 +26,9 @@ Execution mode (choose one):
   --allow-unsafe-execution       Run locally (UNSANDBOXED) on reviewed code only
 
 Additional options:
-  --test <path>                  Regression test file (repeatable; auto-detected if exactly one changed;
+  --test <path>                  Regression test file (repeatable; auto-detected if 1 changed, or multiple with --changed;
                                  supports JS/TS test files, Rust tests/*.rs, and inline Rust #[cfg(test)] in src/*.rs)
-  --before <git-ref>             Buggy commit ref (defaults to HEAD~1)
+  --before <git-ref>             Buggy commit ref (defaults to HEAD~1; conflicts with --base)
   --after <git-ref>              Fixed commit ref (defaults to HEAD)
   --base-test <path>             Optional baseline test file (auto-detected if omitted, repeatable)
   --timeout-ms <ms>              Per-execution timeout in ms (1000..600000; default 120000 for Cargo, 30000 for Vitest)
@@ -35,7 +41,9 @@ Additional options:
 Verified runs automatically refresh '.assertledger/last-manifest.json'.
 Cargo campaigns default to single-worker execution (override with ASSERTLEDGER_CONCURRENCY=<N>).
 
-Example (safe dry-run with auto-detected regression test):
+Examples:
+  assertledger check --changed --dry-run
+  assertledger check --changed --mode dev --allow-unsafe-execution
   assertledger check . --neutral HEAD~2 --neutral-reason \"unrelated commit\" --dry-run
 ";
 
@@ -190,9 +198,11 @@ pub(super) fn is_subcommand_help_request(argv: &[String]) -> bool {
         if matches!(
             arg,
             "--before"
+                | "--base"
                 | "--after"
                 | "--neutral"
                 | "--neutral-reason"
+                | "--mode"
                 | "--test"
                 | "--base-test"
                 | "--out"

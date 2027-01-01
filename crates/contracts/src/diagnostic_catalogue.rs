@@ -1178,6 +1178,18 @@ pub const CATALOGUE: &[DiagnosticCatalogueEntry] = &[
         next_action: "Choose a directory outside the repository so the evidence cannot change the snapshot.",
         severity: DiagnosticSeverity::Blocking,
     },
+    DiagnosticCatalogueEntry {
+        code: "GIT_NEUTRAL_AUTO_NOT_FOUND",
+        explanation: "No disjoint first-parent ancestor within the last 50 commits before the base revision had zero path overlap with the change without touching build, manifest, or lockfiles.",
+        next_action: "Supply an explicit --neutral <git-ref> and --neutral-reason <text> naming a commit unrelated to the fix.",
+        severity: DiagnosticSeverity::Blocking,
+    },
+    DiagnosticCatalogueEntry {
+        code: "DEV_PROOF_NOT_RELEASE_SEALED",
+        explanation: "The current proof manifest was produced with requiredAttempts < 2 (dev mode) and is not release-sealed.",
+        next_action: "Run 'assertledger check' (default --mode release, 2 attempts) on a clean checkout before pushing.",
+        severity: DiagnosticSeverity::Blocking,
+    },
 ];
 
 pub fn lookup_diagnostic(code: &str) -> Option<&'static DiagnosticCatalogueEntry> {

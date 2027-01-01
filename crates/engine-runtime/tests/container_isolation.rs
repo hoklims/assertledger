@@ -1161,6 +1161,7 @@ async fn cargo_test_git_check_in_container_verifies_and_replays_without_host_car
         overwrite: true,
         sync_last_manifest: false,
         extra_tests: Vec::new(),
+        ..Default::default()
     };
     let res = qualify_git_regression_v2_with_exec(&opts, exec).await;
     assert!(
@@ -1259,6 +1260,7 @@ async fn cargo_workspace_non_default_member_infers_package_inside_container() {
         overwrite: true,
         sync_last_manifest: false,
         extra_tests: Vec::new(),
+        ..Default::default()
     };
     let res = qualify_git_regression_v2_with_exec(&opts, exec).await;
     assert!(
