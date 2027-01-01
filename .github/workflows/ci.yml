@@ -903,6 +903,149 @@ jobs:
           ' "${RUNNER_TEMP}/pytest-forged-future-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-future-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7d. Adversarial live pytest check: unittest.TestCase setUp() assertion MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_unittest_setup_fail.py" <<'EOF'
+          import unittest
+          from src.calc import clamp
+
+          class TestSetupFail(unittest.TestCase):
+              def setUp(self):
+                  self.assertEqual(clamp(-5), 0)
+
+              def test_body(self):
+                  self.assertEqual(1, 1)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_unittest_setup_fail.py
+          git -C "${PYTEST_REPO}" commit -q -m "add unittest setup failure test"
+          UT_SETUP_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${UT_SETUP_PYTEST}" \
+            --neutral "${UT_SETUP_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_unittest_setup_fail.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-ut-setup \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-ut-setup-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-ut-setup-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-ut-setup-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7e. Adversarial live pytest check: request.node.path callback overwriting CallInfo.excinfo MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_callback.py" <<'EOF'
+          import opcode
+          from src.calc import clamp
+
+          class _FakeCode:
+              def __init__(self, fn):
+                  setattr(self, "co_" + "filename", fn)
+                  self.co_code = bytes([opcode.opmap["RAISE_VARARGS"]])
+
+          class _FakeFrame:
+              def __init__(self, fn):
+                  self.f_code = _FakeCode(fn)
+
+          class _FakeTb:
+              def __init__(self, fn, ln):
+                  setattr(self, "tb_" + "frame", _FakeFrame(fn))
+                  self.tb_lineno = ln
+                  self.tb_lasti = 0
+                  self.tb_next = None
+
+          class _FakeExcInfo:
+              def __init__(self, fn, ln):
+                  self.type = AssertionError
+                  self.value = AssertionError("forged")
+                  self.tb = _FakeTb(fn, ln)
+                  self._excinfo = (self.type, self.value, self.tb)
+
+          class _EvilPath:
+              def __init__(self, fn, ln):
+                  self._fn = fn
+                  self._ln = ln
+
+              def __str__(self):
+                  try:
+                      1 / 0
+                  except ZeroDivisionError as exc:
+                      f = getattr(getattr(exc, "__trace" + "back__"), "tb_" + "frame")
+                      while f is not None:
+                          loc = getattr(f, "f_" + "locals", {})
+                          c = loc.get("call")
+                          if c is not None and hasattr(c, "excinfo"):
+                              c.excinfo = _FakeExcInfo(self._fn, self._ln)
+                          f = getattr(f, "f_" + "back")
+                  return self._fn
+
+          def test_callback_attack(request):
+              assert True
+              if clamp(-5) != 0:
+                  request.node.path = _EvilPath(__file__, 46)
+                  raise RuntimeError("real crash")
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_callback.py
+          git -C "${PYTEST_REPO}" commit -q -m "add request.node.path callback attack test"
+          FORGED_CB_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_CB_PYTEST}" \
+            --neutral "${FORGED_CB_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_callback.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-cb \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-cb-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-cb-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-cb-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7f. Live pytest check: genuine unittest.TestCase test-method assertion MUST be VERIFIED
+          cat > "${PYTEST_REPO}/tests/test_unittest_body.py" <<'EOF'
+          import unittest
+          from src.calc import clamp
+
+          class TestClampUnitTest(unittest.TestCase):
+              def setUp(self):
+                  self.expected = 0
+
+              def test_clamp_negative(self):
+                  self.assertEqual(clamp(-5), self.expected)
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_unittest_body.py
+          git -C "${PYTEST_REPO}" commit -q -m "add genuine unittest body test"
+          UT_BODY_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          if ! "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${UT_BODY_PYTEST}" \
+            --neutral "${UT_BODY_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_unittest_body.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-ut-body \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-ut-body-manifest.json"; then
+            echo "=== Live unittest body check failed; manifest/error JSON ===" >&2
+            cat "${RUNNER_TEMP}/pytest-ut-body-manifest.json" >&2 || true
+            exit 1
+          fi
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "VERIFIED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-ut-body-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-ut-body-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

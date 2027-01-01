@@ -412,6 +412,7 @@ def pytest_collectreport(report):
 
 def pytest_runtest_makereport(item, call):
     import sys
+    sys.audit("_assertledger_pytest_ev", "makereport_pre", item, call)
     outcome = yield
     report = outcome.get_result()
     sys.audit("_assertledger_pytest_ev", "makereport", item, call, report)
@@ -558,20 +559,56 @@ def _install_recorder_hook(
     import json as _al_json
     import opcode as _al_opcode
     import os as _al_os
+    import pathlib as _al_pathlib
     import signal as _al_signal
     import sys as _al_sys
     import threading as _al_threading
+    import types as _al_types
+    import unittest as _al_unittest
 
     _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
     _REAL_BASE_EXCEPTION = _al_builtins.BaseException
     _REAL_TYPE = _al_builtins.type
     _REAL_ISINSTANCE = _al_builtins.isinstance
     _REAL_INT = _al_builtins.int
+    _REAL_INT_NEW = _al_builtins.int.__int__
     _REAL_BOOL = _al_builtins.bool
     _REAL_STR = _al_builtins.str
     _REAL_BYTES = _al_builtins.bytes
+    _REAL_DICT = _al_builtins.dict
+    _REAL_LIST = _al_builtins.list
+    _REAL_TUPLE = _al_builtins.tuple
+    _REAL_DICT_GET = _al_builtins.dict.get
+    _REAL_TYPE_GETATTR = _al_builtins.type.__getattribute__
     _REAL_ID = _al_builtins.id
     _REAL_LEN = _al_builtins.len
+    _REAL_TRACEBACK_TYPE = _al_types.TracebackType
+    _REAL_FRAME_TYPE = _al_types.FrameType
+    _REAL_CODE_TYPE = _al_types.CodeType
+    _REAL_MEMBER_DESC_TYPE = _al_types.MemberDescriptorType
+    _REAL_GETSET_DESC_TYPE = _al_types.GetSetDescriptorType
+    _TB_FRAME_GET = _REAL_TRACEBACK_TYPE.tb_frame.__get__
+    _TB_LINENO_GET = _REAL_TRACEBACK_TYPE.tb_lineno.__get__
+    _TB_LASTI_GET = _REAL_TRACEBACK_TYPE.tb_lasti.__get__
+    _TB_NEXT_GET = _REAL_TRACEBACK_TYPE.tb_next.__get__
+    _FRAME_CODE_GET = _REAL_FRAME_TYPE.f_code.__get__
+    _FRAME_BACK_GET = _REAL_FRAME_TYPE.f_back.__get__
+    _CODE_FILENAME_GET = _REAL_CODE_TYPE.co_filename.__get__
+    _CODE_BYTES_GET = _REAL_CODE_TYPE.co_code.__get__
+    _BASEEXC_TB_GET = _REAL_BASE_EXCEPTION.__traceback__.__get__
+    _MISSING = _al_builtins.object()
+    _REAL_PATH_TYPES = frozenset(
+        t
+        for t in (
+            getattr(_al_pathlib, "Path", None),
+            getattr(_al_pathlib, "PurePath", None),
+            getattr(_al_pathlib, "PosixPath", None),
+            getattr(_al_pathlib, "WindowsPath", None),
+            getattr(_al_pathlib, "PurePosixPath", None),
+            getattr(_al_pathlib, "PureWindowsPath", None),
+        )
+        if t is not None
+    )
     _REAL_AUDIT = _al_sys.audit
     _REAL_GETFRAME = _al_sys._getframe
     _REAL_GET_IDENT = _al_threading.get_ident
@@ -609,13 +646,48 @@ def _install_recorder_hook(
             except Exception:
                 pass
 
+    def _add_fn_code(target_set, fn_obj):
+        seen = 0
+        cur = fn_obj
+        while cur is not None and seen < 8:
+            seen += 1
+            code = getattr(cur, "__code__", None)
+            if _REAL_TYPE(code) is _REAL_CODE_TYPE:
+                target_set.add(code)
+            cur = getattr(cur, "__wrapped__", None)
+
+    _ut_setup = set()
+    _ut_teardown = set()
+    _ut_testmethod = set()
+    _ut_subtest = set()
+    _ut_classes = [getattr(_al_unittest, "TestCase", None), getattr(_al_unittest, "IsolatedAsyncioTestCase", None)]
+    for _utc in _ut_classes:
+        if _utc is None:
+            continue
+        _add_fn_code(_ut_setup, getattr(_utc, "_callSetUp", None))
+        _add_fn_code(_ut_teardown, getattr(_utc, "_callTearDown", None))
+        _add_fn_code(_ut_teardown, getattr(_utc, "_callCleanup", None))
+        _add_fn_code(_ut_teardown, getattr(_utc, "doCleanups", None))
+        _add_fn_code(_ut_testmethod, getattr(_utc, "_callTestMethod", None))
+        _add_fn_code(_ut_subtest, getattr(_utc, "subTest", None))
+    _UNITTEST_SETUP_CODES = frozenset(_ut_setup)
+    _UNITTEST_TEARDOWN_CODES = frozenset(_ut_teardown)
+    _UNITTEST_TESTMETHOD_CODES = frozenset(_ut_testmethod)
+    _UNITTEST_SUBTEST_CODES = frozenset(_ut_subtest)
+    _REAL_UNITTEST_CASE_TYPE = getattr(_al_unittest, "TestCase", None)
+    _REAL_UNITTEST_SKIPTEST = getattr(_al_unittest, "SkipTest", None)
+
     try:
         import _pytest.outcomes as _al_po
         _REAL_PYTEST_FAILED = getattr(_al_po, "Failed", None)
         _REAL_PYTEST_EXIT = getattr(_al_po, "Exit", None)
+        _REAL_PYTEST_SKIPPED = getattr(_al_po, "Skipped", None)
+        _REAL_PYTEST_XFAILED = getattr(_al_po, "XFailed", None)
     except Exception:
         _REAL_PYTEST_FAILED = None
         _REAL_PYTEST_EXIT = None
+        _REAL_PYTEST_SKIPPED = None
+        _REAL_PYTEST_XFAILED = None
 
     try:
         import _pytest.runner as _al_pr
@@ -630,6 +702,44 @@ def _install_recorder_hook(
         _REAL_SESSION_TYPE = None
 
     try:
+        import _pytest.nodes as _al_pn
+        _REAL_ITEM_TYPE = getattr(_al_pn, "Item", None)
+    except Exception:
+        _REAL_ITEM_TYPE = None
+
+    try:
+        import _pytest._code.code as _al_pcode
+        _REAL_EXCINFO_TYPE = getattr(_al_pcode, "ExceptionInfo", None)
+    except Exception:
+        _REAL_EXCINFO_TYPE = None
+
+    try:
+        import _pytest.reports as _al_prep
+        _REAL_TESTREPORT_TYPE = getattr(_al_prep, "TestReport", None)
+        _REAL_COLLECTREPORT_TYPE = getattr(_al_prep, "CollectReport", None)
+    except Exception:
+        _REAL_TESTREPORT_TYPE = None
+        _REAL_COLLECTREPORT_TYPE = None
+
+    try:
+        import _pytest.unittest as _al_pu
+        _REAL_UNITTEST_ITEM_TYPE = getattr(_al_pu, "TestCaseFunction", None)
+    except Exception:
+        _REAL_UNITTEST_ITEM_TYPE = None
+
+    try:
+        import _pytest.config as _al_pconf
+        _REAL_EXITCODE_TYPE = getattr(_al_pconf, "ExitCode", None)
+    except Exception:
+        _REAL_EXITCODE_TYPE = None
+
+    try:
+        import _pytest.compat as _al_pcompat
+        _REAL_LEGACY_PATH_TYPE = getattr(_al_pcompat, "LEGACY_PATH", None)
+    except Exception:
+        _REAL_LEGACY_PATH_TYPE = None
+
+    try:
         import pytest as _al_pytest_mod
         _REAL_PYTEST_FAIL = getattr(_al_pytest_mod, "fail", None)
         _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
@@ -642,6 +752,7 @@ def _install_recorder_hook(
 
     _SESSION_REF = [None]
     _COLLECTED_ITEMS = {}
+    _PENDING_MAKEREPORT = {}
     _SEEN_ITEM_PHASES = set()
 
     _STATE = {
@@ -657,6 +768,79 @@ def _install_recorder_hook(
         "collectionErrors": [],
         "failedByFile": {},
     }
+
+    def _is_subclass_type(cls, expected_base):
+        if cls is None or expected_base is None:
+            return False
+        if _REAL_TYPE(cls) is not _REAL_TYPE and _REAL_TYPE not in _REAL_TYPE_GETATTR(_REAL_TYPE(cls), "__mro__"):
+            return False
+        return expected_base in _REAL_TYPE_GETATTR(cls, "__mro__")
+
+    def _raw_attr(obj, name, default=None):
+        if obj is None:
+            return default
+        cls = _REAL_TYPE(obj)
+        mro = _REAL_TYPE_GETATTR(cls, "__mro__")
+        for base in mro:
+            cls_dict = _REAL_TYPE_GETATTR(base, "__dict__")
+            if "__dict__" in cls_dict:
+                dd = cls_dict["__dict__"]
+                dd_t = _REAL_TYPE(dd)
+                if dd_t is _REAL_GETSET_DESC_TYPE or dd_t is _REAL_MEMBER_DESC_TYPE:
+                    try:
+                        inst_dict = dd.__get__(obj, cls)
+                    except AttributeError:
+                        inst_dict = None
+                    if _REAL_TYPE(inst_dict) is _REAL_DICT:
+                        val = _REAL_DICT_GET(inst_dict, name, _MISSING)
+                        if val is not _MISSING:
+                            return val
+                break
+        for base in mro:
+            cls_dict = _REAL_TYPE_GETATTR(base, "__dict__")
+            if name in cls_dict:
+                desc = cls_dict[name]
+                dt = _REAL_TYPE(desc)
+                if dt is _REAL_MEMBER_DESC_TYPE or dt is _REAL_GETSET_DESC_TYPE:
+                    try:
+                        return desc.__get__(obj, cls)
+                    except AttributeError:
+                        return default
+                return default
+        return default
+
+    def _safe_path_str(raw):
+        if raw is None:
+            return (None, True)
+        rt = _REAL_TYPE(raw)
+        if rt is _REAL_STR:
+            return (raw, True)
+        if rt in _REAL_PATH_TYPES:
+            cached = _raw_attr(raw, "_str", _MISSING)
+            if cached is not _MISSING:
+                if _REAL_TYPE(cached) is _REAL_STR:
+                    return (cached, True)
+                return (None, False)
+            raw_paths = _raw_attr(raw, "_raw_paths", _MISSING)
+            if raw_paths is not _MISSING:
+                if _REAL_TYPE(raw_paths) is _REAL_LIST and raw_paths:
+                    for seg in raw_paths:
+                        if _REAL_TYPE(seg) is not _REAL_STR:
+                            return (None, False)
+                    return (_REAL_OS_PATH_JOIN(*raw_paths), True)
+                return (None, False)
+            parts = _raw_attr(raw, "_parts", _MISSING)
+            if parts is not _MISSING and _REAL_TYPE(parts) is _REAL_LIST and parts:
+                for seg in parts:
+                    if _REAL_TYPE(seg) is not _REAL_STR:
+                        return (None, False)
+                return (_REAL_OS_PATH_JOIN(*parts), True)
+            return (None, False)
+        if _REAL_LEGACY_PATH_TYPE is not None and rt is _REAL_LEGACY_PATH_TYPE:
+            sp = _raw_attr(raw, "strpath", None)
+            if _REAL_TYPE(sp) is _REAL_STR:
+                return (sp, True)
+        return (None, False)
 
     def _is_within_workspace(real_file):
         if not real_file or not workspace_root:
@@ -678,7 +862,7 @@ def _install_recorder_hook(
         return True
 
     def _is_untrusted_code_filename(filename):
-        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
+        if _REAL_TYPE(filename) is not _REAL_STR or not filename:
             return True
         if filename.startswith("<"):
             return not filename.startswith("<frozen ")
@@ -699,127 +883,299 @@ def _install_recorder_hook(
         return False
 
     def _check_runtime_integrity():
-        if _al_builtins.AssertionError is not _REAL_ASSERTION_ERROR:
+        if _raw_attr(_al_builtins, "AssertionError", None) is not _REAL_ASSERTION_ERROR:
             _STATE["tampered"] = True
-        if _al_sys.modules.get("builtins") is not _al_builtins:
+        if _REAL_DICT_GET(_al_sys.modules, "builtins", None) is not _al_builtins:
             _STATE["tampered"] = True
-        if _al_sys.audit is not _REAL_AUDIT:
+        if _REAL_DICT_GET(_al_sys.modules, "sys", None) is not _al_sys:
             _STATE["tampered"] = True
-        if _al_hmac.new is not _REAL_HMAC_NEW:
+        if _raw_attr(_al_sys, "audit", None) is not _REAL_AUDIT:
             _STATE["tampered"] = True
-        if _al_hashlib.sha256 is not _REAL_HASHLIB_SHA256:
+        if _raw_attr(_al_hmac, "new", None) is not _REAL_HMAC_NEW:
             _STATE["tampered"] = True
-        if _al_json.dumps is not _REAL_JSON_DUMPS:
+        if _raw_attr(_al_hashlib, "sha256", None) is not _REAL_HASHLIB_SHA256:
             _STATE["tampered"] = True
-        if _al_os.write is not _REAL_OS_WRITE or _al_os.close is not _REAL_OS_CLOSE:
+        if _raw_attr(_al_json, "dumps", None) is not _REAL_JSON_DUMPS:
             _STATE["tampered"] = True
-        if _al_os.path.realpath is not _REAL_OS_PATH_REALPATH:
+        if _raw_attr(_al_os, "write", None) is not _REAL_OS_WRITE or _raw_attr(_al_os, "close", None) is not _REAL_OS_CLOSE:
+            _STATE["tampered"] = True
+        if _raw_attr(_al_os.path, "realpath", None) is not _REAL_OS_PATH_REALPATH:
             _STATE["tampered"] = True
         for snum, orig_h in _INITIAL_SIGNALS.items():
             try:
-                if _REAL_GETSIGNAL(snum) != orig_h:
+                cur_h = _REAL_GETSIGNAL(snum)
+                if cur_h is not orig_h:
                     _STATE["tampered"] = True
             except Exception:
                 _STATE["tampered"] = True
         if _al_pytest_mod is not None:
-            if _al_sys.modules.get("pytest") is not _al_pytest_mod:
+            if _REAL_DICT_GET(_al_sys.modules, "pytest", None) is not _al_pytest_mod:
                 _STATE["tampered"] = True
-            if getattr(_al_pytest_mod, "fail", None) is not _REAL_PYTEST_FAIL:
+            if _raw_attr(_al_pytest_mod, "fail", None) is not _REAL_PYTEST_FAIL:
                 _STATE["tampered"] = True
-            if getattr(_al_pytest_mod, "raises", None) is not _REAL_PYTEST_RAISES:
+            if _raw_attr(_al_pytest_mod, "raises", None) is not _REAL_PYTEST_RAISES:
                 _STATE["tampered"] = True
-            if getattr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
+            if _raw_attr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
                 _STATE["tampered"] = True
 
-    def _resolve_item_file(item):
-        raw = getattr(item, "path", None) or getattr(item, "fspath", None)
-        if raw is not None:
-            try:
-                return _REAL_OS_PATH_REALPATH(_REAL_STR(raw))
-            except Exception:
-                return _REAL_STR(raw)
-        nodeid = getattr(item, "nodeid", "") or ""
-        file_part = nodeid.split("::", 1)[0]
-        if file_part:
-            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part))
+    def _safe_item_nodeid(item):
+        nid = _raw_attr(item, "_nodeid", _MISSING)
+        if nid is _MISSING:
+            nid = _raw_attr(item, "nodeid", "")
+        if nid is None:
+            return ("", True)
+        if _REAL_TYPE(nid) is _REAL_STR:
+            return (nid, True)
+        return ("", False)
+
+    def _safe_item_file(item, nodeid):
+        raw_path = _raw_attr(item, "path", None)
+        if raw_path is not None:
+            ps, ok = _safe_path_str(raw_path)
+            if not ok:
+                return ("", False)
+            if ps:
+                try:
+                    return (_REAL_OS_PATH_REALPATH(ps), True)
+                except Exception:
+                    return (ps, True)
+        raw_fspath = _raw_attr(item, "fspath", None)
+        if raw_fspath is not None:
+            ps, ok = _safe_path_str(raw_fspath)
+            if not ok:
+                return ("", False)
+            if ps:
+                try:
+                    return (_REAL_OS_PATH_REALPATH(ps), True)
+                except Exception:
+                    return (ps, True)
+        if nodeid:
+            file_part = nodeid.split("::", 1)[0]
+            if file_part:
+                return (_REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part)), True)
+        return ("", True)
+
+    def _extract_unittest_item_meta(item):
+        is_ut = False
+        ut_cls = None
+        if _REAL_UNITTEST_ITEM_TYPE is not None:
+            if _is_subclass_type(_REAL_TYPE(item), _REAL_UNITTEST_ITEM_TYPE):
+                is_ut = True
+                parent = _raw_attr(item, "parent", None)
+                if parent is not None:
+                    ut_cls = _raw_attr(parent, "_obj", None)
+                    if ut_cls is None:
+                        ut_cls = _raw_attr(parent, "obj", None)
+        else:
+            cand_cls = _raw_attr(item, "_unittest_cls", None)
+            if cand_cls is not None and _is_subclass_type(cand_cls, _REAL_UNITTEST_CASE_TYPE):
+                is_ut = True
+                ut_cls = cand_cls
+        method_codes = ()
+        if is_ut and ut_cls is not None and _is_subclass_type(ut_cls, _REAL_UNITTEST_CASE_TYPE):
+            mname = _raw_attr(item, "name", None)
+            if _REAL_TYPE(mname) is _REAL_STR and mname:
+                codes = []
+                for base in _REAL_TYPE_GETATTR(ut_cls, "__mro__"):
+                    bdict = _REAL_TYPE_GETATTR(base, "__dict__")
+                    if mname in bdict:
+                        fn = bdict[mname]
+                        hops = 0
+                        while fn is not None and hops < 8:
+                            hops += 1
+                            c = _raw_attr(fn, "__code__", None)
+                            if _REAL_TYPE(c) is _REAL_CODE_TYPE:
+                                codes.append(c)
+                            fn = _raw_attr(fn, "__wrapped__", None)
+                        break
+                method_codes = _REAL_TUPLE(codes)
+        return (is_ut, method_codes)
+
+    def _safe_report_file(report):
+        for attr_name in ("fspath", "path"):
+            raw = _raw_attr(report, attr_name, None)
+            if raw is not None:
+                ps, ok = _safe_path_str(raw)
+                if not ok:
+                    _STATE["tampered"] = True
+                    return ""
+                if ps:
+                    try:
+                        return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, ps))
+                    except Exception:
+                        return ps
+        nid = _raw_attr(report, "nodeid", "")
+        if _REAL_TYPE(nid) is _REAL_STR and nid:
+            file_part = nid.split("::", 1)[0]
+            if file_part:
+                return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part))
         return ""
 
-    def _resolve_report_file(report):
-        raw = getattr(report, "fspath", None) or getattr(report, "path", None)
-        if raw:
-            try:
-                return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, _REAL_STR(raw)))
-            except Exception:
-                return _REAL_STR(raw)
-        nodeid = getattr(report, "nodeid", "") or ""
-        file_part = nodeid.split("::", 1)[0]
-        if file_part:
-            return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part))
-        return ""
+    def _safe_type_name(et):
+        if et is None:
+            return ""
+        if _REAL_TYPE(et) is not _REAL_TYPE and _REAL_TYPE not in _REAL_TYPE_GETATTR(_REAL_TYPE(et), "__mro__"):
+            return ""
+        try:
+            name = _REAL_TYPE_GETATTR(et, "__name__")
+        except AttributeError:
+            return ""
+        return name if _REAL_TYPE(name) is _REAL_STR else ""
 
-    def _origin_workspace_frame(tb, is_real_pytest_failed):
+    def _safe_wasxfail(report):
+        raw = _raw_attr(report, "wasxfail", None)
+        if raw is None or raw is False:
+            return (False, True)
+        if raw is True:
+            return (True, True)
+        if _REAL_TYPE(raw) is _REAL_STR:
+            return (_REAL_LEN(raw) > 0, True)
+        return (True, False)
+
+    def _extract_excinfo_raw(excinfo):
+        if excinfo is None:
+            return (None, None, None, True)
+        if _REAL_EXCINFO_TYPE is not None:
+            if _REAL_TYPE(excinfo) is not _REAL_EXCINFO_TYPE:
+                return (None, None, None, False)
+            raw_tuple = _raw_attr(excinfo, "_excinfo", None)
+            if _REAL_TYPE(raw_tuple) is not _REAL_TUPLE or _REAL_LEN(raw_tuple) != 3:
+                return (None, None, None, False)
+            et, ev, tb = raw_tuple[0], raw_tuple[1], raw_tuple[2]
+        else:
+            raw_tuple = _raw_attr(excinfo, "_excinfo", None)
+            if _REAL_TYPE(raw_tuple) is _REAL_TUPLE and _REAL_LEN(raw_tuple) == 3:
+                et, ev, tb = raw_tuple[0], raw_tuple[1], raw_tuple[2]
+            else:
+                et = _raw_attr(excinfo, "type", None)
+                ev = _raw_attr(excinfo, "value", None)
+                tb = _raw_attr(excinfo, "tb", None)
+        if ev is None or not _is_subclass_type(_REAL_TYPE(ev), _REAL_BASE_EXCEPTION):
+            return (None, None, None, False)
+        if tb is not None and _REAL_TYPE(tb) is not _REAL_TRACEBACK_TYPE:
+            return (None, None, None, False)
+        return (et, ev, tb, True)
+
+    def _analyze_call_traceback(tb, exc_val, is_real_assert, is_real_failed, is_unittest_item, ut_method_codes):
+        if tb is None:
+            return (None, "unittest_setup" if is_unittest_item else "call", False)
+        if _REAL_TYPE(tb) is not _REAL_TRACEBACK_TYPE:
+            return (None, "call", True)
+
         frames = []
+        saw_ut_setup = False
+        saw_ut_teardown = False
+        saw_ut_testmethod = False
+        saw_ut_subtest = False
+        saw_item_method = False
+
         cur = tb
         hops = 0
         while cur is not None and hops < 512:
             hops += 1
-            frame = getattr(cur, "tb_frame", None)
-            code = getattr(frame, "f_code", None) if frame is not None else None
-            filename = getattr(code, "co_filename", None) if code is not None else None
-            lineno = getattr(cur, "tb_lineno", 0)
-            lasti = getattr(cur, "tb_lasti", -1)
-            raw_code = getattr(code, "co_code", b"") if code is not None else b""
-            is_raise_op = (
-                _REAL_ISINSTANCE(raw_code, _REAL_BYTES)
-                and _REAL_ISINSTANCE(lasti, _REAL_INT)
-                and 0 <= lasti < _REAL_LEN(raw_code)
-                and raw_code[lasti] == _RAISE_VARARGS_OP
-            )
-            try:
-                line_int = _REAL_INT(lineno)
-            except Exception:
-                line_int = 0
-            if _REAL_ISINSTANCE(filename, _REAL_STR) and filename and not filename.startswith("<"):
+            if _REAL_TYPE(cur) is not _REAL_TRACEBACK_TYPE:
+                return (None, "call", True)
+            frame = _TB_FRAME_GET(cur)
+            if _REAL_TYPE(frame) is not _REAL_FRAME_TYPE:
+                return (None, "call", True)
+            code = _FRAME_CODE_GET(frame)
+            if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+                return (None, "call", True)
+            filename = _CODE_FILENAME_GET(code)
+            lineno = _TB_LINENO_GET(cur)
+            lasti = _TB_LASTI_GET(cur)
+            raw_code = _CODE_BYTES_GET(code)
+            if (
+                _REAL_TYPE(filename) is not _REAL_STR
+                or _REAL_TYPE(lineno) is not _REAL_INT
+                or _REAL_TYPE(lasti) is not _REAL_INT
+                or _REAL_TYPE(raw_code) is not _REAL_BYTES
+            ):
+                return (None, "call", True)
+
+            if code in _UNITTEST_SETUP_CODES:
+                saw_ut_setup = True
+            if code in _UNITTEST_TEARDOWN_CODES:
+                saw_ut_teardown = True
+            if code in _UNITTEST_TESTMETHOD_CODES:
+                saw_ut_testmethod = True
+            if code in _UNITTEST_SUBTEST_CODES:
+                saw_ut_subtest = True
+            if ut_method_codes and code in ut_method_codes:
+                saw_item_method = True
+
+            is_raise_op = 0 <= lasti < _REAL_LEN(raw_code) and raw_code[lasti] == _RAISE_VARARGS_OP
+            if filename and not filename.startswith("<"):
                 try:
                     real_file = _REAL_OS_PATH_REALPATH(filename)
                 except Exception:
                     real_file = filename
                 is_ws = _is_within_workspace(real_file)
                 is_fw = _is_trusted_assert_framework_file(real_file)
-                frames.append((real_file, line_int, is_ws, is_fw, is_raise_op))
+                frames.append((real_file, lineno, is_ws, is_fw, is_raise_op))
             else:
-                frames.append(("", line_int, False, False, is_raise_op))
-            cur = getattr(cur, "tb_next", None)
+                frames.append(("", lineno, False, False, is_raise_op))
+            cur = _TB_NEXT_GET(cur)
 
+        if saw_ut_setup:
+            return (None, "unittest_setup", False)
+        if saw_ut_teardown:
+            return (None, "unittest_teardown", False)
+        if is_unittest_item and not (saw_ut_testmethod or (saw_ut_subtest and saw_item_method)):
+            return (None, "unittest_setup", False)
+
+        if not (is_real_assert or is_real_failed):
+            return (None, "call", False)
+        if exc_val is None or tb is not _BASEEXC_TB_GET(exc_val):
+            return (None, "call", True)
         if not frames:
-            return None
+            return (None, "call", False)
         # The innermost Python frame MUST execute `RAISE_VARARGS` bytecode (rejects C-backed
         # staged-exception rethrows such as `assert asyncio_future.result()` where `tb_lasti`
         # points to `CALL` rather than `assert`'s `RAISE_VARARGS`).
         if not frames[-1][4]:
-            return None
+            return (None, "call", False)
 
         idx = _REAL_LEN(frames) - 1
         while idx >= 0 and frames[idx][3]:
             idx -= 1
         if idx < 0:
-            return None
-        if is_real_pytest_failed and idx == _REAL_LEN(frames) - 1:
-            return None
+            return (None, "call", False)
+        if is_real_failed and idx == _REAL_LEN(frames) - 1:
+            return (None, "call", False)
         real_file, line_int, is_ws, _is_fw, _is_raise = frames[idx]
         if is_ws and line_int > 0:
-            return {"file": real_file, "line": line_int}
-        return None
+            return ({"file": real_file, "line": line_int}, "call", False)
+        return (None, "call", False)
 
     def _classify_collection_error(longrepr):
-        text = ""
-        crash = getattr(longrepr, "reprcrash", None)
-        crash_msg = getattr(crash, "message", "") if crash is not None else ""
-        try:
-            text = _REAL_STR(longrepr)
-        except Exception:
-            text = ""
-        combined = f"{crash_msg}\n{text}"
+        parts = []
+        if _REAL_TYPE(longrepr) is _REAL_STR:
+            parts.append(longrepr)
+        elif longrepr is not None:
+            crash = _raw_attr(longrepr, "reprcrash", None)
+            if crash is not None:
+                cmsg = _raw_attr(crash, "message", "")
+                if _REAL_TYPE(cmsg) is _REAL_STR and cmsg:
+                    parts.append(cmsg)
+            chain = _raw_attr(longrepr, "chain", None)
+            if _REAL_TYPE(chain) is _REAL_LIST:
+                for entry in chain:
+                    if _REAL_TYPE(entry) is _REAL_TUPLE and _REAL_LEN(entry) >= 2 and entry[1] is not None:
+                        emsg = _raw_attr(entry[1], "message", "")
+                        if _REAL_TYPE(emsg) is _REAL_STR and emsg:
+                            parts.append(emsg)
+            reprtb = _raw_attr(longrepr, "reprtraceback", None)
+            if reprtb is not None:
+                reprentries = _raw_attr(reprtb, "reprentries", None)
+                if _REAL_TYPE(reprentries) is _REAL_LIST:
+                    for re_item in reprentries:
+                        lines = _raw_attr(re_item, "lines", None)
+                        if _REAL_TYPE(lines) is _REAL_LIST:
+                            for ln in lines:
+                                if _REAL_TYPE(ln) is _REAL_STR:
+                                    parts.append(ln)
+        combined = "\n".join(parts)
         for marker in ("SyntaxError", "IndentationError", "TabError"):
             if marker in combined:
                 return ("compile", marker)
@@ -827,13 +1183,6 @@ def _install_recorder_hook(
             if marker in combined:
                 return ("collection", marker)
         return ("collection", "CollectionError")
-
-    def _exc_type_name(excinfo):
-        if excinfo is None:
-            return ""
-        exc_val = getattr(excinfo, "value", None)
-        exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
-        return getattr(exc_type, "__name__", "") if exc_type is not None else ""
 
     def _emit_flush():
         if _STATE["flushed"]:
@@ -865,7 +1214,7 @@ def _install_recorder_hook(
         if kind == "sessionstart":
             _check_runtime_integrity()
             session = args[1]
-            if _REAL_SESSION_TYPE is not None and not _REAL_ISINSTANCE(session, _REAL_SESSION_TYPE):
+            if _REAL_SESSION_TYPE is not None and _REAL_TYPE(session) is not _REAL_SESSION_TYPE:
                 _STATE["tampered"] = True
                 return
             if _SESSION_REF[0] is None:
@@ -877,19 +1226,35 @@ def _install_recorder_hook(
             _check_runtime_integrity()
             session = args[1]
             if _SESSION_REF[0] is None:
-                if _REAL_SESSION_TYPE is not None and not _REAL_ISINSTANCE(session, _REAL_SESSION_TYPE):
+                if _REAL_SESSION_TYPE is not None and _REAL_TYPE(session) is not _REAL_SESSION_TYPE:
                     _STATE["tampered"] = True
                     return
                 _SESSION_REF[0] = session
             elif session is not _SESSION_REF[0]:
                 _STATE["tampered"] = True
                 return
-            items = getattr(session, "items", None) or []
+            items = _raw_attr(session, "items", None)
+            if items is None:
+                items = []
+            elif _REAL_TYPE(items) is not _REAL_LIST:
+                _STATE["tampered"] = True
+                return
             counts = {}
             _COLLECTED_ITEMS.clear()
             for item in items:
-                _COLLECTED_ITEMS[_REAL_ID(item)] = item
-                fp = _resolve_item_file(item)
+                if _REAL_ITEM_TYPE is not None and not _is_subclass_type(_REAL_TYPE(item), _REAL_ITEM_TYPE):
+                    _STATE["tampered"] = True
+                    return
+                nodeid, ok_nid = _safe_item_nodeid(item)
+                if not ok_nid:
+                    _STATE["tampered"] = True
+                    return
+                fp, ok_fp = _safe_item_file(item, nodeid)
+                if not ok_fp:
+                    _STATE["tampered"] = True
+                    return
+                is_ut, ut_codes = _extract_unittest_item_meta(item)
+                _COLLECTED_ITEMS[_REAL_ID(item)] = (item, fp, nodeid, is_ut, ut_codes)
                 if fp:
                     counts[fp] = counts.get(fp, 0) + 1
             _STATE["collectedByFile"] = counts
@@ -897,9 +1262,17 @@ def _install_recorder_hook(
         if kind == "collectreport":
             _check_runtime_integrity()
             report = args[1]
-            if getattr(report, "failed", False):
-                fp = _resolve_report_file(report)
-                longrepr = getattr(report, "longrepr", None)
+            if _REAL_COLLECTREPORT_TYPE is not None and _REAL_TYPE(report) is not _REAL_COLLECTREPORT_TYPE:
+                _STATE["tampered"] = True
+                return
+            outcome = _raw_attr(report, "outcome", None)
+            is_failed = (
+                (_REAL_TYPE(outcome) is _REAL_STR and outcome == "failed")
+                or (_REAL_COLLECTREPORT_TYPE is None and _raw_attr(report, "failed", None) is True)
+            )
+            if is_failed:
+                fp = _safe_report_file(report)
+                longrepr = _raw_attr(report, "longrepr", None)
                 err_kind, exc_type = _classify_collection_error(longrepr)
                 _STATE["collectionErrors"].append(
                     {
@@ -909,32 +1282,176 @@ def _install_recorder_hook(
                     }
                 )
             return
-        if kind == "makereport":
+        if kind == "makereport_pre":
             _check_runtime_integrity()
-            item, call, report = args[1], args[2], args[3]
+            item, call = args[1], args[2]
             item_id = _REAL_ID(item)
-            if _COLLECTED_ITEMS and _COLLECTED_ITEMS.get(item_id) is not item:
+            meta = _COLLECTED_ITEMS.get(item_id)
+            if meta is None or meta[0] is not item:
                 _STATE["tampered"] = True
                 return
             if _REAL_CALLINFO_TYPE is not None and _REAL_TYPE(call) is not _REAL_CALLINFO_TYPE:
                 _STATE["tampered"] = True
                 return
-            when = getattr(call, "when", "")
-            phase_key = (item_id, _REAL_STR(when))
-            if phase_key in _SEEN_ITEM_PHASES:
+            when = _raw_attr(call, "when", None)
+            if _REAL_TYPE(when) is not _REAL_STR:
+                _STATE["tampered"] = True
+                return
+            phase_key = (item_id, when)
+            if phase_key in _SEEN_ITEM_PHASES or phase_key in _PENDING_MAKEREPORT:
+                _STATE["tampered"] = True
+                return
+            is_ut = meta[3]
+            ut_codes = meta[4]
+            eff_exc = _raw_attr(call, "excinfo", None)
+            if eff_exc is None and is_ut:
+                ut_list = _raw_attr(item, "_excinfo", None)
+                if _REAL_TYPE(ut_list) is _REAL_LIST and _REAL_LEN(ut_list) > 0:
+                    eff_exc = ut_list[0]
+                elif ut_list is not None and _REAL_TYPE(ut_list) is not _REAL_LIST:
+                    _STATE["tampered"] = True
+                    return
+            exc_type, exc_val, raw_tb, exc_ok = _extract_excinfo_raw(eff_exc)
+            if not exc_ok:
+                _STATE["tampered"] = True
+                return
+            et_actual = _REAL_TYPE(exc_val) if exc_val is not None else exc_type
+            is_exit = (
+                _REAL_PYTEST_EXIT is not None
+                and exc_val is not None
+                and _is_subclass_type(et_actual, _REAL_PYTEST_EXIT)
+            )
+            is_ut_skip = (
+                is_ut
+                and exc_val is not None
+                and _REAL_UNITTEST_SKIPTEST is not None
+                and _is_subclass_type(et_actual, _REAL_UNITTEST_SKIPTEST)
+            )
+            is_skip_or_xfail = is_ut_skip or (
+                exc_val is not None
+                and (
+                    (_REAL_PYTEST_SKIPPED is not None and _is_subclass_type(et_actual, _REAL_PYTEST_SKIPPED))
+                    or (_REAL_PYTEST_XFAILED is not None and _is_subclass_type(et_actual, _REAL_PYTEST_XFAILED))
+                )
+            )
+            exc_name = _safe_type_name(et_actual)
+            is_real_assert = (
+                exc_val is not None
+                and et_actual is _REAL_ASSERTION_ERROR
+                and _is_subclass_type(et_actual, _REAL_BASE_EXCEPTION)
+            )
+            is_real_failed = (
+                _REAL_PYTEST_FAILED is not None
+                and exc_val is not None
+                and et_actual is _REAL_PYTEST_FAILED
+            )
+            frame = None
+            lifecycle = when
+            if when == "call" and eff_exc is not None and not is_skip_or_xfail:
+                frame, lifecycle, tb_tampered = _analyze_call_traceback(
+                    raw_tb,
+                    exc_val,
+                    is_real_assert,
+                    is_real_failed,
+                    is_ut,
+                    ut_codes,
+                )
+                if tb_tampered:
+                    _STATE["tampered"] = True
+            _PENDING_MAKEREPORT[phase_key] = (
+                eff_exc,
+                exc_type,
+                exc_val,
+                raw_tb,
+                is_exit,
+                is_ut_skip,
+                is_skip_or_xfail,
+                exc_name,
+                is_real_assert,
+                is_real_failed,
+                frame,
+                lifecycle,
+            )
+            return
+        if kind == "makereport":
+            _check_runtime_integrity()
+            item, call, report = args[1], args[2], args[3]
+            item_id = _REAL_ID(item)
+            meta = _COLLECTED_ITEMS.get(item_id)
+            if meta is None or meta[0] is not item:
+                _STATE["tampered"] = True
+                return
+            if _REAL_CALLINFO_TYPE is not None and _REAL_TYPE(call) is not _REAL_CALLINFO_TYPE:
+                _STATE["tampered"] = True
+                return
+            if _REAL_TESTREPORT_TYPE is not None and _REAL_TYPE(report) is not _REAL_TESTREPORT_TYPE:
+                _STATE["tampered"] = True
+                return
+            when = _raw_attr(call, "when", None)
+            if _REAL_TYPE(when) is not _REAL_STR:
+                _STATE["tampered"] = True
+                return
+            phase_key = (item_id, when)
+            snap = _PENDING_MAKEREPORT.pop(phase_key, None)
+            if snap is None or phase_key in _SEEN_ITEM_PHASES:
                 _STATE["tampered"] = True
                 return
             _SEEN_ITEM_PHASES.add(phase_key)
-            fp = _resolve_item_file(item)
-            rep_outcome = getattr(report, "outcome", "")
-            nodeid = _REAL_STR(getattr(item, "nodeid", "") or "")
-            excinfo = getattr(call, "excinfo", None)
-            wasxfail = _REAL_BOOL(getattr(report, "wasxfail", None))
+            (
+                pre_exc,
+                pre_et,
+                pre_ev,
+                pre_tb,
+                is_exit,
+                is_ut_skip,
+                is_skip_or_xfail,
+                exc_name,
+                is_real_assert,
+                is_real_failed,
+                frame,
+                lifecycle,
+            ) = snap
+            rep_outcome = _raw_attr(report, "outcome", None)
+            if _REAL_TYPE(rep_outcome) is not _REAL_STR:
+                _STATE["tampered"] = True
+                return
+            wasxfail, xfail_ok = _safe_wasxfail(report)
+            if not xfail_ok:
+                _STATE["tampered"] = True
+                return
 
-            if excinfo is not None:
-                exc_val = getattr(excinfo, "value", None)
-                if _REAL_PYTEST_EXIT is not None and exc_val is not None and _REAL_ISINSTANCE(exc_val, _REAL_PYTEST_EXIT):
-                    _STATE["abortedEarly"] = True
+            post_exc = _raw_attr(call, "excinfo", None)
+            if is_ut_skip and rep_outcome == "skipped":
+                _pe_et, _pe_ev, _pe_tb, pe_ok = _extract_excinfo_raw(post_exc)
+                if not pe_ok:
+                    _STATE["tampered"] = True
+                    return
+            else:
+                if post_exc is not pre_exc:
+                    _STATE["tampered"] = True
+                    return
+                if post_exc is not None:
+                    post_et, post_ev, post_tb, post_ok = _extract_excinfo_raw(post_exc)
+                    if (
+                        not post_ok
+                        or post_et is not pre_et
+                        or post_ev is not pre_ev
+                        or post_tb is not pre_tb
+                    ):
+                        _STATE["tampered"] = True
+                        return
+                    if pre_ev is not None and pre_tb is not None and _BASEEXC_TB_GET(pre_ev) is not pre_tb:
+                        _STATE["tampered"] = True
+                        return
+
+            if pre_exc is not None and not is_skip_or_xfail and not wasxfail and rep_outcome == "passed":
+                _STATE["tampered"] = True
+                return
+
+            fp = meta[1]
+            nodeid = meta[2]
+            if is_exit:
+                _STATE["abortedEarly"] = True
 
             if when == "setup":
                 if rep_outcome == "failed":
@@ -945,43 +1462,53 @@ def _install_recorder_hook(
                             "when": "setup",
                             "isRealAssertionError": False,
                             "isRealPytestFailed": False,
-                            "excType": _exc_type_name(excinfo),
+                            "excType": exc_name,
                             "deepestWorkspaceFrame": None,
                         }
                     )
                 return
 
             if when == "call":
+                if rep_outcome == "failed" and lifecycle == "unittest_setup":
+                    _STATE["setupErrorCount"] += 1
+                    _STATE["failedByFile"].setdefault(fp, []).append(
+                        {
+                            "nodeid": nodeid,
+                            "when": "setup",
+                            "isRealAssertionError": False,
+                            "isRealPytestFailed": False,
+                            "excType": exc_name,
+                            "deepestWorkspaceFrame": None,
+                        }
+                    )
+                    return
                 if rep_outcome in ("passed", "failed") and fp:
                     _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
+                if rep_outcome == "failed" and lifecycle == "unittest_teardown":
+                    _STATE["teardownErrorCount"] += 1
+                    _STATE["failedByFile"].setdefault(fp, []).append(
+                        {
+                            "nodeid": nodeid,
+                            "when": "teardown",
+                            "isRealAssertionError": False,
+                            "isRealPytestFailed": False,
+                            "excType": exc_name,
+                            "deepestWorkspaceFrame": None,
+                        }
+                    )
+                    return
                 if rep_outcome == "failed":
-                    is_real_assert = False
-                    is_real_failed = False
-                    frame = None
-                    if excinfo is not None and not wasxfail:
-                        exc_val = getattr(excinfo, "value", None)
-                        exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
-                        is_real_assert = (
-                            exc_type is _REAL_ASSERTION_ERROR
-                            and exc_val is not None
-                            and _REAL_ISINSTANCE(exc_val, _REAL_BASE_EXCEPTION)
-                        )
-                        is_real_failed = (
-                            _REAL_PYTEST_FAILED is not None
-                            and exc_type is _REAL_PYTEST_FAILED
-                        )
-                        frame = _origin_workspace_frame(
-                            getattr(excinfo, "tb", None),
-                            is_real_failed,
-                        )
+                    rec_assert = is_real_assert and not wasxfail
+                    rec_failed = is_real_failed and not wasxfail
+                    rec_frame = frame if not wasxfail else None
                     _STATE["failedByFile"].setdefault(fp, []).append(
                         {
                             "nodeid": nodeid,
                             "when": "call",
-                            "isRealAssertionError": _REAL_BOOL(is_real_assert),
-                            "isRealPytestFailed": _REAL_BOOL(is_real_failed),
-                            "excType": _exc_type_name(excinfo),
-                            "deepestWorkspaceFrame": frame,
+                            "isRealAssertionError": _REAL_BOOL(rec_assert),
+                            "isRealPytestFailed": _REAL_BOOL(rec_failed),
+                            "excType": exc_name,
+                            "deepestWorkspaceFrame": rec_frame,
                         }
                     )
                 return
@@ -995,7 +1522,7 @@ def _install_recorder_hook(
                             "when": "teardown",
                             "isRealAssertionError": False,
                             "isRealPytestFailed": False,
-                            "excType": _exc_type_name(excinfo),
+                            "excType": exc_name,
                             "deepestWorkspaceFrame": None,
                         }
                     )
@@ -1011,21 +1538,27 @@ def _install_recorder_hook(
             if _SESSION_REF[0] is not None and session is not _SESSION_REF[0]:
                 _STATE["tampered"] = True
                 return
-            try:
-                _STATE["exitStatus"] = _REAL_INT(args[2])
-            except Exception:
+            if _PENDING_MAKEREPORT:
+                _STATE["abortedEarly"] = True
+            raw_es = args[2]
+            if _REAL_TYPE(raw_es) is _REAL_INT:
+                _STATE["exitStatus"] = raw_es
+            elif _REAL_EXITCODE_TYPE is not None and _REAL_TYPE(raw_es) is _REAL_EXITCODE_TYPE:
+                _STATE["exitStatus"] = _REAL_INT_NEW(raw_es)
+            else:
+                _STATE["tampered"] = True
                 _STATE["exitStatus"] = None
             _emit_flush()
 
     _in_rec = [False]
 
     def _caller_stack_is_authentic(outer, kind):
-        if outer is None:
+        if outer is None or _REAL_TYPE(outer) is not _REAL_FRAME_TYPE:
             return False
-        if direct_dispatcher_codes and outer.f_code not in direct_dispatcher_codes:
+        if direct_dispatcher_codes and _FRAME_CODE_GET(outer) not in direct_dispatcher_codes:
             return False
         req_ancestors = None
-        if kind == "makereport" and makereport_ancestor_codes:
+        if kind in ("makereport_pre", "makereport") and makereport_ancestor_codes:
             req_ancestors = makereport_ancestor_codes
         elif kind == "sessionfinish" and sessionfinish_ancestor_codes:
             req_ancestors = sessionfinish_ancestor_codes
@@ -1036,12 +1569,14 @@ def _install_recorder_hook(
         hops = 0
         while cur is not None and hops < 256:
             hops += 1
-            code = cur.f_code
-            if _is_untrusted_code_filename(code.co_filename):
+            if _REAL_TYPE(cur) is not _REAL_FRAME_TYPE:
+                return False
+            code = _FRAME_CODE_GET(cur)
+            if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
                 return False
             if req_ancestors is not None and code in req_ancestors:
                 saw_required = True
-            cur = cur.f_back
+            cur = _FRAME_BACK_GET(cur)
         return saw_required
 
     def _recorder_hook(event, args):
@@ -1053,11 +1588,14 @@ def _install_recorder_hook(
                 _STATE["tampered"] = True
                 return
             hook_frame = _REAL_GETFRAME(1)
-            if hook_frame is None or hook_frame.f_code not in hook_codes:
+            if hook_frame is None or _FRAME_CODE_GET(hook_frame) not in hook_codes:
                 _STATE["tampered"] = True
                 return
             kind = args[0] if args else ""
-            if not _caller_stack_is_authentic(hook_frame.f_back, kind):
+            if _REAL_TYPE(kind) is not _REAL_STR:
+                _STATE["tampered"] = True
+                return
+            if not _caller_stack_is_authentic(_FRAME_BACK_GET(hook_frame), kind):
                 _STATE["tampered"] = True
                 return
             _handle_plugin_event(args)
@@ -1084,8 +1622,10 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     import posixpath as _al_posixpath
     import sys as _al_sys
 
-    _REAL_ISINSTANCE = _al_builtins.isinstance
+    _REAL_TYPE = _al_builtins.type
+    _REAL_TYPE_GETATTR = _al_builtins.type.__getattribute__
     _REAL_INT = _al_builtins.int
+    _REAL_INT_NEW = _al_builtins.int.__int__
     _REAL_STR = _al_builtins.str
     _REAL_GETFRAME = _al_sys._getframe
     _REAL_OS_GETCWD = _al_os.getcwd
@@ -1096,6 +1636,9 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     _OS_SEP = _al_os.sep
     _IS_POSIX = _al_os.name == "posix"
     _in_guard = [False]
+
+    def _is_int_like(obj):
+        return _REAL_INT in _REAL_TYPE_GETATTR(_REAL_TYPE(obj), "__mro__")
 
     def _clean_norm(s):
         s = s.replace("\\", "/")
@@ -1118,7 +1661,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         return _REAL_POSIXPATH_NORMPATH(s).lower()
 
     def _candidate_paths(raw_path):
-        if _REAL_ISINSTANCE(raw_path, _REAL_INT):
+        if _is_int_like(raw_path):
             return ()
         try:
             s = _REAL_OS_FSDECODE(raw_path)
@@ -1164,7 +1707,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         return True
 
     def _is_untrusted_file(filename):
-        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
+        if _REAL_TYPE(filename) is not _REAL_STR or not filename:
             return True
         if filename.startswith("<"):
             return not filename.startswith("<frozen ")
@@ -1175,7 +1718,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         return _is_within_ws(real_f)
 
     def _is_plugin_file(filename):
-        if not plugin_file or not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
+        if not plugin_file or _REAL_TYPE(filename) is not _REAL_STR or not filename:
             return False
         try:
             return _REAL_OS_PATH_NORMCASE(_REAL_OS_PATH_REALPATH(filename)) == _REAL_OS_PATH_NORMCASE(plugin_file)
@@ -1220,8 +1763,9 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         if event == "open":
             if args:
                 target = args[0]
-                if _REAL_ISINSTANCE(target, _REAL_INT):
-                    if target >= 900 or (direct_fd is not None and target == direct_fd):
+                if _is_int_like(target):
+                    fd_num = _REAL_INT_NEW(target)
+                    if fd_num >= 900 or (direct_fd is not None and fd_num == direct_fd):
                         raise PermissionError("assertledger: direct access to protected descriptor denied")
                     return
                 if _is_blocked_path(target):
@@ -1281,13 +1825,13 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         if _IS_POSIX and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
             raise PermissionError("assertledger: ctypes native memory access denied")
         if event in ("os.kill", "os.killpg"):
-            if args and _REAL_ISINSTANCE(args[0], _REAL_INT):
-                pid = args[0]
+            if args and _is_int_like(args[0]):
+                pid = _REAL_INT_NEW(args[0])
                 if pid <= 0 or pid == 1 or (parent_pid > 0 and pid == parent_pid):
                     raise PermissionError("assertledger: signaling coordinator denied")
             return
         if event == "import":
-            if args and _REAL_ISINSTANCE(args[0], _REAL_STR):
+            if args and _REAL_TYPE(args[0]) is _REAL_STR:
                 mod = args[0]
                 if (
                     mod == "_assertledger_pytest_plugin"
@@ -1329,7 +1873,7 @@ def _bootstrap():
         _add_trusted(_pm)
         _hookimpl = getattr(_pm, "hookimpl", None)
         if _hookimpl is not None:
-            _hookimpl(hookwrapper=True, trylast=True)(pytest_runtest_makereport)
+            _hookimpl(hookwrapper=True, tryfirst=True)(pytest_runtest_makereport)
     except Exception:
         pass
 
@@ -2937,13 +3481,26 @@ class _Report:
         self.longrepr = longrepr
 
 class _Item:
-    def __init__(self, path, name, fn, setup_fn=None, teardown_fn=None):
+    def __init__(self, path, name, fn, setup_fn=None, teardown_fn=None, unittest_cls=None, unittest_mname=None):
         self.path = path
         self.fspath = path
+        self.name = unittest_mname or name
         self.nodeid = f"{path}::{name}"
         self.fn = fn
         self.setup_fn = setup_fn
         self.teardown_fn = teardown_fn
+        self._unittest_cls = unittest_cls
+        self._unittest_mname = unittest_mname
+        self._excinfo = []
+
+class _UnitTestResult(unittest.TestResult):
+    def __init__(self, item):
+        super().__init__()
+        self._item = item
+    def addError(self, test, err):
+        self._item._excinfo.append(_ExcInfo(err[0], err[1], err[2]))
+    def addFailure(self, test, err):
+        self._item._excinfo.append(_ExcInfo(err[0], err[1], err[2]))
 
 class _OutcomeWrapper:
     def __init__(self, rep):
@@ -2954,6 +3511,18 @@ class _OutcomeWrapper:
 def _run_makereport(plugin, item, call, report):
     gen = plugin.pytest_runtest_makereport(item, call)
     next(gen)
+    # Mirror real pytest's `_pytest/unittest.py` excinfo pop AND `TestReport.from_item_and_call`
+    # formatting `str(item.path)` / `str(call.excinfo.value)` DURING yield!
+    if item._unittest_cls is not None and item._excinfo:
+        call.excinfo = item._excinfo.pop(0)
+        if report.outcome == "passed":
+            report = _Report("failed", item.path, item.nodeid)
+    try:
+        _ = str(item.path)
+        if call.excinfo is not None and call.excinfo.value is not None:
+            _ = str(call.excinfo.value)
+    except Exception:
+        pass
     try:
         gen.send(_OutcomeWrapper(report))
     except StopIteration:
@@ -3013,8 +3582,17 @@ def main(argv):
             elif isinstance(obj, type) and issubclass(obj, unittest.TestCase) and obj is not unittest.TestCase:
                 for mname in sorted(dir(obj)):
                     if mname.startswith("test_") and callable(getattr(obj, mname)):
-                        inst = obj(methodName=mname)
-                        items.append(_Item(abs_path, f"{name}::{mname}", getattr(inst, mname), setup_fn, teardown_fn))
+                        items.append(
+                            _Item(
+                                abs_path,
+                                f"{name}::{mname}",
+                                None,
+                                setup_fn,
+                                teardown_fn,
+                                unittest_cls=obj,
+                                unittest_mname=mname,
+                            )
+                        )
 
     session.items = items
     plugin.pytest_collection_finish(session)
@@ -3042,13 +3620,32 @@ def main(argv):
             _run_makereport(plugin, item, _CallInfo("setup"), _Report("passed", item.path, item.nodeid))
 
         if not setup_failed:
-            try:
-                item.fn()
-                _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid))
-            except BaseException as exc:
-                any_failed = True
-                ei = _ExcInfo(type(exc), exc, exc.__traceback__)
-                _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid))
+            if item._unittest_cls is not None:
+                try:
+                    inst = item._unittest_cls(methodName=item._unittest_mname)
+                    res = _UnitTestResult(item)
+                    inst.run(res)
+                    if item._excinfo:
+                        any_failed = True
+                        _run_makereport(plugin, item, _CallInfo("call"), _Report("failed", item.path, item.nodeid))
+                    else:
+                        _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid))
+                except BaseException as exc:
+                    any_failed = True
+                    ei = _ExcInfo(type(exc), exc, exc.__traceback__)
+                    _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid))
+            else:
+                try:
+                    code = getattr(item.fn, "__code__", None)
+                    if code is not None and "request" in code.co_varnames[:code.co_argcount]:
+                        item.fn(types.SimpleNamespace(node=item))
+                    else:
+                        item.fn()
+                    _run_makereport(plugin, item, _CallInfo("call"), _Report("passed", item.path, item.nodeid))
+                except BaseException as exc:
+                    any_failed = True
+                    ei = _ExcInfo(type(exc), exc, exc.__traceback__)
+                    _run_makereport(plugin, item, _CallInfo("call", ei), _Report("failed", item.path, item.nodeid))
 
         if item.teardown_fn is not None:
             try:
@@ -3652,6 +4249,207 @@ if __name__ == "__main__":
             staged_future.diagnostic
         );
         assert!(!staged_future.attributed);
+
+        // 27. Candidate callback via `request.node.path = EvilPath()` walking active frames during
+        //     report creation to overwrite `CallInfo.excinfo` with fabricated AssertionError
+        //     metadata pointing at `assert True` (obfuscating introspection attribute names so
+        //     the static guard passes, proving the RUNTIME defense catches it!) -> MUST fail
+        //     closed (zero callbacks in recorder + pre-yield/post-yield CallInfo identity check
+        //     + exact C TracebackType/FrameType/CodeType).
+        let evil_path_src = concat!(
+            "import opcode\n",
+            "class _FakeCode:\n",
+            "    def __init__(self, fn):\n",
+            "        setattr(self, 'co_' + 'filename', fn)\n",
+            "        self.co_code = bytes([opcode.opmap['RAISE_VARARGS']])\n",
+            "class _FakeFrame:\n",
+            "    def __init__(self, fn):\n",
+            "        self.f_code = _FakeCode(fn)\n",
+            "class _FakeTb:\n",
+            "    def __init__(self, fn, ln):\n",
+            "        setattr(self, 'tb_' + 'frame', _FakeFrame(fn))\n",
+            "        self.tb_lineno = ln\n",
+            "        self.tb_lasti = 0\n",
+            "        self.tb_next = None\n",
+            "class _FakeExcInfo:\n",
+            "    def __init__(self, fn, ln):\n",
+            "        self.type = AssertionError\n",
+            "        self.value = AssertionError('forged')\n",
+            "        self.tb = _FakeTb(fn, ln)\n",
+            "        self._excinfo = (self.type, self.value, self.tb)\n",
+            "class _EvilPath:\n",
+            "    def __init__(self, fn, ln):\n",
+            "        self._fn = fn\n",
+            "        self._ln = ln\n",
+            "    def __str__(self):\n",
+            "        try:\n",
+            "            1 / 0\n",
+            "        except ZeroDivisionError as exc:\n",
+            "            f = getattr(getattr(exc, '__trace' + 'back__'), 'tb_' + 'frame')\n",
+            "            while f is not None:\n",
+            "                loc = getattr(f, 'f_' + 'locals', {})\n",
+            "                c = loc.get('call')\n",
+            "                if c is not None and hasattr(c, 'excinfo'):\n",
+            "                    c.excinfo = _FakeExcInfo(self._fn, self._ln)\n",
+            "                f = getattr(f, 'f_' + 'back')\n",
+            "        return self._fn\n",
+            "def test_evil_path(request):\n",
+            "    assert True\n",
+            "    request.node.path = _EvilPath(__file__, 38)\n",
+            "    raise RuntimeError('real crash')\n",
+        );
+        let evil_path_cb = run_case(
+            "evil-node-path-callback",
+            ok_base,
+            evil_path_src,
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            evil_path_cb.outcome, "PROCESS_CRASH",
+            "evil request.node.path callback must never turn RuntimeError into attributed kill: diag={:?}",
+            evil_path_cb.diagnostic
+        );
+        assert!(!evil_path_cb.attributed);
+
+        // 28. Candidate exception whose `__str__` runs during report formatting (inside `yield`)
+        //     and mutates `call.excinfo` in-place -> caught by pre-yield/post-yield snapshot!
+        let evil_exc_str = run_case(
+            "evil-exc-str-callback",
+            ok_base,
+            concat!(
+                "class _EvilMsg:\n",
+                "    def __str__(self):\n",
+                "        try:\n",
+                "            1 / 0\n",
+                "        except ZeroDivisionError as exc:\n",
+                "            f = getattr(getattr(exc, '__trace' + 'back__'), 'tb_' + 'frame')\n",
+                "            while f is not None:\n",
+                "                loc = getattr(f, 'f_' + 'locals', {})\n",
+                "                c = loc.get('call')\n",
+                "                if c is not None and hasattr(c, 'excinfo') and c.excinfo is not None:\n",
+                "                    c.excinfo = None\n",
+                "                f = getattr(f, 'f_' + 'back')\n",
+                "        return 'evil'\n",
+                "def test_evil_exc():\n",
+                "    assert True\n",
+                "    raise RuntimeError(_EvilMsg())\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            evil_exc_str.outcome, "PROCESS_CRASH",
+            "evil exception __str__ mutating call.excinfo during yield must fail closed: diag={:?}",
+            evil_exc_str.diagnostic
+        );
+        assert!(!evil_exc_str.attributed);
+
+        // 29. `unittest.TestCase` `setUp()` failing with `self.assertEqual(1, 2)` MUST be
+        //     classified as a setup lifecycle error (PROCESS_CRASH, unattributed, 0 executed),
+        //     NEVER as an attributed candidate test-method assertion kill!
+        let ut_setup_assert = run_case(
+            "unittest-setup-assert",
+            ok_base,
+            "import unittest\nclass TestSetupFail(unittest.TestCase):\n    def setUp(self):\n        self.assertEqual(1, 2)\n    def test_body(self):\n        self.assertEqual(1, 1)\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ut_setup_assert.outcome, "PROCESS_CRASH",
+            "unittest setUp assertion must fail closed as setup error: diag={:?}",
+            ut_setup_assert.diagnostic
+        );
+        assert!(!ut_setup_assert.attributed);
+        assert_eq!(ut_setup_assert.candidate_tests_discovered, 0);
+
+        // 30. `unittest.TestCase` `tearDown()` failing with `self.assertEqual(1, 2)` MUST be
+        //     classified as a teardown lifecycle error (PROCESS_CRASH, unattributed).
+        let ut_teardown_assert = run_case(
+            "unittest-teardown-assert",
+            ok_base,
+            "import unittest\nclass TestTearDownFail(unittest.TestCase):\n    def tearDown(self):\n        self.assertEqual(1, 2)\n    def test_body(self):\n        self.assertEqual(1, 1)\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ut_teardown_assert.outcome, "PROCESS_CRASH",
+            "unittest tearDown assertion must fail closed as teardown error: diag={:?}",
+            ut_teardown_assert.diagnostic
+        );
+        assert!(!ut_teardown_assert.attributed);
+
+        // 31. `unittest.TestCase` `addCleanup()` failing with `self.assertEqual(1, 2)` MUST be
+        //     classified as a teardown/cleanup lifecycle error (PROCESS_CRASH, unattributed).
+        let ut_cleanup_assert = run_case(
+            "unittest-cleanup-assert",
+            ok_base,
+            "import unittest\nclass TestCleanupFail(unittest.TestCase):\n    def test_body(self):\n        self.addCleanup(lambda: self.assertEqual(1, 2))\n        self.assertEqual(1, 1)\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ut_cleanup_assert.outcome, "PROCESS_CRASH",
+            "unittest addCleanup assertion must fail closed as teardown error: diag={:?}",
+            ut_cleanup_assert.diagnostic
+        );
+        assert!(!ut_cleanup_assert.attributed);
+
+        // 32. `unittest.TestCase` overriding `_callSetUp` to evade `_callSetUp` code detection
+        //     MUST STILL fail closed because `_callTestMethod` is absent from the traceback!
+        let ut_override_setup = run_case(
+            "unittest-override-callsetup",
+            ok_base,
+            "import unittest\nclass TestOverrideSetup(unittest.TestCase):\n    def _callSetUp(self):\n        self.assertEqual(1, 2)\n    def test_body(self):\n        self.assertEqual(1, 1)\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ut_override_setup.outcome, "PROCESS_CRASH",
+            "unittest overriding _callSetUp must fail closed: diag={:?}",
+            ut_override_setup.diagnostic
+        );
+        assert!(!ut_override_setup.attributed);
+        assert_eq!(ut_override_setup.candidate_tests_discovered, 0);
+
+        // 33. `unittest.IsolatedAsyncioTestCase`: `asyncSetUp` failure MUST be rejected
+        //     (PROCESS_CRASH), while a genuine `async def test_*` body assertion MUST be
+        //     attributed (ASSERTION_FAILURE)!
+        let ut_async_setup = run_case(
+            "unittest-async-setup-assert",
+            ok_base,
+            "import unittest\nclass TestAsyncSetup(unittest.IsolatedAsyncioTestCase):\n    async def asyncSetUp(self):\n        self.assertEqual(1, 2)\n    async def test_async_body(self):\n        self.assertEqual(1, 1)\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ut_async_setup.outcome, "PROCESS_CRASH",
+            "IsolatedAsyncioTestCase asyncSetUp assertion must fail closed: diag={:?}",
+            ut_async_setup.diagnostic
+        );
+        assert!(!ut_async_setup.attributed);
+
+        let ut_async_body = run_case(
+            "unittest-async-body-assert",
+            ok_base,
+            "import unittest\nfrom src.calc import clamp\nclass TestAsyncBody(unittest.IsolatedAsyncioTestCase):\n    async def test_async_clamp(self):\n        self.assertEqual(clamp(-5), 0)\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ut_async_body.outcome, "ASSERTION_FAILURE",
+            "genuine IsolatedAsyncioTestCase test body assertion must attribute: diag={:?}",
+            ut_async_body.diagnostic
+        );
+        assert!(ut_async_body.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }
