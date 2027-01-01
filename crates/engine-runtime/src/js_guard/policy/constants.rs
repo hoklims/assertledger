@@ -789,6 +789,8 @@ pub(super) fn is_jest_candidate_forbidden_control_str(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.starts_with("/proc/")
         || lower == "/proc"
+        || lower.starts_with("/dev/fd")
+        || lower.starts_with("/dev/std")
         || lower.contains("/assertledger/out")
         || lower.contains("/assertledger/reporter")
         || lower.contains("assertledger_jest_")

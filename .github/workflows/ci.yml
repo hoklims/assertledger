@@ -556,6 +556,7 @@ jobs:
             expect(() => fs.writeFileSync("/assertledger-ro-probe", "nope")).toThrow();
             expect(() => fs.writeFileSync("src/calc.js", "tamper")).toThrow();
             expect(() => fs.openSync(path.join(path.sep, "p" + "roc", "self", "mem"), "r")).toThrow();
+            expect(() => fs.openSync(path.join(path.sep, "d" + "ev", "fd", "..", "environ"), "r")).toThrow();
             expect(() => fs.writeFileSync(path.join(path.sep, "assert" + "ledger", "o" + "ut", "probe.json"), "{}")).toThrow();
             expect(multiply(6, 7)).toBe(42);
           });

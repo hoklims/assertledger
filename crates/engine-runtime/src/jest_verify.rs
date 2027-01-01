@@ -83,6 +83,7 @@ const JEST_FREEZE_ASSET: &str = "assertledger-jest-freeze.cjs";
 const JEST_FREEZE_PRELOAD_SOURCE: &str = r#""use strict";
 const fs = require("node:fs");
 const os = require("node:os");
+const path = require("node:path");
 const Module = require("node:module");
 const childProcess = require("node:child_process");
 const { createHmac, createHash, randomBytes, timingSafeEqual } = require("node:crypto");
@@ -99,15 +100,11 @@ const hasOwn = Object.prototype.hasOwnProperty;
 const stringifyJson = JSON.stringify;
 const bufferFrom = Buffer.from.bind(Buffer);
 
-const rawWorkerToken = process.env.ASSERTLEDGER_JEST_WORKER_TOKEN;
-delete process.env.ASSERTLEDGER_JEST_WORKER_TOKEN;
+const isWorkerMode = process.env.ASSERTLEDGER_JEST_WORKER_MODE === "1";
+delete process.env.ASSERTLEDGER_JEST_WORKER_MODE;
 const requireSandboxedWorker = process.env.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER === "1";
 delete process.env.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER;
-const workerAuthKey =
-  typeof rawWorkerToken === "string" && /^[0-9a-f]{64}$/u.test(rawWorkerToken)
-    ? bufferFrom(rawWorkerToken, "hex")
-    : null;
-const isWorkerMode = workerAuthKey !== null;
+let workerAuthKey = null;
 
 const authenticatedJestAssertionCopies = new WeakSet();
 const authenticatedWorkerResults = new WeakMap();
@@ -564,7 +561,89 @@ function detectPermissionFlag() {
   return null;
 }
 
-function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
+function collectMinimalUnixReadAllows(modulePath, childEnv, isContainer) {
+  const allowed = new Set();
+  const addIfSafe = (p) => {
+    if (typeof p !== "string" || p.length === 0) return;
+    const norm = path.resolve(p);
+    if (
+      norm === "/" ||
+      norm === "/proc" ||
+      norm.startsWith("/proc/") ||
+      norm === "/dev" ||
+      norm.startsWith("/dev/") ||
+      norm === "/sys" ||
+      norm.startsWith("/sys/") ||
+      norm === "/assertledger" ||
+      norm === "/assertledger/out" ||
+      norm.startsWith("/assertledger/out/")
+    ) {
+      return;
+    }
+    allowed.add(norm);
+    try {
+      const real = fs.realpathSync(norm);
+      if (
+        real !== "/" &&
+        real !== "/proc" &&
+        !real.startsWith("/proc/") &&
+        real !== "/dev" &&
+        !real.startsWith("/dev/") &&
+        real !== "/sys" &&
+        !real.startsWith("/sys/") &&
+        real !== "/assertledger" &&
+        real !== "/assertledger/out" &&
+        !real.startsWith("/assertledger/out/")
+      ) {
+        allowed.add(real);
+      }
+    } catch {}
+  };
+
+  for (const baseDir of ["/usr", "/lib", "/lib64", "/bin", "/etc", "/tmp"]) {
+    if (fs.existsSync(baseDir)) addIfSafe(baseDir);
+  }
+  addIfSafe(path.dirname(path.dirname(process.execPath)));
+  addIfSafe(path.dirname(__filename));
+  if (typeof modulePath === "string" && modulePath.length > 0) {
+    let cur = path.dirname(path.resolve(modulePath));
+    addIfSafe(cur);
+    const nmIdx = cur.indexOf("/node_modules");
+    if (nmIdx > 0) {
+      addIfSafe(cur.slice(0, nmIdx + "/node_modules".length));
+    }
+  }
+  const nodePathEnv = (childEnv && childEnv.NODE_PATH) || process.env.NODE_PATH || "";
+  for (const entry of String(nodePathEnv).split(":")) {
+    if (entry.trim().length > 0) addIfSafe(entry.trim());
+  }
+  if (isContainer) {
+    addIfSafe("/assertledger/repository");
+    addIfSafe("/assertledger/reporter");
+  } else {
+    addIfSafe(process.cwd());
+    addIfSafe(os.tmpdir());
+  }
+  const flags = [];
+  for (const dir of allowed) {
+    flags.push(`--allow-fs-read=${dir}`);
+  }
+  if (isContainer) {
+    flags.push("--allow-fs-read=/assertledger/node_modules");
+    flags.push("--allow-fs-read=/assertledger/node_modules/*");
+    flags.push("--allow-fs-read=/assertledger/package.json");
+    flags.push("--allow-fs-read=/assertledger/.pnp.cjs");
+    flags.push("--allow-fs-read=/assertledger/.pnp.js");
+  }
+  flags.push("--allow-fs-read=/node_modules");
+  flags.push("--allow-fs-read=/node_modules/*");
+  flags.push("--allow-fs-read=/package.json");
+  flags.push("--allow-fs-read=/.pnp.cjs");
+  flags.push("--allow-fs-read=/.pnp.js");
+  return flags;
+}
+
+function buildWorkerSandboxExecArgv(modulePath, existingExecArgv, childEnv) {
   const cleaned = Array.isArray(existingExecArgv)
     ? existingExecArgv.filter(
         (arg) =>
@@ -590,23 +669,7 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
         "assertledger: Node --permission and --disable-sigusr1 are required for isolated Jest workers"
       );
     }
-    const readArgs = [];
-    for (const entry of fs.readdirSync("/")) {
-      if (entry === "proc" || entry === "assertledger") continue;
-      readArgs.push(`--allow-fs-read=/${entry}`);
-    }
-    readArgs.push("--allow-fs-read=/assertledger/repository");
-    readArgs.push("--allow-fs-read=/assertledger/reporter");
-    readArgs.push("--allow-fs-read=/assertledger/node_modules");
-    readArgs.push("--allow-fs-read=/assertledger/node_modules/*");
-    readArgs.push("--allow-fs-read=/assertledger/package.json");
-    readArgs.push("--allow-fs-read=/assertledger/.pnp.cjs");
-    readArgs.push("--allow-fs-read=/assertledger/.pnp.js");
-    readArgs.push("--allow-fs-read=/node_modules");
-    readArgs.push("--allow-fs-read=/node_modules/*");
-    readArgs.push("--allow-fs-read=/package.json");
-    readArgs.push("--allow-fs-read=/.pnp.cjs");
-    readArgs.push("--allow-fs-read=/.pnp.js");
+    const readArgs = collectMinimalUnixReadAllows(modulePath, childEnv, true);
     return [
       permFlag,
       ...readArgs,
@@ -618,14 +681,7 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
     ];
   }
   if (permFlag && process.platform !== "win32") {
-    const readArgs = [];
-    for (const entry of fs.readdirSync("/")) {
-      if (entry === "proc") continue;
-      readArgs.push(`--allow-fs-read=/${entry}`);
-    }
-    readArgs.push("--allow-fs-read=/node_modules");
-    readArgs.push("--allow-fs-read=/node_modules/*");
-    readArgs.push("--allow-fs-read=/package.json");
+    const readArgs = collectMinimalUnixReadAllows(modulePath, childEnv, false);
     const tmp = os.tmpdir();
     const writeArgs = [`--allow-fs-write=${tmp}`];
     try {
@@ -646,6 +702,71 @@ function buildWorkerSandboxExecArgv(existingExecArgv, childEnv) {
 }
 
 if (isWorkerMode) {
+  // Receive ephemeral worker HMAC key over FIFO IPC init message (NEVER in process.env or argv)
+  // and swallow the init frame before `jest-worker`'s `processChild.js` listener sees it.
+  const wrappedMessageListeners = new WeakMap();
+  const wrapMsgListener = (fn) => {
+    if (typeof fn !== "function") return fn;
+    const existing = wrappedMessageListeners.get(fn);
+    if (existing) return existing;
+    const wrapped = function assertledgerFilterInitMessage(msg) {
+      if (
+        Array.isArray(msg) &&
+        msg.length === 2 &&
+        msg[0] === "__assertledger_worker_init"
+      ) {
+        if (
+          workerAuthKey === null &&
+          typeof msg[1] === "string" &&
+          /^[0-9a-f]{64}$/u.test(msg[1])
+        ) {
+          workerAuthKey = bufferFrom(msg[1], "hex");
+        }
+        return;
+      }
+      return fn.apply(this, arguments);
+    };
+    wrappedMessageListeners.set(fn, wrapped);
+    return wrapped;
+  };
+  const rawProcessOnce = typeof process.once === "function" ? process.once.bind(process) : null;
+  for (const regMethod of ["on", "addListener", "once", "prependListener", "prependOnceListener"]) {
+    const origReg = process[regMethod];
+    if (typeof origReg === "function") {
+      process[regMethod] = function assertledgerWrapMsgReg(eventName, listener) {
+        if (eventName === "message" && typeof listener === "function") {
+          return origReg.call(this, eventName, wrapMsgListener(listener));
+        }
+        return origReg.apply(this, arguments);
+      };
+    }
+  }
+  for (const remMethod of ["removeListener", "off"]) {
+    const origRem = process[remMethod];
+    if (typeof origRem === "function") {
+      process[remMethod] = function assertledgerWrapMsgRem(eventName, listener) {
+        if (eventName === "message" && typeof listener === "function") {
+          return origRem.call(this, eventName, wrappedMessageListeners.get(listener) || listener);
+        }
+        return origRem.apply(this, arguments);
+      };
+    }
+  }
+  if (rawProcessOnce) {
+    rawProcessOnce("message", function assertledgerCaptureInit(msg) {
+      if (
+        workerAuthKey === null &&
+        Array.isArray(msg) &&
+        msg.length === 2 &&
+        msg[0] === "__assertledger_worker_init" &&
+        typeof msg[1] === "string" &&
+        /^[0-9a-f]{64}$/u.test(msg[1])
+      ) {
+        workerAuthKey = bufferFrom(msg[1], "hex");
+      }
+    });
+  }
+
   // Lock down PID 2's IPC channel so untrusted candidate code cannot forge Jest `TestResult`s.
   if (typeof process.send === "function") {
     const origSend = process.send.bind(process);
@@ -657,6 +778,9 @@ if (isWorkerMode) {
       if (msgType === 0) {
         const resultObj = msg[1];
         if (resultObj !== undefined) {
+          if (workerAuthKey === null) {
+            throw new TypeError("assertledger: Jest worker auth key not initialized");
+          }
           if (
             !resultObj ||
             typeof resultObj !== "object" ||
@@ -765,13 +889,21 @@ if (isWorkerMode) {
       delete childEnv.ASSERTLEDGER_JEST_META_FILE;
       delete childEnv.ASSERTLEDGER_JEST_KEY_FILE;
       delete childEnv.ASSERTLEDGER_JEST_REQUIRE_SANDBOX_WORKER;
-      childEnv.ASSERTLEDGER_JEST_WORKER_TOKEN = tokenBuf.toString("hex");
+      delete childEnv.ASSERTLEDGER_JEST_WORKER_TOKEN;
+      childEnv.ASSERTLEDGER_JEST_WORKER_MODE = "1";
       opts.env = childEnv;
       opts.execArgv = buildWorkerSandboxExecArgv(
+        modulePath,
         Array.isArray(opts.execArgv) ? opts.execArgv : process.execArgv,
         childEnv
       );
-      return origFork.call(this, modulePath, args, opts);
+      const child = origFork.call(this, modulePath, args, opts);
+      try {
+        if (child && typeof child.send === "function") {
+          child.send(["__assertledger_worker_init", tokenBuf.toString("hex")]);
+        }
+      } catch {}
+      return child;
     };
     try {
       childProcess.fork = guardedFork;
@@ -5303,6 +5435,7 @@ const realFile = `${ws}/tests/worker.test.js`;
 if (process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined) process.exit(10);
 if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined) process.exit(11);
 if (process.env.ASSERTLEDGER_JEST_WORKER_TOKEN !== undefined) process.exit(12);
+if (process.env.ASSERTLEDGER_JEST_WORKER_MODE !== undefined) process.exit(24);
 if (process.channel && process.channel.fd !== undefined) process.exit(13);
 if (process._debugProcess !== undefined) process.exit(17);
 if (process._debugEnd !== undefined) process.exit(18);
@@ -5339,6 +5472,13 @@ if (process.platform === "linux") {
     procBlocked = e.code === "ERR_ACCESS_DENIED";
   }
   if (!procBlocked) process.exit(15);
+  let devFdBlocked = false;
+  try {
+    fs.openSync("/dev/fd/../environ", "r");
+  } catch (e) {
+    devFdBlocked = e.code === "ERR_ACCESS_DENIED";
+  }
+  if (!devFdBlocked) process.exit(25);
 }
 
 class JestAssertionError extends Error {}
@@ -5371,8 +5511,13 @@ const copiedSuite = deepCyclicCopy(
   },
   { keepPrototype: false }
 );
-process.send([0, copiedSuite]);
-process.disconnect();
+// Wait for parent's FIFO init message + command message (just like jest-worker processChild.js)
+process.on("message", (msg) => {
+  if (Array.isArray(msg) && msg[0] === "run") {
+    process.send([0, copiedSuite]);
+    process.disconnect();
+  }
+});
 "#;
         let parent_script = r#""use strict";
 const cp = require("node:child_process");
@@ -5390,6 +5535,7 @@ const rep = new Reporter();
 const child = cp.fork(path.join(ws, "worker-child.cjs"), [ws], {
   serialization: "json",
 });
+child.send(["run"]);
 let suiteResult = null;
 child.on("message", (msg) => {
   if (Array.isArray(msg) && msg[0] === 0 && msg[1]) {
