@@ -33,6 +33,7 @@ pub const CONTAINER_LIMITATIONS: &[&str] = &[
 
 const SANDBOX_ID: u64 = 65_534;
 const TAR_BLOCK_BYTES: usize = 512;
+const ZERO_TAR_BLOCK: [u8; TAR_BLOCK_BYTES] = [0u8; TAR_BLOCK_BYTES];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -146,6 +147,12 @@ pub struct ContainerAsset {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ArchiveFileEntry<'a> {
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+}
+
 /// Port of `parseContainerTransport(value)` (`src/engine/container.ts:169`).
 pub fn parse_container_transport(value: &Value) -> Result<String, String> {
     if js::is_undefined(value) {
@@ -236,6 +243,16 @@ fn pax_record(key: &str, value: &str) -> String {
 
 fn tar_padding_len(size: usize) -> usize {
     (TAR_BLOCK_BYTES - (size % TAR_BLOCK_BYTES)) % TAR_BLOCK_BYTES
+}
+
+fn write_tar_padding<W: Write>(writer: &mut W, size: usize) -> Result<(), String> {
+    let pad = tar_padding_len(size);
+    if let Some(padding) = ZERO_TAR_BLOCK.get(..pad)
+        && !padding.is_empty()
+    {
+        writer.write_all(padding).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn ustar_header(
@@ -442,11 +459,11 @@ fn write_workspace_entries<W: Write>(
     Ok(())
 }
 
-pub fn build_compressed_upload_archive(
-    workspace: &Path,
+fn write_archive_prefix<W: Write>(
+    writer: &mut W,
     reporter_source: Option<&str>,
     assets: &[ContainerAsset],
-) -> Result<Vec<u8>, String> {
+) -> Result<(), String> {
     let mut files: Vec<(&str, &str)> = Vec::new();
     if let Some(rep) = reporter_source {
         files.push(("node-test-reporter.mjs", rep));
@@ -462,15 +479,14 @@ pub fn build_compressed_upload_archive(
         }
     }
 
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    write_entry_headers(&mut encoder, "out/", b'5', 0, 0o755, SANDBOX_ID, "")?;
+    write_entry_headers(writer, "out/", b'5', 0, 0o755, SANDBOX_ID, "")?;
     if !files.is_empty() {
-        write_entry_headers(&mut encoder, "reporter/", b'5', 0, 0o555, 0, "")?;
+        write_entry_headers(writer, "reporter/", b'5', 0, 0o555, 0, "")?;
     }
     for (name, content) in files {
         let bytes = content.as_bytes();
         write_entry_headers(
-            &mut encoder,
+            writer,
             &format!("reporter/{name}"),
             b'0',
             bytes.len() as u64,
@@ -478,20 +494,164 @@ pub fn build_compressed_upload_archive(
             0,
             "",
         )?;
-        encoder.write_all(bytes).map_err(|e| e.to_string())?;
-        let pad = tar_padding_len(bytes.len());
-        if pad > 0 {
-            encoder
-                .write_all(&vec![0u8; pad])
-                .map_err(|e| e.to_string())?;
+        writer.write_all(bytes).map_err(|e| e.to_string())?;
+        write_tar_padding(writer, bytes.len())?;
+    }
+    write_entry_headers(writer, "repository/", b'5', 0, 0o755, SANDBOX_ID, "")?;
+    Ok(())
+}
+
+enum ArchiveTreeNode<'a> {
+    Dir(HashMap<&'a str, ArchiveTreeNode<'a>>),
+    File(&'a [u8]),
+}
+
+fn insert_archive_tree_entry<'a>(
+    root: &mut HashMap<&'a str, ArchiveTreeNode<'a>>,
+    rel_path: &'a str,
+    bytes: &'a [u8],
+) -> Result<(), String> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+    {
+        return Err("CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED".to_string());
+    }
+    let segments: Vec<&'a str> = rel_path.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return Err("CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED".to_string());
+    }
+    let Some((file_name, parent_segments)) = segments.split_last() else {
+        return Err("CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED".to_string());
+    };
+    let mut current = root;
+    for seg in parent_segments {
+        let next = current
+            .entry(seg)
+            .or_insert_with(|| ArchiveTreeNode::Dir(HashMap::new()));
+        match next {
+            ArchiveTreeNode::Dir(children) => current = children,
+            ArchiveTreeNode::File(_) => {
+                return Err("CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED".to_string());
+            }
         }
     }
-    write_entry_headers(&mut encoder, "repository/", b'5', 0, 0o755, SANDBOX_ID, "")?;
-    write_workspace_entries(&mut encoder, workspace, "repository", workspace)?;
-    encoder
-        .write_all(&[0u8; TAR_BLOCK_BYTES * 2])
-        .map_err(|e| e.to_string())?;
-    encoder.finish().map_err(|e| e.to_string())
+    if current.contains_key(file_name) {
+        return Err("CONTAINER_WORKSPACE_ENTRY_UNSUPPORTED".to_string());
+    }
+    current.insert(file_name, ArchiveTreeNode::File(bytes));
+    Ok(())
+}
+
+fn write_archive_tree_nodes<W: Write>(
+    writer: &mut W,
+    nodes: &HashMap<&str, ArchiveTreeNode<'_>>,
+    archive_path: &str,
+) -> Result<(), String> {
+    let mut names: Vec<&str> = nodes.keys().copied().collect();
+    names.sort_by(|a, b| compare_ordinal(a, b));
+    for name in names {
+        let Some(node) = nodes.get(name) else {
+            continue;
+        };
+        let entry_path = format!("{archive_path}/{name}");
+        match node {
+            ArchiveTreeNode::Dir(children) => {
+                write_entry_headers(
+                    writer,
+                    &format!("{entry_path}/"),
+                    b'5',
+                    0,
+                    0o755,
+                    SANDBOX_ID,
+                    "",
+                )?;
+                write_archive_tree_nodes(writer, children, &entry_path)?;
+            }
+            ArchiveTreeNode::File(bytes) => {
+                write_entry_headers(
+                    writer,
+                    &entry_path,
+                    b'0',
+                    bytes.len() as u64,
+                    0o644,
+                    SANDBOX_ID,
+                    "",
+                )?;
+                writer.write_all(bytes).map_err(|e| e.to_string())?;
+                write_tar_padding(writer, bytes.len())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn build_upload_archive_from_entries(
+    entries: &[ArchiveFileEntry<'_>],
+    reporter_source: Option<&str>,
+    assets: &[ContainerAsset],
+    compress: bool,
+) -> Result<Vec<u8>, String> {
+    let mut tree: HashMap<&str, ArchiveTreeNode<'_>> = HashMap::new();
+    for entry in entries {
+        insert_archive_tree_entry(&mut tree, entry.path, entry.bytes)?;
+    }
+
+    if compress {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        write_archive_prefix(&mut encoder, reporter_source, assets)?;
+        write_archive_tree_nodes(&mut encoder, &tree, "repository")?;
+        encoder
+            .write_all(&[0u8; TAR_BLOCK_BYTES * 2])
+            .map_err(|e| e.to_string())?;
+        encoder.finish().map_err(|e| e.to_string())
+    } else {
+        let estimated: usize = entries
+            .iter()
+            .map(|e| e.bytes.len().saturating_add(TAR_BLOCK_BYTES * 2))
+            .fold(8192usize, usize::saturating_add);
+        let mut raw = Vec::with_capacity(estimated);
+        write_archive_prefix(&mut raw, reporter_source, assets)?;
+        write_archive_tree_nodes(&mut raw, &tree, "repository")?;
+        raw.extend_from_slice(&[0u8; TAR_BLOCK_BYTES * 2]);
+        Ok(raw)
+    }
+}
+
+pub fn build_upload_archive(
+    workspace: &Path,
+    reporter_source: Option<&str>,
+    assets: &[ContainerAsset],
+    compress: bool,
+) -> Result<Vec<u8>, String> {
+    if compress {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        write_archive_prefix(&mut encoder, reporter_source, assets)?;
+        write_workspace_entries(&mut encoder, workspace, "repository", workspace)?;
+        encoder
+            .write_all(&[0u8; TAR_BLOCK_BYTES * 2])
+            .map_err(|e| e.to_string())?;
+        encoder.finish().map_err(|e| e.to_string())
+    } else {
+        let mut raw = Vec::new();
+        write_archive_prefix(&mut raw, reporter_source, assets)?;
+        write_workspace_entries(&mut raw, workspace, "repository", workspace)?;
+        raw.extend_from_slice(&[0u8; TAR_BLOCK_BYTES * 2]);
+        Ok(raw)
+    }
+}
+
+pub fn build_compressed_upload_archive(
+    workspace: &Path,
+    reporter_source: Option<&str>,
+    assets: &[ContainerAsset],
+) -> Result<Vec<u8>, String> {
+    build_upload_archive(workspace, reporter_source, assets, true)
 }
 
 fn read_octal(header: &[u8], offset: usize, length: usize) -> Option<u64> {

@@ -1,18 +1,18 @@
 //! Container execution lifecycle (`src/engine/container.ts:228-855`).
 
-use crate::docker_stdio::DockerStdioControl;
+use crate::docker_stdio::{DockerStdioControl, PreSpawnedAttach};
 use crate::process::{
     BoundedProcessResult, CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult,
     run_bounded_process,
 };
 use assertledger_engine::common::{compare_ordinal, is_safe_integer, sha256_hex};
 use assertledger_engine::container::{
-    CONTAINER_OUT_DIR, CONTAINER_RESULT_FILE, CONTAINER_ROOT, CONTAINER_WORKSPACE,
-    CachedUploadArchive, ContainerAsset, ContainerBackendRecord, ContainerControlsRecord,
-    ContainerImageRecord, ContainerIsolation, ContainerRuntimeRecord, ContainerUploadArchives,
-    build_compressed_upload_archive, parse_container_runtime_command,
-    read_container_named_file_archive, read_container_result_archive,
-    validate_container_output_file_name,
+    ArchiveFileEntry, CONTAINER_OUT_DIR, CONTAINER_RESULT_FILE, CONTAINER_ROOT,
+    CONTAINER_WORKSPACE, CachedUploadArchive, ContainerAsset, ContainerBackendRecord,
+    ContainerControlsRecord, ContainerImageRecord, ContainerIsolation, ContainerRuntimeRecord,
+    ContainerUploadArchives, build_upload_archive, build_upload_archive_from_entries,
+    parse_container_runtime_command, read_container_named_file_archive,
+    read_container_result_archive, validate_container_output_file_name,
 };
 use assertledger_engine::js;
 use assertledger_engine::runtime_trace::{
@@ -21,7 +21,7 @@ use assertledger_engine::runtime_trace::{
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -32,7 +32,36 @@ const LIFECYCLE_TIMEOUT_MS: u64 = 120_000;
 const UPLOAD_TIMEOUT_MS: u64 = 600_000;
 const CONTROL_OUTPUT_BYTES: usize = 1_048_576;
 const RESULT_ARCHIVE_OVERHEAD_BYTES: usize = 16_384;
+const RAW_TAR_STDIO_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 static CONTAINER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct InMemoryWorkspaceFile {
+    pub path: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InMemoryWorkspace {
+    pub base_files: Arc<Vec<InMemoryWorkspaceFile>>,
+    pub overlays: Vec<InMemoryWorkspaceFile>,
+}
+
+type UploadInflightMap = Arc<std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>>;
+
+struct UploadInflightGuard {
+    map: UploadInflightMap,
+    key: String,
+    _tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for UploadInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.key);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct ContainerBackend {
@@ -43,6 +72,8 @@ pub struct ContainerBackend {
     pub control_runner: Option<Arc<DockerStdioControl>>,
     pub workspace_identity: Option<String>,
     pub upload_archives: Option<Arc<tokio::sync::Mutex<ContainerUploadArchives>>>,
+    pub in_memory_workspace: Option<InMemoryWorkspace>,
+    upload_inflight: UploadInflightMap,
 }
 
 #[derive(Debug, Clone)]
@@ -195,7 +226,7 @@ async fn run_runtime_cmd(
     .await?;
 
     if use_control
-        && result.process.outcome != ProcessOutcome::Pass
+        && result.process.outcome == ProcessOutcome::InfraError
         && matches!(args.first().map(String::as_str), Some("kill" | "rm"))
     {
         return Box::pin(run_runtime_cmd(
@@ -214,10 +245,16 @@ async fn run_runtime_cmd(
     Ok(result)
 }
 
-async fn probe_runtime_record(
+struct RuntimeVersionProbe {
+    client_version: String,
+    server_version: String,
+    server_architecture: String,
+}
+
+async fn probe_runtime_version(
     validated_cmd: &[String],
     working_directory: &str,
-) -> Result<ContainerRuntimeRecord, String> {
+) -> Result<RuntimeVersionProbe, String> {
     let version = run_runtime_cmd(
         validated_cmd,
         working_directory,
@@ -255,7 +292,17 @@ async fn probe_runtime_record(
     if server.get("Os").and_then(Value::as_str) != Some("linux") {
         return Err("CONTAINER_RUNTIME_PLATFORM_UNSUPPORTED".to_string());
     }
+    Ok(RuntimeVersionProbe {
+        client_version,
+        server_version,
+        server_architecture: server_arch,
+    })
+}
 
+async fn probe_runtime_info(
+    validated_cmd: &[String],
+    working_directory: &str,
+) -> Result<(String, Vec<String>), String> {
     let info_res = run_runtime_cmd(
         validated_cmd,
         working_directory,
@@ -291,15 +338,44 @@ async fn probe_runtime_record(
             .ok_or_else(|| "CONTAINER_RUNTIME_UNAVAILABLE".to_string())?;
         security_options.push(s.to_string());
     }
+    Ok((cgroup_version, security_options))
+}
 
-    Ok(ContainerRuntimeRecord {
-        client_version,
-        server_version,
-        server_os: "linux".to_string(),
-        server_architecture: server_arch,
-        cgroup_version,
-        security_options,
-    })
+async fn probe_runtime_and_optional_image(
+    validated_cmd: &[String],
+    image_ref: Option<&str>,
+    working_directory: &str,
+) -> Result<(ContainerRuntimeRecord, Option<ContainerImageRecord>), String> {
+    let version = probe_runtime_version(validated_cmd, working_directory).await?;
+    let (info_res, image_res) = match image_ref {
+        Some(img) => {
+            let (info_r, img_r) = tokio::join!(
+                Box::pin(probe_runtime_info(validated_cmd, working_directory)),
+                Box::pin(inspect_pinned_image(validated_cmd, img, working_directory))
+            );
+            (info_r, Some(img_r))
+        }
+        None => (
+            Box::pin(probe_runtime_info(validated_cmd, working_directory)).await,
+            None,
+        ),
+    };
+    let (cgroup_version, security_options) = info_res?;
+    let image = match image_res {
+        Some(r) => Some(r?),
+        None => None,
+    };
+    Ok((
+        ContainerRuntimeRecord {
+            client_version: version.client_version,
+            server_version: version.server_version,
+            server_os: "linux".to_string(),
+            server_architecture: version.server_architecture,
+            cgroup_version,
+            security_options,
+        },
+        image,
+    ))
 }
 
 async fn inspect_pinned_image(
@@ -378,11 +454,8 @@ pub async fn probe_container_runtime(
 ) -> Result<ContainerRuntimeProbe, String> {
     let cmd_val = Value::Array(command.iter().map(|s| Value::String(s.clone())).collect());
     let validated_cmd = parse_container_runtime_command(&cmd_val)?;
-    let runtime = probe_runtime_record(&validated_cmd, working_directory).await?;
-    let image = match image_ref {
-        Some(img) => Some(inspect_pinned_image(&validated_cmd, img, working_directory).await?),
-        None => None,
-    };
+    let (runtime, image) =
+        probe_runtime_and_optional_image(&validated_cmd, image_ref, working_directory).await?;
     Ok(ContainerRuntimeProbe {
         runtime_command: validated_cmd,
         runtime,
@@ -397,8 +470,10 @@ pub async fn prepare_container_backend(
 ) -> Result<ContainerBackend, String> {
     let cmd_val = Value::Array(command.iter().map(|s| Value::String(s.clone())).collect());
     let validated_cmd = parse_container_runtime_command(&cmd_val)?;
-    let runtime = probe_runtime_record(&validated_cmd, working_directory).await?;
-    let image = inspect_pinned_image(&validated_cmd, &isolation.image, working_directory).await?;
+    let (runtime, image_opt) =
+        probe_runtime_and_optional_image(&validated_cmd, Some(&isolation.image), working_directory)
+            .await?;
+    let image = image_opt.ok_or_else(|| "CONTAINER_IMAGE_NOT_PRESENT".to_string())?;
 
     let record = ContainerBackendRecord {
         kind: "container".to_string(),
@@ -428,6 +503,8 @@ pub async fn prepare_container_backend(
         control_runner: None,
         workspace_identity: None,
         upload_archives: None,
+        in_memory_workspace: None,
+        upload_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
     })
 }
 
@@ -515,9 +592,11 @@ async fn upload_and_run_container(
     working_directory: &str,
     trace_ctx: &RuntimeTraceContext,
     name: &str,
+    pre_attach: Option<PreSpawnedAttach>,
+    upload_archive: (Vec<u8>, bool),
 ) -> Result<ContainerExecutionResult, String> {
     let ctrl = backend.control_runner.as_deref();
-    let (archive_bytes, reused) = prepare_upload_bytes(backend, execution).await?;
+    let (archive_bytes, reused) = upload_archive;
     let uploaded = run_runtime_cmd(
         &backend.runtime_command,
         working_directory,
@@ -542,14 +621,15 @@ async fn upload_and_run_container(
             results: HashMap::new(),
         });
     }
-    start_and_collect(
+    Box::pin(start_and_collect(
         &backend.runtime_command,
         working_directory,
         ctrl,
+        pre_attach,
         trace_ctx,
         name,
         execution,
-    )
+    ))
     .await
 }
 
@@ -575,7 +655,10 @@ async fn run_single_container_execution(
     trace_ctx.container = Some(name.clone());
 
     let create_args = build_container_create_args(backend, execution, &name);
+    let upload_archive = prepare_upload_bytes(backend, execution).await?;
+
     let ctrl = backend.control_runner.as_deref();
+    let pre_attach = ctrl.and_then(|c| c.spawn_attach_stream().ok());
     let created = run_runtime_cmd(
         &backend.runtime_command,
         working_directory,
@@ -599,7 +682,16 @@ async fn run_single_container_execution(
         }),
         Ok(_) => {
             created_ok = true;
-            upload_and_run_container(backend, execution, working_directory, &trace_ctx, &name).await
+            upload_and_run_container(
+                backend,
+                execution,
+                working_directory,
+                &trace_ctx,
+                &name,
+                pre_attach,
+                upload_archive,
+            )
+            .await
         }
     };
 
@@ -630,66 +722,168 @@ async fn run_single_container_execution(
     outcome
 }
 
+fn build_upload_bytes_for_backend(
+    backend: &ContainerBackend,
+    execution: &ContainerExecution,
+    compress: bool,
+) -> Result<Vec<u8>, String> {
+    if let Some(ref mem) = backend.in_memory_workspace {
+        let overlay_paths: HashSet<&str> = mem.overlays.iter().map(|f| f.path.as_str()).collect();
+        let mut entries: Vec<ArchiveFileEntry<'_>> =
+            Vec::with_capacity(mem.base_files.len() + mem.overlays.len());
+        for f in mem.base_files.iter() {
+            if !overlay_paths.contains(f.path.as_str()) {
+                entries.push(ArchiveFileEntry {
+                    path: f.path.as_str(),
+                    bytes: &f.bytes,
+                });
+            }
+        }
+        for f in &mem.overlays {
+            entries.push(ArchiveFileEntry {
+                path: f.path.as_str(),
+                bytes: &f.bytes,
+            });
+        }
+        return build_upload_archive_from_entries(
+            &entries,
+            execution.reporter_source.as_deref(),
+            &execution.assets,
+            compress,
+        );
+    }
+    build_upload_archive(
+        Path::new(&execution.workspace),
+        execution.reporter_source.as_deref(),
+        &execution.assets,
+        compress,
+    )
+}
+
+fn should_compress_upload(backend: &ContainerBackend, execution: &ContainerExecution) -> bool {
+    if backend.control_runner.is_none() {
+        return true;
+    }
+    let Some(ref mem) = backend.in_memory_workspace else {
+        return true;
+    };
+    let mut estimated = execution.reporter_source.as_deref().map_or(0, str::len);
+    for asset in &execution.assets {
+        estimated = estimated.saturating_add(asset.content.len() + 1024);
+    }
+    for f in mem.base_files.iter() {
+        estimated = estimated.saturating_add(f.bytes.len() + 1024);
+    }
+    for f in &mem.overlays {
+        estimated = estimated.saturating_add(f.bytes.len() + 1024);
+    }
+    estimated > RAW_TAR_STDIO_THRESHOLD_BYTES
+}
+
+async fn try_read_cached_upload(
+    store_mutex: &tokio::sync::Mutex<ContainerUploadArchives>,
+    key: &str,
+) -> Option<Vec<u8>> {
+    let mut store = store_mutex.lock().await;
+    if let Some(existing) = store.entries.get(key) {
+        if existing.size == existing.bytes.len() && existing.digest == sha256_hex(&existing.bytes) {
+            return Some(existing.bytes.clone());
+        }
+        let old_size = existing.size;
+        store.entries.remove(key);
+        store.bytes = store.bytes.saturating_sub(old_size);
+    }
+    None
+}
+
+async fn insert_cached_upload(
+    store_mutex: &tokio::sync::Mutex<ContainerUploadArchives>,
+    key: String,
+    bytes: &[u8],
+) {
+    let mut store = store_mutex.lock().await;
+    if !store.entries.contains_key(&key)
+        && bytes.len() <= store.maximum_bytes.saturating_sub(store.bytes)
+    {
+        let digest = sha256_hex(bytes);
+        let size = bytes.len();
+        store.bytes = store.bytes.saturating_add(size);
+        store.entries.insert(
+            key,
+            CachedUploadArchive {
+                bytes: bytes.to_vec(),
+                digest,
+                size,
+            },
+        );
+    }
+}
+
+fn acquire_upload_inflight(
+    map: &UploadInflightMap,
+    key: &str,
+) -> Result<tokio::sync::watch::Receiver<bool>, UploadInflightGuard> {
+    let mut inflight = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rx) = inflight.get(key) {
+        Ok(rx.clone())
+    } else {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        inflight.insert(key.to_string(), rx);
+        Err(UploadInflightGuard {
+            map: Arc::clone(map),
+            key: key.to_string(),
+            _tx: tx,
+        })
+    }
+}
+
 async fn prepare_upload_bytes(
     backend: &ContainerBackend,
     execution: &ContainerExecution,
 ) -> Result<(Vec<u8>, bool), String> {
-    if let (Some(store_mutex), Some(ws_id)) =
-        (&backend.upload_archives, &backend.workspace_identity)
-    {
-        let key_json = json!({
-            "workspace": ws_id,
-            "reporter": execution.reporter_source,
-            "assets": execution.assets.iter().map(|a| json!({ "name": a.name, "content": a.content })).collect::<Vec<_>>(),
-        });
-        let key = sha256_hex(
-            serde_json::to_string(&key_json)
-                .map_err(|e| e.to_string())?
-                .as_bytes(),
-        );
-        {
-            let mut store = store_mutex.lock().await;
-            if let Some(existing) = store.entries.get(&key) {
-                if existing.size == existing.bytes.len()
-                    && existing.digest == sha256_hex(&existing.bytes)
-                {
-                    return Ok((existing.bytes.clone(), true));
+    let compress = should_compress_upload(backend, execution);
+    let Some(store_mutex) = &backend.upload_archives else {
+        return Ok((
+            build_upload_bytes_for_backend(backend, execution, compress)?,
+            false,
+        ));
+    };
+    let Some(ws_id) = &backend.workspace_identity else {
+        return Ok((
+            build_upload_bytes_for_backend(backend, execution, compress)?,
+            false,
+        ));
+    };
+
+    let key_json = json!({
+        "workspace": ws_id,
+        "compress": compress,
+        "reporter": execution.reporter_source,
+        "assets": execution.assets.iter().map(|a| json!({ "name": a.name, "content": a.content })).collect::<Vec<_>>(),
+    });
+    let key = sha256_hex(
+        serde_json::to_string(&key_json)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
+    );
+    loop {
+        if let Some(hit) = try_read_cached_upload(store_mutex, &key).await {
+            return Ok((hit, true));
+        }
+        match acquire_upload_inflight(&backend.upload_inflight, &key) {
+            Ok(mut rx) => {
+                let _ = rx.changed().await;
+            }
+            Err(_guard) => {
+                if let Some(hit) = try_read_cached_upload(store_mutex, &key).await {
+                    return Ok((hit, true));
                 }
-                let old_size = existing.size;
-                store.entries.remove(&key);
-                store.bytes = store.bytes.saturating_sub(old_size);
+                let bytes = build_upload_bytes_for_backend(backend, execution, compress)?;
+                insert_cached_upload(store_mutex, key, &bytes).await;
+                return Ok((bytes, false));
             }
         }
-        let bytes = build_compressed_upload_archive(
-            Path::new(&execution.workspace),
-            execution.reporter_source.as_deref(),
-            &execution.assets,
-        )?;
-        let mut store = store_mutex.lock().await;
-        if !store.entries.contains_key(&key)
-            && bytes.len() <= store.maximum_bytes.saturating_sub(store.bytes)
-        {
-            let digest = sha256_hex(&bytes);
-            let size = bytes.len();
-            store.bytes = store.bytes.saturating_add(size);
-            store.entries.insert(
-                key,
-                CachedUploadArchive {
-                    bytes: bytes.clone(),
-                    digest,
-                    size,
-                },
-            );
-        }
-        return Ok((bytes, false));
     }
-
-    let bytes = build_compressed_upload_archive(
-        Path::new(&execution.workspace),
-        execution.reporter_source.as_deref(),
-        &execution.assets,
-    )?;
-    Ok((bytes, false))
 }
 
 async fn collect_container_outputs(
@@ -772,28 +966,92 @@ async fn collect_container_outputs(
     })
 }
 
+async fn run_container_start(
+    command: &[String],
+    working_directory: &str,
+    ctrl: Option<&DockerStdioControl>,
+    pre_attach: Option<PreSpawnedAttach>,
+    trace_ctx: &RuntimeTraceContext,
+    name: &str,
+    execution: &ContainerExecution,
+) -> Result<BoundedProcessResult, String> {
+    if let Some(ctrl) = ctrl {
+        let mut ctx = trace_ctx.clone();
+        ctx.timeout_ms = Some(execution.timeout_ms);
+        ctx.transport = Some("stdio-api".to_string());
+        trace_operation(
+            "start",
+            ctx,
+            || async {
+                Ok::<BoundedProcessResult, String>(
+                    ctrl.run_attached_start(
+                        pre_attach,
+                        name,
+                        execution.timeout_ms,
+                        execution.maximum_output_bytes,
+                    )
+                    .await,
+                )
+            },
+            |res| {
+                let mut facts = Map::new();
+                facts.insert("inputBytes".to_string(), Value::from(0u64));
+                facts.insert("runtimeInvocations".to_string(), Value::from(1u64));
+                if let Some(Ok(r)) = res {
+                    facts.insert(
+                        "outcome".to_string(),
+                        Value::String(r.process.outcome.as_str().to_string()),
+                    );
+                    facts.insert(
+                        "processDurationMs".to_string(),
+                        Value::from(r.process.duration_ms),
+                    );
+                } else {
+                    facts.insert("outcome".to_string(), Value::Null);
+                    facts.insert("processDurationMs".to_string(), Value::Null);
+                }
+                facts
+            },
+        )
+        .await
+    } else {
+        drop(pre_attach);
+        run_runtime_cmd(
+            command,
+            working_directory,
+            None,
+            Some(trace_ctx),
+            &[
+                "start".to_string(),
+                "--attach".to_string(),
+                name.to_string(),
+            ],
+            execution.timeout_ms,
+            execution.maximum_output_bytes,
+            None,
+            None,
+        )
+        .await
+    }
+}
+
 async fn start_and_collect(
     command: &[String],
     working_directory: &str,
     ctrl: Option<&DockerStdioControl>,
+    pre_attach: Option<PreSpawnedAttach>,
     trace_ctx: &RuntimeTraceContext,
     name: &str,
     execution: &ContainerExecution,
 ) -> Result<ContainerExecutionResult, String> {
-    let run = run_runtime_cmd(
+    let run = run_container_start(
         command,
         working_directory,
         ctrl,
-        Some(trace_ctx),
-        &[
-            "start".to_string(),
-            "--attach".to_string(),
-            name.to_string(),
-        ],
-        execution.timeout_ms,
-        execution.maximum_output_bytes,
-        None,
-        None,
+        pre_attach,
+        trace_ctx,
+        name,
+        execution,
     )
     .await?;
     if run.process.outcome == ProcessOutcome::Timeout {
