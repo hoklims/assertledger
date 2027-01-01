@@ -8,20 +8,20 @@ or manifest digests are public contract changes.
 AssertLedger v3.0.0 is a 100% pure-Rust Cargo workspace (`Cargo.toml` + 12 crates under `crates/`),
 producing the standalone native binary `assertledger` (legacy alias: `testforge`):
 
-- `crates/version-rs`, `crates/build-info-rs`: package version (`3.0.0`) and source revision metadata.
-- `crates/contracts-rs`: versioned wire contracts, embedded SHA-256-locked JSON schemas (`schemas/`),
+- `crates/version`, `crates/build-info`: package version (`3.0.0`) and source revision metadata.
+- `crates/contracts`: versioned wire contracts, embedded SHA-256-locked JSON schemas (`schemas/`),
   and strict validation.
-- `crates/diagnostics-rs`: versioned diagnostic reason-code catalogue and safe next-action guidance.
-- `crates/core-rs`: pure deterministic decision logic (verdicts, gates, canonical JSON, digests).
+- `crates/diagnostics`: versioned diagnostic reason-code catalogue and safe next-action guidance.
+- `crates/core`: pure deterministic decision logic (verdicts, gates, canonical JSON, digests).
   No filesystem, process, network, clock, or random input.
-- `crates/proof-planner-rs`, `crates/evaluation-rs`: proportionate proof planning, qualification,
+- `crates/proof-planner`, `crates/evaluation`: proportionate proof planning, qualification,
   agentic profiles, benchmarks, and corpus evaluation.
-- `crates/engine-rs`: pure/static repository analysis, context-free JS/TS lexical scanning, module
+- `crates/engine`: pure/static repository analysis, context-free JS/TS lexical scanning, module
   closure analysis, `doctor`/`audit`/`init`/`connect`/`setup` planning, and archive/request builders.
-- `crates/engine-runtime-rs`: disposable workspaces, argv-only subprocess execution, container
+- `crates/engine-runtime`: disposable workspaces, argv-only subprocess execution, container
   isolation, Git regression, qualification, and target test adapters (`node:test`, `bun:test`,
   structured command).
-- `crates/sdk-rs`, `crates/mcp-rs`, `crates/app`: thin integration facades (Rust library facade,
+- `crates/sdk`, `crates/mcp`, `crates/app`: thin integration facades (Rust library facade,
   MCP v2 stdio server, and standalone `assertledger` CLI). They must not reimplement gates.
 
 ## Non-negotiable invariants & required workflow

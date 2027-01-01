@@ -1,0 +1,25 @@
+[package]
+name = "assertledger-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Read-only-by-default MCP 2026-07-28 + legacy stdio server for AssertLedger (ADR-007)"
+
+[dependencies]
+assertledger-build-info = { path = "../build-info" }
+assertledger-contracts = { path = "../contracts" }
+assertledger-core = { path = "../core" }
+assertledger-diagnostics = { path = "../diagnostics" }
+assertledger-engine = { path = "../engine" }
+assertledger-engine-runtime = { path = "../engine-runtime" }
+assertledger-version = { path = "../version" }
+indexmap = "2"
+rmcp = { version = "3.12", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-std", "io-util", "rt-multi-thread", "macros", "sync"] }
+
+[lints]
+workspace = true

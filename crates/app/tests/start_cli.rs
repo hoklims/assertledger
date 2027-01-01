@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#![expect(clippy::expect_used, reason = "Integration test fixture helpers")]
+#![allow(clippy::cognitive_complexity)]
 
 use std::fs;
 use std::path::PathBuf;
@@ -866,19 +868,23 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
         cargo_json["detections"]["adapterRecommendation"],
         "cargo-test"
     );
-    contracts_rs::parsers::repository::parse_versioned_repository_init_result(&cargo_json)
-        .expect("Cargo doctor output must round-trip through repository init result contract");
+    assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(
+        &cargo_json,
+    )
+    .expect("Cargo doctor output must round-trip through repository init result contract");
     for file in cargo_json["files"].as_array().expect("planned files") {
         let content: Value =
             serde_json::from_str(file["content"].as_str().expect("content")).expect("json");
         match file["path"].as_str().expect("path") {
             "assertledger.config.json" => {
-                contracts_rs::parsers::repository::parse_versioned_repository_init_config(&content)
+                assertledger_contracts::parsers::repository::parse_versioned_repository_init_config(&content)
                     .expect("Cargo init config must validate cleanly");
             }
             "assertledger.lock.json" => {
-                contracts_rs::parsers::repository::parse_versioned_repository_init_lock(&content)
-                    .expect("Cargo init lock must validate cleanly");
+                assertledger_contracts::parsers::repository::parse_versioned_repository_init_lock(
+                    &content,
+                )
+                .expect("Cargo init lock must validate cleanly");
             }
             other => panic!("unexpected init file: {other}"),
         }
@@ -996,19 +1002,23 @@ fn doctor_and_check_dry_run_support_cargo_and_vitest_natively() {
     assert_eq!(vitest_json["detections"]["packageManager"], "pnpm");
     assert_eq!(vitest_json["detections"]["framework"], "vitest");
     assert_eq!(vitest_json["detections"]["adapterRecommendation"], "vitest");
-    contracts_rs::parsers::repository::parse_versioned_repository_init_result(&vitest_json)
-        .expect("Vitest doctor output must round-trip through repository init result contract");
+    assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(
+        &vitest_json,
+    )
+    .expect("Vitest doctor output must round-trip through repository init result contract");
     for file in vitest_json["files"].as_array().expect("planned files") {
         let content: Value =
             serde_json::from_str(file["content"].as_str().expect("content")).expect("json");
         match file["path"].as_str().expect("path") {
             "assertledger.config.json" => {
-                contracts_rs::parsers::repository::parse_versioned_repository_init_config(&content)
+                assertledger_contracts::parsers::repository::parse_versioned_repository_init_config(&content)
                     .expect("Vitest init config must validate cleanly");
             }
             "assertledger.lock.json" => {
-                contracts_rs::parsers::repository::parse_versioned_repository_init_lock(&content)
-                    .expect("Vitest init lock must validate cleanly");
+                assertledger_contracts::parsers::repository::parse_versioned_repository_init_lock(
+                    &content,
+                )
+                .expect("Vitest init lock must validate cleanly");
             }
             other => panic!("unexpected init file: {other}"),
         }

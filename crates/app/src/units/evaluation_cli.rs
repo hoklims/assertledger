@@ -1,28 +1,25 @@
-#![forbid(unsafe_code)]
-
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
-use clap::ArgMatches;
-use core_rs::corpus::{
+use assertledger_core::corpus::{
     AgenticCorpusAllocationCommitmentSignatureResult, AgenticCorpusExperimentReplayDependencies,
     SubjectEvidenceItem, replay_agentic_corpus_experiment_artifact,
 };
-use evaluation_rs::corpus::{
+use assertledger_evaluation::corpus::{
     CorpusStatusKind, HoldoutEvaluationOutcome, PublicEvaluationOutcome,
     evaluate_agentic_corpus_holdout, evaluate_agentic_corpus_public, inspect_agentic_corpus,
     replay_agentic_corpus_provenance, verify_agentic_corpus_allocation_commitment_signatures_value,
 };
+use clap::ArgMatches;
 use serde_json::{Value, json};
 
-use crate::units::cli_misc::format_v8_json_parse_error;
-
-/// Matches `MAXIMUM_JSON_INPUT_BYTES` in `src/cli.ts:134`.
-const MAXIMUM_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
+use crate::units::cli_common::{
+    InputOutcome, collect_command_argv, positional_arguments_os, read_json_input, required_flag_os,
+    resolve_command, resolve_path_like_node, write_json_value,
+};
 
 fn is_evaluation_command(name: &str) -> bool {
     matches!(
@@ -34,213 +31,8 @@ fn is_evaluation_command(name: &str) -> bool {
     )
 }
 
-/// Resolves top-level command identically to `src/cli.ts:759-762`.
-fn resolve_command(argv: &[OsString]) -> Option<String> {
-    let first = argv.first().and_then(|arg| arg.to_str());
-    if matches!(first, Some("--help" | "-h" | "--version" | "-v")) {
-        return None;
-    }
-    argv.iter()
-        .find(|arg| !arg.to_str().is_some_and(|text| text.starts_with("--")))
-        .and_then(|arg| arg.to_str())
-        .map(ToOwned::to_owned)
-}
-
-fn positional_arguments(argv: &[OsString]) -> Vec<String> {
-    argv.iter()
-        .filter_map(|arg| {
-            let text = arg.to_string_lossy();
-            if text.starts_with("--") {
-                None
-            } else {
-                Some(text.into_owned())
-            }
-        })
-        .collect()
-}
-
-/// Port of `requiredFlag` (`src/cli.ts:200`).
 fn required_flag(argv: &[OsString], name: &str) -> Result<String, String> {
-    let index = argv
-        .iter()
-        .position(|arg| arg.to_str().is_some_and(|text| text == name));
-    let value = index.and_then(|i| argv.get(i + 1)).and_then(|a| a.to_str());
-    match value {
-        Some(v) if !v.starts_with("--") => Ok(v.to_owned()),
-        _ => {
-            let suffix = name
-                .trim_start_matches("--")
-                .to_ascii_uppercase()
-                .replace('-', "_");
-            Err(format!("MISSING_{suffix}"))
-        }
-    }
-}
-
-/// Lexical path resolution matching Node's `path.resolve(cwd, argument)`.
-fn resolve_path_like_node(cwd: &Path, argument: &str) -> PathBuf {
-    let input = Path::new(argument);
-    let mut resolved = if input.is_absolute() {
-        PathBuf::new()
-    } else {
-        cwd.to_path_buf()
-    };
-
-    for component in input.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                resolved = PathBuf::from(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                resolved.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(part) => {
-                resolved.push(part);
-            }
-        }
-    }
-    resolved
-}
-
-enum InputOutcome {
-    Value(Value),
-    Exit(ExitCode),
-}
-
-fn read_json_input(
-    argument: Option<&str>,
-    cwd: &Path,
-    stdin_cache: &mut Option<Vec<u8>>,
-    stderr: &mut impl Write,
-) -> InputOutcome {
-    let raw_bytes = match argument {
-        None | Some("-") => {
-            if let Some(cached) = stdin_cache.as_ref() {
-                cached.clone()
-            } else {
-                let mut buf = Vec::new();
-                let mut limited = io::stdin()
-                    .lock()
-                    .take((MAXIMUM_JSON_INPUT_BYTES + 1) as u64);
-                if let Err(err) = limited.read_to_end(&mut buf) {
-                    let _ = writeln!(stderr, "{err}");
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-                *stdin_cache = Some(buf.clone());
-                buf
-            }
-        }
-        Some(path_arg) => {
-            let resolved = resolve_path_like_node(cwd, path_arg);
-            match fs::metadata(&resolved) {
-                Ok(meta) => {
-                    if meta.is_dir() {
-                        let _ = writeln!(
-                            stderr,
-                            "EISDIR: illegal operation on a directory, read '{}'",
-                            resolved.display()
-                        );
-                        return InputOutcome::Exit(ExitCode::from(5));
-                    }
-                    if meta.len() > MAXIMUM_JSON_INPUT_BYTES as u64 {
-                        let _ = writeln!(stderr, "JSON_INPUT_TOO_LARGE");
-                        return InputOutcome::Exit(ExitCode::from(4));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let _ = writeln!(
-                        stderr,
-                        "ENOENT: no such file or directory, stat '{}'",
-                        resolved.display()
-                    );
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-                Err(err) => {
-                    let _ = writeln!(stderr, "{err}");
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-            }
-            match fs::read(&resolved) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let _ = writeln!(stderr, "{err}");
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-            }
-        }
-    };
-
-    if raw_bytes.len() > MAXIMUM_JSON_INPUT_BYTES {
-        let _ = writeln!(stderr, "JSON_INPUT_TOO_LARGE");
-        return InputOutcome::Exit(ExitCode::from(4));
-    }
-
-    let text = match String::from_utf8(raw_bytes) {
-        Ok(text) => text,
-        Err(err) => {
-            let _ = writeln!(stderr, "{err}");
-            return InputOutcome::Exit(ExitCode::from(4));
-        }
-    };
-    if text.trim().is_empty() {
-        let _ = writeln!(stderr, "JSON input is required");
-        return InputOutcome::Exit(ExitCode::from(4));
-    }
-
-    match serde_json::from_str::<Value>(&text) {
-        Ok(value) => InputOutcome::Value(value),
-        Err(err) => {
-            if let Some(message) = format_v8_json_parse_error(&text) {
-                let _ = writeln!(stderr, "{message}");
-            } else {
-                let _ = writeln!(stderr, "{err}");
-            }
-            InputOutcome::Exit(ExitCode::from(4))
-        }
-    }
-}
-
-/// Normalizes integral `f64` JSON numbers so `serde_json::to_string` matches JS `JSON.stringify`.
-fn normalize_js_numbers(value: &mut Value) {
-    match value {
-        Value::Number(num) => {
-            if let Some(f) = num.as_f64()
-                && f.is_finite()
-                && f.fract() == 0.0
-                && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
-            {
-                let int = if f == 0.0 { 0i64 } else { f as i64 };
-                *num = serde_json::Number::from(int);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                normalize_js_numbers(item);
-            }
-        }
-        Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                normalize_js_numbers(v);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn write_json_value(stdout: &mut impl Write, value: &Value) -> ExitCode {
-    let mut normalized = value.clone();
-    normalize_js_numbers(&mut normalized);
-    match serde_json::to_string(&normalized) {
-        Ok(serialized) => {
-            let _ = writeln!(stdout, "{serialized}");
-            ExitCode::SUCCESS
-        }
-        Err(_) => ExitCode::from(5),
-    }
+    required_flag_os(argv, name)
 }
 
 /// Lenient base64url decoder matching Node's `Buffer.from(text, "base64url")`.
@@ -322,73 +114,206 @@ enum CorpusAction {
     Holdout,
 }
 
+fn write_corpus_outcome(
+    val: Result<Value, serde_json::Error>,
+    not_ready: bool,
+    stdout: &mut impl Write,
+) -> ExitCode {
+    match val {
+        Ok(val) => {
+            let _ = write_json_value(stdout, &val);
+            if not_ready {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(_) => ExitCode::from(5),
+    }
+}
+
+fn write_invalid_corpus_error(code: &str, stdout: &mut impl Write) -> ExitCode {
+    let doc = json!({
+        "schemaVersion": "1.0.0",
+        "status": "INVALID_CORPUS",
+        "reasonCodes": [code],
+    });
+    let _ = write_json_value(stdout, &doc);
+    ExitCode::from(4)
+}
+
 fn run_corpus_command(action: CorpusAction, root: &Path, stdout: &mut impl Write) -> ExitCode {
     match action {
         CorpusAction::Status => match inspect_agentic_corpus(root, None) {
             Ok(result) => {
                 let not_ready = result.status == CorpusStatusKind::NotReady;
-                match serde_json::to_value(&result) {
-                    Ok(val) => {
-                        let _ = write_json_value(stdout, &val);
-                        if not_ready {
-                            ExitCode::from(3)
-                        } else {
-                            ExitCode::SUCCESS
-                        }
-                    }
-                    Err(_) => ExitCode::from(5),
-                }
+                write_corpus_outcome(serde_json::to_value(&result), not_ready, stdout)
             }
-            Err(error) => {
-                let doc = json!({
-                    "schemaVersion": "1.0.0",
-                    "status": "INVALID_CORPUS",
-                    "reasonCodes": [error.code],
-                });
-                let _ = write_json_value(stdout, &doc);
-                ExitCode::from(4)
-            }
+            Err(error) => write_invalid_corpus_error(&error.code, stdout),
         },
         CorpusAction::Public => match evaluate_agentic_corpus_public(root, None) {
             Ok(result) => {
                 let not_ready = matches!(result, PublicEvaluationOutcome::NotReady(_));
-                match serde_json::to_value(&result) {
-                    Ok(val) => {
-                        let _ = write_json_value(stdout, &val);
-                        if not_ready {
-                            ExitCode::from(3)
-                        } else {
-                            ExitCode::SUCCESS
-                        }
-                    }
-                    Err(_) => ExitCode::from(5),
-                }
+                write_corpus_outcome(serde_json::to_value(&result), not_ready, stdout)
             }
-            Err(error) => {
-                let doc = json!({
-                    "schemaVersion": "1.0.0",
-                    "status": "INVALID_CORPUS",
-                    "reasonCodes": [error.code],
-                });
-                let _ = write_json_value(stdout, &doc);
-                ExitCode::from(4)
-            }
+            Err(error) => write_invalid_corpus_error(&error.code, stdout),
         },
         CorpusAction::Holdout => {
             let result = evaluate_agentic_corpus_holdout(root, None);
             let not_ready = matches!(result, HoldoutEvaluationOutcome::NotReady { .. });
-            match serde_json::to_value(&result) {
-                Ok(val) => {
-                    let _ = write_json_value(stdout, &val);
-                    if not_ready {
-                        ExitCode::from(3)
-                    } else {
-                        ExitCode::SUCCESS
-                    }
-                }
-                Err(_) => ExitCode::from(5),
-            }
+            write_corpus_outcome(serde_json::to_value(&result), not_ready, stdout)
         }
+    }
+}
+
+struct CorpusExperimentInputs {
+    artifact: Value,
+    trust_policy: Value,
+    allocation_commitment: Value,
+    allocation_reveal: Value,
+    allocation: Value,
+    experiment_plan: Value,
+    subject_evidence_val: Value,
+    evidence_contents: HashMap<String, Vec<u8>>,
+    expected_trust_policy_digest: String,
+    expected_allocation_commitment_digest: String,
+    expected_experiment_plan_digest: String,
+}
+
+fn load_corpus_experiment_inputs<WErr: Write>(
+    argv: &[OsString],
+    positional: &[String],
+    cwd: &Path,
+    stdin_cache: &mut Option<Vec<u8>>,
+    stderr: &mut WErr,
+) -> Result<CorpusExperimentInputs, ExitCode> {
+    let read_opt =
+        |arg: Option<&str>, cache: &mut Option<Vec<u8>>, err: &mut WErr| match read_json_input(
+            arg, cwd, cache, err,
+        ) {
+            InputOutcome::Value(v) => Ok(v),
+            InputOutcome::Exit(code) => Err(code),
+        };
+    let read_req =
+        |flag: &str, cache: &mut Option<Vec<u8>>, err: &mut WErr| match read_required_flag_json(
+            argv, flag, cwd, cache, err,
+        ) {
+            InputOutcome::Value(v) => Ok(v),
+            InputOutcome::Exit(code) => Err(code),
+        };
+    let req_str = |flag: &str, err: &mut WErr| {
+        required_flag(argv, flag).map_err(|code| {
+            let _ = writeln!(err, "{code}");
+            ExitCode::from(4)
+        })
+    };
+
+    let artifact = read_opt(positional.get(1).map(String::as_str), stdin_cache, stderr)?;
+    let trust_policy = read_req("--trust-policy", stdin_cache, stderr)?;
+    let allocation_commitment = read_req("--allocation-commitment", stdin_cache, stderr)?;
+    let allocation_reveal = read_req("--allocation-reveal", stdin_cache, stderr)?;
+    let allocation = read_req("--allocation", stdin_cache, stderr)?;
+    let experiment_plan = read_req("--experiment-plan", stdin_cache, stderr)?;
+    let subject_evidence_val = read_req("--subject-evidence", stdin_cache, stderr)?;
+    if !subject_evidence_val.is_array() {
+        let _ = writeln!(stderr, "SUBJECT_EVIDENCE_INVALID");
+        return Err(ExitCode::from(4));
+    }
+    let evidence_contents_val = read_req("--evidence-contents", stdin_cache, stderr)?;
+    let evidence_contents = parse_evidence_content_map(&evidence_contents_val).map_err(|code| {
+        let _ = writeln!(stderr, "{code}");
+        ExitCode::from(4)
+    })?;
+    let expected_trust_policy_digest = req_str("--trust-policy-digest", stderr)?;
+    let expected_allocation_commitment_digest = req_str("--allocation-commitment-digest", stderr)?;
+    let expected_experiment_plan_digest = req_str("--experiment-plan-digest", stderr)?;
+
+    Ok(CorpusExperimentInputs {
+        artifact,
+        trust_policy,
+        allocation_commitment,
+        allocation_reveal,
+        allocation,
+        experiment_plan,
+        subject_evidence_val,
+        evidence_contents,
+        expected_trust_policy_digest,
+        expected_allocation_commitment_digest,
+        expected_experiment_plan_digest,
+    })
+}
+
+fn handle_corpus_experiment_replay(
+    argv: &[OsString],
+    positional: &[String],
+    cwd: &Path,
+    stdin_cache: &mut Option<Vec<u8>>,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    let inputs = match load_corpus_experiment_inputs(argv, positional, cwd, stdin_cache, stderr) {
+        Ok(inputs) => inputs,
+        Err(code) => return code,
+    };
+    let null_val = Value::Null;
+    let subject_evidence: Vec<SubjectEvidenceItem<'_>> = inputs
+        .subject_evidence_val
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|item| SubjectEvidenceItem {
+                    case_document: item.get("caseDocument").unwrap_or(&null_val),
+                    provenance: item.get("provenance").unwrap_or(&null_val),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let request = json!({ "artifact": inputs.artifact });
+    let result = replay_agentic_corpus_experiment_artifact(
+        &request,
+        Some(AgenticCorpusExperimentReplayDependencies {
+            expected_trust_policy_digest: &inputs.expected_trust_policy_digest,
+            expected_allocation_commitment_digest: &inputs.expected_allocation_commitment_digest,
+            expected_experiment_plan_digest: &inputs.expected_experiment_plan_digest,
+            trust_policy: &inputs.trust_policy,
+            allocation_commitment: &inputs.allocation_commitment,
+            allocation_reveal: &inputs.allocation_reveal,
+            allocation: &inputs.allocation,
+            experiment_plan: &inputs.experiment_plan,
+            subject_evidence: &subject_evidence,
+            evidence_contents: &inputs.evidence_contents,
+            replay_provenance: |case_doc, prov, policy, expected_digest| {
+                replay_agentic_corpus_provenance(case_doc, prov, policy, expected_digest).valid
+            },
+            verify_commitment_signatures: |commitment, policy, expected_digest| {
+                let res = verify_agentic_corpus_allocation_commitment_signatures_value(
+                    commitment,
+                    policy,
+                    expected_digest,
+                );
+                AgenticCorpusAllocationCommitmentSignatureResult {
+                    valid: res.valid,
+                    principals_distinct: res.principals_distinct,
+                }
+            },
+        }),
+    );
+
+    let _ = write_json_value(stdout, &result);
+    if result.get("valid").and_then(Value::as_bool) != Some(true) {
+        return ExitCode::from(4);
+    }
+    let status = inputs
+        .artifact
+        .get("result")
+        .and_then(|r| r.get("status"))
+        .and_then(Value::as_str);
+    match status {
+        Some("SUPPORTED") => ExitCode::SUCCESS,
+        Some("NOT_SUPPORTED") => ExitCode::from(2),
+        Some("INSUFFICIENT") => ExitCode::from(3),
+        _ => ExitCode::from(4),
     }
 }
 
@@ -400,204 +325,36 @@ fn handle_command(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<ExitCode> {
-    let positional = positional_arguments(argv);
+    let positional = positional_arguments_os(argv, &[]);
 
     match command {
-        "corpus-status" => {
+        "corpus-status" | "corpus-evaluate-public" | "corpus-evaluate-holdout" => {
+            let action = match command {
+                "corpus-status" => CorpusAction::Status,
+                "corpus-evaluate-public" => CorpusAction::Public,
+                _ => CorpusAction::Holdout,
+            };
             let root_arg = positional
                 .get(1)
                 .map(String::as_str)
                 .unwrap_or("benchmarks/agentic-profile");
             let root = resolve_path_like_node(cwd, root_arg);
-            Some(run_corpus_command(CorpusAction::Status, &root, stdout))
+            Some(run_corpus_command(action, &root, stdout))
         }
-        "corpus-evaluate-public" => {
-            let root_arg = positional
-                .get(1)
-                .map(String::as_str)
-                .unwrap_or("benchmarks/agentic-profile");
-            let root = resolve_path_like_node(cwd, root_arg);
-            Some(run_corpus_command(CorpusAction::Public, &root, stdout))
-        }
-        "corpus-evaluate-holdout" => {
-            let root_arg = positional
-                .get(1)
-                .map(String::as_str)
-                .unwrap_or("benchmarks/agentic-profile");
-            let root = resolve_path_like_node(cwd, root_arg);
-            Some(run_corpus_command(CorpusAction::Holdout, &root, stdout))
-        }
-        "corpus-experiment-replay" => {
-            let artifact = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let trust_policy =
-                match read_required_flag_json(argv, "--trust-policy", cwd, stdin_cache, stderr) {
-                    InputOutcome::Value(v) => v,
-                    InputOutcome::Exit(code) => return Some(code),
-                };
-            let allocation_commitment = match read_required_flag_json(
-                argv,
-                "--allocation-commitment",
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let allocation_reveal = match read_required_flag_json(
-                argv,
-                "--allocation-reveal",
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let allocation =
-                match read_required_flag_json(argv, "--allocation", cwd, stdin_cache, stderr) {
-                    InputOutcome::Value(v) => v,
-                    InputOutcome::Exit(code) => return Some(code),
-                };
-            let experiment_plan = match read_required_flag_json(
-                argv,
-                "--experiment-plan",
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let subject_evidence_val =
-                match read_required_flag_json(argv, "--subject-evidence", cwd, stdin_cache, stderr)
-                {
-                    InputOutcome::Value(v) => v,
-                    InputOutcome::Exit(code) => return Some(code),
-                };
-            let Some(subject_evidence_arr) = subject_evidence_val.as_array() else {
-                let _ = writeln!(stderr, "SUBJECT_EVIDENCE_INVALID");
-                return Some(ExitCode::from(4));
-            };
-            let evidence_contents_val = match read_required_flag_json(
-                argv,
-                "--evidence-contents",
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let evidence_contents = match parse_evidence_content_map(&evidence_contents_val) {
-                Ok(map) => map,
-                Err(code) => {
-                    let _ = writeln!(stderr, "{code}");
-                    return Some(ExitCode::from(4));
-                }
-            };
-
-            let expected_trust_policy_digest = match required_flag(argv, "--trust-policy-digest") {
-                Ok(v) => v,
-                Err(code) => {
-                    let _ = writeln!(stderr, "{code}");
-                    return Some(ExitCode::from(4));
-                }
-            };
-            let expected_allocation_commitment_digest =
-                match required_flag(argv, "--allocation-commitment-digest") {
-                    Ok(v) => v,
-                    Err(code) => {
-                        let _ = writeln!(stderr, "{code}");
-                        return Some(ExitCode::from(4));
-                    }
-                };
-            let expected_experiment_plan_digest =
-                match required_flag(argv, "--experiment-plan-digest") {
-                    Ok(v) => v,
-                    Err(code) => {
-                        let _ = writeln!(stderr, "{code}");
-                        return Some(ExitCode::from(4));
-                    }
-                };
-
-            let null_val = Value::Null;
-            let subject_evidence: Vec<SubjectEvidenceItem<'_>> = subject_evidence_arr
-                .iter()
-                .map(|item| SubjectEvidenceItem {
-                    case_document: item.get("caseDocument").unwrap_or(&null_val),
-                    provenance: item.get("provenance").unwrap_or(&null_val),
-                })
-                .collect();
-
-            let request = json!({ "artifact": artifact });
-            let result = replay_agentic_corpus_experiment_artifact(
-                &request,
-                Some(AgenticCorpusExperimentReplayDependencies {
-                    expected_trust_policy_digest: &expected_trust_policy_digest,
-                    expected_allocation_commitment_digest: &expected_allocation_commitment_digest,
-                    expected_experiment_plan_digest: &expected_experiment_plan_digest,
-                    trust_policy: &trust_policy,
-                    allocation_commitment: &allocation_commitment,
-                    allocation_reveal: &allocation_reveal,
-                    allocation: &allocation,
-                    experiment_plan: &experiment_plan,
-                    subject_evidence: &subject_evidence,
-                    evidence_contents: &evidence_contents,
-                    replay_provenance: |case_doc, prov, policy, expected_digest| {
-                        replay_agentic_corpus_provenance(case_doc, prov, policy, expected_digest)
-                            .valid
-                    },
-                    verify_commitment_signatures: |commitment, policy, expected_digest| {
-                        let res = verify_agentic_corpus_allocation_commitment_signatures_value(
-                            commitment,
-                            policy,
-                            expected_digest,
-                        );
-                        AgenticCorpusAllocationCommitmentSignatureResult {
-                            valid: res.valid,
-                            principals_distinct: res.principals_distinct,
-                        }
-                    },
-                }),
-            );
-
-            let _ = write_json_value(stdout, &result);
-            if result.get("valid").and_then(Value::as_bool) != Some(true) {
-                return Some(ExitCode::from(4));
-            }
-            let status = artifact
-                .get("result")
-                .and_then(|r| r.get("status"))
-                .and_then(Value::as_str);
-            Some(match status {
-                Some("SUPPORTED") => ExitCode::SUCCESS,
-                Some("NOT_SUPPORTED") => ExitCode::from(2),
-                Some("INSUFFICIENT") => ExitCode::from(3),
-                _ => ExitCode::from(4),
-            })
-        }
+        "corpus-experiment-replay" => Some(handle_corpus_experiment_replay(
+            argv,
+            &positional,
+            cwd,
+            stdin_cache,
+            stdout,
+            stderr,
+        )),
         _ => None,
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command != crate::cli::ROOT {
-        argv.push(OsString::from(command));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
-
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    let argv = collect_command_argv(command, matches);
     let resolved = resolve_command(&argv)?;
     if !is_evaluation_command(&resolved) {
         return None;

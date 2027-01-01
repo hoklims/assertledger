@@ -1,33 +1,32 @@
 //! Pure-Rust command dispatch for lifted `rust/app` (ADR-010): every command is answered in Rust.
 
-#![forbid(unsafe_code)]
-
 use std::process::ExitCode;
 
 use clap::ArgMatches;
 
-pub mod brief;
-pub mod cli_misc;
+pub(crate) mod brief;
+pub(crate) mod cli_common;
+pub(crate) mod cli_misc;
 mod contracts;
 mod core;
-pub mod core_cli;
+pub(crate) mod core_cli;
 mod diagnostics;
 mod engine;
-pub mod engine_cli;
+pub(crate) mod engine_cli;
 mod evaluation;
-pub mod evaluation_cli;
-pub mod explain;
-pub mod hook_cli;
-pub mod mcp_cli;
-pub mod plug_cli;
-pub mod prefs;
-pub mod schema;
-pub mod start_cli;
-pub mod tty;
-pub mod unix_cli;
-pub mod usage;
-pub mod version;
-pub mod view_cli;
+pub(crate) mod evaluation_cli;
+pub(crate) mod explain;
+pub(crate) mod hook_cli;
+pub(crate) mod mcp_cli;
+pub(crate) mod plug_cli;
+pub(crate) mod prefs;
+pub(crate) mod schema;
+pub(crate) mod start_cli;
+pub(crate) mod tty;
+pub(crate) mod unix_cli;
+pub(crate) mod usage;
+pub(crate) mod version;
+pub(crate) mod view_cli;
 
 fn collect_utf8_args(matches: &ArgMatches) -> Option<Vec<String>> {
     let mut rest = Vec::new();
@@ -40,7 +39,7 @@ fn collect_utf8_args(matches: &ArgMatches) -> Option<Vec<String>> {
     Some(rest)
 }
 
-pub fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+pub(crate) fn dispatch(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     match command {
         "view" => {
             let Some(rest) = collect_utf8_args(matches) else {

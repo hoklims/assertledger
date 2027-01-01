@@ -1,15 +1,13 @@
-#![forbid(unsafe_code)]
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use clap::ArgMatches;
-use mcp_rs::{
+use assertledger_mcp::{
     AssertLedgerServerOptions, MCP_ROOT_NOT_DIRECTORY, McpCliError, parse_mcp_cli_args,
     resolve_path_like_node, serve_stdio,
 };
+use clap::ArgMatches;
 
 use crate::units::usage::USAGE;
 
@@ -76,14 +74,8 @@ fn parse_for_cli(
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command != crate::cli::ROOT {
-        argv.push(OsString::from(command));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    let argv = crate::units::cli_common::collect_command_argv(command, matches);
 
     if !is_mcp_command(&argv) {
         return None;
@@ -152,15 +144,15 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_and_non_directory_root_with_node_parity_exit_5() -> Result<(), String> {
+    fn reports_missing_and_non_directory_root_with_node_parity_exit_5() {
         let dir = std::env::temp_dir().join(format!(
             "assertledger-app-mcp-cli-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).expect("create temp dir");
         let file = dir.join("not-a-dir.txt");
-        std::fs::write(&file, "x").map_err(|e| e.to_string())?;
+        std::fs::write(&file, "x").expect("write temp file");
 
         let mut err_file = Vec::new();
         let res_file = parse_for_cli(
@@ -188,6 +180,5 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&err_missing), expected_missing);
 
         let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
     }
 }

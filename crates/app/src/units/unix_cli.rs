@@ -12,8 +12,6 @@
 //! - `prompt` writes ONLY raw prompt text to stdout (status notices go strictly to stderr).
 //! - Non-interactive by default; never blocks stdin in pipes, `--json`, or CI.
 
-#![forbid(unsafe_code)]
-
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -23,19 +21,23 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::evidence::replay_evidence_manifest;
-use engine_rs::common::node_realpath;
-use engine_rs::plug::{
-    HarnessSelection, has_git_head_file, plug_repository_with_gate, read_git_head_oid,
-    read_plug_gate_details,
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::evidence::replay_evidence_manifest;
+use assertledger_engine::plug::{
+    HarnessSelection, PlugGateDetails, PlugResult, has_git_head_file, plug_repository_with_gate,
+    read_git_head_oid, read_plug_gate_details,
 };
-use engine_rs::scan::{RepositoryScanOptions, TestHygieneSummary, inspect_repository_universal};
-use engine_runtime_rs::git_regression::{GitWorkingTreeStatus, check_git_working_tree_clean};
-use engine_runtime_rs::head_binding::commits_differ_only_by_evidence;
+use assertledger_engine::scan::{
+    RepositoryScanOptions, RepositoryScanReport, TestHygieneSummary, inspect_repository_universal,
+};
+use assertledger_engine_runtime::git_regression::{
+    GitWorkingTreeStatus, check_git_working_tree_clean,
+};
+use assertledger_engine_runtime::head_binding::commits_differ_only_by_evidence;
 use serde_json::{Value, json};
 
-use crate::units::brief::{self, Lang};
+use crate::units::brief::Lang;
+use crate::units::cli_common;
 use crate::units::prefs::{self, Tone};
 use crate::units::start_cli::{self, DiscoveredCampaign, MaturityAssessment, ProofStepResult};
 use crate::units::tty::{self, Style};
@@ -97,14 +99,14 @@ Options:
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptFocus {
+pub(crate) enum PromptFocus {
     Proof,
     Hygiene,
     All,
 }
 
 impl PromptFocus {
-    pub fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "proof" | "preuve" => Ok(PromptFocus::Proof),
             "hygiene" | "tests" => Ok(PromptFocus::Hygiene),
@@ -115,7 +117,7 @@ impl PromptFocus {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             PromptFocus::Proof => "proof",
             PromptFocus::Hygiene => "hygiene",
@@ -126,7 +128,7 @@ impl PromptFocus {
 
 /// Best-effort OS clipboard copy using direct, non-shell executables only (`clip.exe` on Windows,
 /// `pbcopy` on macOS, `wl-copy` / `xclip` / `xsel` on Linux).
-pub fn try_copy_to_clipboard(text: &str) -> bool {
+pub(crate) fn try_copy_to_clipboard(text: &str) -> bool {
     #[cfg(windows)]
     let candidates: &[(&str, &[&str])] = &[("clip.exe", &[])];
 
@@ -176,43 +178,16 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
     false
 }
 
-/// Builds a concise, surgical prompt for ANY AI assistant.
-///
-/// Unlike monolithic "audit the whole repo and run all CI gates" prompts, the default `Proof`
-/// focus targets ONE fast, verifiable regression/unit proof so the assistant finishes quickly
-/// and produces `.assertledger/last-manifest.json` without getting lost in unrelated suites.
-#[allow(clippy::too_many_arguments)]
-pub fn build_surgical_prompt(
+fn build_proof_prompt(
     project_name: &str,
-    frameworks: &[String],
+    fw_list: &str,
     test_file_count: u64,
     has_git: bool,
     campaign: Option<&DiscoveredCampaign>,
-    hygiene: &TestHygieneSummary,
-    focus: PromptFocus,
     lang: Lang,
 ) -> String {
-    let fw_list = if frameworks.is_empty() {
-        match lang {
-            Lang::Fr => "aucun framework detecte".to_string(),
-            Lang::En => "none detected".to_string(),
-        }
-    } else {
-        frameworks.join(", ")
-    };
-
-    let mut findings_block = String::new();
-    if hygiene.total_findings() > 0 {
-        for f in hygiene.sample_findings.iter().take(5) {
-            findings_block.push_str(&format!(
-                "- [{}] {}:{} — {}\n",
-                f.kind, f.path, f.line, f.snippet
-            ));
-        }
-    }
-
-    match (focus, lang) {
-        (PromptFocus::Proof, Lang::Fr) => {
+    match lang {
+        Lang::Fr => {
             let entry_hint = if let Some(camp) = campaign {
                 format!(
                     "Campagne detectee : `{}` (execute-la avec `assertledger verify` et enregistre le JSON dans `.assertledger/last-manifest.json`).",
@@ -233,7 +208,7 @@ pub fn build_surgical_prompt(
                  Regles : ne modifie jamais un manifeste a la main ; un crash ou timeout n'est jamais une detection de bug."
             )
         }
-        (PromptFocus::Proof, Lang::En) => {
+        Lang::En => {
             let entry_hint = if let Some(camp) = campaign {
                 format!(
                     "Detected campaign: `{}` (run it with `assertledger verify` and save the JSON output to `.assertledger/last-manifest.json`).",
@@ -254,7 +229,27 @@ pub fn build_surgical_prompt(
                  Rules: never edit a manifest by hand; crashes and timeouts never count as bug detection."
             )
         }
-        (PromptFocus::Hygiene, Lang::Fr) => {
+    }
+}
+
+fn build_hygiene_prompt(
+    project_name: &str,
+    fw_list: &str,
+    test_file_count: u64,
+    hygiene: &TestHygieneSummary,
+    lang: Lang,
+) -> String {
+    let mut findings_block = String::new();
+    if hygiene.total_findings() > 0 {
+        for f in hygiene.sample_findings.iter().take(5) {
+            findings_block.push_str(&format!(
+                "- [{}] {}:{} — {}\n",
+                f.kind, f.path, f.line, f.snippet
+            ));
+        }
+    }
+    match lang {
+        Lang::Fr => {
             let mut prompt = format!(
                 "Passe d'hygiene ciblee sur '{project_name}' ({fw_list}, {test_file_count} fichiers de test).\n"
             );
@@ -276,7 +271,7 @@ pub fn build_surgical_prompt(
             );
             prompt
         }
-        (PromptFocus::Hygiene, Lang::En) => {
+        Lang::En => {
             let mut prompt = format!(
                 "Targeted test hygiene pass on '{project_name}' ({fw_list}, {test_file_count} test files).\n"
             );
@@ -298,48 +293,55 @@ pub fn build_surgical_prompt(
             );
             prompt
         }
-        (PromptFocus::All, Lang::Fr) => {
-            let hygiene_part = build_surgical_prompt(
-                project_name,
-                frameworks,
-                test_file_count,
-                has_git,
-                campaign,
-                hygiene,
-                PromptFocus::Hygiene,
-                lang,
-            );
-            let proof_part = build_surgical_prompt(
-                project_name,
-                frameworks,
-                test_file_count,
-                has_git,
-                campaign,
-                hygiene,
-                PromptFocus::Proof,
-                lang,
-            );
-            format!("{hygiene_part}\n\n{proof_part}")
+    }
+}
+
+/// Builds a concise, surgical prompt for ANY AI assistant.
+///
+/// Unlike monolithic "audit the whole repo and run all CI gates" prompts, the default `Proof`
+/// focus targets ONE fast, verifiable regression/unit proof so the assistant finishes quickly
+/// and produces `.assertledger/last-manifest.json` without getting lost in unrelated suites.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_surgical_prompt(
+    project_name: &str,
+    frameworks: &[String],
+    test_file_count: u64,
+    has_git: bool,
+    campaign: Option<&DiscoveredCampaign>,
+    hygiene: &TestHygieneSummary,
+    focus: PromptFocus,
+    lang: Lang,
+) -> String {
+    let fw_list = if frameworks.is_empty() {
+        match lang {
+            Lang::Fr => "aucun framework detecte".to_string(),
+            Lang::En => "none detected".to_string(),
         }
-        (PromptFocus::All, Lang::En) => {
-            let hygiene_part = build_surgical_prompt(
+    } else {
+        frameworks.join(", ")
+    };
+
+    match focus {
+        PromptFocus::Proof => build_proof_prompt(
+            project_name,
+            &fw_list,
+            test_file_count,
+            has_git,
+            campaign,
+            lang,
+        ),
+        PromptFocus::Hygiene => {
+            build_hygiene_prompt(project_name, &fw_list, test_file_count, hygiene, lang)
+        }
+        PromptFocus::All => {
+            let hygiene_part =
+                build_hygiene_prompt(project_name, &fw_list, test_file_count, hygiene, lang);
+            let proof_part = build_proof_prompt(
                 project_name,
-                frameworks,
+                &fw_list,
                 test_file_count,
                 has_git,
                 campaign,
-                hygiene,
-                PromptFocus::Hygiene,
-                lang,
-            );
-            let proof_part = build_surgical_prompt(
-                project_name,
-                frameworks,
-                test_file_count,
-                has_git,
-                campaign,
-                hygiene,
-                PromptFocus::Proof,
                 lang,
             );
             format!("{hygiene_part}\n\n{proof_part}")
@@ -377,8 +379,10 @@ impl Default for PromptOptions {
 fn parse_prompt_args(args: &[String]) -> Result<PromptOptions, String> {
     let mut opts = PromptOptions::default();
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if cli_common::parse_lang_flag(args, &mut idx, &mut opts.lang, false, false)? {
+            continue;
+        }
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -393,35 +397,15 @@ fn parse_prompt_args(args: &[String]) -> Result<PromptOptions, String> {
                 idx += 1;
             }
             "--focus" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --focus".to_string());
-                };
+                let val = cli_common::take_flag_value(args, &mut idx, "--focus", false, false)?;
                 opts.focus = PromptFocus::parse(val)?;
-                idx += 2;
             }
             other if other.starts_with("--focus=") => {
-                opts.focus = PromptFocus::parse(&other["--focus=".len()..])?;
+                opts.focus = PromptFocus::parse(other.strip_prefix("--focus=").unwrap_or(""))?;
                 idx += 1;
             }
-            "--lang" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --lang".to_string());
-                };
-                opts.lang = Some(brief::parse_lang(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--lang=") => {
-                opts.lang = Some(brief::parse_lang(&other["--lang=".len()..])?);
-                idx += 1;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown flag: {other}"));
-            }
-            positional => {
-                if opts.repository.is_some() {
-                    return Err(format!("Unexpected positional argument: '{positional}'"));
-                }
-                opts.repository = Some(PathBuf::from(positional));
+            other => {
+                cli_common::parse_repo_positional(other, &mut opts.repository)?;
                 idx += 1;
             }
         }
@@ -429,14 +413,32 @@ fn parse_prompt_args(args: &[String]) -> Result<PromptOptions, String> {
     Ok(opts)
 }
 
-pub fn run_prompt_command(args: &[String]) -> i32 {
+fn resolve_unix_repo_root(
+    repository: Option<&Path>,
+    cwd: &Path,
+    stderr: &mut impl Write,
+) -> Option<PathBuf> {
+    match cli_common::resolve_readable_repository_root(repository, cwd) {
+        Ok(root) => Some(root),
+        Err(abs_target) => {
+            let _ = writeln!(
+                stderr,
+                "Repository path is not a readable directory: {}",
+                abs_target.display()
+            );
+            None
+        }
+    }
+}
+
+pub(crate) fn run_prompt_command(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut out = io::stdout();
     let mut err = io::stderr();
     run_prompt_with(args, &cwd, true, &mut out, &mut err)
 }
 
-pub fn run_prompt_with(
+pub(crate) fn run_prompt_with(
     args: &[String],
     cwd: &Path,
     allow_clipboard: bool,
@@ -458,25 +460,8 @@ pub fn run_prompt_with(
     let saved_prefs = prefs::load_user_preferences_for_session(allow_clipboard);
     let lang = prefs::resolve_lang_with_prefs(opts.lang, saved_prefs.lang);
 
-    let target = opts
-        .repository
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let abs_target = if target.is_absolute() {
-        target
-    } else {
-        cwd.join(target)
-    };
-    let root = match node_realpath(&abs_target) {
-        Ok(p) if p.is_dir() => p,
-        _ => {
-            let _ = writeln!(
-                stderr,
-                "Repository path is not a readable directory: {}",
-                abs_target.display()
-            );
-            return 2;
-        }
+    let Some(root) = resolve_unix_repo_root(opts.repository.as_deref(), cwd, stderr) else {
+        return 2;
     };
 
     let scan = match inspect_repository_universal(&root, &RepositoryScanOptions::default()) {
@@ -558,8 +543,12 @@ struct StatusOptions {
 fn parse_status_args(args: &[String]) -> Result<StatusOptions, String> {
     let mut opts = StatusOptions::default();
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if cli_common::parse_tone_flag(args, &mut idx, &mut opts.tone, false, false)?
+            || cli_common::parse_lang_flag(args, &mut idx, &mut opts.lang, false, false)?
+        {
+            continue;
+        }
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -569,36 +558,8 @@ fn parse_status_args(args: &[String]) -> Result<StatusOptions, String> {
                 opts.json = true;
                 idx += 1;
             }
-            "--tone" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --tone".to_string());
-                };
-                opts.tone = Some(prefs::parse_tone(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--tone=") => {
-                opts.tone = Some(prefs::parse_tone(&other["--tone=".len()..])?);
-                idx += 1;
-            }
-            "--lang" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --lang".to_string());
-                };
-                opts.lang = Some(brief::parse_lang(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--lang=") => {
-                opts.lang = Some(brief::parse_lang(&other["--lang=".len()..])?);
-                idx += 1;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown flag: {other}"));
-            }
-            positional => {
-                if opts.repository.is_some() {
-                    return Err(format!("Unexpected positional argument: '{positional}'"));
-                }
-                opts.repository = Some(PathBuf::from(positional));
+            other => {
+                cli_common::parse_repo_positional(other, &mut opts.repository)?;
                 idx += 1;
             }
         }
@@ -606,7 +567,20 @@ fn parse_status_args(args: &[String]) -> Result<StatusOptions, String> {
     Ok(opts)
 }
 
-fn replay_discovered_manifest_offline(root: &Path, lang: Lang) -> ProofStepResult {
+fn invalid_replayed_result(label: String, manifest: Value, lang: Lang) -> ProofStepResult {
+    let replay = cli_common::invalid_replay_json();
+    let brief_summary =
+        crate::units::brief::render_replay_brief(&manifest, &replay, lang, Some(&label));
+    ProofStepResult::ReplayedExisting {
+        label,
+        valid: false,
+        decision_verified: false,
+        brief_summary: brief_summary.trim().to_string(),
+        manifest,
+    }
+}
+
+pub(crate) fn replay_discovered_manifest_offline(root: &Path, lang: Lang) -> ProofStepResult {
     let Some((path, label)) = start_cli::discover_manifest(root) else {
         return ProofStepResult::OptInNeeded;
     };
@@ -620,38 +594,10 @@ fn replay_discovered_manifest_offline(root: &Path, lang: Lang) -> ProofStepResul
         return ProofStepResult::Error(format!("Failed to read manifest '{label}'"));
     };
     let Ok(manifest_val) = serde_json::from_str::<Value>(&raw) else {
-        let replay = json!({
-            "valid": false,
-            "schemaValid": false,
-            "decisionDigestValid": false,
-            "artifactDigestValid": false,
-            "decisionSemanticsValid": false,
-        });
-        let brief_summary = brief::render_replay_brief(&Value::Null, &replay, lang, Some(&label));
-        return ProofStepResult::ReplayedExisting {
-            label,
-            valid: false,
-            decision_verified: false,
-            brief_summary: brief_summary.trim().to_string(),
-            manifest: Value::Null,
-        };
+        return invalid_replayed_result(label, Value::Null, lang);
     };
     if parse_versioned_evidence_manifest(&manifest_val).is_err() {
-        let replay = json!({
-            "valid": false,
-            "schemaValid": false,
-            "decisionDigestValid": false,
-            "artifactDigestValid": false,
-            "decisionSemanticsValid": false,
-        });
-        let brief_summary = brief::render_replay_brief(&manifest_val, &replay, lang, Some(&label));
-        return ProofStepResult::ReplayedExisting {
-            label,
-            valid: false,
-            decision_verified: false,
-            brief_summary: brief_summary.trim().to_string(),
-            manifest: manifest_val,
-        };
+        return invalid_replayed_result(label, manifest_val, lang);
     }
     let replayed = replay_evidence_manifest(&manifest_val);
     let replay_json = json!({
@@ -661,7 +607,8 @@ fn replay_discovered_manifest_offline(root: &Path, lang: Lang) -> ProofStepResul
         "artifactDigestValid": replayed.artifact_digest_valid,
         "decisionSemanticsValid": replayed.decision_semantics_valid,
     });
-    let brief_summary = brief::render_replay_brief(&manifest_val, &replay_json, lang, Some(&label));
+    let brief_summary =
+        crate::units::brief::render_replay_brief(&manifest_val, &replay_json, lang, Some(&label));
     let decision_verified = manifest_val
         .get("decision")
         .and_then(|d| d.get("status"))
@@ -916,7 +863,7 @@ fn format_proof_detail_tag(
     format!(" ({})", parts.join(" · "))
 }
 
-pub fn run_status_command(args: &[String]) -> i32 {
+pub(crate) fn run_status_command(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let is_tty = io::stdout().is_terminal();
     let mut out = io::stdout();
@@ -924,7 +871,323 @@ pub fn run_status_command(args: &[String]) -> i32 {
     run_status_with(args, &cwd, is_tty, &mut out, &mut err)
 }
 
-pub fn run_status_with(
+struct StatusReportContext<'a> {
+    root: &'a Path,
+    scan: &'a RepositoryScanReport,
+    gate_details: &'a PlugGateDetails,
+    plug: &'a PlugResult,
+    pending_plug: usize,
+    maturity: &'a MaturityAssessment,
+    labeled: bool,
+    proof_label: Option<&'a str>,
+    proof_error: bool,
+    proof_unverified_decision: bool,
+    proof_freshness: Option<&'a str>,
+    proof_stale: bool,
+    proof_meta: Option<&'a ProofMetadataSummary>,
+    next_commands: &'a [String],
+}
+
+fn build_status_next_commands(
+    is_plugged: bool,
+    proof_stale: bool,
+    has_valid_proof: bool,
+    gate_enabled: bool,
+    gate_details: &PlugGateDetails,
+) -> Vec<String> {
+    let mut next_commands = Vec::new();
+    if !is_plugged {
+        next_commands.push("assertledger install".to_string());
+    }
+    if proof_stale {
+        next_commands.push("/assertledger start   (refresh proof for current HEAD)".to_string());
+    } else if !has_valid_proof {
+        next_commands.push("/assertledger start   (in your AI assistant)".to_string());
+        next_commands.push("assertledger watch .".to_string());
+    } else if !gate_enabled {
+        if let Some(ref hp) = gate_details.custom_git_hooks_path {
+            next_commands.push(format!(
+                "Add 'assertledger hook git --strict' to {hp}/pre-push"
+            ));
+        } else if gate_details.git_worktree && gate_details.effective_gate_active {
+            next_commands.push(
+                "Add 'assertledger hook git --strict' to the main repo .git/hooks/pre-push"
+                    .to_string(),
+            );
+        } else {
+            next_commands.push("assertledger install --gate".to_string());
+        }
+    }
+    next_commands
+}
+
+fn emit_status_json(ctx: &StatusReportContext<'_>, stdout: &mut impl Write) {
+    let proof_summary_json = ctx.proof_meta.map(|m| {
+        json!({
+            "selectedCandidates": m.selected_candidates,
+            "totalTestFiles": ctx.scan.test_file_count,
+            "adapter": m.adapter_name,
+            "officialAdapter": m.official_adapter,
+            "isolation": m.isolation_kind,
+            "referenceRevision": m.reference_revision,
+            "currentGitHead": m.current_git_head,
+            "freshness": m.freshness,
+            "stale": m.stale,
+        })
+    });
+    let payload = json!({
+        "schemaVersion": "1.0.0",
+        "command": "status",
+        "repository": ctx.root.to_string_lossy(),
+        "labeled": ctx.labeled,
+        "score": ctx.maturity.score,
+        "maxScore": ctx.maturity.max_score,
+        "percent": ctx.maturity.percent,
+        "checks": {
+            "frameworkDetected": ctx.maturity.has_framework,
+            "testsPresent": ctx.maturity.has_tests,
+            "assistantsPlugged": ctx.maturity.is_plugged,
+            "proofVerified": ctx.maturity.has_valid_proof,
+            "blockingGateActive": ctx.maturity.gate_enabled,
+            "gitBlockingGateActive": ctx.gate_details.git_gate_active,
+            "aiBlockingGateActive": ctx.gate_details.ai_gate_active,
+        },
+        "frameworks": ctx.scan.detected_test_frameworks,
+        "testFileCount": ctx.scan.test_file_count,
+        "testHygiene": ctx.scan.test_hygiene,
+        "proofManifest": ctx.proof_label,
+        "proofError": ctx.proof_error,
+        "proofUnverifiedDecision": ctx.proof_unverified_decision,
+        "proofFreshness": ctx.proof_freshness,
+        "proofStale": ctx.proof_stale,
+        "proofSummary": proof_summary_json,
+        "plugStatus": ctx.plug.status,
+        "customGitHooksPath": ctx.gate_details.custom_git_hooks_path,
+        "gitWorktree": ctx.gate_details.git_worktree,
+        "gateWarning": ctx.gate_details.gate_warning,
+        "nextCommands": ctx.next_commands,
+    });
+    let _ = writeln!(
+        stdout,
+        "{}",
+        serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+    );
+}
+
+fn format_status_proof_value(ctx: &StatusReportContext<'_>, lang: Lang, style: Style) -> String {
+    let proof_tag = format_proof_detail_tag(ctx.proof_meta, ctx.scan.test_file_count, lang);
+    if ctx.maturity.has_valid_proof {
+        let fallback = match lang {
+            Lang::Fr => "verifiee",
+            Lang::En => "verified",
+        };
+        return format!(
+            "{}{}",
+            style.bold_green(ctx.proof_label.unwrap_or(fallback)),
+            style.dim(&proof_tag)
+        );
+    }
+    if ctx.proof_stale {
+        let label = ctx.proof_label.unwrap_or(match lang {
+            Lang::Fr => "preuve",
+            Lang::En => "manifest",
+        });
+        let detail = match (ctx.proof_freshness, lang) {
+            (Some("unbound"), Lang::Fr) => "non liee a HEAD : provenance Git absente",
+            (Some("unbound"), Lang::En) => "unbound to HEAD: missing Git reference provenance",
+            (Some("dirty"), Lang::Fr) => {
+                "copie de travail modifiee : fichiers suivis modifies depuis HEAD"
+            }
+            (Some("dirty"), Lang::En) => {
+                "dirty working tree: uncommitted tracked changes relative to HEAD"
+            }
+            (_, Lang::Fr) => "obsolete : HEAD a change depuis la preuve",
+            (_, Lang::En) => "stale: HEAD has moved since proof",
+        };
+        return style.yellow(&format!("{label} ({detail})"));
+    }
+    if ctx.proof_unverified_decision {
+        let (label, msg) = match lang {
+            Lang::Fr => (
+                ctx.proof_label.unwrap_or("preuve"),
+                "intacte mais non VERIFIED",
+            ),
+            Lang::En => (
+                ctx.proof_label.unwrap_or("manifest"),
+                "intact but decision is not VERIFIED",
+            ),
+        };
+        return style.yellow(&format!("{label} ({msg})"));
+    }
+    if ctx.proof_error {
+        return style.bold_red(match lang {
+            Lang::Fr => "invalide ou alteree",
+            Lang::En => "invalid or tampered",
+        });
+    }
+    style.yellow(match lang {
+        Lang::Fr => "aucune preuve verifiee",
+        Lang::En => "no verified proof yet",
+    })
+}
+
+fn render_status_header_panel(
+    ctx: &StatusReportContext<'_>,
+    lang: Lang,
+    tone: Tone,
+    style: Style,
+    stdout: &mut impl Write,
+) {
+    let project_name = ctx
+        .root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repository");
+    let title = format!(
+        "AssertLedger {}",
+        assertledger_version::ASSERTLEDGER_VERSION
+    );
+    let bar = style.progress_bar(ctx.maturity.score, ctx.maturity.max_score, 10);
+    let header_label = match (lang, tone) {
+        (Lang::Fr, Tone::Human) => "Label AssertLedger",
+        (Lang::Fr, Tone::Dev) => "Score de maturite ",
+        (Lang::En, Tone::Human) => "AssertLedger Label",
+        (Lang::En, Tone::Dev) => "Maturity score    ",
+    };
+    let status_text = match (ctx.labeled, lang) {
+        (true, Lang::Fr) => style.bold_green("★ Labellise AssertLedger (5/5)"),
+        (true, Lang::En) => style.bold_green("★ AssertLedger Labeled (5/5)"),
+        (false, Lang::Fr) => style.yellow("En cours vers le Label 5/5"),
+        (false, Lang::En) => style.yellow("In progress toward 5/5 Label"),
+    };
+    let lines = vec![
+        format!(
+            "{header_label}  {bar}  {}  {}",
+            style.bold(&format!(
+                "{}/{}",
+                ctx.maturity.score, ctx.maturity.max_score
+            )),
+            style.dim(&format!("({}%)", ctx.maturity.percent))
+        ),
+        format!("Statut              {status_text}"),
+    ];
+    let _ = writeln!(
+        stdout,
+        "{}",
+        style.panel_box(&title, project_name, &lines, 68)
+    );
+}
+
+fn render_status_human(
+    ctx: &StatusReportContext<'_>,
+    lang: Lang,
+    tone: Tone,
+    style: Style,
+    stdout: &mut impl Write,
+) {
+    render_status_header_panel(ctx, lang, tone, style, stdout);
+    let check = |ok: bool| {
+        if ok {
+            style.bold_green("✓")
+        } else {
+            style.dim("○")
+        }
+    };
+
+    let fw = if ctx.scan.detected_test_frameworks.is_empty() {
+        match lang {
+            Lang::Fr => "aucun".to_string(),
+            Lang::En => "none".to_string(),
+        }
+    } else {
+        ctx.scan.detected_test_frameworks.join(", ")
+    };
+    let tests_unit = match lang {
+        Lang::Fr => "fichiers de test",
+        Lang::En => "test files",
+    };
+    let _ = writeln!(
+        stdout,
+        "  {} {:<22} {} ({} {tests_unit})",
+        check(ctx.maturity.has_framework && ctx.maturity.has_tests),
+        "Tests",
+        fw,
+        ctx.scan.test_file_count
+    );
+
+    let plug_value = match (ctx.maturity.is_plugged, lang) {
+        (true, Lang::Fr) => style.green("branches"),
+        (true, Lang::En) => style.green("plugged"),
+        (false, Lang::Fr) => style.yellow(&format!("{} fichier(s) a brancher", ctx.pending_plug)),
+        (false, Lang::En) => style.yellow(&format!("{} file(s) ready", ctx.pending_plug)),
+    };
+    let _ = writeln!(
+        stdout,
+        "  {} {:<22} {}",
+        check(ctx.maturity.is_plugged),
+        "Assistants & skill",
+        plug_value
+    );
+
+    let proof_heading = match lang {
+        Lang::Fr => "Preuve cryptographique",
+        Lang::En => "Cryptographic proof",
+    };
+    let _ = writeln!(
+        stdout,
+        "  {} {:<22} {}",
+        check(ctx.maturity.has_valid_proof),
+        proof_heading,
+        format_status_proof_value(ctx, lang, style)
+    );
+
+    let (gate_heading, gate_text) = match lang {
+        Lang::Fr => (
+            "Maintien (gate)",
+            if ctx.maturity.gate_enabled {
+                style.bold_green("actif")
+            } else if ctx.gate_details.effective_gate_active && ctx.gate_details.git_repo_detected {
+                style.yellow("partiel (assistants uniquement — Git pre-push non chaine)")
+            } else {
+                style.dim("inactif")
+            },
+        ),
+        Lang::En => (
+            "Continuous gate",
+            if ctx.maturity.gate_enabled {
+                style.bold_green("active")
+            } else if ctx.gate_details.effective_gate_active && ctx.gate_details.git_repo_detected {
+                style.yellow("partial (AI assistants only — Git pre-push not chained)")
+            } else {
+                style.dim("inactive")
+            },
+        ),
+    };
+    let _ = writeln!(
+        stdout,
+        "  {} {:<22} {}",
+        check(ctx.maturity.gate_enabled),
+        gate_heading,
+        gate_text
+    );
+
+    if let Some(ref warn) = ctx.gate_details.gate_warning {
+        let _ = writeln!(
+            stdout,
+            "    {} {}",
+            style.bold_yellow("!"),
+            style.yellow(warn)
+        );
+    }
+    if !ctx.next_commands.is_empty() {
+        let _ = writeln!(stdout);
+        for cmd in ctx.next_commands {
+            let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), style.cyan(cmd));
+        }
+    }
+}
+
+pub(crate) fn run_status_with(
     args: &[String],
     cwd: &Path,
     is_tty: bool,
@@ -953,25 +1216,8 @@ pub fn run_status_with(
     );
     let style = Style::new(color_on);
 
-    let target = opts
-        .repository
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let abs_target = if target.is_absolute() {
-        target
-    } else {
-        cwd.join(target)
-    };
-    let root = match node_realpath(&abs_target) {
-        Ok(p) if p.is_dir() => p,
-        _ => {
-            let _ = writeln!(
-                stderr,
-                "Repository path is not a readable directory: {}",
-                abs_target.display()
-            );
-            return 2;
-        }
+    let Some(root) = resolve_unix_repo_root(opts.repository.as_deref(), cwd, stderr) else {
+        return 2;
     };
 
     let scan = match inspect_repository_universal(&root, &RepositoryScanOptions::default()) {
@@ -1014,314 +1260,35 @@ pub fn run_status_with(
         gate_enabled,
     );
     let labeled = maturity.score == maturity.max_score && !proof_error && plug.status != "CONFLICT";
+    let next_commands = build_status_next_commands(
+        is_plugged,
+        proof_stale,
+        has_valid_proof,
+        gate_enabled,
+        &gate_details,
+    );
 
-    let mut next_commands: Vec<String> = Vec::new();
-    if !is_plugged {
-        next_commands.push("assertledger install".to_string());
-    }
-    if proof_stale {
-        next_commands.push("/assertledger start   (refresh proof for current HEAD)".to_string());
-    } else if !has_valid_proof {
-        next_commands.push("/assertledger start   (in your AI assistant)".to_string());
-        next_commands.push("assertledger watch .".to_string());
-    } else if !gate_enabled {
-        if let Some(ref hp) = gate_details.custom_git_hooks_path {
-            next_commands.push(format!(
-                "Add 'assertledger hook git --strict' to {hp}/pre-push"
-            ));
-        } else if gate_details.git_worktree && gate_details.effective_gate_active {
-            next_commands.push(
-                "Add 'assertledger hook git --strict' to the main repo .git/hooks/pre-push"
-                    .to_string(),
-            );
-        } else {
-            next_commands.push("assertledger install --gate".to_string());
-        }
-    }
+    let ctx = StatusReportContext {
+        root: &root,
+        scan: &scan,
+        gate_details: &gate_details,
+        plug: &plug,
+        pending_plug,
+        maturity: &maturity,
+        labeled,
+        proof_label: proof_label.as_deref(),
+        proof_error,
+        proof_unverified_decision,
+        proof_freshness,
+        proof_stale,
+        proof_meta: proof_meta.as_ref(),
+        next_commands: &next_commands,
+    };
 
     if opts.json {
-        let proof_summary_json = proof_meta.as_ref().map(|m| {
-            json!({
-                "selectedCandidates": m.selected_candidates,
-                "totalTestFiles": scan.test_file_count,
-                "adapter": m.adapter_name,
-                "officialAdapter": m.official_adapter,
-                "isolation": m.isolation_kind,
-                "referenceRevision": m.reference_revision,
-                "currentGitHead": m.current_git_head,
-                "freshness": m.freshness,
-                "stale": m.stale,
-            })
-        });
-        let payload = json!({
-            "schemaVersion": "1.0.0",
-            "command": "status",
-            "repository": root.to_string_lossy(),
-            "labeled": labeled,
-            "score": maturity.score,
-            "maxScore": maturity.max_score,
-            "percent": maturity.percent,
-            "checks": {
-                "frameworkDetected": maturity.has_framework,
-                "testsPresent": maturity.has_tests,
-                "assistantsPlugged": maturity.is_plugged,
-                "proofVerified": maturity.has_valid_proof,
-                "blockingGateActive": maturity.gate_enabled,
-                "gitBlockingGateActive": gate_details.git_gate_active,
-                "aiBlockingGateActive": gate_details.ai_gate_active,
-            },
-            "frameworks": scan.detected_test_frameworks,
-            "testFileCount": scan.test_file_count,
-            "testHygiene": scan.test_hygiene,
-            "proofManifest": proof_label,
-            "proofError": proof_error,
-            "proofUnverifiedDecision": proof_unverified_decision,
-            "proofFreshness": proof_freshness,
-            "proofStale": proof_stale,
-            "proofSummary": proof_summary_json,
-            "plugStatus": plug.status,
-            "customGitHooksPath": gate_details.custom_git_hooks_path,
-            "gitWorktree": gate_details.git_worktree,
-            "gateWarning": gate_details.gate_warning,
-            "nextCommands": next_commands,
-        });
-        let _ = writeln!(
-            stdout,
-            "{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
-        );
+        emit_status_json(&ctx, stdout);
     } else {
-        let project_name = root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repository");
-        let title = format!("AssertLedger {}", version_rs::ASSERTLEDGER_VERSION);
-        let bar = style.progress_bar(maturity.score, maturity.max_score, 10);
-        let check = |ok: bool| {
-            if ok {
-                style.bold_green("✓")
-            } else {
-                style.dim("○")
-            }
-        };
-
-        let header_label = match (lang, tone) {
-            (Lang::Fr, Tone::Human) => "Label AssertLedger",
-            (Lang::Fr, Tone::Dev) => "Score de maturite ",
-            (Lang::En, Tone::Human) => "AssertLedger Label",
-            (Lang::En, Tone::Dev) => "Maturity score    ",
-        };
-        let status_text = match (labeled, lang) {
-            (true, Lang::Fr) => style.bold_green("★ Labellise AssertLedger (5/5)"),
-            (true, Lang::En) => style.bold_green("★ AssertLedger Labeled (5/5)"),
-            (false, Lang::Fr) => style.yellow("En cours vers le Label 5/5"),
-            (false, Lang::En) => style.yellow("In progress toward 5/5 Label"),
-        };
-        let lines = vec![
-            format!(
-                "{header_label}  {bar}  {}  {}",
-                style.bold(&format!("{}/{}", maturity.score, maturity.max_score)),
-                style.dim(&format!("({}%)", maturity.percent))
-            ),
-            format!("Statut              {status_text}"),
-        ];
-        let _ = writeln!(
-            stdout,
-            "{}",
-            style.panel_box(&title, project_name, &lines, 68)
-        );
-        match lang {
-            Lang::Fr => {
-                let fw = if scan.detected_test_frameworks.is_empty() {
-                    "aucun".to_string()
-                } else {
-                    scan.detected_test_frameworks.join(", ")
-                };
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {} ({} fichiers de test)",
-                    check(maturity.has_framework && maturity.has_tests),
-                    "Tests",
-                    fw,
-                    scan.test_file_count
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {}",
-                    check(maturity.is_plugged),
-                    "Assistants & skill",
-                    if maturity.is_plugged {
-                        style.green("branches")
-                    } else {
-                        style.yellow(&format!("{pending_plug} fichier(s) a brancher"))
-                    }
-                );
-                let proof_tag =
-                    format_proof_detail_tag(proof_meta.as_ref(), scan.test_file_count, Lang::Fr);
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {}",
-                    check(maturity.has_valid_proof),
-                    "Preuve cryptographique",
-                    if maturity.has_valid_proof {
-                        format!(
-                            "{}{}",
-                            style.bold_green(proof_label.as_deref().unwrap_or("verifiee")),
-                            style.dim(&proof_tag)
-                        )
-                    } else if proof_stale {
-                        if proof_freshness == Some("unbound") {
-                            style.yellow(&format!(
-                                "{} (non liee a HEAD : provenance Git absente)",
-                                proof_label.as_deref().unwrap_or("preuve")
-                            ))
-                        } else if proof_freshness == Some("dirty") {
-                            style.yellow(&format!(
-                                "{} (copie de travail modifiee : fichiers suivis modifies depuis HEAD)",
-                                proof_label.as_deref().unwrap_or("preuve")
-                            ))
-                        } else {
-                            style.yellow(&format!(
-                                "{} (obsolete : HEAD a change depuis la preuve)",
-                                proof_label.as_deref().unwrap_or("preuve")
-                            ))
-                        }
-                    } else if proof_unverified_decision {
-                        style.yellow(&format!(
-                            "{} (intacte mais non VERIFIED)",
-                            proof_label.as_deref().unwrap_or("preuve")
-                        ))
-                    } else if proof_error {
-                        style.bold_red("invalide ou alteree")
-                    } else {
-                        style.yellow("aucune preuve verifiee")
-                    }
-                );
-                let gate_text_fr = if maturity.gate_enabled {
-                    style.bold_green("actif")
-                } else if gate_details.effective_gate_active && gate_details.git_repo_detected {
-                    style.yellow("partiel (assistants uniquement — Git pre-push non chaine)")
-                } else {
-                    style.dim("inactif")
-                };
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {}",
-                    check(maturity.gate_enabled),
-                    "Maintien (gate)",
-                    gate_text_fr
-                );
-                if let Some(ref warn) = gate_details.gate_warning {
-                    let _ = writeln!(
-                        stdout,
-                        "    {} {}",
-                        style.bold_yellow("!"),
-                        style.yellow(warn)
-                    );
-                }
-                if !next_commands.is_empty() {
-                    let _ = writeln!(stdout);
-                    for cmd in &next_commands {
-                        let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), style.cyan(cmd));
-                    }
-                }
-            }
-            Lang::En => {
-                let fw = if scan.detected_test_frameworks.is_empty() {
-                    "none".to_string()
-                } else {
-                    scan.detected_test_frameworks.join(", ")
-                };
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {} ({} test files)",
-                    check(maturity.has_framework && maturity.has_tests),
-                    "Tests",
-                    fw,
-                    scan.test_file_count
-                );
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {}",
-                    check(maturity.is_plugged),
-                    "Assistants & skill",
-                    if maturity.is_plugged {
-                        style.green("plugged")
-                    } else {
-                        style.yellow(&format!("{pending_plug} file(s) ready"))
-                    }
-                );
-                let proof_tag =
-                    format_proof_detail_tag(proof_meta.as_ref(), scan.test_file_count, Lang::En);
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {}",
-                    check(maturity.has_valid_proof),
-                    "Cryptographic proof",
-                    if maturity.has_valid_proof {
-                        format!(
-                            "{}{}",
-                            style.bold_green(proof_label.as_deref().unwrap_or("verified")),
-                            style.dim(&proof_tag)
-                        )
-                    } else if proof_stale {
-                        if proof_freshness == Some("unbound") {
-                            style.yellow(&format!(
-                                "{} (unbound to HEAD: missing Git reference provenance)",
-                                proof_label.as_deref().unwrap_or("manifest")
-                            ))
-                        } else if proof_freshness == Some("dirty") {
-                            style.yellow(&format!(
-                                "{} (dirty working tree: uncommitted tracked changes relative to HEAD)",
-                                proof_label.as_deref().unwrap_or("manifest")
-                            ))
-                        } else {
-                            style.yellow(&format!(
-                                "{} (stale: HEAD has moved since proof)",
-                                proof_label.as_deref().unwrap_or("manifest")
-                            ))
-                        }
-                    } else if proof_unverified_decision {
-                        style.yellow(&format!(
-                            "{} (intact but decision is not VERIFIED)",
-                            proof_label.as_deref().unwrap_or("manifest")
-                        ))
-                    } else if proof_error {
-                        style.bold_red("invalid or tampered")
-                    } else {
-                        style.yellow("no verified proof yet")
-                    }
-                );
-                let gate_text_en = if maturity.gate_enabled {
-                    style.bold_green("active")
-                } else if gate_details.effective_gate_active && gate_details.git_repo_detected {
-                    style.yellow("partial (AI assistants only — Git pre-push not chained)")
-                } else {
-                    style.dim("inactive")
-                };
-                let _ = writeln!(
-                    stdout,
-                    "  {} {:<22} {}",
-                    check(maturity.gate_enabled),
-                    "Continuous gate",
-                    gate_text_en
-                );
-                if let Some(ref warn) = gate_details.gate_warning {
-                    let _ = writeln!(
-                        stdout,
-                        "    {} {}",
-                        style.bold_yellow("!"),
-                        style.yellow(warn)
-                    );
-                }
-                if !next_commands.is_empty() {
-                    let _ = writeln!(stdout);
-                    for cmd in &next_commands {
-                        let _ = writeln!(stdout, "  {} {}", style.bold_cyan("→"), style.cyan(cmd));
-                    }
-                }
-            }
-        }
+        render_status_human(&ctx, lang, tone, style, stdout);
     }
 
     if proof_error || plug.status == "CONFLICT" {
@@ -1365,8 +1332,10 @@ impl Default for WatchOptions {
 fn parse_watch_args(args: &[String]) -> Result<WatchOptions, String> {
     let mut opts = WatchOptions::default();
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if cli_common::parse_lang_flag(args, &mut idx, &mut opts.lang, false, false)? {
+            continue;
+        }
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -1381,17 +1350,14 @@ fn parse_watch_args(args: &[String]) -> Result<WatchOptions, String> {
                 idx += 1;
             }
             "--interval" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --interval".to_string());
-                };
+                let val = cli_common::take_flag_value(args, &mut idx, "--interval", false, false)?;
                 let ms = val.parse::<u64>().map_err(|_| {
                     format!("Invalid --interval value '{val}': expected integer ms")
                 })?;
                 opts.interval_ms = ms.max(200);
-                idx += 2;
             }
             other if other.starts_with("--interval=") => {
-                let val = &other["--interval=".len()..];
+                let val = other.strip_prefix("--interval=").unwrap_or("");
                 let ms = val.parse::<u64>().map_err(|_| {
                     format!("Invalid --interval value '{val}': expected integer ms")
                 })?;
@@ -1399,40 +1365,20 @@ fn parse_watch_args(args: &[String]) -> Result<WatchOptions, String> {
                 idx += 1;
             }
             "--timeout" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --timeout".to_string());
-                };
+                let val = cli_common::take_flag_value(args, &mut idx, "--timeout", false, false)?;
                 opts.timeout_secs = val
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --timeout value '{val}': expected seconds"))?;
-                idx += 2;
             }
             other if other.starts_with("--timeout=") => {
-                let val = &other["--timeout=".len()..];
+                let val = other.strip_prefix("--timeout=").unwrap_or("");
                 opts.timeout_secs = val
                     .parse::<u64>()
                     .map_err(|_| format!("Invalid --timeout value '{val}': expected seconds"))?;
                 idx += 1;
             }
-            "--lang" => {
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --lang".to_string());
-                };
-                opts.lang = Some(brief::parse_lang(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--lang=") => {
-                opts.lang = Some(brief::parse_lang(&other["--lang=".len()..])?);
-                idx += 1;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown flag: {other}"));
-            }
-            positional => {
-                if opts.repository.is_some() {
-                    return Err(format!("Unexpected positional argument: '{positional}'"));
-                }
-                opts.repository = Some(PathBuf::from(positional));
+            other => {
+                cli_common::parse_repo_positional(other, &mut opts.repository)?;
                 idx += 1;
             }
         }
@@ -1469,15 +1415,129 @@ fn read_manifest_stamp(root: &Path) -> Option<ManifestStamp> {
     })
 }
 
-pub enum WatchOutcome {
+pub(crate) enum WatchOutcome {
     Verified { label: String, elapsed_secs: u64 },
     TimedOut { elapsed_secs: u64 },
+}
+
+struct WatchHygieneCursor {
+    tests: usize,
+    skipped: usize,
+    trivial: usize,
+    empty: usize,
+}
+
+fn check_manifest_poll_step(
+    root: &Path,
+    started: Instant,
+    json_mode: bool,
+    lang: Lang,
+    style: Style,
+    stdout: &mut impl Write,
+) -> Option<WatchOutcome> {
+    match replay_discovered_manifest_offline(root, lang) {
+        ProofStepResult::ReplayedExisting {
+            label,
+            valid: true,
+            decision_verified: true,
+            manifest,
+            ..
+        } => {
+            let elapsed_secs = started.elapsed().as_secs();
+            if !json_mode {
+                let _ = writeln!(stdout);
+                for line in start_cli::render_three_worlds_matrix(&manifest, lang, style) {
+                    let _ = writeln!(stdout, "{line}");
+                }
+                let msg = match lang {
+                    Lang::Fr => {
+                        format!("Preuve cryptographique verifiee ({label}, {elapsed_secs}s) !")
+                    }
+                    Lang::En => {
+                        format!("Cryptographic proof verified ({label}, {elapsed_secs}s)!")
+                    }
+                };
+                let _ = writeln!(
+                    stdout,
+                    "  {} {}",
+                    style.bold_green("★"),
+                    style.bold_green(&msg)
+                );
+                let _ = stdout.flush();
+            }
+            Some(WatchOutcome::Verified {
+                label,
+                elapsed_secs,
+            })
+        }
+        ProofStepResult::ReplayedExisting { label, .. } if !json_mode => {
+            let ts = style.dim(&format!("[{:>2}s]", started.elapsed().as_secs()));
+            let msg = match lang {
+                Lang::Fr => format!(
+                    "Manifeste '{label}' detecte mais non valide — en attente d'une preuve verifiee..."
+                ),
+                Lang::En => format!(
+                    "Manifest '{label}' spotted but not valid/verified yet — still watching..."
+                ),
+            };
+            let _ = writeln!(
+                stdout,
+                "  {ts} {} {}",
+                style.bold_yellow("!"),
+                style.yellow(&msg)
+            );
+            let _ = stdout.flush();
+            None
+        }
+        _ => None,
+    }
+}
+
+fn maybe_report_watch_hygiene_delta(
+    root: &Path,
+    started: Instant,
+    cursor: &mut WatchHygieneCursor,
+    lang: Lang,
+    style: Style,
+    stdout: &mut impl Write,
+) {
+    let Ok(scan) = inspect_repository_universal(root, &RepositoryScanOptions::default()) else {
+        return;
+    };
+    let cur_tests = scan.test_file_count;
+    let cur_skipped = scan.test_hygiene.skipped_tests;
+    let cur_trivial = scan.test_hygiene.trivial_assertions;
+    let cur_empty = scan.test_hygiene.empty_test_files;
+    if cur_tests == cursor.tests
+        && cur_skipped == cursor.skipped
+        && cur_trivial == cursor.trivial
+        && cur_empty == cursor.empty
+    {
+        return;
+    }
+    let ts = style.dim(&format!("[{:>2}s]", started.elapsed().as_secs()));
+    let line = match lang {
+        Lang::Fr => format!(
+            "Tests : {} → {cur_tests} · Desactives : {} → {cur_skipped} · Triviales : {} → {cur_trivial} · Sans assertion : {} → {cur_empty}",
+            cursor.tests, cursor.skipped, cursor.trivial, cursor.empty
+        ),
+        Lang::En => format!(
+            "Tests: {} → {cur_tests} · Skipped: {} → {cur_skipped} · Trivial: {} → {cur_trivial} · Empty: {} → {cur_empty}",
+            cursor.tests, cursor.skipped, cursor.trivial, cursor.empty
+        ),
+    };
+    let _ = writeln!(stdout, "  {ts} {} {line}", style.bold_cyan("✎"));
+    let _ = stdout.flush();
+    cursor.tests = cur_tests;
+    cursor.skipped = cur_skipped;
+    cursor.trivial = cur_trivial;
+    cursor.empty = cur_empty;
 }
 
 /// Passively watches `root` for a cryptographically valid, VERIFIED proof manifest while
 /// displaying live test-count & hygiene changes. Never spawns any external process.
 #[allow(clippy::too_many_arguments)]
-pub fn watch_for_verified_proof(
+pub(crate) fn watch_for_verified_proof(
     root: &Path,
     interval: Duration,
     timeout: Option<Duration>,
@@ -1489,11 +1549,12 @@ pub fn watch_for_verified_proof(
 ) -> Result<WatchOutcome, String> {
     let initial_scan = inspect_repository_universal(root, &RepositoryScanOptions::default())?;
     let started = Instant::now();
-    let mut last_tests = initial_scan.test_file_count;
-    let mut last_skipped = initial_scan.test_hygiene.skipped_tests;
-    let mut last_trivial = initial_scan.test_hygiene.trivial_assertions;
-    let mut last_empty = initial_scan.test_hygiene.empty_test_files;
-
+    let mut hygiene_cursor = WatchHygieneCursor {
+        tests: initial_scan.test_file_count,
+        skipped: initial_scan.test_hygiene.skipped_tests,
+        trivial: initial_scan.test_hygiene.trivial_assertions,
+        empty: initial_scan.test_hygiene.empty_test_files,
+    };
     let mut last_stamp: Option<ManifestStamp> = None;
     let mut poll_count: u64 = 0;
 
@@ -1514,108 +1575,29 @@ pub fn watch_for_verified_proof(
         let current_stamp = read_manifest_stamp(root);
         if current_stamp != last_stamp || poll_count == 0 {
             last_stamp = current_stamp;
-            match replay_discovered_manifest_offline(root, lang) {
-                ProofStepResult::ReplayedExisting {
-                    label,
-                    valid: true,
-                    decision_verified: true,
-                    manifest,
-                    ..
-                } => {
-                    let elapsed_secs = started.elapsed().as_secs();
-                    if !json_mode {
-                        let _ = writeln!(stdout);
-                        for line in start_cli::render_three_worlds_matrix(&manifest, lang, style) {
-                            let _ = writeln!(stdout, "{line}");
-                        }
-                        let msg = match lang {
-                            Lang::Fr => format!(
-                                "Preuve cryptographique verifiee ({label}, {elapsed_secs}s) !"
-                            ),
-                            Lang::En => {
-                                format!("Cryptographic proof verified ({label}, {elapsed_secs}s)!")
-                            }
-                        };
-                        let _ = writeln!(
-                            stdout,
-                            "  {} {}",
-                            style.bold_green("★"),
-                            style.bold_green(&msg)
-                        );
-                        let _ = stdout.flush();
-                    }
-                    return Ok(WatchOutcome::Verified {
-                        label,
-                        elapsed_secs,
-                    });
-                }
-                ProofStepResult::ReplayedExisting { label, .. } if !json_mode => {
-                    let ts = style.dim(&format!("[{:>2}s]", started.elapsed().as_secs()));
-                    let msg = match lang {
-                        Lang::Fr => format!(
-                            "Manifeste '{label}' detecte mais non valide — en attente d'une preuve verifiee..."
-                        ),
-                        Lang::En => format!(
-                            "Manifest '{label}' spotted but not valid/verified yet — still watching..."
-                        ),
-                    };
-                    let _ = writeln!(
-                        stdout,
-                        "  {ts} {} {}",
-                        style.bold_yellow("!"),
-                        style.yellow(&msg)
-                    );
-                    let _ = stdout.flush();
-                }
-                _ => {}
-            }
-        }
-
-        if once {
-            return Ok(WatchOutcome::TimedOut {
-                elapsed_secs: started.elapsed().as_secs(),
-            });
-        }
-
-        if let Some(limit) = timeout
-            && started.elapsed() >= limit
-        {
-            return Ok(WatchOutcome::TimedOut {
-                elapsed_secs: started.elapsed().as_secs(),
-            });
-        }
-
-        // Rescan test hygiene gently every 3rd poll to show live progress without busy CPU.
-        poll_count += 1;
-        if !json_mode
-            && poll_count.is_multiple_of(3)
-            && let Ok(scan) = inspect_repository_universal(root, &RepositoryScanOptions::default())
-        {
-            let cur_tests = scan.test_file_count;
-            let cur_skipped = scan.test_hygiene.skipped_tests;
-            let cur_trivial = scan.test_hygiene.trivial_assertions;
-            let cur_empty = scan.test_hygiene.empty_test_files;
-            if cur_tests != last_tests
-                || cur_skipped != last_skipped
-                || cur_trivial != last_trivial
-                || cur_empty != last_empty
+            if let Some(verified) =
+                check_manifest_poll_step(root, started, json_mode, lang, style, stdout)
             {
-                let ts = style.dim(&format!("[{:>2}s]", started.elapsed().as_secs()));
-                let line = match lang {
-                    Lang::Fr => format!(
-                        "Tests : {last_tests} → {cur_tests} · Desactives : {last_skipped} → {cur_skipped} · Triviales : {last_trivial} → {cur_trivial} · Sans assertion : {last_empty} → {cur_empty}"
-                    ),
-                    Lang::En => format!(
-                        "Tests: {last_tests} → {cur_tests} · Skipped: {last_skipped} → {cur_skipped} · Trivial: {last_trivial} → {cur_trivial} · Empty: {last_empty} → {cur_empty}"
-                    ),
-                };
-                let _ = writeln!(stdout, "  {ts} {} {line}", style.bold_cyan("✎"));
-                let _ = stdout.flush();
-                last_tests = cur_tests;
-                last_skipped = cur_skipped;
-                last_trivial = cur_trivial;
-                last_empty = cur_empty;
+                return Ok(verified);
             }
+        }
+
+        if once || timeout.is_some_and(|limit| started.elapsed() >= limit) {
+            return Ok(WatchOutcome::TimedOut {
+                elapsed_secs: started.elapsed().as_secs(),
+            });
+        }
+
+        poll_count += 1;
+        if !json_mode && poll_count.is_multiple_of(3) {
+            maybe_report_watch_hygiene_delta(
+                root,
+                started,
+                &mut hygiene_cursor,
+                lang,
+                style,
+                stdout,
+            );
         }
 
         let sleep_dur = match timeout {
@@ -1631,7 +1613,7 @@ pub fn watch_for_verified_proof(
     }
 }
 
-pub fn run_watch_command(args: &[String]) -> i32 {
+pub(crate) fn run_watch_command(args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let is_tty = io::stdout().is_terminal();
     let mut out = io::stdout();
@@ -1639,7 +1621,7 @@ pub fn run_watch_command(args: &[String]) -> i32 {
     run_watch_with(args, &cwd, is_tty, &mut out, &mut err)
 }
 
-pub fn run_watch_with(
+pub(crate) fn run_watch_with(
     args: &[String],
     cwd: &Path,
     is_tty: bool,
@@ -1667,25 +1649,8 @@ pub fn run_watch_with(
     );
     let style = Style::new(color_on);
 
-    let target = opts
-        .repository
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let abs_target = if target.is_absolute() {
-        target
-    } else {
-        cwd.join(target)
-    };
-    let root = match node_realpath(&abs_target) {
-        Ok(p) if p.is_dir() => p,
-        _ => {
-            let _ = writeln!(
-                stderr,
-                "Repository path is not a readable directory: {}",
-                abs_target.display()
-            );
-            return 2;
-        }
+    let Some(root) = resolve_unix_repo_root(opts.repository.as_deref(), cwd, stderr) else {
+        return 2;
     };
 
     let timeout = if opts.timeout_secs > 0 {
@@ -1977,6 +1942,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn status_honestly_reports_custom_hooks_path_and_proof_summary_metadata() {
         let base = std::env::temp_dir().join(format!(
             "assertledger-status-honest-label-{}",

@@ -550,8 +550,8 @@ cargo build --release --bin assertledger
 ```
 
 Ajoutez un test comportemental rouge avant de changer un contrat public. Gardez la logique de
-décision pure dans `crates/core-rs`, l’analyse statique dans `crates/engine-rs`, l’exécution de
-processus dans `crates/engine-runtime-rs` (`Command::new` par tableau d’arguments uniquement,
+décision pure dans `crates/core`, l’analyse statique dans `crates/engine`, l’exécution de
+processus dans `crates/engine-runtime` (`Command::new` par tableau d’arguments uniquement,
 zéro chaîne shell) et préservez `#![forbid(unsafe_code)]` sur l’ensemble des 12 crates. Consultez
 [CONTRIBUTING.md](CONTRIBUTING.md), [AGENTS.md](AGENTS.md) et [SECURITY.md](SECURITY.md).
 

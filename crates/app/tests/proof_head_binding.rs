@@ -6,6 +6,11 @@
 //! - strict turn-end (`Stop`) hooks block on broken evidence, not on work in progress.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "Integration test fixture helpers"
+)]
 
 use std::fs;
 use std::io::Write;
@@ -516,7 +521,7 @@ fn a_submodule_bump_is_a_change_even_when_the_repository_hides_it() {
         "the repository setting must hide the bump for this witness to mean anything"
     );
     assert!(
-        !engine_runtime_rs::head_binding::commits_differ_only_by_evidence(
+        !assertledger_engine_runtime::head_binding::commits_differ_only_by_evidence(
             &repo.path,
             &bound,
             &repo.head()

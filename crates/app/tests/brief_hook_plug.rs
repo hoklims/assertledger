@@ -4,6 +4,13 @@
 //! - `assertledger plug` / `assertledger unplug` (dry-run, write, brief, json)
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "Integration test fixture helpers"
+)]
+#![allow(clippy::cognitive_complexity)]
 
 use std::fs;
 use std::io::Write;
@@ -11,9 +18,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use core_rs::canonical::sha256_canonical;
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::evidence::{decide_evidence, replay_evidence_manifest, seal_manifest_artifact};
+use assertledger_core::canonical::sha256_canonical;
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::evidence::{
+    decide_evidence, replay_evidence_manifest, seal_manifest_artifact,
+};
 use serde_json::{Value, json};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

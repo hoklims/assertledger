@@ -1,6 +1,6 @@
 //! Human-readable renderers for verify, demo, doctor, check dry-run, and interactive prompts.
 
-#![forbid(unsafe_code)]
+use assertledger_mcp::handlers::normalize_js_numbers;
 
 use super::*;
 
@@ -307,6 +307,51 @@ pub(super) fn extract_ready_config_summary(
     (framework, package_manager, base_test_count)
 }
 
+fn push_doctor_step(
+    lines: &mut Vec<String>,
+    style: Style,
+    label: &str,
+    cmd: String,
+    is_prompt: bool,
+) {
+    let rendered_cmd = if is_prompt {
+        style.dim(&cmd)
+    } else {
+        style.cyan(&cmd)
+    };
+    lines.push(format!(
+        "  {} {:<36} {}",
+        style.bold_cyan("→"),
+        label,
+        rendered_cmd
+    ));
+}
+
+fn format_ready_recap(result: &Value, lang: Lang, style: Style) -> Option<String> {
+    let (framework, package_manager, base_test_count) = extract_ready_config_summary(result);
+    let fw = framework?;
+    let mut details = Vec::new();
+    if let Some(pm) = package_manager {
+        details.push(pm);
+    }
+    if let Some(count) = base_test_count {
+        details.push(match lang {
+            Lang::Fr => format!("{count} fichier(s) de test de reference"),
+            Lang::En => format!("{count} base test file(s)"),
+        });
+    }
+    let suffix = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(" · "))
+    };
+    let recap = match lang {
+        Lang::Fr => format!("  Pret : {fw}{suffix}"),
+        Lang::En => format!("  Ready: {fw}{suffix}"),
+    };
+    Some(style.dim(&recap))
+}
+
 pub(super) fn render_doctor_post_ready_guidance(
     root: &Path,
     root_display: &str,
@@ -316,29 +361,8 @@ pub(super) fn render_doctor_post_ready_guidance(
     style: Style,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let (framework, package_manager, base_test_count) = extract_ready_config_summary(result);
-
-    if let Some(fw) = framework {
-        let mut details = Vec::new();
-        if let Some(pm) = package_manager {
-            details.push(pm);
-        }
-        if let Some(count) = base_test_count {
-            details.push(match lang {
-                Lang::Fr => format!("{count} fichier(s) de test de reference"),
-                Lang::En => format!("{count} base test file(s)"),
-            });
-        }
-        let suffix = if details.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", details.join(" · "))
-        };
-        let recap = match lang {
-            Lang::Fr => format!("  Pret : {fw}{suffix}"),
-            Lang::En => format!("  Ready: {fw}{suffix}"),
-        };
-        lines.push(style.dim(&recap));
+    if let Some(recap) = format_ready_recap(result, lang, style) {
+        lines.push(recap);
     }
 
     let repo_arg = quote_cli_display_arg(root_display);
@@ -380,104 +404,136 @@ pub(super) fn render_doctor_post_ready_guidance(
         Lang::En => "Next steps:",
     }));
 
-    let mut push_step = |label: &str, cmd: String, is_prompt: bool| {
-        let rendered_cmd = if is_prompt {
-            style.dim(&cmd)
-        } else {
-            style.cyan(&cmd)
-        };
-        lines.push(format!(
-            "  {} {:<36} {}",
-            style.bold_cyan("→"),
-            label,
-            rendered_cmd
-        ));
-    };
-
     if !config_on_disk {
         let cmd = init_create_cmd
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| format!("assertledger init {repo_arg}"));
-        match lang {
-            Lang::Fr => push_step("Ecrire la configuration locale", cmd, false),
-            Lang::En => push_step("Write local configuration", cmd, false),
-        }
+        let label = match lang {
+            Lang::Fr => "Ecrire la configuration locale",
+            Lang::En => "Write local configuration",
+        };
+        push_doctor_step(&mut lines, style, label, cmd, false);
     }
 
-    if plug_has_conflict {
-        match lang {
-            Lang::Fr => push_step(
-                "Inspecter les conflits d'integration",
-                format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
-                false,
-            ),
-            Lang::En => push_step(
-                "Inspect integration conflicts",
-                format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
-                false,
-            ),
-        }
+    let (plug_label, plug_cmd) = if plug_has_conflict {
+        let label = match lang {
+            Lang::Fr => "Inspecter les conflits d'integration",
+            Lang::En => "Inspect integration conflicts",
+        };
+        (
+            label,
+            format!("assertledger plug {repo_arg} --dry-run --brief {lang_flag}"),
+        )
     } else if plug_pending > 0 {
-        match lang {
-            Lang::Fr => push_step(
-                "Brancher vos assistants IA",
-                format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
-                false,
-            ),
-            Lang::En => push_step(
-                "Plug your AI assistants",
-                format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
-                false,
-            ),
-        }
+        let label = match lang {
+            Lang::Fr => "Brancher vos assistants IA",
+            Lang::En => "Plug your AI assistants",
+        };
+        (
+            label,
+            format!("assertledger start{repo_prefix} --write{gate_flag} {lang_flag}"),
+        )
     } else {
-        match lang {
-            Lang::Fr => push_step(
-                "Ouvrir le tableau de bord",
-                format!("assertledger start{repo_prefix} {lang_flag}"),
-                false,
-            ),
-            Lang::En => push_step(
-                "Open the project dashboard",
-                format!("assertledger start{repo_prefix} {lang_flag}"),
-                false,
-            ),
-        }
-    }
+        let label = match lang {
+            Lang::Fr => "Ouvrir le tableau de bord",
+            Lang::En => "Open the project dashboard",
+        };
+        (
+            label,
+            format!("assertledger start{repo_prefix} {lang_flag}"),
+        )
+    };
+    push_doctor_step(&mut lines, style, plug_label, plug_cmd, false);
 
     if config_on_disk {
-        match lang {
-            Lang::Fr => push_step(
-                "Tester votre runner (UNSANDBOXED)",
-                format!(
-                    "assertledger doctor {repo_arg} --runtime --allow-unsafe-execution --brief {lang_flag}"
-                ),
-                false,
+        let label = match lang {
+            Lang::Fr => "Tester votre runner (UNSANDBOXED)",
+            Lang::En => "Verify local runner (UNSANDBOXED)",
+        };
+        push_doctor_step(
+            &mut lines,
+            style,
+            label,
+            format!(
+                "assertledger doctor {repo_arg} --runtime --allow-unsafe-execution --brief {lang_flag}"
             ),
-            Lang::En => push_step(
-                "Verify local runner (UNSANDBOXED)",
-                format!(
-                    "assertledger doctor {repo_arg} --runtime --allow-unsafe-execution --brief {lang_flag}"
-                ),
-                false,
-            ),
-        }
+            false,
+        );
     }
 
-    match lang {
-        Lang::Fr => push_step(
+    let (ai_label, ai_prompt) = match lang {
+        Lang::Fr => (
             "Dans votre assistant IA",
-            "\"Prouve mes derniers correctifs avec AssertLedger\"".to_string(),
-            true,
+            "\"Prouve mes derniers correctifs avec AssertLedger\"",
         ),
-        Lang::En => push_step(
+        Lang::En => (
             "In your AI assistant",
-            "\"Prove my latest bug fixes with AssertLedger\"".to_string(),
-            true,
+            "\"Prove my latest bug fixes with AssertLedger\"",
         ),
-    }
+    };
+    push_doctor_step(&mut lines, style, ai_label, ai_prompt.to_string(), true);
 
     lines
+}
+
+fn append_detected_frameworks(result: &Value, lang: Lang, lines: &mut Vec<String>) {
+    if result.get("schemaVersion").and_then(Value::as_str) != Some("3.0.0") {
+        return;
+    }
+    let Some(detected) = result.get("detectedFrameworks").and_then(Value::as_array) else {
+        return;
+    };
+    let prefix = match lang {
+        Lang::Fr => "Detecte",
+        Lang::En => "Detected",
+    };
+    for entry in detected {
+        let fw = entry.get("framework").and_then(Value::as_str).unwrap_or("");
+        let files: Vec<String> = entry
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(quote_repository_entry_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        lines.push(format!("{prefix} {fw}: {}", files.join(", ")));
+    }
+}
+
+fn append_static_doctor_footer(lang: Lang, style: Style, lines: &mut Vec<String>) {
+    lines.push(String::new());
+    match lang {
+        Lang::Fr => {
+            lines.push(
+                style
+                    .dim(
+                        "Limite d'execution : la verification locale reste UNSANDBOXED et exige votre accord explicite.",
+                    )
+                    .to_string(),
+            );
+            lines.push(
+                style
+                    .dim(
+                        "Ce diagnostic statique ne prouve pas encore une campagne ni la connexion MCP.",
+                    )
+                    .to_string(),
+            );
+        }
+        Lang::En => {
+            lines.push(
+                "Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization."
+                    .to_string(),
+            );
+            lines.push(
+                "This static diagnostic does not prove campaign evidence or MCP connectivity."
+                    .to_string(),
+            );
+        }
+    }
+    lines.push(String::new());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -526,28 +582,7 @@ pub(super) fn render_static_doctor_text(
         ],
     };
 
-    if result.get("schemaVersion").and_then(Value::as_str) == Some("3.0.0")
-        && let Some(detected) = result.get("detectedFrameworks").and_then(Value::as_array)
-    {
-        for entry in detected {
-            let fw = entry.get("framework").and_then(Value::as_str).unwrap_or("");
-            let files: Vec<String> = entry
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(quote_repository_entry_str)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let prefix = match lang {
-                Lang::Fr => "Detecte",
-                Lang::En => "Detected",
-            };
-            lines.push(format!("{prefix} {fw}: {}", files.join(", ")));
-        }
-    }
+    append_detected_frameworks(result, lang, &mut lines);
 
     if lang == Lang::En {
         let req_inputs: Vec<&str> = result
@@ -624,36 +659,7 @@ pub(super) fn render_static_doctor_text(
         });
     }
 
-    lines.push(String::new());
-    match lang {
-        Lang::Fr => {
-            lines.push(
-                style
-                    .dim(
-                        "Limite d'execution : la verification locale reste UNSANDBOXED et exige votre accord explicite.",
-                    )
-                    .to_string(),
-            );
-            lines.push(
-                style
-                    .dim(
-                        "Ce diagnostic statique ne prouve pas encore une campagne ni la connexion MCP.",
-                    )
-                    .to_string(),
-            );
-        }
-        Lang::En => {
-            lines.push(
-                "Execution limit: verification remains UNSANDBOXED trusted-local and requires explicit operator authorization."
-                    .to_string(),
-            );
-            lines.push(
-                "This static diagnostic does not prove campaign evidence or MCP connectivity."
-                    .to_string(),
-            );
-        }
-    }
-    lines.push(String::new());
+    append_static_doctor_footer(lang, style, &mut lines);
     let _ = stdout.write_all(lines.join("\n").as_bytes());
 }
 

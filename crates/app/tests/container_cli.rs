@@ -1,4 +1,9 @@
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "Integration test fixture helpers"
+)]
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};

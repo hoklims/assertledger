@@ -77,18 +77,173 @@ dependencies = [
 name = "assertledger"
 version = "3.18.0"
 dependencies = [
- "build-info-rs",
+ "assertledger-build-info",
+ "assertledger-contracts",
+ "assertledger-core",
+ "assertledger-diagnostics",
+ "assertledger-engine",
+ "assertledger-engine-runtime",
+ "assertledger-evaluation",
+ "assertledger-mcp",
+ "assertledger-version",
  "clap",
- "contracts-rs",
- "core-rs",
- "diagnostics-rs",
- "engine-rs",
- "engine-runtime-rs",
- "evaluation-rs",
- "mcp-rs",
  "serde_json",
  "tokio",
- "version-rs",
+]
+
+[[package]]
+name = "assertledger-build-info"
+version = "3.18.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "assertledger-contracts"
+version = "3.18.0"
+dependencies = [
+ "flate2",
+ "indexmap",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "assertledger-core"
+version = "3.18.0"
+dependencies = [
+ "assertledger-contracts",
+ "base64",
+ "ed25519-dalek",
+ "flate2",
+ "indexmap",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+ "url",
+]
+
+[[package]]
+name = "assertledger-diagnostics"
+version = "3.18.0"
+dependencies = [
+ "assertledger-contracts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "assertledger-engine"
+version = "3.18.0"
+dependencies = [
+ "assertledger-core",
+ "flate2",
+ "ignore",
+ "indexmap",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "unicode-id-start",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "assertledger-engine-runtime"
+version = "3.18.0"
+dependencies = [
+ "assertledger-contracts",
+ "assertledger-core",
+ "assertledger-engine",
+ "indexmap",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "assertledger-evaluation"
+version = "3.18.0"
+dependencies = [
+ "assertledger-core",
+ "base64",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "assertledger-mcp"
+version = "3.18.0"
+dependencies = [
+ "assertledger-build-info",
+ "assertledger-contracts",
+ "assertledger-core",
+ "assertledger-diagnostics",
+ "assertledger-engine",
+ "assertledger-engine-runtime",
+ "assertledger-version",
+ "indexmap",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "assertledger-proof-planner"
+version = "3.18.0"
+dependencies = [
+ "indexmap",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "assertledger-sdk"
+version = "3.18.0"
+dependencies = [
+ "assertledger-build-info",
+ "assertledger-contracts",
+ "assertledger-core",
+ "assertledger-diagnostics",
+ "assertledger-engine",
+ "assertledger-engine-runtime",
+ "assertledger-evaluation",
+ "assertledger-proof-planner",
+ "assertledger-version",
+ "base64",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "assertledger-version"
+version = "3.18.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -132,14 +287,6 @@ checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
 dependencies = [
  "memchr",
  "serde_core",
-]
-
-[[package]]
-name = "build-info-rs"
-version = "3.18.0"
-dependencies = [
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -226,36 +373,6 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
-
-[[package]]
-name = "contracts-rs"
-version = "3.18.0"
-dependencies = [
- "flate2",
- "indexmap",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "unicode-normalization",
-]
-
-[[package]]
-name = "core-rs"
-version = "3.18.0"
-dependencies = [
- "base64",
- "contracts-rs",
- "ed25519-dalek",
- "flate2",
- "indexmap",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "unicode-normalization",
- "url",
-]
 
 [[package]]
 name = "cow-utils"
@@ -354,15 +471,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "diagnostics-rs"
-version = "3.18.0"
-dependencies = [
- "contracts-rs",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -422,46 +530,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "engine-rs"
-version = "3.18.0"
-dependencies = [
- "core-rs",
- "flate2",
- "ignore",
- "indexmap",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "unicode-id-start",
- "unicode-normalization",
-]
-
-[[package]]
-name = "engine-runtime-rs"
-version = "3.18.0"
-dependencies = [
- "contracts-rs",
- "core-rs",
- "engine-rs",
- "indexmap",
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_parser",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,19 +543,6 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "evaluation-rs"
-version = "3.18.0"
-dependencies = [
- "base64",
- "core-rs",
- "ed25519-dalek",
- "serde",
- "serde_json",
- "sha2",
- "unicode-normalization",
 ]
 
 [[package]]
@@ -922,24 +977,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "mcp-rs"
-version = "3.18.0"
-dependencies = [
- "build-info-rs",
- "contracts-rs",
- "core-rs",
- "diagnostics-rs",
- "engine-rs",
- "engine-runtime-rs",
- "indexmap",
- "rmcp",
- "serde",
- "serde_json",
- "tokio",
- "version-rs",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1352,16 +1389,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proof-planner-rs"
-version = "3.18.0"
-dependencies = [
- "indexmap",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1503,26 +1530,6 @@ dependencies = [
  "quote",
  "serde_derive_internals",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "sdk-rs"
-version = "3.18.0"
-dependencies = [
- "base64",
- "build-info-rs",
- "contracts-rs",
- "core-rs",
- "diagnostics-rs",
- "ed25519-dalek",
- "engine-rs",
- "engine-runtime-rs",
- "evaluation-rs",
- "proof-planner-rs",
- "serde",
- "serde_json",
- "tokio",
- "version-rs",
 ]
 
 [[package]]
@@ -1949,13 +1956,6 @@ dependencies = [
  "getrandom",
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "version-rs"
-version = "3.18.0"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]

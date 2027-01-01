@@ -1,43 +1,43 @@
-#![forbid(unsafe_code)]
-
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
-use clap::ArgMatches;
-use core_rs::benchmark::{
+use assertledger_core::benchmark::{
     create_agentic_benchmark, replay_agentic_benchmark, replay_agentic_benchmark_acquisition,
 };
-use core_rs::contracts::parsers::manifest::parse_versioned_evidence_manifest;
-use core_rs::contracts::qualification::validate_qualification_expected_domain;
-use core_rs::corpus::{create_agentic_corpus_allocation, replay_agentic_corpus_allocation};
-use core_rs::evidence::replay_evidence_manifest;
-use core_rs::export::{
+use assertledger_core::contracts::parsers::manifest::parse_versioned_evidence_manifest;
+use assertledger_core::contracts::qualification::validate_qualification_expected_domain;
+use assertledger_core::corpus::{
+    create_agentic_corpus_allocation, replay_agentic_corpus_allocation,
+};
+use assertledger_core::evidence::replay_evidence_manifest;
+use assertledger_core::export::{
     create_evidence_export, create_evidence_provider_manifest, replay_evidence_export,
 };
-use core_rs::profile::{
+use assertledger_core::profile::{
     create_agentic_profile, create_agentic_profile_v2, replay_agentic_profile,
     replay_agentic_profile_v2,
 };
-use core_rs::qualification::{
+use assertledger_core::qualification::{
     admit_qualification_ci, replay_qualification_receipt, seal_qualification_plan,
 };
+use clap::ArgMatches;
 use serde_json::{Value, json};
 
 use crate::units::brief::{self, Lang};
+use crate::units::cli_common::{
+    InputOutcome, collect_command_argv, optional_flag_os, positional_arguments_os, read_json_input,
+    resolve_command, write_json_value,
+};
 use crate::units::cli_misc::{
     AGENTIC_BENCHMARK_REQUEST_FIELDS, AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS,
     AGENTIC_PROFILE_REQUEST_FIELDS, AGENTIC_PROFILE_V2_REQUEST_FIELDS,
-    EVIDENCE_EXPORT_REQUEST_FIELDS, QUALIFICATION_PLAN_FIELDS, format_v8_json_parse_error,
-    format_zod_issues_json_object_error, format_zod_pretty_object_error,
+    EVIDENCE_EXPORT_REQUEST_FIELDS, QUALIFICATION_PLAN_FIELDS, format_zod_issues_json_object_error,
+    format_zod_pretty_object_error,
 };
 use crate::units::tty::{self, Style};
 use crate::units::usage::USAGE;
-
-/// Matches `MAXIMUM_JSON_INPUT_BYTES` in `src/cli.ts:134`.
-const MAXIMUM_JSON_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 fn is_core_command(name: &str) -> bool {
     matches!(
@@ -59,222 +59,6 @@ fn is_core_command(name: &str) -> bool {
             | "corpus-allocate"
             | "corpus-allocation-replay"
     )
-}
-
-/// Resolves positional arguments and top-level command identically to `src/cli.ts:759-762`.
-fn resolve_command(argv: &[OsString]) -> Option<String> {
-    let first = argv.first().and_then(|arg| arg.to_str());
-    if matches!(first, Some("--help" | "-h" | "--version" | "-v")) {
-        return None;
-    }
-    argv.iter()
-        .find(|arg| !arg.to_str().is_some_and(|text| text.starts_with("--")))
-        .and_then(|arg| arg.to_str())
-        .map(ToOwned::to_owned)
-}
-
-fn positional_arguments(argv: &[OsString], value_flags: &[&str]) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut index = 0;
-    while index < argv.len() {
-        let argument = argv[index].to_string_lossy();
-        if value_flags.iter().any(|flag| *flag == argument.as_ref()) {
-            index += 2;
-        } else {
-            if !argument.starts_with("--") {
-                values.push(argument.into_owned());
-            }
-            index += 1;
-        }
-    }
-    values
-}
-
-fn optional_flag(argv: &[OsString], name: &str) -> Result<Option<String>, String> {
-    let Some(index) = argv
-        .iter()
-        .position(|arg| arg.to_str().is_some_and(|text| text == name))
-    else {
-        return Ok(None);
-    };
-    let value = argv.get(index + 1).and_then(|arg| arg.to_str());
-    match value {
-        Some(v) if !v.starts_with("--") => Ok(Some(v.to_owned())),
-        _ => {
-            let suffix = name
-                .trim_start_matches("--")
-                .to_ascii_uppercase()
-                .replace('-', "_");
-            Err(format!("MISSING_{suffix}"))
-        }
-    }
-}
-
-/// Lexical path resolution matching Node's `path.resolve(cwd, argument)`.
-fn resolve_path_like_node(cwd: &Path, argument: &str) -> PathBuf {
-    let input = Path::new(argument);
-    let mut resolved = if input.is_absolute() {
-        PathBuf::new()
-    } else {
-        cwd.to_path_buf()
-    };
-
-    for component in input.components() {
-        match component {
-            Component::Prefix(prefix) => {
-                resolved = PathBuf::from(prefix.as_os_str());
-            }
-            Component::RootDir => {
-                resolved.push(component.as_os_str());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(part) => {
-                resolved.push(part);
-            }
-        }
-    }
-    resolved
-}
-
-enum InputOutcome {
-    Value(Value),
-    Exit(ExitCode),
-}
-
-fn read_json_input(
-    argument: Option<&str>,
-    cwd: &Path,
-    stdin_cache: &mut Option<Vec<u8>>,
-    stderr: &mut impl Write,
-) -> InputOutcome {
-    let raw_bytes = match argument {
-        None | Some("-") => {
-            if let Some(cached) = stdin_cache.as_ref() {
-                cached.clone()
-            } else {
-                let mut buf = Vec::new();
-                let mut limited = io::stdin()
-                    .lock()
-                    .take((MAXIMUM_JSON_INPUT_BYTES + 1) as u64);
-                if let Err(err) = limited.read_to_end(&mut buf) {
-                    let _ = writeln!(stderr, "{err}");
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-                *stdin_cache = Some(buf.clone());
-                buf
-            }
-        }
-        Some(path_arg) => {
-            let resolved = resolve_path_like_node(cwd, path_arg);
-            match fs::metadata(&resolved) {
-                Ok(meta) => {
-                    if meta.is_dir() {
-                        let _ = writeln!(
-                            stderr,
-                            "EISDIR: illegal operation on a directory, read '{}'",
-                            resolved.display()
-                        );
-                        return InputOutcome::Exit(ExitCode::from(5));
-                    }
-                    if meta.len() > MAXIMUM_JSON_INPUT_BYTES as u64 {
-                        let _ = writeln!(stderr, "JSON_INPUT_TOO_LARGE");
-                        return InputOutcome::Exit(ExitCode::from(4));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let _ = writeln!(
-                        stderr,
-                        "ENOENT: no such file or directory, stat '{}'",
-                        resolved.display()
-                    );
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-                Err(err) => {
-                    let _ = writeln!(stderr, "{err}");
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-            }
-            match fs::read(&resolved) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    let _ = writeln!(stderr, "{err}");
-                    return InputOutcome::Exit(ExitCode::from(5));
-                }
-            }
-        }
-    };
-
-    if raw_bytes.len() > MAXIMUM_JSON_INPUT_BYTES {
-        let _ = writeln!(stderr, "JSON_INPUT_TOO_LARGE");
-        return InputOutcome::Exit(ExitCode::from(4));
-    }
-
-    let text = match String::from_utf8(raw_bytes) {
-        Ok(text) => text,
-        Err(err) => {
-            let _ = writeln!(stderr, "{err}");
-            return InputOutcome::Exit(ExitCode::from(4));
-        }
-    };
-    if text.trim().is_empty() {
-        let _ = writeln!(stderr, "JSON input is required");
-        return InputOutcome::Exit(ExitCode::from(4));
-    }
-
-    match serde_json::from_str::<Value>(&text) {
-        Ok(value) => InputOutcome::Value(value),
-        Err(err) => {
-            if let Some(message) = format_v8_json_parse_error(&text) {
-                let _ = writeln!(stderr, "{message}");
-            } else {
-                let _ = writeln!(stderr, "{err}");
-            }
-            InputOutcome::Exit(ExitCode::from(4))
-        }
-    }
-}
-
-/// Normalizes integral `f64` JSON numbers so `serde_json::to_string` matches JS `JSON.stringify`
-/// (e.g., `3041.0` -> `3041`, `-0.0` -> `0`, while preserving non-integral floats like `1.5`).
-fn normalize_js_numbers(value: &mut Value) {
-    match value {
-        Value::Number(num) => {
-            if let Some(f) = num.as_f64()
-                && f.is_finite()
-                && f.fract() == 0.0
-                && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
-            {
-                let int = if f == 0.0 { 0i64 } else { f as i64 };
-                *num = serde_json::Number::from(int);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                normalize_js_numbers(item);
-            }
-        }
-        Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                normalize_js_numbers(v);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn write_json_value(stdout: &mut impl Write, value: &Value) -> ExitCode {
-    let mut normalized = value.clone();
-    normalize_js_numbers(&mut normalized);
-    match serde_json::to_string(&normalized) {
-        Ok(serialized) => {
-            let _ = writeln!(stdout, "{serialized}");
-            ExitCode::SUCCESS
-        }
-        Err(_) => ExitCode::from(5),
-    }
 }
 
 fn replay_valid_exit_code(value: &Value) -> ExitCode {
@@ -323,10 +107,11 @@ fn qualification_decision_exit_code(decision: &str) -> ExitCode {
 }
 
 fn build_provider_manifest() -> Result<Value, String> {
-    let source_revision = serde_json::to_value(build_info_rs::ASSERTLEDGER_SOURCE_REVISION)
-        .map_err(|err| err.to_string())?;
+    let source_revision =
+        serde_json::to_value(assertledger_build_info::ASSERTLEDGER_SOURCE_REVISION)
+            .map_err(|err| err.to_string())?;
     let identity = json!({
-        "version": version_rs::ASSERTLEDGER_VERSION,
+        "version": assertledger_version::ASSERTLEDGER_VERSION,
         "sourceRevision": source_revision,
         "adapters": [
             {
@@ -396,16 +181,16 @@ fn handle_command(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> Option<ExitCode> {
-    handle_command_with_tty(
-        command,
+    let mut ctx = CoreExecCtx {
         argv,
         cwd,
         stdin_cache,
         stdout,
         stderr,
-        false,
-        false,
-    )
+        is_tty: false,
+        use_color: false,
+    };
+    handle_command_with_tty(command, &mut ctx)
 }
 
 const QUALIFICATION_PLAN_USAGE: &str = "\
@@ -446,484 +231,425 @@ fn core_subcommand_help_text(command: &str) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_command_with_tty(
-    command: &str,
-    argv: &[OsString],
-    cwd: &Path,
-    stdin_cache: &mut Option<Vec<u8>>,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
+struct CoreExecCtx<'a, WOut, WErr> {
+    argv: &'a [OsString],
+    cwd: &'a Path,
+    stdin_cache: &'a mut Option<Vec<u8>>,
+    stdout: &'a mut WOut,
+    stderr: &'a mut WErr,
     is_tty: bool,
     use_color: bool,
-) -> Option<ExitCode> {
-    if argv.get(1..).is_some_and(|rest| {
-        rest.iter()
-            .any(|a| a.as_os_str() == OsStr::new("--help") || a.as_os_str() == OsStr::new("-h"))
-    }) {
-        let _ = stdout.write_all(core_subcommand_help_text(command).as_bytes());
-        return Some(ExitCode::SUCCESS);
+}
+
+fn parse_replay_lang(argv: &[OsString]) -> Result<Option<Lang>, ()> {
+    let mut explicit_lang: Option<Lang> = None;
+    let mut idx = 1;
+    while let Some(arg) = argv.get(idx) {
+        if let Some(text) = arg.to_str() {
+            if text == "--lang" {
+                let Some(val) = argv.get(idx + 1).and_then(|v| v.to_str()) else {
+                    return Err(());
+                };
+                if val.starts_with('-') || explicit_lang.is_some() {
+                    return Err(());
+                }
+                explicit_lang = Some(brief::parse_lang(val).map_err(|_| ())?);
+                idx += 2;
+                continue;
+            } else if let Some(val) = text.strip_prefix("--lang=") {
+                if explicit_lang.is_some() {
+                    return Err(());
+                }
+                explicit_lang = Some(brief::parse_lang(val).map_err(|_| ())?);
+            }
+        }
+        idx += 1;
     }
+    Ok(explicit_lang)
+}
 
-    let positional = positional_arguments(argv, &[]);
-    let json_flag = argv.iter().any(|a| a.as_os_str() == OsStr::new("--json"));
+fn emit_replay_output<WOut: Write, WErr: Write>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+    input: &Value,
+    result: &Value,
+    manifest_arg: Option<&str>,
+    brief_flag: bool,
+    json_flag: bool,
+    lang: Lang,
+) {
+    let artifact_digest = input.get("artifactDigest").and_then(Value::as_str);
+    if brief_flag {
+        let rendered = brief::render_replay_brief(input, result, lang, manifest_arg);
+        let _ = ctx.stdout.write_all(rendered.as_bytes());
+    } else if !json_flag && ctx.is_tty {
+        let rendered = render_replay_human(result, manifest_arg, artifact_digest, ctx.use_color);
+        let _ = ctx.stdout.write_all(rendered.as_bytes());
+    } else {
+        let _ = write_json_value(ctx.stdout, result);
+    }
+}
 
-    match command {
-        "provider" => match build_provider_manifest() {
-            Ok(manifest) => Some(write_json_value(stdout, &manifest)),
+fn handle_replay_command<WOut: Write, WErr: Write>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+    json_flag: bool,
+) -> Option<ExitCode> {
+    let brief_flag = ctx
+        .argv
+        .iter()
+        .any(|a| a.as_os_str() == OsStr::new("--brief"));
+    let Ok(explicit_lang) = parse_replay_lang(ctx.argv) else {
+        let _ = ctx.stderr.write_all(USAGE.as_bytes());
+        return Some(ExitCode::from(64));
+    };
+    if brief_flag && json_flag {
+        let _ = ctx.stderr.write_all(USAGE.as_bytes());
+        return Some(ExitCode::from(64));
+    }
+    let lang = brief::resolve_lang(explicit_lang);
+    let replay_pos = positional_arguments_os(ctx.argv, &["--lang"]);
+    let manifest_arg = replay_pos.get(1).map(String::as_str);
+    let input = match read_json_input(manifest_arg, ctx.cwd, ctx.stdin_cache, ctx.stderr) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+
+    if parse_versioned_evidence_manifest(&input).is_err() {
+        let result = json!({
+            "valid": false,
+            "schemaValid": false,
+            "decisionDigestValid": false,
+            "artifactDigestValid": false,
+            "decisionSemanticsValid": false,
+        });
+        emit_replay_output(
+            ctx,
+            &input,
+            &result,
+            manifest_arg,
+            brief_flag,
+            json_flag,
+            lang,
+        );
+        return Some(ExitCode::from(4));
+    }
+    let replayed = replay_evidence_manifest(&input);
+    let result = json!({
+        "valid": replayed.valid,
+        "schemaValid": true,
+        "decisionDigestValid": replayed.decision_digest_valid,
+        "artifactDigestValid": replayed.artifact_digest_valid,
+        "decisionSemanticsValid": replayed.decision_semantics_valid,
+    });
+    emit_replay_output(
+        ctx,
+        &input,
+        &result,
+        manifest_arg,
+        brief_flag,
+        json_flag,
+        lang,
+    );
+    Some(if replayed.valid {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(4)
+    })
+}
+
+fn handle_qualification_plan<WOut: Write, WErr: Write>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+    positional: &[String],
+) -> Option<ExitCode> {
+    let rest = ctx.argv.get(1..).unwrap_or(&[]);
+    let non_json_count = rest
+        .iter()
+        .filter(|item| item.as_os_str() != OsStr::new("--json"))
+        .count();
+    let unknown_flag = rest.iter().any(|item| {
+        item.to_str()
+            .is_some_and(|text| text.starts_with("--") && text != "--json")
+    });
+    if non_json_count > 1 || unknown_flag {
+        let _ = ctx.stderr.write_all(USAGE.as_bytes());
+        return Some(ExitCode::from(64));
+    }
+    let input = match read_json_input(
+        positional.get(1).map(String::as_str),
+        ctx.cwd,
+        ctx.stdin_cache,
+        ctx.stderr,
+    ) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+    match seal_qualification_plan(&input) {
+        Ok(sealed) => match serde_json::to_string(&sealed) {
+            Ok(serialized) => {
+                let _ = writeln!(ctx.stdout, "{serialized}");
+                Some(ExitCode::SUCCESS)
+            }
             Err(_) => None,
         },
-        "replay" => {
-            let brief_flag = argv.iter().any(|a| a.as_os_str() == OsStr::new("--brief"));
-            let mut explicit_lang: Option<Lang> = None;
-            let mut lang_error = false;
-            let mut idx = 1;
-            while idx < argv.len() {
-                if let Some(text) = argv[idx].to_str() {
-                    if text == "--lang" {
-                        match argv.get(idx + 1).and_then(|v| v.to_str()) {
-                            Some(val) if !val.starts_with('-') => match brief::parse_lang(val) {
-                                Ok(l) if explicit_lang.is_none() => {
-                                    explicit_lang = Some(l);
-                                    idx += 2;
-                                    continue;
-                                }
-                                _ => {
-                                    lang_error = true;
-                                    break;
-                                }
-                            },
-                            _ => {
-                                lang_error = true;
-                                break;
-                            }
-                        }
-                    } else if let Some(val) = text.strip_prefix("--lang=") {
-                        match brief::parse_lang(val) {
-                            Ok(l) if explicit_lang.is_none() => {
-                                explicit_lang = Some(l);
-                            }
-                            _ => {
-                                lang_error = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                idx += 1;
-            }
-            if lang_error || (brief_flag && json_flag) {
-                let _ = stderr.write_all(USAGE.as_bytes());
-                return Some(ExitCode::from(64));
-            }
-            let lang = brief::resolve_lang(explicit_lang);
-            let replay_pos = positional_arguments(argv, &["--lang"]);
-            let manifest_arg = replay_pos.get(1).map(String::as_str);
-            let input = match read_json_input(manifest_arg, cwd, stdin_cache, stderr) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let artifact_digest = input.get("artifactDigest").and_then(Value::as_str);
+        Err(_) => {
+            let message = format_zod_issues_json_object_error(&input, QUALIFICATION_PLAN_FIELDS)?;
+            let _ = writeln!(ctx.stderr, "{message}");
+            Some(ExitCode::from(5))
+        }
+    }
+}
 
-            if parse_versioned_evidence_manifest(&input).is_err() {
-                let result = json!({
-                    "valid": false,
-                    "schemaValid": false,
-                    "decisionDigestValid": false,
-                    "artifactDigestValid": false,
-                    "decisionSemanticsValid": false,
-                });
-                if brief_flag {
-                    let rendered = brief::render_replay_brief(&input, &result, lang, manifest_arg);
-                    let _ = stdout.write_all(rendered.as_bytes());
-                } else if !json_flag && is_tty {
-                    let rendered =
-                        render_replay_human(&result, manifest_arg, artifact_digest, use_color);
-                    let _ = stdout.write_all(rendered.as_bytes());
-                } else {
-                    let _ = write_json_value(stdout, &result);
-                }
-                return Some(ExitCode::from(4));
+fn handle_qualification_replay<WOut: Write, WErr: Write>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+) -> Option<ExitCode> {
+    let domain_path = match optional_flag_os(ctx.argv, "--domain") {
+        Ok(path) => path,
+        Err(code) => {
+            let _ = writeln!(ctx.stderr, "{code}");
+            return Some(ExitCode::from(4));
+        }
+    };
+    let args = positional_arguments_os(ctx.argv, &["--domain"]);
+    let unknown_flag = ctx.argv.get(1..).unwrap_or(&[]).iter().any(|item| {
+        item.to_str()
+            .is_some_and(|text| text.starts_with("--") && text != "--domain" && text != "--json")
+    });
+    if args.len() > 2 || unknown_flag {
+        let _ = ctx.stderr.write_all(USAGE.as_bytes());
+        return Some(ExitCode::from(64));
+    }
+    let domain = match domain_path {
+        None => None,
+        Some(path) => {
+            let domain_json =
+                match read_json_input(Some(&path), ctx.cwd, ctx.stdin_cache, ctx.stderr) {
+                    InputOutcome::Value(v) => v,
+                    InputOutcome::Exit(code) => return Some(code),
+                };
+            match validate_qualification_expected_domain(&domain_json) {
+                Ok(parsed) => Some(parsed),
+                Err(_) => return None,
             }
-            let replayed = replay_evidence_manifest(&input);
-            let result = json!({
-                "valid": replayed.valid,
-                "schemaValid": true,
-                "decisionDigestValid": replayed.decision_digest_valid,
-                "artifactDigestValid": replayed.artifact_digest_valid,
-                "decisionSemanticsValid": replayed.decision_semantics_valid,
-            });
-            if brief_flag {
-                let rendered = brief::render_replay_brief(&input, &result, lang, manifest_arg);
-                let _ = stdout.write_all(rendered.as_bytes());
-            } else if !json_flag && is_tty {
-                let rendered =
-                    render_replay_human(&result, manifest_arg, artifact_digest, use_color);
-                let _ = stdout.write_all(rendered.as_bytes());
-            } else {
-                let _ = write_json_value(stdout, &result);
-            }
-            Some(if replayed.valid {
+        }
+    };
+    let receipt_json = match read_json_input(
+        args.get(1).map(String::as_str),
+        ctx.cwd,
+        ctx.stdin_cache,
+        ctx.stderr,
+    ) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+    let result = replay_qualification_receipt(&receipt_json, domain.as_ref());
+    match serde_json::to_string(&result) {
+        Ok(serialized) => {
+            let _ = writeln!(ctx.stdout, "{serialized}");
+            Some(if result.valid {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(4)
             })
         }
-        "export" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match create_evidence_export(&input) {
-                Ok(out) => Some(write_json_value(stdout, &out)),
-                Err(_) => {
-                    let message = format_zod_pretty_object_error(
-                        "EVIDENCE_EXPORT_REQUEST_INVALID",
-                        &input,
-                        EVIDENCE_EXPORT_REQUEST_FIELDS,
-                    )?;
-                    let _ = writeln!(stderr, "{message}");
-                    Some(ExitCode::from(4))
-                }
+        Err(_) => None,
+    }
+}
+
+fn handle_qualification_ci<WOut: Write, WErr: Write>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+) -> Option<ExitCode> {
+    let observation_path = match optional_flag_os(ctx.argv, "--observation") {
+        Ok(path) => path,
+        Err(code) => {
+            let _ = writeln!(ctx.stderr, "{code}");
+            return Some(ExitCode::from(4));
+        }
+    };
+    let args = positional_arguments_os(ctx.argv, &["--observation"]);
+    let unknown_flag = ctx.argv.get(1..).unwrap_or(&[]).iter().any(|item| {
+        item.to_str().is_some_and(|text| {
+            text.starts_with("--") && text != "--observation" && text != "--json"
+        })
+    });
+    let Some(obs_path) = observation_path else {
+        let _ = ctx.stderr.write_all(USAGE.as_bytes());
+        return Some(ExitCode::from(64));
+    };
+    if args.len() > 2 || unknown_flag {
+        let _ = ctx.stderr.write_all(USAGE.as_bytes());
+        return Some(ExitCode::from(64));
+    }
+    let receipt_json = match read_json_input(
+        args.get(1).map(String::as_str),
+        ctx.cwd,
+        ctx.stdin_cache,
+        ctx.stderr,
+    ) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+    let obs_json = match read_json_input(Some(&obs_path), ctx.cwd, ctx.stdin_cache, ctx.stderr) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+    match admit_qualification_ci(&receipt_json, &obs_json) {
+        Ok(result) => match serde_json::to_string(&result) {
+            Ok(serialized) => {
+                let _ = writeln!(ctx.stdout, "{serialized}");
+                Some(qualification_decision_exit_code(&result.decision))
             }
+            Err(_) => None,
+        },
+        Err(err) if err.to_string() == "QUALIFICATION_SOURCE_RECEIPT_INVALID" => {
+            let _ = writeln!(ctx.stderr, "QUALIFICATION_SOURCE_RECEIPT_INVALID");
+            Some(ExitCode::from(5))
         }
-        "export-replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let result = replay_evidence_export(&input);
-            let _ = write_json_value(stdout, &result);
-            Some(replay_valid_exit_code(&result))
+        Err(_) => None,
+    }
+}
+
+fn run_json_create_command<WOut: Write, WErr: Write, E>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+    positional: &[String],
+    create_fn: fn(&Value) -> Result<Value, E>,
+    exit_fn: fn(&Value) -> ExitCode,
+    err_code: &str,
+    fields: &[crate::units::cli_misc::ZodFieldSpec],
+) -> Option<ExitCode> {
+    let input = match read_json_input(
+        positional.get(1).map(String::as_str),
+        ctx.cwd,
+        ctx.stdin_cache,
+        ctx.stderr,
+    ) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+    match create_fn(&input) {
+        Ok(out) => {
+            let write_code = write_json_value(ctx.stdout, &out);
+            let status_code = exit_fn(&out);
+            Some(if status_code == ExitCode::SUCCESS {
+                write_code
+            } else {
+                status_code
+            })
         }
-        "qualification-plan" => {
-            let rest = argv.get(1..).unwrap_or(&[]);
-            let non_json_count = rest
-                .iter()
-                .filter(|item| item.as_os_str() != OsStr::new("--json"))
-                .count();
-            let unknown_flag = rest.iter().any(|item| {
-                item.to_str()
-                    .is_some_and(|text| text.starts_with("--") && text != "--json")
-            });
-            if non_json_count > 1 || unknown_flag {
-                let _ = stderr.write_all(USAGE.as_bytes());
-                return Some(ExitCode::from(64));
-            }
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match seal_qualification_plan(&input) {
-                Ok(sealed) => match serde_json::to_string(&sealed) {
-                    Ok(serialized) => {
-                        let _ = writeln!(stdout, "{serialized}");
-                        Some(ExitCode::SUCCESS)
-                    }
-                    Err(_) => None,
-                },
-                Err(_) => {
-                    let message =
-                        format_zod_issues_json_object_error(&input, QUALIFICATION_PLAN_FIELDS)?;
-                    let _ = writeln!(stderr, "{message}");
-                    Some(ExitCode::from(5))
-                }
-            }
+        Err(_) => {
+            let message = format_zod_pretty_object_error(err_code, &input, fields)?;
+            let _ = writeln!(ctx.stderr, "{message}");
+            Some(ExitCode::from(4))
         }
-        "qualification-replay" => {
-            let domain_path = match optional_flag(argv, "--domain") {
-                Ok(path) => path,
-                Err(code) => {
-                    let _ = writeln!(stderr, "{code}");
-                    return Some(ExitCode::from(4));
-                }
-            };
-            let args = positional_arguments(argv, &["--domain"]);
-            let unknown_flag = argv.get(1..).unwrap_or(&[]).iter().any(|item| {
-                item.to_str().is_some_and(|text| {
-                    text.starts_with("--") && text != "--domain" && text != "--json"
-                })
-            });
-            if args.len() > 2 || unknown_flag {
-                let _ = stderr.write_all(USAGE.as_bytes());
-                return Some(ExitCode::from(64));
-            }
-            let domain = match domain_path {
-                None => None,
-                Some(path) => {
-                    let domain_json = match read_json_input(Some(&path), cwd, stdin_cache, stderr) {
-                        InputOutcome::Value(v) => v,
-                        InputOutcome::Exit(code) => return Some(code),
-                    };
-                    match validate_qualification_expected_domain(&domain_json) {
-                        Ok(parsed) => Some(parsed),
-                        Err(_) => return None,
-                    }
-                }
-            };
-            let receipt_json =
-                match read_json_input(args.get(1).map(String::as_str), cwd, stdin_cache, stderr) {
-                    InputOutcome::Value(v) => v,
-                    InputOutcome::Exit(code) => return Some(code),
-                };
-            let result = replay_qualification_receipt(&receipt_json, domain.as_ref());
-            match serde_json::to_string(&result) {
-                Ok(serialized) => {
-                    let _ = writeln!(stdout, "{serialized}");
-                    Some(if result.valid {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(4)
-                    })
-                }
-                Err(_) => None,
-            }
-        }
-        "qualification-ci" => {
-            let observation_path = match optional_flag(argv, "--observation") {
-                Ok(path) => path,
-                Err(code) => {
-                    let _ = writeln!(stderr, "{code}");
-                    return Some(ExitCode::from(4));
-                }
-            };
-            let args = positional_arguments(argv, &["--observation"]);
-            let unknown_flag = argv.get(1..).unwrap_or(&[]).iter().any(|item| {
-                item.to_str().is_some_and(|text| {
-                    text.starts_with("--") && text != "--observation" && text != "--json"
-                })
-            });
-            let Some(obs_path) = observation_path else {
-                let _ = stderr.write_all(USAGE.as_bytes());
-                return Some(ExitCode::from(64));
-            };
-            if args.len() > 2 || unknown_flag {
-                let _ = stderr.write_all(USAGE.as_bytes());
-                return Some(ExitCode::from(64));
-            }
-            let receipt_json =
-                match read_json_input(args.get(1).map(String::as_str), cwd, stdin_cache, stderr) {
-                    InputOutcome::Value(v) => v,
-                    InputOutcome::Exit(code) => return Some(code),
-                };
-            let obs_json = match read_json_input(Some(&obs_path), cwd, stdin_cache, stderr) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match admit_qualification_ci(&receipt_json, &obs_json) {
-                Ok(result) => match serde_json::to_string(&result) {
-                    Ok(serialized) => {
-                        let _ = writeln!(stdout, "{serialized}");
-                        Some(qualification_decision_exit_code(&result.decision))
-                    }
-                    Err(_) => None,
-                },
-                Err(err) if err.to_string() == "QUALIFICATION_SOURCE_RECEIPT_INVALID" => {
-                    let _ = writeln!(stderr, "QUALIFICATION_SOURCE_RECEIPT_INVALID");
-                    Some(ExitCode::from(5))
-                }
-                Err(_) => None,
-            }
-        }
-        "profile" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match create_agentic_profile(&input) {
-                Ok(out) => {
-                    let _ = write_json_value(stdout, &out);
-                    Some(profile_exit_code(&out))
-                }
-                Err(_) => {
-                    let message = format_zod_pretty_object_error(
-                        "AGENTIC_PROFILE_REQUEST_INVALID",
-                        &input,
-                        AGENTIC_PROFILE_REQUEST_FIELDS,
-                    )?;
-                    let _ = writeln!(stderr, "{message}");
-                    Some(ExitCode::from(4))
-                }
-            }
-        }
-        "profile-replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let result = replay_agentic_profile(&input);
-            let _ = write_json_value(stdout, &result);
-            Some(replay_valid_exit_code(&result))
-        }
-        "profile-v2" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match create_agentic_profile_v2(&input) {
-                Ok(out) => {
-                    let _ = write_json_value(stdout, &out);
-                    Some(profile_exit_code(&out))
-                }
-                Err(_) => {
-                    let message = format_zod_pretty_object_error(
-                        "AGENTIC_PROFILE_V2_REQUEST_INVALID",
-                        &input,
-                        AGENTIC_PROFILE_V2_REQUEST_FIELDS,
-                    )?;
-                    let _ = writeln!(stderr, "{message}");
-                    Some(ExitCode::from(4))
-                }
-            }
-        }
-        "profile-v2-replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let result = replay_agentic_profile_v2(&input);
-            let _ = write_json_value(stdout, &result);
-            Some(replay_valid_exit_code(&result))
-        }
-        "benchmark" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match create_agentic_benchmark(&input) {
-                Ok(out) => {
-                    let _ = write_json_value(stdout, &out);
-                    Some(benchmark_exit_code(&out))
-                }
-                Err(_) => {
-                    let message = format_zod_pretty_object_error(
-                        "AGENTIC_BENCHMARK_REQUEST_INVALID",
-                        &input,
-                        AGENTIC_BENCHMARK_REQUEST_FIELDS,
-                    )?;
-                    let _ = writeln!(stderr, "{message}");
-                    Some(ExitCode::from(4))
-                }
-            }
-        }
-        "benchmark-replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let result = replay_agentic_benchmark(&input);
-            let _ = write_json_value(stdout, &result);
-            Some(replay_valid_exit_code(&result))
-        }
+    }
+}
+
+fn run_json_replay_command<WOut: Write, WErr: Write>(
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+    positional: &[String],
+    replay_fn: fn(&Value) -> Value,
+) -> Option<ExitCode> {
+    let input = match read_json_input(
+        positional.get(1).map(String::as_str),
+        ctx.cwd,
+        ctx.stdin_cache,
+        ctx.stderr,
+    ) {
+        InputOutcome::Value(v) => v,
+        InputOutcome::Exit(code) => return Some(code),
+    };
+    let result = replay_fn(&input);
+    let _ = write_json_value(ctx.stdout, &result);
+    Some(replay_valid_exit_code(&result))
+}
+
+fn always_success(_value: &Value) -> ExitCode {
+    ExitCode::SUCCESS
+}
+
+fn handle_command_with_tty<WOut: Write, WErr: Write>(
+    command: &str,
+    ctx: &mut CoreExecCtx<'_, WOut, WErr>,
+) -> Option<ExitCode> {
+    if ctx.argv.get(1..).is_some_and(|rest| {
+        rest.iter()
+            .any(|a| a.as_os_str() == OsStr::new("--help") || a.as_os_str() == OsStr::new("-h"))
+    }) {
+        let _ = ctx
+            .stdout
+            .write_all(core_subcommand_help_text(command).as_bytes());
+        return Some(ExitCode::SUCCESS);
+    }
+
+    let positional = positional_arguments_os(ctx.argv, &[]);
+    let json_flag = ctx
+        .argv
+        .iter()
+        .any(|a| a.as_os_str() == OsStr::new("--json"));
+
+    match command {
+        "provider" => match build_provider_manifest() {
+            Ok(manifest) => Some(write_json_value(ctx.stdout, &manifest)),
+            Err(_) => None,
+        },
+        "replay" => handle_replay_command(ctx, json_flag),
+        "qualification-plan" => handle_qualification_plan(ctx, &positional),
+        "qualification-replay" => handle_qualification_replay(ctx),
+        "qualification-ci" => handle_qualification_ci(ctx),
+        "export" => run_json_create_command(
+            ctx,
+            &positional,
+            create_evidence_export,
+            always_success,
+            "EVIDENCE_EXPORT_REQUEST_INVALID",
+            EVIDENCE_EXPORT_REQUEST_FIELDS,
+        ),
+        "export-replay" => run_json_replay_command(ctx, &positional, replay_evidence_export),
+        "profile" => run_json_create_command(
+            ctx,
+            &positional,
+            create_agentic_profile,
+            profile_exit_code,
+            "AGENTIC_PROFILE_REQUEST_INVALID",
+            AGENTIC_PROFILE_REQUEST_FIELDS,
+        ),
+        "profile-replay" => run_json_replay_command(ctx, &positional, replay_agentic_profile),
+        "profile-v2" => run_json_create_command(
+            ctx,
+            &positional,
+            create_agentic_profile_v2,
+            profile_exit_code,
+            "AGENTIC_PROFILE_V2_REQUEST_INVALID",
+            AGENTIC_PROFILE_V2_REQUEST_FIELDS,
+        ),
+        "profile-v2-replay" => run_json_replay_command(ctx, &positional, replay_agentic_profile_v2),
+        "benchmark" => run_json_create_command(
+            ctx,
+            &positional,
+            create_agentic_benchmark,
+            benchmark_exit_code,
+            "AGENTIC_BENCHMARK_REQUEST_INVALID",
+            AGENTIC_BENCHMARK_REQUEST_FIELDS,
+        ),
+        "benchmark-replay" => run_json_replay_command(ctx, &positional, replay_agentic_benchmark),
         "benchmark-acquire-replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let result = replay_agentic_benchmark_acquisition(&input);
-            let _ = write_json_value(stdout, &result);
-            Some(replay_valid_exit_code(&result))
+            run_json_replay_command(ctx, &positional, replay_agentic_benchmark_acquisition)
         }
-        "corpus-allocate" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            match create_agentic_corpus_allocation(&input) {
-                Ok(out) => Some(write_json_value(stdout, &out)),
-                Err(_) => {
-                    let message = format_zod_pretty_object_error(
-                        "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID",
-                        &input,
-                        AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS,
-                    )?;
-                    let _ = writeln!(stderr, "{message}");
-                    Some(ExitCode::from(4))
-                }
-            }
-        }
+        "corpus-allocate" => run_json_create_command(
+            ctx,
+            &positional,
+            create_agentic_corpus_allocation,
+            always_success,
+            "AGENTIC_CORPUS_ALLOCATION_REQUEST_INVALID",
+            AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS,
+        ),
         "corpus-allocation-replay" => {
-            let input = match read_json_input(
-                positional.get(1).map(String::as_str),
-                cwd,
-                stdin_cache,
-                stderr,
-            ) {
-                InputOutcome::Value(v) => v,
-                InputOutcome::Exit(code) => return Some(code),
-            };
-            let result = replay_agentic_corpus_allocation(&input);
-            let _ = write_json_value(stdout, &result);
-            Some(replay_valid_exit_code(&result))
+            run_json_replay_command(ctx, &positional, replay_agentic_corpus_allocation)
         }
         _ => None,
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command != crate::cli::ROOT {
-        argv.push(OsString::from(command));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
-
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    let argv = collect_command_argv(command, matches);
     let resolved = resolve_command(&argv)?;
     if !is_core_command(&resolved) {
         return None;
@@ -938,16 +664,16 @@ pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
     let use_color = tty::color_enabled();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    handle_command_with_tty(
-        &resolved,
-        &argv,
-        &cwd,
-        &mut stdin_cache,
-        &mut stdout,
-        &mut stderr,
+    let mut ctx = CoreExecCtx {
+        argv: &argv,
+        cwd: &cwd,
+        stdin_cache: &mut stdin_cache,
+        stdout: &mut stdout,
+        stderr: &mut stderr,
         is_tty,
         use_color,
-    )
+    };
+    handle_command_with_tty(&resolved, &mut ctx)
 }
 
 #[cfg(test)]
@@ -959,16 +685,15 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_provider_manifest_with_embedded_version_and_build_info() -> Result<(), String> {
-        let manifest = build_provider_manifest()?;
+    fn builds_valid_provider_manifest_with_embedded_version_and_build_info() {
+        let manifest = build_provider_manifest().expect("build provider manifest");
         assert_eq!(manifest["schemaVersion"], "1.0.0");
         assert_eq!(manifest["provider"]["name"], "assertledger");
         assert_eq!(
             manifest["provider"]["version"],
-            version_rs::ASSERTLEDGER_VERSION
+            assertledger_version::ASSERTLEDGER_VERSION
         );
         assert!(manifest["manifestDigest"].as_str().is_some());
-        Ok(())
     }
 
     #[test]
@@ -1074,16 +799,17 @@ mod tests {
         let mut stdin_cache = Some(b"{}".to_vec());
         let mut json_out = Vec::new();
         let mut json_err = Vec::new();
-        let code_json = handle_command_with_tty(
-            "replay",
-            &os_args(&["replay", "-", "--json"]),
-            Path::new("."),
-            &mut stdin_cache,
-            &mut json_out,
-            &mut json_err,
-            true,
-            true,
-        );
+        let json_argv = os_args(&["replay", "-", "--json"]);
+        let mut json_ctx = CoreExecCtx {
+            argv: &json_argv,
+            cwd: Path::new("."),
+            stdin_cache: &mut stdin_cache,
+            stdout: &mut json_out,
+            stderr: &mut json_err,
+            is_tty: true,
+            use_color: true,
+        };
+        let code_json = handle_command_with_tty("replay", &mut json_ctx);
         assert_eq!(code_json, Some(ExitCode::from(4)));
         assert!(json_err.is_empty());
         let json_text = String::from_utf8_lossy(&json_out);
@@ -1093,16 +819,17 @@ mod tests {
 
         let mut tty_out = Vec::new();
         let mut tty_err = Vec::new();
-        let code_tty = handle_command_with_tty(
-            "replay",
-            &os_args(&["replay", "-"]),
-            Path::new("."),
-            &mut stdin_cache,
-            &mut tty_out,
-            &mut tty_err,
-            true,
-            false,
-        );
+        let tty_argv = os_args(&["replay", "-"]);
+        let mut tty_ctx = CoreExecCtx {
+            argv: &tty_argv,
+            cwd: Path::new("."),
+            stdin_cache: &mut stdin_cache,
+            stdout: &mut tty_out,
+            stderr: &mut tty_err,
+            is_tty: true,
+            use_color: false,
+        };
+        let code_tty = handle_command_with_tty("replay", &mut tty_ctx);
         assert_eq!(code_tty, Some(ExitCode::from(4)));
         assert!(tty_err.is_empty());
         let tty_text = String::from_utf8_lossy(&tty_out);

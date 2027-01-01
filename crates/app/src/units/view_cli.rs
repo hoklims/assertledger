@@ -1,7 +1,5 @@
 //! Standalone Proof Explorer HTML renderer and `assertledger view` command.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-pub const PROOF_EXPLORER_HTML: &str = include_str!("../../assets/proof-explorer.html");
+pub(crate) const PROOF_EXPLORER_HTML: &str = include_str!("../../assets/proof-explorer.html");
 
 const MANIFEST_PLACEHOLDER: &str = "/*__ASSERTLEDGER_MANIFEST_JSON__*/null";
 const MAXIMUM_MANIFEST_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -45,7 +43,7 @@ fn escape_json_for_inline_script(compact_json: &str) -> String {
 
 /// Validates that `manifest_json` parses as a JSON object, safely escapes it against
 /// inline `<script>` injection, and embeds it into `PROOF_EXPLORER_HTML`.
-pub fn render_proof_explorer_html(manifest_json: &str) -> Result<String, String> {
+pub(crate) fn render_proof_explorer_html(manifest_json: &str) -> Result<String, String> {
     let parsed: Value = serde_json::from_str(manifest_json)
         .map_err(|err| format!("Invalid manifest JSON: {err}"))?;
     if !parsed.is_object() {
@@ -62,7 +60,10 @@ pub fn render_proof_explorer_html(manifest_json: &str) -> Result<String, String>
 
 /// Renders the standalone Proof Explorer HTML for `manifest_json` and writes UTF-8 output
 /// to `out_path`, creating parent directories when needed.
-pub fn write_proof_explorer_html(manifest_json: &str, out_path: &Path) -> Result<(), String> {
+pub(crate) fn write_proof_explorer_html(
+    manifest_json: &str,
+    out_path: &Path,
+) -> Result<(), String> {
     let html = render_proof_explorer_html(manifest_json)?;
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -94,8 +95,7 @@ struct ViewOptions {
 fn parse_view_args(args: &[String]) -> Result<ViewOptions, String> {
     let mut opts = ViewOptions::default();
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -120,7 +120,7 @@ fn parse_view_args(args: &[String]) -> Result<ViewOptions, String> {
                 idx += 2;
             }
             other if other.starts_with("--out=") => {
-                let val = &other["--out=".len()..];
+                let val = other.strip_prefix("--out=").unwrap_or("");
                 if val.is_empty() {
                     return Err("Missing value for --out".to_string());
                 }
@@ -291,7 +291,7 @@ fn run_view_with_io(args: &[String], stdout: &mut impl Write, stderr: &mut impl 
 }
 
 /// Entry point for `assertledger view [manifest.json|-] [--out <file.html>] [--open] [--json]`.
-pub fn run_view_command(args: &[String]) -> i32 {
+pub(crate) fn run_view_command(args: &[String]) -> i32 {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run_view_with_io(args, &mut stdout, &mut stderr)
@@ -343,8 +343,13 @@ mod tests {
 
         let marker = "window.__ASSERTLEDGER_MANIFEST__ = ";
         let start = html.find(marker).expect("manifest assignment present") + marker.len();
-        let end = html[start..].find(";\n").expect("assignment terminator") + start;
-        let injected = &html[start..end];
+        let end = html
+            .get(start..)
+            .expect("html tail")
+            .find(";\n")
+            .expect("assignment terminator")
+            + start;
+        let injected = html.get(start..end).expect("injected manifest json");
 
         assert!(!injected.contains("</script>"));
         assert!(!injected.contains('<'));

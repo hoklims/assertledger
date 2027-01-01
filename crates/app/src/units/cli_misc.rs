@@ -1,8 +1,6 @@
 //! Handles `help` / `--help` / `-h`, empty invocation, unknown commands, and shared
 //! V8 JSON / Zod v4 error formatting for `rust/app`.
 
-#![forbid(unsafe_code)]
-
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -102,14 +100,8 @@ fn run_with_writers(
     }
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command != crate::cli::ROOT {
-        argv.push(OsString::from(command));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    let argv = crate::units::cli_common::collect_command_argv(command, matches);
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -165,20 +157,26 @@ fn format_v8_snippet(text: &str, err_utf16_pos: usize) -> String {
 }
 
 /// Formats common V8 `JSON.parse` SyntaxError messages with exact V8 snippet and position rules.
-pub fn format_v8_json_parse_error(text: &str) -> Option<String> {
+pub(crate) fn format_v8_json_parse_error(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut pos = 0usize;
-    while pos < bytes.len() && is_json_whitespace(bytes[pos]) {
+    while let Some(&b) = bytes.get(pos) {
+        if !is_json_whitespace(b) {
+            break;
+        }
         pos += 1;
     }
-    if pos >= bytes.len() {
+    let Some(&first) = bytes.get(pos) else {
         return Some("Unexpected end of JSON input".to_string());
-    }
+    };
 
-    match bytes[pos] {
+    match first {
         b'{' => {
             let mut next = pos + 1;
-            while next < bytes.len() && is_json_whitespace(bytes[next]) {
+            while let Some(&b) = bytes.get(next) {
+                if !is_json_whitespace(b) {
+                    break;
+                }
                 next += 1;
             }
             if next >= bytes.len() {
@@ -191,16 +189,16 @@ pub fn format_v8_json_parse_error(text: &str) -> Option<String> {
             None
         }
         b'n' | b't' | b'f' => {
-            let expected: &[u8] = match bytes[pos] {
+            let expected: &[u8] = match first {
                 b'n' => b"null",
                 b't' => b"true",
                 _ => b"false",
             };
             let mut idx = 0usize;
-            while idx < expected.len()
-                && pos + idx < bytes.len()
-                && bytes[pos + idx] == expected[idx]
-            {
+            while let (Some(&exp), Some(&actual)) = (expected.get(idx), bytes.get(pos + idx)) {
+                if actual != exp {
+                    break;
+                }
                 idx += 1;
             }
             let err_byte = pos + idx;
@@ -226,20 +224,20 @@ pub fn format_v8_json_parse_error(text: &str) -> Option<String> {
 // ---- Shared Zod v4 top-level strict object issue collector & formatters ----
 
 #[derive(Debug, Clone, Copy)]
-pub enum ZodExpected {
+pub(crate) enum ZodExpected {
     Literal(&'static str),
     Type(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ZodFieldSpec {
+pub(crate) struct ZodFieldSpec {
     pub name: &'static str,
     pub expected: ZodExpected,
     pub required: bool,
 }
 
 impl ZodFieldSpec {
-    pub const fn literal(name: &'static str, value: &'static str) -> Self {
+    pub(crate) const fn literal(name: &'static str, value: &'static str) -> Self {
         Self {
             name,
             expected: ZodExpected::Literal(value),
@@ -247,7 +245,7 @@ impl ZodFieldSpec {
         }
     }
 
-    pub const fn req_type(name: &'static str, ty: &'static str) -> Self {
+    pub(crate) const fn req_type(name: &'static str, ty: &'static str) -> Self {
         Self {
             name,
             expected: ZodExpected::Type(ty),
@@ -255,7 +253,7 @@ impl ZodFieldSpec {
         }
     }
 
-    pub const fn opt_type(name: &'static str, ty: &'static str) -> Self {
+    pub(crate) const fn opt_type(name: &'static str, ty: &'static str) -> Self {
         Self {
             name,
             expected: ZodExpected::Type(ty),
@@ -264,25 +262,25 @@ impl ZodFieldSpec {
     }
 }
 
-pub const EVIDENCE_EXPORT_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const EVIDENCE_EXPORT_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("manifest", "object"),
     ZodFieldSpec::req_type("consumerRequest", "object"),
 ];
 
-pub const AGENTIC_PROFILE_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_PROFILE_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("manifest", "object"),
     ZodFieldSpec::req_type("policy", "object"),
 ];
 
-pub const AGENTIC_PROFILE_V2_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_PROFILE_V2_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "2.0.0"),
     ZodFieldSpec::req_type("benchmarkArtifact", "object"),
     ZodFieldSpec::req_type("policy", "object"),
 ];
 
-pub const AGENTIC_BENCHMARK_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_BENCHMARK_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("sourceManifest", "object"),
     ZodFieldSpec::req_type("referenceWorldId", "string"),
@@ -292,7 +290,7 @@ pub const AGENTIC_BENCHMARK_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::req_type("runs", "array"),
 ];
 
-pub const AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("verificationRequest", "object"),
     ZodFieldSpec::req_type("referenceWorldId", "string"),
@@ -302,14 +300,14 @@ pub const AGENTIC_BENCHMARK_ACQUISITION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::req_type("identityFiles", "object"),
 ];
 
-pub const AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const AGENTIC_CORPUS_ALLOCATION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("allocationId", "string"),
     ZodFieldSpec::req_type("seedDigest", "string"),
     ZodFieldSpec::req_type("strata", "array"),
 ];
 
-pub const QUALIFICATION_PLAN_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const QUALIFICATION_PLAN_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::literal("schemaVersion", "1.0.0"),
     ZodFieldSpec::req_type("profileId", "string"),
     ZodFieldSpec::req_type("subject", "object"),
@@ -326,7 +324,7 @@ pub const QUALIFICATION_PLAN_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::opt_type("ciTrust", "object"),
 ];
 
-pub const QUALIFICATION_EXECUTION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
+pub(crate) const QUALIFICATION_EXECUTION_REQUEST_FIELDS: &[ZodFieldSpec] = &[
     ZodFieldSpec::req_type("root", "string"),
     ZodFieldSpec::req_type("plan", "object"),
     ZodFieldSpec::req_type("planDigest", "string"),
@@ -464,7 +462,7 @@ fn format_unrecognized_keys_message(keys: &[String]) -> String {
 }
 
 /// Formats Zod v4 `z.prettifyError` prefixed with `<prefix>: ` for top-level strict object errors.
-pub fn format_zod_pretty_object_error(
+pub(crate) fn format_zod_pretty_object_error(
     prefix: &str,
     value: &Value,
     fields: &[ZodFieldSpec],
@@ -487,7 +485,7 @@ pub fn format_zod_pretty_object_error(
 }
 
 /// Formats Zod v4 `JSON.stringify(zodError.issues, null, 2)` for top-level strict object errors.
-pub fn format_zod_issues_json_object_error(
+pub(crate) fn format_zod_issues_json_object_error(
     value: &Value,
     fields: &[ZodFieldSpec],
 ) -> Option<String> {

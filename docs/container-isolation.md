@@ -190,7 +190,7 @@ accept only v1 manifests. The v1 request and manifest contracts are unchanged.
   `docker ps --all --filter label=assertledger.execution` followed by `docker rm --force --volumes`.
 - Only Linux daemons are supported. The host side is the standalone Rust binary: CI runs the
   backend selection, diagnostic, archive, `bun-test` container, and CLI tests against a fake
-  runtime on Linux, Windows and macOS (`crates/engine-runtime-rs/tests/container_isolation.rs`,
+  runtime on Linux, Windows and macOS (`crates/engine-runtime/tests/container_isolation.rs`,
   `crates/app/tests/container_cli.rs`), and the `Container CI / ubuntu-latest` workflow job exercises
   a real Docker Engine daemon end-to-end (`doctor --container`, `node:test`, `bun:test`, containment
   checks, `replay`, and zero-leak verification). GitHub-hosted Windows and macOS runners provide no

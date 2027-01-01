@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::Write;
 use std::process::ExitCode;
 
 use clap::ArgMatches;
@@ -31,22 +31,16 @@ fn execute(
         let _ = stderr.write_all(USAGE.as_bytes());
         return Some(ExitCode::from(64));
     }
-    let _ = writeln!(stdout, "assertledger {}", version_rs::ASSERTLEDGER_VERSION);
+    let _ = writeln!(
+        stdout,
+        "assertledger {}",
+        assertledger_version::ASSERTLEDGER_VERSION
+    );
     Some(ExitCode::SUCCESS)
 }
 
-pub fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
-    let mut argv = Vec::new();
-    if command == "version" {
-        argv.push(OsString::from("version"));
-    }
-    if let Some(rest) = matches.get_many::<OsString>("args") {
-        argv.extend(rest.cloned());
-    }
-
-    let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
-    execute(&argv, &mut stdout, &mut stderr)
+pub(crate) fn run(command: &str, matches: &ArgMatches) -> Option<ExitCode> {
+    crate::units::cli_common::run_named_command(command, "version", matches, execute)
 }
 
 #[cfg(test)]
@@ -66,7 +60,10 @@ mod tests {
             assert_eq!(code, Some(ExitCode::SUCCESS));
             assert_eq!(
                 String::from_utf8_lossy(&out),
-                format!("assertledger {}\n", version_rs::ASSERTLEDGER_VERSION)
+                format!(
+                    "assertledger {}\n",
+                    assertledger_version::ASSERTLEDGER_VERSION
+                )
             );
             assert!(err.is_empty());
         }

@@ -1,14 +1,15 @@
 //! CLI handler for `assertledger install` / `uninstall` (applies by default) and
 //! `assertledger plug` / `unplug` (defaults to `--dry-run` preview for backward compatibility).
 
-#![forbid(unsafe_code)]
-
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use engine_rs::plug::{HarnessSelection, PlugResult, plug_repository_with_gate, unplug_repository};
+use assertledger_engine::plug::{
+    HarnessSelection, PlugResult, plug_repository_with_gate, unplug_repository,
+};
 
 use crate::units::brief::{self, Lang};
+use crate::units::cli_common;
 use crate::units::prefs;
 use crate::units::tty::{self, Style};
 
@@ -79,8 +80,10 @@ fn parse_plug_args(args: &[String]) -> Result<PlugCliOptions, String> {
     let mut harness_seen = false;
 
     let mut idx = 0;
-    while idx < args.len() {
-        let arg = args[idx].as_str();
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if cli_common::parse_lang_flag(args, &mut idx, &mut opts.lang, true, true)? {
+            continue;
+        }
         match arg {
             "-h" | "--help" => {
                 opts.help = true;
@@ -118,52 +121,21 @@ fn parse_plug_args(args: &[String]) -> Result<PlugCliOptions, String> {
                 if harness_seen {
                     return Err("Duplicate --harness flag".to_string());
                 }
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --harness".to_string());
-                };
-                if val.starts_with('-') {
-                    return Err(format!("Invalid value for --harness: '{val}'"));
-                }
+                let val = cli_common::take_flag_value(args, &mut idx, "--harness", true, false)?;
                 opts.harness = HarnessSelection::parse(val)?;
                 harness_seen = true;
-                idx += 2;
             }
             other if other.starts_with("--harness=") => {
                 if harness_seen {
                     return Err("Duplicate --harness flag".to_string());
                 }
-                opts.harness = HarnessSelection::parse(&other["--harness=".len()..])?;
+                let val = other.strip_prefix("--harness=").unwrap_or("");
+                opts.harness = HarnessSelection::parse(val)?;
                 harness_seen = true;
                 idx += 1;
             }
-            "--lang" => {
-                if opts.lang.is_some() {
-                    return Err("Duplicate --lang flag".to_string());
-                }
-                let Some(val) = args.get(idx + 1) else {
-                    return Err("Missing value for --lang".to_string());
-                };
-                if val.starts_with('-') {
-                    return Err(format!("Invalid value for --lang: '{val}'"));
-                }
-                opts.lang = Some(brief::parse_lang(val)?);
-                idx += 2;
-            }
-            other if other.starts_with("--lang=") => {
-                if opts.lang.is_some() {
-                    return Err("Duplicate --lang flag".to_string());
-                }
-                opts.lang = Some(brief::parse_lang(&other["--lang=".len()..])?);
-                idx += 1;
-            }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown flag: {other}"));
-            }
-            positional => {
-                if opts.repository.is_some() {
-                    return Err(format!("Unexpected positional argument: '{positional}'"));
-                }
-                opts.repository = Some(PathBuf::from(positional));
+            other => {
+                cli_common::parse_repo_positional(other, &mut opts.repository)?;
                 idx += 1;
             }
         }
@@ -228,144 +200,193 @@ fn render_plug_human(result: &PlugResult) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
-fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String {
+fn render_install_conflict(
+    repo_name: &str,
+    conflicts: &[String],
+    lang: Lang,
+    style: Style,
+) -> String {
+    let line = match lang {
+        Lang::Fr => format!(
+            "{} Conflit detecte sur {} (aucun fichier ecrase) : {}",
+            style.bold_red("✗"),
+            repo_name,
+            conflicts.join(", ")
+        ),
+        Lang::En => format!(
+            "{} Conflict detected on {} (no files overwritten): {}",
+            style.bold_red("✗"),
+            repo_name,
+            conflicts.join(", ")
+        ),
+    };
+    format!("{line}\n")
+}
+
+fn render_install_dry_run(
+    result: &PlugResult,
+    repo_name: &str,
+    lang: Lang,
+    style: Style,
+) -> String {
+    let cmd = if result.operation == "unplug" {
+        "assertledger uninstall"
+    } else {
+        "assertledger install"
+    };
+    let mut dry = Vec::new();
+    match lang {
+        Lang::Fr => dry.push(format!(
+            "{} Apercu {} sur {} (aucun fichier modifie)",
+            style.bold_cyan("·"),
+            cmd,
+            style.bold(repo_name)
+        )),
+        Lang::En => dry.push(format!(
+            "{} Preview of {} on {} (no files modified)",
+            style.bold_cyan("·"),
+            cmd,
+            style.bold(repo_name)
+        )),
+    }
+    for item in &result.actions {
+        match &item.detail {
+            Some(detail) => dry.push(format!("  [{}] {} ({detail})", item.action, item.path)),
+            None => dry.push(format!("  [{}] {}", item.action, item.path)),
+        }
+    }
+    match lang {
+        Lang::Fr => dry.push(format!(
+            "Apercu uniquement : aucun fichier modifie. Lance '{cmd}' pour appliquer."
+        )),
+        Lang::En => dry.push(format!(
+            "Dry-run only: no files modified. Re-run '{cmd}' to apply."
+        )),
+    }
+    format!("{}\n", dry.join("\n"))
+}
+
+fn render_uninstall_applied(
+    result: &PlugResult,
+    repo_name: &str,
+    lang: Lang,
+    style: Style,
+) -> String {
     let mut lines = Vec::new();
-    let repo_name = Path::new(&result.repository)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("repository");
-    let skipped_git_detail: Option<&str> = result
+    let removed = result
         .actions
         .iter()
-        .find(|a| a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
-        .map(|a| {
-            a.detail
-                .as_deref()
-                .unwrap_or("existing Git pre-push hook preserved")
-        });
-    let skipped_git = skipped_git_detail.is_some();
-
-    if result.status == "CONFLICT" {
-        match lang {
-            Lang::Fr => {
-                lines.push(format!(
-                    "{} Conflit detecte sur {} (aucun fichier ecrase) : {}",
-                    style.bold_red("✗"),
-                    repo_name,
-                    result.conflicts.join(", ")
-                ));
-            }
-            Lang::En => {
-                lines.push(format!(
-                    "{} Conflict detected on {} (no files overwritten): {}",
-                    style.bold_red("✗"),
-                    repo_name,
-                    result.conflicts.join(", ")
-                ));
-            }
-        }
-        return format!("{}\n", lines.join("\n"));
+        .filter(|a| matches!(a.action.as_str(), "DELETE" | "REMOVE_ENTRY"))
+        .count();
+    match (lang, removed) {
+        (Lang::Fr, 0) => lines.push(format!(
+            "{} Aucun fichier AssertLedger a retirer sur {repo_name}.",
+            style.dim("·")
+        )),
+        (Lang::Fr, _) => lines.push(format!(
+            "{} AssertLedger desinstalle proprement de {} ({removed} element(s) retire(s)).",
+            style.bold_green("✓"),
+            style.bold(repo_name)
+        )),
+        (Lang::En, 0) => lines.push(format!(
+            "{} No AssertLedger artifacts to remove in {repo_name}.",
+            style.dim("·")
+        )),
+        (Lang::En, _) => lines.push(format!(
+            "{} AssertLedger cleanly uninstalled from {} ({removed} item(s) removed).",
+            style.bold_green("✓"),
+            style.bold(repo_name)
+        )),
     }
-
-    if result.mode == "dry-run" {
-        let cmd = if result.operation == "unplug" {
-            "assertledger uninstall"
-        } else {
-            "assertledger install"
-        };
-        let mut dry = Vec::new();
-        match lang {
-            Lang::Fr => {
-                dry.push(format!(
-                    "{} Apercu {} sur {} (aucun fichier modifie)",
-                    style.bold_cyan("·"),
-                    cmd,
-                    style.bold(repo_name)
-                ));
-            }
-            Lang::En => {
-                dry.push(format!(
-                    "{} Preview of {} on {} (no files modified)",
-                    style.bold_cyan("·"),
-                    cmd,
-                    style.bold(repo_name)
-                ));
-            }
+    for item in &result.actions {
+        if item.action == "PRESERVED" {
+            lines.push(format!(
+                "  {} {} ({})",
+                style.bold_yellow("!"),
+                item.path,
+                item.detail.as_deref().unwrap_or("preserved")
+            ));
         }
-        for item in &result.actions {
-            match &item.detail {
-                Some(detail) => {
-                    dry.push(format!("  [{}] {} ({detail})", item.action, item.path));
-                }
-                None => {
-                    dry.push(format!("  [{}] {}", item.action, item.path));
-                }
-            }
-        }
-        match lang {
-            Lang::Fr => {
-                dry.push(format!(
-                    "Apercu uniquement : aucun fichier modifie. Lance '{cmd}' pour appliquer."
-                ));
-            }
-            Lang::En => {
-                dry.push(format!(
-                    "Dry-run only: no files modified. Re-run '{cmd}' to apply."
-                ));
-            }
-        }
-        return format!("{}\n", dry.join("\n"));
     }
+    format!("{}\n", lines.join("\n"))
+}
 
-    if result.operation == "unplug" {
-        let removed = result
-            .actions
-            .iter()
-            .filter(|a| matches!(a.action.as_str(), "DELETE" | "REMOVE_ENTRY"))
-            .count();
-        match lang {
-            Lang::Fr => {
-                if removed == 0 {
-                    lines.push(format!(
-                        "{} Aucun fichier AssertLedger a retirer sur {repo_name}.",
-                        style.dim("·")
-                    ));
-                } else {
-                    lines.push(format!(
-                        "{} AssertLedger desinstalle proprement de {} ({removed} element(s) retire(s)).",
-                        style.bold_green("✓"),
-                        style.bold(repo_name)
-                    ));
-                }
-            }
-            Lang::En => {
-                if removed == 0 {
-                    lines.push(format!(
-                        "{} No AssertLedger artifacts to remove in {repo_name}.",
-                        style.dim("·")
-                    ));
-                } else {
-                    lines.push(format!(
-                        "{} AssertLedger cleanly uninstalled from {} ({removed} item(s) removed).",
-                        style.bold_green("✓"),
-                        style.bold(repo_name)
-                    ));
-                }
-            }
+fn append_install_applied_footer(
+    lines: &mut Vec<String>,
+    gate: bool,
+    skipped_git: bool,
+    lang: Lang,
+    style: Style,
+) {
+    lines.push(String::new());
+    match (lang, gate, skipped_git) {
+        (Lang::Fr, true, true) => lines.push(format!(
+            "{} {}",
+            style.bold_yellow("!"),
+            style.yellow(
+                "Gate partiel : hooks assistants actives, mais le hook Git pre-push reste a chainer manuellement (voir ci-dessus)."
+            )
+        )),
+        (Lang::En, true, true) => lines.push(format!(
+            "{} {}",
+            style.bold_yellow("!"),
+            style.yellow(
+                "Partial gate: AI assistant hooks enabled, but Git pre-push must still be chained manually (see above)."
+            )
+        )),
+        (Lang::Fr, true, false) => lines.push(format!(
+            "{} {}",
+            style.bold_green("★"),
+            style.bold_green(
+                "Protection continue (gate bloquant) activee ! Tes assistants et hooks maintiennent le Label automatiquement."
+            )
+        )),
+        (Lang::En, true, false) => lines.push(format!(
+            "{} {}",
+            style.bold_green("★"),
+            style.bold_green(
+                "Continuous protection (blocking gate) is active! Your assistants and hooks now maintain the Label automatically."
+            )
+        )),
+        (Lang::Fr, false, _) => {
+            lines.push(style.bold("Etape suivante — ouvre ton assistant IA et tape simplement :"));
+            lines.push(format!(
+                "  {} {}",
+                style.bold_cyan("→"),
+                style.bold_cyan("/assertledger start")
+            ));
+            lines.push(format!(
+                "    {}",
+                style.dim(
+                    "(Claude Code, Cursor, Antigravity, VS Code : /assertledger start · Codex : $assertledger start)"
+                )
+            ));
         }
-        for item in &result.actions {
-            if item.action == "PRESERVED" {
-                lines.push(format!(
-                    "  {} {} ({})",
-                    style.bold_yellow("!"),
-                    item.path,
-                    item.detail.as_deref().unwrap_or("preserved")
-                ));
-            }
+        (Lang::En, false, _) => {
+            lines.push(style.bold("Next step — open your AI assistant and simply type:"));
+            lines.push(format!(
+                "  {} {}",
+                style.bold_cyan("→"),
+                style.bold_cyan("/assertledger start")
+            ));
+            lines.push(format!(
+                "    {}",
+                style.dim(
+                    "(Claude Code, Cursor, Antigravity, VS Code: /assertledger start · Codex: $assertledger start)"
+                )
+            ));
         }
-        return format!("{}\n", lines.join("\n"));
     }
+}
 
+fn render_install_applied(
+    result: &PlugResult,
+    repo_name: &str,
+    skipped_git_detail: Option<&str>,
+    lang: Lang,
+    style: Style,
+) -> String {
+    let mut lines = Vec::new();
     let harnesses_label = if result.harnesses.is_empty() {
         match lang {
             Lang::Fr => "skill universel + MCP lecture seule".to_string(),
@@ -397,39 +418,6 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
                     style.yellow(&format!("Hook Git pre-push non ecrase : {detail}"))
                 ));
             }
-            lines.push(String::new());
-            if result.gate && skipped_git {
-                lines.push(format!(
-                    "{} {}",
-                    style.bold_yellow("!"),
-                    style.yellow(
-                        "Gate partiel : hooks assistants actives, mais le hook Git pre-push reste a chainer manuellement (voir ci-dessus)."
-                    )
-                ));
-            } else if result.gate {
-                lines.push(format!(
-                    "{} {}",
-                    style.bold_green("★"),
-                    style.bold_green(
-                        "Protection continue (gate bloquant) activee ! Tes assistants et hooks maintiennent le Label automatiquement."
-                    )
-                ));
-            } else {
-                lines.push(
-                    style.bold("Etape suivante — ouvre ton assistant IA et tape simplement :"),
-                );
-                lines.push(format!(
-                    "  {} {}",
-                    style.bold_cyan("→"),
-                    style.bold_cyan("/assertledger start")
-                ));
-                lines.push(format!(
-                    "    {}",
-                    style.dim(
-                        "(Claude Code, Cursor, Antigravity, VS Code : /assertledger start · Codex : $assertledger start)"
-                    )
-                ));
-            }
         }
         Lang::En => {
             lines.push(format!(
@@ -452,44 +440,46 @@ fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String
                     style.yellow(&format!("Git pre-push hook not overwritten: {detail}"))
                 ));
             }
-            lines.push(String::new());
-            if result.gate && skipped_git {
-                lines.push(format!(
-                    "{} {}",
-                    style.bold_yellow("!"),
-                    style.yellow(
-                        "Partial gate: AI assistant hooks enabled, but Git pre-push must still be chained manually (see above)."
-                    )
-                ));
-            } else if result.gate {
-                lines.push(format!(
-                    "{} {}",
-                    style.bold_green("★"),
-                    style.bold_green(
-                        "Continuous protection (blocking gate) is active! Your assistants and hooks now maintain the Label automatically."
-                    )
-                ));
-            } else {
-                lines.push(style.bold("Next step — open your AI assistant and simply type:"));
-                lines.push(format!(
-                    "  {} {}",
-                    style.bold_cyan("→"),
-                    style.bold_cyan("/assertledger start")
-                ));
-                lines.push(format!(
-                    "    {}",
-                    style.dim(
-                        "(Claude Code, Cursor, Antigravity, VS Code: /assertledger start · Codex: $assertledger start)"
-                    )
-                ));
-            }
         }
     }
 
+    append_install_applied_footer(
+        &mut lines,
+        result.gate,
+        skipped_git_detail.is_some(),
+        lang,
+        style,
+    );
     format!("{}\n", lines.join("\n"))
 }
 
-pub fn run_install_with_io(
+fn render_install_human(result: &PlugResult, lang: Lang, style: Style) -> String {
+    let repo_name = Path::new(&result.repository)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repository");
+    if result.status == "CONFLICT" {
+        return render_install_conflict(repo_name, &result.conflicts, lang, style);
+    }
+    if result.mode == "dry-run" {
+        return render_install_dry_run(result, repo_name, lang, style);
+    }
+    if result.operation == "unplug" {
+        return render_uninstall_applied(result, repo_name, lang, style);
+    }
+    let skipped_git_detail = result
+        .actions
+        .iter()
+        .find(|a| a.kind == "git-pre-push-hook" && a.action.eq_ignore_ascii_case("SKIP_EXISTING"))
+        .map(|a| {
+            a.detail
+                .as_deref()
+                .unwrap_or("existing Git pre-push hook preserved")
+        });
+    render_install_applied(result, repo_name, skipped_git_detail, lang, style)
+}
+
+pub(crate) fn run_install_with_io(
     uninstall: bool,
     args: &[String],
     cwd: &Path,
@@ -573,7 +563,7 @@ pub fn run_install_with_io(
     }
 }
 
-pub fn run_install_command(uninstall: bool, args: &[String]) -> i32 {
+pub(crate) fn run_install_command(uninstall: bool, args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let is_tty = io::stdout().is_terminal();
     let mut out = io::stdout();
@@ -581,7 +571,7 @@ pub fn run_install_command(uninstall: bool, args: &[String]) -> i32 {
     run_install_with_io(uninstall, args, &cwd, is_tty, &mut out, &mut err)
 }
 
-pub fn run_plug_with_io(
+pub(crate) fn run_plug_with_io(
     unplug: bool,
     args: &[String],
     cwd: &Path,
@@ -642,7 +632,7 @@ pub fn run_plug_with_io(
     }
 }
 
-pub fn run_plug_command(unplug: bool, args: &[String]) -> i32 {
+pub(crate) fn run_plug_command(unplug: bool, args: &[String]) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -655,6 +645,7 @@ mod tests {
     use std::fs;
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn install_and_uninstall_manage_native_slash_command_skills_and_respect_dry_run_and_gate() {
         let base =
             std::env::temp_dir().join(format!("assertledger-install-test-{}", std::process::id()));
@@ -743,7 +734,7 @@ mod tests {
             gate_code, 0,
             "install --all --gate must preserve custom Git hook instead of conflicting"
         );
-        assert!(engine_rs::plug::read_plug_gate_status(&base));
+        assert!(assertledger_engine::plug::read_plug_gate_status(&base));
         assert_eq!(
             fs::read_to_string(base.join(".git/hooks/pre-push")).unwrap(),
             custom_hook,
@@ -802,8 +793,8 @@ mod tests {
         fs::write(&inside_src, b"fn main() {}\n").expect("write app.rs");
 
         // Compute exact SHA-256 of outside.txt and plant malicious traversal / unmanaged lock entries
-        let outside_hash = engine_rs::common::sha256_bytes(outside_bytes);
-        let inside_hash = engine_rs::common::sha256_bytes(b"fn main() {}\n");
+        let outside_hash = assertledger_engine::common::sha256_bytes(outside_bytes);
+        let inside_hash = assertledger_engine::common::sha256_bytes(b"fn main() {}\n");
 
         for malicious_path in [
             r"..\outside.txt",

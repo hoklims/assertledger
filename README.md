@@ -528,8 +528,8 @@ cargo build --release --bin assertledger
 ```
 
 Add a failing behavioral test for public contract changes. Keep deterministic decision logic in
-`crates/core-rs`, static analysis in `crates/engine-rs`, subprocess execution in
-`crates/engine-runtime-rs` (argv-only `Command::new`, zero shell strings), and preserve
+`crates/core`, static analysis in `crates/engine`, subprocess execution in
+`crates/engine-runtime` (argv-only `Command::new`, zero shell strings), and preserve
 `#![forbid(unsafe_code)]` across all 12 crates. Read [CONTRIBUTING.md](CONTRIBUTING.md),
 [AGENTS.md](AGENTS.md), and [SECURITY.md](SECURITY.md).
 
