@@ -381,9 +381,17 @@ if (cmd === "start") {{
       process.stderr.write("missing ASSERTLEDGER_JEST_META_FILE\n");
       process.exit(4);
     }}
-    const hmacKeyHex = state.env.ASSERTLEDGER_JEST_HMAC_KEY || "";
+    if (state.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {{
+      process.stderr.write("ASSERTLEDGER_JEST_HMAC_KEY must never be passed via container env\n");
+      process.exit(4);
+    }}
+    if (state.env.ASSERTLEDGER_JEST_KEY_FILE !== "/assertledger/out/jest-hmac.key") {{
+      process.stderr.write("missing ASSERTLEDGER_JEST_KEY_FILE\n");
+      process.exit(4);
+    }}
+    const hmacKeyHex = String(files["out/jest-hmac.key"] || "").trim();
     if (!/^[0-9a-f]{{64}}$/.test(hmacKeyHex)) {{
-      process.stderr.write("missing ASSERTLEDGER_JEST_HMAC_KEY\n");
+      process.stderr.write("missing staged out/jest-hmac.key\n");
       process.exit(4);
     }}
     const srcCalc = files["repository/src/calc.js"] || "";

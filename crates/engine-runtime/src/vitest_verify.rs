@@ -1000,6 +1000,7 @@ async fn run_vitest_process(
             result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
             result_files: vec![VITEST_REPORT_NAME.to_string(), VITEST_META_NAME.to_string()],
             readonly_workspace: false,
+            out_assets: Vec::new(),
         };
         let mut exec_res =
             run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;

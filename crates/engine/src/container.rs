@@ -471,11 +471,18 @@ fn write_workspace_entries<W: Write>(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ContainerUploadOptions<'a> {
+    pub compress: bool,
+    pub readonly_workspace: bool,
+    pub out_assets: &'a [ContainerAsset],
+}
+
 fn write_archive_prefix<W: Write>(
     writer: &mut W,
     reporter_source: Option<&str>,
     assets: &[ContainerAsset],
-    readonly_workspace: bool,
+    options: ContainerUploadOptions<'_>,
 ) -> Result<(), String> {
     let mut files: Vec<(&str, &str)> = Vec::new();
     if let Some(rep) = reporter_source {
@@ -491,8 +498,29 @@ fn write_archive_prefix<W: Write>(
             return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
         }
     }
+    let mut seen_out = HashSet::new();
+    for out_asset in options.out_assets {
+        validate_container_output_file_name(&out_asset.name)?;
+        if !seen_out.insert(out_asset.name.as_str()) {
+            return Err("CONTAINER_ASSET_NAME_INVALID".to_string());
+        }
+    }
 
     write_entry_headers(writer, "out/", b'5', 0, 0o755, SANDBOX_ID, "")?;
+    for out_asset in options.out_assets {
+        let bytes = out_asset.content.as_bytes();
+        write_entry_headers(
+            writer,
+            &format!("out/{}", out_asset.name),
+            b'0',
+            bytes.len() as u64,
+            0o600,
+            SANDBOX_ID,
+            "",
+        )?;
+        writer.write_all(bytes).map_err(|e| e.to_string())?;
+        write_tar_padding(writer, bytes.len())?;
+    }
     if !files.is_empty() {
         write_entry_headers(writer, "reporter/", b'5', 0, 0o555, 0, "")?;
     }
@@ -510,7 +538,7 @@ fn write_archive_prefix<W: Write>(
         writer.write_all(bytes).map_err(|e| e.to_string())?;
         write_tar_padding(writer, bytes.len())?;
     }
-    let (repo_owner, repo_dir_mode) = if readonly_workspace {
+    let (repo_owner, repo_dir_mode) = if options.readonly_workspace {
         (0, 0o555)
     } else {
         (SANDBOX_ID, 0o755)
@@ -629,31 +657,38 @@ pub fn build_upload_archive_from_entries(
     assets: &[ContainerAsset],
     compress: bool,
 ) -> Result<Vec<u8>, String> {
-    build_upload_archive_from_entries_with_readonly(
+    build_upload_archive_from_entries_with_options(
         entries,
         reporter_source,
         assets,
-        compress,
-        false,
+        ContainerUploadOptions {
+            compress,
+            readonly_workspace: false,
+            out_assets: &[],
+        },
     )
 }
 
-pub fn build_upload_archive_from_entries_with_readonly(
+pub fn build_upload_archive_from_entries_with_options(
     entries: &[ArchiveFileEntry<'_>],
     reporter_source: Option<&str>,
     assets: &[ContainerAsset],
-    compress: bool,
-    readonly_workspace: bool,
+    options: ContainerUploadOptions<'_>,
 ) -> Result<Vec<u8>, String> {
     let mut tree: HashMap<&str, ArchiveTreeNode<'_>> = HashMap::new();
     for entry in entries {
         insert_archive_tree_entry(&mut tree, entry.path, entry.bytes)?;
     }
 
-    if compress {
+    if options.compress {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        write_archive_prefix(&mut encoder, reporter_source, assets, readonly_workspace)?;
-        write_archive_tree_nodes(&mut encoder, &tree, "repository", readonly_workspace)?;
+        write_archive_prefix(&mut encoder, reporter_source, assets, options)?;
+        write_archive_tree_nodes(
+            &mut encoder,
+            &tree,
+            "repository",
+            options.readonly_workspace,
+        )?;
         encoder
             .write_all(&[0u8; TAR_BLOCK_BYTES * 2])
             .map_err(|e| e.to_string())?;
@@ -664,8 +699,8 @@ pub fn build_upload_archive_from_entries_with_readonly(
             .map(|e| e.bytes.len().saturating_add(TAR_BLOCK_BYTES * 2))
             .fold(8192usize, usize::saturating_add);
         let mut raw = Vec::with_capacity(estimated);
-        write_archive_prefix(&mut raw, reporter_source, assets, readonly_workspace)?;
-        write_archive_tree_nodes(&mut raw, &tree, "repository", readonly_workspace)?;
+        write_archive_prefix(&mut raw, reporter_source, assets, options)?;
+        write_archive_tree_nodes(&mut raw, &tree, "repository", options.readonly_workspace)?;
         raw.extend_from_slice(&[0u8; TAR_BLOCK_BYTES * 2]);
         Ok(raw)
     }
@@ -677,25 +712,33 @@ pub fn build_upload_archive(
     assets: &[ContainerAsset],
     compress: bool,
 ) -> Result<Vec<u8>, String> {
-    build_upload_archive_with_readonly(workspace, reporter_source, assets, compress, false)
+    build_upload_archive_with_options(
+        workspace,
+        reporter_source,
+        assets,
+        ContainerUploadOptions {
+            compress,
+            readonly_workspace: false,
+            out_assets: &[],
+        },
+    )
 }
 
-pub fn build_upload_archive_with_readonly(
+pub fn build_upload_archive_with_options(
     workspace: &Path,
     reporter_source: Option<&str>,
     assets: &[ContainerAsset],
-    compress: bool,
-    readonly_workspace: bool,
+    options: ContainerUploadOptions<'_>,
 ) -> Result<Vec<u8>, String> {
-    if compress {
+    if options.compress {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        write_archive_prefix(&mut encoder, reporter_source, assets, readonly_workspace)?;
+        write_archive_prefix(&mut encoder, reporter_source, assets, options)?;
         write_workspace_entries(
             &mut encoder,
             workspace,
             "repository",
             workspace,
-            readonly_workspace,
+            options.readonly_workspace,
         )?;
         encoder
             .write_all(&[0u8; TAR_BLOCK_BYTES * 2])
@@ -703,13 +746,13 @@ pub fn build_upload_archive_with_readonly(
         encoder.finish().map_err(|e| e.to_string())
     } else {
         let mut raw = Vec::new();
-        write_archive_prefix(&mut raw, reporter_source, assets, readonly_workspace)?;
+        write_archive_prefix(&mut raw, reporter_source, assets, options)?;
         write_workspace_entries(
             &mut raw,
             workspace,
             "repository",
             workspace,
-            readonly_workspace,
+            options.readonly_workspace,
         )?;
         raw.extend_from_slice(&[0u8; TAR_BLOCK_BYTES * 2]);
         Ok(raw)
@@ -852,8 +895,21 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
         std::fs::write(dir.join("src/calc.js"), "module.exports = 1;\n").expect("write calc");
 
-        let archive = build_upload_archive_with_readonly(&dir, None, &[], false, true)
-            .expect("build readonly archive");
+        let out_assets = [ContainerAsset {
+            name: "jest-hmac.key".to_string(),
+            content: "a".repeat(64),
+        }];
+        let archive = build_upload_archive_with_options(
+            &dir,
+            None,
+            &[],
+            ContainerUploadOptions {
+                compress: false,
+                readonly_workspace: true,
+                out_assets: &out_assets,
+            },
+        )
+        .expect("build readonly archive");
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut offset = 0usize;
@@ -873,6 +929,10 @@ mod tests {
         }
 
         assert_eq!(entries.get("out/"), Some(&(0o755, SANDBOX_ID, SANDBOX_ID)));
+        assert_eq!(
+            entries.get("out/jest-hmac.key"),
+            Some(&(0o600, SANDBOX_ID, SANDBOX_ID))
+        );
         assert_eq!(entries.get("repository/"), Some(&(0o555, 0, 0)));
         assert_eq!(entries.get("repository/src/"), Some(&(0o555, 0, 0)));
         assert_eq!(entries.get("repository/src/calc.js"), Some(&(0o444, 0, 0)));

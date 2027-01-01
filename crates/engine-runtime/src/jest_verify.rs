@@ -56,6 +56,7 @@ static JEST_HMAC_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const JEST_REPORT_NAME: &str = "jest-report.json";
 const JEST_META_NAME: &str = "jest-meta.json";
+const JEST_KEY_NAME: &str = "jest-hmac.key";
 const JEST_REPORTER_ASSET: &str = "assertledger-jest-reporter.cjs";
 const JEST_FREEZE_ASSET: &str = "assertledger-jest-freeze.cjs";
 
@@ -72,15 +73,23 @@ try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } c
 
 /// Controlled CommonJS Jest reporter attached via `--reporters=default --reporters=<path>`.
 const JEST_META_REPORTER_SOURCE: &str = r#""use strict";
-const { openSync, ftruncateSync, writeSync, closeSync } = require("node:fs");
+const { openSync, ftruncateSync, writeSync, closeSync, readFileSync, unlinkSync } = require("node:fs");
 const { createHmac, createHash } = require("node:crypto");
 const { types: utilTypes } = require("node:util");
 const stringifyJson = JSON.stringify;
 const bufferFrom = Buffer.from.bind(Buffer);
 const outPath = process.env.ASSERTLEDGER_JEST_META_FILE;
-const hmacKeyHex = process.env.ASSERTLEDGER_JEST_HMAC_KEY;
+const keyPath = process.env.ASSERTLEDGER_JEST_KEY_FILE;
 delete process.env.ASSERTLEDGER_JEST_META_FILE;
-delete process.env.ASSERTLEDGER_JEST_HMAC_KEY;
+delete process.env.ASSERTLEDGER_JEST_KEY_FILE;
+let hmacKeyHex = "";
+if (typeof keyPath === "string" && keyPath.length > 0) {
+  try {
+    hmacKeyHex = readFileSync(keyPath, "utf8").trim();
+  } finally {
+    try { unlinkSync(keyPath); } catch {}
+  }
+}
 const evidenceKey =
   typeof hmacKeyHex === "string" && /^[0-9a-f]{64}$/u.test(hmacKeyHex)
     ? bufferFrom(hmacKeyHex, "hex")
@@ -546,6 +555,7 @@ struct JestRunOutput {
     proc_res: ProcessResult,
     container_report_bytes: Option<Vec<u8>>,
     container_meta_bytes: Option<Vec<u8>>,
+    key_file_still_present: bool,
     local_report_path: Option<PathBuf>,
     local_meta_path: Option<PathBuf>,
 }
@@ -1155,8 +1165,8 @@ async fn run_jest_in_container(
         format!("{CONTAINER_OUT_DIR}/{JEST_META_NAME}"),
     );
     env.insert(
-        "ASSERTLEDGER_JEST_HMAC_KEY".to_string(),
-        hmac_key_hex.to_string(),
+        "ASSERTLEDGER_JEST_KEY_FILE".to_string(),
+        format!("{CONTAINER_OUT_DIR}/{JEST_KEY_NAME}"),
     );
     let node_opts = format_node_options_require(
         declared_env.get("NODE_OPTIONS").copied(),
@@ -1186,18 +1196,28 @@ async fn run_jest_in_container(
         timeout_ms: req.timeout_ms,
         maximum_output_bytes: req.max_output_bytes,
         result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
-        result_files: vec![JEST_REPORT_NAME.to_string(), JEST_META_NAME.to_string()],
+        result_files: vec![
+            JEST_REPORT_NAME.to_string(),
+            JEST_META_NAME.to_string(),
+            JEST_KEY_NAME.to_string(),
+        ],
         readonly_workspace: true,
+        out_assets: vec![ContainerAsset {
+            name: JEST_KEY_NAME.to_string(),
+            content: hmac_key_hex.to_string(),
+        }],
     };
     let mut exec_res =
         run_container_execution(backend, &exec, &req.run_dir.to_string_lossy()).await?;
     let container_report_bytes = exec_res.results.remove(JEST_REPORT_NAME);
     let container_meta_bytes = exec_res.results.remove(JEST_META_NAME);
+    let key_file_still_present = exec_res.results.remove(JEST_KEY_NAME).is_some();
     Ok(JestRunOutput {
         resolved_exec: req.adapter_exec.to_string(),
         proc_res: exec_res.process,
         container_report_bytes,
         container_meta_bytes,
+        key_file_still_present,
         local_report_path: None,
         local_meta_path: None,
     })
@@ -1212,12 +1232,20 @@ async fn run_jest_locally(
 ) -> Result<JestRunOutput, String> {
     let report_path = req.run_dir.join(JEST_REPORT_NAME);
     let meta_path = req.run_dir.join(JEST_META_NAME);
+    let key_path = req.run_dir.join(JEST_KEY_NAME);
     let reporter_path = req.run_dir.join(JEST_REPORTER_ASSET);
     let preload_path = req.run_dir.join(JEST_FREEZE_ASSET);
     let _ = std::fs::remove_file(&report_path);
     let _ = std::fs::remove_file(&meta_path);
+    let _ = std::fs::remove_file(&key_path);
     std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
     std::fs::write(&preload_path, JEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
+    std::fs::write(&key_path, hmac_key_hex).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     let repo_node_modules = find_vitest_node_modules(req.repo_root);
     let _mounted_node_modules = repo_node_modules
@@ -1257,8 +1285,8 @@ async fn run_jest_locally(
         meta_path.to_string_lossy().into_owned(),
     );
     env.insert(
-        "ASSERTLEDGER_JEST_HMAC_KEY".to_string(),
-        hmac_key_hex.to_string(),
+        "ASSERTLEDGER_JEST_KEY_FILE".to_string(),
+        key_path.to_string_lossy().into_owned(),
     );
     if resolved_exec != "node" {
         let preload_str = preload_path.to_string_lossy();
@@ -1279,12 +1307,15 @@ async fn run_jest_locally(
         maximum_output_bytes: req.max_output_bytes,
     })
     .await?;
+    let key_file_still_present = std::fs::symlink_metadata(&key_path).is_ok();
+    let _ = std::fs::remove_file(&key_path);
 
     Ok(JestRunOutput {
         resolved_exec,
         proc_res,
         container_report_bytes: None,
         container_meta_bytes: None,
+        key_file_still_present,
         local_report_path: Some(report_path),
         local_meta_path: Some(meta_path),
     })
@@ -1307,6 +1338,12 @@ fn load_jest_report_and_meta(
     hmac_key: &[u8; 32],
 ) -> Result<(Value, JestReporterMeta), Box<JestVerifyOutcome>> {
     let proc_res = &run_out.proc_res;
+    if run_out.key_file_still_present {
+        return Err(Box::new(infra_with_diag(
+            proc_res,
+            "jest controlled reporter did not consume one-time HMAC key file",
+        )));
+    }
     let report_read_res: Result<Vec<u8>, String> = if is_container {
         run_out
             .container_report_bytes
@@ -2490,11 +2527,13 @@ rep.onRunComplete(new Set(), {
 
         let test_key = generate_hmac_key();
         let test_key_hex = hex_encode(&test_key);
+        let key_path = dir.join(JEST_KEY_NAME);
+        std::fs::write(&key_path, &test_key_hex).expect("write key file");
         let output = std::process::Command::new("node")
             .arg(&harness_path)
             .arg(&dir)
             .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
-            .env("ASSERTLEDGER_JEST_HMAC_KEY", &test_key_hex)
+            .env("ASSERTLEDGER_JEST_KEY_FILE", &key_path)
             .current_dir(&dir)
             .output()
             .expect("run node harness");
@@ -2502,6 +2541,10 @@ rep.onRunComplete(new Set(), {
             output.status.success(),
             "node harness failed: stderr={}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !key_path.exists(),
+            "reporter must unlink one-time HMAC key file immediately on load"
         );
         let raw = std::fs::read(&out_path).expect("read jest-meta.json");
         let parsed =
@@ -2672,11 +2715,13 @@ rep.onRunComplete(new Set(), {
         std::fs::write(&harness_path, harness).expect("write harness");
         let test_key = generate_hmac_key();
         let test_key_hex = hex_encode(&test_key);
+        let key_path = dir.join(JEST_KEY_NAME);
+        std::fs::write(&key_path, &test_key_hex).expect("write dcc key file");
         let output = std::process::Command::new("node")
             .arg(&harness_path)
             .arg(&dir)
             .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
-            .env("ASSERTLEDGER_JEST_HMAC_KEY", &test_key_hex)
+            .env("ASSERTLEDGER_JEST_KEY_FILE", &key_path)
             .current_dir(&dir)
             .output()
             .expect("run node harness");
@@ -2684,6 +2729,10 @@ rep.onRunComplete(new Set(), {
             output.status.success(),
             "node dcc harness failed: stderr={}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !key_path.exists(),
+            "reporter must unlink one-time HMAC key file immediately on load"
         );
         let raw = std::fs::read(&out_path).expect("read jest-meta.json");
         let parsed = verify_signed_jest_meta_envelope(&raw, &test_key).expect("verify dcc HMAC");
@@ -3016,7 +3065,7 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
-if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
   process.stderr.write("ASSERTLEDGER_JEST_* env leaked to process.env after reporter load\n");
   process.exit(2);
 }
@@ -3437,7 +3486,7 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
-if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
   process.stderr.write("ASSERTLEDGER_JEST_* env leaked to process.env after reporter load\n");
   process.exit(2);
 }
@@ -3651,7 +3700,7 @@ for (const f of files) {
 }
 
 const Reporter = require(customReporterPath);
-if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
+if (process.env.ASSERTLEDGER_JEST_META_FILE !== undefined || process.env.ASSERTLEDGER_JEST_KEY_FILE !== undefined || process.env.ASSERTLEDGER_JEST_HMAC_KEY !== undefined) {
   process.stderr.write("ASSERTLEDGER_JEST_* env leaked to process.env after reporter load\n");
   process.exit(2);
 }

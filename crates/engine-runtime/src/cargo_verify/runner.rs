@@ -85,6 +85,7 @@ pub(super) async fn run_cargo_exec(
             result_maximum_bytes: None,
             result_files: Vec::new(),
             readonly_workspace: false,
+            out_assets: Vec::new(),
         };
         let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
         Ok(res.process)

@@ -10,10 +10,10 @@ use assertledger_engine::container::{
     ArchiveFileEntry, CONTAINER_OUT_DIR, CONTAINER_RESULT_FILE, CONTAINER_ROOT,
     CONTAINER_WORKSPACE, CachedUploadArchive, ContainerAsset, ContainerBackendRecord,
     ContainerControlsRecord, ContainerImageRecord, ContainerIsolation, ContainerRuntimeRecord,
-    ContainerUploadArchives, build_upload_archive_from_entries_with_readonly,
-    build_upload_archive_with_readonly, parse_container_runtime_command,
-    read_container_named_file_archive, read_container_result_archive,
-    validate_container_output_file_name,
+    ContainerUploadArchives, ContainerUploadOptions,
+    build_upload_archive_from_entries_with_options, build_upload_archive_with_options,
+    parse_container_runtime_command, read_container_named_file_archive,
+    read_container_result_archive, validate_container_output_file_name,
 };
 use assertledger_engine::js;
 use assertledger_engine::runtime_trace::{
@@ -96,6 +96,10 @@ pub struct ContainerExecution {
     /// permissions (`0555` dirs / `0444` files) so the unprivileged sandbox UID (`65534:65534`)
     /// cannot rewrite workspace modules prior to importing them.
     pub readonly_workspace: bool,
+    /// Optional ephemeral single-segment files staged into `/assertledger/out/` (`0600`, owned by
+    /// `65534:65534`) before container start (e.g., a one-time consume-and-unlink HMAC key file
+    /// that never enters `process.env` or `/proc/self/environ`). Bypasses upload archive caching.
+    pub out_assets: Vec<ContainerAsset>,
 }
 
 #[derive(Debug, Clone)]
@@ -732,6 +736,11 @@ fn build_upload_bytes_for_backend(
     execution: &ContainerExecution,
     compress: bool,
 ) -> Result<Vec<u8>, String> {
+    let upload_opts = ContainerUploadOptions {
+        compress,
+        readonly_workspace: execution.readonly_workspace,
+        out_assets: &execution.out_assets,
+    };
     if let Some(ref mem) = backend.in_memory_workspace {
         let overlay_paths: HashSet<&str> = mem.overlays.iter().map(|f| f.path.as_str()).collect();
         let mut entries: Vec<ArchiveFileEntry<'_>> =
@@ -750,20 +759,18 @@ fn build_upload_bytes_for_backend(
                 bytes: &f.bytes,
             });
         }
-        return build_upload_archive_from_entries_with_readonly(
+        return build_upload_archive_from_entries_with_options(
             &entries,
             execution.reporter_source.as_deref(),
             &execution.assets,
-            compress,
-            execution.readonly_workspace,
+            upload_opts,
         );
     }
-    build_upload_archive_with_readonly(
+    build_upload_archive_with_options(
         Path::new(&execution.workspace),
         execution.reporter_source.as_deref(),
         &execution.assets,
-        compress,
-        execution.readonly_workspace,
+        upload_opts,
     )
 }
 
@@ -849,6 +856,12 @@ async fn prepare_upload_bytes(
     execution: &ContainerExecution,
 ) -> Result<(Vec<u8>, bool), String> {
     let compress = should_compress_upload(backend, execution);
+    if !execution.out_assets.is_empty() {
+        return Ok((
+            build_upload_bytes_for_backend(backend, execution, compress)?,
+            false,
+        ));
+    }
     let Some(store_mutex) = &backend.upload_archives else {
         return Ok((
             build_upload_bytes_for_backend(backend, execution, compress)?,

@@ -2331,6 +2331,7 @@ async fn run_node_test_process(
             result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
             result_files,
             readonly_workspace: false,
+            out_assets: Vec::new(),
         };
         let mut res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
         let parsed = res
@@ -2589,6 +2590,7 @@ async fn execute_testforge_command_observation(
                 result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
                 result_files: Vec::new(),
                 readonly_workspace: false,
+                out_assets: Vec::new(),
             };
             let res = run_container_execution(backend, &exec, &run_dir.to_string_lossy()).await?;
             let parsed = res
