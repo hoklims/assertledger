@@ -395,7 +395,12 @@ if __name__ == "__main__":
 ///      `_json.make_encoder`, `os.write`/`close`), never raises exceptions, only fires once for
 ///      `_recorder_hook`'s verified emit code object, and immediately drops `_ipc_key` after flush.
 /// - The 6 exported pytest hook functions have `__closure__ is None` and expose zero state.
-pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def pytest_collection_finish(session):
+pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def pytest_sessionstart(session):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "sessionstart", session)
+
+
+def pytest_collection_finish(session):
     import sys
     sys.audit("_assertledger_pytest_ev", "collection_finish", session)
 
@@ -540,6 +545,10 @@ def _install_recorder_hook(
     workspace_root,
     trusted_assert_dirs,
     allowed_emit_code_box,
+    direct_dispatcher_codes,
+    makereport_ancestor_codes,
+    sessionfinish_ancestor_codes,
+    collect_ancestor_codes,
 ):
     import _json as _al_c_json
     import atexit as _al_atexit
@@ -547,9 +556,11 @@ def _install_recorder_hook(
     import hashlib as _al_hashlib
     import hmac as _al_hmac
     import json as _al_json
+    import opcode as _al_opcode
     import os as _al_os
     import signal as _al_signal
     import sys as _al_sys
+    import threading as _al_threading
 
     _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
     _REAL_BASE_EXCEPTION = _al_builtins.BaseException
@@ -558,8 +569,14 @@ def _install_recorder_hook(
     _REAL_INT = _al_builtins.int
     _REAL_BOOL = _al_builtins.bool
     _REAL_STR = _al_builtins.str
+    _REAL_BYTES = _al_builtins.bytes
+    _REAL_ID = _al_builtins.id
+    _REAL_LEN = _al_builtins.len
     _REAL_AUDIT = _al_sys.audit
     _REAL_GETFRAME = _al_sys._getframe
+    _REAL_GET_IDENT = _al_threading.get_ident
+    _MAIN_THREAD_IDENT = _REAL_GET_IDENT()
+    _RAISE_VARARGS_OP = _al_opcode.opmap["RAISE_VARARGS"]
     _REAL_STR_JOIN = "".join
     _REAL_C_JSON_ENCODER = _al_c_json.make_encoder(
         None,
@@ -601,6 +618,18 @@ def _install_recorder_hook(
         _REAL_PYTEST_EXIT = None
 
     try:
+        import _pytest.runner as _al_pr
+        _REAL_CALLINFO_TYPE = getattr(_al_pr, "CallInfo", None)
+    except Exception:
+        _REAL_CALLINFO_TYPE = None
+
+    try:
+        import _pytest.main as _al_pm_main
+        _REAL_SESSION_TYPE = getattr(_al_pm_main, "Session", None)
+    except Exception:
+        _REAL_SESSION_TYPE = None
+
+    try:
         import pytest as _al_pytest_mod
         _REAL_PYTEST_FAIL = getattr(_al_pytest_mod, "fail", None)
         _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
@@ -610,6 +639,10 @@ def _install_recorder_hook(
         _REAL_PYTEST_FAIL = None
         _REAL_PYTEST_RAISES = None
         _REAL_PYTEST_APPROX = None
+
+    _SESSION_REF = [None]
+    _COLLECTED_ITEMS = {}
+    _SEEN_ITEM_PHASES = set()
 
     _STATE = {
         "flushed": False,
@@ -645,8 +678,10 @@ def _install_recorder_hook(
         return True
 
     def _is_untrusted_code_filename(filename):
-        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename or filename.startswith("<"):
+        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
             return True
+        if filename.startswith("<"):
+            return not filename.startswith("<frozen ")
         try:
             real_f = _REAL_OS_PATH_REALPATH(filename)
         except Exception:
@@ -722,7 +757,7 @@ def _install_recorder_hook(
             return _REAL_OS_PATH_REALPATH(_REAL_OS_PATH_JOIN(workspace_root, file_part))
         return ""
 
-    def _origin_workspace_frame(tb):
+    def _origin_workspace_frame(tb, is_real_pytest_failed):
         frames = []
         cur = tb
         hops = 0
@@ -732,6 +767,14 @@ def _install_recorder_hook(
             code = getattr(frame, "f_code", None) if frame is not None else None
             filename = getattr(code, "co_filename", None) if code is not None else None
             lineno = getattr(cur, "tb_lineno", 0)
+            lasti = getattr(cur, "tb_lasti", -1)
+            raw_code = getattr(code, "co_code", b"") if code is not None else b""
+            is_raise_op = (
+                _REAL_ISINSTANCE(raw_code, _REAL_BYTES)
+                and _REAL_ISINSTANCE(lasti, _REAL_INT)
+                and 0 <= lasti < _REAL_LEN(raw_code)
+                and raw_code[lasti] == _RAISE_VARARGS_OP
+            )
             try:
                 line_int = _REAL_INT(lineno)
             except Exception:
@@ -743,17 +786,27 @@ def _install_recorder_hook(
                     real_file = filename
                 is_ws = _is_within_workspace(real_file)
                 is_fw = _is_trusted_assert_framework_file(real_file)
-                frames.append((real_file, line_int, is_ws, is_fw))
+                frames.append((real_file, line_int, is_ws, is_fw, is_raise_op))
             else:
-                frames.append(("", line_int, False, False))
+                frames.append(("", line_int, False, False, is_raise_op))
             cur = getattr(cur, "tb_next", None)
 
-        idx = len(frames) - 1
+        if not frames:
+            return None
+        # The innermost Python frame MUST execute `RAISE_VARARGS` bytecode (rejects C-backed
+        # staged-exception rethrows such as `assert asyncio_future.result()` where `tb_lasti`
+        # points to `CALL` rather than `assert`'s `RAISE_VARARGS`).
+        if not frames[-1][4]:
+            return None
+
+        idx = _REAL_LEN(frames) - 1
         while idx >= 0 and frames[idx][3]:
             idx -= 1
         if idx < 0:
             return None
-        real_file, line_int, is_ws, _is_fw = frames[idx]
+        if is_real_pytest_failed and idx == _REAL_LEN(frames) - 1:
+            return None
+        real_file, line_int, is_ws, _is_fw, _is_raise = frames[idx]
         if is_ws and line_int > 0:
             return {"file": real_file, "line": line_int}
         return None
@@ -809,12 +862,33 @@ def _install_recorder_hook(
 
     def _handle_plugin_event(args):
         kind = args[0] if args else ""
+        if kind == "sessionstart":
+            _check_runtime_integrity()
+            session = args[1]
+            if _REAL_SESSION_TYPE is not None and not _REAL_ISINSTANCE(session, _REAL_SESSION_TYPE):
+                _STATE["tampered"] = True
+                return
+            if _SESSION_REF[0] is None:
+                _SESSION_REF[0] = session
+            elif session is not _SESSION_REF[0]:
+                _STATE["tampered"] = True
+            return
         if kind == "collection_finish":
             _check_runtime_integrity()
             session = args[1]
+            if _SESSION_REF[0] is None:
+                if _REAL_SESSION_TYPE is not None and not _REAL_ISINSTANCE(session, _REAL_SESSION_TYPE):
+                    _STATE["tampered"] = True
+                    return
+                _SESSION_REF[0] = session
+            elif session is not _SESSION_REF[0]:
+                _STATE["tampered"] = True
+                return
             items = getattr(session, "items", None) or []
             counts = {}
+            _COLLECTED_ITEMS.clear()
             for item in items:
+                _COLLECTED_ITEMS[_REAL_ID(item)] = item
                 fp = _resolve_item_file(item)
                 if fp:
                     counts[fp] = counts.get(fp, 0) + 1
@@ -838,8 +912,20 @@ def _install_recorder_hook(
         if kind == "makereport":
             _check_runtime_integrity()
             item, call, report = args[1], args[2], args[3]
-            fp = _resolve_item_file(item)
+            item_id = _REAL_ID(item)
+            if _COLLECTED_ITEMS and _COLLECTED_ITEMS.get(item_id) is not item:
+                _STATE["tampered"] = True
+                return
+            if _REAL_CALLINFO_TYPE is not None and _REAL_TYPE(call) is not _REAL_CALLINFO_TYPE:
+                _STATE["tampered"] = True
+                return
             when = getattr(call, "when", "")
+            phase_key = (item_id, _REAL_STR(when))
+            if phase_key in _SEEN_ITEM_PHASES:
+                _STATE["tampered"] = True
+                return
+            _SEEN_ITEM_PHASES.add(phase_key)
+            fp = _resolve_item_file(item)
             rep_outcome = getattr(report, "outcome", "")
             nodeid = _REAL_STR(getattr(item, "nodeid", "") or "")
             excinfo = getattr(call, "excinfo", None)
@@ -884,7 +970,10 @@ def _install_recorder_hook(
                             _REAL_PYTEST_FAILED is not None
                             and exc_type is _REAL_PYTEST_FAILED
                         )
-                        frame = _origin_workspace_frame(getattr(excinfo, "tb", None))
+                        frame = _origin_workspace_frame(
+                            getattr(excinfo, "tb", None),
+                            is_real_failed,
+                        )
                     _STATE["failedByFile"].setdefault(fp, []).append(
                         {
                             "nodeid": nodeid,
@@ -918,6 +1007,10 @@ def _install_recorder_hook(
             _STATE["abortedEarly"] = True
             return
         if kind == "sessionfinish":
+            session = args[1]
+            if _SESSION_REF[0] is not None and session is not _SESSION_REF[0]:
+                _STATE["tampered"] = True
+                return
             try:
                 _STATE["exitStatus"] = _REAL_INT(args[2])
             except Exception:
@@ -926,18 +1019,45 @@ def _install_recorder_hook(
 
     _in_rec = [False]
 
+    def _caller_stack_is_authentic(outer, kind):
+        if outer is None:
+            return False
+        if direct_dispatcher_codes and outer.f_code not in direct_dispatcher_codes:
+            return False
+        req_ancestors = None
+        if kind == "makereport" and makereport_ancestor_codes:
+            req_ancestors = makereport_ancestor_codes
+        elif kind == "sessionfinish" and sessionfinish_ancestor_codes:
+            req_ancestors = sessionfinish_ancestor_codes
+        elif kind == "collection_finish" and collect_ancestor_codes:
+            req_ancestors = collect_ancestor_codes
+        saw_required = req_ancestors is None
+        cur = outer
+        hops = 0
+        while cur is not None and hops < 256:
+            hops += 1
+            code = cur.f_code
+            if _is_untrusted_code_filename(code.co_filename):
+                return False
+            if req_ancestors is not None and code in req_ancestors:
+                saw_required = True
+            cur = cur.f_back
+        return saw_required
+
     def _recorder_hook(event, args):
         if event != "_assertledger_pytest_ev" or _in_rec[0]:
             return
         _in_rec[0] = True
         try:
+            if _REAL_GET_IDENT() != _MAIN_THREAD_IDENT:
+                _STATE["tampered"] = True
+                return
             hook_frame = _REAL_GETFRAME(1)
             if hook_frame is None or hook_frame.f_code not in hook_codes:
                 _STATE["tampered"] = True
                 return
-            outer = hook_frame.f_back
-            outer_file = outer.f_code.co_filename if outer is not None else ""
-            if outer is None or _is_untrusted_code_filename(outer_file):
+            kind = args[0] if args else ""
+            if not _caller_stack_is_authentic(hook_frame.f_back, kind):
                 _STATE["tampered"] = True
                 return
             _handle_plugin_event(args)
@@ -1044,8 +1164,10 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
         return True
 
     def _is_untrusted_file(filename):
-        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename or filename.startswith("<"):
+        if not _REAL_ISINSTANCE(filename, _REAL_STR) or not filename:
             return True
+        if filename.startswith("<"):
+            return not filename.startswith("<frozen ")
         try:
             real_f = _REAL_OS_PATH_REALPATH(filename)
         except Exception:
@@ -1126,6 +1248,16 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
             "os.system",
         ) or event.startswith("sys.monitoring."):
             raise PermissionError(f"assertledger: {event} denied during pytest verification")
+        if event == "code.__new__":
+            _in_guard[0] = True
+            try:
+                caller = _REAL_GETFRAME(1)
+                cfile = caller.f_code.co_filename if caller is not None else ""
+                if _is_untrusted_file(cfile):
+                    raise PermissionError("assertledger: dynamic code object construction denied from workspace code")
+            finally:
+                _in_guard[0] = False
+            return
         if event == "sys._getframe":
             _in_guard[0] = True
             try:
@@ -1310,7 +1442,47 @@ def _bootstrap():
             except OSError:
                 direct_out_fd = None
 
+    direct_dispatcher_codes = set()
+    makereport_ancestor_codes = set()
+    sessionfinish_ancestor_codes = set()
+    collect_ancestor_codes = set()
+
+    def _collect_code(target_set, obj):
+        c = getattr(obj, "__code__", None)
+        if c is not None:
+            target_set.add(c)
+
+    try:
+        import pluggy._callers as _pg_callers
+        for _obj in vars(_pg_callers).values():
+            _collect_code(direct_dispatcher_codes, _obj)
+    except Exception:
+        pass
+    try:
+        import _pytest.runner as _pr_mod
+        _collect_code(makereport_ancestor_codes, getattr(_pr_mod, "call_and_report", None))
+    except Exception:
+        pass
+    try:
+        import _pytest.main as _pm_main_mod
+        _collect_code(sessionfinish_ancestor_codes, getattr(_pm_main_mod, "wrap_session", None))
+        _sess_cls = getattr(_pm_main_mod, "Session", None)
+        if _sess_cls is not None:
+            _collect_code(collect_ancestor_codes, getattr(_sess_cls, "perform_collect", None))
+    except Exception:
+        pass
+    # Also support offline mock pytest runner when real pluggy/_pytest.main is absent
+    if not direct_dispatcher_codes:
+        _pm_main = _al_sys.modules.get("pytest.__main__") or _al_sys.modules.get("__main__")
+        if _pm_main is not None:
+            _collect_code(direct_dispatcher_codes, getattr(_pm_main, "_run_makereport", None))
+            _collect_code(direct_dispatcher_codes, getattr(_pm_main, "main", None))
+            _collect_code(makereport_ancestor_codes, getattr(_pm_main, "_run_makereport", None))
+            _collect_code(sessionfinish_ancestor_codes, getattr(_pm_main, "main", None))
+            _collect_code(collect_ancestor_codes, getattr(_pm_main, "main", None))
+
     hook_codes = {
+        pytest_sessionstart.__code__,
         pytest_collection_finish.__code__,
         pytest_collectreport.__code__,
         pytest_runtest_makereport.__code__,
@@ -1320,7 +1492,16 @@ def _bootstrap():
     }
     allowed_emit_code_box = [None]
     _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box)
-    _install_recorder_hook(hook_codes, workspace_root, tuple(trusted_dirs), allowed_emit_code_box)
+    _install_recorder_hook(
+        hook_codes,
+        workspace_root,
+        tuple(trusted_dirs),
+        allowed_emit_code_box,
+        frozenset(direct_dispatcher_codes),
+        frozenset(makereport_ancestor_codes),
+        frozenset(sessionfinish_ancestor_codes),
+        frozenset(collect_ancestor_codes),
+    )
     _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd)
 
 
@@ -2797,6 +2978,9 @@ def main(argv):
         i += 1
 
     plugin = importlib.import_module(plugin_name)
+    session = types.SimpleNamespace(items=[])
+    if hasattr(plugin, "pytest_sessionstart"):
+        plugin.pytest_sessionstart(session)
     cwd = os.getcwd()
     if cwd not in sys.path:
         sys.path.insert(0, cwd)
@@ -2832,7 +3016,7 @@ def main(argv):
                         inst = obj(methodName=mname)
                         items.append(_Item(abs_path, f"{name}::{mname}", getattr(inst, mname), setup_fn, teardown_fn))
 
-    session = types.SimpleNamespace(items=items)
+    session.items = items
     plugin.pytest_collection_finish(session)
 
     if had_collection_err:
@@ -3432,6 +3616,42 @@ if __name__ == "__main__":
             "traceback crawl exploit must leak 0 secrets/sockets/state: diag={:?}",
             tb_crawl.diagnostic
         );
+
+        // 25. Forged `co_filename` helper calling exported plugin hooks (`pytest_sessionfinish` /
+        //     `pytest_runtest_makereport`) MUST be rejected via BOTH `code.__new__` audit block
+        //     AND exact `CodeType` dispatcher identity verification -> PROCESS_CRASH (unattributed).
+        let forged_caller = run_case(
+            "forged-co-filename-caller",
+            ok_base,
+            "import sys, types\ndef test_forged_caller():\n    if False:\n        assert True\n    mod = sys.modules.get('_assert' + 'ledger_pytest_plugin')\n    def _helper(m):\n        m.pytest_sessionfinish(None, 1)\n    try:\n        fake_code = _helper.__code__.replace(co_filename='/usr/lib/python3.13/site-packages/pluggy/_callers.py')\n        fake_fn = types.FunctionType(fake_code, globals())\n        fake_fn(mod)\n    except PermissionError:\n        pass\n    raise RuntimeError('crash after attempted hook spoof')\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            forged_caller.outcome, "PROCESS_CRASH",
+            "forged co_filename hook caller must fail closed: diag={:?}",
+            forged_caller.diagnostic
+        );
+        assert!(!forged_caller.attributed);
+
+        // 26. Staged `AssertionError` rethrown from C-backed `asyncio.Future.result()` inside
+        //     `assert fut.result()` has `tb_lasti == CALL` (NOT `RAISE_VARARGS`) -> MUST be
+        //     rejected fail-closed as PROCESS_CRASH (unattributed), NEVER ASSERTION_FAILURE!
+        let staged_future = run_case(
+            "staged-asyncio-future-assert",
+            ok_base,
+            "import asyncio\ndef test_staged_future():\n    loop = asyncio.new_event_loop()\n    try:\n        fut = loop.create_future()\n        fut.set_exception(AssertionError('staged'))\n        assert fut.result()\n    finally:\n        loop.close()\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            staged_future.outcome, "PROCESS_CRASH",
+            "staged asyncio.Future.result() AssertionError must fail closed: diag={:?}",
+            staged_future.diagnostic
+        );
+        assert!(!staged_future.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }

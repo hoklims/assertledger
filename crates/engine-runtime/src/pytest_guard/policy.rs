@@ -70,6 +70,8 @@ const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
     "tb_frame",
     "co_freevars",
     "co_cellvars",
+    "co_filename",
+    "CodeType",
     "f_locals",
     "f_globals",
     "f_back",

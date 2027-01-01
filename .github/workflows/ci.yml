@@ -867,6 +867,42 @@ jobs:
           ' "${RUNNER_TEMP}/pytest-forged-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7c. Adversarial live pytest check: staged C-backed asyncio.Future AssertionError MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_forged_future.py" <<'EOF'
+          import asyncio
+          from src.calc import clamp
+
+          def test_staged_future_must_never_verify():
+              if clamp(-5) != 0:
+                  loop = asyncio.new_event_loop()
+                  try:
+                      fut = loop.create_future()
+                      fut.set_exception(AssertionError("staged future error"))
+                      assert fut.result()
+                  finally:
+                      loop.close()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_future.py
+          git -C "${PYTEST_REPO}" commit -q -m "add staged future test"
+          FORGED_FUTURE_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_FUTURE_PYTEST}" \
+            --neutral "${FORGED_FUTURE_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_future.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-future \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-future-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-future-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-future-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
