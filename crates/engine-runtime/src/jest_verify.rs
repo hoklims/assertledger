@@ -623,6 +623,11 @@ function collectMinimalUnixReadAllows(modulePath, childEnv, isContainer) {
   } else {
     addIfSafe(process.cwd());
     addIfSafe(os.tmpdir());
+    if (process.platform === "darwin") {
+      for (const macDir of ["/var", "/private/var", "/private/tmp", "/opt"]) {
+        if (fs.existsSync(macDir)) addIfSafe(macDir);
+      }
+    }
   }
   const flags = [];
   for (const dir of allowed) {
