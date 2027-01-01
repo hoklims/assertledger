@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-build-info",
  "assertledger-contracts",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-build-info"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-contracts"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "flate2",
  "indexmap",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-core"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-contracts",
  "base64",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-diagnostics"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-contracts",
  "serde",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-engine"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-core",
  "flate2",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-engine-runtime"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-contracts",
  "assertledger-core",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-evaluation"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-core",
  "base64",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-mcp"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-build-info",
  "assertledger-contracts",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-proof-planner"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "indexmap",
  "serde",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-sdk"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "assertledger-build-info",
  "assertledger-contracts",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "assertledger-version"
-version = "3.18.0"
+version = "3.19.0"
 dependencies = [
  "serde_json",
 ]

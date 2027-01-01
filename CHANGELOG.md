@@ -1,5 +1,52 @@
 # Changelog
 
+## [3.19.0] - 2027-01-01
+
+AssertLedger v3.19.0 accelerates Docker container verification by 1.5–2×, supports file
+additions/deletions/renames outside `--test` in `assertledger check`, renames the workspace crates
+to `assertledger-*` with locked anti-panic lints, adds a verified Rattle two-attempt target credit
+model, and refreshes core Rust dependencies:
+
+- **Faster Docker container verification (`#197`, closes `#196`)**:
+  - Wires `--container-transport` (`auto` / `stdio` / `cli`) with a pooled `DockerStdioControl`
+    connection pool, hijacked `POST /containers/{id}/attach` (`101 UPGRADED`) + `start` + `wait`
+    over pre-spawned `dial-stdio` streams, hardened HTTP/1.1 framing and pool deadlines, and
+    parallelized `docker info` / `docker image inspect` startup.
+  - Eliminates redundant host disk materialization for container adapters that do not read the
+    host workspace via single-pass in-memory USTAR+PAX archives (`build_upload_archive_from_entries`)
+    and a 32 MiB immutable upload cache with cancel-safe in-flight coalescing, using uncompressed
+    tar for stdio uploads ≤ 2 MiB while preserving gzip for CLI and larger archives.
+  - Measured 1.46×–1.97× faster end-to-end (51–58% lower `create → start`) with full OCI
+    hardening, fail-closed `CONTAINER_STDIO_UNAVAILABLE` under `stdio`, and semantic manifest
+    parity across `auto` / `stdio` / `cli`.
+- **File topology changes outside `--test` in `assertledger check` (`#190`)**:
+  - Builds the base snapshot from the intersection of the three Git worlds
+    (`reference ∩ target ∩ neutral \ selected`) and carries added, deleted, and renamed files
+    outside `--test` as per-world overlays with collision guards and saturating byte accounting.
+  - Disables reuse of precomputed Cargo facts whenever a world overlay introduces a `.rs` file
+    absent from the base snapshot, keeping auto-discovered Cargo targets and attribution roots
+    exact per world.
+- **Workspace renaming, deduplication, and anti-panic lint lock (`#195`)**:
+  - Renames the 11 internal library crates from legacy `testforge-*` to `assertledger-*` across
+    `Cargo.toml`, `crates/*`, and `Cargo.lock` with zero public contract or schema changes.
+  - Deduplicates canonical/path/signing helpers onto `assertledger-core`, decomposes complex
+    modules across all 12 crates, and locks `[workspace.lints.rust]` (`unsafe_code = "forbid"`)
+    and `[workspace.lints.clippy]` anti-panic lints (`unwrap_used`, `expect_used`, `panic`,
+    `indexing_slicing`, `string_slice`).
+- **Rattle-verified two-attempt target credit model (`#178`)**:
+  - Adds a standalone Rattle formal model (`experiments/rattle/`) and Rust integration test
+    (`crates/core/tests/rattle_target_credit.rs`) checking all 1,024 ordered input combinations
+    against `decide_evidence`, confirming that only the single doubly attributed assertion-failure
+    combination earns target credit.
+- **Rust dependency batch (`#198`, supersedes `#191`–`#194`)**:
+  - Updates `indexmap` `2.14.2` → `2.15.0`, the `oxc_*` group `0.163.0` → `0.165.1`, `tokio`
+    `1.54.2` → `1.55.1`, and `rmcp` `3.16.0` → `3.17.1` with zero production behavior changes.
+- **CLI & docs polish**:
+  - Updates the stale `assertledger check` help summary to reflect all four supported runners
+    (`node:test`, `bun:test`, `vitest`, `cargo-test`).
+  - Adds historical-context banners to `docs/roadmap.md` and `docs/project-intent.md` pointing
+    to Linear `P-HOK-39` and GitHub issue `#62`.
+
 ## [3.18.0] - 2026-12-22
 
 AssertLedger v3.18.0 makes the guided `verify` workflow usable with the strict gate, binds its proofs
