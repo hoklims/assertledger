@@ -1,0 +1,19 @@
+mod cases;
+
+// The lab uses 1 for ASSERTION_FAILURE. All other outcome tags fail closed.
+#[total]
+fn credit(first: u8, second: u8, attr1: bool, attr2: bool, seen1: bool, seen2: bool) -> bool
+    ensures {
+        (result ≡ true) ↔
+        ((first ≡ 1) × (second ≡ 1) × (attr1 ≡ true) × (attr2 ≡ true) ×
+         (seen1 ≡ true) × (seen2 ≡ true))
+    }
+{
+    let first_hit = first == 1 && attr1 && seen1;
+    let second_hit = second == 1 && attr2 && seen2;
+    first_hit && second_hit
+}
+
+fn main() {
+    cases::check();
+}
