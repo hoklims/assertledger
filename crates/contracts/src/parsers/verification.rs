@@ -1,10 +1,12 @@
-//! Parsers and validators for VerificationRequest (v1..v5) and WitnessImportRequest (v1..v2).
+//! Parsers and validators for VerificationRequest (v1..v7) and WitnessImportRequest (v1..v2).
 
 use crate::error::ContractError;
+use crate::port::is_init_portable_path;
 use crate::types::*;
 use crate::validate::*;
 use serde_json::Value;
 use std::collections::HashSet;
+use unicode_normalization::UnicodeNormalization;
 
 // ---- Shared schema validators ----
 
@@ -481,6 +483,202 @@ pub(crate) fn parse_adapter_v6(value: &Value, path: &str) -> Result<AdapterV6, S
         Some("cargo-test") => Ok(AdapterV6::CargoTest(parse_cargo_test_adapter(value, path)?)),
         Some("vitest") => Ok(AdapterV6::Vitest(parse_vitest_adapter(value, path)?)),
         _ => Err(format!("{path}.kind: Invalid adapter kind")),
+    }
+}
+
+pub(crate) fn parse_jest_adapter(value: &Value, path: &str) -> Result<JestAdapter, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (kind, executable, base_test_files) = parse_base_test_files_adapter_head(&mut obj, "jest")?;
+    let config = match obj.opt("config")? {
+        Some(v) => Some(parse_string_bounds(
+            v,
+            Some(1),
+            Some(512),
+            &obj.field_path("config"),
+        )?),
+        None => None,
+    };
+    obj.finish()?;
+    Ok(JestAdapter {
+        kind,
+        executable,
+        base_test_files,
+        config,
+    })
+}
+
+pub(crate) fn parse_pytest_adapter(value: &Value, path: &str) -> Result<PytestAdapter, String> {
+    let mut obj = StrictObj::new(value, path)?;
+    let (kind, executable, base_test_files) =
+        parse_base_test_files_adapter_head(&mut obj, "pytest")?;
+    let extra_args = match obj.opt("extraArgs")? {
+        Some(v) => Some(parse_array(
+            v,
+            None,
+            Some(32),
+            &obj.field_path("extraArgs"),
+            |item, p| parse_string_bounds(item, Some(1), Some(256), p),
+        )?),
+        None => None,
+    };
+    obj.finish()?;
+    Ok(PytestAdapter {
+        kind,
+        executable,
+        base_test_files,
+        extra_args,
+    })
+}
+
+pub(crate) fn parse_adapter_v7(value: &Value, path: &str) -> Result<AdapterV7, String> {
+    let kind = value
+        .as_object()
+        .and_then(|m| m.get("kind"))
+        .and_then(Value::as_str);
+    match kind {
+        Some("node-test") => Ok(AdapterV7::NodeTest(parse_node_test_adapter(value, path)?)),
+        Some("testforge-command") => Ok(AdapterV7::StructuredCommand(
+            parse_structured_command_adapter(value, path)?,
+        )),
+        Some("bun-test") => Ok(AdapterV7::BunTest(parse_bun_test_adapter(value, path)?)),
+        Some("bun-test-designated") => Ok(AdapterV7::BunDesignated(
+            parse_bun_designated_adapter_v5(value, path)?,
+        )),
+        Some("cargo-test") => Ok(AdapterV7::CargoTest(parse_cargo_test_adapter(value, path)?)),
+        Some("vitest") => Ok(AdapterV7::Vitest(parse_vitest_adapter(value, path)?)),
+        Some("jest") => Ok(AdapterV7::Jest(parse_jest_adapter(value, path)?)),
+        Some("pytest") => Ok(AdapterV7::Pytest(parse_pytest_adapter(value, path)?)),
+        _ => Err(format!("{path}.kind: Invalid adapter kind")),
+    }
+}
+
+/// Fail-closed portable relative path check for v7 adapter `config` and `baseTestFiles` paths.
+/// Rejects path traversal (`..`, `.`), absolute paths, backslashes, drive prefixes/ADS,
+/// NUL/control characters, Windows reserved device names, non-NFC Unicode, oversized paths,
+/// and flag-like leading `-`.
+pub fn is_safe_adapter_relative_path(path: &str) -> bool {
+    code_point_len(path) <= 512 && !path.starts_with('-') && is_init_portable_path(path)
+}
+
+const FORBIDDEN_PYTEST_LONG_FLAGS: &[&str] = &[
+    "--override-ini",
+    "--rootdir",
+    "--confcutdir",
+    "--import-mode",
+    "--basetemp",
+    "--pythonpath",
+    "--noconftest",
+    "--assert",
+    "--tb",
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-plan",
+    "--pdb",
+    "--pdbcls",
+    "--trace",
+    "--help",
+    "--version",
+    "--fixtures",
+    "--markers",
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "--config-file",
+    "--ini",
+    "--plugin",
+];
+
+fn validate_single_pytest_arg(arg: &str) -> Result<(), String> {
+    if arg.trim().is_empty()
+        || arg.chars().any(|c| {
+            let cp = c as u32;
+            cp <= 0x1f || cp == 0x7f
+        })
+    {
+        return Err(arg.to_string());
+    }
+    if arg == "-" || arg == "--" || arg.starts_with('@') {
+        return Err(arg.to_string());
+    }
+    if arg.starts_with("--") {
+        let flag = arg.split_once('=').map_or(arg, |(k, _)| k);
+        let lower = flag.to_ascii_lowercase();
+        if FORBIDDEN_PYTEST_LONG_FLAGS.contains(&lower.as_str()) {
+            return Err(arg.to_string());
+        }
+        return Ok(());
+    }
+    if let Some(short_cluster) = arg.strip_prefix('-') {
+        for ch in short_cluster.chars() {
+            if matches!(ch, 'p' | 'o' | 'c' | 'h' | 'V') {
+                return Err(arg.to_string());
+            }
+            if matches!(ch, 'k' | 'm' | 'W' | 'r') {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fail-closed validation of `pytest` adapter `extraArgs`, rejecting plugin/config/root/import
+/// flag injection (`-p`, `-o`, `--override-ini`, `-c`, `--rootdir`, `--confcutdir`,
+/// `--import-mode`, `--basetemp`, `--pythonpath`, `@file`, `--`, control characters, etc.).
+pub fn validate_pytest_extra_args(extra_args: &[String]) -> Result<(), String> {
+    for arg in extra_args {
+        validate_single_pytest_arg(arg)?;
+    }
+    Ok(())
+}
+
+fn assert_safe_unique_base_test_files(paths: &[String]) -> Result<(), ContractError> {
+    let mut seen = HashSet::with_capacity(paths.len());
+    for raw in paths {
+        if !is_safe_adapter_relative_path(raw) {
+            return Err(ContractError::known(
+                "UNSAFE_ADAPTER_TEST_PATH",
+                Some(raw.clone()),
+            ));
+        }
+        let portable_key: String = raw.to_lowercase().nfc().collect();
+        if !seen.insert(portable_key) {
+            return Err(ContractError::known(
+                "DUPLICATE_BASE_TEST_FILE",
+                Some(raw.clone()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn assert_v7_adapter_invariants(adapter: &AdapterV7) -> Result<(), ContractError> {
+    match adapter {
+        AdapterV7::Jest(jest) => {
+            assert_safe_unique_base_test_files(&jest.base_test_files)?;
+            if let Some(cfg) = jest.config.as_deref()
+                && !is_safe_adapter_relative_path(cfg)
+            {
+                return Err(ContractError::known(
+                    "UNSAFE_JEST_CONFIG_PATH",
+                    Some(cfg.to_string()),
+                ));
+            }
+            Ok(())
+        }
+        AdapterV7::Pytest(pytest) => {
+            assert_safe_unique_base_test_files(&pytest.base_test_files)?;
+            if let Some(args) = pytest.extra_args.as_deref()
+                && let Err(bad_arg) = validate_pytest_extra_args(args)
+            {
+                return Err(ContractError::known(
+                    "UNSAFE_PYTEST_ARGUMENT",
+                    Some(bad_arg),
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1134,6 +1332,34 @@ pub fn validate_verification_request_v6_schema(
     })
 }
 
+pub fn validate_verification_request_v7_schema(
+    value: &Value,
+) -> Result<VerificationRequestV7, String> {
+    let f = parse_verification_request_fields(
+        value,
+        VerificationSchemaSpec {
+            path: "verificationRequestV7",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V7,
+            nested_field_paths: false,
+        },
+        parse_repository_v5,
+        parse_adapter_v7,
+        parse_isolation_v4,
+        parse_candidate_v4,
+    )?;
+    Ok(VerificationRequestV7 {
+        schema_version: f.schema_version,
+        repository: f.repository,
+        adapter: f.adapter,
+        isolation: f.isolation,
+        candidate_roots: f.candidate_roots,
+        budgets: f.budgets,
+        policy: f.policy,
+        worlds: f.worlds,
+        candidates: f.candidates,
+    })
+}
+
 // ---- Preconditions & post-parse invariants ----
 
 fn find_unsafe_node_test_argument(value: &Value) -> Option<String> {
@@ -1581,6 +1807,47 @@ pub fn parse_verification_request_v6(
     Ok(req)
 }
 
+pub fn parse_verification_request_v7(
+    value: &Value,
+) -> Result<VerificationRequestV7, ContractError> {
+    check_schema_version(value, VERIFICATION_SCHEMA_VERSION_V7)?;
+    assert_verification_request_preconditions(value)?;
+    let req = validate_verification_request_v7_schema(value)
+        .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
+    assert_v7_adapter_invariants(&req.adapter)?;
+    assert_common_verification_invariants(
+        &req.worlds,
+        req.candidates.iter().map(|c| (c.id(), c.files())),
+        &req.budgets,
+        &req.policy,
+    )?;
+    let designated_timeout = match &req.adapter {
+        AdapterV7::BunDesignated(a) => Some(a.test_timeout_ms),
+        _ => None,
+    };
+    assert_designated_candidates(
+        designated_timeout,
+        req.adapter.kind(),
+        &req.candidates,
+        req.budgets.timeout_ms_per_execution,
+    )?;
+    if let IsolationV4::Container(c) = &req.isolation {
+        assert_container_isolation(c, req.adapter.kind(), false)?;
+    }
+    assert_v5_repository_snapshot(&req.repository, req.adapter.kind())?;
+    Ok(req)
+}
+
+/// Parse a raw JSON string as a v7.0.0 verification request, rejecting duplicate JSON object keys
+/// before running full v7 schema and fail-closed adapter validation.
+pub fn parse_verification_request_v7_str(
+    raw: &str,
+) -> Result<VerificationRequestV7, ContractError> {
+    let value = parse_json_no_duplicate_keys(raw)
+        .map_err(|err| ContractError::with_detail("REQUEST_SCHEMA_INVALID", err))?;
+    parse_verification_request_v7(&value)
+}
+
 pub fn parse_versioned_verification_request(
     value: &Value,
 ) -> Result<VersionedVerificationRequest, ContractError> {
@@ -1589,6 +1856,9 @@ pub fn parse_versioned_verification_request(
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
     {
+        Some(VERIFICATION_SCHEMA_VERSION_V7) => Ok(VersionedVerificationRequest::V7(
+            parse_verification_request_v7(value)?,
+        )),
         Some(VERIFICATION_SCHEMA_VERSION_V6) => Ok(VersionedVerificationRequest::V6(
             parse_verification_request_v6(value)?,
         )),

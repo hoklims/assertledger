@@ -243,6 +243,30 @@ pub const CATALOGUE: &[DiagnosticCatalogueEntry] = &[
         severity: DiagnosticSeverity::Blocking,
     },
     DiagnosticCatalogueEntry {
+        code: "UNSAFE_PYTEST_ARGUMENT",
+        explanation: "The pytest adapter contains an extra argument that could alter plugin loading, configuration, collection, or test evidence.",
+        next_action: "Remove flag-injecting or configuration-overriding pytest arguments (such as -p, -o, --override-ini, -c, --rootdir, --confcutdir, --import-mode, --basetemp, --pythonpath, or @file) and resubmit the request.",
+        severity: DiagnosticSeverity::Blocking,
+    },
+    DiagnosticCatalogueEntry {
+        code: "UNSAFE_JEST_CONFIG_PATH",
+        explanation: "The jest adapter config path is not a safe portable repository-relative path.",
+        next_action: "Declare jest.config as a repository-relative path without path traversal, drive prefixes, backslashes, or leading dashes.",
+        severity: DiagnosticSeverity::Blocking,
+    },
+    DiagnosticCatalogueEntry {
+        code: "UNSAFE_ADAPTER_TEST_PATH",
+        explanation: "An adapter baseTestFiles entry is not a safe portable repository-relative path.",
+        next_action: "Declare every baseTestFiles path as a repository-relative path without path traversal, drive prefixes, backslashes, or leading dashes.",
+        severity: DiagnosticSeverity::Blocking,
+    },
+    DiagnosticCatalogueEntry {
+        code: "DUPLICATE_BASE_TEST_FILE",
+        explanation: "An adapter declares the same base test file more than once under portable path rules.",
+        next_action: "Declare each base test file once and resubmit the request.",
+        severity: DiagnosticSeverity::Blocking,
+    },
+    DiagnosticCatalogueEntry {
         code: "RESERVED_ENVIRONMENT_VARIABLE",
         explanation: "The request includes a reserved environment variable.",
         next_action: "Remove the reserved variable from the execution environment declaration.",

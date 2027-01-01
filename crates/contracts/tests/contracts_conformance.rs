@@ -252,8 +252,8 @@ fn schema_zod_211_case_oracle_corpus_matches_100_percent() {
 }
 
 #[test]
-fn all_62_embedded_schemas_match_locked_sha256_digests() {
-    assert_eq!(ALL_EMBEDDED_SCHEMAS.len(), 62);
+fn all_67_embedded_schemas_match_locked_sha256_digests() {
+    assert_eq!(ALL_EMBEDDED_SCHEMAS.len(), 67);
     let embedded_by_path: HashMap<String, &str> = ALL_EMBEDDED_SCHEMAS
         .iter()
         .map(|s| (format!("schemas/{}", s.filename), s.raw))
@@ -340,6 +340,26 @@ fn all_62_embedded_schemas_match_locked_sha256_digests() {
             "schemas/repository-init-result.v4.json",
             "sha256:71bd8f48b3d0ad56de7137a3bc4996832a34c254179ff1d15516ce3750aee51c",
         ),
+        (
+            "schemas/verification-request.v7.json",
+            "sha256:4aad1bb8f510e11beb25eb93760baf4ae14a193d7be5b4bd44da8a06379b418d",
+        ),
+        (
+            "schemas/evidence-manifest.v7.json",
+            "sha256:4780b364c0653f5067b2d94ee3280da04eb457999b4dec7d935fbafb47f88a03",
+        ),
+        (
+            "schemas/repository-init-config.v5.json",
+            "sha256:440bd011dc416f579023308edc2ac5331b280facb4b7849047acb5d5c955e8e6",
+        ),
+        (
+            "schemas/repository-init-lock.v5.json",
+            "sha256:b3d66379184dd4a96c7a6ff895be6e34dcecfde0fc0e02c48be31e91a75aa1b7",
+        ),
+        (
+            "schemas/repository-init-result.v5.json",
+            "sha256:7b826e86e5e8431c1f05d402ffd9def8453beac95c333ac1d0f55f56841754f0",
+        ),
     ];
     for &(p, expected_sha) in ADDITIVE_SCHEMA_LOCKS {
         let raw = embedded_by_path
@@ -355,8 +375,8 @@ fn all_62_embedded_schemas_match_locked_sha256_digests() {
 
     assert_eq!(
         locked_paths.len(),
-        62,
-        "every one of the 62 embedded schemas must be SHA-256 locked"
+        67,
+        "every one of the 67 embedded schemas must be SHA-256 locked"
     );
 
     // Verify all 57 match repo-root schemas/*.json byte-for-byte, parse cleanly, and format cleanly.
@@ -376,7 +396,7 @@ fn all_62_embedded_schemas_match_locked_sha256_digests() {
 }
 
 #[test]
-fn cli_schema_lookup_exposes_all_58_names() {
+fn cli_schema_lookup_exposes_all_63_names() {
     let cli_names = [
         "qualification-plan",
         "qualification-execution-request",
@@ -412,32 +432,37 @@ fn cli_schema_lookup_exposes_all_58_names() {
         "verification-request-v4",
         "verification-request-v5",
         "verification-request-v6",
+        "verification-request-v7",
         "repository-analysis",
         "repository-audit",
         "repository-audit-v2",
         "repository-init-config",
         "repository-init-config-v2",
         "repository-init-config-v4",
+        "repository-init-config-v5",
         "repository-init-lock",
         "repository-init-lock-v2",
         "repository-init-lock-v4",
+        "repository-init-lock-v5",
         "repository-init-result",
         "repository-init-result-v2",
         "repository-init-result-v3",
         "repository-init-result-v4",
+        "repository-init-result-v5",
         "evidence-manifest",
         "evidence-manifest-v2",
         "evidence-manifest-v3",
         "evidence-manifest-v4",
         "evidence-manifest-v5",
         "evidence-manifest-v6",
+        "evidence-manifest-v7",
         "replay-result",
         "evidence-provider-manifest",
         "evidence-export-request",
         "evidence-export",
         "evidence-export-replay-result",
     ];
-    assert_eq!(cli_names.len(), 58);
+    assert_eq!(cli_names.len(), 63);
     for name in cli_names {
         let val = schema_by_cli_name(name)
             .unwrap_or_else(|| panic!("missing CLI schema {name}"))
@@ -847,7 +872,12 @@ fn canonical_json_utf16_key_order_and_js_number_formatting() {
 fn cli_formatted_schemas_are_valid_compact_json_with_trailing_newline() {
     for name in [
         "verification-request",
+        "verification-request-v7",
         "evidence-manifest",
+        "evidence-manifest-v7",
+        "repository-init-config-v5",
+        "repository-init-lock-v5",
+        "repository-init-result-v5",
         "qualification-plan",
         "repository-audit-v2",
         "replay-result",
@@ -862,6 +892,628 @@ fn cli_formatted_schemas_are_valid_compact_json_with_trailing_newline() {
         assert_eq!(
             reparsed, val,
             "compact schema roundtrip mismatch for `{name}`"
+        );
+    }
+}
+
+fn valid_v7_request(adapter: Value) -> Value {
+    json!({
+        "schemaVersion": "7.0.0",
+        "repository": {
+            "root": ".",
+            "exclude": [".git", "node_modules"],
+            "includeDependencies": false,
+            "git": "excluded",
+            "snapshot": "repository",
+            "include": []
+        },
+        "adapter": adapter,
+        "isolation": {
+            "kind": "trusted-local",
+            "acknowledgedUnsafeExecution": true,
+            "environmentAllowlist": ["PATH"]
+        },
+        "candidateRoots": ["tests/candidates"],
+        "budgets": {
+            "maximumCandidates": 4,
+            "maximumWorlds": 4,
+            "maximumExecutions": 32,
+            "maximumRepositoryFiles": 10000,
+            "maximumRepositoryBytes": 100000000,
+            "maximumWorldOverlayBytes": 1000000,
+            "maximumCandidateBytes": 16384,
+            "maximumTotalCandidateBytes": 65536,
+            "timeoutMsPerExecution": 5000,
+            "maximumOutputBytes": 65536
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 2,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            { "id": "reference", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "git:abc", "files": [] },
+            { "id": "target", "kind": "TARGET", "required": true, "weight": 1, "provenance": "issue:123", "files": [{ "path": "src/value.js", "content": "export const value = 0;\n" }] },
+            { "id": "neutral", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "equivalence-review:1", "files": [] }
+        ],
+        "candidates": [
+            { "id": "candidate", "files": [{ "path": "tests/candidates/value.test.js", "content": "// candidate\n" }] }
+        ]
+    })
+}
+
+fn valid_v7_manifest(adapter_kind: &str, adapter_config: Value) -> Value {
+    let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+    json!({
+        "schemaVersion": "7.0.0",
+        "repositoryDigest": digest("a"),
+        "evidenceContext": {
+            "engine": { "name": "assertledger", "version": "3.19.0" },
+            "adapter": {
+                "name": adapter_kind,
+                "version": "1.0.0",
+                "configuration": adapter_config
+            },
+            "execution": {
+                "isolation": "UNSANDBOXED",
+                "environmentAllowlist": ["PATH"],
+                "budgets": { "maximumExecutions": 8 },
+                "candidateRoots": ["tests/candidates"],
+                "backend": { "kind": "trusted-local", "level": "UNSANDBOXED" }
+            },
+            "worlds": [
+                { "id": "reference", "provenance": "git:abc", "digest": digest("b") },
+                { "id": "target", "provenance": "issue:123", "digest": digest("c") },
+                { "id": "neutral", "provenance": "review:1", "digest": digest("d") }
+            ],
+            "repository": {
+                "includeDependencies": false,
+                "omittedLinks": [],
+                "git": null,
+                "snapshot": "repository",
+                "include": [],
+                "preservedLinkCount": 0,
+                "unboundedClosureEdges": []
+            }
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 1,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            { "id": "reference", "kind": "REFERENCE", "required": true, "weight": 0 },
+            { "id": "target", "kind": "TARGET", "required": true, "weight": 1 },
+            { "id": "neutral", "kind": "NEUTRAL", "required": true, "weight": 0 }
+        ],
+        "candidates": [
+            {
+                "id": "candidate",
+                "digest": digest("e"),
+                "sizeBytes": 123,
+                "status": "ELIGIBLE",
+                "killedTargetIds": ["target"],
+                "targetWeightKilled": 1,
+                "gates": [{ "name": "TARGET_STRENGTH", "status": "PASSED", "evidenceRunIds": ["candidate:target:1"], "reasonCodes": [] }],
+                "reasonCodes": ["POLICY_SATISFIED"]
+            }
+        ],
+        "observations": [
+            {
+                "runId": "candidate:target:1",
+                "candidateId": "candidate",
+                "worldId": "target",
+                "attempt": 1,
+                "outcome": "ASSERTION_FAILURE",
+                "testsDiscovered": 1,
+                "candidateTestsDiscovered": 1,
+                "attributed": true,
+                "durationMs": 12,
+                "exitCode": 1,
+                "stdoutDigest": digest("f"),
+                "stderrDigest": digest("0")
+            }
+        ],
+        "decision": { "status": "VERIFIED", "selectedCandidateIds": ["candidate"], "reasonCodes": ["POLICY_SATISFIED"] },
+        "decisionDigest": digest("1"),
+        "artifactDigest": digest("2"),
+        "adapter": { "kind": adapter_kind },
+        "isolation": { "kind": "trusted-local", "level": "UNSANDBOXED", "acknowledgedUnsafeExecution": true },
+        "limitations": ["UNSANDBOXED trusted-local execution."]
+    })
+}
+
+#[test]
+fn v7_jest_and_pytest_requests_and_manifests_parse_cleanly() {
+    use assertledger_contracts::types::{
+        AdapterV7, FinalAdapterSummary, JestAdapter, PytestAdapter, VersionedEvidenceManifest,
+        VersionedVerificationRequest,
+    };
+
+    // 1. Valid jest request (with and without config)
+    let jest_req = valid_v7_request(json!({
+        "kind": "jest",
+        "executable": "node",
+        "baseTestFiles": ["tests/base.test.js"],
+        "config": "config/jest.config.cjs"
+    }));
+    let parsed_jest = parse_verification_request_v7(&jest_req).unwrap();
+    assert_eq!(
+        parsed_jest.adapter,
+        AdapterV7::Jest(JestAdapter {
+            kind: "jest".to_string(),
+            executable: "node".to_string(),
+            base_test_files: vec!["tests/base.test.js".to_string()],
+            config: Some("config/jest.config.cjs".to_string()),
+        })
+    );
+    assert!(matches!(
+        parse_versioned_verification_request(&jest_req).unwrap(),
+        VersionedVerificationRequest::V7(_)
+    ));
+    let jest_raw = serde_json::to_string(&jest_req).unwrap();
+    assert_eq!(
+        parse_verification_request_v7_str(&jest_raw).unwrap(),
+        parsed_jest
+    );
+
+    let jest_no_cfg = valid_v7_request(json!({
+        "kind": "jest",
+        "executable": "node",
+        "baseTestFiles": ["tests/base.test.ts"]
+    }));
+    assert!(parse_verification_request_v7(&jest_no_cfg).is_ok());
+
+    // 2. Valid pytest request (with and without safe extraArgs)
+    let pytest_req = valid_v7_request(json!({
+        "kind": "pytest",
+        "executable": "python3",
+        "baseTestFiles": ["tests/test_base.py"],
+        "extraArgs": ["-v", "-m", "not slow", "-W", "ignore::DeprecationWarning", "--strict-markers"]
+    }));
+    let parsed_pytest = parse_verification_request_v7(&pytest_req).unwrap();
+    assert_eq!(
+        parsed_pytest.adapter,
+        AdapterV7::Pytest(PytestAdapter {
+            kind: "pytest".to_string(),
+            executable: "python3".to_string(),
+            base_test_files: vec!["tests/test_base.py".to_string()],
+            extra_args: Some(vec![
+                "-v".to_string(),
+                "-m".to_string(),
+                "not slow".to_string(),
+                "-W".to_string(),
+                "ignore::DeprecationWarning".to_string(),
+                "--strict-markers".to_string(),
+            ]),
+        })
+    );
+    let pytest_raw = serde_json::to_string(&pytest_req).unwrap();
+    assert_eq!(
+        parse_verification_request_v7_str(&pytest_raw).unwrap(),
+        parsed_pytest
+    );
+
+    let pytest_no_args = valid_v7_request(json!({
+        "kind": "pytest",
+        "executable": "python",
+        "baseTestFiles": ["tests/calc_test.py"]
+    }));
+    assert!(parse_verification_request_v7(&pytest_no_args).is_ok());
+
+    // 3. Valid v7 manifests for jest and pytest
+    let jest_manifest = valid_v7_manifest(
+        "jest",
+        json!({ "kind": "jest", "requestedExecutable": "node", "baseTestFiles": ["tests/base.test.js"] }),
+    );
+    let parsed_jm = parse_evidence_manifest_v7(&jest_manifest).unwrap();
+    assert_eq!(parsed_jm.adapter, FinalAdapterSummary::Jest);
+    assert!(matches!(
+        parse_versioned_evidence_manifest(&jest_manifest).unwrap(),
+        VersionedEvidenceManifest::V7(_)
+    ));
+    let jm_raw = serde_json::to_string(&jest_manifest).unwrap();
+    assert_eq!(parse_evidence_manifest_v7_str(&jm_raw).unwrap(), parsed_jm);
+
+    let pytest_manifest = valid_v7_manifest(
+        "pytest",
+        json!({ "kind": "pytest", "requestedExecutable": "python3", "baseTestFiles": ["tests/test_base.py"] }),
+    );
+    let parsed_pm = parse_evidence_manifest_v7(&pytest_manifest).unwrap();
+    assert_eq!(parsed_pm.adapter, FinalAdapterSummary::Pytest);
+    let pm_raw = serde_json::to_string(&pytest_manifest).unwrap();
+    assert_eq!(parse_evidence_manifest_v7_str(&pm_raw).unwrap(), parsed_pm);
+
+    // 4. Cross-version fail-closed: v6 MUST reject jest and pytest
+    let mut v6_jest = jest_req.clone();
+    v6_jest["schemaVersion"] = json!("6.0.0");
+    assert_eq!(
+        parse_verification_request_v6(&v6_jest).unwrap_err().code,
+        "REQUEST_SCHEMA_INVALID"
+    );
+
+    let mut v6_pytest = pytest_req.clone();
+    v6_pytest["schemaVersion"] = json!("6.0.0");
+    assert_eq!(
+        parse_verification_request_v6(&v6_pytest).unwrap_err().code,
+        "REQUEST_SCHEMA_INVALID"
+    );
+
+    let mut v6_jest_manifest = jest_manifest.clone();
+    v6_jest_manifest["schemaVersion"] = json!("6.0.0");
+    assert_eq!(
+        parse_evidence_manifest_v6(&v6_jest_manifest)
+            .unwrap_err()
+            .code,
+        "EVIDENCE_MANIFEST_INVALID"
+    );
+
+    let mut v6_pytest_manifest = pytest_manifest.clone();
+    v6_pytest_manifest["schemaVersion"] = json!("6.0.0");
+    assert_eq!(
+        parse_evidence_manifest_v6(&v6_pytest_manifest)
+            .unwrap_err()
+            .code,
+        "EVIDENCE_MANIFEST_INVALID"
+    );
+}
+
+#[test]
+fn v7_fail_closed_invalid_fields_duplicate_keys_flag_injection_and_path_traversal() {
+    assert!(
+        assert_known_diagnostic_codes(&[
+            "UNSAFE_PYTEST_ARGUMENT",
+            "UNSAFE_JEST_CONFIG_PATH",
+            "UNSAFE_ADAPTER_TEST_PATH",
+            "DUPLICATE_BASE_TEST_FILE",
+        ])
+        .is_ok()
+    );
+
+    // 1. Invalid adapter fields (schema-level)
+    let invalid_adapters = [
+        // Missing baseTestFiles
+        json!({ "kind": "jest", "executable": "node" }),
+        // Empty baseTestFiles
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": [] }),
+        // Empty executable
+        json!({ "kind": "pytest", "executable": "", "baseTestFiles": ["tests/test_a.py"] }),
+        // Null optional config
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": ["tests/a.test.js"], "config": null }),
+        // Empty config
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": ["tests/a.test.js"], "config": "" }),
+        // Oversized config (>512 code points)
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": ["tests/a.test.js"], "config": "a".repeat(513) }),
+        // Cross-adapter unknown property (extraArgs on jest, config on pytest)
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": ["tests/a.test.js"], "extraArgs": ["-v"] }),
+        json!({ "kind": "pytest", "executable": "python3", "baseTestFiles": ["tests/test_a.py"], "config": "pyproject.toml" }),
+        // Null optional extraArgs
+        json!({ "kind": "pytest", "executable": "python3", "baseTestFiles": ["tests/test_a.py"], "extraArgs": null }),
+        // >32 extraArgs
+        json!({ "kind": "pytest", "executable": "python3", "baseTestFiles": ["tests/test_a.py"], "extraArgs": vec!["-v"; 33] }),
+        // >256 char extraArgs element
+        json!({ "kind": "pytest", "executable": "python3", "baseTestFiles": ["tests/test_a.py"], "extraArgs": ["a".repeat(257)] }),
+        // Empty extraArgs element
+        json!({ "kind": "pytest", "executable": "python3", "baseTestFiles": ["tests/test_a.py"], "extraArgs": [""] }),
+        // >1000 baseTestFiles
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": (0..1001).map(|i| format!("tests/t{i}.test.js")).collect::<Vec<_>>() }),
+        // Unknown extra key
+        json!({ "kind": "jest", "executable": "node", "baseTestFiles": ["tests/a.test.js"], "shell": true }),
+    ];
+    for adapter in invalid_adapters {
+        let req = valid_v7_request(adapter.clone());
+        assert_eq!(
+            parse_verification_request_v7(&req).unwrap_err().code,
+            "REQUEST_SCHEMA_INVALID",
+            "expected REQUEST_SCHEMA_INVALID for {adapter}"
+        );
+    }
+
+    // 2. Duplicate JSON keys fail closed on raw string parsing
+    let base_req = valid_v7_request(json!({
+        "kind": "jest",
+        "executable": "node",
+        "baseTestFiles": ["tests/base.test.js"]
+    }));
+    let raw_ok = serde_json::to_string(&base_req).unwrap();
+    let dup_top = raw_ok.replacen(
+        "\"schemaVersion\":\"7.0.0\"",
+        "\"schemaVersion\":\"7.0.0\",\"schemaVersion\":\"7.0.0\"",
+        1,
+    );
+    assert_eq!(
+        parse_verification_request_v7_str(&dup_top)
+            .unwrap_err()
+            .code,
+        "REQUEST_SCHEMA_INVALID"
+    );
+    let dup_nested = raw_ok.replacen(
+        "\"kind\":\"jest\"",
+        "\"kind\":\"pytest\",\"kind\":\"jest\"",
+        1,
+    );
+    assert_eq!(
+        parse_verification_request_v7_str(&dup_nested)
+            .unwrap_err()
+            .code,
+        "REQUEST_SCHEMA_INVALID"
+    );
+
+    let base_manifest = valid_v7_manifest(
+        "pytest",
+        json!({ "kind": "pytest", "requestedExecutable": "python3", "baseTestFiles": ["tests/test_a.py"] }),
+    );
+    let manifest_raw = serde_json::to_string(&base_manifest).unwrap();
+    let dup_manifest = manifest_raw.replacen(
+        "\"kind\":\"pytest\"",
+        "\"kind\":\"node-test\",\"kind\":\"pytest\"",
+        1,
+    );
+    assert_eq!(
+        parse_evidence_manifest_v7_str(&dup_manifest)
+            .unwrap_err()
+            .code,
+        "EVIDENCE_MANIFEST_INVALID"
+    );
+
+    // 3. Duplicate baseTestFiles (exact and case-insensitive portable collision)
+    for dup_files in [
+        json!(["tests/base.test.js", "tests/base.test.js"]),
+        json!(["tests/Base.test.js", "tests/base.test.js"]),
+    ] {
+        let req = valid_v7_request(json!({
+            "kind": "jest",
+            "executable": "node",
+            "baseTestFiles": dup_files
+        }));
+        assert_eq!(
+            parse_verification_request_v7(&req).unwrap_err().code,
+            "DUPLICATE_BASE_TEST_FILE"
+        );
+    }
+
+    // 4. Flag-injecting pytest extraArgs fail closed
+    for bad_args in [
+        vec!["-p", "evil_plugin"],
+        vec!["-pno:_assertledger_pytest_plugin"],
+        vec!["-p=evil"],
+        vec!["-vp"],
+        vec!["-o", "addopts=-p no:assertledger"],
+        vec!["-oaddopts="],
+        vec!["-qo"],
+        vec!["--override-ini", "addopts="],
+        vec!["--override-ini=addopts=-v"],
+        vec!["--OVERRIDE-INI=addopts="],
+        vec!["-c", "evil.ini"],
+        vec!["-cevil.ini"],
+        vec!["-vc"],
+        vec!["--rootdir", "/tmp"],
+        vec!["--rootdir=/tmp"],
+        vec!["--confcutdir", ".."],
+        vec!["--confcutdir=.."],
+        vec!["--import-mode", "importlib"],
+        vec!["--import-mode=importlib"],
+        vec!["--basetemp=/tmp/evil"],
+        vec!["--pythonpath=."],
+        vec!["--noconftest"],
+        vec!["--assert=plain"],
+        vec!["--tb=no"],
+        vec!["--collect-only"],
+        vec!["--pdb"],
+        vec!["--"],
+        vec!["-"],
+        vec!["@injected_args.txt"],
+        vec!["-v\n-p"],
+        vec!["-v\0"],
+        vec!["   "],
+    ] {
+        let req = valid_v7_request(json!({
+            "kind": "pytest",
+            "executable": "python3",
+            "baseTestFiles": ["tests/test_base.py"],
+            "extraArgs": bad_args
+        }));
+        assert_eq!(
+            parse_verification_request_v7(&req).unwrap_err().code,
+            "UNSAFE_PYTEST_ARGUMENT",
+            "expected UNSAFE_PYTEST_ARGUMENT for {bad_args:?}"
+        );
+    }
+
+    // 5. Path-traversal and flag-like jest.config and baseTestFiles fail closed
+    for bad_path in [
+        "../jest.config.js",
+        "config/../../secret.js",
+        "/etc/passwd",
+        "C:\\evil\\jest.config.js",
+        "config\\jest.config.js",
+        "./jest.config.js",
+        "--config=evil.js",
+        "-c",
+        "config/CON.js",
+        "config/a.js\0b",
+    ] {
+        let req_cfg = valid_v7_request(json!({
+            "kind": "jest",
+            "executable": "node",
+            "baseTestFiles": ["tests/base.test.js"],
+            "config": bad_path
+        }));
+        assert_eq!(
+            parse_verification_request_v7(&req_cfg).unwrap_err().code,
+            "UNSAFE_JEST_CONFIG_PATH",
+            "expected UNSAFE_JEST_CONFIG_PATH for {bad_path:?}"
+        );
+
+        let req_jest_test = valid_v7_request(json!({
+            "kind": "jest",
+            "executable": "node",
+            "baseTestFiles": [bad_path]
+        }));
+        assert_eq!(
+            parse_verification_request_v7(&req_jest_test)
+                .unwrap_err()
+                .code,
+            "UNSAFE_ADAPTER_TEST_PATH",
+            "expected UNSAFE_ADAPTER_TEST_PATH for jest baseTestFiles {bad_path:?}"
+        );
+
+        let req_pytest_test = valid_v7_request(json!({
+            "kind": "pytest",
+            "executable": "python3",
+            "baseTestFiles": [bad_path]
+        }));
+        assert_eq!(
+            parse_verification_request_v7(&req_pytest_test)
+                .unwrap_err()
+                .code,
+            "UNSAFE_ADAPTER_TEST_PATH",
+            "expected UNSAFE_ADAPTER_TEST_PATH for pytest baseTestFiles {bad_path:?}"
+        );
+    }
+}
+
+#[test]
+fn repository_init_v5_supports_jest_and_pytest_and_preserves_v4_rejection() {
+    use assertledger_contracts::types::{
+        RepositoryInitDetections, RepositoryInitDetector, RepositoryInitEvidence,
+        RepositoryInitLock, StructuredCommand, VersionedRepositoryInitConfig,
+        VersionedRepositoryInitResult,
+    };
+
+    let digest = |c: &str| format!("sha256:{}", c.repeat(64));
+
+    for (pm, fw, cmd_exec, cmd_args, adapter_kind, adapter_json, manifest_file, test_file) in [
+        (
+            "npm",
+            "jest",
+            "jest",
+            vec!["--runInBand"],
+            "jest",
+            json!({
+                "kind": "jest",
+                "executable": "jest",
+                "baseTestFiles": ["tests/app.test.jsx"],
+                "config": "jest.config.cjs"
+            }),
+            "package.json",
+            "tests/app.test.jsx",
+        ),
+        (
+            "uv",
+            "pytest",
+            "pytest",
+            vec!["-q"],
+            "pytest",
+            json!({
+                "kind": "pytest",
+                "executable": "pytest",
+                "baseTestFiles": ["tests/calc_test.py"],
+                "extraArgs": ["-v"]
+            }),
+            "pyproject.toml",
+            "tests/calc_test.py",
+        ),
+    ] {
+        let config_json = json!({
+            "schemaVersion": "5.0.0",
+            "repository": { "root": ".", "exclude": [".git", "node_modules"] },
+            "packageManager": pm,
+            "framework": fw,
+            "testCommand": { "executable": cmd_exec, "arguments": cmd_args },
+            "adapter": adapter_json,
+            "candidateRoots": ["tests/candidates"]
+        });
+        let parsed_cfg = parse_repository_init_config_v5(&config_json).unwrap();
+        assert!(matches!(
+            parse_versioned_repository_init_config(&config_json).unwrap(),
+            VersionedRepositoryInitConfig::V5(_)
+        ));
+        let cfg_digest = repository_init_config_v5_digest(&parsed_cfg).unwrap();
+        let cfg_content = format!("{}\n", canonicalize_value(&config_json).unwrap());
+
+        let detections = RepositoryInitDetections {
+            package_manager: Some(pm.to_string()),
+            framework: Some(fw.to_string()),
+            test_command: Some(StructuredCommand {
+                executable: cmd_exec.to_string(),
+                arguments: cmd_args.iter().map(|s| (*s).to_string()).collect(),
+            }),
+            ci_providers: vec!["github-actions".to_string()],
+            adapter_recommendation: adapter_kind.to_string(),
+            reason_codes: vec![],
+        };
+        let mut evidence = vec![
+            RepositoryInitEvidence {
+                path: manifest_file.to_string(),
+                digest: digest("a"),
+                kind: "PACKAGE_MANIFEST".to_string(),
+            },
+            RepositoryInitEvidence {
+                path: test_file.to_string(),
+                digest: digest("b"),
+                kind: "TEST_SOURCE".to_string(),
+            },
+        ];
+        evidence.sort_by(|l, r| l.path.cmp(&r.path));
+
+        let mut lock = RepositoryInitLock {
+            schema_version: "5.0.0".to_string(),
+            config_digest: cfg_digest,
+            detector: RepositoryInitDetector {
+                name: "assertledger-init".to_string(),
+                version: "5.0.0".to_string(),
+            },
+            evidence,
+            detections: detections.clone(),
+            lock_digest: digest("0"),
+        };
+        lock.lock_digest = repository_init_lock_digest(&lock).unwrap();
+        let lock_val = serde_json::to_value(&lock).unwrap();
+        assert!(parse_repository_init_lock_v5(&lock_val).is_ok());
+        assert!(parse_versioned_repository_init_lock(&lock_val).is_ok());
+        let lock_content = format!("{}\n", canonicalize_value(&lock_val).unwrap());
+
+        let result_val = json!({
+            "schemaVersion": "5.0.0",
+            "status": "CREATED",
+            "reasonCodes": [],
+            "detections": detections,
+            "actions": [
+                { "kind": "CREATE", "path": "assertledger.config.json" },
+                { "kind": "CREATE", "path": "assertledger.lock.json" }
+            ],
+            "files": [
+                {
+                    "path": "assertledger.config.json",
+                    "digest": sha256_bytes(cfg_content.as_bytes()),
+                    "content": cfg_content
+                },
+                {
+                    "path": "assertledger.lock.json",
+                    "digest": sha256_bytes(lock_content.as_bytes()),
+                    "content": lock_content
+                }
+            ],
+            "requiredOperatorInputs": ["worlds", "candidates"],
+            "nextCommands": [{ "executable": "assertledger", "arguments": ["audit", ".", "--json"] }]
+        });
+        assert!(parse_repository_init_result_v5(&result_val).is_ok());
+        assert!(matches!(
+            parse_versioned_repository_init_result(&result_val).unwrap(),
+            VersionedRepositoryInitResult::V5(_)
+        ));
+
+        // v4 MUST reject jest and pytest init configs/locks/results
+        let mut cfg_v4 = config_json.clone();
+        cfg_v4["schemaVersion"] = json!("4.0.0");
+        assert_eq!(
+            parse_repository_init_config_v4(&cfg_v4).unwrap_err().code,
+            "REPOSITORY_INIT_CONFIG_INVALID"
         );
     }
 }
