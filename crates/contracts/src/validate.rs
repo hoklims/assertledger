@@ -558,6 +558,92 @@ pub fn strictly_sorted_utf16(values: &[String]) -> bool {
     })
 }
 
+struct StrictUniqueJsonValue(Value);
+
+impl<'de> Deserialize<'de> for StrictUniqueJsonValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, SeqAccess, Visitor};
+        use std::fmt;
+
+        struct UniqueValueVisitor;
+
+        impl<'de> Visitor<'de> for UniqueValueVisitor {
+            type Value = Value;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E: Error>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E: Error>(self, v: i64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_u64<E: Error>(self, v: u64) -> Result<Value, E> {
+                Ok(Value::from(v))
+            }
+
+            fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E: Error>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_string()))
+            }
+
+            fn visit_string<E: Error>(self, v: String) -> Result<Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_none<E: Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(StrictUniqueJsonValue(elem)) = seq.next_element()? {
+                    items.push(elem);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut out = Map::new();
+                while let Some((key, StrictUniqueJsonValue(val))) = map.next_entry::<String, _>()? {
+                    if out.contains_key(&key) {
+                        return Err(A::Error::custom(format!("Duplicate JSON key: {key}")));
+                    }
+                    out.insert(key, val);
+                }
+                Ok(Value::Object(out))
+            }
+        }
+
+        deserializer
+            .deserialize_any(UniqueValueVisitor)
+            .map(StrictUniqueJsonValue)
+    }
+}
+
+/// Parse a raw JSON string into `serde_json::Value` while strictly rejecting duplicate keys
+/// in any object at any nesting depth as well as trailing characters.
+pub fn parse_json_no_duplicate_keys(raw: &str) -> Result<Value, String> {
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let StrictUniqueJsonValue(value) =
+        StrictUniqueJsonValue::deserialize(&mut de).map_err(|err| err.to_string())?;
+    de.end().map_err(|err| err.to_string())?;
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

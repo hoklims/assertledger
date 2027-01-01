@@ -1,4 +1,4 @@
-//! Parsers and validators for EvidenceManifest (v1..v5) and ReplayResult.
+//! Parsers and validators for EvidenceManifest (v1..v7) and ReplayResult.
 
 use crate::canonical::compare_utf16;
 use crate::error::ContractError;
@@ -766,6 +766,7 @@ fn parse_final_adapter_summary(
     allow_bun: bool,
     allow_bun_designated: bool,
     allow_v6_adapters: bool,
+    allow_v7_adapters: bool,
     path: &str,
 ) -> Result<FinalAdapterSummary, String> {
     let kind = value
@@ -806,6 +807,18 @@ fn parse_final_adapter_summary(
             parse_literal_str(obj.req("kind")?, "vitest", &obj.field_path("kind"))?;
             obj.finish()?;
             Ok(FinalAdapterSummary::Vitest)
+        }
+        Some("jest") if allow_v7_adapters => {
+            let mut obj = StrictObj::new(value, path)?;
+            parse_literal_str(obj.req("kind")?, "jest", &obj.field_path("kind"))?;
+            obj.finish()?;
+            Ok(FinalAdapterSummary::Jest)
+        }
+        Some("pytest") if allow_v7_adapters => {
+            let mut obj = StrictObj::new(value, path)?;
+            parse_literal_str(obj.req("kind")?, "pytest", &obj.field_path("kind"))?;
+            obj.finish()?;
+            Ok(FinalAdapterSummary::Pytest)
         }
         Some("testforge-command") => {
             let mut obj = StrictObj::new(value, path)?;
@@ -965,6 +978,7 @@ pub(crate) fn validate_evidence_manifest_v1_at(
         false,
         false,
         false,
+        false,
         &obj.field_path("adapter"),
     )?;
     let isolation =
@@ -1016,6 +1030,7 @@ struct ManifestSchemaSpec<'a> {
     allow_bun: bool,
     allow_bun_designated: bool,
     allow_v6_adapters: bool,
+    allow_v7_adapters: bool,
 }
 
 fn parse_evidence_manifest_fields<C, I>(
@@ -1063,6 +1078,7 @@ fn parse_evidence_manifest_fields<C, I>(
         spec.allow_bun,
         spec.allow_bun_designated,
         spec.allow_v6_adapters,
+        spec.allow_v7_adapters,
         "adapter",
     )?;
     let isolation = parse_isolation(obj.req("isolation")?, "isolation")?;
@@ -1120,6 +1136,7 @@ pub fn validate_evidence_manifest_v2_schema(value: &Value) -> Result<EvidenceMan
             allow_bun: false,
             allow_bun_designated: false,
             allow_v6_adapters: false,
+            allow_v7_adapters: false,
         },
         parse_evidence_context_v2,
         |v, p| parse_manifest_isolation_v2_or_v4(v, false, p),
@@ -1136,6 +1153,7 @@ pub fn validate_evidence_manifest_v3_schema(value: &Value) -> Result<EvidenceMan
             allow_bun: true,
             allow_bun_designated: false,
             allow_v6_adapters: false,
+            allow_v7_adapters: false,
         },
         parse_evidence_context_v2,
         |v, p| parse_manifest_isolation_v2_or_v4(v, false, p),
@@ -1152,6 +1170,7 @@ pub fn validate_evidence_manifest_v4_schema(value: &Value) -> Result<EvidenceMan
             allow_bun: true,
             allow_bun_designated: true,
             allow_v6_adapters: false,
+            allow_v7_adapters: false,
         },
         parse_evidence_context_v4,
         |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
@@ -1168,6 +1187,7 @@ pub fn validate_evidence_manifest_v5_schema(value: &Value) -> Result<EvidenceMan
             allow_bun: true,
             allow_bun_designated: true,
             allow_v6_adapters: false,
+            allow_v7_adapters: false,
         },
         parse_evidence_context_v5,
         |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
@@ -1184,11 +1204,29 @@ pub fn validate_evidence_manifest_v6_schema(value: &Value) -> Result<EvidenceMan
             allow_bun: true,
             allow_bun_designated: true,
             allow_v6_adapters: true,
+            allow_v7_adapters: false,
         },
         parse_evidence_context_v5,
         |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
     )?;
     Ok(from_parsed_manifest!(EvidenceManifestV6, f))
+}
+
+pub fn validate_evidence_manifest_v7_schema(value: &Value) -> Result<EvidenceManifestV7, String> {
+    let f = parse_evidence_manifest_fields(
+        value,
+        ManifestSchemaSpec {
+            obj_name: "evidenceManifestV7",
+            expected_version: VERIFICATION_SCHEMA_VERSION_V7,
+            allow_bun: true,
+            allow_bun_designated: true,
+            allow_v6_adapters: true,
+            allow_v7_adapters: true,
+        },
+        parse_evidence_context_v5,
+        |v, p| parse_manifest_isolation_v2_or_v4(v, true, p),
+    )?;
+    Ok(from_parsed_manifest!(EvidenceManifestV7, f))
 }
 
 // ---- Consistency helpers ----
@@ -1448,6 +1486,22 @@ pub fn parse_evidence_manifest_v6(value: &Value) -> Result<EvidenceManifestV6, C
     Ok(m)
 }
 
+pub fn parse_evidence_manifest_v7(value: &Value) -> Result<EvidenceManifestV7, ContractError> {
+    let m = validate_evidence_manifest_v7_schema(value)
+        .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
+    assert_v2_manifest!(m)?;
+    assert_repository_v5_snapshot_consistent(&m.evidence_context.repository)?;
+    Ok(m)
+}
+
+/// Parse a raw JSON string as a v7.0.0 evidence manifest, rejecting duplicate JSON object keys
+/// before running full v7 schema and consistency validation.
+pub fn parse_evidence_manifest_v7_str(raw: &str) -> Result<EvidenceManifestV7, ContractError> {
+    let value = parse_json_no_duplicate_keys(raw)
+        .map_err(|err| ContractError::with_detail("EVIDENCE_MANIFEST_INVALID", err))?;
+    parse_evidence_manifest_v7(&value)
+}
+
 pub fn parse_versioned_evidence_manifest(
     value: &Value,
 ) -> Result<VersionedEvidenceManifest, ContractError> {
@@ -1456,6 +1510,9 @@ pub fn parse_versioned_evidence_manifest(
         .and_then(|m| m.get("schemaVersion"))
         .and_then(Value::as_str)
     {
+        Some(VERIFICATION_SCHEMA_VERSION_V7) => Ok(VersionedEvidenceManifest::V7(
+            parse_evidence_manifest_v7(value)?,
+        )),
         Some(VERIFICATION_SCHEMA_VERSION_V6) => Ok(VersionedEvidenceManifest::V6(
             parse_evidence_manifest_v6(value)?,
         )),

@@ -90,6 +90,41 @@ mod tests {
     }
 
     #[test]
+    fn emits_additive_v7_and_init_v5_schemas() {
+        for (name, expected_id) in [
+            (
+                "verification-request-v7",
+                "https://testforge.dev/schemas/verification-request.v7.json",
+            ),
+            (
+                "evidence-manifest-v7",
+                "https://testforge.dev/schemas/evidence-manifest.v7.json",
+            ),
+            (
+                "repository-init-config-v5",
+                "https://testforge.dev/schemas/repository-init-config.v5.json",
+            ),
+            (
+                "repository-init-lock-v5",
+                "https://testforge.dev/schemas/repository-init-lock.v5.json",
+            ),
+            (
+                "repository-init-result-v5",
+                "https://testforge.dev/schemas/repository-init-result.v5.json",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = execute(&os_args(&["schema", name]), &mut out, &mut err);
+            assert_eq!(code, Some(ExitCode::SUCCESS), "schema {name}");
+            assert!(err.is_empty());
+            let text = String::from_utf8_lossy(&out);
+            assert!(text.ends_with('\n'));
+            assert!(text.contains(expected_id), "schema {name} missing $id");
+        }
+    }
+
+    #[test]
     fn rejects_missing_or_unknown_schema_with_usage_and_exit_64() {
         for args in [
             &["schema"][..],

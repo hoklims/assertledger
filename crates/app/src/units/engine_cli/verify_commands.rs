@@ -8,7 +8,7 @@ use assertledger_contracts::parsers::agentic::parse_agentic_benchmark_acquisitio
 use assertledger_contracts::parsers::verification::{
     parse_verification_request, parse_verification_request_v2, parse_verification_request_v3,
     parse_verification_request_v4, parse_verification_request_v5, parse_verification_request_v6,
-    parse_versioned_witness_import_request,
+    parse_verification_request_v7, parse_versioned_witness_import_request,
 };
 use assertledger_engine::container::{parse_container_runtime_command, parse_container_transport};
 use assertledger_engine::git_regression::{
@@ -587,6 +587,7 @@ fn validate_and_authorize_verify_request<WOut: Write, WErr: Write>(
     };
     let schema_version = request.get("schemaVersion").and_then(Value::as_str);
     let validation_err = match schema_version {
+        Some("7.0.0") => parse_verification_request_v7(&authorized).err(),
         Some("6.0.0") => parse_verification_request_v6(&authorized).err(),
         Some("5.0.0") => parse_verification_request_v5(&authorized).err(),
         Some("4.0.0") => parse_verification_request_v4(&authorized).err(),

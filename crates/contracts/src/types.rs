@@ -11,8 +11,10 @@ pub const VERIFICATION_SCHEMA_VERSION_V3: &str = "3.0.0";
 pub const VERIFICATION_SCHEMA_VERSION_V4: &str = "4.0.0";
 pub const VERIFICATION_SCHEMA_VERSION_V5: &str = "5.0.0";
 pub const VERIFICATION_SCHEMA_VERSION_V6: &str = "6.0.0";
+pub const VERIFICATION_SCHEMA_VERSION_V7: &str = "7.0.0";
 pub const REPOSITORY_INIT_SCHEMA_VERSION_V2: &str = "2.0.0";
 pub const REPOSITORY_INIT_SCHEMA_VERSION_V4: &str = "4.0.0";
+pub const REPOSITORY_INIT_SCHEMA_VERSION_V5: &str = "5.0.0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ObservationOutcome {
@@ -344,6 +346,97 @@ impl AdapterV6 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct JestAdapter {
+    pub kind: String,
+    pub executable: String,
+    pub base_test_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PytestAdapter {
+    pub kind: String,
+    pub executable: String,
+    pub base_test_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AdapterV7 {
+    NodeTest(NodeTestAdapter),
+    StructuredCommand(StructuredCommandAdapter),
+    BunTest(BunTestAdapter),
+    BunDesignated(BunDesignatedTestAdapterV5),
+    CargoTest(CargoTestAdapter),
+    Vitest(VitestAdapter),
+    Jest(JestAdapter),
+    Pytest(PytestAdapter),
+}
+
+impl<'de> Deserialize<'de> for AdapterV7 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let kind = value
+            .as_object()
+            .and_then(|map| map.get("kind"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+        match kind {
+            "node-test" => serde_json::from_value(value)
+                .map(Self::NodeTest)
+                .map_err(serde::de::Error::custom),
+            "testforge-command" => serde_json::from_value(value)
+                .map(Self::StructuredCommand)
+                .map_err(serde::de::Error::custom),
+            "bun-test" => serde_json::from_value(value)
+                .map(Self::BunTest)
+                .map_err(serde::de::Error::custom),
+            "bun-test-designated" => serde_json::from_value(value)
+                .map(Self::BunDesignated)
+                .map_err(serde::de::Error::custom),
+            "cargo-test" => serde_json::from_value(value)
+                .map(Self::CargoTest)
+                .map_err(serde::de::Error::custom),
+            "vitest" => serde_json::from_value(value)
+                .map(Self::Vitest)
+                .map_err(serde::de::Error::custom),
+            "jest" => serde_json::from_value(value)
+                .map(Self::Jest)
+                .map_err(serde::de::Error::custom),
+            "pytest" => serde_json::from_value(value)
+                .map(Self::Pytest)
+                .map_err(serde::de::Error::custom),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown AdapterV7 kind: {other}"
+            ))),
+        }
+    }
+}
+
+impl AdapterV7 {
+    pub fn kind(&self) -> &str {
+        match self {
+            Self::NodeTest(_) => "node-test",
+            Self::StructuredCommand(_) => "testforge-command",
+            Self::BunTest(_) => "bun-test",
+            Self::BunDesignated(_) => "bun-test-designated",
+            Self::CargoTest(_) => "cargo-test",
+            Self::Vitest(_) => "vitest",
+            Self::Jest(_) => "jest",
+            Self::Pytest(_) => "pytest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StructuredCommand {
     pub executable: String,
     pub arguments: Vec<String>,
@@ -541,6 +634,20 @@ pub struct VerificationRequestV6 {
     pub candidates: Vec<CandidateV4>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationRequestV7 {
+    pub schema_version: String,
+    pub repository: RepositoryV5,
+    pub adapter: AdapterV7,
+    pub isolation: IsolationV4,
+    pub candidate_roots: Vec<String>,
+    pub budgets: Budgets,
+    pub policy: Policy,
+    pub worlds: Vec<World>,
+    pub candidates: Vec<CandidateV4>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionedVerificationRequest {
     V1(VerificationRequest),
@@ -549,6 +656,7 @@ pub enum VersionedVerificationRequest {
     V4(VerificationRequestV4),
     V5(VerificationRequestV5),
     V6(VerificationRequestV6),
+    V7(VerificationRequestV7),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -718,6 +826,10 @@ pub enum FinalAdapterSummary {
     CargoTest,
     #[serde(rename = "vitest")]
     Vitest,
+    #[serde(rename = "jest")]
+    Jest,
+    #[serde(rename = "pytest")]
+    Pytest,
     #[serde(rename = "testforge-command", rename_all = "camelCase")]
     TestforgeCommand { protocol_version: String },
 }
@@ -730,6 +842,8 @@ impl FinalAdapterSummary {
             Self::BunTestDesignated => "bun-test-designated",
             Self::CargoTest => "cargo-test",
             Self::Vitest => "vitest",
+            Self::Jest => "jest",
+            Self::Pytest => "pytest",
             Self::TestforgeCommand { .. } => "testforge-command",
         }
     }
@@ -981,6 +1095,7 @@ define_evidence_manifest!(EvidenceManifestV3, EvidenceContextV2, ManifestIsolati
 define_evidence_manifest!(EvidenceManifestV4, EvidenceContextV4, ManifestIsolation);
 define_evidence_manifest!(EvidenceManifestV5, EvidenceContextV5, ManifestIsolation);
 define_evidence_manifest!(EvidenceManifestV6, EvidenceContextV5, ManifestIsolation);
+define_evidence_manifest!(EvidenceManifestV7, EvidenceContextV5, ManifestIsolation);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum VersionedEvidenceManifest {
@@ -990,6 +1105,7 @@ pub enum VersionedEvidenceManifest {
     V4(EvidenceManifestV4),
     V5(EvidenceManifestV5),
     V6(EvidenceManifestV6),
+    V7(EvidenceManifestV7),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1185,11 +1301,24 @@ pub struct RepositoryInitConfigV4 {
     pub candidate_roots: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryInitConfigV5 {
+    pub schema_version: String,
+    pub repository: RepositoryV1,
+    pub package_manager: String,
+    pub framework: String,
+    pub test_command: StructuredCommand,
+    pub adapter: AdapterV7,
+    pub candidate_roots: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionedRepositoryInitConfig {
     V1(RepositoryInitConfig),
     V2(RepositoryInitConfigV2),
     V4(RepositoryInitConfigV4),
+    V5(RepositoryInitConfigV5),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1265,4 +1394,5 @@ pub enum VersionedRepositoryInitResult {
     V2(RepositoryInitResult),
     V3(RepositoryInitResultV3),
     V4(RepositoryInitResult),
+    V5(RepositoryInitResult),
 }

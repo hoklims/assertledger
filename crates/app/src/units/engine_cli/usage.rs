@@ -93,7 +93,7 @@ Options:
 pub(super) const VERIFY_USAGE: &str = "\
 Usage: assertledger verify [request.json|-] [options]
 
-Execute a v2-v6 verification campaign and emit a cryptographically sealed
+Execute a v2-v7 verification campaign and emit a cryptographically sealed
 evidence manifest.
 
 Options:

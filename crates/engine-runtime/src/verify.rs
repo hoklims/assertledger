@@ -1031,6 +1031,8 @@ fn parse_campaign_config(request: &Value) -> Result<CampaignConfig, String> {
         .unwrap_or(match adapter_kind.as_str() {
             "cargo-test" => "cargo",
             "vitest" => "vitest",
+            "jest" => "node",
+            "pytest" => "python3",
             "bun-test" => "bun",
             _ => "node",
         })
@@ -1123,7 +1125,7 @@ fn load_and_validate_inventory(
         .and_then(Value::as_str)
         .ok_or_else(|| "INVALID_REPOSITORY_ROOT".to_string())?;
     let root = node_realpath(Path::new(raw_root)).map_err(|e| e.to_string())?;
-    let repo_includes: Vec<String> = if matches!(schema_version, "5.0.0" | "6.0.0") {
+    let repo_includes: Vec<String> = if matches!(schema_version, "5.0.0" | "6.0.0" | "7.0.0") {
         let mut inc = json_string_array(repo, "include");
         inc.sort_by(|a, b| compare_ordinal(a, b));
         inc.dedup();
@@ -1132,7 +1134,7 @@ fn load_and_validate_inventory(
         Vec::new()
     };
     let excludes = campaign_excludes(request, &repo_includes)?;
-    let collect_links = matches!(schema_version, "4.0.0" | "5.0.0" | "6.0.0");
+    let collect_links = matches!(schema_version, "4.0.0" | "5.0.0" | "6.0.0" | "7.0.0");
     let include_enter_filter = |rel: &str| path_may_enter_include(rel, &repo_includes);
     let mut inventory = if repo_includes.is_empty() {
         walk_files(&root, &excludes, collect_links, None)?
@@ -1743,6 +1745,26 @@ fn build_adapter_evidence_config(cfg: &CampaignConfig) -> Value {
             }
             Value::Object(m)
         }
+        "jest" => {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("jest"));
+            m.insert("requestedExecutable".into(), json!(cfg.adapter_exec));
+            m.insert("baseTestFiles".into(), json!(cfg.base_test_files));
+            if let Some(jcfg) = cfg.vitest_config.as_deref() {
+                m.insert("config".into(), json!(jcfg));
+            }
+            Value::Object(m)
+        }
+        "pytest" => {
+            let mut m = Map::new();
+            m.insert("kind".into(), json!("pytest"));
+            m.insert("requestedExecutable".into(), json!(cfg.adapter_exec));
+            m.insert("baseTestFiles".into(), json!(cfg.base_test_files));
+            if !cfg.cargo_extra_args.is_empty() {
+                m.insert("extraArgs".into(), json!(cfg.cargo_extra_args));
+            }
+            Value::Object(m)
+        }
         other => json!({
             "kind": other,
             "requestedExecutable": cfg.adapter_exec,
@@ -1824,7 +1846,7 @@ fn assemble_sealed_manifest(
 
     let backend_required = matches!(
         cfg.schema_version.as_str(),
-        "2.0.0" | "3.0.0" | "4.0.0" | "5.0.0" | "6.0.0"
+        "2.0.0" | "3.0.0" | "4.0.0" | "5.0.0" | "6.0.0" | "7.0.0"
     );
     let mut execution_ctx = Map::new();
     execution_ctx.insert("isolation".into(), Value::String(isolation_level.into()));
@@ -1866,8 +1888,10 @@ fn assemble_sealed_manifest(
     evidence_context.insert("execution".into(), Value::Object(execution_ctx));
     evidence_context.insert("worlds".into(), Value::Array(context_worlds));
 
-    if matches!(cfg.schema_version.as_str(), "4.0.0" | "5.0.0" | "6.0.0")
-        && let Some(repo) = request.get("repository").and_then(Value::as_object)
+    if matches!(
+        cfg.schema_version.as_str(),
+        "4.0.0" | "5.0.0" | "6.0.0" | "7.0.0"
+    ) && let Some(repo) = request.get("repository").and_then(Value::as_object)
     {
         let include_dependencies = repo
             .get("includeDependencies")
@@ -1880,7 +1904,7 @@ fn assemble_sealed_manifest(
         );
         repo_ctx.insert("omittedLinks".into(), json!(omitted_links));
         repo_ctx.insert("git".into(), Value::Null);
-        if matches!(cfg.schema_version.as_str(), "5.0.0" | "6.0.0") {
+        if matches!(cfg.schema_version.as_str(), "5.0.0" | "6.0.0" | "7.0.0") {
             let snapshot = repo
                 .get("snapshot")
                 .and_then(Value::as_str)
@@ -2816,6 +2840,9 @@ async fn execute_single_observation(
             )
             .await
         }
+        "jest" | "pytest" => Err(format!(
+            "ENGINE_ERROR: native '{adapter_kind}' adapter execution is not yet wired into engine-runtime"
+        )),
         _ => {
             let empty_digest = sha256_bytes(&[]);
             Ok(observation_from_adapter_result(

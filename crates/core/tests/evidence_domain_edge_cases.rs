@@ -368,3 +368,102 @@ fn a_divergent_third_target_attempt_is_unstable() {
     assert_eq!(gate_status(candidate, "STABILITY"), "FAILED");
     assert_eq!(candidate["killedTargetIds"], json!([]));
 }
+
+#[test]
+fn v7_jest_and_pytest_manifests_decide_and_replay_deterministically() {
+    use assertledger_core::contracts::parsers::manifest::parse_evidence_manifest_v7;
+    use assertledger_core::evidence::{
+        EVIDENCE_SCHEMA_VERSION_V7, decide_evidence, replay_evidence_manifest,
+        seal_manifest_artifact,
+    };
+
+    for (adapter_kind, adapter_cfg) in [
+        (
+            "jest",
+            json!({
+                "kind": "jest",
+                "requestedExecutable": "node",
+                "baseTestFiles": ["tests/base.test.js"],
+                "config": "jest.config.cjs"
+            }),
+        ),
+        (
+            "pytest",
+            json!({
+                "kind": "pytest",
+                "requestedExecutable": "python3",
+                "baseTestFiles": ["tests/test_base.py"],
+                "extraArgs": ["-v"]
+            }),
+        ),
+    ] {
+        let mut input = single_target(2);
+        input["schemaVersion"] = json!(EVIDENCE_SCHEMA_VERSION_V7);
+        input["evidenceContext"]["adapter"] = json!({
+            "name": adapter_kind,
+            "version": "1.0.0",
+            "configuration": adapter_cfg,
+        });
+        input["evidenceContext"]["execution"]["backend"] = json!({
+            "kind": "trusted-local",
+            "level": "UNSANDBOXED"
+        });
+        input["evidenceContext"]["repository"] = json!({
+            "includeDependencies": false,
+            "omittedLinks": [],
+            "git": null,
+            "snapshot": "repository",
+            "include": [],
+            "preservedLinkCount": 0,
+            "unboundedClosureEdges": []
+        });
+
+        let decided_a = decide_evidence(&input);
+        let decided_b = decide_evidence(&input);
+        assert_eq!(decided_a, decided_b, "v7 decision must be deterministic");
+        assert_eq!(decided_a["schemaVersion"], json!("7.0.0"));
+        assert_eq!(decided_a["decision"]["status"], json!("VERIFIED"));
+        assert_eq!(
+            decided_a["decision"]["selectedCandidateIds"],
+            json!(["candidate"])
+        );
+
+        let mut full = decided_a;
+        let obj = full.as_object_mut().unwrap();
+        obj.insert("adapter".into(), json!({ "kind": adapter_kind }));
+        obj.insert(
+            "isolation".into(),
+            json!({
+                "kind": "trusted-local",
+                "level": "UNSANDBOXED",
+                "acknowledgedUnsafeExecution": true
+            }),
+        );
+        obj.insert(
+            "limitations".into(),
+            json!(["UNSANDBOXED trusted-local execution."]),
+        );
+        let sealed = seal_manifest_artifact(&full).unwrap();
+
+        // Both contract parser and deterministic core replay must accept the sealed v7 manifest
+        assert!(parse_evidence_manifest_v7(&sealed).is_ok());
+        let replay = replay_evidence_manifest(&sealed);
+        assert!(replay.valid, "v7 {adapter_kind} replay failed: {replay:?}");
+        assert!(replay.decision_digest_valid);
+        assert!(replay.artifact_digest_valid);
+        assert!(replay.decision_semantics_valid);
+
+        // Tampering with decisionDigest or artifactDigest fails replay closed
+        let mut tampered_decision = sealed.clone();
+        tampered_decision["decisionDigest"] = json!(format!("sha256:{}", "0".repeat(64)));
+        let bad_d = replay_evidence_manifest(&tampered_decision);
+        assert!(!bad_d.valid);
+        assert!(!bad_d.decision_digest_valid);
+
+        let mut tampered_artifact = sealed.clone();
+        tampered_artifact["artifactDigest"] = json!(format!("sha256:{}", "f".repeat(64)));
+        let bad_a = replay_evidence_manifest(&tampered_artifact);
+        assert!(!bad_a.valid);
+        assert!(!bad_a.artifact_digest_valid);
+    }
+}
