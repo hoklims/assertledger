@@ -38,9 +38,14 @@ const TREE_OUTPUT_LIMIT: usize = 4_194_304;
 const MAXIMUM_REPOSITORY_FILES: usize = 10_000;
 const MAXIMUM_REPOSITORY_BYTES: usize = 104_857_600;
 const MAXIMUM_BLOB_BYTES: usize = 8_388_608;
-const MAXIMUM_OVERLAY_BYTES: usize = 1_048_576;
+pub(crate) const MAXIMUM_OVERLAY_BYTES: usize = 1_048_576;
 const MAXIMUM_CANDIDATE_BYTES: usize = 1_048_576;
 const MAXIMUM_BATCH_BYTES: usize = 107_003_904;
+
+pub use crate::git_regression_auto::{
+    MAX_NEUTRAL_AUTO_ANCESTORS, ResolvedAutoNeutral, ResolvedGitBase, resolve_git_base,
+    resolve_neutral_auto,
+};
 
 static GIT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1200,7 +1205,7 @@ fn assert_package_boundary(
     Ok(())
 }
 
-fn file_paths_conflict(a: &str, b: &str) -> Result<bool, String> {
+pub(crate) fn file_paths_conflict(a: &str, b: &str) -> Result<bool, String> {
     for (left, right) in a.split('/').zip(b.split('/')) {
         if left != right {
             // Different spellings of the same directory would merge on Windows.
@@ -1244,6 +1249,7 @@ fn re_image_ref() -> Result<&'static Regex, String> {
 fn build_provenance(
     revision: &ResolvedRevision,
     object_format: &str,
+    projection: &str,
     reason: &str,
 ) -> Result<String, String> {
     let val = json!({
@@ -1252,7 +1258,7 @@ fn build_provenance(
         "commit": revision.commit,
         "tree": revision.tree,
         "objectFormat": object_format,
-        "projection": "SELECTED_TEST_REMOVED_FOR_CONTROLS",
+        "projection": projection,
         "reason": reason,
     });
     let text = canonicalize(&val)?;
@@ -1334,6 +1340,13 @@ pub struct GitRegressionExecOptions {
     /// When `None`, defaults to `120_000` ms for `cargo-test`, `30_000` ms for `vitest` /
     /// containers, and `5_000` ms for `node-test` / `bun-test`.
     pub timeout_ms: Option<u64>,
+    /// Optional required attempts override (`1` for `--mode dev`, `2` for `--mode release`).
+    /// Defaults to `None` (`2` attempts, release-sealed).
+    pub required_attempts: Option<u64>,
+    /// When true (auto-selected `--neutral auto`), projects the disjoint ancestor's `N..before`
+    /// changes onto `after`'s tree so the neutral control preserves the fix while testing an
+    /// independent historical perturbation.
+    pub project_neutral_onto_after: bool,
 }
 
 /// Canonicalizes the complete selection and rejects unsafe, duplicate or mixed-language paths.
@@ -2172,7 +2185,7 @@ fn build_inline_rust_host_source(raw: &str, decls: &[InlineRustHostModuleDecl]) 
     out
 }
 
-fn is_safe_git_diff_ref(git_ref: &str) -> bool {
+pub(crate) fn is_safe_git_diff_ref(git_ref: &str) -> bool {
     let trimmed = git_ref.trim();
     !trimmed.is_empty()
         && trimmed.len() <= 256
@@ -2210,14 +2223,21 @@ pub fn is_auto_discoverable_regression_test_path(rel_path: &str) -> bool {
             .any(|s| matches!(*s, "test" | "tests" | "__tests__"))
 }
 
-fn build_read_only_git_command(
+pub(crate) fn build_read_only_git_command(
     repo_root: &Path,
     subcommand_args: &[&str],
 ) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C")
         .arg(repo_root)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.ignoreStat=false",
+            "-c",
+            "core.pager=cat",
+        ])
         .args(subcommand_args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -2225,6 +2245,7 @@ fn build_read_only_git_command(
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GCM_INTERACTIVE", "Never");
     #[cfg(windows)]
     {
@@ -2713,6 +2734,7 @@ fn validate_topology_changed_overlays(
 fn validate_control_observations(
     source_manifest: &Value,
     campaign_diagnostics: &[String],
+    required_attempts: u64,
 ) -> Result<(), String> {
     let observations = source_manifest
         .get("observations")
@@ -2726,16 +2748,19 @@ fn validate_control_observations(
                     && o.get("worldId").and_then(Value::as_str) == Some(wid)
             })
             .collect();
-        if matching.len() != 2
-            || matching.iter().any(|o| {
-                o.get("outcome").and_then(Value::as_str) != Some("PASS")
-                    || o.get("testsDiscovered")
+        let mut seen_attempts = HashSet::new();
+        let valid = matching.len() == required_attempts as usize
+            && matching.iter().all(|o| {
+                let attempt = o.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                o.get("outcome").and_then(Value::as_str) == Some("PASS")
+                    && o.get("testsDiscovered")
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
-                        < 1
-                    || !matches!(o.get("attempt").and_then(Value::as_u64), Some(1 | 2))
-            })
-        {
+                        >= 1
+                    && (1..=required_attempts).contains(&attempt)
+                    && seen_attempts.insert(attempt)
+            });
+        if !valid {
             let summary = matching
                 .iter()
                 .map(|o| {
@@ -2772,13 +2797,19 @@ fn validate_control_observations(
     Ok(())
 }
 
-fn append_git_regression_limitations(
-    source_manifest: &mut Value,
+struct GitRegressionLimitationContext<'a> {
     is_cargo_test: bool,
     is_vitest: bool,
     is_bun_test: bool,
-    inferred_cargo_package: Option<&str>,
+    inferred_cargo_package: Option<&'a str>,
     neutral_repeats_reference: bool,
+    project_neutral_onto_after: bool,
+    required_attempts: u64,
+}
+
+fn append_git_regression_limitations(
+    source_manifest: &mut Value,
+    ctx: &GitRegressionLimitationContext<'_>,
 ) {
     let Some(lims) = source_manifest
         .get_mut("limitations")
@@ -2790,31 +2821,40 @@ fn append_git_regression_limitations(
         "Git regression qualification covers committed revisions only; dirty checkout content is ignored."
             .to_string(),
     ));
-    lims.push(Value::String(if is_cargo_test {
+    lims.push(Value::String(if ctx.is_cargo_test {
         "Git regression qualification used the native Cargo test adapter on committed revisions."
             .to_string()
-    } else if is_vitest {
+    } else if ctx.is_vitest {
         "Git regression qualification used the native Vitest adapter on committed revisions."
             .to_string()
-    } else if is_bun_test {
+    } else if ctx.is_bun_test {
         "Git regression qualification used the Bun test adapter on committed revisions with relative imports and no runtime dependencies."
             .to_string()
     } else {
         "The first Git slice supports node:test JavaScript with built-in and relative imports and no runtime dependencies."
             .to_string()
     }));
-    if let Some(inferred_pkg) = inferred_cargo_package {
+    if let Some(inferred_pkg) = ctx.inferred_cargo_package {
         lims.push(Value::String(format!(
             "Cargo workspace package '{inferred_pkg}' was inferred from the selected test paths and sealed in adapter.package."
         )));
     }
-    lims.push(Value::String(if neutral_repeats_reference {
+    lims.push(Value::String(if ctx.project_neutral_onto_after {
+        "The neutral control was auto-selected from a disjoint first-parent ancestor and projected onto the fixed revision (zero path overlap with before..after)."
+            .to_string()
+    } else if ctx.neutral_repeats_reference {
         "The neutral control repeats the fixed tree and provides no independent robustness evidence."
             .to_string()
     } else {
         "The operator supplied the neutral revision and reason; AssertLedger does not infer its independence."
             .to_string()
     }));
+    if ctx.required_attempts < 2 {
+        lims.push(Value::String(
+            "Dev mode (requiredAttempts=1): fast local check, not release-sealed; re-run with --mode release (2 attempts) before pushing."
+                .to_string(),
+        ));
+    }
     lims.push(Value::String(
         "Manifest integrity binds recorded Git provenance but replay does not independently authenticate Git objects or execution."
             .to_string(),
@@ -2895,6 +2935,11 @@ fn validate_qualify_inputs(
         && !(1_000..=600_000).contains(&ms)
     {
         return Err("INVALID_TIMEOUT_MS".to_string());
+    }
+    if let Some(attempts) = exec.required_attempts
+        && !matches!(attempts, 1 | 2)
+    {
+        return Err("INVALID_REQUIRED_ATTEMPTS".to_string());
     }
 
     let container_cfg = if mode == "container" {
@@ -3060,6 +3105,8 @@ fn build_git_regression_campaign_request(
     effective_candidate_roots: &[String],
     effective_candidate_files: &[Value],
     effective_timeout_ms: u64,
+    required_attempts: u64,
+    project_neutral_onto_after: bool,
     revisions: &[ResolvedRevision; 3],
     object_format: &str,
     neutral_reason: &str,
@@ -3165,7 +3212,7 @@ fn build_git_regression_campaign_request(
         },
         "policy": {
             "policyVersion": "1.0.0",
-            "requiredAttempts": 2,
+            "requiredAttempts": required_attempts,
             "minimumTargetWeightPermille": 1_000,
             "maximumSelectedCandidates": 1,
             "acceptedTargetOutcomes": ["ASSERTION_FAILURE"],
@@ -3176,7 +3223,12 @@ fn build_git_regression_campaign_request(
                 "kind": "REFERENCE",
                 "required": true,
                 "weight": 0,
-                "provenance": build_provenance(reference, object_format, "fixed revision with selected test removed for controls")?,
+                "provenance": build_provenance(
+                    reference,
+                    object_format,
+                    "SELECTED_TEST_REMOVED_FOR_CONTROLS",
+                    "fixed revision with selected test removed for controls",
+                )?,
                 "files": fixed_files,
             },
             {
@@ -3184,7 +3236,12 @@ fn build_git_regression_campaign_request(
                 "kind": "TARGET",
                 "required": true,
                 "weight": 1,
-                "provenance": build_provenance(target, object_format, "known bug revision projected onto the fixed snapshot")?,
+                "provenance": build_provenance(
+                    target,
+                    object_format,
+                    "SELECTED_TEST_REMOVED_FOR_CONTROLS",
+                    "known bug revision projected onto the fixed snapshot",
+                )?,
                 "files": known_bug_files,
             },
             {
@@ -3192,7 +3249,16 @@ fn build_git_regression_campaign_request(
                 "kind": "NEUTRAL",
                 "required": true,
                 "weight": 0,
-                "provenance": build_provenance(neutral, object_format, neutral_reason)?,
+                "provenance": build_provenance(
+                    neutral,
+                    object_format,
+                    if project_neutral_onto_after {
+                        "DISJOINT_ANCESTOR_PROJECTED_ONTO_FIXED"
+                    } else {
+                        "SELECTED_TEST_REMOVED_FOR_CONTROLS"
+                    },
+                    neutral_reason,
+                )?,
                 "files": neutral_files,
             },
         ],
@@ -3346,6 +3412,7 @@ async fn execute_git_regression_in_snapshot(
         .as_deref()
         .or(inferred_cargo_package.as_deref());
 
+    let required_attempts = exec.required_attempts.unwrap_or(2);
     let request = build_git_regression_campaign_request(
         snapshot,
         adapter,
@@ -3360,6 +3427,8 @@ async fn execute_git_regression_in_snapshot(
         effective_candidate_roots,
         effective_candidate_files,
         effective_timeout_ms,
+        required_attempts,
+        exec.project_neutral_onto_after,
         revisions,
         object_format,
         &options.neutral_reason,
@@ -3403,14 +3472,19 @@ async fn execute_git_regression_in_snapshot(
     })
     .await?;
 
-    validate_control_observations(&source_manifest, &campaign_diagnostics)?;
+    validate_control_observations(&source_manifest, &campaign_diagnostics, required_attempts)?;
     append_git_regression_limitations(
         &mut source_manifest,
-        is_cargo_test,
-        is_vitest,
-        is_bun_test,
-        inferred_cargo_package.as_deref(),
-        neutral.tree == reference.tree,
+        &GitRegressionLimitationContext {
+            is_cargo_test,
+            is_vitest,
+            is_bun_test,
+            inferred_cargo_package: inferred_cargo_package.as_deref(),
+            neutral_repeats_reference: !exec.project_neutral_onto_after
+                && neutral.tree == reference.tree,
+            project_neutral_onto_after: exec.project_neutral_onto_after,
+            required_attempts,
+        },
     );
 
     let sealed = seal_manifest_artifact_value(source_manifest)?;
@@ -3428,6 +3502,70 @@ async fn execute_git_regression_in_snapshot(
         exec.sync_last_manifest,
     )?;
     Ok(sealed)
+}
+
+fn tree_diff_paths(a: &ResolvedRevision, b: &ResolvedRevision) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (path, entry) in &a.entries {
+        if b.entries.get(path).map(|e| e.oid.as_str()) != Some(entry.oid.as_str()) {
+            paths.push(path.clone());
+        }
+    }
+    for path in b.entries.keys() {
+        if !a.entries.contains_key(path) {
+            paths.push(path.clone());
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn project_disjoint_neutral_onto_reference(
+    reference: &ResolvedRevision,
+    target: &ResolvedRevision,
+    neutral: &ResolvedRevision,
+) -> Result<ResolvedRevision, String> {
+    let before_after_paths = tree_diff_paths(target, reference);
+    let n_before_paths = tree_diff_paths(neutral, target);
+    if before_after_paths.is_empty() || n_before_paths.is_empty() {
+        return Err("GIT_NEUTRAL_AUTO_NOT_FOUND".to_string());
+    }
+    let mut before_after_keys = HashSet::with_capacity(before_after_paths.len());
+    for path in &before_after_paths {
+        before_after_keys.insert(portable_path_key(path)?);
+    }
+    for path in &n_before_paths {
+        if crate::git_regression_auto::is_forbidden_neutral_manifest_or_lockfile(path) {
+            return Err("GIT_NEUTRAL_AUTO_NOT_FOUND".to_string());
+        }
+        let key = portable_path_key(path)?;
+        if before_after_keys.contains(&key)
+            || before_after_paths
+                .iter()
+                .any(|tp| file_paths_conflict(path, tp).unwrap_or(true))
+        {
+            return Err("GIT_NEUTRAL_AUTO_NOT_FOUND".to_string());
+        }
+    }
+
+    let mut projected_entries = reference.entries.clone();
+    for path in &n_before_paths {
+        match neutral.entries.get(path) {
+            Some(entry) => {
+                projected_entries.insert(path.clone(), entry.clone());
+            }
+            None => {
+                projected_entries.shift_remove(path);
+            }
+        }
+    }
+    Ok(ResolvedRevision {
+        role: neutral.role,
+        commit: neutral.commit.clone(),
+        tree: neutral.tree.clone(),
+        entries: projected_entries,
+    })
 }
 
 async fn qualify(
@@ -3486,8 +3624,39 @@ async fn qualify(
         return Err("GIT_BEFORE_NOT_ANCESTOR_OF_AFTER".to_string());
     }
 
+    if exec.project_neutral_onto_after {
+        if neutral.tree == target.tree {
+            return Err("GIT_NEUTRAL_AUTO_NOT_FOUND".to_string());
+        }
+        if run_git_text(
+            &inputs.repository,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &neutral.commit,
+                &target.commit,
+            ],
+            &mut budget,
+            IDENTITY_OUTPUT_LIMIT,
+            None,
+        )
+        .await
+        .is_err()
+        {
+            return Err("GIT_NEUTRAL_AUTO_NOT_FOUND".to_string());
+        }
+    }
+
     let mut revisions = [reference, target, neutral];
     load_blobs(&inputs.repository, &mut revisions, &mut budget).await?;
+    let revisions = if exec.project_neutral_onto_after {
+        let [reference, target, neutral] = revisions;
+        let projected_neutral =
+            project_disjoint_neutral_onto_reference(&reference, &target, &neutral)?;
+        [reference, target, projected_neutral]
+    } else {
+        revisions
+    };
     validate_base_tests(&revisions, &inputs.base_tests)?;
     let is_cargo_test = inputs.test.ends_with(".rs");
 

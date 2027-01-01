@@ -297,6 +297,8 @@ enum ProofEvalStatus {
     Ok,
     /// Intact, `VERIFIED` evidence that does not describe the current checkout.
     NotCurrent,
+    /// Intact, `VERIFIED`, current evidence produced in dev mode (`requiredAttempts < 2`).
+    DevOnly,
     Failed,
     Missing,
 }
@@ -305,6 +307,7 @@ impl ProofEvalStatus {
     fn as_codex_status(self) -> &'static str {
         match self {
             ProofEvalStatus::Ok => "ok",
+            ProofEvalStatus::DevOnly => "dev",
             ProofEvalStatus::NotCurrent | ProofEvalStatus::Failed => "failed",
             ProofEvalStatus::Missing => "missing",
         }
@@ -398,6 +401,20 @@ fn evaluate_manifest_file(
             ),
         };
         return (ProofEvalStatus::NotCurrent, stale_msg, freshness);
+    }
+
+    if brief::is_dev_mode_manifest(&manifest_val) {
+        let dev_msg = match lang {
+            Lang::Fr => format!(
+                "[NON] DEV_PROOF_NOT_RELEASE_SEALED ({display_label}) : {}. Scellez une preuve release a 2 tentatives avec `assertledger check` (par defaut `--mode release`) avant de pousser.",
+                brief::DEV_MODE_MANIFEST_LABEL
+            ),
+            Lang::En => format!(
+                "[FAIL] DEV_PROOF_NOT_RELEASE_SEALED ({display_label}): {}. Seal a 2-attempt release proof with `assertledger check` (default `--mode release`) before pushing.",
+                brief::DEV_MODE_MANIFEST_LABEL
+            ),
+        };
+        return (ProofEvalStatus::DevOnly, dev_msg, "dev-only");
     }
 
     (
@@ -610,9 +627,16 @@ pub(crate) fn run_hook_with_io(
             .hook_event_name
             .as_deref()
             .is_some_and(|name| name.eq_ignore_ascii_case("stop"));
-    let deferred = opts.strict && is_turn_end && eval.status == ProofEvalStatus::NotCurrent;
+    let deferred = opts.strict
+        && is_turn_end
+        && matches!(
+            eval.status,
+            ProofEvalStatus::NotCurrent | ProofEvalStatus::DevOnly
+        );
     let should_block = opts.strict && eval.status != ProofEvalStatus::Ok && !deferred;
-    let summary = if deferred {
+    let summary = if eval.status == ProofEvalStatus::DevOnly && !should_block {
+        brief::render_dev_proof_advisory_note(lang)
+    } else if deferred {
         brief::render_deferred_proof_note(eval.freshness_sig, lang)
     } else {
         eval.summary
@@ -637,8 +661,13 @@ pub(crate) fn run_hook_with_io(
         HookHarness::ClaudeCode => emit_claude_code_hook(&emit_ctx, stdout),
         HookHarness::Cursor => emit_cursor_hook(&emit_ctx, stdout),
         HookHarness::Codex => {
+            let codex_status = if should_block {
+                "failed"
+            } else {
+                eval.status.as_codex_status()
+            };
             let payload = json!({
-                "status": eval.status.as_codex_status(),
+                "status": codex_status,
                 "summary": summary,
             });
             let _ = writeln!(

@@ -211,6 +211,19 @@ pub(super) fn render_check_dry_run_human(plan: &Value, use_color: bool) -> Strin
                 .unwrap_or("")
                 .to_string(),
         ],
+        vec![
+            "Proof mode".to_string(),
+            if plan
+                .get("requiredAttempts")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n < 2)
+                || plan.get("proofMode").and_then(Value::as_str) == Some("dev")
+            {
+                format!("dev {}", brief::DEV_MODE_MANIFEST_LABEL)
+            } else {
+                "release (2 attempts)".to_string()
+            },
+        ],
     ];
     if let Some(image) = plan.get("containerImage").and_then(Value::as_str) {
         rows.push(vec!["Container image".to_string(), image.to_string()]);

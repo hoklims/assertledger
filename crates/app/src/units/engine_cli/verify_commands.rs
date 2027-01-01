@@ -115,12 +115,16 @@ fn render_check_dry_run_plan<WOut: Write, WErr: Write>(
         "schemaVersion": "1.0.0",
         "status": "DRY_RUN",
         "mode": "dry-run",
+        "proofMode": parsed.proof_mode.as_str(),
+        "requiredAttempts": parsed.proof_mode.required_attempts(),
+        "changed": parsed.changed,
         "repository": parsed.repository,
         "adapter": parsed.adapter,
         "before": parsed.before,
         "after": effective_after,
         "neutral": parsed.neutral,
         "neutralReason": parsed.neutral_reason,
+        "neutralAutoSelected": parsed.neutral_auto_selected,
         "test": parsed.test,
         "tests": std::iter::once(&parsed.test).chain(parsed.extra_tests.iter()).collect::<Vec<_>>(),
         "testAutoSelected": parsed.test_auto_selected,
@@ -129,6 +133,22 @@ fn render_check_dry_run_plan<WOut: Write, WErr: Write>(
         "overwrite": parsed.overwrite,
         "executionMode": execution_mode,
     });
+    if let Some(ref base_source) = parsed.base_source
+        && let Some(obj) = plan.as_object_mut()
+    {
+        obj.insert(
+            "baseResolvedFrom".to_string(),
+            Value::String(base_source.clone()),
+        );
+    }
+    if parsed.proof_mode.is_dev()
+        && let Some(obj) = plan.as_object_mut()
+    {
+        obj.insert(
+            "modeWarning".to_string(),
+            Value::String(brief::DEV_MODE_MANIFEST_LABEL.to_string()),
+        );
+    }
     if let Some(total) = parsed.auto_base_tests_total
         && let Some(obj) = plan.as_object_mut()
     {
@@ -339,6 +359,8 @@ or authorize UNSANDBOXED trusted-local execution with --allow-unsafe-execution o
         overwrite: parsed.overwrite,
         sync_last_manifest: true,
         timeout_ms: parsed.timeout_ms,
+        required_attempts: Some(parsed.proof_mode.required_attempts()),
+        project_neutral_onto_after: parsed.neutral_auto_selected,
     };
     let run_res = if options.container.is_some() {
         block_on_future(qualify_git_regression_v2_with_exec(&options, exec_opts))?

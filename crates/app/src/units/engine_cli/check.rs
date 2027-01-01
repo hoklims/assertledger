@@ -4,12 +4,50 @@ use super::*;
 
 pub(super) const MAX_AUTO_BASE_TESTS: usize = 5;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckProofMode {
+    Release,
+    Dev,
+}
+
+impl CheckProofMode {
+    pub(super) fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "release" => Ok(Self::Release),
+            "dev" => Ok(Self::Dev),
+            _ => Err("GIT_REGRESSION_MODE_INVALID".to_string()),
+        }
+    }
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Dev => "dev",
+        }
+    }
+
+    pub(super) const fn required_attempts(self) -> u64 {
+        match self {
+            Self::Release => 2,
+            Self::Dev => 1,
+        }
+    }
+
+    pub(super) const fn is_dev(self) -> bool {
+        matches!(self, Self::Dev)
+    }
+}
+
 pub(super) struct ParsedCheckArgs {
     pub(super) repository: String,
     pub(super) before: String,
+    pub(super) base_source: Option<String>,
     pub(super) after: Option<String>,
     pub(super) neutral: String,
     pub(super) neutral_reason: String,
+    pub(super) neutral_auto_selected: bool,
+    pub(super) changed: bool,
+    pub(super) proof_mode: CheckProofMode,
     pub(super) test: String,
     pub(super) extra_tests: Vec<String>,
     pub(super) adapter: &'static str,
@@ -139,6 +177,14 @@ pub(super) fn emit_check_error(
         "INVALID_TIMEOUT_MS" => (
             "Invalid --timeout-ms value: expected an integer between 1000 and 600000 milliseconds.",
             "Pass e.g. '--timeout-ms 120000' (120 seconds) or '--timeout-ms 300000' (5 minutes).",
+        ),
+        "GIT_BASE_BEFORE_CONFLICT" => (
+            "Conflicting revision options: cannot combine --before with --base.",
+            "Pass either --before <REF> or --base <REF|auto>, not both.",
+        ),
+        "GIT_REGRESSION_MODE_INVALID" => (
+            "Invalid --mode value: expected 'release' (default, 2 attempts) or 'dev' (1 attempt, not release-sealed).",
+            "Pass '--mode release' or '--mode dev'.",
         ),
         "GIT_RUST_INLINE_CFG_TEST_NOT_FOUND" => (
             "No top-level inline `#[cfg(test)] mod ... { ... }` containing `#[test]` functions was found in the selected Rust source file.",
@@ -560,9 +606,11 @@ fn collect_check_flag_values(
     let mut repository_seen = false;
     let value_flags: &[&'static str] = &[
         "--before",
+        "--base",
         "--after",
         "--neutral",
         "--neutral-reason",
+        "--mode",
         "--test",
         "--base-test",
         "--out",
@@ -574,6 +622,7 @@ fn collect_check_flag_values(
     ];
     let boolean_flags: &[&str] = &[
         "--allow-unsafe-execution",
+        "--changed",
         "--dry-run",
         "--json",
         "--brief",
@@ -583,6 +632,27 @@ fn collect_check_flag_values(
     let mut index = 1;
     while let Some(argument) = argv.get(index).map(String::as_str) {
         if argument.starts_with("--lang=") {
+            index += 1;
+            continue;
+        }
+        if let Some((eq_flag, eq_val)) = argument
+            .strip_prefix("--base=")
+            .map(|v| ("--base", v))
+            .or_else(|| argument.strip_prefix("--mode=").map(|v| ("--mode", v)))
+            .or_else(|| {
+                argument
+                    .strip_prefix("--neutral=")
+                    .map(|v| ("--neutral", v))
+            })
+        {
+            if eq_val.is_empty() || eq_val.starts_with("--") {
+                let suffix = eq_flag
+                    .trim_start_matches("--")
+                    .to_ascii_uppercase()
+                    .replace('-', "_");
+                return Err(format!("MISSING_{suffix}"));
+            }
+            values.entry(eq_flag).or_default().push(eq_val.to_string());
             index += 1;
             continue;
         }
@@ -617,52 +687,50 @@ fn collect_check_flag_values(
     Ok((values, repository))
 }
 
-struct ResolvedCheckTests {
-    test: String,
-    extra_tests: Vec<String>,
-    test_auto_selected: bool,
-    base_tests: Vec<String>,
-    auto_base_tests_total: Option<usize>,
-    adapter: &'static str,
-}
-
-fn resolve_check_tests_and_adapter(
+fn resolve_candidate_tests(
     resolved_repo: &Path,
     before: &str,
-    after: Option<&str>,
-    neutral: &str,
+    effective_after: &str,
+    changed: bool,
     values: &HashMap<&'static str, Vec<String>>,
-) -> Result<ResolvedCheckTests, String> {
-    let mut explicit_tests = values.get("--test").cloned().unwrap_or_default();
-    let (test, test_auto_selected) = match explicit_tests.first() {
-        Some(explicit) => (explicit.clone(), false),
-        None => {
-            let effective_after = after.unwrap_or("HEAD");
-            match discover_changed_regression_tests(resolved_repo, before, effective_after) {
-                Ok(mut cands) if cands.len() == 1 => (cands.remove(0), true),
-                Ok(cands) if cands.len() > 1 => {
-                    return Err(format!(
-                        "GIT_REGRESSION_TEST_AMBIGUOUS: {}",
-                        cands.join(", ")
-                    ));
-                }
-                _ => return Err("MISSING_TEST".to_string()),
+) -> Result<(Vec<String>, bool), String> {
+    let explicit_tests = values.get("--test").cloned().unwrap_or_default();
+    let (raw_tests, test_auto_selected) = if !explicit_tests.is_empty() {
+        (explicit_tests, false)
+    } else {
+        match discover_changed_regression_tests(resolved_repo, before, effective_after) {
+            Ok(cands) if cands.len() == 1 => (cands, true),
+            Ok(cands) if cands.len() > 1 && changed => (cands, true),
+            Ok(cands) if cands.len() > 1 => {
+                return Err(format!(
+                    "GIT_REGRESSION_TEST_AMBIGUOUS: {}",
+                    cands.join(", ")
+                ));
             }
+            _ => return Err("MISSING_TEST".to_string()),
         }
     };
-    let extra_tests = if explicit_tests.is_empty() {
-        Vec::new()
-    } else {
-        explicit_tests.drain(1..).collect()
-    };
-    let tests = assertledger_engine_runtime::git_regression::validate_git_regression_test_paths(
-        &test,
-        &extra_tests,
-    )?;
-    let (test, extra_tests) = match tests.split_first() {
-        Some((first, rest)) => (first.clone(), rest.to_vec()),
-        None => return Err("MISSING_TEST".to_string()),
-    };
+    let (first, rest) = raw_tests
+        .split_first()
+        .ok_or_else(|| "MISSING_TEST".to_string())?;
+    let validated =
+        assertledger_engine_runtime::git_regression::validate_git_regression_test_paths(
+            first, rest,
+        )?;
+    Ok((validated, test_auto_selected))
+}
+
+fn resolve_base_tests_and_adapter(
+    resolved_repo: &Path,
+    before: &str,
+    effective_after: &str,
+    neutral: &str,
+    tests: &[String],
+    values: &HashMap<&'static str, Vec<String>>,
+) -> Result<(Vec<String>, Option<usize>, &'static str), String> {
+    let (test, extra_tests) = tests
+        .split_first()
+        .ok_or_else(|| "MISSING_TEST".to_string())?;
     let selected_adapter = if extra_tests.is_empty() {
         None
     } else {
@@ -670,8 +738,8 @@ fn resolve_check_tests_and_adapter(
             block_on_future(
                 assertledger_engine_runtime::git_regression::detect_git_regression_adapters_at_revision(
                     resolved_repo,
-                    after.unwrap_or("HEAD"),
-                    &tests,
+                    effective_after,
+                    tests,
                     &[],
                 ),
             )
@@ -681,10 +749,9 @@ fn resolve_check_tests_and_adapter(
     let (base_tests, auto_base_tests_total) = match values.get("--base-test") {
         Some(explicit) if !explicit.is_empty() => (explicit.clone(), None),
         _ => {
-            let effective_after = after.unwrap_or("HEAD");
             let refs = [before, effective_after, neutral];
             let (detected, total) =
-                detect_configured_base_tests(resolved_repo, &tests, Some(&refs), selected_adapter);
+                detect_configured_base_tests(resolved_repo, tests, Some(&refs), selected_adapter);
             if detected.is_empty() {
                 return Err("MISSING_BASE_TEST".to_string());
             }
@@ -698,11 +765,11 @@ fn resolve_check_tests_and_adapter(
     };
     let base_tests =
         assertledger_engine_runtime::git_regression::validate_git_regression_base_test_paths(
-            &tests,
+            tests,
             &base_tests,
         )?;
     let adapter = if extra_tests.is_empty() && !resolved_repo.join(".git").exists() {
-        let adapter = detect_check_adapter_kind(resolved_repo, &test);
+        let adapter = detect_check_adapter_kind(resolved_repo, test);
         if base_tests
             .iter()
             .any(|path| detect_check_adapter_kind(resolved_repo, path) != adapter)
@@ -714,21 +781,57 @@ fn resolve_check_tests_and_adapter(
         block_on_future(
             assertledger_engine_runtime::git_regression::detect_git_regression_adapters_at_revision(
                 resolved_repo,
-                after.unwrap_or("HEAD"),
-                &tests,
+                effective_after,
+                tests,
                 &base_tests,
             ),
         )
         .ok_or_else(|| "GIT_DIFF_DISCOVERY_FAILED".to_string())??
     };
-    Ok(ResolvedCheckTests {
-        test,
-        extra_tests,
-        test_auto_selected,
-        base_tests,
-        auto_base_tests_total,
-        adapter,
-    })
+    Ok((base_tests, auto_base_tests_total, adapter))
+}
+
+fn at_most_one_flag(
+    values: &HashMap<&'static str, Vec<String>>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
+    if found.len() > 1 {
+        return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
+    }
+    Ok(found.first().cloned())
+}
+
+fn resolve_check_before_ref(
+    resolved_repo: &Path,
+    explicit_before: Option<String>,
+    explicit_base: Option<String>,
+    changed: bool,
+    effective_after: &str,
+) -> Result<(String, Option<String>), String> {
+    if explicit_before.is_some() && explicit_base.is_some() {
+        return Err("GIT_BASE_BEFORE_CONFLICT".to_string());
+    }
+    if let Some(base_arg) = explicit_base {
+        let resolved = assertledger_engine_runtime::git_regression::resolve_git_base(
+            resolved_repo,
+            &base_arg,
+            effective_after,
+        )?;
+        return Ok((resolved.commit, Some(resolved.source)));
+    }
+    if let Some(before) = explicit_before {
+        return Ok((before, None));
+    }
+    if changed {
+        let resolved = assertledger_engine_runtime::git_regression::resolve_git_base(
+            resolved_repo,
+            "auto",
+            effective_after,
+        )?;
+        return Ok((resolved.commit, Some(resolved.source)));
+    }
+    Ok(("HEAD~1".to_string(), None))
 }
 
 pub(super) fn parse_check_arguments(
@@ -736,52 +839,73 @@ pub(super) fn parse_check_arguments(
     cwd: &Path,
 ) -> Result<ParsedCheckArgs, String> {
     let (values, repository) = collect_check_flag_values(argv)?;
-
-    let exactly_one = |name: &str| -> Result<String, String> {
-        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
-        match found {
-            [only] => Ok(only.clone()),
-            [] => {
-                let suffix = name
-                    .trim_start_matches("--")
-                    .to_ascii_uppercase()
-                    .replace('-', "_");
-                Err(format!("MISSING_{suffix}"))
-            }
-            _ => Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string()),
-        }
-    };
-    let at_most_one = |name: &str| -> Result<Option<String>, String> {
-        let found = values.get(name).map(Vec::as_slice).unwrap_or(&[]);
-        if found.len() > 1 {
-            return Err("GIT_REGRESSION_ARGUMENT_INVALID".to_string());
-        }
-        Ok(found.first().cloned())
-    };
-
     let resolved_repo = resolve_path_like_node(cwd, &repository);
-    let before = at_most_one("--before")?.unwrap_or_else(|| "HEAD~1".to_string());
-    let after = at_most_one("--after")?;
-    let neutral = exactly_one("--neutral")?;
-    let neutral_reason = exactly_one("--neutral-reason")?;
-    let ResolvedCheckTests {
-        test,
-        extra_tests,
-        test_auto_selected,
-        base_tests,
-        auto_base_tests_total,
-        adapter,
-    } = resolve_check_tests_and_adapter(
+    let changed = argv.iter().any(|a| a == "--changed");
+    let proof_mode = match at_most_one_flag(&values, "--mode")? {
+        None => CheckProofMode::Release,
+        Some(raw) => CheckProofMode::parse(&raw)?,
+    };
+
+    let after = at_most_one_flag(&values, "--after")?;
+    let effective_after = after.as_deref().unwrap_or("HEAD");
+    let (before, base_source) = resolve_check_before_ref(
+        &resolved_repo,
+        at_most_one_flag(&values, "--before")?,
+        at_most_one_flag(&values, "--base")?,
+        changed,
+        effective_after,
+    )?;
+
+    let explicit_neutral = at_most_one_flag(&values, "--neutral")?;
+    let explicit_neutral_reason = at_most_one_flag(&values, "--neutral-reason")?;
+    let use_neutral_auto = match explicit_neutral.as_deref() {
+        Some("auto") => true,
+        Some(_) => false,
+        None => changed,
+    };
+    if !use_neutral_auto && explicit_neutral.is_none() {
+        return Err("MISSING_NEUTRAL".to_string());
+    }
+    if !use_neutral_auto && explicit_neutral_reason.is_none() {
+        return Err("MISSING_NEUTRAL_REASON".to_string());
+    }
+
+    let (tests, test_auto_selected) =
+        resolve_candidate_tests(&resolved_repo, &before, effective_after, changed, &values)?;
+    let (neutral, neutral_reason, neutral_auto_selected) = if use_neutral_auto {
+        let explicit_base_tests = values.get("--base-test").cloned().unwrap_or_default();
+        let resolved_neutral = assertledger_engine_runtime::git_regression::resolve_neutral_auto(
+            &resolved_repo,
+            &before,
+            effective_after,
+            &explicit_base_tests,
+        )?;
+        let reason = explicit_neutral_reason.unwrap_or(resolved_neutral.default_reason);
+        (resolved_neutral.commit, reason, true)
+    } else {
+        let neutral = explicit_neutral.ok_or_else(|| "MISSING_NEUTRAL".to_string())?;
+        let reason = explicit_neutral_reason.ok_or_else(|| "MISSING_NEUTRAL_REASON".to_string())?;
+        (neutral, reason, false)
+    };
+
+    let (base_tests, auto_base_tests_total, adapter) = resolve_base_tests_and_adapter(
         &resolved_repo,
         &before,
-        after.as_deref(),
+        effective_after,
         &neutral,
+        &tests,
         &values,
     )?;
-    let out = at_most_one("--out")?.unwrap_or_else(|| ".assertledger/check-evidence".to_string());
+    let (test, extra_tests) = match tests.split_first() {
+        Some((first, rest)) => (first.clone(), rest.to_vec()),
+        None => return Err("MISSING_TEST".to_string()),
+    };
+
+    let out = at_most_one_flag(&values, "--out")?
+        .unwrap_or_else(|| ".assertledger/check-evidence".to_string());
     let overwrite = argv.iter().any(|a| a == "--overwrite");
     let dry_run = argv.iter().any(|a| a == "--dry-run");
-    let timeout_ms = match at_most_one("--timeout-ms")? {
+    let timeout_ms = match at_most_one_flag(&values, "--timeout-ms")? {
         None => None,
         Some(raw) => {
             let parsed = raw
@@ -794,16 +918,20 @@ pub(super) fn parse_check_arguments(
             Some(parsed)
         }
     };
-    let container_image = at_most_one("--container-image")?;
-    let container_runtime = at_most_one("--container-runtime")?;
-    let container_transport = at_most_one("--container-transport")?;
+    let container_image = at_most_one_flag(&values, "--container-image")?;
+    let container_runtime = at_most_one_flag(&values, "--container-runtime")?;
+    let container_transport = at_most_one_flag(&values, "--container-transport")?;
 
     Ok(ParsedCheckArgs {
         repository: resolved_repo.to_string_lossy().into_owned(),
         before,
+        base_source,
         after,
         neutral,
         neutral_reason,
+        neutral_auto_selected,
+        changed,
+        proof_mode,
         test,
         extra_tests,
         adapter,

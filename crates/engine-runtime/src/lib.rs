@@ -16,6 +16,7 @@ pub mod container;
 pub mod demo;
 pub mod docker_stdio;
 pub mod git_regression;
+mod git_regression_auto;
 pub mod head_binding;
 pub(crate) mod js_guard;
 pub mod node_test_runtime;

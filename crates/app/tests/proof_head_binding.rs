@@ -358,7 +358,6 @@ fn a_cargo_campaign_is_bound_to_its_commit() {
     ]);
     request["candidateRoots"] = json!(["tests"]);
     request["budgets"]["timeoutMsPerExecution"] = json!(120_000);
-    request["policy"]["requiredAttempts"] = json!(1);
     request["worlds"][1]["files"] = json!([{ "path": "src/lib.rs", "content": library("px") }]);
     request["worlds"][2]["files"] =
         json!([{ "path": "src/lib.rs", "content": library("if px < 16 { 16 } else { px }") }]);
@@ -664,4 +663,58 @@ fn strict_stop_hooks_block_broken_evidence_but_not_work_in_progress() {
         Some(2),
         "missing evidence"
     );
+}
+
+#[test]
+fn dev_one_attempt_proof_is_refused_by_push_gate_and_advisory_on_stop_hooks() {
+    let repo = Repo::new("dev-one-attempt");
+    let mut request = repo.request(json!([]), CANDIDATE);
+    request["policy"]["requiredAttempts"] = json!(1);
+    let output = repo.run_request(GATE_MANIFEST, request);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr_of(&output)
+    );
+    assert_eq!(repo.manifest()["policy"]["requiredAttempts"], 1);
+
+    let git_out = run_cli(
+        &[
+            "hook",
+            "git",
+            "--root",
+            &repo.root(),
+            "--strict",
+            "--lang",
+            "en",
+        ],
+        None,
+    );
+    assert_eq!(
+        git_out.status.code(),
+        Some(1),
+        "push gate must refuse dev proof"
+    );
+    let git_text = String::from_utf8_lossy(&git_out.stdout);
+    assert!(
+        git_text.contains("DEV_PROOF_NOT_RELEASE_SEALED"),
+        "{git_text}"
+    );
+
+    for harness in ["claude-code", "cursor", "codex"] {
+        let stop = repo.agent_hook(harness, "Stop", &format!("dev-{harness}"));
+        assert_eq!(
+            stop.status.code(),
+            Some(0),
+            "{harness}: Stop must stay advisory on intact 1-attempt dev proof"
+        );
+        let text = String::from_utf8_lossy(&stop.stdout);
+        assert!(
+            text.contains("[DEV / 1 attempt — not release-sealed]") && text.contains("2 attempts"),
+            "{harness}: Stop must warn about 2-attempt release sealing: {text}"
+        );
+        assert!(!text.contains("\"continue\":false"), "{harness}: {text}");
+    }
 }

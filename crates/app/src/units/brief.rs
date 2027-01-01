@@ -80,6 +80,21 @@ pub(crate) fn resolve_lang_from_env(
     Lang::En
 }
 
+pub(crate) const DEV_MODE_MANIFEST_LABEL: &str = "[DEV / 1 attempt — not release-sealed]";
+
+/// Returns `policy.requiredAttempts` from a manifest when present.
+pub(crate) fn manifest_required_attempts(manifest: &Value) -> Option<u64> {
+    manifest
+        .get("policy")
+        .and_then(|p| p.get("requiredAttempts"))
+        .and_then(Value::as_u64)
+}
+
+/// Returns true when a manifest declares `policy.requiredAttempts < 2` (dev mode).
+pub(crate) fn is_dev_mode_manifest(manifest: &Value) -> bool {
+    manifest_required_attempts(manifest).is_some_and(|attempts| attempts < 2)
+}
+
 /// Returns true if a reason code represents an operational/technical error
 /// (which NEVER counts as a bug detection).
 pub(crate) fn is_operational_error_code(code: &str) -> bool {
@@ -168,6 +183,18 @@ fn translate_verification_code(code: &str, lang: Lang) -> Option<&'static str> {
         }
         ("TAMPERED", Lang::Fr) => Some("preuve modifiee"),
         ("TAMPERED", Lang::En) => Some("tampered proof"),
+        ("DEV_PROOF_NOT_RELEASE_SEALED", Lang::Fr) => {
+            Some("preuve dev (1 tentative) non scellee pour release")
+        }
+        ("DEV_PROOF_NOT_RELEASE_SEALED", Lang::En) => {
+            Some("dev proof (1 attempt) is not release-sealed")
+        }
+        ("GIT_NEUTRAL_AUTO_NOT_FOUND", Lang::Fr) => {
+            Some("aucun ancetre neutre disjoint trouve dans les 50 derniers commits")
+        }
+        ("GIT_NEUTRAL_AUTO_NOT_FOUND", Lang::En) => {
+            Some("no disjoint neutral ancestor found within the last 50 commits")
+        }
         _ => None,
     }
 }
@@ -379,15 +406,21 @@ pub(crate) fn render_manifest_brief(
 
     let is_verified = status == "VERIFIED";
     let is_inconclusive = status == "INCONCLUSIVE";
+    let dev_mode = is_dev_mode_manifest(manifest);
 
     let mut lines = Vec::with_capacity(4);
-    lines.push(manifest_verdict_headline(
+    let mut headline = manifest_verdict_headline(
         is_verified,
         is_inconclusive,
         selected_ids.len(),
         total_candidates,
         lang,
-    ));
+    );
+    if dev_mode {
+        headline.push(' ');
+        headline.push_str(DEV_MODE_MANIFEST_LABEL);
+    }
+    lines.push(headline);
 
     if !selected_ids.is_empty() {
         let names = summarize_name_list(&selected_ids, 2);
@@ -809,16 +842,32 @@ pub(crate) fn render_check_dry_run_brief(plan: &Value, lang: Lang) -> String {
         .and_then(Value::as_str)
         .unwrap_or("HEAD~1");
     let after = plan.get("after").and_then(Value::as_str).unwrap_or("HEAD");
+    let is_dev = plan
+        .get("requiredAttempts")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n < 2)
+        || plan.get("proofMode").and_then(Value::as_str) == Some("dev");
+    let mode_suffix = if is_dev {
+        format!(" {DEV_MODE_MANIFEST_LABEL}")
+    } else {
+        String::new()
+    };
 
     let lines = match lang {
         Lang::Fr => vec![
-            format!("{} Apercu de verification (aucun test execute)", lang.info_tag()),
+            format!(
+                "{} Apercu de verification (aucun test execute){mode_suffix}",
+                lang.info_tag()
+            ),
             format!("Test cible : {test} ({before} -> {after})"),
             "Action : relancez sans '--dry-run' avec '--container-image' ou '--allow-unsafe-execution'."
                 .to_string(),
         ],
         Lang::En => vec![
-            format!("{} Verification preview (no tests executed)", lang.info_tag()),
+            format!(
+                "{} Verification preview (no tests executed){mode_suffix}",
+                lang.info_tag()
+            ),
             format!("Target test: {test} ({before} -> {after})"),
             "Next: rerun without '--dry-run' with '--container-image' or '--allow-unsafe-execution'."
                 .to_string(),
@@ -896,6 +945,20 @@ pub(crate) fn render_deferred_proof_note(freshness: &str, lang: Lang) -> String 
         ),
         Lang::En => format!(
             "{} Proof intact but not current ({why}). Nothing to do now: `hook git --strict` will require a current proof before a push.",
+            lang.info_tag()
+        ),
+    }
+}
+
+/// Turn-end / advisory note when an intact 1-attempt dev proof is on current `HEAD`.
+pub(crate) fn render_dev_proof_advisory_note(lang: Lang) -> String {
+    match lang {
+        Lang::Fr => format!(
+            "{} Preuve intacte {DEV_MODE_MANIFEST_LABEL}. Le scellement release exige 2 tentatives (`assertledger check`, mode release par defaut) : `hook git --strict` refusera avant le push.",
+            lang.info_tag()
+        ),
+        Lang::En => format!(
+            "{} Proof intact {DEV_MODE_MANIFEST_LABEL}. Release sealing requires 2 attempts (`assertledger check`, default `--mode release`): `hook git --strict` will refuse before pushing.",
             lang.info_tag()
         ),
     }
@@ -1144,5 +1207,53 @@ mod tests {
         let en = render_replay_brief(&manifest, &replay, Lang::En, Some("preuve.json"));
         assert!(en.starts_with("[FAIL]"));
         assert!(en.contains("seal mismatch"));
+    }
+
+    #[test]
+    fn manifest_and_dry_run_brief_label_dev_mode_1_attempt() {
+        let dev_manifest = json!({
+            "policy": { "requiredAttempts": 1 },
+            "decision": {
+                "status": "VERIFIED",
+                "selectedCandidateIds": ["fix_regression"],
+                "reasonCodes": ["POLICY_SATISFIED"]
+            },
+            "candidates": [
+                { "id": "fix_regression", "status": "SELECTED", "reasonCodes": ["POLICY_SATISFIED"] }
+            ]
+        });
+        assert!(is_dev_mode_manifest(&dev_manifest));
+        let en = render_manifest_brief(&dev_manifest, Lang::En, None);
+        assert!(en.contains(DEV_MODE_MANIFEST_LABEL), "en={en}");
+        let fr = render_manifest_brief(&dev_manifest, Lang::Fr, None);
+        assert!(fr.contains(DEV_MODE_MANIFEST_LABEL), "fr={fr}");
+
+        let dry_plan = json!({
+            "before": "abc123",
+            "after": "HEAD",
+            "tests": ["tests/reg.test.js"],
+            "proofMode": "dev",
+            "requiredAttempts": 1
+        });
+        let dry_en = render_check_dry_run_brief(&dry_plan, Lang::En);
+        assert!(dry_en.contains(DEV_MODE_MANIFEST_LABEL), "dry_en={dry_en}");
+        let dry_fr = render_check_dry_run_brief(&dry_plan, Lang::Fr);
+        assert!(dry_fr.contains(DEV_MODE_MANIFEST_LABEL), "dry_fr={dry_fr}");
+
+        let rel_manifest = json!({
+            "policy": { "requiredAttempts": 2 },
+            "decision": {
+                "status": "VERIFIED",
+                "selectedCandidateIds": ["fix_regression"],
+                "reasonCodes": ["POLICY_SATISFIED"]
+            },
+            "candidates": [
+                { "id": "fix_regression", "status": "SELECTED", "reasonCodes": ["POLICY_SATISFIED"] }
+            ]
+        });
+        assert!(!is_dev_mode_manifest(&rel_manifest));
+        assert!(
+            !render_manifest_brief(&rel_manifest, Lang::En, None).contains(DEV_MODE_MANIFEST_LABEL)
+        );
     }
 }
