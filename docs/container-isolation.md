@@ -60,10 +60,15 @@ so Docker records an immutable `@sha256:DIGEST` repository digest):
   RUN pip install --no-cache-dir pytest==8.3.5
   ```
   AssertLedger stages `/assertledger/repository` read-only (`0555`/`0444`, root-owned), uploads its
-  controlled plugin read-only (`0444`, root-owned) under
-  `/assertledger/reporter/_assertledger_pytest_plugin.py`, prepends `/assertledger/reporter` to
-  `PYTHONPATH`, sets `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPYCACHEPREFIX=/tmp/pycache`, disables
-  `cacheprovider`, and reads `/assertledger/out/pytest-meta.json` back over a bounded archive.
+  controlled coordinator (`_assertledger_pytest_runner.py`) and plugin
+  (`_assertledger_pytest_plugin.py`) read-only (`0444`, root-owned) under
+  `/assertledger/reporter/`, stages a one-time `0600` HMAC-SHA256 signing key in
+  `/assertledger/out/pytest-hmac.key` consumed and unlinked by PID 1 under `PR_SET_DUMPABLE=0`
+  before spawning the candidate `pytest` child process (which installs a C-level PEP 578
+  `sys.addaudithook` blocking `/proc/self/*`, `/proc/<pid>/*`, `/dev/fd/*`, `/assertledger/out/*`,
+  `gc` introspection, and `ctypes`), prepends `/assertledger/reporter` to `PYTHONPATH`, sets
+  `PYTHONDONTWRITEBYTECODE=1` and `PYTHONPYCACHEPREFIX=/tmp/pycache`, disables `cacheprovider`,
+  and verifies the HMAC-SHA256-sealed `/assertledger/out/pytest-meta.json` archive.
 
 ## Check container readiness first
 
@@ -217,8 +222,9 @@ accept only v1 manifests. The v1 request and manifest contracts are unchanged.
 ## Real-daemon CI verification
 
 The `Container CI / ubuntu-latest` job in `.github/workflows/ci.yml` exercises digest-pinned Linux
-`node`, `oven/bun`, `vitest`, and `rust` images against a real Docker Engine daemon, verifies
-`assertledger doctor --container`, executes end-to-end `assertledger check` and
-`assertledger replay` campaigns for all four adapters (`node:test`, `bun:test`, `vitest`, and
-`cargo-test`) without `--allow-unsafe-execution`, verifies read-only root filesystem and zero
-host-environment leakage, and confirms zero leftover containers labeled `assertledger.execution`.
+`node`, `oven/bun`, `vitest`, `jest`, `rust`, and `python`/`pytest` images against a real Docker
+Engine daemon, verifies `assertledger doctor --container`, executes end-to-end `assertledger check`
+and `assertledger replay` campaigns for all six adapters (`node:test`, `bun:test`, `vitest`,
+`jest`, `cargo-test`, and `pytest`) without `--allow-unsafe-execution`, verifies read-only root
+filesystem, read-only workspace staging, adversarial forgery rejections, and zero host-environment
+leakage, and confirms zero leftover containers labeled `assertledger.execution`.

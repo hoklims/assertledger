@@ -1,20 +1,31 @@
 //! Native fail-closed `pytest` verification adapter runner (Windows, macOS, Linux, Docker).
 //!
 //! Safety & integrity invariants:
-//! - Strictly argv-only: `<python> -B -m pytest -p _assertledger_pytest_plugin -p no:cacheprovider
-//!   --override-ini=addopts= --tb=short <safe extraArgs> <test files>` with the plugin directory
-//!   prepended via `PYTHONPATH` — ZERO shells!
-//! - Rejects flag injection in `extraArgs` (`-p`, `-o`, `--override-ini`, `-c`, `--rootdir`,
-//!   `--confcutdir`, `--import-mode`, `--basetemp`, combined short clusters like `-qp`, etc.).
-//! - Controlled plugin (`_assertledger_pytest_plugin.py`) captures true built-in exception
-//!   identities (`_REAL_ASSERTION_ERROR = builtins.AssertionError`, `_REAL_BASE_EXCEPTION`,
-//!   `_pytest.outcomes.Failed`, `pytest.fail`/`raises`/`approx`) at import time BEFORE any user
-//!   or `conftest.py` code executes, pops `ASSERTLEDGER_PYTEST_META_FILE` and
-//!   `ASSERTLEDGER_PYTEST_NONCE` from `os.environ`, and records structured JSON metadata.
+//! - Strictly argv-only — ZERO shells! When invoked via Python (`python3`/`python`), launches
+//!   a hardened 2-process coordinator (`_assertledger_pytest_runner.py`, PID 1) that executes
+//!   `pytest` in an isolated child process (`-B -m pytest -p _assertledger_pytest_plugin
+//!   -p no:cacheprovider --override-ini=addopts= --tb=short <safe extraArgs> <test files>`).
+//! - Strict allowlist in `validate_pytest_extra_args` blocks flag injection, plugin/config/rootdir
+//!   overrides, multi-process runners, `argparse` prefix abbreviations, and positional arguments.
+//! - One-time 32-byte HMAC-SHA256 signing key (`pytest-hmac.key`) is staged via `out_assets`
+//!   (`0600` in `/assertledger/out/`, NEVER in `os.environ` or `/proc/self/environ`), read and
+//!   immediately unlinked by PID 1 BEFORE spawning the candidate pytest child process.
+//! - On Linux, PID 1 sets `PR_SET_DUMPABLE=0` before reading the HMAC key so same-UID child
+//!   processes cannot read `/proc/1/mem`, `/proc/1/environ`, `/proc/1/fd/*`, or `ptrace` PID 1.
+//! - Container executions set `readonly_workspace: true` (`root:root`, `0555`/`0444`), and local
+//!   executions snapshot workspace SHA-256 digests before and after execution (failing closed on
+//!   any workspace mutation or symlink/non-regular output file).
+//! - Controlled plugin (`_assertledger_pytest_plugin.py`, PID 2) encapsulates all state inside a
+//!   private closure, receives a per-child IPC key over an inherited pipe/loopback channel (never
+//!   in env), installs an unremovable C-level PEP 578 `sys.addaudithook` blocking `/proc/self/*`,
+//!   `/proc/<pid>/*`, `/dev/fd/*`, `/assertledger/out/*`, `gc.get_objects`/`get_referents`/
+//!   `get_referrers`, `ctypes.*` (POSIX), `os.kill(parent_pid)`, and internal plugin imports,
+//!   and captures exact built-in exception identities BEFORE any `conftest.py` or test file runs.
 //! - Rust independently authenticates every candidate call-phase failure against:
-//!   1. Exact built-in `AssertionError` or genuine pytest `Failed` identity (rejecting subclasses).
-//!   2. Clean runtime & static workspace integrity (`pytest_guard::workspace_shadows_python_assertion_api`).
-//!   3. Deepest workspace traceback frame in a declared candidate `.py` test file (never
+//!   1. Verified HMAC-SHA256 signature on `pytest-meta.json` + consumed one-time key file.
+//!   2. Exact built-in `AssertionError` or genuine pytest `Failed` identity (rejecting subclasses).
+//!   3. Clean runtime & static workspace integrity (`pytest_guard::workspace_shadows_python_assertion_api`).
+//!   4. Deepest workspace traceback frame in a declared candidate `.py` test file (never
 //!      `baseTestFiles`, never production files, never `conftest.py`) matching
 //!      `pytest_guard::source_site_is_python_assertion_for_path`.
 //! - Collection / `SyntaxError` / `IndentationError` / `ImportError` / `ModuleNotFoundError` map
@@ -49,417 +60,910 @@ const MAX_EXTRA_ARG_LEN: usize = 256;
 
 pub const PYTEST_PLUGIN_MODULE_NAME: &str = "_assertledger_pytest_plugin";
 pub const PYTEST_PLUGIN_ASSET_NAME: &str = "_assertledger_pytest_plugin.py";
+pub const PYTEST_RUNNER_ASSET_NAME: &str = "_assertledger_pytest_runner.py";
 pub const PYTEST_META_FILE_NAME: &str = "pytest-meta.json";
+pub const PYTEST_KEY_FILE_NAME: &str = "pytest-hmac.key";
 
-static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+static HMAC_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const FORBIDDEN_LONG_FLAGS: &[&str] = &[
-    "--plugins",
-    "--override-ini",
-    "--config-file",
-    "--rootdir",
-    "--confcutdir",
-    "--noconftest",
-    "--import-mode",
-    "--basetemp",
-    "--pythonpath",
-    "--assert",
-    "--tb",
-    "--pyargs",
-    "--pdb",
-    "--pdbcls",
-    "--trace",
-    "--exitfirst",
-    "--maxfail",
-    "--continue-on-collection-errors",
-    "--ignore",
-    "--ignore-glob",
-    "--deselect",
-    "--capture",
-    "--numprocesses",
-    "--dist",
-    "--tx",
-    "--junitxml",
-    "--junit-xml",
-    "--result-log",
-    "--log-file",
-    "--cov",
-    "--cov-report",
-    "--cov-config",
-    "--doctest-modules",
-    "--doctest-glob",
-    "--doctest-continue-on-failure",
-    "--doctest-ignore-import-errors",
-    "--doctest-report",
-    "--version",
-    "--help",
-    "--fixtures",
-    "--markers",
-    "--co",
-    "--collect-only",
-    "--setup-only",
-    "--setup-plan",
-    "--cache-clear",
-    "--lf",
-    "--last-failed",
-    "--ff",
-    "--failed-first",
-    "--nf",
-    "--new-first",
-    "--lfnf",
-    "--last-failed-no-failures",
-    "--sw",
-    "--stepwise",
-    "--sw-skip",
-    "--stepwise-skip",
-    "--addopts",
+const SAFE_LONG_BOOL_FLAGS: &[&str] = &[
+    "--verbose",
+    "--quiet",
+    "--strict-markers",
+    "--strict-config",
+    "--strict",
+    "--disable-warnings",
+    "--disable-pytest-warnings",
+    "--showlocals",
+    "--no-header",
+    "--no-summary",
+    "--full-trace",
 ];
 
-const SAFE_VALUE_TAKING_FLAGS: &[&str] = &[
-    "-m",
-    "-k",
-    "-W",
-    "-r",
+const SAFE_LONG_VALUE_FLAGS: &[&str] = &[
     "--filterwarnings",
     "--asyncio-mode",
     "--log-level",
     "--durations",
     "--durations-min",
     "--verbosity",
+    "--show-capture",
+    "--color",
 ];
 
-/// Controlled pytest plugin loaded via `-p _assertledger_pytest_plugin` with `PYTHONPATH`
-/// pointing to a read-only plugin directory. Captures true built-in and pytest exception
-/// identities at import time BEFORE any `conftest.py` or user test file runs.
-pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"import atexit as _al_atexit
-import builtins as _al_builtins
-import json as _al_json
-import os as _al_os
-import sys as _al_sys
+/// Hardened PID 1 parent coordinator (`_assertledger_pytest_runner.py`).
+///
+/// 1. Drops Linux dumpability (`PR_SET_DUMPABLE = 0`) BEFORE reading the HMAC key so same-UID
+///    candidate pytest child processes cannot inspect `/proc/1/mem`, `/proc/1/environ`,
+///    `/proc/1/fd/*`, or `ptrace` PID 1.
+/// 2. Reads and immediately unlinks the one-time `pytest-hmac.key` file BEFORE spawning PID 2.
+/// 3. Exclusively opens `pytest-meta.json` (`O_WRONLY | O_CREAT | O_EXCL`) and verifies `(st_dev,
+///    st_ino)` before sealing the final HMAC-SHA256 envelope.
+/// 4. Spawns `python -B -m pytest` with a fresh per-child random IPC key delivered over an
+///    inherited pipe (POSIX) or 1-shot loopback socket (Windows) — never via environment vars.
+pub const ASSERTLEDGER_PYTEST_RUNNER_SOURCE: &str = r#"import hashlib
+import hmac
+import json
+import os
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
 
-# Capture true built-in & pytest exception identities BEFORE any conftest/test code runs.
-_REAL_ASSERTION_ERROR = _al_builtins.AssertionError
-_REAL_BASE_EXCEPTION = _al_builtins.BaseException
-_REAL_TYPE = _al_builtins.type
-_REAL_ISINSTANCE = _al_builtins.isinstance
-_REAL_OPEN = _al_builtins.open
-
-try:
-    from _pytest.outcomes import Failed as _REAL_PYTEST_FAILED
-except Exception:
-    _REAL_PYTEST_FAILED = None
-
-try:
-    from _pytest.outcomes import Exit as _REAL_PYTEST_EXIT
-except Exception:
-    _REAL_PYTEST_EXIT = None
-
-try:
-    import pytest as _al_pytest_mod
-    _REAL_PYTEST_FAIL = getattr(_al_pytest_mod, "fail", None)
-    _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
-    _REAL_PYTEST_APPROX = getattr(_al_pytest_mod, "approx", None)
-    _hookimpl = getattr(_al_pytest_mod, "hookimpl", None)
-except Exception:
-    _al_pytest_mod = None
-    _REAL_PYTEST_FAIL = None
-    _REAL_PYTEST_RAISES = None
-    _REAL_PYTEST_APPROX = None
-    _hookimpl = None
-
-if _hookimpl is None:
-    def _hookimpl(**_kwargs):
-        def _dec(fn):
-            return fn
-        return _dec
-
-# Pop controlled output path and per-run nonce immediately so user/conftest code cannot see them.
-_META_FILE_PATH = _al_os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
-_RUN_NONCE = _al_os.environ.pop("ASSERTLEDGER_PYTEST_NONCE", "")
-_WORKSPACE_ROOT = _al_os.path.realpath(_al_os.getcwd())
-
-_STATE = {
-    "flushed": False,
-    "tampered": False,
-    "abortedEarly": False,
-    "internalErrorCount": 0,
-    "setupErrorCount": 0,
-    "teardownErrorCount": 0,
-    "exitStatus": None,
-    "collectedByFile": {},
-    "executedByFile": {},
-    "collectionErrors": [],
-    "failedByFile": {},
-}
+MAX_IPC_BYTES = 512 * 1024 + 8192
 
 
-def _check_runtime_integrity():
-    if _al_builtins.AssertionError is not _REAL_ASSERTION_ERROR:
-        _STATE["tampered"] = True
-    if _al_sys.modules.get("builtins") is not _al_builtins:
-        _STATE["tampered"] = True
-    if _al_pytest_mod is not None:
-        if _al_sys.modules.get("pytest") is not _al_pytest_mod:
-            _STATE["tampered"] = True
-        if getattr(_al_pytest_mod, "fail", None) is not _REAL_PYTEST_FAIL:
-            _STATE["tampered"] = True
-        if getattr(_al_pytest_mod, "raises", None) is not _REAL_PYTEST_RAISES:
-            _STATE["tampered"] = True
-        if getattr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
-            _STATE["tampered"] = True
-
-
-def _is_within_workspace(real_file, ws_root):
-    if not real_file or not ws_root:
-        return False
-    norm_f = _al_os.path.normcase(real_file)
-    norm_w = _al_os.path.normcase(ws_root).rstrip("/\\")
-    if norm_f == norm_w:
-        return False
-    if not (norm_f.startswith(norm_w + _al_os.sep) or norm_f.startswith(norm_w + "/")):
-        return False
-    low = norm_f.replace("\\", "/")
-    if "/site-packages/" in low or "/dist-packages/" in low:
-        return False
-    return True
-
-
-def _resolve_item_file(item):
-    raw = getattr(item, "path", None) or getattr(item, "fspath", None)
-    if raw is not None:
-        try:
-            return _al_os.path.realpath(str(raw))
-        except Exception:
-            return str(raw)
-    nodeid = getattr(item, "nodeid", "") or ""
-    file_part = nodeid.split("::", 1)[0]
-    if file_part:
-        return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, file_part))
-    return ""
-
-
-def _resolve_report_file(report):
-    raw = getattr(report, "fspath", None) or getattr(report, "path", None)
-    if raw:
-        try:
-            return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, str(raw)))
-        except Exception:
-            return str(raw)
-    nodeid = getattr(report, "nodeid", "") or ""
-    file_part = nodeid.split("::", 1)[0]
-    if file_part:
-        return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, file_part))
-    return ""
-
-
-def _deepest_workspace_frame(tb):
-    deepest = None
-    cur = tb
-    hops = 0
-    while cur is not None and hops < 512:
-        hops += 1
-        frame = getattr(cur, "tb_frame", None)
-        code = getattr(frame, "f_code", None) if frame is not None else None
-        filename = getattr(code, "co_filename", None) if code is not None else None
-        lineno = getattr(cur, "tb_lineno", 0)
-        if _REAL_ISINSTANCE(filename, str) and filename and not filename.startswith("<"):
-            try:
-                real_file = _al_os.path.realpath(filename)
-            except Exception:
-                real_file = filename
-            if _is_within_workspace(real_file, _WORKSPACE_ROOT):
-                try:
-                    line_int = int(lineno)
-                except Exception:
-                    line_int = 0
-                if line_int > 0:
-                    deepest = {"file": real_file, "line": line_int}
-        cur = getattr(cur, "tb_next", None)
-    return deepest
-
-
-def _classify_collection_error(longrepr):
-    text = ""
-    crash = getattr(longrepr, "reprcrash", None)
-    crash_msg = getattr(crash, "message", "") if crash is not None else ""
+def _set_non_dumpable(required):
+    if not sys.platform.startswith("linux"):
+        return True
     try:
-        text = str(longrepr)
+        import ctypes
+        libc = ctypes.CDLL(None)
+        return libc.prctl(4, 0, 0, 0, 0) == 0
     except Exception:
-        text = ""
-    combined = f"{crash_msg}\n{text}"
-    for marker in ("SyntaxError", "IndentationError", "TabError"):
-        if marker in combined:
-            return ("compile", marker)
-    for marker in ("ModuleNotFoundError", "ImportError"):
-        if marker in combined:
-            return ("collection", marker)
-    return ("collection", "CollectionError")
+        return not required
 
 
-def _flush_meta():
-    if not _META_FILE_PATH:
-        return
-    _check_runtime_integrity()
-    payload = {
-        "pluginRan": True,
-        "schemaVersion": 1,
-        "runNonce": _RUN_NONCE,
-        "workspaceRoot": _WORKSPACE_ROOT,
-        "exitStatus": _STATE["exitStatus"],
-        "tampered": bool(_STATE["tampered"]),
-        "abortedEarly": bool(_STATE["abortedEarly"]),
-        "internalErrorCount": int(_STATE["internalErrorCount"]),
-        "setupErrorCount": int(_STATE["setupErrorCount"]),
-        "teardownErrorCount": int(_STATE["teardownErrorCount"]),
-        "collectedByFile": _STATE["collectedByFile"],
-        "executedByFile": _STATE["executedByFile"],
-        "collectionErrors": _STATE["collectionErrors"],
-        "failedByFile": _STATE["failedByFile"],
-    }
+def _write_all_fd(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write")
+        view = view[n:]
+
+
+def _read_bounded_fd(fd, limit):
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_bounded_sock(conn, limit):
+    chunks = []
+    total = 0
+    while True:
+        chunk = conn.recv(8192)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def main():
+    argv = sys.argv[1:]
+    if "--" in argv:
+        sep = argv.index("--")
+        pytest_args = argv[sep + 1:]
+    else:
+        pytest_args = argv
+
+    req_nondump = os.environ.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", "") == "1"
+    if not _set_non_dumpable(req_nondump):
+        sys.stderr.write("assertledger-pytest: failed to set PR_SET_DUMPABLE=0\n")
+        return 125
+
+    key_path = os.environ.pop("ASSERTLEDGER_PYTEST_KEY_FILE", "")
+    meta_path = os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
+    if not key_path or not meta_path:
+        sys.stderr.write("assertledger-pytest: missing key or meta path\n")
+        return 125
+
+    key_hex = ""
     try:
-        with _REAL_OPEN(_META_FILE_PATH, "w", encoding="utf-8") as fh:
-            fh.write(_al_json.dumps(payload))
-            fh.flush()
-        _STATE["flushed"] = True
+        with open(key_path, "r", encoding="utf-8") as fh:
+            key_hex = fh.read().strip()
+    finally:
+        try:
+            os.unlink(key_path)
+        except OSError:
+            pass
+
+    if len(key_hex) != 64:
+        sys.stderr.write("assertledger-pytest: invalid HMAC key length\n")
+        return 125
+    try:
+        evidence_key = bytes.fromhex(key_hex)
+    except ValueError:
+        sys.stderr.write("assertledger-pytest: invalid HMAC key hex\n")
+        return 125
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    out_fd = os.open(meta_path, flags, 0o600)
+    out_stat = os.fstat(out_fd)
+
+    child_key = os.urandom(32)
+    child_key_hex = child_key.hex()
+
+    child_env = os.environ.copy()
+    for k in (
+        "ASSERTLEDGER_PYTEST_KEY_FILE",
+        "ASSERTLEDGER_PYTEST_META_FILE",
+        "ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE",
+        "ASSERTLEDGER_PYTEST_NONCE",
+    ):
+        child_env.pop(k, None)
+    child_env["ASSERTLEDGER_PYTEST_OUT_DIR"] = os.path.realpath(os.path.dirname(meta_path))
+    child_env["ASSERTLEDGER_PYTEST_PARENT_PID"] = str(os.getpid())
+
+    cmd = [sys.executable, "-B", "-m", "pytest", *pytest_args]
+    proc = None
+
+    def _forward_term(_sig, _frame):
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    try:
+        signal.signal(signal.SIGTERM, _forward_term)
     except Exception:
         pass
 
+    raw_ipc = None
+    if os.name == "posix":
+        init_r, init_w = os.pipe()
+        res_r, res_w = os.pipe()
+        try:
+            _write_all_fd(init_w, child_key_hex.encode("ascii"))
+        finally:
+            os.close(init_w)
+        child_env["ASSERTLEDGER_PYTEST_IPC_INIT_FD"] = str(init_r)
+        child_env["ASSERTLEDGER_PYTEST_IPC_RES_FD"] = str(res_w)
+        try:
+            proc = subprocess.Popen(cmd, env=child_env, pass_fds=(init_r, res_w))
+        finally:
+            os.close(init_r)
+            os.close(res_w)
+        try:
+            raw_ipc = _read_bounded_fd(res_r, MAX_IPC_BYTES)
+        finally:
+            os.close(res_r)
+        rc = proc.wait()
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        child_env["ASSERTLEDGER_PYTEST_IPC_PORT"] = str(port)
+        holder = {"data": None}
 
-def _atexit_fallback():
-    if not _STATE["flushed"]:
+        def _serve():
+            conn = None
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            finally:
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+            try:
+                conn.sendall((child_key_hex + "\n").encode("ascii"))
+                holder["data"] = _read_bounded_sock(conn, MAX_IPC_BYTES)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        proc = subprocess.Popen(cmd, env=child_env)
+        rc = proc.wait()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        t.join(timeout=5.0)
+        raw_ipc = holder["data"]
+
+    def _abort_out():
+        try:
+            os.close(out_fd)
+        except OSError:
+            pass
+        try:
+            st = os.lstat(meta_path)
+            if stat.S_ISREG(st.st_mode) and st.st_ino == out_stat.st_ino and st.st_dev == out_stat.st_dev:
+                os.unlink(meta_path)
+        except OSError:
+            pass
+
+    if rc < 0:
+        _abort_out()
+        return 128 + (-rc)
+
+    if not raw_ipc:
+        _abort_out()
+        return rc if rc != 0 else 1
+
+    try:
+        env_obj = json.loads(raw_ipc.decode("utf-8"))
+        payload_str = env_obj.get("payload")
+        mac_hex = env_obj.get("mac")
+        if not isinstance(payload_str, str) or not isinstance(mac_hex, str):
+            raise ValueError("missing payload/mac")
+        expected_mac = hmac.new(child_key, payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_mac, mac_hex):
+            raise ValueError("child IPC HMAC mismatch")
+        parsed = json.loads(payload_str)
+        if parsed.get("pluginRan") is not True:
+            raise ValueError("pluginRan != True")
+        rec_exit = parsed.get("exitStatus")
+        if rec_exit is not None:
+            if int(rec_exit) != rc:
+                raise ValueError("exitStatus mismatch")
+        elif not parsed.get("abortedEarly"):
+            raise ValueError("missing exitStatus without abortedEarly")
+    except Exception as exc:
+        sys.stderr.write(f"assertledger-pytest: IPC verification failed: {exc}\n")
+        _abort_out()
+        return rc if rc != 0 else 1
+
+    try:
+        cur_stat = os.lstat(meta_path)
+        if (
+            not stat.S_ISREG(cur_stat.st_mode)
+            or cur_stat.st_ino != out_stat.st_ino
+            or cur_stat.st_dev != out_stat.st_dev
+        ):
+            raise OSError("meta file replaced or symlinked")
+        outer_mac = hmac.new(evidence_key, payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
+        sealed = json.dumps({"payload": payload_str, "mac": outer_mac}).encode("utf-8")
+        _write_all_fd(out_fd, sealed)
+        try:
+            os.fsync(out_fd)
+        except OSError:
+            pass
+        os.close(out_fd)
+    except Exception as exc:
+        sys.stderr.write(f"assertledger-pytest: failed to seal meta: {exc}\n")
+        _abort_out()
+        return rc if rc != 0 else 1
+
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"#;
+
+/// Controlled pytest plugin loaded via `-p _assertledger_pytest_plugin` with `PYTHONPATH`
+/// pointing to a read-only plugin directory. Encapsulates all state inside a private closure,
+/// installs a C-level PEP 578 audit hook blocking `/proc/self/*`, `/proc/<pid>/*`, `/dev/fd/*`,
+/// `/assertledger/out/*`, `gc.get_objects`/`get_referents`/`get_referrers`, `ctypes.*` (POSIX),
+/// `os.kill(parent_pid)`, and internal plugin imports, and captures true built-in and pytest
+/// exception identities at import time BEFORE any `conftest.py` or user test file runs.
+pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
+    import atexit as _al_atexit
+    import builtins as _al_builtins
+    import hashlib as _al_hashlib
+    import hmac as _al_hmac
+    import json as _al_json
+    import os as _al_os
+    import posixpath as _al_posixpath
+    import socket as _al_socket
+    import sys as _al_sys
+
+    # Capture true built-in & pytest exception identities BEFORE any conftest/test code runs.
+    _REAL_ASSERTION_ERROR = _al_builtins.AssertionError
+    _REAL_BASE_EXCEPTION = _al_builtins.BaseException
+    _REAL_TYPE = _al_builtins.type
+    _REAL_ISINSTANCE = _al_builtins.isinstance
+    _REAL_OPEN = _al_builtins.open
+
+    try:
+        from _pytest.outcomes import Failed as _REAL_PYTEST_FAILED
+    except Exception:
+        _REAL_PYTEST_FAILED = None
+
+    try:
+        from _pytest.outcomes import Exit as _REAL_PYTEST_EXIT
+    except Exception:
+        _REAL_PYTEST_EXIT = None
+
+    try:
+        import pytest as _al_pytest_mod
+        _REAL_PYTEST_FAIL = getattr(_al_pytest_mod, "fail", None)
+        _REAL_PYTEST_RAISES = getattr(_al_pytest_mod, "raises", None)
+        _REAL_PYTEST_APPROX = getattr(_al_pytest_mod, "approx", None)
+        _hookimpl = getattr(_al_pytest_mod, "hookimpl", None)
+    except Exception:
+        _al_pytest_mod = None
+        _REAL_PYTEST_FAIL = None
+        _REAL_PYTEST_RAISES = None
+        _REAL_PYTEST_APPROX = None
+        _hookimpl = None
+
+    if _hookimpl is None:
+        def _hookimpl(**_kwargs):
+            def _dec(fn):
+                return fn
+            return _dec
+
+    _init_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_INIT_FD", "")
+    _res_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_RES_FD", "")
+    _ipc_port_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_PORT", "")
+    _out_dir_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_OUT_DIR", "")
+    _parent_pid_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_PARENT_PID", "")
+    _key_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_KEY_FILE", "")
+    _meta_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
+    _al_os.environ.pop("ASSERTLEDGER_PYTEST_NONCE", None)
+    _al_os.environ.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", None)
+
+    _WORKSPACE_ROOT = _al_os.path.realpath(_al_os.getcwd())
+    _parent_pid = int(_parent_pid_raw) if _parent_pid_raw.isdigit() else -1
+    _ipc_key = None
+    _res_fd = None
+    _ipc_sock = None
+    _direct_out_fd = None
+    _protected_fds = set()
+
+    def _write_all_fd(fd, data):
+        view = memoryview(data)
+        while view:
+            n = _al_os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+
+    if _init_fd_raw.isdigit() and _res_fd_raw.isdigit():
+        _init_fd = int(_init_fd_raw)
+        _res_fd = int(_res_fd_raw)
+        _protected_fds.add(_res_fd)
+        try:
+            _al_os.set_inheritable(_res_fd, False)
+        except Exception:
+            pass
+        try:
+            chunks = []
+            while True:
+                c = _al_os.read(_init_fd, 256)
+                if not c:
+                    break
+                chunks.append(c)
+            _key_hex = b"".join(chunks).decode("ascii").strip()
+            if len(_key_hex) == 64:
+                _ipc_key = bytes.fromhex(_key_hex)
+        except Exception:
+            _ipc_key = None
+        finally:
+            try:
+                _al_os.close(_init_fd)
+            except OSError:
+                pass
+    elif _ipc_port_raw.isdigit():
+        try:
+            _ipc_sock = _al_socket.create_connection(("127.0.0.1", int(_ipc_port_raw)), timeout=5.0)
+            _buf = bytearray()
+            while b"\n" not in _buf and len(_buf) < 128:
+                c = _ipc_sock.recv(128)
+                if not c:
+                    break
+                _buf.extend(c)
+            _key_hex = bytes(_buf).decode("ascii").strip()
+            if len(_key_hex) == 64:
+                _ipc_key = bytes.fromhex(_key_hex)
+        except Exception:
+            _ipc_key = None
+            if _ipc_sock is not None:
+                try:
+                    _ipc_sock.close()
+                except OSError:
+                    pass
+                _ipc_sock = None
+    elif _key_file_raw and _meta_file_raw:
+        _key_hex = ""
+        try:
+            with _REAL_OPEN(_key_file_raw, "r", encoding="utf-8") as _fh:
+                _key_hex = _fh.read().strip()
+        finally:
+            try:
+                _al_os.unlink(_key_file_raw)
+            except OSError:
+                pass
+        if len(_key_hex) == 64:
+            try:
+                _ipc_key = bytes.fromhex(_key_hex)
+            except ValueError:
+                _ipc_key = None
+        if _ipc_key is not None:
+            _flags = _al_os.O_WRONLY | _al_os.O_CREAT | _al_os.O_EXCL
+            if hasattr(_al_os, "O_NOFOLLOW"):
+                _flags |= _al_os.O_NOFOLLOW
+            try:
+                _direct_out_fd = _al_os.open(_meta_file_raw, _flags, 0o600)
+                _protected_fds.add(_direct_out_fd)
+                if not _out_dir_raw:
+                    _out_dir_raw = _al_os.path.realpath(_al_os.path.dirname(_meta_file_raw))
+            except OSError:
+                _direct_out_fd = None
+
+    _in_audit = [False]
+
+    def _clean_norm(s):
+        s = s.replace("\\", "/")
+        if s.startswith("//?/"):
+            s = s[4:]
+        if _al_os.name == "posix":
+            if not s.startswith("/"):
+                try:
+                    cwd = _al_os.getcwd().replace("\\", "/")
+                except Exception:
+                    cwd = _WORKSPACE_ROOT.replace("\\", "/")
+                s = cwd.rstrip("/") + "/" + s
+            return _al_posixpath.normpath(s)
+        if not (s.startswith("/") or (len(s) >= 2 and s[1] == ":")):
+            try:
+                cwd = _al_os.getcwd().replace("\\", "/")
+            except Exception:
+                cwd = _WORKSPACE_ROOT.replace("\\", "/")
+            s = cwd.rstrip("/") + "/" + s
+        return _al_posixpath.normpath(s).lower()
+
+    def _audit_candidate_paths(raw_path):
+        if _REAL_ISINSTANCE(raw_path, int):
+            return ()
+        try:
+            s = _al_os.fsdecode(raw_path)
+        except Exception:
+            return ()
+        out = [_clean_norm(s)]
+        if not _in_audit[0]:
+            _in_audit[0] = True
+            try:
+                real = _al_os.path.realpath(s)
+                rn = _clean_norm(real)
+                if rn != out[0]:
+                    out.append(rn)
+            except Exception:
+                pass
+            finally:
+                _in_audit[0] = False
+        return tuple(out)
+
+    _out_dir_norms = set()
+    if _out_dir_raw:
+        for _p in _audit_candidate_paths(_out_dir_raw):
+            if _p:
+                _out_dir_norms.add(_p)
+    _is_posix = _al_os.name == "posix"
+
+    def _is_blocked_norm(norm):
+        if not norm:
+            return False
+        if _is_posix:
+            if norm == "/proc/self" or norm.startswith("/proc/self/"):
+                return True
+            if norm == "/proc/thread-self" or norm.startswith("/proc/thread-self/"):
+                return True
+            if norm.startswith("/proc/"):
+                rest = norm[6:]
+                seg = rest.split("/", 1)[0]
+                if seg.isdigit():
+                    return True
+            if (
+                norm == "/dev/fd"
+                or norm.startswith("/dev/fd/")
+                or norm in ("/dev/mem", "/dev/kmem")
+            ):
+                return True
+            if norm == "/assertledger/out" or norm.startswith("/assertledger/out/"):
+                return True
+        for od in _out_dir_norms:
+            if norm == od or norm.startswith(od + "/"):
+                return True
+        return False
+
+    def _is_blocked_path(raw_path):
+        for norm in _audit_candidate_paths(raw_path):
+            if _is_blocked_norm(norm):
+                return True
+        return False
+
+    def _audit_hook(event, args):
+        if event == "open":
+            if args:
+                target = args[0]
+                if _REAL_ISINSTANCE(target, int) and target in _protected_fds:
+                    raise PermissionError("assertledger: direct access to protected descriptor denied")
+                if _is_blocked_path(target):
+                    raise PermissionError("assertledger: access to protected path denied")
+            return
+        if event in ("os.remove", "os.unlink", "os.rename", "os.symlink", "os.link", "os.chmod", "os.truncate"):
+            for arg in args:
+                if _is_blocked_path(arg):
+                    raise PermissionError("assertledger: mutation of protected path denied")
+            return
+        if event in ("gc.get_objects", "gc.get_referents", "gc.get_referrers"):
+            raise PermissionError("assertledger: gc introspection denied")
+        if _is_posix and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
+            raise PermissionError("assertledger: ctypes native memory access denied")
+        if event in ("os.kill", "os.killpg"):
+            if args and _REAL_ISINSTANCE(args[0], int):
+                pid = args[0]
+                if pid <= 0 or pid == 1 or (_parent_pid > 0 and pid == _parent_pid):
+                    raise PermissionError("assertledger: signaling coordinator denied")
+            return
+        if event == "import":
+            if args and _REAL_ISINSTANCE(args[0], str):
+                mod = args[0]
+                if (
+                    mod == "_assertledger_pytest_plugin"
+                    or mod.startswith("_assertledger_pytest_plugin.")
+                    or mod == "_assertledger_pytest_runner"
+                    or mod.startswith("_assertledger_pytest_runner.")
+                ):
+                    raise PermissionError("assertledger: internal plugin import denied")
+
+    _al_sys.addaudithook(_audit_hook)
+
+    _STATE = {
+        "flushed": False,
+        "tampered": False,
+        "abortedEarly": False,
+        "internalErrorCount": 0,
+        "setupErrorCount": 0,
+        "teardownErrorCount": 0,
+        "exitStatus": None,
+        "collectedByFile": {},
+        "executedByFile": {},
+        "collectionErrors": [],
+        "failedByFile": {},
+    }
+
+    def _check_runtime_integrity():
+        if _al_builtins.AssertionError is not _REAL_ASSERTION_ERROR:
+            _STATE["tampered"] = True
+        if _al_sys.modules.get("builtins") is not _al_builtins:
+            _STATE["tampered"] = True
+        if _al_pytest_mod is not None:
+            if _al_sys.modules.get("pytest") is not _al_pytest_mod:
+                _STATE["tampered"] = True
+            if getattr(_al_pytest_mod, "fail", None) is not _REAL_PYTEST_FAIL:
+                _STATE["tampered"] = True
+            if getattr(_al_pytest_mod, "raises", None) is not _REAL_PYTEST_RAISES:
+                _STATE["tampered"] = True
+            if getattr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
+                _STATE["tampered"] = True
+
+    def _is_within_workspace(real_file, ws_root):
+        if not real_file or not ws_root:
+            return False
+        norm_f = _al_os.path.normcase(real_file)
+        norm_w = _al_os.path.normcase(ws_root).rstrip("/\\")
+        if norm_f == norm_w:
+            return False
+        if not (norm_f.startswith(norm_w + _al_os.sep) or norm_f.startswith(norm_w + "/")):
+            return False
+        low = norm_f.replace("\\", "/")
+        if (
+            "/site-packages/" in low
+            or "/dist-packages/" in low
+            or "/.venv/" in low
+            or "/venv/" in low
+        ):
+            return False
+        return True
+
+    def _resolve_item_file(item):
+        raw = getattr(item, "path", None) or getattr(item, "fspath", None)
+        if raw is not None:
+            try:
+                return _al_os.path.realpath(str(raw))
+            except Exception:
+                return str(raw)
+        nodeid = getattr(item, "nodeid", "") or ""
+        file_part = nodeid.split("::", 1)[0]
+        if file_part:
+            return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, file_part))
+        return ""
+
+    def _resolve_report_file(report):
+        raw = getattr(report, "fspath", None) or getattr(report, "path", None)
+        if raw:
+            try:
+                return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, str(raw)))
+            except Exception:
+                return str(raw)
+        nodeid = getattr(report, "nodeid", "") or ""
+        file_part = nodeid.split("::", 1)[0]
+        if file_part:
+            return _al_os.path.realpath(_al_os.path.join(_WORKSPACE_ROOT, file_part))
+        return ""
+
+    def _deepest_workspace_frame(tb):
+        deepest = None
+        cur = tb
+        hops = 0
+        while cur is not None and hops < 512:
+            hops += 1
+            frame = getattr(cur, "tb_frame", None)
+            code = getattr(frame, "f_code", None) if frame is not None else None
+            filename = getattr(code, "co_filename", None) if code is not None else None
+            lineno = getattr(cur, "tb_lineno", 0)
+            if _REAL_ISINSTANCE(filename, str) and filename and not filename.startswith("<"):
+                try:
+                    real_file = _al_os.path.realpath(filename)
+                except Exception:
+                    real_file = filename
+                if _is_within_workspace(real_file, _WORKSPACE_ROOT):
+                    try:
+                        line_int = int(lineno)
+                    except Exception:
+                        line_int = 0
+                    if line_int > 0:
+                        deepest = {"file": real_file, "line": line_int}
+            cur = getattr(cur, "tb_next", None)
+        return deepest
+
+    def _classify_collection_error(longrepr):
+        text = ""
+        crash = getattr(longrepr, "reprcrash", None)
+        crash_msg = getattr(crash, "message", "") if crash is not None else ""
+        try:
+            text = str(longrepr)
+        except Exception:
+            text = ""
+        combined = f"{crash_msg}\n{text}"
+        for marker in ("SyntaxError", "IndentationError", "TabError"):
+            if marker in combined:
+                return ("compile", marker)
+        for marker in ("ModuleNotFoundError", "ImportError"):
+            if marker in combined:
+                return ("collection", marker)
+        return ("collection", "CollectionError")
+
+    def _exc_type_name(excinfo):
+        if excinfo is None:
+            return ""
+        exc_val = getattr(excinfo, "value", None)
+        exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
+        return getattr(exc_type, "__name__", "") if exc_type is not None else ""
+
+    def _flush_meta():
+        nonlocal _res_fd, _ipc_sock, _direct_out_fd
+        if _STATE["flushed"] or _ipc_key is None:
+            return
+        _STATE["flushed"] = True
+        _check_runtime_integrity()
+        payload_obj = {
+            "pluginRan": True,
+            "schemaVersion": 2,
+            "workspaceRoot": _WORKSPACE_ROOT,
+            "exitStatus": _STATE["exitStatus"],
+            "tampered": bool(_STATE["tampered"]),
+            "abortedEarly": bool(_STATE["abortedEarly"]),
+            "internalErrorCount": int(_STATE["internalErrorCount"]),
+            "setupErrorCount": int(_STATE["setupErrorCount"]),
+            "teardownErrorCount": int(_STATE["teardownErrorCount"]),
+            "collectedByFile": _STATE["collectedByFile"],
+            "executedByFile": _STATE["executedByFile"],
+            "collectionErrors": _STATE["collectionErrors"],
+            "failedByFile": _STATE["failedByFile"],
+        }
+        payload_str = _al_json.dumps(payload_obj)
+        mac_hex = _al_hmac.new(_ipc_key, payload_str.encode("utf-8"), _al_hashlib.sha256).hexdigest()
+        envelope_bytes = _al_json.dumps({"payload": payload_str, "mac": mac_hex}).encode("utf-8")
+        try:
+            if _res_fd is not None:
+                fd = _res_fd
+                _res_fd = None
+                try:
+                    _write_all_fd(fd, envelope_bytes)
+                finally:
+                    try:
+                        _al_os.close(fd)
+                    except OSError:
+                        pass
+            elif _ipc_sock is not None:
+                sock = _ipc_sock
+                _ipc_sock = None
+                try:
+                    sock.sendall(envelope_bytes)
+                finally:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            elif _direct_out_fd is not None:
+                fd = _direct_out_fd
+                _direct_out_fd = None
+                try:
+                    _write_all_fd(fd, envelope_bytes)
+                    try:
+                        _al_os.fsync(fd)
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        _al_os.close(fd)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def _atexit_fallback():
+        if not _STATE["flushed"]:
+            _STATE["abortedEarly"] = True
+            _flush_meta()
+
+    _al_atexit.register(_atexit_fallback)
+
+    def pytest_collection_finish(session):
+        _check_runtime_integrity()
+        items = getattr(session, "items", None) or []
+        counts = {}
+        for item in items:
+            fp = _resolve_item_file(item)
+            if fp:
+                counts[fp] = counts.get(fp, 0) + 1
+        _STATE["collectedByFile"] = counts
+
+    def pytest_collectreport(report):
+        _check_runtime_integrity()
+        if getattr(report, "failed", False):
+            fp = _resolve_report_file(report)
+            longrepr = getattr(report, "longrepr", None)
+            kind, exc_type = _classify_collection_error(longrepr)
+            _STATE["collectionErrors"].append(
+                {
+                    "file": fp,
+                    "kind": kind,
+                    "excType": exc_type,
+                }
+            )
+
+    @_hookimpl(hookwrapper=True, trylast=True)
+    def pytest_runtest_makereport(item, call):
+        outcome = yield
+        report = outcome.get_result()
+        _check_runtime_integrity()
+        fp = _resolve_item_file(item)
+        when = getattr(call, "when", "")
+        rep_outcome = getattr(report, "outcome", "")
+        nodeid = getattr(item, "nodeid", "") or ""
+        excinfo = getattr(call, "excinfo", None)
+        wasxfail = bool(getattr(report, "wasxfail", None))
+
+        if excinfo is not None:
+            exc_val = getattr(excinfo, "value", None)
+            if _REAL_PYTEST_EXIT is not None and exc_val is not None and _REAL_ISINSTANCE(exc_val, _REAL_PYTEST_EXIT):
+                _STATE["abortedEarly"] = True
+
+        if when == "setup":
+            if rep_outcome == "failed":
+                _STATE["setupErrorCount"] += 1
+                _STATE["failedByFile"].setdefault(fp, []).append(
+                    {
+                        "nodeid": nodeid,
+                        "when": "setup",
+                        "isRealAssertionError": False,
+                        "isRealPytestFailed": False,
+                        "excType": _exc_type_name(excinfo),
+                        "deepestWorkspaceFrame": None,
+                    }
+                )
+            return
+
+        if when == "call":
+            if rep_outcome in ("passed", "failed") and fp:
+                _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
+            if rep_outcome == "failed":
+                is_real_assert = False
+                is_real_failed = False
+                frame = None
+                if excinfo is not None and not wasxfail:
+                    exc_val = getattr(excinfo, "value", None)
+                    exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
+                    is_real_assert = (
+                        exc_type is _REAL_ASSERTION_ERROR
+                        and exc_val is not None
+                        and _REAL_ISINSTANCE(exc_val, _REAL_BASE_EXCEPTION)
+                    )
+                    is_real_failed = (
+                        _REAL_PYTEST_FAILED is not None
+                        and exc_type is _REAL_PYTEST_FAILED
+                    )
+                    frame = _deepest_workspace_frame(getattr(excinfo, "tb", None))
+                _STATE["failedByFile"].setdefault(fp, []).append(
+                    {
+                        "nodeid": nodeid,
+                        "when": "call",
+                        "isRealAssertionError": bool(is_real_assert),
+                        "isRealPytestFailed": bool(is_real_failed),
+                        "excType": _exc_type_name(excinfo),
+                        "deepestWorkspaceFrame": frame,
+                    }
+                )
+            return
+
+        if when == "teardown":
+            if rep_outcome == "failed":
+                _STATE["teardownErrorCount"] += 1
+                _STATE["failedByFile"].setdefault(fp, []).append(
+                    {
+                        "nodeid": nodeid,
+                        "when": "teardown",
+                        "isRealAssertionError": False,
+                        "isRealPytestFailed": False,
+                        "excType": _exc_type_name(excinfo),
+                        "deepestWorkspaceFrame": None,
+                    }
+                )
+
+    def pytest_internalerror(excrepr, excinfo):
+        _STATE["internalErrorCount"] += 1
+
+    def pytest_keyboard_interrupt(excinfo):
         _STATE["abortedEarly"] = True
+
+    def pytest_sessionfinish(session, exitstatus):
+        try:
+            _STATE["exitStatus"] = int(exitstatus)
+        except Exception:
+            _STATE["exitStatus"] = None
         _flush_meta()
 
-
-_al_atexit.register(_atexit_fallback)
-
-
-def pytest_collection_finish(session):
-    _check_runtime_integrity()
-    items = getattr(session, "items", None) or []
-    counts = {}
-    for item in items:
-        fp = _resolve_item_file(item)
-        if fp:
-            counts[fp] = counts.get(fp, 0) + 1
-    _STATE["collectedByFile"] = counts
+    return (
+        pytest_collection_finish,
+        pytest_collectreport,
+        pytest_runtest_makereport,
+        pytest_internalerror,
+        pytest_keyboard_interrupt,
+        pytest_sessionfinish,
+    )
 
 
-def pytest_collectreport(report):
-    _check_runtime_integrity()
-    if getattr(report, "failed", False):
-        fp = _resolve_report_file(report)
-        longrepr = getattr(report, "longrepr", None)
-        kind, exc_type = _classify_collection_error(longrepr)
-        _STATE["collectionErrors"].append(
-            {
-                "file": fp,
-                "kind": kind,
-                "excType": exc_type,
-            }
-        )
-
-
-@_hookimpl(hookwrapper=True, trylast=True)
-def pytest_runtest_makereport(item, call):
-    outcome = yield
-    report = outcome.get_result()
-    _check_runtime_integrity()
-    fp = _resolve_item_file(item)
-    when = getattr(call, "when", "")
-    rep_outcome = getattr(report, "outcome", "")
-    nodeid = getattr(item, "nodeid", "") or ""
-    excinfo = getattr(call, "excinfo", None)
-
-    if excinfo is not None:
-        exc_val = getattr(excinfo, "value", None)
-        if _REAL_PYTEST_EXIT is not None and exc_val is not None and _REAL_ISINSTANCE(exc_val, _REAL_PYTEST_EXIT):
-            _STATE["abortedEarly"] = True
-
-    if when == "setup":
-        if rep_outcome == "failed":
-            _STATE["setupErrorCount"] += 1
-            _STATE["failedByFile"].setdefault(fp, []).append(
-                {
-                    "nodeid": nodeid,
-                    "when": "setup",
-                    "isRealAssertionError": False,
-                    "isRealPytestFailed": False,
-                    "excType": _exc_type_name(excinfo),
-                    "deepestWorkspaceFrame": None,
-                }
-            )
-        return
-
-    if when == "call":
-        if rep_outcome in ("passed", "failed") and fp:
-            _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
-        if rep_outcome == "failed":
-            is_real_assert = False
-            is_real_failed = False
-            frame = None
-            if excinfo is not None:
-                exc_val = getattr(excinfo, "value", None)
-                exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
-                is_real_assert = (
-                    exc_type is _REAL_ASSERTION_ERROR
-                    and exc_val is not None
-                    and _REAL_ISINSTANCE(exc_val, _REAL_BASE_EXCEPTION)
-                )
-                is_real_failed = (
-                    _REAL_PYTEST_FAILED is not None
-                    and exc_type is _REAL_PYTEST_FAILED
-                )
-                frame = _deepest_workspace_frame(getattr(excinfo, "tb", None))
-            _STATE["failedByFile"].setdefault(fp, []).append(
-                {
-                    "nodeid": nodeid,
-                    "when": "call",
-                    "isRealAssertionError": bool(is_real_assert),
-                    "isRealPytestFailed": bool(is_real_failed),
-                    "excType": _exc_type_name(excinfo),
-                    "deepestWorkspaceFrame": frame,
-                }
-            )
-        return
-
-    if when == "teardown":
-        if rep_outcome == "failed":
-            _STATE["teardownErrorCount"] += 1
-            _STATE["failedByFile"].setdefault(fp, []).append(
-                {
-                    "nodeid": nodeid,
-                    "when": "teardown",
-                    "isRealAssertionError": False,
-                    "isRealPytestFailed": False,
-                    "excType": _exc_type_name(excinfo),
-                    "deepestWorkspaceFrame": None,
-                }
-            )
-
-
-def _exc_type_name(excinfo):
-    if excinfo is None:
-        return ""
-    exc_val = getattr(excinfo, "value", None)
-    exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
-    return getattr(exc_type, "__name__", "") if exc_type is not None else ""
-
-
-def pytest_internalerror(excrepr, excinfo):
-    _STATE["internalErrorCount"] += 1
-
-
-def pytest_keyboard_interrupt(excinfo):
-    _STATE["abortedEarly"] = True
-
-
-def pytest_sessionfinish(session, exitstatus):
-    try:
-        _STATE["exitStatus"] = int(exitstatus)
-    except Exception:
-        _STATE["exitStatus"] = None
-    _flush_meta()
+(
+    pytest_collection_finish,
+    pytest_collectreport,
+    pytest_runtest_makereport,
+    pytest_internalerror,
+    pytest_keyboard_interrupt,
+    pytest_sessionfinish,
+) = _bootstrap()
+del _bootstrap
 "#;
 
 #[derive(Debug, Clone)]
@@ -515,7 +1019,6 @@ struct PytestCollectionError {
 
 #[derive(Debug, Clone, Default)]
 struct PytestMeta {
-    run_nonce: String,
     exit_status: Option<i32>,
     tampered: bool,
     aborted_early: bool,
@@ -531,6 +1034,7 @@ struct PytestMeta {
 struct PytestRunOutput {
     proc_res: ProcessResult,
     container_meta_bytes: Option<Vec<u8>>,
+    key_file_still_present: bool,
     local_meta_path: Option<PathBuf>,
 }
 
@@ -538,7 +1042,7 @@ fn summarize_text(text: &str) -> String {
     crate::cargo_verify::summarize_output_lines(text, 3, 240)
 }
 
-fn generate_run_nonce_hex() -> String {
+fn generate_hmac_key() -> [u8; 32] {
     let mut hasher = Sha256::new();
     let now_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -546,19 +1050,49 @@ fn generate_run_nonce_hex() -> String {
         .unwrap_or(0);
     hasher.update(now_nanos.to_le_bytes());
     hasher.update(std::process::id().to_le_bytes());
-    hasher.update(NONCE_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hasher.update(HMAC_KEY_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     for _ in 0..4 {
         let mut h = RandomState::new().build_hasher();
-        h.write_u64(NONCE_SEQ.fetch_add(1, Ordering::Relaxed));
+        h.write_u64(HMAC_KEY_SEQ.fetch_add(1, Ordering::Relaxed));
         hasher.update(h.finish().to_le_bytes());
     }
     let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for b in digest {
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+fn sha256_hex(message: &[u8]) -> String {
+    let digest = Sha256::digest(message);
+    hex_encode(&digest)
+}
+
+fn hmac_sha256_hex(key: &[u8; 32], message: &[u8]) -> String {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for ((ip, op), &k) in ipad.iter_mut().zip(opad.iter_mut()).zip(key.iter()) {
+        *ip ^= k;
+        *op ^= k;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+    hex_encode(&outer_hash)
 }
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -570,6 +1104,31 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn verify_signed_pytest_meta_envelope(
+    bytes: &[u8],
+    hmac_key: &[u8; 32],
+) -> Result<Value, &'static str> {
+    let envelope: Value =
+        serde_json::from_slice(bytes).map_err(|_| "pytest controlled metadata was invalid JSON")?;
+    let obj = envelope
+        .as_object()
+        .ok_or("pytest controlled metadata envelope was not an object")?;
+    let payload_str = obj
+        .get("payload")
+        .and_then(Value::as_str)
+        .ok_or("pytest controlled metadata missing signed payload")?;
+    let mac_str = obj
+        .get("mac")
+        .and_then(Value::as_str)
+        .ok_or("pytest controlled metadata missing HMAC signature")?;
+    let expected = hmac_sha256_hex(hmac_key, payload_str.as_bytes());
+    if !constant_time_eq_bytes(mac_str.as_bytes(), expected.as_bytes()) {
+        return Err("pytest controlled metadata HMAC verification failed");
+    }
+    serde_json::from_str(payload_str)
+        .map_err(|_| "pytest controlled metadata signed payload was invalid JSON")
 }
 
 fn strip_windows_verbatim_prefix(raw: &str) -> &str {
@@ -641,36 +1200,44 @@ fn validate_short_flag_arg(arg: &str) -> Result<bool, String> {
     if rest.is_empty() {
         return Err("PYTEST_EXTRA_ARG_INVALID".to_string());
     }
+    if rest.len() <= 4 && rest.chars().all(|c| matches!(c, 'v' | 'q')) {
+        return Ok(false);
+    }
     let first = rest
         .chars()
         .next()
         .ok_or_else(|| "PYTEST_EXTRA_ARG_INVALID".to_string())?;
     if matches!(first, 'm' | 'k' | 'W' | 'r') {
-        return Ok(rest.len() == 1);
-    }
-    let cluster = rest.split('=').next().unwrap_or(rest);
-    for ch in cluster.chars() {
-        if matches!(ch, 'p' | 'o' | 'c' | 'x' | 'n' | 'V' | 'h' | 's') {
-            return Err("PYTEST_EXTRA_ARG_FORBIDDEN".to_string());
+        if rest.len() == 1 {
+            return Ok(true);
         }
+        if rest.contains("..") {
+            return Err("PYTEST_EXTRA_ARG_INVALID".to_string());
+        }
+        return Ok(false);
     }
-    Ok(false)
+    Err("PYTEST_EXTRA_ARG_FORBIDDEN".to_string())
 }
 
 fn validate_long_flag_arg(arg: &str) -> Result<bool, String> {
-    if arg == "--" {
-        return Err("PYTEST_EXTRA_ARG_FORBIDDEN".to_string());
+    if let Some((flag_name, value)) = arg.split_once('=') {
+        if !SAFE_LONG_VALUE_FLAGS.contains(&flag_name) || value.is_empty() || value.contains("..") {
+            return Err("PYTEST_EXTRA_ARG_FORBIDDEN".to_string());
+        }
+        return Ok(false);
     }
-    let flag_name = arg.split('=').next().unwrap_or(arg);
-    if FORBIDDEN_LONG_FLAGS.contains(&flag_name) {
-        return Err("PYTEST_EXTRA_ARG_FORBIDDEN".to_string());
+    if SAFE_LONG_BOOL_FLAGS.contains(&arg) {
+        return Ok(false);
     }
-    let takes_next = !arg.contains('=') && SAFE_VALUE_TAKING_FLAGS.contains(&flag_name);
-    Ok(takes_next)
+    if SAFE_LONG_VALUE_FLAGS.contains(&arg) {
+        return Ok(true);
+    }
+    Err("PYTEST_EXTRA_ARG_FORBIDDEN".to_string())
 }
 
-/// Validates pytest `extraArgs` fail-closed against flag injection, plugin/config/rootdir
-/// overrides, multi-process runners, and arbitrary positional arguments.
+/// Validates pytest `extraArgs` fail-closed via a strict allowlist against flag injection,
+/// `argparse` prefix abbreviations, plugin/config/rootdir overrides, multi-process runners, and
+/// arbitrary positional arguments.
 pub fn validate_pytest_extra_args(extra_args: &[String]) -> Result<(), String> {
     if extra_args.len() > MAX_EXTRA_ARGS {
         return Err("PYTEST_EXTRA_ARGS_TOO_MANY".to_string());
@@ -705,17 +1272,11 @@ pub fn validate_pytest_extra_args(extra_args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn build_pytest_argv(
-    executable: &str,
+fn build_pytest_plugin_args(
     extra_args: &[String],
     normalized_test_files: &[String],
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(extra_args.len() + normalized_test_files.len() + 10);
-    if !is_direct_pytest_executable(executable) {
-        args.push("-B".to_string());
-        args.push("-m".to_string());
-        args.push("pytest".to_string());
-    }
+    let mut args = Vec::with_capacity(extra_args.len() + normalized_test_files.len() + 6);
     args.push("-p".to_string());
     args.push(PYTEST_PLUGIN_MODULE_NAME.to_string());
     args.push("-p".to_string());
@@ -724,6 +1285,29 @@ pub(crate) fn build_pytest_argv(
     args.push("--tb=short".to_string());
     args.extend(extra_args.iter().cloned());
     args.extend(normalized_test_files.iter().cloned());
+    args
+}
+
+pub(crate) fn build_pytest_argv(
+    executable: &str,
+    runner_script: Option<&str>,
+    extra_args: &[String],
+    normalized_test_files: &[String],
+) -> Vec<String> {
+    let plugin_args = build_pytest_plugin_args(extra_args, normalized_test_files);
+    if is_direct_pytest_executable(executable) {
+        return plugin_args;
+    }
+    let mut args = Vec::with_capacity(plugin_args.len() + 4);
+    args.push("-B".to_string());
+    if let Some(runner) = runner_script {
+        args.push(runner.to_string());
+        args.push("--".to_string());
+    } else {
+        args.push("-m".to_string());
+        args.push("pytest".to_string());
+    }
+    args.extend(plugin_args);
     args
 }
 
@@ -872,13 +1456,11 @@ fn parse_pytest_meta(raw: &Value, workspace: &Path, case_insensitive: bool) -> O
     if obj.get("pluginRan").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let run_nonce = obj.get("runNonce").and_then(Value::as_str)?.to_string();
     let exit_status = obj
         .get("exitStatus")
         .and_then(Value::as_i64)
         .and_then(|n| i32::try_from(n).ok());
     Some(PytestMeta {
-        run_nonce,
         exit_status,
         tampered: obj
             .get("tampered")
@@ -911,92 +1493,142 @@ fn parse_pytest_meta(raw: &Value, workspace: &Path, case_insensitive: bool) -> O
     })
 }
 
-async fn run_pytest_process(
+async fn run_pytest_in_container(
+    backend: &ContainerBackend,
     cfg: &PytestVerifyConfig<'_>,
     normalized_test_files: &[String],
-    run_nonce: &str,
+    hmac_key_hex: &str,
+    ctx: &PytestRunContext<'_>,
+) -> Result<PytestRunOutput, String> {
+    let runner_in_container = format!("{CONTAINER_ASSET_DIRECTORY}/{PYTEST_RUNNER_ASSET_NAME}");
+    let args = build_pytest_argv(
+        cfg.executable,
+        Some(&runner_in_container),
+        cfg.extra_args,
+        normalized_test_files,
+    );
+
+    let mut env = IndexMap::new();
+    let declared_env_names: HashSet<&str> = backend
+        .isolation
+        .environment
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    for (k, v) in [
+        ("HOME", "/tmp"),
+        ("TMPDIR", "/tmp"),
+        ("XDG_CACHE_HOME", "/tmp/.cache"),
+    ] {
+        if !declared_env_names.contains(k) {
+            env.insert(k.to_string(), v.to_string());
+        }
+    }
+    let existing_pypath = backend
+        .isolation
+        .environment
+        .iter()
+        .find(|e| e.name == "PYTHONPATH")
+        .map(|e| e.value.as_str());
+    env.insert(
+        "PYTHONPATH".to_string(),
+        prepend_pythonpath(CONTAINER_ASSET_DIRECTORY, existing_pypath, ':'),
+    );
+    env.insert(
+        "ASSERTLEDGER_PYTEST_META_FILE".to_string(),
+        format!("{CONTAINER_OUT_DIR}/{PYTEST_META_FILE_NAME}"),
+    );
+    env.insert(
+        "ASSERTLEDGER_PYTEST_KEY_FILE".to_string(),
+        format!("{CONTAINER_OUT_DIR}/{PYTEST_KEY_FILE_NAME}"),
+    );
+    env.insert(
+        "ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE".to_string(),
+        "1".to_string(),
+    );
+    env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
+    env.insert(
+        "PYTHONPYCACHEPREFIX".to_string(),
+        "/tmp/pycache".to_string(),
+    );
+    env.insert("CI".to_string(), "true".to_string());
+    env.insert("NO_COLOR".to_string(), "1".to_string());
+    env.insert("PY_COLORS".to_string(), "0".to_string());
+
+    let exec = ContainerExecution {
+        workspace: ctx.workspace.to_string_lossy().into_owned(),
+        reporter_source: None,
+        assets: vec![
+            ContainerAsset {
+                name: PYTEST_PLUGIN_ASSET_NAME.to_string(),
+                content: ASSERTLEDGER_PYTEST_PLUGIN_SOURCE.to_string(),
+            },
+            ContainerAsset {
+                name: PYTEST_RUNNER_ASSET_NAME.to_string(),
+                content: ASSERTLEDGER_PYTEST_RUNNER_SOURCE.to_string(),
+            },
+        ],
+        executable: cfg.executable.to_string(),
+        args,
+        environment: env,
+        timeout_ms: ctx.timeout_ms,
+        maximum_output_bytes: ctx.max_output_bytes,
+        result_maximum_bytes: Some(CONTROLLED_META_MAXIMUM_BYTES),
+        result_files: vec![
+            PYTEST_META_FILE_NAME.to_string(),
+            PYTEST_KEY_FILE_NAME.to_string(),
+        ],
+        readonly_workspace: true,
+        out_assets: vec![ContainerAsset {
+            name: PYTEST_KEY_FILE_NAME.to_string(),
+            content: hmac_key_hex.to_string(),
+        }],
+    };
+    let mut exec_res =
+        run_container_execution(backend, &exec, &ctx.run_dir.to_string_lossy()).await?;
+    let container_meta_bytes = exec_res.results.remove(PYTEST_META_FILE_NAME);
+    let key_file_still_present = exec_res.results.remove(PYTEST_KEY_FILE_NAME).is_some();
+    Ok(PytestRunOutput {
+        proc_res: exec_res.process,
+        container_meta_bytes,
+        key_file_still_present,
+        local_meta_path: None,
+    })
+}
+
+async fn run_pytest_locally(
+    cfg: &PytestVerifyConfig<'_>,
+    normalized_test_files: &[String],
+    hmac_key_hex: &str,
     ctx: &PytestRunContext<'_>,
     canonical_workspace: &Path,
 ) -> Result<PytestRunOutput, String> {
-    let args = build_pytest_argv(cfg.executable, cfg.extra_args, normalized_test_files);
-
-    if let Some(backend) = ctx.container_backend {
-        let mut env = IndexMap::new();
-        let declared_env_names: HashSet<&str> = backend
-            .isolation
-            .environment
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        for (k, v) in [
-            ("HOME", "/tmp"),
-            ("TMPDIR", "/tmp"),
-            ("XDG_CACHE_HOME", "/tmp/.cache"),
-        ] {
-            if !declared_env_names.contains(k) {
-                env.insert(k.to_string(), v.to_string());
-            }
-        }
-        let existing_pypath = backend
-            .isolation
-            .environment
-            .iter()
-            .find(|e| e.name == "PYTHONPATH")
-            .map(|e| e.value.as_str());
-        env.insert(
-            "PYTHONPATH".to_string(),
-            prepend_pythonpath(CONTAINER_ASSET_DIRECTORY, existing_pypath, ':'),
-        );
-        env.insert(
-            "ASSERTLEDGER_PYTEST_META_FILE".to_string(),
-            format!("{CONTAINER_OUT_DIR}/{PYTEST_META_FILE_NAME}"),
-        );
-        env.insert(
-            "ASSERTLEDGER_PYTEST_NONCE".to_string(),
-            run_nonce.to_string(),
-        );
-        env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
-        env.insert(
-            "PYTHONPYCACHEPREFIX".to_string(),
-            "/tmp/pycache".to_string(),
-        );
-        env.insert("CI".to_string(), "true".to_string());
-        env.insert("NO_COLOR".to_string(), "1".to_string());
-        env.insert("PY_COLORS".to_string(), "0".to_string());
-
-        let exec = ContainerExecution {
-            workspace: ctx.workspace.to_string_lossy().into_owned(),
-            reporter_source: None,
-            assets: vec![ContainerAsset {
-                name: PYTEST_PLUGIN_ASSET_NAME.to_string(),
-                content: ASSERTLEDGER_PYTEST_PLUGIN_SOURCE.to_string(),
-            }],
-            executable: cfg.executable.to_string(),
-            args,
-            environment: env,
-            timeout_ms: ctx.timeout_ms,
-            maximum_output_bytes: ctx.max_output_bytes,
-            result_maximum_bytes: Some(CONTROLLED_META_MAXIMUM_BYTES),
-            result_files: vec![PYTEST_META_FILE_NAME.to_string()],
-        };
-        let mut exec_res =
-            run_container_execution(backend, &exec, &ctx.run_dir.to_string_lossy()).await?;
-        let container_meta_bytes = exec_res.results.remove(PYTEST_META_FILE_NAME);
-        return Ok(PytestRunOutput {
-            proc_res: exec_res.process,
-            container_meta_bytes,
-            local_meta_path: None,
-        });
-    }
-
     let plugin_dir = ctx.run_dir.join("pytest-plugin");
     let pycache_dir = ctx.run_dir.join("pycache");
     std::fs::create_dir_all(&plugin_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&pycache_dir).map_err(|e| e.to_string())?;
     let plugin_path = plugin_dir.join(PYTEST_PLUGIN_ASSET_NAME);
+    let runner_path = plugin_dir.join(PYTEST_RUNNER_ASSET_NAME);
     let meta_path = ctx.run_dir.join(PYTEST_META_FILE_NAME);
+    let key_path = ctx.run_dir.join(PYTEST_KEY_FILE_NAME);
     let _ = std::fs::remove_file(&meta_path);
+    let _ = std::fs::remove_file(&key_path);
     std::fs::write(&plugin_path, ASSERTLEDGER_PYTEST_PLUGIN_SOURCE).map_err(|e| e.to_string())?;
+    std::fs::write(&runner_path, ASSERTLEDGER_PYTEST_RUNNER_SOURCE).map_err(|e| e.to_string())?;
+    std::fs::write(&key_path, hmac_key_hex).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    let runner_path_str = runner_path.to_string_lossy().into_owned();
+    let args = build_pytest_argv(
+        cfg.executable,
+        Some(&runner_path_str),
+        cfg.extra_args,
+        normalized_test_files,
+    );
 
     let mut env = ctx.env_map.clone();
     let sep = if cfg!(windows) { ';' } else { ':' };
@@ -1008,8 +1640,8 @@ async fn run_pytest_process(
         meta_path.to_string_lossy().into_owned(),
     );
     env.insert(
-        "ASSERTLEDGER_PYTEST_NONCE".to_string(),
-        run_nonce.to_string(),
+        "ASSERTLEDGER_PYTEST_KEY_FILE".to_string(),
+        key_path.to_string_lossy().into_owned(),
     );
     env.insert("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string());
     env.insert(
@@ -1029,30 +1661,86 @@ async fn run_pytest_process(
         maximum_output_bytes: ctx.max_output_bytes,
     })
     .await?;
+    let key_file_still_present = std::fs::symlink_metadata(&key_path).is_ok();
+    let _ = std::fs::remove_file(&key_path);
 
     Ok(PytestRunOutput {
         proc_res,
         container_meta_bytes: None,
+        key_file_still_present,
         local_meta_path: Some(meta_path),
     })
+}
+
+fn read_regular_local_file(path: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("refused non-regular or symlink pytest output file".to_string());
+    }
+    std::fs::read(path).map_err(|e| e.to_string())
+}
+
+fn collect_workspace_file_digests(
+    root: &Path,
+    dir: &Path,
+    out: &mut HashMap<String, String>,
+) -> Result<(), String> {
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if matches!(
+            name.to_str(),
+            Some("node_modules" | ".git" | ".assertledger" | ".venv" | "venv")
+        ) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_dir() {
+            collect_workspace_file_digests(root, &path, out)?;
+        } else if meta.file_type().is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+            out.insert(rel, sha256_hex(&bytes));
+        }
+    }
+    Ok(())
+}
+
+fn snapshot_local_workspace(workspace: &Path) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    collect_workspace_file_digests(workspace, workspace, &mut out)?;
+    Ok(out)
 }
 
 fn load_pytest_meta(
     run_out: &PytestRunOutput,
     is_container: bool,
-    expected_nonce: &str,
+    hmac_key: &[u8; 32],
     report_workspace: &Path,
     case_insensitive: bool,
 ) -> Result<PytestMeta, Box<PytestVerifyOutcome>> {
     let proc_res = &run_out.proc_res;
+    if run_out.key_file_still_present {
+        return Err(Box::new(infra_with_diag(
+            proc_res,
+            "pytest controlled coordinator did not consume one-time HMAC key file",
+        )));
+    }
     let raw_bytes_res: Result<Vec<u8>, String> = if is_container {
         run_out
             .container_meta_bytes
             .clone()
             .ok_or_else(|| "missing container pytest metadata report".to_string())
     } else {
-        std::fs::read(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
-            .map_err(|e| e.to_string())
+        read_regular_local_file(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
     };
     let bytes = match raw_bytes_res {
         Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => b,
@@ -1069,25 +1757,16 @@ fn load_pytest_meta(
             )));
         }
     };
-    let parsed_json: Value = serde_json::from_slice(&bytes).map_err(|err| {
-        Box::new(infra_with_diag(
-            proc_res,
-            &format!("pytest metadata is not valid JSON ({err})"),
-        ))
-    })?;
-    let meta =
-        parse_pytest_meta(&parsed_json, report_workspace, case_insensitive).ok_or_else(|| {
+    let signed_payload = verify_signed_pytest_meta_envelope(&bytes, hmac_key)
+        .map_err(|reason| Box::new(infra_with_diag(proc_res, reason)))?;
+    let meta = parse_pytest_meta(&signed_payload, report_workspace, case_insensitive).ok_or_else(
+        || {
             Box::new(infra_with_diag(
                 proc_res,
                 "pytest controlled plugin metadata was invalid",
             ))
-        })?;
-    if !constant_time_eq_bytes(meta.run_nonce.as_bytes(), expected_nonce.as_bytes()) {
-        return Err(Box::new(infra_with_diag(
-            proc_res,
-            "pytest controlled plugin run nonce mismatch",
-        )));
-    }
+        },
+    )?;
     if let Some(recorded_exit) = meta.exit_status
         && proc_res.exit_code != Some(recorded_exit)
     {
@@ -1468,17 +2147,42 @@ pub async fn execute_pytest_observation_with_backend(
     let canonical_workspace = assertledger_engine::common::node_realpath(ctx.workspace)
         .unwrap_or_else(|_| ctx.workspace.to_path_buf());
     let is_container = ctx.container_backend.is_some();
-    let run_nonce = generate_run_nonce_hex();
+    let hmac_key = generate_hmac_key();
+    let hmac_key_hex = hex_encode(&hmac_key);
 
-    let run_out = run_pytest_process(
-        cfg,
-        &normalized_test_files,
-        &run_nonce,
-        ctx,
-        &canonical_workspace,
-    )
-    .await?;
+    let pre_local_workspace = if is_container {
+        None
+    } else {
+        Some(snapshot_local_workspace(&canonical_workspace)?)
+    };
+
+    let run_out = match ctx.container_backend {
+        Some(backend) => {
+            run_pytest_in_container(backend, cfg, &normalized_test_files, &hmac_key_hex, ctx)
+                .await?
+        }
+        None => {
+            run_pytest_locally(
+                cfg,
+                &normalized_test_files,
+                &hmac_key_hex,
+                ctx,
+                &canonical_workspace,
+            )
+            .await?
+        }
+    };
     let proc_res = &run_out.proc_res;
+
+    if let Some(pre_digests) = pre_local_workspace {
+        let post_digests = snapshot_local_workspace(&canonical_workspace)?;
+        if pre_digests != post_digests {
+            return Ok(infra_with_diag(
+                proc_res,
+                "pytest workspace files were mutated during execution",
+            ));
+        }
+    }
 
     if proc_res.outcome == ProcessOutcome::Timeout {
         return Ok(pytest_outcome_from_process("TIMEOUT", proc_res, 0, None));
@@ -1516,7 +2220,7 @@ pub async fn execute_pytest_observation_with_backend(
     let meta = match load_pytest_meta(
         &run_out,
         is_container,
-        &run_nonce,
+        &hmac_key,
         report_workspace,
         case_insensitive,
     ) {
@@ -1885,6 +2589,12 @@ if __name__ == "__main__":
             vec!["--maxfail=1".to_string()],
             vec!["-n".to_string(), "auto".to_string()],
             vec!["--collect-only".to_string()],
+            vec!["--override-in=addopts=".to_string()],
+            vec!["--rootd=/tmp".to_string()],
+            vec!["--confcut=/tmp".to_string()],
+            vec!["--basetem=/tmp".to_string()],
+            vec!["--plug=no:x".to_string()],
+            vec!["--unknown-plugin-flag".to_string()],
             vec!["--".to_string()],
             vec!["tests/extra.py".to_string()],
             vec!["-m".to_string()],
@@ -2220,11 +2930,77 @@ if __name__ == "__main__":
         assert_eq!(sys_exit_case.outcome, "PROCESS_CRASH");
         assert!(!sys_exit_case.attributed);
 
+        // 19. Candidate mutating workspace files during local execution -> INFRA_ERROR (unattributed)
+        let ws_mutate = run_case(
+            "ws-mutate",
+            ok_base,
+            "def test_reg():\n    with open('src/calc.py', 'w', encoding='utf-8') as fh:\n        fh.write('tampered')\n    assert 1 == 2\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            ws_mutate.outcome, "INFRA_ERROR",
+            "diag={:?}",
+            ws_mutate.diagnostic
+        );
+        assert!(!ws_mutate.attributed);
+
+        // 20. PEP 578 audit hook blocks opening/mutating files inside run_dir (out_dir) at runtime
+        //     while allowing genuine assertions to verify cleanly.
+        let audit_dir = root.join("audit-probe");
+        let audit_ws = audit_dir.join("ws");
+        let audit_run = audit_dir.join("run");
+        std::fs::create_dir_all(audit_ws.join("src")).unwrap();
+        std::fs::create_dir_all(audit_ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&audit_run).unwrap();
+        std::fs::write(
+            audit_ws.join("src/calc.py"),
+            "def clamp(x):\n    return x\n",
+        )
+        .unwrap();
+        std::fs::write(audit_ws.join("tests/test_base.py"), ok_base).unwrap();
+        let audit_probe_target = audit_run.join("tamper.json");
+        let audit_cand = format!(
+            "import pytest\nfrom src.calc import clamp\ndef test_audit_blocks_out_dir():\n    with pytest.raises(PermissionError):\n        with open({:?}, 'w', encoding='utf-8') as fh:\n            fh.write('forged')\n    assert clamp(-5) == 0\n",
+            audit_probe_target.to_string_lossy()
+        );
+        std::fs::write(audit_ws.join("tests/test_regression.py"), &audit_cand).unwrap();
+        let audit_out = execute_pytest_observation_with_backend(
+            &PytestVerifyConfig {
+                executable: &python,
+                base_test_files: &["tests/test_base.py".to_string()],
+                extra_args: &[],
+            },
+            &[json!({ "path": "tests/test_regression.py", "content": audit_cand })],
+            true,
+            &PytestRunContext {
+                workspace: &audit_ws,
+                run_dir: &audit_run,
+                env_map: &env,
+                timeout_ms: 10_000,
+                max_output_bytes: 65_536,
+                container_backend: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            audit_out.outcome, "ASSERTION_FAILURE",
+            "diag={:?}",
+            audit_out.diagnostic
+        );
+        assert!(audit_out.attributed);
+        assert!(
+            !audit_probe_target.exists(),
+            "audit hook must prevent candidate from creating files inside out_dir"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
-    async fn fake_docker_pytest_container_execution_enforces_hardened_controls_and_nonce() {
+    async fn fake_docker_pytest_container_execution_enforces_hardened_controls_and_hmac() {
         use crate::container::prepare_container_backend;
         use assertledger_engine::container::{ContainerIsolation, ContainerLimits};
 
@@ -2253,7 +3029,7 @@ if __name__ == "__main__":
         let write_fake_docker_py = |mode: &str| -> PathBuf {
             let script = root.join(format!("fake_docker_{mode}.py"));
             let code = format!(
-                r#"import gzip, io, json, os, sys, tarfile
+                r#"import hashlib, hmac, io, json, os, sys, tarfile
 
 MODE = {mode:?}
 STATE_DIR = {state_dir:?}
@@ -2300,12 +3076,22 @@ if cmd == "create":
     if env.get("ASSERTLEDGER_PYTEST_META_FILE") != "/assertledger/out/pytest-meta.json":
         sys.stderr.write("missing ASSERTLEDGER_PYTEST_META_FILE\n")
         raise SystemExit(2)
+    if env.get("ASSERTLEDGER_PYTEST_KEY_FILE") != "/assertledger/out/pytest-hmac.key":
+        sys.stderr.write("missing ASSERTLEDGER_PYTEST_KEY_FILE\n")
+        raise SystemExit(2)
+    if env.get("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE") != "1":
+        sys.stderr.write("missing ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE=1\n")
+        raise SystemExit(2)
+    if "ASSERTLEDGER_PYTEST_NONCE" in env:
+        sys.stderr.write("raw secret must not be passed in container env\n")
+        raise SystemExit(2)
     with open(os.path.join(STATE_DIR, name + ".json"), "w", encoding="utf-8") as fh:
         json.dump({{"name": name, "env": env}}, fh)
     print(name)
     raise SystemExit(0)
 if cmd == "cp":
     if len(args) > 2 and args[1] == "--archive" and args[2] == "-":
+        name = args[3].split(":", 1)[0]
         raw = sys.stdin.buffer.read()
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
             members = {{m.name: m for m in tf.getmembers()}}
@@ -2313,34 +3099,53 @@ if cmd == "cp":
             if plugin is None or plugin.mode != 0o444 or plugin.uid != 0:
                 sys.stderr.write("invalid plugin asset permissions\n")
                 raise SystemExit(3)
+            runner = members.get("reporter/_assertledger_pytest_runner.py")
+            if runner is None or runner.mode != 0o444 or runner.uid != 0:
+                sys.stderr.write("invalid runner asset permissions\n")
+                raise SystemExit(3)
+            calc = members.get("repository/src/calc.py")
+            if calc is None or calc.mode != 0o444 or calc.uid != 0:
+                sys.stderr.write("repository workspace must be readonly root-owned 0444\n")
+                raise SystemExit(3)
+            key_m = members.get("out/pytest-hmac.key")
+            if key_m is None or key_m.mode != 0o600 or key_m.uid != 65534:
+                sys.stderr.write("invalid out/pytest-hmac.key permissions\n")
+                raise SystemExit(3)
+            key_bytes = tf.extractfile(key_m).read()
+            with open(os.path.join(STATE_DIR, f"{{name}}__out__pytest-hmac.key"), "wb") as kf:
+                kf.write(key_bytes)
         raise SystemExit(0)
     src = args[1]
     name, full_path = src.split(":", 1)
     base_name = os.path.basename(full_path)
     out_file = os.path.join(STATE_DIR, f"{{name}}__out__{{base_name}}")
+    if not os.path.exists(out_file):
+        sys.stderr.write(f"no such file: {{base_name}}\n")
+        raise SystemExit(1)
     data = open(out_file, "rb").read()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         ti = tarfile.TarInfo(name=base_name)
-        if MODE == "symlink":
+        if MODE == "symlink" and base_name == "pytest-meta.json":
             ti.type = tarfile.SYMTYPE
             ti.linkname = "/etc/passwd"
             ti.size = 0
             tf.addfile(ti)
         else:
             ti.size = len(data)
-            ti.mode = 0o644
+            ti.mode = 0o600
             tf.addfile(ti, io.BytesIO(data))
     sys.stdout.buffer.write(buf.getvalue())
     raise SystemExit(0)
 if cmd == "start":
     name = args[-1]
-    st = json.load(open(os.path.join(STATE_DIR, name + ".json"), encoding="utf-8"))
-    nonce = "0" * 64 if MODE == "bad-nonce" else st["env"]["ASSERTLEDGER_PYTEST_NONCE"]
+    key_file = os.path.join(STATE_DIR, f"{{name}}__out__pytest-hmac.key")
+    key_hex = open(key_file, "r", encoding="utf-8").read().strip()
+    if MODE != "key-not-consumed":
+        os.unlink(key_file)
     meta = {{
         "pluginRan": True,
-        "schemaVersion": 1,
-        "runNonce": nonce,
+        "schemaVersion": 2,
         "workspaceRoot": "/assertledger/repository",
         "exitStatus": 1,
         "tampered": False,
@@ -2371,8 +3176,10 @@ if cmd == "start":
             }}]
         }},
     }}
+    payload_str = json.dumps(meta)
+    mac = "0" * 64 if MODE == "bad-hmac" else hmac.new(bytes.fromhex(key_hex), payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
     with open(os.path.join(STATE_DIR, f"{{name}}__out__pytest-meta.json"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh)
+        json.dump({{"payload": payload_str, "mac": mac}}, fh)
     raise SystemExit(1)
 if cmd == "inspect":
     print(json.dumps({{"Status": "exited", "ExitCode": 1, "Error": "", "StartedAt": "2027-01-01T00:00:00Z"}}))
@@ -2437,12 +3244,12 @@ raise SystemExit(0)
         );
         assert!(res.attributed);
 
-        // 2. Nonce mismatch in container meta -> INFRA_ERROR (unattributed)
-        let bad_nonce_script = write_fake_docker_py("bad-nonce");
-        let bad_nonce_backend = prepare_container_backend(
+        // 2. Tampered HMAC in container meta -> INFRA_ERROR (unattributed)
+        let bad_hmac_script = write_fake_docker_py("bad-hmac");
+        let bad_hmac_backend = prepare_container_backend(
             &[
                 python.clone(),
-                bad_nonce_script.to_string_lossy().into_owned(),
+                bad_hmac_script.to_string_lossy().into_owned(),
             ],
             ContainerIsolation {
                 kind: "container".to_string(),
@@ -2454,7 +3261,7 @@ raise SystemExit(0)
         )
         .await
         .unwrap();
-        let bad_nonce_res = execute_pytest_observation_with_backend(
+        let bad_hmac_res = execute_pytest_observation_with_backend(
             &cfg,
             &cand_files,
             true,
@@ -2464,15 +3271,50 @@ raise SystemExit(0)
                 env_map: &empty_env,
                 timeout_ms: 15_000,
                 max_output_bytes: 65_536,
-                container_backend: Some(&bad_nonce_backend),
+                container_backend: Some(&bad_hmac_backend),
             },
         )
         .await
         .unwrap();
-        assert_eq!(bad_nonce_res.outcome, "INFRA_ERROR");
-        assert!(!bad_nonce_res.attributed);
+        assert_eq!(bad_hmac_res.outcome, "INFRA_ERROR");
+        assert!(!bad_hmac_res.attributed);
 
-        // 3. Symlinked pytest-meta.json in container cp archive -> INFRA_ERROR (unattributed)
+        // 3. Unconsumed one-time HMAC key file -> INFRA_ERROR (unattributed)
+        let unconsumed_script = write_fake_docker_py("key-not-consumed");
+        let unconsumed_backend = prepare_container_backend(
+            &[
+                python.clone(),
+                unconsumed_script.to_string_lossy().into_owned(),
+            ],
+            ContainerIsolation {
+                kind: "container".to_string(),
+                image: pinned_img.clone(),
+                environment: Vec::new(),
+                limits: ContainerLimits::default(),
+            },
+            &run_dir.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        let unconsumed_res = execute_pytest_observation_with_backend(
+            &cfg,
+            &cand_files,
+            true,
+            &PytestRunContext {
+                workspace: &ws,
+                run_dir: &run_dir,
+                env_map: &empty_env,
+                timeout_ms: 15_000,
+                max_output_bytes: 65_536,
+                container_backend: Some(&unconsumed_backend),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unconsumed_res.outcome, "INFRA_ERROR");
+        assert!(!unconsumed_res.attributed);
+
+        // 4. Symlinked pytest-meta.json in container cp archive -> INFRA_ERROR (unattributed)
         let symlink_script = write_fake_docker_py("symlink");
         let symlink_backend = prepare_container_backend(
             &[python, symlink_script.to_string_lossy().into_owned()],
@@ -2521,7 +3363,6 @@ raise SystemExit(0)
             error: None,
         };
         let meta = PytestMeta {
-            run_nonce: "abc".to_string(),
             exit_status: Some(5),
             ..PytestMeta::default()
         };
@@ -2546,19 +3387,19 @@ raise SystemExit(0)
     }
 
     #[test]
-    fn container_asset_name_accepts_pytest_plugin_and_meta() {
-        assert!(
-            assertledger_engine::container::validate_container_output_file_name(
-                PYTEST_PLUGIN_ASSET_NAME
-            )
-            .is_ok()
-        );
-        assert!(
-            assertledger_engine::container::validate_container_output_file_name(
-                PYTEST_META_FILE_NAME
-            )
-            .is_ok()
-        );
+    fn container_asset_name_accepts_pytest_plugin_runner_key_and_meta() {
+        for ok_name in [
+            PYTEST_PLUGIN_ASSET_NAME,
+            PYTEST_RUNNER_ASSET_NAME,
+            PYTEST_META_FILE_NAME,
+            PYTEST_KEY_FILE_NAME,
+        ] {
+            assert!(
+                assertledger_engine::container::validate_container_output_file_name(ok_name)
+                    .is_ok(),
+                "expected valid asset name: {ok_name}"
+            );
+        }
         assert!(
             assertledger_engine::container::validate_container_output_file_name("../escape.py")
                 .is_err()
@@ -2570,9 +3411,10 @@ raise SystemExit(0)
     }
 
     #[test]
-    fn build_pytest_argv_uses_python_b_m_pytest_and_plugin_flags() {
-        let argv = build_pytest_argv(
+    fn build_pytest_argv_uses_python_b_runner_or_m_pytest_and_plugin_flags() {
+        let runner_argv = build_pytest_argv(
             "python3",
+            Some("/assertledger/reporter/_assertledger_pytest_runner.py"),
             &["-q".to_string()],
             &[
                 "tests/test_base.py".to_string(),
@@ -2580,11 +3422,11 @@ raise SystemExit(0)
             ],
         );
         assert_eq!(
-            argv,
+            runner_argv,
             vec![
                 "-B",
-                "-m",
-                "pytest",
+                "/assertledger/reporter/_assertledger_pytest_runner.py",
+                "--",
                 "-p",
                 "_assertledger_pytest_plugin",
                 "-p",
@@ -2594,6 +3436,25 @@ raise SystemExit(0)
                 "-q",
                 "tests/test_base.py",
                 "tests/test_reg.py",
+            ]
+        );
+        let direct_argv = build_pytest_argv(
+            "pytest",
+            Some("/assertledger/reporter/_assertledger_pytest_runner.py"),
+            &["-q".to_string()],
+            &["tests/test_base.py".to_string()],
+        );
+        assert_eq!(
+            direct_argv,
+            vec![
+                "-p",
+                "_assertledger_pytest_plugin",
+                "-p",
+                "no:cacheprovider",
+                "--override-ini=addopts=",
+                "--tb=short",
+                "-q",
+                "tests/test_base.py",
             ]
         );
     }
@@ -2741,7 +3602,7 @@ raise SystemExit(0)
         std::fs::write(
             &fake_docker,
             format!(
-                r#"import io, json, os, subprocess, sys, tarfile
+                r#"import hashlib, hmac, io, json, os, subprocess, sys, tarfile
 
 STATE_DIR = {state_dir:?}
 SITE_DIR = {site_dir:?}
@@ -2790,12 +3651,15 @@ if cmd == "cp":
     name, full_path = args[1].split(":", 1)
     base_name = os.path.basename(full_path)
     out_file = os.path.join(STATE_DIR, name + "_fs", "out", base_name)
+    if not os.path.exists(out_file):
+        sys.stderr.write(f"no such file: {{base_name}}\n")
+        raise SystemExit(1)
     data = open(out_file, "rb").read()
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tf:
         ti = tarfile.TarInfo(name=base_name)
         ti.size = len(data)
-        ti.mode = 0o644
+        ti.mode = 0o600
         tf.addfile(ti, io.BytesIO(data))
     sys.stdout.buffer.write(buf.getvalue())
     raise SystemExit(0)
@@ -2809,15 +3673,33 @@ if cmd == "start":
     out_dir = os.path.join(cdir, "out")
     os.makedirs(out_dir, exist_ok=True)
     meta_out = os.path.join(out_dir, "pytest-meta.json")
+    key_out = os.path.join(out_dir, "pytest-hmac.key")
+    key_hex = open(key_out, "r", encoding="utf-8").read().strip()
+    mapped_args = [
+        os.path.join(rep_dir, "_assertledger_pytest_runner.py")
+        if a == "/assertledger/reporter/_assertledger_pytest_runner.py"
+        else a
+        for a in st["cargs"]
+    ]
     run_env = os.environ.copy()
     run_env["PYTHONPATH"] = rep_dir + os.pathsep + SITE_DIR
     run_env["ASSERTLEDGER_PYTEST_META_FILE"] = meta_out
-    run_env["ASSERTLEDGER_PYTEST_NONCE"] = st["env"]["ASSERTLEDGER_PYTEST_NONCE"]
+    run_env["ASSERTLEDGER_PYTEST_KEY_FILE"] = key_out
     run_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run([sys.executable, *st["cargs"]], cwd=ws_dir, env=run_env)
-    # Rewrite host ws_dir prefix to /assertledger/repository in pytest-meta.json
+    proc = subprocess.run([sys.executable, *mapped_args], cwd=ws_dir, env=run_env)
+    # Verify PID 1 consumed & unlinked the one-time HMAC key file and signed pytest-meta.json
+    if os.path.exists(key_out):
+        sys.stderr.write("key file was not unlinked by runner\n")
+        raise SystemExit(99)
     if os.path.isfile(meta_out):
-        meta = json.load(open(meta_out, encoding="utf-8"))
+        env_obj = json.load(open(meta_out, encoding="utf-8"))
+        orig_payload = env_obj["payload"]
+        orig_mac = env_obj["mac"]
+        expected_mac = hmac.new(bytes.fromhex(key_hex), orig_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_mac, orig_mac):
+            sys.stderr.write("runner produced invalid HMAC\n")
+            raise SystemExit(98)
+        meta = json.loads(orig_payload)
         real_ws = os.path.realpath(ws_dir)
         def remap(p):
             if not p:
@@ -2834,8 +3716,10 @@ if cmd == "start":
                     entry["deepestWorkspaceFrame"]["file"] = remap(entry["deepestWorkspaceFrame"]["file"])
             new_failed[remap(k)] = arr
         meta["failedByFile"] = new_failed
+        new_payload = json.dumps(meta)
+        new_mac = hmac.new(bytes.fromhex(key_hex), new_payload.encode("utf-8"), hashlib.sha256).hexdigest()
         with open(meta_out, "w", encoding="utf-8") as fh:
-            json.dump(meta, fh)
+            json.dump({{"payload": new_payload, "mac": new_mac}}, fh)
     st["exitCode"] = proc.returncode
     with open(st_path, "w", encoding="utf-8") as fh:
         json.dump(st, fh)

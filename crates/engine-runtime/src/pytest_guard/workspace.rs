@@ -30,6 +30,7 @@ const FORBIDDEN_SHADOW_FILES: &[&str] = &[
     "builtins.py",
     "_pytest.py",
     "_assertledger_pytest_plugin.py",
+    "_assertledger_pytest_runner.py",
     "sitecustomize.py",
     "usercustomize.py",
 ];
@@ -39,6 +40,7 @@ const FORBIDDEN_SHADOW_PACKAGES: &[&str] = &[
     "builtins",
     "_pytest",
     "_assertledger_pytest_plugin",
+    "_assertledger_pytest_runner",
 ];
 
 fn normalize_rel_key(raw: &str) -> String {

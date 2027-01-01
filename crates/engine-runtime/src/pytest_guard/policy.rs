@@ -25,11 +25,16 @@ const FORBIDDEN_PYTEST_HOOKS: &[&str] = &[
     "pytest_runtest_call",
     "pytest_runtest_protocol",
     "pytest_runtest_logreport",
+    "pytest_runtest_logstart",
+    "pytest_runtest_logfinish",
     "pytest_pyfunc_call",
     "pytest_exception_interact",
     "pytest_sessionfinish",
     "pytest_terminal_summary",
     "pytest_assertrepr_compare",
+    "pytest_report_teststatus",
+    "pytest_internalerror",
+    "pytest_plugin_registered",
 ];
 
 const PROTECTED_MODULE_EXACT: &[&str] = &[
@@ -39,9 +44,39 @@ const PROTECTED_MODULE_EXACT: &[&str] = &[
     "unittest",
     "unittest.case",
     "_assertledger_pytest_plugin",
+    "_assertledger_pytest_runner",
 ];
 
-const PROTECTED_ENV_KEYS: &[&str] = &["ASSERTLEDGER_PYTEST_META_FILE", "ASSERTLEDGER_PYTEST_NONCE"];
+const PROTECTED_ENV_KEYS: &[&str] = &[
+    "ASSERTLEDGER_PYTEST_META_FILE",
+    "ASSERTLEDGER_PYTEST_NONCE",
+    "ASSERTLEDGER_PYTEST_KEY_FILE",
+    "ASSERTLEDGER_PYTEST_IPC_INIT_FD",
+    "ASSERTLEDGER_PYTEST_IPC_RES_FD",
+    "ASSERTLEDGER_PYTEST_IPC_PORT",
+    "ASSERTLEDGER_PYTEST_OUT_DIR",
+    "ASSERTLEDGER_PYTEST_PARENT_PID",
+    "ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE",
+];
+
+const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
+    "__closure__",
+    "cell_contents",
+    "f_locals",
+    "f_globals",
+    "f_back",
+    "gi_frame",
+    "cr_frame",
+    "ag_frame",
+    "_getframe",
+    "_current_frames",
+    "settrace",
+    "setprofile",
+    "addaudithook",
+    "get_referents",
+    "get_referrers",
+    "get_objects",
+];
 
 const ASSIGNMENT_OPS: &[&str] = &[
     "=", ":=", "+=", "-=", "*=", "/=", "//=", "%=", "**=", "&=", "|=", "^=", ">>=", "<<=", "@=",
@@ -210,6 +245,8 @@ fn inspect_import_statement(toks: &[PyToken], aliases: &mut FileAliases) -> bool
         }
         if mod_path == "_assertledger_pytest_plugin"
             || mod_path.starts_with("_assertledger_pytest_plugin.")
+            || mod_path == "_assertledger_pytest_runner"
+            || mod_path.starts_with("_assertledger_pytest_runner.")
         {
             return true;
         }
@@ -279,6 +316,8 @@ fn inspect_from_import_statement(
     let (mod_path, after_mod) = read_dotted_module_path(toks, 1);
     if mod_path == "_assertledger_pytest_plugin"
         || mod_path.starts_with("_assertledger_pytest_plugin.")
+        || mod_path == "_assertledger_pytest_runner"
+        || mod_path.starts_with("_assertledger_pytest_runner.")
         || mod_path.starts_with("_pytest.outcomes")
     {
         return true;
@@ -697,14 +736,47 @@ fn check_setattr_delattr_and_monkeypatch(tokens: &[PyToken], aliases: &FileAlias
             return true;
         }
         if is_method
-            && matches!(tok.text.as_str(), "unregister" | "set_blocked" | "register")
+            && matches!(
+                tok.text.as_str(),
+                "unregister"
+                    | "set_blocked"
+                    | "register"
+                    | "get_plugin"
+                    | "get_plugins"
+                    | "list_name_plugin"
+            )
             && i >= 2
             && tokens.get(i - 2).is_some_and(|p| p.text == "pluginmanager")
         {
             return true;
         }
+        if !is_method && tok.text == "getattr" && inspect_getattr_call(tokens, i, aliases) {
+            return true;
+        }
     }
     false
+}
+
+fn inspect_getattr_call(tokens: &[PyToken], fn_idx: usize, aliases: &FileAliases) -> bool {
+    let Some(args) = split_call_args(tokens, fn_idx + 1) else {
+        return true;
+    };
+    let Some(attr_arg) = args.get(1) else {
+        return false;
+    };
+    if let [a] = *attr_arg
+        && a.kind == PyTokenKind::StringLit
+        && let Some(val) = a.string_value.as_deref()
+        && (FORBIDDEN_INTROSPECTION_ATTRS.contains(&val)
+            || val == "pluginmanager"
+            || val == "_name2plugin"
+            || is_protected_global_binding(val))
+    {
+        return true;
+    }
+    args.first()
+        .is_some_and(|target| arg_references_protected_root(target, aliases))
+        && !matches!(*attr_arg, [a] if a.kind == PyTokenKind::StringLit)
 }
 
 fn inspect_setattr_or_vars_call(tokens: &[PyToken], fn_idx: usize, aliases: &FileAliases) -> bool {
@@ -861,6 +933,12 @@ fn is_forbidden_dynamic_exec_at(
             _ => is_conftest || is_candidate,
         };
     }
+    if (is_conftest || is_candidate)
+        && (FORBIDDEN_INTROSPECTION_ATTRS.contains(&tok.text.as_str())
+            || matches!(tok.text.as_str(), "_name2plugin" | "pythonapi"))
+    {
+        return true;
+    }
     (is_conftest || is_candidate)
         && matches!(tok.text.as_str(), "pythonapi" | "get_objects")
         && i >= 2
@@ -888,8 +966,10 @@ fn check_exit_and_dynamic_calls(
         if tok.kind != PyTokenKind::Ident {
             continue;
         }
-        if tok.text == "_assertledger_pytest_plugin"
-            || is_forbidden_exit_call_at(tokens, i, is_conftest, is_candidate, aliases)
+        if matches!(
+            tok.text.as_str(),
+            "_assertledger_pytest_plugin" | "_assertledger_pytest_runner"
+        ) || is_forbidden_exit_call_at(tokens, i, is_conftest, is_candidate, aliases)
             || is_forbidden_dynamic_exec_at(tokens, i, is_conftest, is_candidate, aliases)
         {
             return true;

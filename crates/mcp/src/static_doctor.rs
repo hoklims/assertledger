@@ -1032,6 +1032,55 @@ fn detect_package_manager(
         })
 }
 
+fn collect_file_framework_facts(
+    scanned: &ScannedInventory,
+    allow_v4_ecosystems: bool,
+    record_fw: &mut impl FnMut(&str, &str),
+) {
+    for file in &scanned.in_scope_files {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        let base_lower = base.to_ascii_lowercase();
+        if base.starts_with("jest.config.") {
+            record_fw("jest", file);
+            continue;
+        }
+        if base.starts_with("vitest.config.") {
+            record_fw("vitest", file);
+            continue;
+        }
+        if matches!(base_lower.as_str(), "pytest.ini" | "conftest.py") {
+            record_fw("pytest", file);
+            continue;
+        }
+        if init_evidence_kind_for_tier(file, allow_v4_ecosystems, allow_v4_ecosystems)
+            != Some("TEST_SOURCE")
+        {
+            continue;
+        }
+        if let Some(specs) = scanned.test_specifiers.get(file) {
+            if specs.iter().any(|s| s == "node:test") {
+                record_fw("node:test", file);
+            }
+            if specs
+                .iter()
+                .any(|s| s == "vitest" || s.starts_with("@vitest/"))
+            {
+                record_fw("vitest", file);
+            }
+            if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
+                record_fw("jest", file);
+            }
+            if specs.iter().any(|s| s == "bun:test") {
+                record_fw("bun:test", file);
+            }
+        } else if base_lower.ends_with(".py")
+            && (base_lower.starts_with("test") || base_lower.ends_with("_test.py"))
+        {
+            record_fw("pytest", file);
+        }
+    }
+}
+
 fn collect_framework_facts(
     scanned: &ScannedInventory,
     package_doc: Option<&Map<String, Value>>,
@@ -1064,52 +1113,7 @@ fn collect_framework_facts(
         }
     }
 
-    for file in &scanned.in_scope_files {
-        let base = file.rsplit('/').next().unwrap_or(file);
-        if base.starts_with("jest.config.") {
-            record_fw("jest", file);
-            continue;
-        }
-        if base.starts_with("vitest.config.") {
-            record_fw("vitest", file);
-            continue;
-        }
-        if init_evidence_kind_for_tier(file, allow_v4_ecosystems, allow_v4_ecosystems)
-            != Some("TEST_SOURCE")
-        {
-            continue;
-        }
-        let lower = file.to_ascii_lowercase();
-        if let Some(specs) = scanned.test_specifiers.get(file) {
-            if specs.iter().any(|s| s == "node:test") {
-                record_fw("node:test", file);
-            }
-            if specs
-                .iter()
-                .any(|s| s == "vitest" || s.starts_with("@vitest/"))
-            {
-                record_fw("vitest", file);
-            }
-            if specs.iter().any(|s| s == "jest" || s.starts_with("@jest/")) {
-                record_fw("jest", file);
-            }
-            if specs.iter().any(|s| s == "bun:test") {
-                record_fw("bun:test", file);
-            }
-        } else if lower.ends_with(".py") {
-            let base = lower.rsplit('/').next().unwrap_or(&lower);
-            if base.starts_with("test") || base.ends_with("_test.py") {
-                record_fw("pytest", file);
-            }
-        }
-    }
-
-    for file in &scanned.in_scope_files {
-        let base = file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase();
-        if matches!(base.as_str(), "pytest.ini" | "conftest.py") {
-            record_fw("pytest", file);
-        }
-    }
+    collect_file_framework_facts(scanned, allow_v4_ecosystems, &mut record_fw);
 
     if let Some(script) = test_script {
         for (needle, fw) in [

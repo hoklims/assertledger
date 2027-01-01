@@ -55,15 +55,10 @@ Fail-closed validation enforces:
 - Duplicate JSON object keys fail closed via `parse_verification_request_v7_str` and
   `parse_evidence_manifest_v7_str` (`parse_json_no_duplicate_keys`).
 
-## Runtime execution status (staged rollout)
+## Runtime execution status
 
-This contract foundation enables schema validation, deterministic decision and replay
-(`decide_evidence` / `replay_evidence_manifest`), CLI `schema` lookup, SDK `SchemaName` support,
-and Proof Explorer v7 display/replay immediately.
-
-Live campaign execution in `assertledger_engine_runtime::verify::verify_campaign` intentionally
-fails closed with `ENGINE_ERROR` for `adapter.kind` `"jest"` and `"pytest"` until the dedicated
-native fail-closed Jest and Pytest runtime adapter PRs wire their runners and anti-forgery guards
-into `engine-runtime`. Existing v1–v6 adapters (`node-test`, `bun-test`, `bun-test-designated`,
-`cargo-test`, `vitest`, `testforge-command`) continue to execute unchanged on both v6 and v7
-requests.
+Live campaign execution in `assertledger_engine_runtime::verify::verify_campaign` and
+`assertledger check` / `assertledger init` / `assertledger doctor` now natively execute all v1–v7
+official adapters (`node-test`, `bun-test`, `bun-test-designated`, `cargo-test`, `vitest`, `jest`,
+`pytest`, and `testforge-command`) with fail-closed assertion authentication, workspace integrity
+guards, and hardened Docker container isolation.

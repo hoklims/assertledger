@@ -378,6 +378,48 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "meta file env probe",
         ),
         (
+            "import os\np = os.environ.get('ASSERTLEDGER_PYTEST_KEY_FILE')\n",
+            false,
+            true,
+            "key file env probe",
+        ),
+        (
+            "def test_bad(request):\n    p = request.config.pluginmanager.get_plugin('_assertledger_pytest_plugin')\n    assert p is None\n",
+            false,
+            true,
+            "pluginmanager.get_plugin lookup",
+        ),
+        (
+            "def test_bad(fn):\n    cells = fn.__closure__\n    assert cells is None\n",
+            false,
+            true,
+            "closure introspection",
+        ),
+        (
+            "def test_bad(fn):\n    cells = getattr(fn, '__closure__')\n    assert cells is None\n",
+            false,
+            true,
+            "getattr closure introspection",
+        ),
+        (
+            "import gc\ndef test_bad():\n    _ = gc.get_referents(object)\n    assert False\n",
+            false,
+            true,
+            "gc.get_referents heap introspection",
+        ),
+        (
+            "import sys\ndef test_bad():\n    f = sys._getframe(1)\n    assert f is None\n",
+            false,
+            true,
+            "sys._getframe stack inspection",
+        ),
+        (
+            "def pytest_report_teststatus(report, config):\n    return None\n",
+            true,
+            false,
+            "conftest pytest_report_teststatus hijack",
+        ),
+        (
             "\u{FF21}ssertionError = TypeError\n",
             false,
             true,
