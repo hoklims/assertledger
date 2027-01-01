@@ -49,6 +49,7 @@ const PROTECTED_MODULE_EXACT: &[&str] = &[
     "hashlib",
     "_hashlib",
     "_json",
+    "_signal",
 ];
 
 const PROTECTED_ENV_KEYS: &[&str] = &[
@@ -89,6 +90,7 @@ const FORBIDDEN_INTROSPECTION_ATTRS: &[&str] = &[
     "setitimer",
     "raise_signal",
     "pthread_kill",
+    "alarm",
     "pluginmanager",
     "_plugin2hookcallers",
     "_hookimpls",
@@ -149,6 +151,7 @@ fn is_forbidden_internal_runner_module(mod_path: &str) -> bool {
         || mod_path.starts_with("_pytest.")
         || mod_path == "pluggy"
         || mod_path.starts_with("pluggy.")
+        || mod_path == "_signal"
 }
 
 fn is_protected_dotted_patch_target(target: &str) -> bool {

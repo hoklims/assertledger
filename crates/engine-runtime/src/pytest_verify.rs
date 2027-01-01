@@ -112,7 +112,110 @@ import subprocess
 import sys
 import threading
 
-MAX_IPC_BYTES = 512 * 1024 + 8192
+MAX_IPC_BYTES = 4 * 1024 * 1024
+
+
+def _aggregate_ipc_stream(raw_ipc, child_key, rc):
+    state = {
+        "pluginRan": True,
+        "schemaVersion": 2,
+        "workspaceRoot": "",
+        "exitStatus": None,
+        "tampered": False,
+        "abortedEarly": False,
+        "internalErrorCount": 0,
+        "setupErrorCount": 0,
+        "teardownErrorCount": 0,
+        "collectedByFile": {},
+        "executedByFile": {},
+        "collectionErrors": [],
+        "failedByFile": {},
+    }
+    saw_finish = False
+    expected_seq = 0
+    lines = [ln for ln in raw_ipc.decode("utf-8").splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("empty IPC stream")
+    for line in lines:
+        env_obj = json.loads(line)
+        seq = env_obj.get("seq")
+        ev_str = env_obj.get("ev")
+        mac_hex = env_obj.get("mac")
+        if type(seq) is not int or seq != expected_seq:
+            raise ValueError(f"IPC sequence mismatch: got {seq}, expected {expected_seq}")
+        if not isinstance(ev_str, str) or not isinstance(mac_hex, str):
+            raise ValueError("missing ev/mac")
+        mac_input = f"{seq}:{ev_str}".encode("utf-8")
+        expected_mac = hmac.new(child_key, mac_input, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_mac, mac_hex):
+            raise ValueError("child IPC event HMAC mismatch")
+        expected_seq += 1
+        ev = json.loads(ev_str)
+        op = ev.get("op")
+        if op == "init":
+            ws = ev.get("workspaceRoot")
+            if isinstance(ws, str) and not state["workspaceRoot"]:
+                state["workspaceRoot"] = ws
+        elif op == "tampered":
+            state["tampered"] = True
+        elif op == "collected":
+            counts = ev.get("counts")
+            if isinstance(counts, dict):
+                state["collectedByFile"] = {
+                    str(k): int(v) for k, v in counts.items() if isinstance(k, str) and type(v) is int
+                }
+        elif op == "collect_error":
+            state["collectionErrors"].append(
+                {
+                    "file": str(ev.get("file") or ""),
+                    "kind": str(ev.get("kind") or "collection"),
+                    "excType": str(ev.get("excType") or "CollectionError"),
+                }
+            )
+        elif op == "executed":
+            fp = ev.get("file")
+            if isinstance(fp, str) and fp:
+                state["executedByFile"][fp] = state["executedByFile"].get(fp, 0) + 1
+        elif op == "setup_error":
+            state["setupErrorCount"] += 1
+            fp = str(ev.get("file") or "")
+            case = ev.get("case")
+            if isinstance(case, dict):
+                state["failedByFile"].setdefault(fp, []).append(case)
+        elif op == "teardown_error":
+            state["teardownErrorCount"] += 1
+            fp = str(ev.get("file") or "")
+            case = ev.get("case")
+            if isinstance(case, dict):
+                state["failedByFile"].setdefault(fp, []).append(case)
+        elif op == "call_fail":
+            fp = str(ev.get("file") or "")
+            case = ev.get("case")
+            if isinstance(case, dict):
+                state["failedByFile"].setdefault(fp, []).append(case)
+        elif op == "internal_error":
+            state["internalErrorCount"] += 1
+        elif op == "aborted":
+            state["abortedEarly"] = True
+        elif op == "finish":
+            if saw_finish:
+                state["tampered"] = True
+            else:
+                saw_finish = True
+                es = ev.get("exitStatus")
+                if es is not None:
+                    state["exitStatus"] = int(es)
+        else:
+            state["tampered"] = True
+    if not saw_finish:
+        raise ValueError("missing terminal finish event")
+    rec_exit = state["exitStatus"]
+    if rec_exit is not None:
+        if int(rec_exit) != rc:
+            raise ValueError("exitStatus mismatch")
+    elif not state["abortedEarly"]:
+        raise ValueError("missing exitStatus without abortedEarly")
+    return json.dumps(state, separators=(",", ":"))
 
 
 def _set_non_dumpable(required):
@@ -321,23 +424,7 @@ def main():
         return rc if rc != 0 else 1
 
     try:
-        env_obj = json.loads(raw_ipc.decode("utf-8"))
-        payload_str = env_obj.get("payload")
-        mac_hex = env_obj.get("mac")
-        if not isinstance(payload_str, str) or not isinstance(mac_hex, str):
-            raise ValueError("missing payload/mac")
-        expected_mac = hmac.new(child_key, payload_str.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected_mac, mac_hex):
-            raise ValueError("child IPC HMAC mismatch")
-        parsed = json.loads(payload_str)
-        if parsed.get("pluginRan") is not True:
-            raise ValueError("pluginRan != True")
-        rec_exit = parsed.get("exitStatus")
-        if rec_exit is not None:
-            if int(rec_exit) != rc:
-                raise ValueError("exitStatus mismatch")
-        elif not parsed.get("abortedEarly"):
-            raise ValueError("missing exitStatus without abortedEarly")
+        payload_str = _aggregate_ipc_stream(raw_ipc, child_key, rc)
     except Exception as exc:
         sys.stderr.write(f"assertledger-pytest: IPC verification failed: {exc}\n")
         _abort_out()
@@ -449,6 +536,7 @@ def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit
     import _hashlib as _al_c_hashlib
     import _json as _al_c_json
     import builtins as _al_builtins
+    import json as _al_json
     import os as _al_os
     import socket as _al_socket
     import sys as _al_sys
@@ -457,10 +545,14 @@ def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit
     _res_fd_box = [res_fd]
     _sock_box = [ipc_sock]
     _direct_fd_box = [direct_out_fd]
-    _sent_box = [False]
+    _direct_buf = [] if direct_out_fd is not None else None
+    _seq_box = [0]
+    _closed_box = [False]
 
-    _REAL_ISINSTANCE = _al_builtins.isinstance
+    _REAL_TYPE = _al_builtins.type
     _REAL_STR = _al_builtins.str
+    _REAL_BOOL = _al_builtins.bool
+    _REAL_INT = _al_builtins.int
     _REAL_BYTES = _al_builtins.bytes
     _REAL_MEMORYVIEW = _al_builtins.memoryview
     _REAL_GETFRAME = _al_sys._getframe
@@ -468,6 +560,7 @@ def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit
     _REAL_BYTES_HEX = _REAL_BYTES.hex
     _REAL_STR_ENCODE = _REAL_STR.encode
     _REAL_STR_JOIN = "".join
+    _REAL_JSON_LOADS = _al_json.loads
     _REAL_C_JSON_ENCODER = _al_c_json.make_encoder(
         None,
         None,
@@ -493,64 +586,174 @@ def _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit
                 raise OSError("short write")
             view = view[n:]
 
+    def _flush_direct(key, fd_direct):
+        state = {
+            "pluginRan": True,
+            "schemaVersion": 2,
+            "workspaceRoot": "",
+            "exitStatus": None,
+            "tampered": False,
+            "abortedEarly": False,
+            "internalErrorCount": 0,
+            "setupErrorCount": 0,
+            "teardownErrorCount": 0,
+            "collectedByFile": {},
+            "executedByFile": {},
+            "collectionErrors": [],
+            "failedByFile": {},
+        }
+        for ev_str in _direct_buf:
+            ev = _REAL_JSON_LOADS(ev_str)
+            op = ev.get("op")
+            if op == "init" and not state["workspaceRoot"]:
+                state["workspaceRoot"] = ev.get("workspaceRoot") or ""
+            elif op == "tampered":
+                state["tampered"] = True
+            elif op == "collected":
+                state["collectedByFile"] = ev.get("counts") or {}
+            elif op == "collect_error":
+                state["collectionErrors"].append(
+                    {"file": ev.get("file") or "", "kind": ev.get("kind") or "collection", "excType": ev.get("excType") or "CollectionError"}
+                )
+            elif op == "executed":
+                fp = ev.get("file") or ""
+                if fp:
+                    state["executedByFile"][fp] = state["executedByFile"].get(fp, 0) + 1
+            elif op == "setup_error":
+                state["setupErrorCount"] += 1
+                state["failedByFile"].setdefault(ev.get("file") or "", []).append(ev.get("case"))
+            elif op == "teardown_error":
+                state["teardownErrorCount"] += 1
+                state["failedByFile"].setdefault(ev.get("file") or "", []).append(ev.get("case"))
+            elif op == "call_fail":
+                state["failedByFile"].setdefault(ev.get("file") or "", []).append(ev.get("case"))
+            elif op == "internal_error":
+                state["internalErrorCount"] += 1
+            elif op == "aborted":
+                state["abortedEarly"] = True
+            elif op == "finish":
+                state["exitStatus"] = ev.get("exitStatus")
+        payload_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(state, 0))
+        payload_bytes = _REAL_STR_ENCODE(payload_str, "utf-8")
+        mac_hex = _REAL_BYTES_HEX(_REAL_HMAC_DIGEST(key, payload_bytes, "sha256"))
+        env_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER({"payload": payload_str, "mac": mac_hex}, 0))
+        env_bytes = _REAL_STR_ENCODE(env_str, "utf-8")
+        try:
+            _write_all_fd(fd_direct, env_bytes)
+            try:
+                _REAL_OS_FSYNC(fd_direct)
+            except OSError:
+                pass
+        finally:
+            try:
+                _REAL_OS_CLOSE(fd_direct)
+            except OSError:
+                pass
+
     def _flusher_hook(event, args):
-        if event != "_assertledger_pytest_flush" or _sent_box[0]:
+        if event != "_assertledger_pytest_emit" or _closed_box[0]:
             return
         try:
             caller = _REAL_GETFRAME(1)
             expected_code = allowed_emit_code_box[0]
             if caller is None or expected_code is None or caller.f_code is not expected_code:
                 return
-            if not args or not _REAL_ISINSTANCE(args[0], _REAL_STR):
+            if not args or _REAL_TYPE(args[0]) is not _REAL_STR:
                 return
-            _sent_box[0] = True
+            ev_str = args[0]
+            is_final = len(args) > 1 and args[1] is True
             key = _key_box[0]
-            _key_box[0] = None
-            fd_res = _res_fd_box[0]
-            _res_fd_box[0] = None
-            sock = _sock_box[0]
-            _sock_box[0] = None
-            fd_direct = _direct_fd_box[0]
-            _direct_fd_box[0] = None
             if key is None:
                 return
-            payload_str = args[0]
-            payload_bytes = _REAL_STR_ENCODE(payload_str, "utf-8")
-            mac_hex = _REAL_BYTES_HEX(_REAL_HMAC_DIGEST(key, payload_bytes, "sha256"))
-            env_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER({"payload": payload_str, "mac": mac_hex}, 0))
-            env_bytes = _REAL_STR_ENCODE(env_str, "utf-8")
-            if fd_res is not None:
-                try:
-                    _write_all_fd(fd_res, env_bytes)
-                finally:
-                    try:
-                        _REAL_OS_CLOSE(fd_res)
-                    except OSError:
-                        pass
-            elif sock is not None:
-                try:
-                    _REAL_SOCK_SENDALL(sock, env_bytes)
-                finally:
-                    try:
-                        _REAL_SOCK_CLOSE(sock)
-                    except OSError:
-                        pass
-            elif fd_direct is not None:
-                try:
-                    _write_all_fd(fd_direct, env_bytes)
-                    try:
-                        _REAL_OS_FSYNC(fd_direct)
-                    except OSError:
-                        pass
-                finally:
-                    try:
-                        _REAL_OS_CLOSE(fd_direct)
-                    except OSError:
-                        pass
+            fd_res = _res_fd_box[0]
+            sock = _sock_box[0]
+            fd_direct = _direct_fd_box[0]
+            if fd_res is not None or sock is not None:
+                seq = _seq_box[0]
+                _seq_box[0] = seq + 1
+                mac_in = _REAL_STR_ENCODE(f"{seq}:{ev_str}", "utf-8")
+                mac_hex = _REAL_BYTES_HEX(_REAL_HMAC_DIGEST(key, mac_in, "sha256"))
+                line_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER({"seq": seq, "ev": ev_str, "mac": mac_hex}, 0)) + "\n"
+                line_bytes = _REAL_STR_ENCODE(line_str, "utf-8")
+                if fd_res is not None:
+                    _write_all_fd(fd_res, line_bytes)
+                else:
+                    _REAL_SOCK_SENDALL(sock, line_bytes)
+                if is_final:
+                    _closed_box[0] = True
+                    _key_box[0] = None
+                    _res_fd_box[0] = None
+                    _sock_box[0] = None
+                    if fd_res is not None:
+                        try:
+                            _REAL_OS_CLOSE(fd_res)
+                        except OSError:
+                            pass
+                    if sock is not None:
+                        try:
+                            _REAL_SOCK_CLOSE(sock)
+                        except OSError:
+                            pass
+            elif fd_direct is not None and _direct_buf is not None:
+                _direct_buf.append(ev_str)
+                if is_final:
+                    _closed_box[0] = True
+                    _key_box[0] = None
+                    _direct_fd_box[0] = None
+                    _flush_direct(key, fd_direct)
         except BaseException:
             pass
 
     _al_sys.addaudithook(_flusher_hook)
+
+
+def _install_sigshield_hooks():
+    import signal as _al_signal
+    import sys as _al_sys
+
+    _SIGMASK_FN = getattr(_al_signal, "pthread_sigmask", None)
+    _SIG_BLOCK = getattr(_al_signal, "SIG_BLOCK", None)
+    _SIG_SETMASK = getattr(_al_signal, "SIG_SETMASK", None)
+    _unblockable = set()
+    for _ub in ("SIGKILL", "SIGSTOP"):
+        _s = getattr(_al_signal, _ub, None)
+        if _s is not None:
+            _unblockable.add(_s)
+    _BLOCKABLE_SIGS = frozenset(
+        s for s in getattr(_al_signal, "valid_signals", lambda: ())() if s not in _unblockable
+    )
+    _depth_box = [0]
+    _saved_mask_box = [None]
+
+    def _sigshield_hook(event, args):
+        if event != "_assertledger_pytest_ev" or _SIGMASK_FN is None:
+            return
+        try:
+            d = _depth_box[0]
+            _depth_box[0] = d + 1
+            if d == 0:
+                _saved_mask_box[0] = _SIGMASK_FN(_SIG_BLOCK, _BLOCKABLE_SIGS)
+        except BaseException:
+            pass
+
+    def _sigunshield_hook(event, args):
+        if event != "_assertledger_pytest_ev" or _SIGMASK_FN is None:
+            return
+        try:
+            d = _depth_box[0] - 1
+            if d <= 0:
+                _depth_box[0] = 0
+                prev = _saved_mask_box[0]
+                _saved_mask_box[0] = None
+                if prev is not None:
+                    _SIGMASK_FN(_SIG_SETMASK, prev)
+            else:
+                _depth_box[0] = d
+        except BaseException:
+            pass
+
+    _al_sys.addaudithook(_sigshield_hook)
+    return lambda: _al_sys.addaudithook(_sigunshield_hook)
 
 
 def _install_recorder_hook(
@@ -675,9 +878,16 @@ def _install_recorder_hook(
     _OS_SEP = _al_os.sep
 
     _INITIAL_SIGNALS = {}
-    for _sname in ("SIGALRM", "SIGVTALRM", "SIGPROF", "SIGUSR1", "SIGUSR2"):
+    _all_sigs = getattr(_al_signal, "valid_signals", None)
+    _sig_iter = _all_sigs() if _all_sigs is not None else ()
+    for _snum in _sig_iter:
+        try:
+            _INITIAL_SIGNALS[_snum] = _REAL_GETSIGNAL(_snum)
+        except Exception:
+            pass
+    for _sname in ("SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP", "SIGQUIT", "SIGALRM", "SIGVTALRM", "SIGPROF", "SIGUSR1", "SIGUSR2"):
         _snum = getattr(_al_signal, _sname, None)
-        if _snum is not None:
+        if _snum is not None and _snum not in _INITIAL_SIGNALS:
             try:
                 _INITIAL_SIGNALS[_snum] = _REAL_GETSIGNAL(_snum)
             except Exception:
@@ -822,6 +1032,7 @@ def _install_recorder_hook(
     _SESSION_REF = [None]
     _SESSION_STARTED = [False]
     _COLLECTION_FINISHED = [False]
+    _FINISHED = [False]
     _LOCKED_SS_HOOKS = [None]
     _LOCKED_PM_SNAP = [None]
     _COLLECTED_ITEMS = {}
@@ -831,19 +1042,15 @@ def _install_recorder_hook(
     _SEEN_ITEM_PHASES = set()
     _EXECUTED_ITEMS = set()
 
-    _STATE = {
-        "flushed": False,
-        "tampered": False,
-        "abortedEarly": False,
-        "internalErrorCount": 0,
-        "setupErrorCount": 0,
-        "teardownErrorCount": 0,
-        "exitStatus": None,
-        "collectedByFile": {},
-        "executedByFile": {},
-        "collectionErrors": [],
-        "failedByFile": {},
-    }
+    def _emit_op(op_dict, is_final=False):
+        ev_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(op_dict, 0))
+        _REAL_AUDIT("_assertledger_pytest_emit", ev_str, _REAL_BOOL(is_final))
+
+    allowed_emit_code_box[0] = _emit_op.__code__
+    _emit_op({"op": "init", "workspaceRoot": workspace_root})
+
+    def _mark_tampered():
+        _emit_op({"op": "tampered"})
 
     def _is_subclass_type(cls, expected_base):
         if cls is None or expected_base is None:
@@ -1250,6 +1457,16 @@ def _install_recorder_hook(
         ("IsolatedAsyncioTestCase",),
         [("IsolatedAsyncioTestCase", ("run", "_callSetUp", "_callTestMethod", "_callTearDown", "_callCleanup"))],
     )
+    _snap_module(
+        "signal",
+        ("signal", "getsignal", "raise_signal", "pthread_kill", "pthread_sigmask", "alarm", "setitimer"),
+        [],
+    )
+    _snap_module(
+        "_signal",
+        ("signal", "getsignal", "raise_signal", "pthread_kill", "pthread_sigmask", "alarm", "setitimer"),
+        [],
+    )
     _FRAMEWORK_MOD_SNAPSHOT = _REAL_TUPLE(_FRAMEWORK_MOD_SNAPSHOT)
     _FRAMEWORK_ATTR_SNAPSHOT = _REAL_TUPLE(_FRAMEWORK_ATTR_SNAPSHOT)
 
@@ -1268,42 +1485,45 @@ def _install_recorder_hook(
         return True
 
     def _check_runtime_integrity():
+        ok = True
         if not _verify_framework_integrity():
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_builtins, "AssertionError", None) is not _REAL_ASSERTION_ERROR:
-            _STATE["tampered"] = True
+            ok = False
         if _REAL_DICT_GET(_al_sys.modules, "builtins", None) is not _al_builtins:
-            _STATE["tampered"] = True
+            ok = False
         if _REAL_DICT_GET(_al_sys.modules, "sys", None) is not _al_sys:
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_sys, "audit", None) is not _REAL_AUDIT:
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_hmac, "new", None) is not _REAL_HMAC_NEW:
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_hashlib, "sha256", None) is not _REAL_HASHLIB_SHA256:
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_json, "dumps", None) is not _REAL_JSON_DUMPS:
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_os, "write", None) is not _REAL_OS_WRITE or _raw_attr(_al_os, "close", None) is not _REAL_OS_CLOSE:
-            _STATE["tampered"] = True
+            ok = False
         if _raw_attr(_al_os.path, "realpath", None) is not _REAL_OS_PATH_REALPATH:
-            _STATE["tampered"] = True
+            ok = False
         for snum, orig_h in _INITIAL_SIGNALS.items():
             try:
                 cur_h = _REAL_GETSIGNAL(snum)
                 if cur_h is not orig_h:
-                    _STATE["tampered"] = True
+                    ok = False
             except Exception:
-                _STATE["tampered"] = True
+                ok = False
         if _al_pytest_mod is not None:
             if _REAL_DICT_GET(_al_sys.modules, "pytest", None) is not _al_pytest_mod:
-                _STATE["tampered"] = True
+                ok = False
             if _raw_attr(_al_pytest_mod, "fail", None) is not _REAL_PYTEST_FAIL:
-                _STATE["tampered"] = True
+                ok = False
             if _raw_attr(_al_pytest_mod, "raises", None) is not _REAL_PYTEST_RAISES:
-                _STATE["tampered"] = True
+                ok = False
             if _raw_attr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
-                _STATE["tampered"] = True
+                ok = False
+        if not ok:
+            _mark_tampered()
 
     def _safe_item_nodeid(item):
         nid = _raw_attr(item, "_nodeid", _MISSING)
@@ -1384,7 +1604,7 @@ def _install_recorder_hook(
             if raw is not None:
                 ps, ok = _safe_path_str(raw)
                 if not ok:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return ""
                 if ps:
                     try:
@@ -1574,46 +1794,28 @@ def _install_recorder_hook(
                 return ("collection", marker)
         return ("collection", "CollectionError")
 
-    def _emit_flush():
-        if _STATE["flushed"]:
+    def _emit_finish(exit_status):
+        if _FINISHED[0]:
             return
-        _STATE["flushed"] = True
+        _FINISHED[0] = True
         _check_runtime_integrity()
-        payload_obj = {
-            "pluginRan": True,
-            "schemaVersion": 2,
-            "workspaceRoot": workspace_root,
-            "exitStatus": _STATE["exitStatus"],
-            "tampered": _REAL_BOOL(_STATE["tampered"]),
-            "abortedEarly": _REAL_BOOL(_STATE["abortedEarly"]),
-            "internalErrorCount": _REAL_INT(_STATE["internalErrorCount"]),
-            "setupErrorCount": _REAL_INT(_STATE["setupErrorCount"]),
-            "teardownErrorCount": _REAL_INT(_STATE["teardownErrorCount"]),
-            "collectedByFile": _STATE["collectedByFile"],
-            "executedByFile": _STATE["executedByFile"],
-            "collectionErrors": _STATE["collectionErrors"],
-            "failedByFile": _STATE["failedByFile"],
-        }
-        payload_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(payload_obj, 0))
-        _REAL_AUDIT("_assertledger_pytest_flush", payload_str)
-
-    allowed_emit_code_box[0] = _emit_flush.__code__
+        _emit_op({"op": "finish", "exitStatus": exit_status}, is_final=True)
 
     def _handle_plugin_event(args, subtest_kind=None, active_call_item=None):
         kind = args[0] if args else ""
         if kind == "plugin_registered":
             _check_runtime_integrity()
             if _COLLECTION_FINISHED[0]:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             plugin = args[1] if _REAL_LEN(args) > 1 else None
             if _plugin_has_untrusted_critical_hook(plugin):
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             src_file = _plugin_source_file(plugin)
             if _SESSION_STARTED[0]:
                 if not src_file:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 if not _is_trusted_framework_filename(src_file):
                     try:
@@ -1621,7 +1823,7 @@ def _install_recorder_hook(
                     except Exception:
                         real_pf = ""
                     if not _is_within_workspace(real_pf):
-                        _STATE["tampered"] = True
+                        _mark_tampered()
                         return
             elif src_file and not _is_trusted_framework_filename(src_file):
                 try:
@@ -1629,23 +1831,23 @@ def _install_recorder_hook(
                 except Exception:
                     real_pf = ""
                 if not _is_within_workspace(real_pf):
-                    _STATE["tampered"] = True
+                    _mark_tampered()
             return
         if kind == "sessionstart":
             _check_runtime_integrity()
             session = args[1]
             if _REAL_SESSION_TYPE is not None and _REAL_TYPE(session) is not _REAL_SESSION_TYPE:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if _SESSION_REF[0] is None:
                 _SESSION_REF[0] = session
             elif session is not _SESSION_REF[0]:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             _SESSION_STARTED[0] = True
             ss_snap, pm_ok = _snapshot_plugin_manager(session)
             if not pm_ok:
-                _STATE["tampered"] = True
+                _mark_tampered()
             else:
                 _LOCKED_SS_HOOKS[0] = ss_snap
             return
@@ -1654,43 +1856,43 @@ def _install_recorder_hook(
             session = args[1]
             if _SESSION_REF[0] is None:
                 if _REAL_SESSION_TYPE is not None and _REAL_TYPE(session) is not _REAL_SESSION_TYPE:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 _SESSION_REF[0] = session
             elif session is not _SESSION_REF[0]:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             items = _raw_attr(session, "items", None)
             if items is None:
                 items = []
             elif _REAL_TYPE(items) is not _REAL_LIST:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             counts = {}
             _COLLECTED_ITEMS.clear()
             for item in items:
                 if _REAL_ITEM_TYPE is not None and not _is_subclass_type(_REAL_TYPE(item), _REAL_ITEM_TYPE):
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 nodeid, ok_nid = _safe_item_nodeid(item)
                 if not ok_nid:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 fp, ok_fp = _safe_item_file(item, nodeid)
                 if not ok_fp:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 is_ut, ut_codes = _extract_unittest_item_meta(item)
                 _COLLECTED_ITEMS[_REAL_ID(item)] = (item, fp, nodeid, is_ut, ut_codes)
                 if fp:
                     counts[fp] = counts.get(fp, 0) + 1
-            _STATE["collectedByFile"] = counts
+            _emit_op({"op": "collected", "counts": counts})
             _COLLECTION_FINISHED[0] = True
             pm_snap, pm_ok = _snapshot_plugin_manager(session)
             if not pm_ok:
-                _STATE["tampered"] = True
+                _mark_tampered()
             elif _LOCKED_SS_HOOKS[0] is not None and not _hooks_snap_equal(_LOCKED_SS_HOOKS[0], pm_snap, allow_trusted_reg_append=True):
-                _STATE["tampered"] = True
+                _mark_tampered()
             else:
                 _LOCKED_PM_SNAP[0] = pm_snap
             return
@@ -1698,7 +1900,7 @@ def _install_recorder_hook(
             _check_runtime_integrity()
             report = args[1]
             if _REAL_COLLECTREPORT_TYPE is not None and _REAL_TYPE(report) is not _REAL_COLLECTREPORT_TYPE:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             outcome = _raw_attr(report, "outcome", None)
             is_failed = (
@@ -1709,8 +1911,9 @@ def _install_recorder_hook(
                 fp = _safe_report_file(report)
                 longrepr = _raw_attr(report, "longrepr", None)
                 err_kind, exc_type = _classify_collection_error(longrepr)
-                _STATE["collectionErrors"].append(
+                _emit_op(
                     {
+                        "op": "collect_error",
                         "file": fp,
                         "kind": err_kind,
                         "excType": exc_type,
@@ -1720,37 +1923,37 @@ def _install_recorder_hook(
         if kind == "call_enter":
             _check_runtime_integrity()
             if not _verify_plugin_manager_locked():
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             item = args[1]
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
             if meta is None or meta[0] is not item:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if item_id in _ACTIVE_CALL_ITEMS or item_id in _CAPTURED_CALL_EXC:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             _ACTIVE_CALL_ITEMS.add(item_id)
             return
         if kind == "call_exit":
             _check_runtime_integrity()
             if not _verify_plugin_manager_locked():
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             item, outcome = args[1], args[2]
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
             if meta is None or meta[0] is not item or item_id not in _ACTIVE_CALL_ITEMS:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             _ACTIVE_CALL_ITEMS.discard(item_id)
             if _REAL_RESULT_TYPE is not None and _REAL_TYPE(outcome) is not _REAL_RESULT_TYPE:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             cap_exc = _raw_attr(outcome, "_exception", None)
             if cap_exc is not None and not _is_subclass_type(_REAL_TYPE(cap_exc), _REAL_BASE_EXCEPTION):
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             is_ut = meta[3]
             if cap_exc is None and is_ut:
@@ -1758,51 +1961,51 @@ def _install_recorder_hook(
                 if _REAL_TYPE(ut_list) is _REAL_LIST and _REAL_LEN(ut_list) > 0:
                     _u_et, u_ev, _u_tb, u_ok = _extract_excinfo_raw(ut_list[0])
                     if not u_ok:
-                        _STATE["tampered"] = True
+                        _mark_tampered()
                         return
                     cap_exc = u_ev
                 elif ut_list is not None and _REAL_TYPE(ut_list) is not _REAL_LIST:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
             _CAPTURED_CALL_EXC[item_id] = cap_exc
             return
         if kind == "makereport_pre":
             _check_runtime_integrity()
             if not _verify_plugin_manager_locked():
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             item, call = args[1], args[2]
             if _raw_attr(item, "ihook", _MISSING) is not _MISSING:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if subtest_kind is not None and active_call_item is not None and item is not active_call_item:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
             if meta is None or meta[0] is not item:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if _REAL_CALLINFO_TYPE is not None and _REAL_TYPE(call) is not _REAL_CALLINFO_TYPE:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             when = _raw_attr(call, "when", None)
             if _REAL_TYPE(when) is not _REAL_STR:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if subtest_kind is not None:
                 if when != "call":
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 call_id = _REAL_ID(call)
                 phase_key = (item_id, when, call_id)
                 if phase_key in _PENDING_MAKEREPORT:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
             else:
                 phase_key = (item_id, when, None)
                 if (item_id, when) in _SEEN_ITEM_PHASES or phase_key in _PENDING_MAKEREPORT:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
             is_ut = meta[3]
             ut_codes = meta[4]
@@ -1812,22 +2015,22 @@ def _install_recorder_hook(
                 if _REAL_TYPE(ut_list) is _REAL_LIST and _REAL_LEN(ut_list) > 0:
                     eff_exc = ut_list[0]
                 elif ut_list is not None and _REAL_TYPE(ut_list) is not _REAL_LIST:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
             exc_type, exc_val, raw_tb, exc_ok = _extract_excinfo_raw(eff_exc)
             if not exc_ok:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if when == "call" and subtest_kind is None:
                 if _REAL_CALLINFO_TYPE is not None:
                     cap_exc = _CAPTURED_CALL_EXC.pop(item_id, _MISSING)
                     if cap_exc is _MISSING or exc_val is not cap_exc:
-                        _STATE["tampered"] = True
+                        _mark_tampered()
                         return
                 elif item_id in _CAPTURED_CALL_EXC:
                     cap_exc = _CAPTURED_CALL_EXC.pop(item_id, _MISSING)
                     if exc_val is not cap_exc:
-                        _STATE["tampered"] = True
+                        _mark_tampered()
                         return
             et_actual = _REAL_TYPE(exc_val) if exc_val is not None else exc_type
             is_exit = (
@@ -1877,7 +2080,7 @@ def _install_recorder_hook(
                         subtest_verified=(subtest_kind == "subtest_call"),
                     )
                     if tb_tampered:
-                        _STATE["tampered"] = True
+                        _mark_tampered()
             _PENDING_MAKEREPORT[phase_key] = (
                 eff_exc,
                 exc_type,
@@ -1896,42 +2099,42 @@ def _install_recorder_hook(
         if kind == "makereport":
             _check_runtime_integrity()
             if not _verify_plugin_manager_locked():
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             item, call, report = args[1], args[2], args[3]
             if subtest_kind is not None and active_call_item is not None and item is not active_call_item:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             item_id = _REAL_ID(item)
             meta = _COLLECTED_ITEMS.get(item_id)
             if meta is None or meta[0] is not item:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if _REAL_CALLINFO_TYPE is not None and _REAL_TYPE(call) is not _REAL_CALLINFO_TYPE:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if _REAL_TESTREPORT_TYPE is not None and _REAL_TYPE(report) is not _REAL_TESTREPORT_TYPE:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             when = _raw_attr(call, "when", None)
             if _REAL_TYPE(when) is not _REAL_STR:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if subtest_kind is not None:
                 if when != "call":
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 call_id = _REAL_ID(call)
                 phase_key = (item_id, when, call_id)
                 snap = _PENDING_MAKEREPORT.pop(phase_key, None)
                 if snap is None:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
             else:
                 phase_key = (item_id, when, None)
                 snap = _PENDING_MAKEREPORT.pop(phase_key, None)
                 if snap is None or (item_id, when) in _SEEN_ITEM_PHASES:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 _SEEN_ITEM_PHASES.add((item_id, when))
             (
@@ -1950,22 +2153,22 @@ def _install_recorder_hook(
             ) = snap
             rep_outcome = _raw_attr(report, "outcome", None)
             if _REAL_TYPE(rep_outcome) is not _REAL_STR:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             wasxfail, xfail_ok = _safe_wasxfail(report)
             if not xfail_ok:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
 
             post_exc = _raw_attr(call, "excinfo", None)
             if is_ut_skip and rep_outcome == "skipped":
                 _pe_et, _pe_ev, _pe_tb, pe_ok = _extract_excinfo_raw(post_exc)
                 if not pe_ok:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
             else:
                 if post_exc is not pre_exc:
-                    _STATE["tampered"] = True
+                    _mark_tampered()
                     return
                 if post_exc is not None:
                     post_et, post_ev, post_tb, post_ok = _extract_excinfo_raw(post_exc)
@@ -1975,63 +2178,72 @@ def _install_recorder_hook(
                         or post_ev is not pre_ev
                         or post_tb is not pre_tb
                     ):
-                        _STATE["tampered"] = True
+                        _mark_tampered()
                         return
                     if pre_ev is not None and pre_tb is not None and _BASEEXC_TB_GET(pre_ev) is not pre_tb:
-                        _STATE["tampered"] = True
+                        _mark_tampered()
                         return
 
             if pre_exc is not None and not is_skip_or_xfail and not wasxfail and rep_outcome == "passed":
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
 
             fp = meta[1]
             nodeid = meta[2]
             if is_exit:
-                _STATE["abortedEarly"] = True
+                _emit_op({"op": "aborted"})
 
             if when == "setup":
                 if rep_outcome == "failed":
-                    _STATE["setupErrorCount"] += 1
-                    _STATE["failedByFile"].setdefault(fp, []).append(
+                    _emit_op(
                         {
-                            "nodeid": nodeid,
-                            "when": "setup",
-                            "isRealAssertionError": False,
-                            "isRealPytestFailed": False,
-                            "excType": exc_name,
-                            "deepestWorkspaceFrame": None,
+                            "op": "setup_error",
+                            "file": fp,
+                            "case": {
+                                "nodeid": nodeid,
+                                "when": "setup",
+                                "isRealAssertionError": False,
+                                "isRealPytestFailed": False,
+                                "excType": exc_name,
+                                "deepestWorkspaceFrame": None,
+                            },
                         }
                     )
                 return
 
             if when == "call":
                 if rep_outcome == "failed" and lifecycle == "unittest_setup":
-                    _STATE["setupErrorCount"] += 1
-                    _STATE["failedByFile"].setdefault(fp, []).append(
+                    _emit_op(
                         {
-                            "nodeid": nodeid,
-                            "when": "setup",
-                            "isRealAssertionError": False,
-                            "isRealPytestFailed": False,
-                            "excType": exc_name,
-                            "deepestWorkspaceFrame": None,
+                            "op": "setup_error",
+                            "file": fp,
+                            "case": {
+                                "nodeid": nodeid,
+                                "when": "setup",
+                                "isRealAssertionError": False,
+                                "isRealPytestFailed": False,
+                                "excType": exc_name,
+                                "deepestWorkspaceFrame": None,
+                            },
                         }
                     )
                     return
                 if rep_outcome in ("passed", "failed") and fp and item_id not in _EXECUTED_ITEMS:
                     _EXECUTED_ITEMS.add(item_id)
-                    _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
+                    _emit_op({"op": "executed", "file": fp})
                 if rep_outcome == "failed" and lifecycle == "unittest_teardown":
-                    _STATE["teardownErrorCount"] += 1
-                    _STATE["failedByFile"].setdefault(fp, []).append(
+                    _emit_op(
                         {
-                            "nodeid": nodeid,
-                            "when": "teardown",
-                            "isRealAssertionError": False,
-                            "isRealPytestFailed": False,
-                            "excType": exc_name,
-                            "deepestWorkspaceFrame": None,
+                            "op": "teardown_error",
+                            "file": fp,
+                            "case": {
+                                "nodeid": nodeid,
+                                "when": "teardown",
+                                "isRealAssertionError": False,
+                                "isRealPytestFailed": False,
+                                "excType": exc_name,
+                                "deepestWorkspaceFrame": None,
+                            },
                         }
                     )
                     return
@@ -2039,56 +2251,63 @@ def _install_recorder_hook(
                     rec_assert = is_real_assert and not wasxfail
                     rec_failed = is_real_failed and not wasxfail
                     rec_frame = frame if not wasxfail else None
-                    _STATE["failedByFile"].setdefault(fp, []).append(
+                    _emit_op(
                         {
-                            "nodeid": nodeid,
-                            "when": "call",
-                            "isRealAssertionError": _REAL_BOOL(rec_assert),
-                            "isRealPytestFailed": _REAL_BOOL(rec_failed),
-                            "excType": exc_name,
-                            "deepestWorkspaceFrame": rec_frame,
+                            "op": "call_fail",
+                            "file": fp,
+                            "case": {
+                                "nodeid": nodeid,
+                                "when": "call",
+                                "isRealAssertionError": _REAL_BOOL(rec_assert),
+                                "isRealPytestFailed": _REAL_BOOL(rec_failed),
+                                "excType": exc_name,
+                                "deepestWorkspaceFrame": rec_frame,
+                            },
                         }
                     )
                 return
 
             if when == "teardown":
                 if rep_outcome == "failed":
-                    _STATE["teardownErrorCount"] += 1
-                    _STATE["failedByFile"].setdefault(fp, []).append(
+                    _emit_op(
                         {
-                            "nodeid": nodeid,
-                            "when": "teardown",
-                            "isRealAssertionError": False,
-                            "isRealPytestFailed": False,
-                            "excType": exc_name,
-                            "deepestWorkspaceFrame": None,
+                            "op": "teardown_error",
+                            "file": fp,
+                            "case": {
+                                "nodeid": nodeid,
+                                "when": "teardown",
+                                "isRealAssertionError": False,
+                                "isRealPytestFailed": False,
+                                "excType": exc_name,
+                                "deepestWorkspaceFrame": None,
+                            },
                         }
                     )
             return
         if kind == "internalerror":
-            _STATE["internalErrorCount"] += 1
+            _emit_op({"op": "internal_error"})
             return
         if kind == "keyboard_interrupt":
-            _STATE["abortedEarly"] = True
+            _emit_op({"op": "aborted"})
             return
         if kind == "sessionfinish":
             if not _verify_plugin_manager_locked():
-                _STATE["tampered"] = True
+                _mark_tampered()
             session = args[1]
             if _SESSION_REF[0] is not None and session is not _SESSION_REF[0]:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             if _PENDING_MAKEREPORT:
-                _STATE["abortedEarly"] = True
+                _emit_op({"op": "aborted"})
             raw_es = args[2]
+            es_val = None
             if _REAL_TYPE(raw_es) is _REAL_INT:
-                _STATE["exitStatus"] = raw_es
+                es_val = raw_es
             elif _REAL_EXITCODE_TYPE is not None and _REAL_TYPE(raw_es) is _REAL_EXITCODE_TYPE:
-                _STATE["exitStatus"] = _REAL_INT_NEW(raw_es)
+                es_val = _REAL_INT_NEW(raw_es)
             else:
-                _STATE["tampered"] = True
-                _STATE["exitStatus"] = None
-            _emit_flush()
+                _mark_tampered()
+            _emit_finish(es_val)
 
     _in_rec = [False]
 
@@ -2229,31 +2448,31 @@ def _install_recorder_hook(
         _in_rec[0] = True
         try:
             if _REAL_GET_IDENT() != _MAIN_THREAD_IDENT:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             hook_frame = _REAL_GETFRAME(1)
             if hook_frame is None or _FRAME_CODE_GET(hook_frame) not in hook_codes:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             kind = args[0] if args else ""
             if _REAL_TYPE(kind) is not _REAL_STR:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             auth_ok, subtest_kind, active_call_item = _caller_stack_is_authentic(_FRAME_BACK_GET(hook_frame), kind)
             if not auth_ok:
-                _STATE["tampered"] = True
+                _mark_tampered()
                 return
             _handle_plugin_event(args, subtest_kind, active_call_item)
         except BaseException:
-            _STATE["tampered"] = True
+            _mark_tampered()
         finally:
             _in_rec[0] = False
 
     def _atexit_fallback():
         try:
-            if not _STATE["flushed"]:
-                _STATE["abortedEarly"] = True
-                _emit_flush()
+            if not _FINISHED[0]:
+                _emit_op({"op": "aborted"})
+                _emit_finish(None)
         except BaseException:
             pass
 
@@ -2281,6 +2500,7 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
     _REAL_POSIXPATH_NORMPATH = _al_posixpath.normpath
     _OS_SEP = _al_os.sep
     _IS_POSIX = _al_os.name == "posix"
+    _SELF_PID = _al_os.getpid()
     _in_guard = [False]
 
     def _is_int_like(obj):
@@ -2505,11 +2725,13 @@ def _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, di
             return
         if _IS_POSIX and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
             raise PermissionError("assertledger: ctypes native memory access denied")
+        if event == "signal.pthread_kill":
+            raise PermissionError("assertledger: signal.pthread_kill denied during pytest verification")
         if event in ("os.kill", "os.killpg"):
             if args and _is_int_like(args[0]):
                 pid = _REAL_INT_NEW(args[0])
-                if pid <= 0 or pid == 1 or (parent_pid > 0 and pid == parent_pid):
-                    raise PermissionError("assertledger: signaling coordinator denied")
+                if pid <= 0 or pid == 1 or pid == _SELF_PID or (parent_pid > 0 and pid == parent_pid):
+                    raise PermissionError("assertledger: signaling verifier or coordinator denied")
             return
         if event == "import":
             if args and _REAL_TYPE(args[0]) is _REAL_STR:
@@ -2754,6 +2976,7 @@ def _bootstrap():
     }
     allowed_emit_code_box = [None]
     _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box)
+    _install_sigunshield = _install_sigshield_hooks()
     _install_recorder_hook(
         hook_codes,
         workspace_root,
@@ -2766,11 +2989,12 @@ def _bootstrap():
         frozenset(sessionfinish_ancestor_codes),
         frozenset(collect_ancestor_codes),
     )
+    _install_sigunshield()
     _install_guard_hook(workspace_root, plugin_file, out_dir_raw, parent_pid, direct_out_fd, tuple(trusted_framework_dirs))
 
 
 _bootstrap()
-del _install_flusher_hook, _install_recorder_hook, _install_guard_hook, _bootstrap
+del _install_flusher_hook, _install_sigshield_hooks, _install_recorder_hook, _install_guard_hook, _bootstrap
 "#;
 
 #[derive(Debug, Clone)]

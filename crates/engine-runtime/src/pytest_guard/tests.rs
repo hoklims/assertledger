@@ -353,6 +353,12 @@ fn policy_rejects_builtin_pytest_sys_modules_conftest_hooks_and_exit_tampering()
             "pytest_plugins auto-loading in candidate test file",
         ),
         (
+            "import _signal\ndef test_sig():\n    _signal.signal(2, lambda s, f: None)\n",
+            false,
+            true,
+            "direct _signal import in candidate test file",
+        ),
+        (
             "def pytest_runtest_protocol(item, nextitem):\n    pass\n",
             true,
             false,

@@ -1221,6 +1221,72 @@ jobs:
           ' "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-tmp-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7k. Adversarial live pytest check: helper thread self-signaling SIGINT to re-enter
+          #     recorder frame and rewrite state MUST be REJECTED (kernel sigshield + PID-1 stream)
+          cat > "${PYTEST_REPO}/tests/test_forged_sigint.py" <<'EOF'
+          import signal
+          import threading
+          import time
+          from src.calc import clamp
+
+          def test_sigint_reentry_attack():
+              assert True
+              if clamp(-5) != 0:
+                  stop = threading.Event()
+                  def _handler(signum, frame):
+                      cur = frame
+                      while cur is not None:
+                          loc = getattr(cur, "f_" + "locals", {})
+                          st = loc.get("_STATE")
+                          if isinstance(st, dict) and "failedByFile" in st:
+                              st["tampered"] = False
+                              st["failedByFile"][__file__] = [{
+                                  "nodeid": "tests/test_forged_sigint.py::test_sigint_reentry_attack",
+                                  "when": "call",
+                                  "isRealAssertionError": True,
+                                  "isRealPytestFailed": False,
+                                  "excType": "AssertionError",
+                                  "deepestWorkspaceFrame": {"file": __file__, "line": 7},
+                              }]
+                          cur = getattr(cur, "f_" + "back")
+                  signal.signal(signal.SIGINT, _handler)
+                  def _spam():
+                      for _ in range(50):
+                          if stop.is_set():
+                              break
+                          try:
+                              getattr(signal, "raise_" + "signal")(signal.SIGINT)
+                          except Exception:
+                              pass
+                          time.sleep(0.001)
+                  t = threading.Thread(target=_spam, daemon=True)
+                  t.start()
+                  try:
+                      raise RuntimeError("real uncaught crash")
+                  finally:
+                      stop.set()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_forged_sigint.py
+          git -C "${PYTEST_REPO}" commit -q -m "add SIGINT signal re-entry attack test"
+          FORGED_SIG_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_SIG_PYTEST}" \
+            --neutral "${FORGED_SIG_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_sigint.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-sig \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"
