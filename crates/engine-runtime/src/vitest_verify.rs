@@ -391,7 +391,11 @@ fn normalize_path_key(path: &Path, workspace: &Path) -> Option<String> {
     normalize_path_key_with_case(path, workspace, cfg!(windows))
 }
 
-fn canonical_rel_key_with_case(raw: &str, workspace: &Path, case_insensitive: bool) -> String {
+pub(crate) fn canonical_rel_key_with_case(
+    raw: &str,
+    workspace: &Path,
+    case_insensitive: bool,
+) -> String {
     normalize_path_key_with_case(Path::new(raw), workspace, case_insensitive).unwrap_or_else(|| {
         let clean = raw.replace('\\', "/");
         let clean = clean.trim_start_matches("./");
@@ -410,7 +414,7 @@ fn is_vitest_compile_error(message: &str) -> bool {
         || message.contains("Parse error")
 }
 
-fn stderr_indicates_unhandled_error(stderr: &str) -> bool {
+pub(crate) fn stderr_indicates_unhandled_error(stderr: &str) -> bool {
     stderr.contains("Unhandled Rejection")
         || stderr.contains("Unhandled Error")
         || stderr.contains("Unhandled Errors")
@@ -550,7 +554,7 @@ fn path_to_file_url(path: &Path) -> String {
 /// `mount_vitest_node_modules` inside the temporary execution workspace (NEVER calling
 /// `remove_dir_all` on any symlink or NTFS junction, so the host repository's `node_modules`
 /// can never be traversed or modified).
-struct MountedNodeModulesGuard {
+pub(crate) struct MountedNodeModulesGuard {
     created_links: Vec<std::path::PathBuf>,
     created_dirs: Vec<std::path::PathBuf>,
 }
@@ -761,7 +765,7 @@ fn mount_node_modules_view(
     }
 }
 
-fn find_vitest_node_modules(repo_root: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn find_vitest_node_modules(repo_root: &Path) -> Option<std::path::PathBuf> {
     let direct = repo_root.join("node_modules");
     if direct.is_dir() {
         return Some(direct);
@@ -785,7 +789,7 @@ fn find_vitest_node_modules(repo_root: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-fn mount_vitest_node_modules(
+pub(crate) fn mount_vitest_node_modules(
     repo_root: &Path,
     repo_node_modules: &Path,
     workspace: &Path,

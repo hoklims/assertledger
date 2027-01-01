@@ -473,6 +473,7 @@ pub(super) fn is_protected_js_global_stub_target(name: &str) -> bool {
                 | "parent"
                 | "AssertionError"
                 | "ChaiAssertionError"
+                | "JestAssertionError"
                 | "TypeError"
                 | "RangeError"
                 | "ReferenceError"
@@ -562,6 +563,7 @@ pub(super) fn is_dangerous_global_chain_member(name: &str) -> bool {
                 | "assert"
                 | "chai"
                 | "vi"
+                | "jest"
                 | "process"
                 | "Object"
                 | "Function"
@@ -580,7 +582,7 @@ pub(super) fn is_dangerous_global_chain_member(name: &str) -> bool {
 pub(super) fn is_allowed_trusted_assertion_export(spec: &str, export_name: &str) -> bool {
     match spec {
         "vitest" => matches!(export_name, "expect" | "assert" | "chai"),
-        "@vitest/expect" => export_name == "expect",
+        "@vitest/expect" | "@jest/globals" => export_name == "expect",
         "chai" => matches!(export_name, "expect" | "assert"),
         "node:assert" | "node:assert/strict" | "assert" | "assert/strict" => {
             matches!(export_name, "default" | "strict")
@@ -631,9 +633,19 @@ pub(super) fn is_dangerous_computed_key(key: &str) -> bool {
                 | "stack"
                 | "stacks"
                 | "showDiff"
+                | "matcherResult"
                 | "AssertionError"
                 | "ChaiAssertionError"
+                | "JestAssertionError"
                 | "ERR_ASSERTION"
+                | "replaceProperty"
+                | "requireActual"
+                | "requireMock"
+                | "createMockFromModule"
+                | "resetModules"
+                | "isolateModules"
+                | "isolateModulesAsync"
+                | "unstable_mockModule"
                 | "stubGlobal"
                 | "stubEnv"
                 | "unstubAllGlobals"
@@ -720,6 +732,7 @@ pub(super) fn is_forbidden_candidate_string_key(s: &str) -> bool {
                 | "prepareStackTrace"
                 | "AssertionError"
                 | "ChaiAssertionError"
+                | "JestAssertionError"
                 | "matcherResult"
                 | "stacks"
                 | "showDiff"

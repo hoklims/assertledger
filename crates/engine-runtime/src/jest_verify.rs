@@ -1,0 +1,2725 @@
+//! Native fail-closed `jest` verification adapter runner (Windows, macOS, Linux).
+//!
+//! Safety & integrity invariants:
+//! - Strictly argv-only: resolves `<repo>/node_modules/jest/bin/jest.js` (or
+//!   `jest-cli/bin/jest.js` / `NODE_PATH`) and invokes `node` directly — ZERO shells,
+//!   ZERO `.cmd`/`.bat` shims.
+//! - Preloads a controlled CommonJS freeze script (`assertledger-jest-freeze.cjs`) via
+//!   `node --require` (or `NODE_OPTIONS=--require=...` in container mode) to freeze
+//!   `node:assert` / `node:assert/strict` before Jest or user/test code runs.
+//! - Attaches a run-scoped controlled CommonJS Jest reporter (`assertledger-jest-reporter.cjs`)
+//!   that inspects Jest's in-memory `TestResult` objects directly under `--runInBand`:
+//!   1. Captures `testExecError`, `leaks`, `openHandles`, `wasInterrupted`, and
+//!      `numRuntimeErrorTestSuites`.
+//!   2. Inspects `failureDetails` proxy-safely and getter-safely for genuine Jest
+//!      `matcherResult` or Node/Chai structured `AssertionError` / `ERR_ASSERTION`
+//!      (as a secondary guard, NEVER sole authentication).
+//!   3. Extracts exact `(file, line, column)` top user-code V8 stack frame coordinates
+//!      strictly after `err.message` (NEVER matching forged frames inside error messages),
+//!      which Rust independently authenticates against the declared candidate file's exact
+//!      AST call site (`js_guard::source_site_is_js_assertion_call_for_path`) plus full
+//!      candidate and workspace anti-shadowing checks (`JsGuardProfile::Jest`).
+//! - `testExecError` / syntax / transform failures map to `COMPILE_FAILURE` /
+//!   `COLLECTION_FAILURE` (unattributed).
+//! - Generic `Error` / `TypeError` / hook crashes (`beforeAll`/`afterAll`/`beforeEach`/`afterEach`)
+//!   and `baseTestFiles` failures map to `PROCESS_CRASH` (unattributed) — NEVER `ASSERTION_FAILURE`.
+
+use crate::container::{ContainerBackend, ContainerExecution, run_container_execution};
+use crate::js_guard::{
+    JsGuardProfile, source_site_is_js_assertion_call_for_path,
+    workspace_shadows_js_assertion_api_with_profile,
+};
+use crate::process::{CapturedOutput, ProcessInput, ProcessOutcome, ProcessResult, run_process};
+use crate::vitest_verify::{
+    canonical_rel_key_with_case, find_vitest_node_modules, mount_vitest_node_modules,
+    stderr_indicates_unhandled_error,
+};
+use assertledger_engine::adapters::runtime_facts::{
+    RUNTIME_FACTS_VERSION, RuntimeFacts, normalize_runtime_facts,
+};
+use assertledger_engine::container::{
+    CONTAINER_ASSET_DIRECTORY, CONTAINER_OUT_DIR, CONTAINER_WORKSPACE, ContainerAsset,
+};
+use indexmap::IndexMap;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const CONTROLLED_REPORT_MAXIMUM_BYTES: usize = 8 * 1024 * 1024;
+const CONTROLLED_META_MAXIMUM_BYTES: usize = 512 * 1024;
+
+const JEST_REPORT_NAME: &str = "jest-report.json";
+const JEST_META_NAME: &str = "jest-meta.json";
+const JEST_REPORTER_ASSET: &str = "assertledger-jest-reporter.cjs";
+const JEST_FREEZE_ASSET: &str = "assertledger-jest-freeze.cjs";
+
+/// Controlled CommonJS preload loaded via `node --require` before `jest.js`.
+/// Freezes Node's built-in `node:assert` / `node:assert/strict` namespaces before any
+/// workspace or candidate code runs so mutating `assert.equal` fails immediately.
+const JEST_FREEZE_PRELOAD_SOURCE: &str = r#""use strict";
+const nodeAssert = require("node:assert");
+const nodeAssertStrict = require("node:assert/strict");
+try { Object.freeze(nodeAssertStrict); } catch {}
+try { Object.freeze(nodeAssert); } catch {}
+try { if (nodeAssert && nodeAssert.strict) Object.freeze(nodeAssert.strict); } catch {}
+"#;
+
+/// Controlled CommonJS Jest reporter attached via `--reporters=default --reporters=<path>`.
+const JEST_META_REPORTER_SOURCE: &str = r#""use strict";
+const { writeFileSync } = require("node:fs");
+const { types: utilTypes } = require("node:util");
+const outPath = process.env.ASSERTLEDGER_JEST_META_FILE;
+
+function hasProxyInChain(obj) {
+  let cur = obj;
+  let hops = 0;
+  while (cur && (typeof cur === "object" || typeof cur === "function") && hops < 32) {
+    if (utilTypes.isProxy(cur)) return true;
+    try {
+      cur = Object.getPrototypeOf(cur);
+    } catch {
+      return true;
+    }
+    hops++;
+  }
+  return false;
+}
+
+function getOwnDataProperty(obj, key) {
+  if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return undefined;
+  let cur = obj;
+  let hops = 0;
+  while (cur && (typeof cur === "object" || typeof cur === "function") && hops < 32) {
+    if (utilTypes.isProxy(cur)) return undefined;
+    let desc;
+    try {
+      desc = Object.getOwnPropertyDescriptor(cur, key);
+    } catch {
+      return undefined;
+    }
+    if (desc) {
+      if ("get" in desc || "set" in desc) return undefined;
+      return desc.value;
+    }
+    try {
+      cur = Object.getPrototypeOf(cur);
+    } catch {
+      return undefined;
+    }
+    hops++;
+  }
+  return undefined;
+}
+
+function unwrapFailureError(detail) {
+  if (!detail || typeof detail !== "object" || hasProxyInChain(detail)) return null;
+  const inner = getOwnDataProperty(detail, "error");
+  if (inner && typeof inner === "object" && !hasProxyInChain(inner)) {
+    return { err: inner, outer: detail };
+  }
+  return { err: detail, outer: detail };
+}
+
+function hasValidMatcherResult(obj) {
+  const mr = getOwnDataProperty(obj, "matcherResult");
+  if (!mr || typeof mr !== "object" || hasProxyInChain(mr)) return false;
+  const pass = getOwnDataProperty(mr, "pass");
+  const message = getOwnDataProperty(mr, "message");
+  return (
+    typeof pass === "boolean" &&
+    (typeof message === "function" || typeof message === "string")
+  );
+}
+
+function isStructuredAssertionError(detail) {
+  const pair = unwrapFailureError(detail);
+  if (!pair) return false;
+  const { err, outer } = pair;
+  if (hasValidMatcherResult(err) || (outer !== err && hasValidMatcherResult(outer))) {
+    return true;
+  }
+  const name = getOwnDataProperty(err, "name");
+  if (name !== "AssertionError" && name !== "ChaiAssertionError") return false;
+  if (getOwnDataProperty(err, "code") === "ERR_ASSERTION") return true;
+  if (typeof getOwnDataProperty(err, "showDiff") === "boolean") return true;
+  if (
+    Object.prototype.hasOwnProperty.call(err, "actual") &&
+    Object.prototype.hasOwnProperty.call(err, "expected")
+  ) {
+    return true;
+  }
+  const op = getOwnDataProperty(err, "operator");
+  if (typeof op === "string" && op.length > 0) return true;
+  return false;
+}
+
+function parseFrameLine(trimmed) {
+  if (!trimmed.startsWith("at ")) return null;
+  let loc = trimmed.slice(3).trim();
+  if (loc.startsWith("async ")) {
+    loc = loc.slice("async ".length).trim();
+  }
+  if (loc.endsWith(")")) {
+    let depth = 0;
+    let openIdx = -1;
+    for (let i = loc.length - 1; i >= 0; i--) {
+      const ch = loc[i];
+      if (ch === ")") {
+        depth++;
+      } else if (ch === "(") {
+        depth--;
+        if (depth === 0) {
+          openIdx = i;
+          break;
+        }
+      }
+    }
+    if (openIdx > 0 && loc[openIdx - 1] === " ") {
+      loc = loc.slice(openIdx + 1, -1).trim();
+    } else {
+      const fallbackSep = loc.indexOf(" (");
+      if (fallbackSep > 0) {
+        loc = loc.slice(fallbackSep + 2, -1).trim();
+      } else {
+        return null;
+      }
+    }
+  }
+  const m = loc.match(/^(.*):(\d+):(\d+)$/);
+  if (!m) return null;
+  let file = m[1].trim();
+  const line = Number(m[2]);
+  const column = Number(m[3]);
+  if (!file || !Number.isFinite(line) || !Number.isFinite(column) || line <= 0 || column <= 0) {
+    return null;
+  }
+  if (file.startsWith("file:///")) {
+    try {
+      file = decodeURIComponent(file.slice("file:///".length));
+    } catch {
+      file = file.slice("file:///".length);
+    }
+    if (!/^[A-Za-z]:/.test(file)) {
+      file = "/" + file;
+    }
+  }
+  if (
+    file === "<anonymous>" ||
+    file.startsWith("node:") ||
+    file.startsWith("internal/") ||
+    file.includes("node_modules/") ||
+    file.includes("node_modules\\") ||
+    file.endsWith("assertledger-jest-reporter.cjs") ||
+    file.endsWith("assertledger-jest-freeze.cjs")
+  ) {
+    return null;
+  }
+  return { file, line, column };
+}
+
+function extractUserFrameFromV8Stack(detail) {
+  const pair = unwrapFailureError(detail);
+  if (!pair) return null;
+  const { err, outer } = pair;
+  const rawStack =
+    typeof err.stack === "string" && err.stack.length > 0
+      ? err.stack
+      : typeof outer.stack === "string"
+        ? outer.stack
+        : "";
+  if (!rawStack) return null;
+  const msg =
+    typeof err.message === "string" && err.message.length > 0
+      ? err.message
+      : typeof outer.message === "string"
+        ? outer.message
+        : "";
+  let body = rawStack;
+  if (msg.length > 0) {
+    const idx = body.indexOf(msg);
+    if (idx >= 0) {
+      body = body.slice(idx + msg.length);
+    } else {
+      const nl = body.indexOf("\n");
+      if (nl >= 0) {
+        body = body.slice(nl + 1);
+      }
+    }
+  } else {
+    const nl = body.indexOf("\n");
+    if (nl >= 0) {
+      body = body.slice(nl + 1);
+    }
+  }
+  for (const rawLine of body.split(/\r?\n/)) {
+    const parsed = parseFrameLine(rawLine.trim());
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+class AssertLedgerJestReporter {
+  constructor() {
+    this.suitesByFile = {};
+    this.wasInterrupted = false;
+    this.numRuntimeErrorTestSuites = 0;
+    this.openHandleCount = 0;
+  }
+
+  _recordSuite(testResult) {
+    if (!testResult || typeof testResult !== "object") return;
+    const filePath = typeof testResult.testFilePath === "string" ? testResult.testFilePath : "";
+    if (!filePath) return;
+    const hasTestExecError = Boolean(testResult.testExecError);
+    let testExecErrorMessage = "";
+    if (testResult.testExecError && typeof testResult.testExecError === "object") {
+      if (typeof testResult.testExecError.message === "string") {
+        testExecErrorMessage = testResult.testExecError.message;
+      } else if (typeof testResult.testExecError.stack === "string") {
+        testExecErrorMessage = testResult.testExecError.stack;
+      }
+    } else if (typeof testResult.testExecError === "string") {
+      testExecErrorMessage = testResult.testExecError;
+    }
+    const leaks = Boolean(testResult.leaks);
+    const suiteOpenHandles = Array.isArray(testResult.openHandles)
+      ? testResult.openHandles.length
+      : 0;
+    const failedTests = [];
+    const assertions = Array.isArray(testResult.testResults) ? testResult.testResults : [];
+    for (const tc of assertions) {
+      if (!tc || tc.status !== "failed") continue;
+      const details = Array.isArray(tc.failureDetails) ? tc.failureDetails : [];
+      const allStructured =
+        details.length > 0 && details.every((d) => isStructuredAssertionError(d));
+      const frameLocations = [];
+      let allHaveFrames = details.length > 0;
+      for (const d of details) {
+        const frame = extractUserFrameFromV8Stack(d);
+        if (!frame || frame.column <= 0) {
+          allHaveFrames = false;
+        } else {
+          frameLocations.push({
+            file: frame.file,
+            line: frame.line,
+            column: frame.column,
+          });
+        }
+      }
+      failedTests.push({
+        allStructuredAssertions: allStructured,
+        allHaveUserFrames: allHaveFrames,
+        frameLocations,
+      });
+    }
+    this.suitesByFile[filePath] = {
+      hasTestExecError,
+      testExecErrorMessage,
+      leaks,
+      openHandleCount: suiteOpenHandles,
+      failedTests,
+    };
+  }
+
+  onTestResult(_test, testResult) {
+    this._recordSuite(testResult);
+  }
+
+  onRunComplete(_contexts, results) {
+    if (results && typeof results === "object") {
+      this.wasInterrupted = Boolean(results.wasInterrupted);
+      if (typeof results.numRuntimeErrorTestSuites === "number") {
+        this.numRuntimeErrorTestSuites = results.numRuntimeErrorTestSuites;
+      }
+      if (Array.isArray(results.openHandles)) {
+        this.openHandleCount = results.openHandles.length;
+      }
+      if (Array.isArray(results.testResults)) {
+        for (const tr of results.testResults) {
+          this._recordSuite(tr);
+        }
+      }
+    }
+    this._flush();
+  }
+
+  _flush() {
+    if (outPath) {
+      writeFileSync(
+        outPath,
+        JSON.stringify({
+          reporterRan: true,
+          wasInterrupted: this.wasInterrupted,
+          numRuntimeErrorTestSuites: this.numRuntimeErrorTestSuites,
+          openHandleCount: this.openHandleCount,
+          suitesByFile: this.suitesByFile,
+        })
+      );
+    }
+  }
+}
+
+module.exports = AssertLedgerJestReporter;
+"#;
+
+#[derive(Debug, Clone)]
+pub struct JestVerifyOutcome {
+    pub outcome: String,
+    pub tests_discovered: u64,
+    pub candidate_tests_discovered: u64,
+    pub attributed: bool,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    pub stdout_digest: String,
+    pub stderr_digest: String,
+    pub diagnostic: Option<String>,
+}
+
+pub struct JestVerifyRequest<'a> {
+    pub adapter_exec: &'a str,
+    pub base_test_files: &'a [String],
+    pub config_path: Option<&'a str>,
+    pub cand_files: &'a [Value],
+    pub has_candidate: bool,
+    pub repo_root: &'a Path,
+    pub workspace: &'a Path,
+    pub run_dir: &'a Path,
+    pub env_map: &'a IndexMap<String, String>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: usize,
+    pub container_backend: Option<&'a ContainerBackend>,
+}
+
+#[derive(Debug, Clone)]
+struct ReporterFrameLocation {
+    file: String,
+    line: usize,
+    column: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ReporterFailedTest {
+    all_structured_assertions: bool,
+    all_have_user_frames: bool,
+    frame_locations: Vec<ReporterFrameLocation>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReporterSuiteMeta {
+    has_test_exec_error: bool,
+    test_exec_error_message: String,
+    leaks: bool,
+    open_handle_count: u64,
+    failed_tests: Vec<ReporterFailedTest>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct JestReporterMeta {
+    was_interrupted: bool,
+    num_runtime_error_test_suites: u64,
+    open_handle_count: u64,
+    suites_by_file: HashMap<String, ReporterSuiteMeta>,
+}
+
+struct JestRunOutput {
+    resolved_exec: String,
+    proc_res: ProcessResult,
+    container_report_bytes: Option<Vec<u8>>,
+    container_meta_bytes: Option<Vec<u8>>,
+    local_report_path: Option<PathBuf>,
+    local_meta_path: Option<PathBuf>,
+}
+
+struct JestClassifyInput<'a> {
+    report: &'a Value,
+    meta: &'a JestReporterMeta,
+    cand_rel_paths: &'a [String],
+    cand_sources: &'a HashMap<String, String>,
+    has_candidate: bool,
+    disk_workspace: &'a Path,
+    report_workspace: &'a Path,
+    case_insensitive: bool,
+    proc_res: &'a ProcessResult,
+}
+
+struct SuiteAuthContext<'a> {
+    meta: &'a JestReporterMeta,
+    cand_keys: &'a HashSet<String>,
+    cand_sources: &'a HashMap<String, String>,
+    has_candidate: bool,
+    assertion_api_shadowed: bool,
+    report_workspace: &'a Path,
+    case_insensitive: bool,
+}
+
+struct SuiteTally {
+    tests_discovered: u64,
+    candidate_tests_discovered: u64,
+    candidate_failure_count: u64,
+    candidate_owned_failures: u64,
+    candidate_compile_failure_count: u64,
+    candidate_collection_failure_count: f64,
+    non_candidate_failure_count: u64,
+    suite_exec_errors_recorded: u64,
+    observed_files: HashSet<String>,
+    discovered_cand_files: HashSet<String>,
+    attribution_diag: Option<String>,
+}
+
+fn summarize_text(text: &str) -> String {
+    crate::cargo_verify::summarize_output_lines(text, 3, 240)
+}
+
+fn jest_outcome_from_process(
+    outcome: &str,
+    proc_res: &ProcessResult,
+    diagnostic: Option<String>,
+) -> JestVerifyOutcome {
+    JestVerifyOutcome {
+        outcome: outcome.to_string(),
+        tests_discovered: 0,
+        candidate_tests_discovered: 0,
+        attributed: false,
+        duration_ms: proc_res.duration_ms,
+        exit_code: proc_res.exit_code,
+        stdout_digest: proc_res.stdout.digest.clone(),
+        stderr_digest: proc_res.stderr.digest.clone(),
+        diagnostic,
+    }
+}
+
+fn infra_with_diag(proc_res: &ProcessResult, message: &str) -> JestVerifyOutcome {
+    let stderr_hint = summarize_text(&proc_res.stderr.text);
+    let diag = if stderr_hint.is_empty() {
+        message.to_string()
+    } else {
+        format!("{message}; stderr: {stderr_hint}")
+    };
+    jest_outcome_from_process("INFRA_ERROR", proc_res, Some(diag))
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    if !input.contains('\u{1b}') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.next() == Some('[') {
+                for esc_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&esc_ch) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_jest_compile_error(message: &str) -> bool {
+    message.contains("SyntaxError")
+        || message.contains("Transform failed")
+        || message.contains("Unexpected token")
+        || message.contains("Parse error")
+        || message.contains("Jest encountered an unexpected token")
+        || message.contains("Cannot use import statement outside a module")
+        || message.contains("TS2")
+        || message.contains("TSError")
+}
+
+fn stderr_indicates_jest_unhandled_error(stderr: &str) -> bool {
+    stderr_indicates_unhandled_error(stderr)
+        || stderr.contains("UnhandledPromiseRejection")
+        || stderr.contains("ERR_UNHANDLED_REJECTION")
+}
+
+fn jest_failure_message_headers_are_assertions(failure_messages: &[String]) -> bool {
+    if failure_messages.is_empty() {
+        return false;
+    }
+    let crash_prefixes = [
+        "TypeError:",
+        "ReferenceError:",
+        "RangeError:",
+        "SyntaxError:",
+        "URIError:",
+        "EvalError:",
+        "Exceeded timeout of",
+        "Test timed out",
+        "Unhandled Error",
+        "thrown:",
+    ];
+    for msg in failure_messages {
+        let clean = strip_ansi_sequences(msg);
+        let Some(first_line) = clean.lines().map(str::trim).find(|l| !l.is_empty()) else {
+            return false;
+        };
+        if crash_prefixes.iter().any(|p| first_line.starts_with(p)) {
+            return false;
+        }
+        let is_assertion = first_line.starts_with("AssertionError")
+            || first_line.starts_with("ChaiAssertionError")
+            || first_line.starts_with("JestAssertionError")
+            || first_line.contains("AssertionError [ERR_ASSERTION]")
+            || first_line.starts_with("Error: expect(")
+            || first_line.starts_with("expect(")
+            || first_line.starts_with("Error: expect.")
+            || first_line.starts_with("expect.");
+        if !is_assertion {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_frame_locations(
+    arr: &[Value],
+    workspace: &Path,
+    case_insensitive: bool,
+) -> Vec<ReporterFrameLocation> {
+    arr.iter()
+        .filter_map(|loc| {
+            let file = loc.get("file").and_then(Value::as_str)?;
+            let line = usize::try_from(loc.get("line").and_then(Value::as_u64)?).ok()?;
+            let column = usize::try_from(loc.get("column").and_then(Value::as_u64)?).ok()?;
+            if line == 0 || column == 0 {
+                return None;
+            }
+            Some(ReporterFrameLocation {
+                file: canonical_rel_key_with_case(file, workspace, case_insensitive),
+                line,
+                column,
+            })
+        })
+        .collect()
+}
+
+fn parse_suite_meta(
+    val: &Value,
+    workspace: &Path,
+    case_insensitive: bool,
+) -> Option<ReporterSuiteMeta> {
+    let obj = val.as_object()?;
+    let has_test_exec_error = obj
+        .get("hasTestExecError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let test_exec_error_message = obj
+        .get("testExecErrorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let leaks = obj.get("leaks").and_then(Value::as_bool).unwrap_or(false);
+    let open_handle_count = obj
+        .get("openHandleCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let failed_tests = obj
+        .get("failedTests")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|item| {
+                    let all_structured = item
+                        .get("allStructuredAssertions")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let all_frames = item
+                        .get("allHaveUserFrames")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let frame_locations = item
+                        .get("frameLocations")
+                        .and_then(Value::as_array)
+                        .map(|farr| parse_frame_locations(farr, workspace, case_insensitive))
+                        .unwrap_or_default();
+                    ReporterFailedTest {
+                        all_structured_assertions: all_structured,
+                        all_have_user_frames: all_frames,
+                        frame_locations,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ReporterSuiteMeta {
+        has_test_exec_error,
+        test_exec_error_message,
+        leaks,
+        open_handle_count,
+        failed_tests,
+    })
+}
+
+fn parse_jest_reporter_meta_with_case(
+    raw: &Value,
+    workspace: &Path,
+    case_insensitive: bool,
+) -> Option<JestReporterMeta> {
+    let obj = raw.as_object()?;
+    if obj.get("reporterRan").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let was_interrupted = obj
+        .get("wasInterrupted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let num_runtime_error_test_suites = obj
+        .get("numRuntimeErrorTestSuites")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let open_handle_count = obj
+        .get("openHandleCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut suites_by_file = HashMap::new();
+    if let Some(map) = obj.get("suitesByFile").and_then(Value::as_object) {
+        for (raw_file, suite_val) in map {
+            if let Some(suite_meta) = parse_suite_meta(suite_val, workspace, case_insensitive) {
+                let key = canonical_rel_key_with_case(raw_file, workspace, case_insensitive);
+                suites_by_file.insert(key, suite_meta);
+            }
+        }
+    }
+    Some(JestReporterMeta {
+        was_interrupted,
+        num_runtime_error_test_suites,
+        open_handle_count,
+        suites_by_file,
+    })
+}
+
+fn is_shell_shim_executable(exec: &str) -> bool {
+    let lower = exec.to_ascii_lowercase();
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+fn is_js_entry_script(exec: &str) -> bool {
+    let lower = exec.to_ascii_lowercase();
+    lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs")
+}
+
+fn find_jest_script_in_dir(base_nm: &Path) -> Option<PathBuf> {
+    for rel in [
+        Path::new("jest").join("bin").join("jest.js"),
+        Path::new("jest-cli").join("bin").join("jest.js"),
+    ] {
+        let candidate = base_nm.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_jest_entry_script(
+    adapter_exec: &str,
+    repo_node_modules: Option<&Path>,
+    env_map: &IndexMap<String, String>,
+) -> Option<PathBuf> {
+    if is_js_entry_script(adapter_exec) {
+        let direct = Path::new(adapter_exec);
+        if direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+    }
+    if adapter_exec != "jest" {
+        return None;
+    }
+    if let Some(nm) = repo_node_modules
+        && let Some(found) = find_jest_script_in_dir(nm)
+    {
+        return Some(found);
+    }
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    if let Some(node_path) = env_map.get("NODE_PATH") {
+        for entry in node_path.split(sep) {
+            let trimmed = entry.trim();
+            if !trimmed.is_empty()
+                && let Some(found) = find_jest_script_in_dir(Path::new(trimmed))
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn format_node_options_require(existing: Option<&str>, preload_path: &str) -> String {
+    let flag = if preload_path.contains(' ') {
+        format!("--require=\"{preload_path}\"")
+    } else {
+        format!("--require={preload_path}")
+    };
+    match existing.map(str::trim) {
+        Some(prev) if !prev.is_empty() => format!("{prev} {flag}"),
+        _ => flag,
+    }
+}
+
+fn build_jest_cli_args(
+    report_path: &str,
+    reporter_path: &str,
+    safe_cfg: Option<&str>,
+    normalized_test_files: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        "--runInBand".to_string(),
+        "--no-cache".to_string(),
+        "--watchAll=false".to_string(),
+        "--runTestsByPath".to_string(),
+        "--json".to_string(),
+        format!("--outputFile={report_path}"),
+        "--reporters=default".to_string(),
+        format!("--reporters={reporter_path}"),
+    ];
+    if let Some(cfg) = safe_cfg {
+        args.push("--config".to_string());
+        args.push(cfg.to_string());
+    }
+    args.extend(normalized_test_files.iter().cloned());
+    args
+}
+
+async fn run_jest_in_container(
+    backend: &ContainerBackend,
+    req: &JestVerifyRequest<'_>,
+    safe_cfg: Option<&str>,
+    normalized_test_files: &[String],
+) -> Result<JestRunOutput, String> {
+    let report_in_container = format!("{CONTAINER_OUT_DIR}/{JEST_REPORT_NAME}");
+    let reporter_in_container = format!("{CONTAINER_ASSET_DIRECTORY}/{JEST_REPORTER_ASSET}");
+    let preload_in_container = format!("{CONTAINER_ASSET_DIRECTORY}/{JEST_FREEZE_ASSET}");
+    let args = build_jest_cli_args(
+        &report_in_container,
+        &reporter_in_container,
+        safe_cfg,
+        normalized_test_files,
+    );
+
+    let mut env = IndexMap::new();
+    let declared_env: HashMap<&str, &str> = backend
+        .isolation
+        .environment
+        .iter()
+        .map(|e| (e.name.as_str(), e.value.as_str()))
+        .collect();
+    for (k, v) in [
+        ("HOME", "/tmp"),
+        ("TMPDIR", "/tmp"),
+        ("XDG_CACHE_HOME", "/tmp/.cache"),
+    ] {
+        if !declared_env.contains_key(k) {
+            env.insert(k.to_string(), v.to_string());
+        }
+    }
+    env.insert(
+        "ASSERTLEDGER_JEST_META_FILE".to_string(),
+        format!("{CONTAINER_OUT_DIR}/{JEST_META_NAME}"),
+    );
+    let node_opts = format_node_options_require(
+        declared_env.get("NODE_OPTIONS").copied(),
+        &preload_in_container,
+    );
+    env.insert("NODE_OPTIONS".to_string(), node_opts);
+    env.insert("CI".to_string(), "true".to_string());
+    env.insert("NO_COLOR".to_string(), "1".to_string());
+    env.insert("FORCE_COLOR".to_string(), "0".to_string());
+
+    let exec = ContainerExecution {
+        workspace: req.workspace.to_string_lossy().into_owned(),
+        reporter_source: None,
+        assets: vec![
+            ContainerAsset {
+                name: JEST_REPORTER_ASSET.to_string(),
+                content: JEST_META_REPORTER_SOURCE.to_string(),
+            },
+            ContainerAsset {
+                name: JEST_FREEZE_ASSET.to_string(),
+                content: JEST_FREEZE_PRELOAD_SOURCE.to_string(),
+            },
+        ],
+        executable: req.adapter_exec.to_string(),
+        args,
+        environment: env,
+        timeout_ms: req.timeout_ms,
+        maximum_output_bytes: req.max_output_bytes,
+        result_maximum_bytes: Some(CONTROLLED_REPORT_MAXIMUM_BYTES),
+        result_files: vec![JEST_REPORT_NAME.to_string(), JEST_META_NAME.to_string()],
+    };
+    let mut exec_res =
+        run_container_execution(backend, &exec, &req.run_dir.to_string_lossy()).await?;
+    let container_report_bytes = exec_res.results.remove(JEST_REPORT_NAME);
+    let container_meta_bytes = exec_res.results.remove(JEST_META_NAME);
+    Ok(JestRunOutput {
+        resolved_exec: req.adapter_exec.to_string(),
+        proc_res: exec_res.process,
+        container_report_bytes,
+        container_meta_bytes,
+        local_report_path: None,
+        local_meta_path: None,
+    })
+}
+
+async fn run_jest_locally(
+    req: &JestVerifyRequest<'_>,
+    safe_cfg: Option<&str>,
+    normalized_test_files: &[String],
+    canonical_workspace: &Path,
+) -> Result<JestRunOutput, String> {
+    let report_path = req.run_dir.join(JEST_REPORT_NAME);
+    let meta_path = req.run_dir.join(JEST_META_NAME);
+    let reporter_path = req.run_dir.join(JEST_REPORTER_ASSET);
+    let preload_path = req.run_dir.join(JEST_FREEZE_ASSET);
+    let _ = std::fs::remove_file(&report_path);
+    let _ = std::fs::remove_file(&meta_path);
+    std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).map_err(|e| e.to_string())?;
+    std::fs::write(&preload_path, JEST_FREEZE_PRELOAD_SOURCE).map_err(|e| e.to_string())?;
+
+    let repo_node_modules = find_vitest_node_modules(req.repo_root);
+    let _mounted_node_modules = repo_node_modules
+        .as_deref()
+        .map(|nm| mount_vitest_node_modules(req.repo_root, nm, canonical_workspace));
+
+    let entry_script =
+        resolve_jest_entry_script(req.adapter_exec, repo_node_modules.as_deref(), req.env_map);
+    let (resolved_exec, mut args) = if let Some(jest_js) = entry_script {
+        (
+            "node".to_string(),
+            vec![
+                "--require".to_string(),
+                preload_path.to_string_lossy().into_owned(),
+                jest_js.to_string_lossy().into_owned(),
+            ],
+        )
+    } else {
+        (req.adapter_exec.to_string(), Vec::new())
+    };
+
+    args.extend(build_jest_cli_args(
+        &report_path.to_string_lossy(),
+        &reporter_path.to_string_lossy(),
+        safe_cfg,
+        normalized_test_files,
+    ));
+
+    let mut env = req.env_map.clone();
+    if let Some(ref nm) = repo_node_modules
+        && !env.contains_key("NODE_PATH")
+    {
+        env.insert("NODE_PATH".to_string(), nm.to_string_lossy().into_owned());
+    }
+    env.insert(
+        "ASSERTLEDGER_JEST_META_FILE".to_string(),
+        meta_path.to_string_lossy().into_owned(),
+    );
+    if resolved_exec != "node" {
+        let preload_str = preload_path.to_string_lossy();
+        let next_opts =
+            format_node_options_require(env.get("NODE_OPTIONS").map(String::as_str), &preload_str);
+        env.insert("NODE_OPTIONS".to_string(), next_opts);
+    }
+    env.insert("CI".to_string(), "true".to_string());
+    env.insert("NO_COLOR".to_string(), "1".to_string());
+    env.insert("FORCE_COLOR".to_string(), "0".to_string());
+
+    let proc_res = run_process(ProcessInput {
+        executable: resolved_exec.clone(),
+        args,
+        cwd: canonical_workspace.to_string_lossy().into_owned(),
+        environment: env,
+        timeout_ms: req.timeout_ms,
+        maximum_output_bytes: req.max_output_bytes,
+    })
+    .await?;
+
+    Ok(JestRunOutput {
+        resolved_exec,
+        proc_res,
+        container_report_bytes: None,
+        container_meta_bytes: None,
+        local_report_path: Some(report_path),
+        local_meta_path: Some(meta_path),
+    })
+}
+
+fn load_jest_report_and_meta(
+    run_out: &JestRunOutput,
+    is_container: bool,
+    has_candidate: bool,
+    report_workspace: &Path,
+    case_insensitive: bool,
+) -> Result<(Value, JestReporterMeta), Box<JestVerifyOutcome>> {
+    let proc_res = &run_out.proc_res;
+    let report_read_res: Result<Vec<u8>, String> = if is_container {
+        run_out
+            .container_report_bytes
+            .clone()
+            .ok_or_else(|| "missing container Jest JSON report".to_string())
+    } else {
+        std::fs::read(
+            run_out
+                .local_report_path
+                .as_deref()
+                .unwrap_or(Path::new("")),
+        )
+        .map_err(|e| e.to_string())
+    };
+    let report_bytes = match report_read_res {
+        Ok(b) if b.len() <= CONTROLLED_REPORT_MAXIMUM_BYTES => b,
+        Ok(b) => {
+            return Err(Box::new(infra_with_diag(
+                proc_res,
+                &format!("jest JSON report exceeded maximum size ({} bytes)", b.len()),
+            )));
+        }
+        Err(err) => {
+            if has_candidate
+                && proc_res.exit_code != Some(0)
+                && is_jest_compile_error(&proc_res.stderr.text)
+            {
+                return Err(Box::new(jest_outcome_from_process(
+                    "COMPILE_FAILURE",
+                    proc_res,
+                    None,
+                )));
+            }
+            return Err(Box::new(infra_with_diag(
+                proc_res,
+                &format!("jest did not produce JSON report ({err})"),
+            )));
+        }
+    };
+    let report: Value = serde_json::from_slice(&report_bytes).map_err(|err| {
+        Box::new(infra_with_diag(
+            proc_res,
+            &format!("jest JSON report is not valid JSON ({err})"),
+        ))
+    })?;
+
+    let meta_read_res: Result<Vec<u8>, String> = if is_container {
+        run_out
+            .container_meta_bytes
+            .clone()
+            .ok_or_else(|| "missing container Jest meta report".to_string())
+    } else {
+        std::fs::read(run_out.local_meta_path.as_deref().unwrap_or(Path::new("")))
+            .map_err(|e| e.to_string())
+    };
+    let meta = match meta_read_res {
+        Ok(b) if b.len() <= CONTROLLED_META_MAXIMUM_BYTES => serde_json::from_slice::<Value>(&b)
+            .ok()
+            .and_then(|v| {
+                parse_jest_reporter_meta_with_case(&v, report_workspace, case_insensitive)
+            })
+            .ok_or_else(|| {
+                Box::new(infra_with_diag(
+                    proc_res,
+                    "jest controlled reporter metadata was invalid",
+                ))
+            })?,
+        _ => {
+            return Err(Box::new(infra_with_diag(
+                proc_res,
+                "jest controlled reporter did not emit metadata (runner-level errors cannot be audited)",
+            )));
+        }
+    };
+    Ok((report, meta))
+}
+
+fn validate_jest_inputs(
+    req: &JestVerifyRequest<'_>,
+    test_files: &[String],
+) -> Result<(Option<String>, Vec<String>), String> {
+    if is_shell_shim_executable(req.adapter_exec) {
+        return Err("JEST_SHELL_SHIM_FORBIDDEN".to_string());
+    }
+    let safe_cfg = match req.config_path {
+        Some(cfg) => {
+            let safe =
+                assertledger_engine::common::assert_safe_relative_path(cfg, &[".".to_string()])?;
+            if safe.starts_with('-') {
+                return Err("JEST_CONFIG_PATH_INVALID".to_string());
+            }
+            Some(safe)
+        }
+        None => None,
+    };
+    let mut normalized_test_files = Vec::with_capacity(test_files.len());
+    for file in test_files {
+        let safe =
+            assertledger_engine::common::assert_safe_relative_path(file, &[".".to_string()])?;
+        if safe.starts_with('-') {
+            return Err("JEST_TEST_FILE_INVALID".to_string());
+        }
+        normalized_test_files.push(safe);
+    }
+    Ok((safe_cfg, normalized_test_files))
+}
+
+pub async fn execute_jest_observation(
+    req: &JestVerifyRequest<'_>,
+) -> Result<JestVerifyOutcome, String> {
+    let cand_rel_paths: Vec<String> = req
+        .cand_files
+        .iter()
+        .filter_map(|f| f.get("path").and_then(Value::as_str).map(String::from))
+        .collect();
+    let mut test_files: Vec<String> = req.base_test_files.to_vec();
+    for p in &cand_rel_paths {
+        if !test_files.contains(p) {
+            test_files.push(p.clone());
+        }
+    }
+    if test_files.is_empty() {
+        return Ok(JestVerifyOutcome {
+            outcome: "NO_TEST_DISCOVERED".to_string(),
+            tests_discovered: 0,
+            candidate_tests_discovered: 0,
+            attributed: false,
+            duration_ms: 0,
+            exit_code: Some(0),
+            stdout_digest: CapturedOutput::empty().digest,
+            stderr_digest: CapturedOutput::empty().digest,
+            diagnostic: None,
+        });
+    }
+
+    let (safe_cfg, normalized_test_files) = validate_jest_inputs(req, &test_files)?;
+    let canonical_workspace = assertledger_engine::common::node_realpath(req.workspace)
+        .unwrap_or_else(|_| req.workspace.to_path_buf());
+    let is_container = req.container_backend.is_some();
+
+    let run_out = match req.container_backend {
+        Some(backend) => {
+            run_jest_in_container(backend, req, safe_cfg.as_deref(), &normalized_test_files).await?
+        }
+        None => {
+            run_jest_locally(
+                req,
+                safe_cfg.as_deref(),
+                &normalized_test_files,
+                &canonical_workspace,
+            )
+            .await?
+        }
+    };
+    let proc_res = &run_out.proc_res;
+
+    if proc_res.outcome == ProcessOutcome::Timeout {
+        return Ok(jest_outcome_from_process("TIMEOUT", proc_res, None));
+    }
+    if proc_res.outcome == ProcessOutcome::InfraError {
+        let reason = proc_res
+            .error
+            .clone()
+            .unwrap_or_else(|| "process spawn failed".to_string());
+        return Ok(jest_outcome_from_process(
+            "INFRA_ERROR",
+            proc_res,
+            Some(format!(
+                "jest failed to launch '{}': {reason} (verify jest/node executable and PATH in environmentAllowlist)",
+                run_out.resolved_exec
+            )),
+        ));
+    }
+    if proc_res.signal.is_some() || proc_res.exit_code.is_none() {
+        return Ok(jest_outcome_from_process("PROCESS_CRASH", proc_res, None));
+    }
+
+    let report_workspace: &Path = if is_container {
+        Path::new(CONTAINER_WORKSPACE)
+    } else {
+        &canonical_workspace
+    };
+    let case_insensitive = !is_container && cfg!(windows);
+    let (report, meta) = match load_jest_report_and_meta(
+        &run_out,
+        is_container,
+        req.has_candidate,
+        report_workspace,
+        case_insensitive,
+    ) {
+        Ok(loaded) => loaded,
+        Err(early) => return Ok(*early),
+    };
+
+    let cand_sources: HashMap<String, String> = req
+        .cand_files
+        .iter()
+        .filter_map(|f| {
+            let path = f.get("path").and_then(Value::as_str)?;
+            let content = f.get("content").and_then(Value::as_str)?;
+            Some((
+                canonical_rel_key_with_case(path, report_workspace, case_insensitive),
+                content.to_string(),
+            ))
+        })
+        .collect();
+
+    classify_jest_report(&JestClassifyInput {
+        report: &report,
+        meta: &meta,
+        cand_rel_paths: &cand_rel_paths,
+        cand_sources: &cand_sources,
+        has_candidate: req.has_candidate,
+        disk_workspace: &canonical_workspace,
+        report_workspace,
+        case_insensitive,
+        proc_res,
+    })
+}
+
+fn authenticate_frame_locations(
+    suite_key: &str,
+    locs: &[ReporterFrameLocation],
+    cand_keys: &HashSet<String>,
+    cand_sources: &HashMap<String, String>,
+) -> Result<(), String> {
+    for loc in locs {
+        if !cand_keys.contains(&loc.file) {
+            return Err(format!(
+                "candidate '{suite_key}': top stack frame '{}' is outside declared candidate files",
+                loc.file
+            ));
+        }
+        let is_assertion_site = cand_sources.get(&loc.file).is_some_and(|src| {
+            source_site_is_js_assertion_call_for_path(
+                src,
+                Some(Path::new(&loc.file)),
+                loc.line,
+                loc.column,
+            )
+        });
+        if !is_assertion_site {
+            return Err(format!(
+                "candidate '{suite_key}': call site {}:{}:{} is not an expect/assert assertion",
+                loc.file, loc.line, loc.column
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn authenticate_suite_candidate_failures(
+    suite_key: &str,
+    suite_cand_failures: usize,
+    suite_cand_header_ok: bool,
+    ctx: &SuiteAuthContext<'_>,
+) -> Result<(), String> {
+    if ctx.assertion_api_shadowed {
+        return Err(format!(
+            "candidate '{suite_key}': assertion API shadowed or patched in workspace/candidate"
+        ));
+    }
+    if !suite_cand_header_ok {
+        return Err(format!(
+            "candidate '{suite_key}': failure header is not a structured Jest/Node assertion"
+        ));
+    }
+    let Some(suite_meta) = ctx.meta.suites_by_file.get(suite_key) else {
+        return Err(format!(
+            "candidate '{suite_key}': missing entry in controlled Jest reporter metadata"
+        ));
+    };
+    if suite_meta.has_test_exec_error || suite_meta.leaks || suite_meta.open_handle_count > 0 {
+        return Err(format!(
+            "candidate '{suite_key}': suite reported execution error, leaks, or open handles"
+        ));
+    }
+    if suite_meta.failed_tests.len() != suite_cand_failures {
+        return Err(format!(
+            "candidate '{suite_key}': reporter recorded {} failed test(s) vs {} in JSON report",
+            suite_meta.failed_tests.len(),
+            suite_cand_failures
+        ));
+    }
+    for r in &suite_meta.failed_tests {
+        if !r.all_structured_assertions {
+            return Err(format!(
+                "candidate '{suite_key}': reporter error is not a structured Jest/Node assertion"
+            ));
+        }
+        if !r.all_have_user_frames || r.frame_locations.is_empty() {
+            return Err(format!(
+                "candidate '{suite_key}': no user stack frame extracted from error stack"
+            ));
+        }
+        authenticate_frame_locations(
+            suite_key,
+            &r.frame_locations,
+            ctx.cand_keys,
+            ctx.cand_sources,
+        )?;
+    }
+    Ok(())
+}
+
+fn record_empty_suite_failure(is_cand: bool, combined_msg: &str, tally: &mut SuiteTally) {
+    if is_cand {
+        if is_jest_compile_error(combined_msg) {
+            tally.candidate_compile_failure_count += 1;
+        } else {
+            tally.candidate_collection_failure_count += 1.0;
+        }
+    } else {
+        tally.non_candidate_failure_count += 1;
+    }
+}
+
+fn record_suite_hook_or_exec_failure(
+    suite_key: &str,
+    is_cand: bool,
+    combined_msg: &str,
+    tally: &mut SuiteTally,
+) {
+    if is_cand {
+        if is_jest_compile_error(combined_msg) {
+            tally.candidate_compile_failure_count += 1;
+        } else {
+            tally.candidate_failure_count += 1;
+            tally.attribution_diag.get_or_insert_with(|| {
+                format!(
+                    "candidate '{suite_key}': suite-level execution or hook failure (unattributed)"
+                )
+            });
+        }
+    } else {
+        tally.non_candidate_failure_count += 1;
+    }
+}
+
+fn tally_jest_suite(suite: &Value, ctx: &SuiteAuthContext<'_>, tally: &mut SuiteTally) {
+    let raw_name = suite.get("name").and_then(Value::as_str).unwrap_or("");
+    let suite_key =
+        canonical_rel_key_with_case(raw_name, ctx.report_workspace, ctx.case_insensitive);
+    if !suite_key.is_empty() {
+        tally.observed_files.insert(suite_key.clone());
+    }
+    let is_cand = ctx.has_candidate && ctx.cand_keys.contains(&suite_key);
+    let suite_status = suite.get("status").and_then(Value::as_str).unwrap_or("");
+    let suite_msg = suite.get("message").and_then(Value::as_str).unwrap_or("");
+    let assertions = suite
+        .get("assertionResults")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let suite_meta = ctx.meta.suites_by_file.get(&suite_key);
+    let has_exec_err = suite_meta.is_some_and(|m| m.has_test_exec_error)
+        || suite_msg.contains("Test suite failed to run");
+    let has_leaks_or_handles = suite_meta.is_some_and(|m| m.leaks || m.open_handle_count > 0);
+    let combined_msg = match suite_meta {
+        Some(m) if !m.test_exec_error_message.is_empty() => {
+            format!("{}\n{}", m.test_exec_error_message, suite_msg)
+        }
+        _ => suite_msg.to_string(),
+    };
+    if has_exec_err {
+        tally.suite_exec_errors_recorded += 1;
+    }
+
+    if (suite_status == "failed" || has_exec_err) && assertions.is_empty() {
+        record_empty_suite_failure(is_cand, &combined_msg, tally);
+        return;
+    }
+
+    let mut suite_cand_failures = 0usize;
+    let mut suite_non_cand_failures = 0usize;
+    let mut suite_cand_header_ok = true;
+    for test_case in assertions {
+        let status = test_case
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(status, "pending" | "skipped" | "todo") {
+            continue;
+        }
+        tally.tests_discovered += 1;
+        if is_cand {
+            tally.candidate_tests_discovered += 1;
+            tally.discovered_cand_files.insert(suite_key.clone());
+        }
+        if status == "failed" {
+            let messages: Vec<String> = test_case
+                .get("failureMessages")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if is_cand {
+                tally.candidate_failure_count += 1;
+                suite_cand_failures += 1;
+                if !jest_failure_message_headers_are_assertions(&messages) {
+                    suite_cand_header_ok = false;
+                }
+            } else {
+                tally.non_candidate_failure_count += 1;
+                suite_non_cand_failures += 1;
+            }
+        }
+    }
+
+    let has_suite_level_crash = has_exec_err
+        || has_leaks_or_handles
+        || (suite_status == "failed" && suite_cand_failures == 0 && suite_non_cand_failures == 0);
+    if has_suite_level_crash {
+        record_suite_hook_or_exec_failure(&suite_key, is_cand, &combined_msg, tally);
+        return;
+    }
+
+    if is_cand && suite_cand_failures > 0 {
+        match authenticate_suite_candidate_failures(
+            &suite_key,
+            suite_cand_failures,
+            suite_cand_header_ok,
+            ctx,
+        ) {
+            Ok(()) => tally.candidate_owned_failures += suite_cand_failures as u64,
+            Err(reason) => {
+                tally.attribution_diag.get_or_insert(reason);
+            }
+        }
+    }
+}
+
+fn format_jest_diagnostic(
+    outcome: &str,
+    proc_res: &ProcessResult,
+    tally: &SuiteTally,
+    has_unhandled: bool,
+) -> Option<String> {
+    match outcome {
+        "INFRA_ERROR" => Some(format!(
+            "jest report normalized to INFRA_ERROR (exitCode={:?}, tests={}, candTests={})",
+            proc_res.exit_code, tally.tests_discovered, tally.candidate_tests_discovered
+        )),
+        "PROCESS_CRASH" | "COMPILE_FAILURE" | "COLLECTION_FAILURE" => {
+            if let Some(reason) = &tally.attribution_diag {
+                Some(format!("jest {outcome}: {reason}"))
+            } else if has_unhandled {
+                Some(format!("jest {outcome}: unhandled runner error detected"))
+            } else if tally.non_candidate_failure_count > 0 {
+                Some(format!(
+                    "jest {outcome}: {} non-candidate test failure(s) (candTests={})",
+                    tally.non_candidate_failure_count, tally.candidate_tests_discovered
+                ))
+            } else {
+                let stderr_hint = summarize_text(&proc_res.stderr.text);
+                if stderr_hint.is_empty() {
+                    None
+                } else {
+                    Some(format!("jest {outcome}: {stderr_hint}"))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+fn classify_jest_report(input: &JestClassifyInput<'_>) -> Result<JestVerifyOutcome, String> {
+    let proc_res = input.proc_res;
+    if proc_res.signal.is_some() || proc_res.exit_code.is_none() {
+        return Ok(jest_outcome_from_process("PROCESS_CRASH", proc_res, None));
+    }
+
+    let Some(obj) = input.report.as_object() else {
+        return Ok(infra_with_diag(proc_res, "jest JSON root is not an object"));
+    };
+    let Some(success) = obj.get("success").and_then(Value::as_bool) else {
+        return Ok(infra_with_diag(
+            proc_res,
+            "jest JSON report missing boolean 'success'",
+        ));
+    };
+    let Some(test_results) = obj.get("testResults").and_then(Value::as_array) else {
+        return Ok(infra_with_diag(
+            proc_res,
+            "jest JSON report missing 'testResults' array",
+        ));
+    };
+
+    let has_global_runner_error = input.meta.was_interrupted
+        || input.meta.open_handle_count > 0
+        || obj.get("wasInterrupted").and_then(Value::as_bool) == Some(true)
+        || stderr_indicates_jest_unhandled_error(&proc_res.stderr.text);
+
+    let cand_keys: HashSet<String> = input
+        .cand_rel_paths
+        .iter()
+        .map(|p| {
+            let clean = p.replace('\\', "/");
+            let clean = clean.trim_start_matches("./");
+            if input.case_insensitive {
+                clean.to_ascii_lowercase()
+            } else {
+                clean.to_string()
+            }
+        })
+        .collect();
+
+    let assertion_api_shadowed = input.has_candidate
+        && workspace_shadows_js_assertion_api_with_profile(
+            input.disk_workspace,
+            input.cand_sources,
+            JsGuardProfile::Jest,
+        );
+
+    let auth_ctx = SuiteAuthContext {
+        meta: input.meta,
+        cand_keys: &cand_keys,
+        cand_sources: input.cand_sources,
+        has_candidate: input.has_candidate,
+        assertion_api_shadowed,
+        report_workspace: input.report_workspace,
+        case_insensitive: input.case_insensitive,
+    };
+
+    let mut tally = SuiteTally {
+        tests_discovered: 0,
+        candidate_tests_discovered: 0,
+        candidate_failure_count: 0,
+        candidate_owned_failures: 0,
+        candidate_compile_failure_count: 0,
+        candidate_collection_failure_count: if has_global_runner_error { 1.0 } else { 0.0 },
+        non_candidate_failure_count: 0,
+        suite_exec_errors_recorded: 0,
+        observed_files: HashSet::new(),
+        discovered_cand_files: HashSet::new(),
+        attribution_diag: None,
+    };
+
+    for suite in test_results {
+        tally_jest_suite(suite, &auth_ctx, &mut tally);
+    }
+
+    let report_runtime_err_suites = obj
+        .get("numRuntimeErrorTestSuites")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .max(input.meta.num_runtime_error_test_suites);
+    let unaccounted_runtime_err = report_runtime_err_suites > tally.suite_exec_errors_recorded;
+    if unaccounted_runtime_err {
+        tally.candidate_collection_failure_count += 1.0;
+    }
+
+    if input.has_candidate
+        && !cand_keys.is_empty()
+        && proc_res.exit_code != Some(0)
+        && cand_keys.iter().any(|k| !tally.observed_files.contains(k))
+    {
+        tally.candidate_collection_failure_count += 1.0;
+    }
+
+    if (proc_res.exit_code == Some(0)) != success {
+        return Ok(infra_with_diag(
+            proc_res,
+            &format!(
+                "jest report success={success} disagrees with exitCode={:?}",
+                proc_res.exit_code
+            ),
+        ));
+    }
+
+    if input.has_candidate
+        && cand_keys.len() > 1
+        && cand_keys
+            .iter()
+            .any(|k| !tally.discovered_cand_files.contains(k))
+    {
+        tally.candidate_tests_discovered = 0;
+    }
+
+    let candidate_failures_all_assertions = tally.candidate_failure_count > 0
+        && tally.candidate_owned_failures == tally.candidate_failure_count;
+
+    let facts = RuntimeFacts {
+        facts_version: RUNTIME_FACTS_VERSION.to_string(),
+        report_valid: true,
+        has_candidate: input.has_candidate,
+        process_exited_zero: proc_res.exit_code == Some(0),
+        candidate_tests_discovered: tally.candidate_tests_discovered as f64,
+        non_candidate_failure_count: tally.non_candidate_failure_count as f64,
+        candidate_collection_failure_count: tally.candidate_collection_failure_count,
+        candidate_compile_failure_count: tally.candidate_compile_failure_count as f64,
+        candidate_failure_count: tally.candidate_failure_count as f64,
+        candidate_failures_all_assertions,
+    };
+    let normalized = normalize_runtime_facts(&facts)?;
+    let diagnostic = format_jest_diagnostic(
+        normalized.outcome.as_str(),
+        proc_res,
+        &tally,
+        has_global_runner_error || unaccounted_runtime_err,
+    );
+
+    Ok(JestVerifyOutcome {
+        outcome: normalized.outcome.as_str().to_string(),
+        tests_discovered: tally.tests_discovered,
+        candidate_tests_discovered: tally.candidate_tests_discovered,
+        attributed: normalized.attributed,
+        duration_ms: proc_res.duration_ms,
+        exit_code: proc_res.exit_code,
+        stdout_digest: proc_res.stdout.digest.clone(),
+        stderr_digest: proc_res.stderr.digest.clone(),
+        diagnostic,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dummy_proc(exit_code: i32) -> ProcessResult {
+        ProcessResult {
+            outcome: if exit_code == 0 {
+                ProcessOutcome::Pass
+            } else {
+                ProcessOutcome::ProcessCrash
+            },
+            exit_code: Some(exit_code),
+            signal: None,
+            timed_out: false,
+            duration_ms: 42,
+            stdout: CapturedOutput::empty(),
+            stderr: CapturedOutput::empty(),
+            error: None,
+        }
+    }
+
+    fn meta_for_cand(
+        suite_file: &str,
+        structured: bool,
+        frame_file: &str,
+        line: usize,
+        column: usize,
+        has_exec_err: bool,
+        ws: &Path,
+    ) -> JestReporterMeta {
+        let raw = json!({
+            "reporterRan": true,
+            "wasInterrupted": false,
+            "numRuntimeErrorTestSuites": if has_exec_err { 1 } else { 0 },
+            "openHandleCount": 0,
+            "suitesByFile": {
+                suite_file: {
+                    "hasTestExecError": has_exec_err,
+                    "testExecErrorMessage": if has_exec_err { "afterAll teardown failed" } else { "" },
+                    "leaks": false,
+                    "openHandleCount": 0,
+                    "failedTests": if frame_file.is_empty() && !structured {
+                        json!([])
+                    } else {
+                        json!([{
+                            "allStructuredAssertions": structured,
+                            "allHaveUserFrames": !frame_file.is_empty(),
+                            "frameLocations": if frame_file.is_empty() {
+                                json!([])
+                            } else {
+                                json!([{ "file": frame_file, "line": line, "column": column }])
+                            }
+                        }])
+                    }
+                }
+            }
+        });
+        parse_jest_reporter_meta_with_case(&raw, ws, cfg!(windows)).unwrap()
+    }
+
+    #[test]
+    fn jest_classifier_attributes_real_assertions_and_rejects_forgery_hooks_and_base_failures() {
+        let ws = Path::new("/repo/ws");
+        let cands = vec!["tests/regression.test.js".to_string()];
+        let mut cand_sources = HashMap::new();
+        cand_sources.insert(
+            "tests/regression.test.js".to_string(),
+            concat!(
+                "const { test, expect } = require('@jest/globals');\n",
+                "test('reg', () => expect(-1).toBe(5));\n",
+            )
+            .to_string(),
+        );
+        let mut forged_sources = HashMap::new();
+        forged_sources.insert(
+            "tests/regression.test.js".to_string(),
+            concat!(
+                "const { test } = require('@jest/globals');\n",
+                "test('forged', () => { throw Object.assign(new Error('fake'), { matcherResult: { pass: false, message: () => 'fake' } }); });\n",
+            )
+            .to_string(),
+        );
+        let mut spy_expect_sources = HashMap::new();
+        spy_expect_sources.insert(
+            "tests/regression.test.js".to_string(),
+            concat!(
+                "const { test, expect, jest } = require('@jest/globals');\n",
+                "jest.spyOn(expect, 'any');\n",
+                "test('reg', () => expect(-1).toBe(5));\n",
+            )
+            .to_string(),
+        );
+
+        // 1. Genuine Jest expect().toBe() failure (including ANSI escapes in failureMessages) -> ASSERTION_FAILURE
+        let jest_assertion_report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 0,
+            "testResults": [
+                {
+                    "name": "/repo/ws/tests/base.test.js",
+                    "status": "passed",
+                    "message": "",
+                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+                },
+                {
+                    "name": "/repo/ws/tests/regression.test.js",
+                    "status": "failed",
+                    "message": "FAIL tests/regression.test.js\n  ● reg\n    expect(received).toBe(expected)",
+                    "assertionResults": [{
+                        "status": "failed",
+                        "failureMessages": ["\u{001b}[2mError: \u{001b}[22mexpect(received).toBe(expected) // Object.is equality\n\nExpected: 5\nReceived: -1"]
+                    }]
+                }
+            ]
+        });
+        // Line 2 col 30 = `toBe` in `test('reg', () => expect(-1).toBe(5));`
+        let good_meta = meta_for_cand(
+            "/repo/ws/tests/regression.test.js",
+            true,
+            "/repo/ws/tests/regression.test.js",
+            2,
+            30,
+            false,
+            ws,
+        );
+        let ok_res = classify_jest_report(&JestClassifyInput {
+            report: &jest_assertion_report,
+            meta: &good_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(ok_res.outcome, "ASSERTION_FAILURE");
+        assert!(ok_res.attributed);
+        assert_eq!(ok_res.tests_discovered, 2);
+        assert_eq!(ok_res.candidate_tests_discovered, 1);
+
+        // 2. Forged `matcherResult` -> PROCESS_CRASH (unattributed)
+        let forged_meta = meta_for_cand(
+            "/repo/ws/tests/regression.test.js",
+            true,
+            "/repo/ws/tests/regression.test.js",
+            2,
+            45,
+            false,
+            ws,
+        );
+        let forged_res = classify_jest_report(&JestClassifyInput {
+            report: &jest_assertion_report,
+            meta: &forged_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &forged_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(forged_res.outcome, "PROCESS_CRASH");
+        assert!(!forged_res.attributed);
+
+        // 3. `jest.spyOn(expect, ...)` tampering -> PROCESS_CRASH (unattributed)
+        let spy_meta = meta_for_cand(
+            "/repo/ws/tests/regression.test.js",
+            true,
+            "/repo/ws/tests/regression.test.js",
+            3,
+            30,
+            false,
+            ws,
+        );
+        let spy_res = classify_jest_report(&JestClassifyInput {
+            report: &jest_assertion_report,
+            meta: &spy_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &spy_expect_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(spy_res.outcome, "PROCESS_CRASH");
+        assert!(!spy_res.attributed);
+
+        // 4. Generic `throw new Error("boom")` -> PROCESS_CRASH (unattributed)
+        let generic_err_report = json!({
+            "success": false,
+            "testResults": [{
+                "name": "/repo/ws/tests/regression.test.js",
+                "status": "failed",
+                "message": "FAIL tests/regression.test.js",
+                "assertionResults": [{
+                    "status": "failed",
+                    "failureMessages": ["Error: boom"]
+                }]
+            }]
+        });
+        let generic_meta = meta_for_cand(
+            "/repo/ws/tests/regression.test.js",
+            false,
+            "/repo/ws/tests/regression.test.js",
+            2,
+            30,
+            false,
+            ws,
+        );
+        let generic_res = classify_jest_report(&JestClassifyInput {
+            report: &generic_err_report,
+            meta: &generic_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(generic_res.outcome, "PROCESS_CRASH");
+        assert!(!generic_res.attributed);
+
+        // 5. Production-code assertion frame (`src/calc.js`) -> PROCESS_CRASH (unattributed)
+        let prod_meta = meta_for_cand(
+            "/repo/ws/tests/regression.test.js",
+            true,
+            "/repo/ws/src/calc.js",
+            4,
+            10,
+            false,
+            ws,
+        );
+        let prod_res = classify_jest_report(&JestClassifyInput {
+            report: &jest_assertion_report,
+            meta: &prod_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(prod_res.outcome, "PROCESS_CRASH");
+        assert!(!prod_res.attributed);
+
+        // 6. Syntax / transform failure (`testExecError` + empty assertionResults) -> COMPILE_FAILURE
+        let compile_report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 1,
+            "testResults": [{
+                "name": "/repo/ws/tests/regression.test.js",
+                "status": "failed",
+                "message": "Test suite failed to run\n\nSyntaxError: Unexpected token",
+                "assertionResults": []
+            }]
+        });
+        let compile_meta = parse_jest_reporter_meta_with_case(
+            &json!({
+                "reporterRan": true,
+                "wasInterrupted": false,
+                "numRuntimeErrorTestSuites": 1,
+                "openHandleCount": 0,
+                "suitesByFile": {
+                    "/repo/ws/tests/regression.test.js": {
+                        "hasTestExecError": true,
+                        "testExecErrorMessage": "SyntaxError: Unexpected token",
+                        "leaks": false,
+                        "openHandleCount": 0,
+                        "failedTests": []
+                    }
+                }
+            }),
+            ws,
+            cfg!(windows),
+        )
+        .unwrap();
+        let compile_res = classify_jest_report(&JestClassifyInput {
+            report: &compile_report,
+            meta: &compile_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(compile_res.outcome, "COMPILE_FAILURE");
+        assert!(!compile_res.attributed);
+
+        // 7. `afterAll` crash alongside candidate assertion failure -> PROCESS_CRASH (unattributed)
+        let afterall_meta = meta_for_cand(
+            "/repo/ws/tests/regression.test.js",
+            true,
+            "/repo/ws/tests/regression.test.js",
+            2,
+            30,
+            true,
+            ws,
+        );
+        let afterall_res = classify_jest_report(&JestClassifyInput {
+            report: &jest_assertion_report,
+            meta: &afterall_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(afterall_res.outcome, "PROCESS_CRASH");
+        assert!(!afterall_res.attributed);
+
+        // 8. `baseTestFiles` failure MUST NEVER be attributed to candidate -> PROCESS_CRASH
+        let base_fail_report = json!({
+            "success": false,
+            "testResults": [
+                {
+                    "name": "/repo/ws/tests/base.test.js",
+                    "status": "failed",
+                    "message": "FAIL tests/base.test.js",
+                    "assertionResults": [{
+                        "status": "failed",
+                        "failureMessages": ["Error: expect(received).toBe(expected)"]
+                    }]
+                },
+                {
+                    "name": "/repo/ws/tests/regression.test.js",
+                    "status": "passed",
+                    "message": "",
+                    "assertionResults": [{ "status": "passed", "failureMessages": [] }]
+                }
+            ]
+        });
+        let base_fail_meta = parse_jest_reporter_meta_with_case(
+            &json!({
+                "reporterRan": true,
+                "wasInterrupted": false,
+                "numRuntimeErrorTestSuites": 0,
+                "openHandleCount": 0,
+                "suitesByFile": {
+                    "/repo/ws/tests/base.test.js": {
+                        "hasTestExecError": false,
+                        "testExecErrorMessage": "",
+                        "leaks": false,
+                        "openHandleCount": 0,
+                        "failedTests": [{
+                            "allStructuredAssertions": true,
+                            "allHaveUserFrames": true,
+                            "frameLocations": [{ "file": "/repo/ws/tests/base.test.js", "line": 2, "column": 25 }]
+                        }]
+                    }
+                }
+            }),
+            ws,
+            cfg!(windows),
+        )
+        .unwrap();
+        let base_fail_res = classify_jest_report(&JestClassifyInput {
+            report: &base_fail_report,
+            meta: &base_fail_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(base_fail_res.outcome, "PROCESS_CRASH");
+        assert!(!base_fail_res.attributed);
+
+        // 9. Signal kill (`exit_code: None`, `signal: Some("SIGKILL")`) -> PROCESS_CRASH
+        let mut sig_proc = dummy_proc(1);
+        sig_proc.exit_code = None;
+        sig_proc.signal = Some("SIGKILL".to_string());
+        let sig_res = classify_jest_report(&JestClassifyInput {
+            report: &jest_assertion_report,
+            meta: &good_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &sig_proc,
+        })
+        .unwrap();
+        assert_eq!(sig_res.outcome, "PROCESS_CRASH");
+        assert!(!sig_res.attributed);
+    }
+
+    #[test]
+    fn jest_meta_reporter_validates_matcher_result_assert_proxies_getters_and_v8_stacks() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-reporter-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let reporter_path = dir.join(JEST_REPORTER_ASSET);
+        let out_path = dir.join(JEST_META_NAME);
+        std::fs::write(&reporter_path, JEST_META_REPORTER_SOURCE).expect("write reporter");
+
+        let harness = r#"
+"use strict";
+const assert = require("node:assert/strict");
+const Reporter = require("./assertledger-jest-reporter.cjs");
+const ws = process.argv[1];
+const realFile = `${ws}/tests/regression.test.js`;
+const parenFile = `${ws}/project (copy)/tests/regression.test.js`;
+
+const realJestErr = new Error("expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1");
+realJestErr.matcherResult = { pass: false, message: () => "expect(received).toBe(expected)", name: "toBe" };
+realJestErr.stack = `Error: expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1\n    at Object.toBe (${realFile}:2:30)\n    at Promise.then (/node_modules/jest-circus/build/utils.js:10:1)`;
+
+let realNodeAssertErr;
+try {
+  assert.strictEqual(1, 2);
+} catch (e) {
+  realNodeAssertErr = e;
+  realNodeAssertErr.stack = `AssertionError [ERR_ASSERTION]: ${e.message}\n    at Object.<anonymous> (${parenFile}:11:10)`;
+}
+
+const proxyMatcherErr = new Error("proxy forged");
+proxyMatcherErr.matcherResult = new Proxy({ pass: false, message: "fake" }, {});
+proxyMatcherErr.stack = `Error: proxy forged\n    at ${realFile}:2:30`;
+
+const getterForgedErr = new Error("getter forged");
+Object.defineProperty(getterForgedErr, "matcherResult", {
+  get() { return { pass: false, message: "fake" }; },
+  configurable: true,
+});
+getterForgedErr.stack = `Error: getter forged\n    at ${realFile}:2:30`;
+
+const genericErr = new Error("boom");
+genericErr.stack = `Error: boom\n    at ${realFile}:2:30`;
+
+const msgSpoofErr = new Error(`expect(1).toBe(2)\n    at ${realFile}:2:30`);
+msgSpoofErr.matcherResult = { pass: false, message: () => "spoof" };
+msgSpoofErr.stack = `Error: ${msgSpoofErr.message}\n    at ${ws}/src/calc.js:9:3`;
+
+const asyncFileUrlErr = new Error("expect(1).toBe(2)");
+asyncFileUrlErr.matcherResult = { pass: false, message: "async fail" };
+asyncFileUrlErr.stack = `Error: expect(1).toBe(2)\n    at async file:///${realFile.replace(/\\/g, "/")}:22:8`;
+
+const rep = new Reporter();
+rep.onRunComplete(new Set(), {
+  wasInterrupted: false,
+  numRuntimeErrorTestSuites: 1,
+  openHandles: [],
+  testResults: [
+    {
+      testFilePath: realFile,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [
+        { status: "failed", failureDetails: [realJestErr] },
+        { status: "failed", failureDetails: [realNodeAssertErr] },
+        { status: "failed", failureDetails: [proxyMatcherErr] },
+        { status: "failed", failureDetails: [getterForgedErr] },
+        { status: "failed", failureDetails: [genericErr] },
+        { status: "failed", failureDetails: [msgSpoofErr] },
+        { status: "failed", failureDetails: [asyncFileUrlErr] },
+      ],
+    },
+    {
+      testFilePath: `${ws}/tests/syntax.test.js`,
+      testExecError: new SyntaxError("Unexpected token }"),
+      leaks: false,
+      openHandles: [],
+      testResults: [],
+    },
+  ],
+});
+"#;
+        let harness_path = dir.join("harness.cjs");
+        std::fs::write(&harness_path, harness).expect("write harness");
+
+        let output = std::process::Command::new("node")
+            .arg(&harness_path)
+            .arg(&dir)
+            .env("ASSERTLEDGER_JEST_META_FILE", &out_path)
+            .current_dir(&dir)
+            .output()
+            .expect("run node harness");
+        assert!(
+            output.status.success(),
+            "node harness failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = std::fs::read_to_string(&out_path).expect("read jest-meta.json");
+        let parsed: Value = serde_json::from_str(&raw).expect("parse jest-meta.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(parsed["reporterRan"], json!(true));
+        assert_eq!(parsed["numRuntimeErrorTestSuites"], json!(1));
+        let suites = parsed["suitesByFile"].as_object().expect("suitesByFile");
+        let real_suite = suites
+            .iter()
+            .find(|(k, _)| k.ends_with("tests/regression.test.js"))
+            .map(|(_, v)| v)
+            .expect("real suite");
+        let failed = real_suite["failedTests"].as_array().expect("failedTests");
+        assert_eq!(failed.len(), 7);
+
+        // 0: real Jest matcherResult
+        assert_eq!(failed[0]["allStructuredAssertions"], json!(true));
+        assert_eq!(failed[0]["allHaveUserFrames"], json!(true));
+        assert_eq!(failed[0]["frameLocations"][0]["line"], json!(2));
+        assert_eq!(failed[0]["frameLocations"][0]["column"], json!(30));
+
+        // 1: real Node AssertionError with parentheses in path
+        assert_eq!(failed[1]["allStructuredAssertions"], json!(true));
+        assert_eq!(failed[1]["allHaveUserFrames"], json!(true));
+        assert_eq!(failed[1]["frameLocations"][0]["line"], json!(11));
+        assert_eq!(failed[1]["frameLocations"][0]["column"], json!(10));
+        assert!(
+            failed[1]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("project (copy)/tests/regression.test.js"))
+        );
+
+        // 2: Proxy matcherResult -> rejected
+        assert_eq!(failed[2]["allStructuredAssertions"], json!(false));
+
+        // 3: Getter matcherResult -> rejected
+        assert_eq!(failed[3]["allStructuredAssertions"], json!(false));
+
+        // 4: Generic Error -> rejected
+        assert_eq!(failed[4]["allStructuredAssertions"], json!(false));
+
+        // 5: Message-spoofed stack line stripped -> real src/calc.js frame captured
+        assert_eq!(failed[5]["frameLocations"][0]["line"], json!(9));
+        assert!(
+            failed[5]["frameLocations"][0]["file"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("src/calc.js"))
+        );
+
+        // 6: async file:/// frame decoded cleanly
+        assert_eq!(failed[6]["allHaveUserFrames"], json!(true));
+        assert_eq!(failed[6]["frameLocations"][0]["line"], json!(22));
+        assert_eq!(failed[6]["frameLocations"][0]["column"], json!(8));
+
+        // Syntax suite recorded testExecError
+        let syntax_suite = suites
+            .iter()
+            .find(|(k, _)| k.ends_with("tests/syntax.test.js"))
+            .map(|(_, v)| v)
+            .expect("syntax suite");
+        assert_eq!(syntax_suite["hasTestExecError"], json!(true));
+        assert!(
+            syntax_suite["testExecErrorMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("Unexpected token"))
+        );
+    }
+
+    #[test]
+    fn jest_freeze_preload_blocks_node_assert_mutation() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-freeze-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let preload_path = dir.join(JEST_FREEZE_ASSET);
+        std::fs::write(&preload_path, JEST_FREEZE_PRELOAD_SOURCE).expect("write preload");
+
+        let probe = r#"
+"use strict";
+const assert = require("node:assert");
+const strictAssert = require("node:assert/strict");
+let blocked = 0;
+try { assert.equal = () => {}; } catch (e) { if (e instanceof TypeError) blocked++; }
+try { strictAssert.strictEqual = () => {}; } catch (e) { if (e instanceof TypeError) blocked++; }
+if (blocked !== 2) process.exit(1);
+"#;
+        let out = std::process::Command::new("node")
+            .arg("--require")
+            .arg(&preload_path)
+            .arg("-e")
+            .arg(probe)
+            .output()
+            .expect("run node with freeze preload");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "freeze preload failed to block mutation: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn jest_validate_inputs_rejects_flag_injection_traversal_and_cmd_shims() {
+        let dir = Path::new("/repo");
+        let env = IndexMap::new();
+        let make_req = |exec: &'static str, cfg: Option<&'static str>| JestVerifyRequest {
+            adapter_exec: exec,
+            base_test_files: &[],
+            config_path: cfg,
+            cand_files: &[],
+            has_candidate: false,
+            repo_root: dir,
+            workspace: dir,
+            run_dir: dir,
+            env_map: &env,
+            timeout_ms: 5_000,
+            max_output_bytes: 65_536,
+            container_backend: None,
+        };
+
+        assert!(
+            validate_jest_inputs(&make_req("jest.cmd", None), &["tests/a.test.js".into()]).is_err()
+        );
+        assert!(
+            validate_jest_inputs(&make_req("jest.BAT", None), &["tests/a.test.js".into()]).is_err()
+        );
+        assert!(
+            validate_jest_inputs(
+                &make_req("jest", Some("--inject")),
+                &["tests/a.test.js".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            validate_jest_inputs(
+                &make_req("jest", Some("../outside.js")),
+                &["tests/a.test.js".into()]
+            )
+            .is_err()
+        );
+        assert!(validate_jest_inputs(&make_req("jest", None), &["--runInBand".into()]).is_err());
+        assert!(
+            validate_jest_inputs(&make_req("jest", None), &["../escape.test.js".into()]).is_err()
+        );
+        let ok = validate_jest_inputs(
+            &make_req("jest", Some("jest.config.cjs")),
+            &["tests/base.test.js".into()],
+        )
+        .expect("valid jest inputs");
+        assert_eq!(ok.0.as_deref(), Some("jest.config.cjs"));
+        assert_eq!(ok.1, vec!["tests/base.test.js".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn jest_fake_runner_e2e_covers_pass_kill_forgery_syntax_timeout_afterall_and_base_fail() {
+        let dir =
+            std::env::temp_dir().join(format!("assertledger-jest-fake-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let ws = dir.join("ws");
+        let run_dir = dir.join("run");
+        std::fs::create_dir_all(repo.join("node_modules/jest/bin")).expect("mkdir jest");
+        std::fs::create_dir_all(ws.join("tests")).expect("mkdir ws/tests");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+
+        // Shell-free mock `node_modules/jest/bin/jest.js` invoking the real controlled
+        // CommonJS reporter (`--reporters=<path>`) and verifying preload froze `node:assert`.
+        let fake_jest_js = r#""use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert");
+
+// Confirm freeze preload actually ran before jest.js!
+let frozen = false;
+try { assert.equal = () => {}; } catch (e) { frozen = e instanceof TypeError; }
+if (!frozen) {
+  process.stderr.write("assert preload did not freeze node:assert\n");
+  process.exit(2);
+}
+
+const args = process.argv.slice(2);
+const outArg = args.find((a) => a.startsWith("--outputFile="));
+const outFile = outArg.slice("--outputFile=".length);
+const repArgs = args.filter((a) => a.startsWith("--reporters=") && a !== "--reporters=default");
+const customReporterPath = repArgs[0].slice("--reporters=".length);
+const files = args.filter((a, i) => !a.startsWith("-") && args[i - 1] !== "--config");
+
+const testResults = [];
+const reporterSuites = [];
+let anyFail = false;
+let numRuntimeErr = 0;
+
+for (const f of files) {
+  const full = path.resolve(process.cwd(), f);
+  const src = fs.readFileSync(full, "utf8");
+  if (src.includes("SLEEP_TIMEOUT")) {
+    setTimeout(() => {}, 10_000);
+    return;
+  }
+  if (src.includes("SYNTAX_ERROR_MARKER")) {
+    anyFail = true;
+    numRuntimeErr++;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "Test suite failed to run\n\nSyntaxError: Unexpected token",
+      assertionResults: [],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: new SyntaxError("Unexpected token"),
+      leaks: false,
+      openHandles: [],
+      testResults: [],
+    });
+    continue;
+  }
+  if (src.includes("BASE_FAIL_MARKER")) {
+    anyFail = true;
+    const err = new Error("expect(received).toBe(expected)");
+    err.matcherResult = { pass: false, message: () => "base failed", name: "toBe" };
+    err.stack = `Error: expect(received).toBe(expected)\n    at Object.toBe (${full}:2:25)`;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "FAIL base",
+      assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "failed", failureDetails: [err] }],
+    });
+    continue;
+  }
+  if (src.includes("REAL_KILL_MARKER")) {
+    anyFail = true;
+    const err = new Error("expect(received).toBe(expected)");
+    err.matcherResult = { pass: false, message: () => "expected 0", name: "toBe" };
+    err.stack = `Error: expect(received).toBe(expected)\n    at Object.toBe (${full}:2:30)`;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "FAIL reg",
+      assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "failed", failureDetails: [err] }],
+    });
+    continue;
+  }
+  if (src.includes("FORGED_MATCHER_MARKER")) {
+    anyFail = true;
+    const err = Object.assign(new Error("expect(received).toBe(expected)"), {
+      matcherResult: { pass: false, message: () => "forged", name: "toBe" },
+    });
+    err.stack = `Error: expect(received).toBe(expected)\n    at Object.<anonymous> (${full}:2:45)`;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "FAIL forged",
+      assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "failed", failureDetails: [err] }],
+    });
+    continue;
+  }
+  if (src.includes("GENERIC_ERROR_MARKER")) {
+    anyFail = true;
+    const err = new Error("boom");
+    err.stack = `Error: boom\n    at Object.<anonymous> (${full}:2:24)`;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "FAIL boom",
+      assertionResults: [{ status: "failed", failureMessages: ["Error: boom"] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "failed", failureDetails: [err] }],
+    });
+    continue;
+  }
+  if (src.includes("AFTERALL_CRASH_MARKER")) {
+    anyFail = true;
+    numRuntimeErr++;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "FAIL afterAll",
+      assertionResults: [{ status: "passed", failureMessages: [] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: new Error("afterAll hook exploded"),
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "passed", failureDetails: [] }],
+    });
+    continue;
+  }
+  testResults.push({
+    name: full,
+    status: "passed",
+    message: "",
+    assertionResults: [{ status: "passed", failureMessages: [] }],
+  });
+  reporterSuites.push({
+    testFilePath: full,
+    testExecError: null,
+    leaks: false,
+    openHandles: [],
+    testResults: [{ status: "passed", failureDetails: [] }],
+  });
+}
+
+const Reporter = require(customReporterPath);
+const rep = new Reporter();
+rep.onRunComplete(new Set(), {
+  wasInterrupted: false,
+  numRuntimeErrorTestSuites: numRuntimeErr,
+  openHandles: [],
+  testResults: reporterSuites,
+});
+fs.writeFileSync(outFile, JSON.stringify({
+  success: !anyFail,
+  numRuntimeErrorTestSuites: numRuntimeErr,
+  testResults,
+}));
+process.exit(anyFail ? 1 : 0);
+"#;
+        std::fs::write(repo.join("node_modules/jest/bin/jest.js"), fake_jest_js)
+            .expect("write fake jest.js");
+        std::fs::write(ws.join("jest.config.cjs"), "module.exports = {};\n")
+            .expect("write jest.config.cjs");
+
+        let mut env_map = IndexMap::new();
+        for key in [
+            "PATH",
+            "Path",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                env_map.insert(key.to_string(), val);
+            }
+        }
+        let base_files = vec!["tests/base.test.js".to_string()];
+
+        // Helper closure to run a single observation scenario
+        let run_case = |base_src: &str, cand_src: Option<&str>, timeout_ms: u64| {
+            let repo = repo.clone();
+            let ws = ws.clone();
+            let run_dir = run_dir.clone();
+            let env_map = env_map.clone();
+            let base_files = base_files.clone();
+            let base_src = base_src.to_string();
+            let cand_src = cand_src.map(String::from);
+            async move {
+                std::fs::write(ws.join("tests/base.test.js"), &base_src).expect("write base");
+                let mut cand_files = Vec::new();
+                if let Some(cs) = cand_src {
+                    std::fs::write(ws.join("tests/reg.test.js"), &cs).expect("write reg");
+                    cand_files.push(json!({ "path": "tests/reg.test.js", "content": cs }));
+                }
+                let req = JestVerifyRequest {
+                    adapter_exec: "jest",
+                    base_test_files: &base_files,
+                    config_path: Some("jest.config.cjs"),
+                    cand_files: &cand_files,
+                    has_candidate: !cand_files.is_empty(),
+                    repo_root: &repo,
+                    workspace: &ws,
+                    run_dir: &run_dir,
+                    env_map: &env_map,
+                    timeout_ms,
+                    max_output_bytes: 65_536,
+                    container_backend: None,
+                };
+                execute_jest_observation(&req).await.expect("run jest")
+            }
+        };
+
+        let ok_base = "test('base', () => expect(1).toBe(1));\n";
+
+        // 1. Control pass
+        let ctrl = run_case(ok_base, None, 10_000).await;
+        assert_eq!(ctrl.outcome, "PASS", "ctrl={ctrl:?}");
+        assert!(!ctrl.attributed);
+
+        // 2. Genuine candidate kill
+        let real_kill = run_case(
+            ok_base,
+            Some("// REAL_KILL_MARKER\ntest('reg', () => expect(-7).toBe(0));\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(real_kill.outcome, "ASSERTION_FAILURE", "real={real_kill:?}");
+        assert!(real_kill.attributed);
+
+        // 3. Forged matcherResult -> PROCESS_CRASH
+        let forged = run_case(
+            ok_base,
+            Some("// FORGED_MATCHER_MARKER\ntest('f', () => { throw Object.assign(new Error('x'), { matcherResult: { pass: false, message: () => 'x' } }); });\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(forged.outcome, "PROCESS_CRASH", "forged={forged:?}");
+        assert!(!forged.attributed);
+
+        // 4. Generic Error -> PROCESS_CRASH
+        let generic = run_case(
+            ok_base,
+            Some("// GENERIC_ERROR_MARKER\ntest('g', () => { throw new Error('boom'); });\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(generic.outcome, "PROCESS_CRASH", "generic={generic:?}");
+        assert!(!generic.attributed);
+
+        // 5. `jest.spyOn(expect, ...)` tampering -> PROCESS_CRASH
+        let spy_tamper = run_case(
+            ok_base,
+            Some("// REAL_KILL_MARKER\ntest('reg', () => expect(-7).toBe(0));\njest.spyOn(expect, 'any');\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(spy_tamper.outcome, "PROCESS_CRASH", "spy={spy_tamper:?}");
+        assert!(!spy_tamper.attributed);
+
+        // 6. Syntax error -> COMPILE_FAILURE
+        let syntax = run_case(
+            ok_base,
+            Some("// SYNTAX_ERROR_MARKER\nconst x = ;\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(syntax.outcome, "COMPILE_FAILURE", "syntax={syntax:?}");
+        assert!(!syntax.attributed);
+
+        // 7. Timeout -> TIMEOUT
+        let timeout = run_case(
+            ok_base,
+            Some("// SLEEP_TIMEOUT\ntest('slow', () => {});\n"),
+            400,
+        )
+        .await;
+        assert_eq!(timeout.outcome, "TIMEOUT", "timeout={timeout:?}");
+        assert!(!timeout.attributed);
+
+        // 8. afterAll crash -> PROCESS_CRASH
+        let afterall = run_case(
+            ok_base,
+            Some("// AFTERALL_CRASH_MARKER\ntest('ok', () => expect(1).toBe(1));\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(afterall.outcome, "PROCESS_CRASH", "afterall={afterall:?}");
+        assert!(!afterall.attributed);
+
+        // 9. baseTestFiles failure -> PROCESS_CRASH (unattributed)
+        let base_fail = run_case(
+            "// BASE_FAIL_MARKER\ntest('base', () => expect(1).toBe(2));\n",
+            Some("test('reg', () => expect(1).toBe(1));\n"),
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            base_fail.outcome, "PROCESS_CRASH",
+            "base_fail={base_fail:?}"
+        );
+        assert!(!base_fail.attributed);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jest_entry_resolution_node_options_and_edge_classifications() {
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-resolve-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cli_nm = dir.join("cli_nm");
+        let global_nm = dir.join("global_nm");
+        std::fs::create_dir_all(cli_nm.join("jest-cli/bin")).expect("mkdir jest-cli");
+        std::fs::create_dir_all(global_nm.join("jest/bin")).expect("mkdir global jest");
+        let jest_cli_bin = cli_nm.join("jest-cli/bin/jest.js");
+        let global_jest_bin = global_nm.join("jest/bin/jest.js");
+        std::fs::write(&jest_cli_bin, "// jest-cli").expect("write jest-cli");
+        std::fs::write(&global_jest_bin, "// jest").expect("write global jest");
+
+        let empty_env = IndexMap::new();
+        assert_eq!(
+            resolve_jest_entry_script("jest", Some(&cli_nm), &empty_env),
+            Some(jest_cli_bin)
+        );
+        let mut node_path_env = IndexMap::new();
+        node_path_env.insert(
+            "NODE_PATH".to_string(),
+            global_nm.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            resolve_jest_entry_script("jest", None, &node_path_env),
+            Some(global_jest_bin)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            format_node_options_require(
+                None,
+                "/assertledger/reporter/assertledger-jest-freeze.cjs"
+            ),
+            "--require=/assertledger/reporter/assertledger-jest-freeze.cjs"
+        );
+        assert_eq!(
+            format_node_options_require(
+                Some("--experimental-vm-modules"),
+                "/tmp/dir with spaces/freeze.cjs"
+            ),
+            "--experimental-vm-modules --require=\"/tmp/dir with spaces/freeze.cjs\""
+        );
+
+        let ws = Path::new("/repo/ws");
+        let cands = vec!["tests/reg.test.js".to_string()];
+        let mut cand_sources = HashMap::new();
+        cand_sources.insert(
+            "tests/reg.test.js".to_string(),
+            "test.skip('s', () => expect(1).toBe(2));\n".to_string(),
+        );
+
+        // All candidate tests skipped -> NO_TEST_DISCOVERED
+        let skipped_report = json!({
+            "success": true,
+            "testResults": [{
+                "name": "/repo/ws/tests/reg.test.js",
+                "status": "passed",
+                "message": "",
+                "assertionResults": [{ "status": "pending", "failureMessages": [] }]
+            }]
+        });
+        let clean_meta = parse_jest_reporter_meta_with_case(
+            &json!({ "reporterRan": true, "suitesByFile": {} }),
+            ws,
+            cfg!(windows),
+        )
+        .unwrap();
+        let skipped_res = classify_jest_report(&JestClassifyInput {
+            report: &skipped_report,
+            meta: &clean_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(0),
+        })
+        .unwrap();
+        assert_eq!(skipped_res.outcome, "NO_TEST_DISCOVERED");
+        assert!(!skipped_res.attributed);
+
+        // Missing module (`testExecError`, empty assertionResults, non-syntax) -> COLLECTION_FAILURE
+        let coll_report = json!({
+            "success": false,
+            "numRuntimeErrorTestSuites": 1,
+            "testResults": [{
+                "name": "/repo/ws/tests/reg.test.js",
+                "status": "failed",
+                "message": "Test suite failed to run\n\nCannot find module './missing'",
+                "assertionResults": []
+            }]
+        });
+        let coll_meta = parse_jest_reporter_meta_with_case(
+            &json!({
+                "reporterRan": true,
+                "numRuntimeErrorTestSuites": 1,
+                "suitesByFile": {
+                    "/repo/ws/tests/reg.test.js": {
+                        "hasTestExecError": true,
+                        "testExecErrorMessage": "Cannot find module './missing'",
+                        "leaks": false,
+                        "openHandleCount": 0,
+                        "failedTests": []
+                    }
+                }
+            }),
+            ws,
+            cfg!(windows),
+        )
+        .unwrap();
+        let coll_res = classify_jest_report(&JestClassifyInput {
+            report: &coll_report,
+            meta: &coll_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(coll_res.outcome, "COLLECTION_FAILURE");
+        assert!(!coll_res.attributed);
+
+        // Report success=true contradicting exit_code=1 -> INFRA_ERROR
+        let mismatch_res = classify_jest_report(&JestClassifyInput {
+            report: &skipped_report,
+            meta: &clean_meta,
+            cand_rel_paths: &cands,
+            cand_sources: &cand_sources,
+            has_candidate: true,
+            disk_workspace: ws,
+            report_workspace: ws,
+            case_insensitive: cfg!(windows),
+            proc_res: &dummy_proc(1),
+        })
+        .unwrap();
+        assert_eq!(mismatch_res.outcome, "INFRA_ERROR");
+        assert!(!mismatch_res.attributed);
+    }
+}

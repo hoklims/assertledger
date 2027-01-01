@@ -20,7 +20,8 @@ impl<'a> PolicyCtx<'a> {
         sym: SymbolId,
     ) -> bool {
         let helper_name = self.profile.runner_helper_name();
-        if spec == "vitest"
+        let primary_mod = self.profile.primary_runner_module();
+        if spec == primary_mod
             && self
                 .profile
                 .allowed_runner_non_assertion_exports()
@@ -43,7 +44,7 @@ impl<'a> PolicyCtx<'a> {
             }
             return true;
         }
-        if spec == "vitest" && orig == helper_name {
+        if spec == primary_mod && orig == helper_name {
             if local == helper_name {
                 self.vi_symbols.insert(sym);
             } else {
@@ -168,7 +169,7 @@ impl<'a> PolicyCtx<'a> {
                     let local = ns.local.name.as_str();
                     let sym = ns.local.symbol_id();
                     if is_trusted_mod {
-                        if spec == "vitest" {
+                        if spec == self.profile.primary_runner_module() {
                             self.vitest_namespace_symbols.insert(sym);
                         }
                         self.imported_assertion_symbols.insert(sym);
@@ -217,7 +218,7 @@ impl<'a> PolicyCtx<'a> {
                         self.rejected = true;
                         return;
                     }
-                    if spec == "vitest" {
+                    if spec == self.profile.primary_runner_module() {
                         if self.is_candidate && is_protected_js_binding_name(local) {
                             self.rejected = true;
                             return;
@@ -407,7 +408,7 @@ impl<'a> PolicyCtx<'a> {
                             self.rejected = true;
                         }
                     } else {
-                        if spec == "vitest" {
+                        if spec == self.profile.primary_runner_module() {
                             self.vitest_namespace_symbols.insert(sym);
                         } else if local == "expect" {
                             self.trusted_expect_symbols.insert(sym);
@@ -483,7 +484,12 @@ impl<'a> PolicyCtx<'a> {
                 if let Expression::CallExpression(call) = unwrap_ts_and_parens(&member.object) {
                     let spec = self.trusted_require_spec(call)?;
                     let prop = member.property.name.as_str();
-                    if prop == "strict" || prop == "expect" || prop == "assert" || prop == "chai" {
+                    if prop == "strict"
+                        || prop == "expect"
+                        || prop == "assert"
+                        || prop == "chai"
+                        || prop == self.profile.runner_helper_name()
+                    {
                         return Some((spec, call.node_id(), Some(prop.to_string())));
                     }
                 }

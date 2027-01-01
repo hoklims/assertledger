@@ -73,7 +73,16 @@ impl<'a> PolicyCtx<'a> {
         id: &oxc_ast::ast::IdentifierReference<'_>,
         name: &str,
     ) -> bool {
-        if name == "Reflect" || matches!(name, "stacks" | "showDiff" | "ChaiAssertionError") {
+        if name == "Reflect"
+            || matches!(
+                name,
+                "stacks"
+                    | "showDiff"
+                    | "matcherResult"
+                    | "ChaiAssertionError"
+                    | "JestAssertionError"
+            )
+        {
             return true;
         }
         let is_unresolved = self.ref_symbol(id).is_none();

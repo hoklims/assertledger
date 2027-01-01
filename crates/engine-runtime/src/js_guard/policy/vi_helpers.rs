@@ -77,14 +77,18 @@ impl<'a> PolicyCtx<'a> {
                 self.vi_chainable_call_is_unescaped(node_id)
             }
             "stubEnv" => {
-                self.call_is_unescaped_statement(node_id)
+                self.profile == crate::js_guard::JsGuardProfile::Vitest
+                    && self.call_is_unescaped_statement(node_id)
                     && call.arguments.len() >= 2
                     && call.arguments.iter().all(|a| {
                         a.as_expression()
                             .is_some_and(|e| self.expr_is_safe_non_evaluative_arg(e))
                     })
             }
-            "unstubAllGlobals" | "unstubAllEnvs" => self.call_is_unescaped_statement(node_id),
+            "unstubAllGlobals" | "unstubAllEnvs" => {
+                self.profile == crate::js_guard::JsGuardProfile::Vitest
+                    && self.call_is_unescaped_statement(node_id)
+            }
             "mock" | "doMock" | "unmock" | "doUnmock" => {
                 self.call_is_unescaped_statement(node_id)
                     && call
@@ -101,7 +105,10 @@ impl<'a> PolicyCtx<'a> {
             }
             "mocked" => self.validate_vi_mocked_call(node_id, call),
             "spyOn" => self.validate_vi_spy_on_call(node_id, call),
-            "stubGlobal" => self.validate_vi_stub_global_call(node_id, call),
+            "stubGlobal" => {
+                self.profile == crate::js_guard::JsGuardProfile::Vitest
+                    && self.validate_vi_stub_global_call(node_id, call)
+            }
             _ => false,
         }
     }
@@ -575,6 +582,9 @@ impl<'a> PolicyCtx<'a> {
         }
 
         let is_global_target = self.is_unresolved_global_object(target);
+        if !is_global_target && self.expr_touches_protected_or_global(target) {
+            return false;
+        }
         if is_global_target {
             // Mark the target node so Pass 4 doesn't flag `window` / `globalThis` inside `vi.spyOn(window, ...)`.
             if let Expression::Identifier(id) = unwrap_parens(target) {

@@ -335,6 +335,7 @@ impl<'a> PolicyCtx<'a> {
                                                     | "stack"
                                                     | "stacks"
                                                     | "showDiff"
+                                                    | "matcherResult"
                                                     | "actual"
                                                     | "expected"
                                                     | "operator"
@@ -514,6 +515,7 @@ impl<'a> PolicyCtx<'a> {
                                 | "stack"
                                 | "stacks"
                                 | "showDiff"
+                                | "matcherResult"
                                 | "actual"
                                 | "expected"
                                 | "operator"
@@ -1498,7 +1500,9 @@ impl<'a> PolicyCtx<'a> {
             Expression::Identifier(id) => {
                 let name = id.name.as_str();
                 is_protected_js_binding_name(name)
-                    || ((is_global_object_name(name) || name == "process")
+                    || ((is_global_object_name(name)
+                        || name == "process"
+                        || name == self.profile.runner_helper_name())
                         && self.ref_symbol(id).is_none())
                     || self.ref_symbol(id).is_some_and(|sym| {
                         self.imported_assertion_symbols.contains(&sym)
