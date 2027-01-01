@@ -264,6 +264,13 @@ if (cmd === "cp") {{
         process.stderr.write("invalid vitest reporter/preload asset permissions\n");
         process.exit(3);
       }}
+    }} else if (MODE === "jest" || MODE === "jest-symlink-meta") {{
+      const rep = files.get("reporter/assertledger-jest-reporter.cjs");
+      const pre = files.get("reporter/assertledger-jest-freeze.cjs");
+      if (!rep || rep.mode !== 0o444 || rep.uid !== 0 || !pre || pre.mode !== 0o444 || pre.uid !== 0) {{
+        process.stderr.write("invalid jest reporter/preload asset permissions\n");
+        process.exit(3);
+      }}
     }} else if (MODE !== "cargo") {{
       // Verify read-only preload assets were uploaded with mode 0o444 and uid 0
       const preload = files.get("reporter/bun-preload.mjs");
@@ -297,7 +304,8 @@ if (cmd === "cp") {{
   const data = fs.readFileSync(outPath);
   const entryType =
     (MODE === "symlink-junit" && baseName === "bun-junit.xml") ||
-    (MODE === "vitest-symlink-meta" && baseName === "vitest-meta.json")
+    (MODE === "vitest-symlink-meta" && baseName === "vitest-meta.json") ||
+    (MODE === "jest-symlink-meta" && baseName === "jest-meta.json")
       ? "2"
       : "0";
   process.stdout.write(tarSingleFile(baseName, data, entryType));
@@ -358,6 +366,84 @@ if (cmd === "start") {{
     const meta = {{ reporterRan: true, unhandledErrorCount: 0, failedByFile }};
     fs.writeFileSync(path.join(STATE_DIR, name + "__out__vitest-report.json"), JSON.stringify(report), "utf8");
     fs.writeFileSync(path.join(STATE_DIR, name + "__out__vitest-meta.json"), JSON.stringify(meta), "utf8");
+    const exitCode = anyFailed ? 1 : 0;
+    state.exitCode = exitCode;
+    fs.writeFileSync(stateFile, JSON.stringify(state));
+    process.exit(exitCode);
+  }}
+
+  if (MODE === "jest" || MODE === "jest-symlink-meta") {{
+    if (!String(state.env.NODE_OPTIONS || "").includes("--require=/assertledger/reporter/assertledger-jest-freeze.cjs")) {{
+      process.stderr.write("missing NODE_OPTIONS jest freeze require\n");
+      process.exit(4);
+    }}
+    if (state.env.ASSERTLEDGER_JEST_META_FILE !== "/assertledger/out/jest-meta.json") {{
+      process.stderr.write("missing ASSERTLEDGER_JEST_META_FILE\n");
+      process.exit(4);
+    }}
+    const srcCalc = files["repository/src/calc.js"] || "";
+    const isBuggy = srcCalc.includes("a - b");
+    const cargs = state.containerArgs || [];
+    const testArgs = cargs.filter((a, i) => !a.startsWith("-") && cargs[i - 1] !== "--config");
+    const testResults = [];
+    const suitesByFile = {{}};
+    let anyFailed = false;
+    for (const tf of testArgs) {{
+      const abs = "/assertledger/repository/" + tf.replace(/^\.\//, "");
+      const isCand = tf.includes("regression");
+      if (isCand && isBuggy) {{
+        anyFailed = true;
+        testResults.push({{
+          name: abs,
+          status: "failed",
+          message: "FAIL tests/regression.test.js",
+          assertionResults: [{{
+            fullName: "reg catches bug",
+            status: "failed",
+            failureMessages: ["Error: expect(received).toBe(expected)\n\nExpected: 5\nReceived: -1"],
+          }}],
+        }});
+        suitesByFile[abs] = {{
+          hasTestExecError: false,
+          testExecErrorMessage: "",
+          leaks: false,
+          openHandleCount: 0,
+          failedTests: [{{
+            allStructuredAssertions: true,
+            allHaveUserFrames: true,
+            frameLocations: [{{ file: abs, line: 3, column: 22 }}],
+          }}],
+        }};
+      }} else {{
+        testResults.push({{
+          name: abs,
+          status: "passed",
+          message: "",
+          assertionResults: [{{
+            fullName: isCand ? "reg catches bug" : "base passes",
+            status: "passed",
+            failureMessages: [],
+          }}],
+        }});
+        suitesByFile[abs] = {{
+          hasTestExecError: false,
+          testExecErrorMessage: "",
+          leaks: false,
+          openHandleCount: 0,
+          failedTests: [],
+        }};
+      }}
+    }}
+    const report = {{ success: !anyFailed, numRuntimeErrorTestSuites: 0, testResults }};
+    const meta = {{
+      reporterRan: true,
+      wasInterrupted: false,
+      numRuntimeErrorTestSuites: 0,
+      openHandleCount: 0,
+      suitesByFile,
+    }};
+    fs.writeFileSync(path.join(STATE_DIR, name + "__out__jest-report.json"), JSON.stringify(report), "utf8");
+    fs.writeFileSync(path.join(STATE_DIR, name + "__out__jest-meta.json"), JSON.stringify(meta), "utf8");
     const exitCode = anyFailed ? 1 : 0;
     state.exitCode = exitCode;
     fs.writeFileSync(stateFile, JSON.stringify(state));
@@ -2687,6 +2773,152 @@ async fn bun_container_stdio_protocol_hardening_trailers_close_stream_type_and_l
         started.elapsed()
     );
     ctrl.close().await;
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn jest_v7_container_campaign_verifies_replays_and_rejects_symlink_meta() {
+    let dir = temp_dir("jest-container");
+    let repo = dir.join("repo");
+    write_file(&repo, "package.json", r#"{"name":"jest-container-demo"}"#);
+    write_file(
+        &repo,
+        "src/calc.js",
+        "module.exports.add = function add(a, b) { return a + b; };\n",
+    );
+    write_file(
+        &repo,
+        "tests/base.test.js",
+        "test(\"base\", () => { expect(1).toBe(1); });\n",
+    );
+
+    let fake_docker = write_fake_docker_script(&dir.join("docker-jest"), "jest");
+    let request = json!({
+        "schemaVersion": "7.0.0",
+        "repository": {
+            "root": repo.to_string_lossy(),
+            "exclude": [".git", "node_modules", ".assertledger"],
+            "includeDependencies": false,
+            "git": "excluded",
+            "snapshot": "repository",
+            "include": []
+        },
+        "adapter": {
+            "kind": "jest",
+            "executable": "jest",
+            "baseTestFiles": ["tests/base.test.js"]
+        },
+        "isolation": {
+            "kind": "container",
+            "image": PINNED_IMAGE,
+            "environment": [{ "name": "TZ", "value": "UTC" }],
+            "limits": {
+                "memoryBytes": 1073741824,
+                "cpuMillicores": 2000,
+                "pids": 256,
+                "temporaryDirectoryBytes": 67108864
+            }
+        },
+        "candidateRoots": ["tests/regression.test.js"],
+        "budgets": {
+            "maximumCandidates": 1,
+            "maximumWorlds": 3,
+            "maximumExecutions": 12,
+            "maximumRepositoryFiles": 1000,
+            "maximumRepositoryBytes": 10485760,
+            "maximumWorldOverlayBytes": 1048576,
+            "maximumCandidateBytes": 1048576,
+            "maximumTotalCandidateBytes": 1048576,
+            "timeoutMsPerExecution": 30000,
+            "maximumOutputBytes": 65536
+        },
+        "policy": {
+            "policyVersion": "1.0.0",
+            "requiredAttempts": 2,
+            "minimumTargetWeightPermille": 1000,
+            "maximumSelectedCandidates": 1,
+            "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+        },
+        "worlds": [
+            {
+                "id": "fixed",
+                "kind": "REFERENCE",
+                "required": true,
+                "weight": 0,
+                "provenance": "fixed reference",
+                "files": []
+            },
+            {
+                "id": "bug",
+                "kind": "TARGET",
+                "required": true,
+                "weight": 1,
+                "provenance": "known bug target",
+                "files": [{ "path": "src/calc.js", "content": "module.exports.add = function add(a, b) { return a - b; };\n" }]
+            },
+            {
+                "id": "neutral",
+                "kind": "NEUTRAL",
+                "required": true,
+                "weight": 0,
+                "provenance": "neutral control",
+                "files": []
+            }
+        ],
+        "candidates": [
+            {
+                "id": "cand-1",
+                "files": [{
+                    "path": "tests/regression.test.js",
+                    "content": "const { test, expect } = require(\"@jest/globals\");\nconst { add } = require(\"../src/calc.js\");\ntest(\"reg\", () => { expect(add(2, 3)).toBe(5); });\n"
+                }]
+            }
+        ]
+    });
+
+    assertledger_contracts::parsers::verification::parse_verification_request_v7(&request)
+        .expect("v7 parser should accept jest with container isolation");
+
+    let opts = VerifyCampaignOptions {
+        container_runtime_command: Some(vec![
+            "node".to_string(),
+            fake_docker.to_string_lossy().into_owned(),
+        ]),
+        container_transport: Some("cli".to_string()),
+        vitest_dependency_root: None,
+    };
+    let (manifest, diags) = verify_campaign_with_diagnostics(request.clone(), &opts)
+        .await
+        .expect("jest container campaign should succeed");
+    assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    assert_eq!(manifest["schemaVersion"], "7.0.0");
+    assert_eq!(manifest["decision"]["status"], "VERIFIED");
+    assert_eq!(manifest["adapter"]["kind"], "jest");
+    assert_eq!(manifest["isolation"]["kind"], "container");
+    assert_eq!(manifest["isolation"]["level"], "CONTAINER");
+    assertledger_contracts::parsers::manifest::parse_evidence_manifest_v7(&manifest)
+        .expect("jest container manifest should satisfy v7 schema");
+    let replay = replay_evidence_manifest(&manifest);
+    assert!(replay.valid, "jest container replay failed: {replay:?}");
+
+    let hostile_docker =
+        write_fake_docker_script(&dir.join("docker-jest-symlink"), "jest-symlink-meta");
+    let hostile_opts = VerifyCampaignOptions {
+        container_runtime_command: Some(vec![
+            "node".to_string(),
+            hostile_docker.to_string_lossy().into_owned(),
+        ]),
+        container_transport: Some("cli".to_string()),
+        vitest_dependency_root: None,
+    };
+    let (hostile_manifest, _) = verify_campaign_with_diagnostics(request, &hostile_opts)
+        .await
+        .expect("hostile jest campaign returns fail-closed manifest");
+    assert_ne!(
+        hostile_manifest["decision"]["status"], "VERIFIED",
+        "symlinked jest-meta.json must never be credited as VERIFIED"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

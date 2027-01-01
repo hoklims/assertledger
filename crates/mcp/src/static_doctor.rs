@@ -219,7 +219,9 @@ fn init_terminal_result(
         .and_then(Value::as_str);
     let pm = detections.get("packageManager").and_then(Value::as_str);
     let fw = detections.get("framework").and_then(Value::as_str);
-    let schema_ver = if allow_v4_ecosystems
+    let schema_ver = if allow_v4_ecosystems && rec == Some("jest") {
+        "5.0.0"
+    } else if allow_v4_ecosystems
         && (matches!(rec, Some("cargo-test" | "vitest"))
             || pm == Some("cargo")
             || fw == Some("cargo:test"))
@@ -320,6 +322,19 @@ fn init_bun_test_source(file: &str) -> bool {
         "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
     ) && ((stem.ends_with(".test") && stem.len() > ".test".len())
         || (stem.ends_with(".spec") && stem.len() > ".spec".len()))
+}
+
+fn init_jest_test_source(file: &str) -> bool {
+    if init_bun_test_source(file) {
+        return true;
+    }
+    let in_tests_dir = file.starts_with("__tests__/") || file.contains("/__tests__/");
+    let ext = file.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    in_tests_dir
+        && matches!(
+            ext,
+            "js" | "cjs" | "mjs" | "jsx" | "ts" | "cts" | "mts" | "tsx"
+        )
 }
 
 fn init_evidence_kind(file: &str, allow_v4_ecosystems: bool) -> Option<&'static str> {
@@ -998,6 +1013,15 @@ fn collect_framework_facts(
     }
 
     for file in &scanned.in_scope_files {
+        let base = file.rsplit('/').next().unwrap_or(file);
+        if base.starts_with("jest.config.") {
+            record_fw("jest", file);
+            continue;
+        }
+        if base.starts_with("vitest.config.") {
+            record_fw("vitest", file);
+            continue;
+        }
         if init_evidence_kind(file, allow_v4_ecosystems) != Some("TEST_SOURCE") {
             continue;
         }
@@ -1481,6 +1505,26 @@ fn resolve_adapter_plan(
                 )
             }
         }
+        "jest" if options.allow_v4_ecosystems => {
+            let files: Vec<String> = scanned
+                .in_scope_files
+                .iter()
+                .filter(|f| init_jest_test_source(f))
+                .cloned()
+                .collect();
+            if files.is_empty() {
+                (None, "unavailable")
+            } else {
+                (
+                    Some(json!({
+                        "kind": "jest",
+                        "executable": "jest",
+                        "baseTestFiles": files,
+                    })),
+                    "jest",
+                )
+            }
+        }
         "cargo:test" if options.allow_v4_ecosystems => {
             let base_tests = detect_cargo_base_tests(root, &scanned.in_scope_files);
             if base_tests.is_empty() {
@@ -1533,6 +1577,10 @@ struct InitArtifactInputs<'a> {
 
 fn build_init_artifacts(inputs: InitArtifactInputs<'_>) -> Result<GeneratedInitArtifacts, String> {
     let schema_ver = if inputs.allow_v4_ecosystems
+        && inputs.adapter_val.get("kind").and_then(Value::as_str) == Some("jest")
+    {
+        "5.0.0"
+    } else if inputs.allow_v4_ecosystems
         && (matches!(
             inputs.adapter_val.get("kind").and_then(Value::as_str),
             Some("cargo-test" | "vitest")
@@ -1822,7 +1870,7 @@ fn build_init_reason_codes(
     }
     if adapter_missing {
         let is_built_in = matches!(framework, "node:test" | "bun:test")
-            || (allow_v4_ecosystems && matches!(framework, "vitest" | "cargo:test"));
+            || (allow_v4_ecosystems && matches!(framework, "vitest" | "jest" | "cargo:test"));
         let code = if is_built_in {
             "BASE_TEST_FILES_UNAVAILABLE"
         } else {

@@ -10,6 +10,7 @@ use crate::container::{
     prepare_container_backend, run_container_execution,
 };
 use crate::docker_stdio::DockerStdioControl;
+use crate::jest_verify::{JestVerifyRequest, execute_jest_observation};
 use crate::process::{ProcessInput, ProcessOutcome, ProcessResult, run_process};
 use crate::vitest_verify::execute_vitest_observation_with_backend;
 use assertledger_core::evidence::{decide_evidence, seal_manifest_artifact};
@@ -1031,7 +1032,7 @@ fn parse_campaign_config(request: &Value) -> Result<CampaignConfig, String> {
         .unwrap_or(match adapter_kind.as_str() {
             "cargo-test" => "cargo",
             "vitest" => "vitest",
-            "jest" => "node",
+            "jest" => "jest",
             "pytest" => "python3",
             "bun-test" => "bun",
             _ => "node",
@@ -2840,7 +2841,39 @@ async fn execute_single_observation(
             )
             .await
         }
-        "jest" | "pytest" => Err(format!(
+        "jest" => {
+            let jest_res = execute_jest_observation(&JestVerifyRequest {
+                adapter_exec,
+                base_test_files,
+                config_path: vitest_config,
+                cand_files,
+                has_candidate,
+                repo_root,
+                workspace,
+                run_dir,
+                env_map,
+                timeout_ms,
+                max_output_bytes,
+                container_backend,
+            })
+            .await?;
+            Ok(observation_from_adapter_result(
+                run_id,
+                world_id,
+                candidate_id,
+                attempt,
+                jest_res.outcome,
+                jest_res.tests_discovered,
+                jest_res.candidate_tests_discovered,
+                jest_res.attributed,
+                jest_res.duration_ms,
+                jest_res.exit_code,
+                jest_res.stdout_digest,
+                jest_res.stderr_digest,
+                jest_res.diagnostic,
+            ))
+        }
+        "pytest" => Err(format!(
             "ENGINE_ERROR: native '{adapter_kind}' adapter execution is not yet wired into engine-runtime"
         )),
         _ => {
@@ -2859,7 +2892,7 @@ async fn execute_single_observation(
                 empty_digest.clone(),
                 empty_digest,
                 Some(format!(
-                    "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, testforge-command)"
+                    "unsupported adapter kind '{adapter_kind}' (supported: node-test, bun-test, cargo-test, vitest, jest, testforge-command)"
                 )),
             ))
         }

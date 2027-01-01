@@ -1444,3 +1444,75 @@ fn bun_monorepo_root_authority_resolves_primary_framework_and_keeps_ambiguous_re
     let _ = fs::remove_dir_all(&poly_repo);
     let _ = fs::remove_dir_all(&node_flags_repo);
 }
+
+#[test]
+fn jest_doctor_init_v5_and_vitest_conflict_fail_closed() {
+    // 1. Clean Jest repo initializes cleanly to v5.0.0 with native `jest` adapter
+    let jest_repo = temp_cli_dir("jest-init-v5");
+    fs::create_dir_all(jest_repo.join("tests")).unwrap();
+    fs::write(
+        jest_repo.join("package.json"),
+        r#"{"name":"jest-demo","devDependencies":{"jest":"^29.7.0"},"scripts":{"test":"jest"}}"#,
+    )
+    .unwrap();
+    fs::write(jest_repo.join("package-lock.json"), "{}\n").unwrap();
+    fs::write(
+        jest_repo.join("tests/base.test.js"),
+        "test('base', () => expect(1 + 1).toBe(2));\n",
+    )
+    .unwrap();
+    let root_str = jest_repo.to_string_lossy().to_string();
+    let doctor_opts = CliInitOptions {
+        dry_run: true,
+        ..CliInitOptions::default()
+    };
+    let (doc_res, _) =
+        initialize_repository_cli(&root_str, &doctor_opts, &mut Vec::new()).expect("jest doctor");
+    assert_eq!(doc_res["schemaVersion"], "5.0.0", "doc_res={doc_res}");
+    assert_eq!(doc_res["status"], "WOULD_CREATE");
+    assert_eq!(doc_res["detections"]["framework"], "jest");
+    assert_eq!(doc_res["detections"]["adapterRecommendation"], "jest");
+    assertledger_contracts::parsers::repository::parse_versioned_repository_init_result(&doc_res)
+        .expect("jest init result must satisfy v5 schema");
+
+    let (init_res, _) =
+        initialize_repository_cli(&root_str, &CliInitOptions::default(), &mut Vec::new())
+            .expect("jest init");
+    assert_eq!(init_res["schemaVersion"], "5.0.0");
+    assert_eq!(init_res["status"], "CREATED");
+    let cfg_raw = fs::read_to_string(jest_repo.join(INIT_CONFIG_FILE)).expect("read config");
+    let cfg_val: Value = serde_json::from_str(&cfg_raw).expect("parse config");
+    assert_eq!(cfg_val["schemaVersion"], "5.0.0");
+    assert_eq!(cfg_val["adapter"]["kind"], "jest");
+    assert_eq!(cfg_val["adapter"]["executable"], "jest");
+    assert_eq!(
+        detect_check_adapter_kind(&jest_repo, "tests/base.test.js"),
+        "jest"
+    );
+
+    // 2. Repo with BOTH `vitest` and `jest` MUST still fail closed with CONFLICT
+    let conflict_repo = temp_cli_dir("jest-vitest-conflict");
+    fs::create_dir_all(conflict_repo.join("tests")).unwrap();
+    fs::write(
+        conflict_repo.join("package.json"),
+        r#"{"name":"both","devDependencies":{"jest":"^29.7.0","vitest":"^3.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(conflict_repo.join("package-lock.json"), "{}\n").unwrap();
+    fs::write(
+        conflict_repo.join("tests/a.test.js"),
+        "test('a', () => expect(1).toBe(1));\n",
+    )
+    .unwrap();
+    let (conflict_res, _) = initialize_repository_cli(
+        &conflict_repo.to_string_lossy(),
+        &doctor_opts,
+        &mut Vec::new(),
+    )
+    .expect("conflict doctor");
+    assert_eq!(conflict_res["status"], "CONFLICT");
+    assert_eq!(conflict_res["reasonCodes"], json!(["FRAMEWORK_AMBIGUOUS"]));
+
+    let _ = fs::remove_dir_all(&jest_repo);
+    let _ = fs::remove_dir_all(&conflict_repo);
+}

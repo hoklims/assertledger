@@ -2722,4 +2722,442 @@ process.exit(anyFail ? 1 : 0);
         assert_eq!(mismatch_res.outcome, "INFRA_ERROR");
         assert!(!mismatch_res.attributed);
     }
+
+    #[tokio::test]
+    async fn live_jest_v7_campaign_verifies_via_local_jest_js_and_replays() {
+        use crate::verify::{VerifyCampaignOptions, verify_campaign_with_diagnostics};
+        use assertledger_core::evidence::replay_evidence_manifest;
+
+        let dir =
+            std::env::temp_dir().join(format!("assertledger-jest-v7-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("create src");
+        std::fs::create_dir_all(dir.join("tests")).expect("create tests");
+        std::fs::create_dir_all(dir.join("node_modules/jest/bin")).expect("create mock jest");
+
+        std::fs::write(
+            dir.join("node_modules/jest/bin/jest.js"),
+            r#""use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const outArg = args.find((a) => a.startsWith("--outputFile="));
+const outFile = outArg.slice("--outputFile=".length);
+const repArgs = args.filter((a) => a.startsWith("--reporters=") && a !== "--reporters=default");
+const customReporterPath = repArgs[0].slice("--reporters=".length);
+const files = args.filter((a, i) => !a.startsWith("-") && args[i - 1] !== "--config");
+const libSrc = fs.readFileSync(path.resolve(process.cwd(), "src/calc.js"), "utf8");
+const isBuggy = libSrc.includes("BUG_MARKER");
+const testResults = [];
+const reporterSuites = [];
+let anyFail = false;
+let numRuntimeErr = 0;
+
+for (const f of files) {
+  const full = path.resolve(process.cwd(), f);
+  const src = fs.readFileSync(full, "utf8");
+  if (f.includes("regression") && isBuggy) {
+    anyFail = true;
+    if (src.includes("FORGED_MATCHER")) {
+      const err = Object.assign(new Error("expect(received).toBe(expected)"), {
+        matcherResult: { pass: false, message: () => "forged", name: "toBe" },
+      });
+      err.stack = `Error: expect(received).toBe(expected)\n    at Object.<anonymous> (${full}:2:45)`;
+      testResults.push({
+        name: full,
+        status: "failed",
+        message: "FAIL forged",
+        assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+      });
+      reporterSuites.push({
+        testFilePath: full,
+        testExecError: null,
+        leaks: false,
+        openHandles: [],
+        testResults: [{ status: "failed", failureDetails: [err] }],
+      });
+    } else if (src.includes("AFTERALL_CRASH")) {
+      numRuntimeErr++;
+      const err = new Error("expect(received).toBe(expected)");
+      err.matcherResult = { pass: false, message: () => "expected 0", name: "toBe" };
+      err.stack = `Error: expect(received).toBe(expected)\n    at Object.toBe (${full}:2:30)`;
+      testResults.push({
+        name: full,
+        status: "failed",
+        message: "FAIL afterAll",
+        assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+      });
+      reporterSuites.push({
+        testFilePath: full,
+        testExecError: new Error("afterAll failed"),
+        leaks: false,
+        openHandles: [],
+        testResults: [{ status: "failed", failureDetails: [err] }],
+      });
+    } else {
+      const err = new Error("expect(received).toBe(expected)");
+      err.matcherResult = { pass: false, message: () => "expected 0", name: "toBe" };
+      err.stack = `Error: expect(received).toBe(expected)\n    at Object.toBe (${full}:2:30)`;
+      testResults.push({
+        name: full,
+        status: "failed",
+        message: "FAIL reg",
+        assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+      });
+      reporterSuites.push({
+        testFilePath: full,
+        testExecError: null,
+        leaks: false,
+        openHandles: [],
+        testResults: [{ status: "failed", failureDetails: [err] }],
+      });
+    }
+  } else {
+    testResults.push({
+      name: full,
+      status: "passed",
+      message: "",
+      assertionResults: [{ status: "passed", failureMessages: [] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "passed", failureDetails: [] }],
+    });
+  }
+}
+
+const Reporter = require(customReporterPath);
+const rep = new Reporter();
+rep.onRunComplete(new Set(), {
+  wasInterrupted: false,
+  numRuntimeErrorTestSuites: numRuntimeErr,
+  openHandles: [],
+  testResults: reporterSuites,
+});
+fs.writeFileSync(outFile, JSON.stringify({
+  success: !anyFail,
+  numRuntimeErrorTestSuites: numRuntimeErr,
+  testResults,
+}));
+process.exit(anyFail ? 1 : 0);
+"#,
+        )
+        .expect("write mock jest.js");
+        std::fs::write(
+            dir.join("src/calc.js"),
+            "module.exports.clamp = (v) => Math.max(0, v);\n",
+        )
+        .expect("write calc.js");
+        std::fs::write(
+            dir.join("tests/base.test.js"),
+            "test('base', () => expect(5).toBe(5));\n",
+        )
+        .expect("write base.test.js");
+
+        let request = json!({
+            "schemaVersion": "7.0.0",
+            "repository": {
+                "root": dir.to_string_lossy(),
+                "exclude": ["node_modules"],
+                "includeDependencies": false,
+                "git": "excluded",
+                "snapshot": "repository",
+                "include": []
+            },
+            "adapter": {
+                "kind": "jest",
+                "executable": "jest",
+                "baseTestFiles": ["tests/base.test.js"]
+            },
+            "isolation": {
+                "kind": "trusted-local",
+                "acknowledgedUnsafeExecution": true,
+                "environmentAllowlist": ["PATH", "Path", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP"]
+            },
+            "budgets": {
+                "maximumCandidates": 3,
+                "maximumWorlds": 3,
+                "maximumExecutions": 30,
+                "maximumRepositoryFiles": 100,
+                "maximumRepositoryBytes": 1_048_576,
+                "maximumWorldOverlayBytes": 65_536,
+                "maximumCandidateBytes": 65_536,
+                "maximumTotalCandidateBytes": 196_608,
+                "timeoutMsPerExecution": 15_000,
+                "maximumOutputBytes": 65_536
+            },
+            "policy": {
+                "policyVersion": "1.0.0",
+                "requiredAttempts": 2,
+                "minimumTargetWeightPermille": 1000,
+                "maximumSelectedCandidates": 1,
+                "acceptedTargetOutcomes": ["ASSERTION_FAILURE"]
+            },
+            "worlds": [
+                { "id": "ref", "kind": "REFERENCE", "required": true, "weight": 0, "provenance": "fixed", "files": [] },
+                { "id": "bug", "kind": "TARGET", "required": true, "weight": 100, "provenance": "bug", "files": [{ "path": "src/calc.js", "content": "// BUG_MARKER\nmodule.exports.clamp = (v) => v;\n" }] },
+                { "id": "neu", "kind": "NEUTRAL", "required": true, "weight": 0, "provenance": "neutral", "files": [{ "path": "src/calc.js", "content": "module.exports.clamp = (v) => v < 0 ? 0 : v;\n" }] }
+            ],
+            "candidates": [
+                { "id": "strong-jest", "files": [{ "path": "tests/regression.test.js", "content": "const { test, expect } = require('@jest/globals');\ntest('reg', () => expect(-7).toBe(0));\n" }] },
+                { "id": "forged-matcher", "files": [{ "path": "tests/forged-regression.test.js", "content": "// FORGED_MATCHER\ntest('f', () => { throw Object.assign(new Error('x'), { matcherResult: { pass: false, message: () => 'x' } }); });\n" }] },
+                { "id": "afterall-crash", "files": [{ "path": "tests/afterall-regression.test.js", "content": "// AFTERALL_CRASH\ntest('reg', () => expect(-7).toBe(0));\n" }] }
+            ],
+            "candidateRoots": ["tests"]
+        });
+
+        assertledger_contracts::parsers::verification::parse_verification_request_v7(&request)
+            .expect("v7 jest request must validate");
+
+        let (manifest, diags) =
+            verify_campaign_with_diagnostics(request, &VerifyCampaignOptions::default())
+                .await
+                .expect("jest v7 campaign should run");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            diags.iter().all(|d| !d.contains("INFRA_ERROR")),
+            "expected no infra diagnostics, got: {diags:?}"
+        );
+        assert_eq!(manifest["schemaVersion"], "7.0.0");
+        assert_eq!(manifest["adapter"]["kind"], "jest");
+        assert_eq!(
+            manifest["decision"]["status"], "VERIFIED",
+            "manifest={manifest}"
+        );
+        assert_eq!(
+            manifest["decision"]["selectedCandidateIds"],
+            json!(["strong-jest"])
+        );
+        let obs = manifest["observations"].as_array().expect("observations");
+        let forged_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "forged-matcher" && o["worldId"] == "bug")
+            .expect("forged obs");
+        assert_eq!(forged_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(forged_obs["attributed"], false);
+
+        let afterall_obs = obs
+            .iter()
+            .find(|o| o["candidateId"] == "afterall-crash" && o["worldId"] == "bug")
+            .expect("afterall obs");
+        assert_eq!(afterall_obs["outcome"], "PROCESS_CRASH");
+        assert_eq!(afterall_obs["attributed"], false);
+
+        assertledger_contracts::parsers::manifest::parse_evidence_manifest_v7(&manifest)
+            .expect("v7 jest manifest must satisfy schema");
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(
+            replayed.valid,
+            "v7 jest manifest must replay cleanly: {replayed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_regression_jest_v7_qualifies_and_replays_offline() {
+        use assertledger_core::evidence::replay_evidence_manifest;
+
+        let dir = std::env::temp_dir().join(format!(
+            "assertledger-jest-git-regression-v7-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        std::fs::create_dir_all(dir.join("node_modules/jest/bin")).expect("mkdir jest bin");
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@assertledger.local"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        // Untracked local jest binary mounted via `vitest_dependency_root` into snapshots.
+        std::fs::write(
+            dir.join("node_modules/jest/bin/jest.js"),
+            r#""use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const outArg = args.find((a) => a.startsWith("--outputFile="));
+const outFile = outArg.slice("--outputFile=".length);
+const repArgs = args.filter((a) => a.startsWith("--reporters=") && a !== "--reporters=default");
+const customReporterPath = repArgs[0].slice("--reporters=".length);
+const files = args.filter((a, i) => !a.startsWith("-") && args[i - 1] !== "--config");
+const libSrc = fs.readFileSync(path.resolve(process.cwd(), "src/calc.js"), "utf8");
+const isBuggy = libSrc.includes("return a + b");
+const testResults = [];
+const reporterSuites = [];
+let anyFail = false;
+
+for (const f of files) {
+  const full = path.resolve(process.cwd(), f);
+  if (f.includes("regression") && isBuggy) {
+    anyFail = true;
+    const err = new Error("expect(received).toBe(expected)");
+    err.matcherResult = { pass: false, message: () => "expected 42", name: "toBe" };
+    err.stack = `Error: expect(received).toBe(expected)\n    at Object.toBe (${full}:2:42)`;
+    testResults.push({
+      name: full,
+      status: "failed",
+      message: "FAIL reg",
+      assertionResults: [{ status: "failed", failureMessages: ["Error: expect(received).toBe(expected)"] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "failed", failureDetails: [err] }],
+    });
+  } else {
+    testResults.push({
+      name: full,
+      status: "passed",
+      message: "",
+      assertionResults: [{ status: "passed", failureMessages: [] }],
+    });
+    reporterSuites.push({
+      testFilePath: full,
+      testExecError: null,
+      leaks: false,
+      openHandles: [],
+      testResults: [{ status: "passed", failureDetails: [] }],
+    });
+  }
+}
+
+const Reporter = require(customReporterPath);
+const rep = new Reporter();
+rep.onRunComplete(new Set(), {
+  wasInterrupted: false,
+  numRuntimeErrorTestSuites: 0,
+  openHandles: [],
+  testResults: reporterSuites,
+});
+fs.writeFileSync(outFile, JSON.stringify({
+  success: !anyFail,
+  numRuntimeErrorTestSuites: 0,
+  testResults,
+}));
+process.exit(anyFail ? 1 : 0);
+"#,
+        )
+        .expect("write local jest.js");
+
+        std::fs::write(dir.join(".gitignore"), "node_modules/\n.assertledger/\n")
+            .expect("write .gitignore");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"jest-git-demo","devDependencies":{"jest":"^29.7.0"}}"#,
+        )
+        .expect("write package.json");
+        std::fs::write(
+            dir.join("src/calc.js"),
+            "module.exports.multiply = (a, b) => { return a + b; };\n",
+        )
+        .expect("write buggy calc.js");
+        std::fs::write(
+            dir.join("tests/base.test.js"),
+            "test('base', () => expect(2 + 2).toBe(4));\n",
+        )
+        .expect("write base.test.js");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "bug"]);
+        let before = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&dir)
+                .output()
+                .expect("rev-parse before")
+                .stdout,
+        )
+        .expect("utf8 before")
+        .trim()
+        .to_string();
+
+        std::fs::write(
+            dir.join("src/calc.js"),
+            "module.exports.multiply = (a, b) => { return a * b; };\n",
+        )
+        .expect("write fixed calc.js");
+        std::fs::write(
+            dir.join("tests/regression.test.js"),
+            "const { multiply } = require('../src/calc.js');\ntest('mul', () => expect(multiply(6, 7)).toBe(42));\n",
+        )
+        .expect("write regression.test.js");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "fix"]);
+        let after = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&dir)
+                .output()
+                .expect("rev-parse after")
+                .stdout,
+        )
+        .expect("utf8 after")
+        .trim()
+        .to_string();
+
+        let opts = assertledger_engine::git_regression::GitRegressionOptions {
+            repository: dir.to_string_lossy().into_owned(),
+            before,
+            after: Some(after.clone()),
+            neutral: after,
+            neutral_reason: "fixed head".to_string(),
+            test: "tests/regression.test.js".to_string(),
+            base_tests: vec!["tests/base.test.js".to_string()],
+            out: ".assertledger/out".to_string(),
+            allow_unsafe_execution: true,
+            container: None,
+        };
+
+        let manifest = crate::git_regression::qualify_git_regression(&opts)
+            .await
+            .expect("git regression jest v7 should qualify");
+
+        let req_raw = std::fs::read_to_string(dir.join(".assertledger/out/executed-request.json"))
+            .expect("read executed-request.json");
+        let req_val: Value = serde_json::from_str(&req_raw).expect("parse executed-request.json");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assertledger_contracts::parsers::verification::parse_verification_request_v7(&req_val)
+            .expect("executed-request.json must satisfy strict v7 schema");
+        assert_eq!(manifest["schemaVersion"], "7.0.0");
+        assert_eq!(manifest["adapter"]["kind"], "jest");
+        assert_eq!(
+            manifest["decision"]["status"], "VERIFIED",
+            "manifest={manifest}"
+        );
+        assert!(
+            manifest["limitations"]
+                .as_array()
+                .expect("limitations")
+                .iter()
+                .any(|v| v
+                    .as_str()
+                    .is_some_and(|s| s.contains("native Jest adapter"))),
+            "expected Jest limitation entry, got: {:?}",
+            manifest["limitations"]
+        );
+        assertledger_contracts::parsers::manifest::parse_evidence_manifest_v7(&manifest)
+            .expect("v7 jest git manifest must satisfy schema");
+        let replayed = replay_evidence_manifest(&manifest);
+        assert!(
+            replayed.valid,
+            "v7 jest git manifest must replay cleanly: {replayed:?}"
+        );
+    }
 }

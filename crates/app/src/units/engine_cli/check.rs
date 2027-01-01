@@ -104,6 +104,9 @@ pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &
         if specs.iter().any(|spec| spec == "vitest") {
             return "vitest";
         }
+        if specs.iter().any(|spec| spec == "@jest/globals") {
+            return "jest";
+        }
         if specs.iter().any(|spec| spec == "bun:test") {
             return "bun-test";
         }
@@ -120,10 +123,18 @@ pub(super) fn detect_check_adapter_kind(repository: &Path, test_path: &str) -> &
     {
         return match kind {
             "vitest" => "vitest",
+            "jest" => "jest",
             "bun-test" => "bun-test",
             "cargo-test" => "cargo-test",
             _ => "node-test",
         };
+    }
+    if let Some(inferred) =
+        assertledger_engine_runtime::git_regression::infer_unambiguous_jest_adapter_from_repo(
+            repository,
+        )
+    {
+        return inferred;
     }
     "node-test"
 }

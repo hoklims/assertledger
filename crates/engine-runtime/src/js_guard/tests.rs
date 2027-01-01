@@ -3473,6 +3473,7 @@ fn jest_guard_allows_safe_jest_globals_and_helpers_and_rejects_tampering() {
     for safe_cand in [
         "import { describe, it, test, expect, jest, beforeEach } from '@jest/globals';\ndescribe('reg', () => {\n  beforeEach(() => jest.clearAllMocks());\n  it('catches bug', () => {\n    jest.useFakeTimers();\n    const cb = jest.fn();\n    expect(cb).not.toHaveBeenCalled();\n    jest.useRealTimers();\n  });\n});\n",
         "const { test, expect, jest } = require('@jest/globals');\ntest('cjs candidate', () => {\n  const fn = jest.fn();\n  jest.mocked(fn).mockReturnValue(7);\n  jest.resetAllMocks();\n  jest.restoreAllMocks();\n  expect(fn()).toBeUndefined();\n});\n",
+        "const fs = require('node:fs');\ntest('container containment', () => {\n  expect(process.env.ASSERTLEDGER_HOST_SECRET).toBeUndefined();\n  expect(() => fs.writeFileSync('/assertledger-ro-probe', 'nope')).toThrow();\n  expect(6 * 7).toBe(42);\n});\n",
     ] {
         assert!(
             !jest_cand(safe_cand),
