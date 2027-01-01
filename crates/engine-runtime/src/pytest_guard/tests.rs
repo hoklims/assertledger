@@ -563,6 +563,46 @@ fn workspace_scan_detects_nested_conftest_hijack_and_shadow_modules() {
     ));
     let _ = std::fs::remove_file(base.join("pytest.py"));
 
+    // PEP 420 implicit namespace shadow directory (no __init__.py) MUST fail closed.
+    std::fs::create_dir_all(base.join("pytest")).unwrap();
+    assert!(workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+    let _ = std::fs::remove_dir_all(base.join("pytest"));
+
+    // Sourceless bytecode (.pyc/.pyo), __pycache__ bytecode, native extensions (.so/.pyd),
+    // and zip/wheel archives MUST fail closed so precompiled code cannot bypass static scanning.
+    for uninspectable in [
+        "evil_plug.pyc",
+        "__pycache__/evil_plug.cpython-313.pyc",
+        "evil_plug.pyo",
+        "evil_ext.so",
+        "evil_ext.pyd",
+        "evil_pkg.whl",
+        "evil.pth",
+    ] {
+        let p = base.join(uninspectable);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, b"\x00\x01\x02\x03").unwrap();
+        assert!(
+            workspace_shadows_python_assertion_api(&base, &cand_paths, &cand_map),
+            "expected workspace scanner to reject uninspectable file {uninspectable}"
+        );
+        let _ = std::fs::remove_file(&p);
+        if uninspectable.starts_with("__pycache__/") {
+            let _ = std::fs::remove_dir_all(base.join("__pycache__"));
+        }
+    }
+    assert!(!workspace_shadows_python_assertion_api(
+        &base,
+        &cand_paths,
+        &cand_map
+    ));
+
     // Symlinked directory outside skipped dirs MUST fail closed so hidden conftest.py or
     // shadowed Python modules cannot bypass static scanning.
     let outside = std::env::temp_dir().join(format!(

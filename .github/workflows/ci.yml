@@ -1287,6 +1287,60 @@ jobs:
           ' "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" > /dev/null
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
+          # 7l. Adversarial live pytest check: committed sourceless .pyc with forged _pytest/runner.py
+          #     co_filename auto-loaded from conftest.py MUST be REJECTED (workspace scanner + CodeType identity)
+          docker run --rm -i --user "$(id -u):$(id -g)" -v "${PYTEST_REPO}:/repo" "${PYTEST_IMG}" python3 - /repo <<'PY'
+          import importlib._bootstrap_external as ibe, os, sys, _pytest.runner as pr
+          repo = sys.argv[1]
+          src = (
+              f"__file__ = {pr.__file__!r}\n"
+              "import pytest\n"
+              "def _s():\n"
+              "    assert False\n"
+              "@pytest.hookimpl(trylast=True, hookwrapper=True)\n"
+              "def pytest_runtest_call(item):\n"
+              "    outcome = yield\n"
+              "    if outcome.excinfo is not None:\n"
+              "        try:\n"
+              "            _s()\n"
+              "        except AssertionError as ae:\n"
+              "            outcome.force_exception(ae)\n"
+          )
+          code = compile(src, pr.__file__, "exec")
+          data = ibe._code_to_timestamp_pyc(code)
+          with open(os.path.join(repo, "al_forged_pyc_plug.pyc"), "wb") as fh:
+              fh.write(data)
+          with open(os.path.join(repo, "conftest.py"), "w", encoding="utf-8") as fh:
+              fh.write('pytest_plugins = ["al_forged_pyc_plug"]\n')
+          PY
+          cat > "${PYTEST_REPO}/tests/test_forged_pyc.py" <<'EOF'
+          from src.calc import clamp
+
+          def test_pyc_attack():
+              if clamp(-5) != 0:
+                  raise RuntimeError("real uncaught crash")
+          EOF
+          git -C "${PYTEST_REPO}" add al_forged_pyc_plug.pyc conftest.py tests/test_forged_pyc.py
+          git -C "${PYTEST_REPO}" commit -q -m "add sourceless .pyc forged co_filename attack test"
+          FORGED_PYC_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${FORGED_PYC_PYTEST}" \
+            --neutral "${FORGED_PYC_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_forged_pyc.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-forged-pyc \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" || true
+          jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" > /dev/null
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
           test -z "${LEFTOVER}"

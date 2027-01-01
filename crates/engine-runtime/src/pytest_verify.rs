@@ -762,6 +762,10 @@ def _install_recorder_hook(
     plugin_file,
     trusted_assert_dirs,
     trusted_framework_dirs,
+    trusted_bootstrap_code_ids,
+    trusted_bootstrap_mod_ids,
+    trusted_bootstrap_type_ids,
+    trusted_bootstrap_code_refs,
     allowed_emit_code_box,
     direct_dispatcher_codes,
     makereport_ancestor_codes,
@@ -803,6 +807,7 @@ def _install_recorder_hook(
     _REAL_FRAME_TYPE = _al_types.FrameType
     _REAL_CODE_TYPE = _al_types.CodeType
     _REAL_GEN_TYPE = _al_types.GeneratorType
+    _REAL_MODULE_TYPE = _al_types.ModuleType
     _REAL_MEMBER_DESC_TYPE = _al_types.MemberDescriptorType
     _REAL_GETSET_DESC_TYPE = _al_types.GetSetDescriptorType
     _TB_FRAME_GET = _REAL_TRACEBACK_TYPE.tb_frame.__get__
@@ -1144,6 +1149,21 @@ def _install_recorder_hook(
             return False
         return True
 
+    _PINNED_BOOTSTRAP_CODES = trusted_bootstrap_code_refs
+    _TRUSTED_BOOTSTRAP_CODE_IDS = trusted_bootstrap_code_ids
+    _TRUSTED_BOOTSTRAP_MOD_IDS = trusted_bootstrap_mod_ids
+    _TRUSTED_BOOTSTRAP_TYPE_IDS = trusted_bootstrap_type_ids
+
+    def _is_trusted_bootstrap_code(code):
+        if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+            return False
+        if _REAL_ID(code) in _TRUSTED_BOOTSTRAP_CODE_IDS:
+            return True
+        fn = _CODE_FILENAME_GET(code)
+        if _REAL_TYPE(fn) is _REAL_STR and fn.startswith("<frozen "):
+            return True
+        return False
+
     def _is_trusted_framework_filename(filename):
         if _REAL_TYPE(filename) is not _REAL_STR or not filename:
             return False
@@ -1166,6 +1186,13 @@ def _install_recorder_hook(
 
     def _is_untrusted_code_filename(filename):
         return not _is_trusted_framework_filename(filename)
+
+    def _is_untrusted_code_obj(code):
+        if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
+            return True
+        if _TRUSTED_BOOTSTRAP_CODE_IDS:
+            return not _is_trusted_bootstrap_code(code)
+        return _is_untrusted_code_filename(_CODE_FILENAME_GET(code))
 
     def _plugin_source_file(plugin):
         if plugin is None:
@@ -1229,7 +1256,7 @@ def _install_recorder_hook(
                     code = _raw_attr(inner_fn, "__code__", None)
             if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
                 return True
-            if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+            if _is_untrusted_code_obj(code):
                 return True
         return False
 
@@ -1279,7 +1306,7 @@ def _install_recorder_hook(
                             code = _raw_attr(inner, "__code__", None)
                     if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
                         return (None, False)
-                    if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                    if _is_untrusted_code_obj(code):
                         return (None, False)
                     entries.append((impl, _raw_attr(impl, "plugin", None), fn, code))
                 hook_snaps.append((hname, caller, _REAL_TUPLE(entries)))
@@ -1812,7 +1839,39 @@ def _install_recorder_hook(
             if _plugin_has_untrusted_critical_hook(plugin):
                 _mark_tampered()
                 return
+            is_boot_trusted_plugin = (
+                plugin is not None
+                and (
+                    (_REAL_TYPE(plugin) is _REAL_MODULE_TYPE and _REAL_ID(plugin) in _TRUSTED_BOOTSTRAP_MOD_IDS)
+                    or _REAL_ID(_REAL_TYPE(plugin)) in _TRUSTED_BOOTSTRAP_TYPE_IDS
+                )
+            )
+            if plugin is not None and not is_boot_trusted_plugin:
+                spec = _raw_attr(plugin, "__spec__", None)
+                loader = _raw_attr(spec, "loader", None) if spec is not None else _raw_attr(plugin, "__loader__", None)
+                if loader is not None:
+                    lname = _safe_type_name(_REAL_TYPE(loader))
+                    if lname in ("SourcelessFileLoader", "ExtensionFileLoader", "zipimporter"):
+                        _mark_tampered()
+                        return
+                origin = _raw_attr(spec, "origin", None) if spec is not None else None
+                if _REAL_TYPE(origin) is _REAL_STR and origin:
+                    low_o = origin.lower()
+                    for _bext in (".pyc", ".pyo", ".so", ".pyd", ".dylib", ".dll", ".pyz", ".pyzw", ".egg", ".whl"):
+                        if low_o.endswith(_bext):
+                            _mark_tampered()
+                            return
             src_file = _plugin_source_file(plugin)
+            if src_file and _is_trusted_framework_filename(src_file):
+                if _TRUSTED_BOOTSTRAP_MOD_IDS and not is_boot_trusted_plugin:
+                    _mark_tampered()
+                    return
+            if src_file and not _is_trusted_framework_filename(src_file):
+                low_sf = src_file.lower()
+                for _bext in (".pyc", ".pyo", ".so", ".pyd", ".dylib", ".dll", ".pyz", ".pyzw", ".egg", ".whl"):
+                    if low_sf.endswith(_bext):
+                        _mark_tampered()
+                        return
             if _SESSION_STARTED[0]:
                 if not src_file:
                     _mark_tampered()
@@ -2334,7 +2393,7 @@ def _install_recorder_hook(
                                 code = _raw_attr(inner, "__code__", None)
                         if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
                             return False
-                        if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                        if _is_untrusted_code_obj(code):
                             return False
                 tdowns = _FRAME_LOCALS_GET_KEY(fl, "teardowns", None)
                 if _REAL_TYPE(tdowns) is _REAL_LIST:
@@ -2343,13 +2402,13 @@ def _install_recorder_hook(
                         for el in elems:
                             if _REAL_TYPE(el) is _REAL_GEN_TYPE:
                                 code = _GEN_CODE_GET(el)
-                                if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                                if _is_untrusted_code_obj(code):
                                     return False
                             else:
                                 fn = _raw_attr(el, "function", None)
                                 if fn is not None:
                                     code = _raw_attr(fn, "__code__", None)
-                                    if _REAL_TYPE(code) is _REAL_CODE_TYPE and _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                                    if _REAL_TYPE(code) is _REAL_CODE_TYPE and _is_untrusted_code_obj(code):
                                         return False
             cur = _FRAME_BACK_GET(cur)
         return True
@@ -2395,7 +2454,7 @@ def _install_recorder_hook(
                 return (False, None, None)
             code = _FRAME_CODE_GET(cur)
             if subtest_mode is None:
-                if _is_untrusted_code_filename(_CODE_FILENAME_GET(code)):
+                if _is_untrusted_code_obj(code):
                     return (False, None, None)
                 if kind in ("makereport_pre", "makereport"):
                     if code in _SUBTEST_NATIVE_DISPATCH_CODES:
@@ -2974,6 +3033,188 @@ def _bootstrap():
         pytest_sessionfinish.__code__,
         pytest_plugin_registered.__code__,
     }
+    for _boot_mod in (
+        "_pytest.runner",
+        "_pytest.main",
+        "_pytest.python",
+        "_pytest.reports",
+        "_pytest.outcomes",
+        "_pytest.unittest",
+        "_pytest.subtests",
+        "_pytest.fixtures",
+        "_pytest.skipping",
+        "_pytest.capture",
+        "_pytest.logging",
+        "_pytest.terminal",
+        "_pytest.tmpdir",
+        "_pytest.warnings",
+        "_pytest.faulthandler",
+        "_pytest.assertion",
+        "_pytest.assertion.rewrite",
+        "_pytest.debugging",
+        "_pytest.unraisableexception",
+        "_pytest.threadexception",
+        "_pytest.mark",
+        "_pytest.config",
+        "_pytest.config.compat",
+        "_pytest.legacypath",
+        "_pytest.monkeypatch",
+        "_pytest.recwarn",
+        "_pytest.pastebin",
+        "_pytest.junitxml",
+        "_pytest.doctest",
+        "_pytest.freeze_support",
+        "_pytest.setuponly",
+        "_pytest.setupplan",
+        "_pytest.python_path",
+        "_pytest.helpconfig",
+        "_pytest.nodes",
+        "_pytest.pathlib",
+        "_pytest._code.code",
+        "pluggy._callers",
+        "pluggy._execution",
+        "pluggy._hooks",
+        "pluggy._manager",
+        "pluggy._result",
+        "unittest.case",
+        "unittest.async_case",
+        "contextlib",
+        "runpy",
+        "pytest.__main__",
+    ):
+        try:
+            __import__(_boot_mod, fromlist=["*"])
+        except Exception:
+            pass
+    try:
+        import _pytest.config as _al_pconf_boot
+        for _dp in getattr(_al_pconf_boot, "default_plugins", ()):
+            if isinstance(_dp, str) and _dp:
+                for _cand_dp in (f"_pytest.{_dp}", _dp):
+                    try:
+                        __import__(_cand_dp, fromlist=["*"])
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    import types as _al_boot_types
+    _boot_code_type = _al_boot_types.CodeType
+    _boot_mod_type = _al_boot_types.ModuleType
+    _boot_code_ids = set()
+    _boot_mod_ids = set()
+    _boot_type_ids = set()
+    _boot_code_refs = []
+    _boot_seen_mods = set()
+    _boot_seen_objs = set()
+
+    def _pin_code_tree(c_obj):
+        if type(c_obj) is not _boot_code_type:
+            return
+        cid = id(c_obj)
+        if cid in _boot_code_ids:
+            return
+        _boot_code_ids.add(cid)
+        _boot_code_refs.append(c_obj)
+        for const in c_obj.co_consts:
+            if type(const) is _boot_code_type:
+                _pin_code_tree(const)
+
+    def _pin_obj_codes(obj, depth=0):
+        if obj is None or depth > 6 or isinstance(obj, _boot_mod_type):
+            return
+        oid = id(obj)
+        if oid in _boot_seen_objs:
+            return
+        _boot_seen_objs.add(oid)
+        if type(obj) is _boot_code_type:
+            _pin_code_tree(obj)
+            return
+        _c = getattr(obj, "__code__", None)
+        if type(_c) is _boot_code_type:
+            _pin_code_tree(_c)
+        for _sub_attr in ("__func__", "__wrapped__", "fget", "fset", "fdel", "func"):
+            _sub = getattr(obj, _sub_attr, None)
+            if _sub is not None and _sub is not obj:
+                _pin_obj_codes(_sub, depth + 1)
+        _clos = getattr(obj, "__closure__", None)
+        if isinstance(_clos, tuple):
+            for _cell in _clos:
+                try:
+                    _cv = _cell.cell_contents
+                except ValueError:
+                    continue
+                if callable(_cv) or type(_cv) is _boot_code_type:
+                    _pin_obj_codes(_cv, depth + 1)
+        if isinstance(obj, type):
+            _boot_type_ids.add(oid)
+            _boot_code_refs.append(obj)
+            for _cval in list(obj.__dict__.values()):
+                _pin_obj_codes(_cval, depth + 1)
+
+    def _pin_module_codes(mod_obj):
+        if mod_obj is None:
+            return
+        mid = id(mod_obj)
+        if mid in _boot_seen_mods:
+            return
+        _boot_seen_mods.add(mid)
+        _boot_mod_ids.add(mid)
+        _boot_code_refs.append(mod_obj)
+        md = getattr(mod_obj, "__dict__", None)
+        if not isinstance(md, dict):
+            return
+        for val in list(md.values()):
+            _pin_obj_codes(val, 0)
+
+    def _boot_is_trusted_mod_file(mf):
+        if not isinstance(mf, str) or not mf:
+            return False
+        if mf.startswith("<frozen "):
+            return True
+        try:
+            rf = _al_os.path.realpath(mf)
+        except Exception:
+            return False
+        nf = _al_os.path.normcase(rf)
+        nw = _al_os.path.normcase(workspace_root).rstrip("/\\")
+        if nw and (nf == nw or nf.startswith(nw + _al_os.sep) or nf.startswith(nw + "/")):
+            return False
+        if plugin_file and nf == _al_os.path.normcase(plugin_file):
+            return True
+        for td in trusted_framework_dirs:
+            nd = _al_os.path.normcase(td).rstrip("/\\")
+            if nf.startswith(nd + _al_os.sep) or nf.startswith(nd + "/"):
+                return True
+        return False
+
+    for _m_obj in list(_al_sys.modules.values()):
+        if _m_obj is None:
+            continue
+        _mf = getattr(_m_obj, "__file__", None)
+        if _boot_is_trusted_mod_file(_mf):
+            _pin_module_codes(_m_obj)
+    # Pin all active trusted startup frames on the call stack (e.g. pytest/__main__.py::<module>,
+    # runpy._run_code) whose module-level CodeObject is not stored in module.__dict__.
+    _boot_f = _al_sys._getframe(0)
+    _boot_fhops = 0
+    while _boot_f is not None and _boot_fhops < 128:
+        _boot_fhops += 1
+        _boot_fc = _boot_f.f_code
+        if _boot_is_trusted_mod_file(_boot_fc.co_filename):
+            _pin_code_tree(_boot_fc)
+        _boot_f = _boot_f.f_back
+    for _hc in hook_codes:
+        _pin_code_tree(_hc)
+    for _dc in direct_dispatcher_codes:
+        _pin_code_tree(_dc)
+    for _ac in makereport_ancestor_codes:
+        _pin_code_tree(_ac)
+    for _sc in sessionfinish_ancestor_codes:
+        _pin_code_tree(_sc)
+    for _cc in collect_ancestor_codes:
+        _pin_code_tree(_cc)
+
     allowed_emit_code_box = [None]
     _install_flusher_hook(ipc_key, res_fd, ipc_sock, direct_out_fd, allowed_emit_code_box)
     _install_sigunshield = _install_sigshield_hooks()
@@ -2983,6 +3224,10 @@ def _bootstrap():
         plugin_file,
         tuple(trusted_dirs),
         tuple(trusted_framework_dirs),
+        frozenset(_boot_code_ids),
+        frozenset(_boot_mod_ids),
+        frozenset(_boot_type_ids),
+        tuple(_boot_code_refs),
         allowed_emit_code_box,
         frozenset(direct_dispatcher_codes),
         frozenset(makereport_ancestor_codes),

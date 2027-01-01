@@ -16,13 +16,17 @@ const SKIPPED_DIRS: &[&str] = &[
     "node_modules",
     ".venv",
     "venv",
-    "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
     ".tox",
     "target",
     ".assertledger",
+];
+
+const FORBIDDEN_UNINSPECTABLE_EXTENSIONS: &[&str] = &[
+    ".pth", ".pyc", ".pyo", ".pyw", ".so", ".pyd", ".dylib", ".dll", ".pyz", ".pyzw", ".egg",
+    ".whl",
 ];
 
 const FORBIDDEN_SHADOW_FILES: &[&str] = &[
@@ -53,12 +57,17 @@ fn normalize_rel_key(raw: &str) -> String {
     }
 }
 
-fn is_forbidden_shadow_entry(name_lower: &str, path: &Path, is_dir: bool) -> bool {
+fn is_forbidden_uninspectable_file(name_lower: &str) -> bool {
+    FORBIDDEN_UNINSPECTABLE_EXTENSIONS
+        .iter()
+        .any(|ext| name_lower.ends_with(ext))
+}
+
+fn is_forbidden_shadow_entry(name_lower: &str, _path: &Path, is_dir: bool) -> bool {
     if is_dir {
-        return FORBIDDEN_SHADOW_PACKAGES.contains(&name_lower)
-            && path.join("__init__.py").exists();
+        return FORBIDDEN_SHADOW_PACKAGES.contains(&name_lower);
     }
-    FORBIDDEN_SHADOW_FILES.contains(&name_lower) || name_lower.ends_with(".pth")
+    FORBIDDEN_SHADOW_FILES.contains(&name_lower) || is_forbidden_uninspectable_file(name_lower)
 }
 
 fn is_conftest_name(name_lower: &str) -> bool {
@@ -95,7 +104,9 @@ pub(crate) fn workspace_shadows_python_assertion_api(
             .next()
             .unwrap_or("")
             .to_ascii_lowercase();
-        if FORBIDDEN_SHADOW_FILES.contains(&lower_name.as_str()) {
+        if FORBIDDEN_SHADOW_FILES.contains(&lower_name.as_str())
+            || is_forbidden_uninspectable_file(&lower_name)
+        {
             return true;
         }
         if source_shadows_python_assertion_api(content, is_conftest_name(&lower_name), true) {
