@@ -269,6 +269,12 @@ async fn try_bind(
                 .to_string(),
         );
     }
+    if adapter.get("kind").and_then(Value::as_str) == Some("pytest") {
+        return Err(
+            "pytest loads installed Python packages from the local environment; use `assertledger check`"
+                .to_string(),
+        );
+    }
     if adapter_reaches_outside(adapter, root) {
         return Err("an adapter option can load content from outside the commit".to_string());
     }
@@ -439,6 +445,14 @@ mod tests {
         jest["adapter"]["kind"] = json!("jest");
         let jest_reason = repo.unbound_reason(&jest).await.expect("jest");
         assert!(jest_reason.contains("assertledger check"), "{jest_reason}");
+
+        let mut pytest = repo.request();
+        pytest["adapter"]["kind"] = json!("pytest");
+        let pytest_reason = repo.unbound_reason(&pytest).await.expect("pytest");
+        assert!(
+            pytest_reason.contains("assertledger check"),
+            "{pytest_reason}"
+        );
 
         let checkout = repo.0.to_string_lossy().replace('\\', "/");
         let (parent, name) = checkout.rsplit_once('/').expect("parent");

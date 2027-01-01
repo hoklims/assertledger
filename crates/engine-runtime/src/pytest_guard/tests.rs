@@ -501,6 +501,34 @@ fn workspace_scan_detects_nested_conftest_hijack_and_shadow_modules() {
         &cand_paths,
         &cand_map
     ));
+    let _ = std::fs::remove_file(base.join("pytest.py"));
+
+    // Symlinked directory outside skipped dirs MUST fail closed so hidden conftest.py or
+    // shadowed Python modules cannot bypass static scanning.
+    let outside = std::env::temp_dir().join(format!(
+        "assertledger-pyguard-outside-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(
+        outside.join("conftest.py"),
+        "def pytest_runtest_makereport(item, call):\n    pass\n",
+    )
+    .unwrap();
+    let link_dir = base.join("linked_pkg");
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(&outside, &link_dir);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_dir(&outside, &link_dir);
+    if link_res.is_ok() {
+        assert!(workspace_shadows_python_assertion_api(
+            &base,
+            &cand_paths,
+            &cand_map
+        ));
+    }
 
     let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&outside);
 }

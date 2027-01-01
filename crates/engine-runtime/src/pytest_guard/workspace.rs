@@ -130,12 +130,7 @@ pub(crate) fn workspace_shadows_python_assertion_api(
                 return true;
             };
             if assertledger_engine::scan::is_symlink_or_reparse_dir(&meta) {
-                if name_lower.ends_with(".py")
-                    || is_forbidden_shadow_entry(&name_lower, &path, false)
-                {
-                    return true;
-                }
-                continue;
+                return true;
             }
             let ft = meta.file_type();
             if ft.is_dir() {

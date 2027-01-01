@@ -214,10 +214,13 @@ def main():
     for k in (
         "ASSERTLEDGER_PYTEST_KEY_FILE",
         "ASSERTLEDGER_PYTEST_META_FILE",
-        "ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE",
         "ASSERTLEDGER_PYTEST_NONCE",
     ):
         child_env.pop(k, None)
+    if req_nondump:
+        child_env["ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE"] = "1"
+    else:
+        child_env.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", None)
     child_env["ASSERTLEDGER_PYTEST_OUT_DIR"] = os.path.realpath(os.path.dirname(meta_path))
     child_env["ASSERTLEDGER_PYTEST_PARENT_PID"] = str(os.getpid())
 
@@ -369,12 +372,54 @@ if __name__ == "__main__":
 "#;
 
 /// Controlled pytest plugin loaded via `-p _assertledger_pytest_plugin` with `PYTHONPATH`
-/// pointing to a read-only plugin directory. Encapsulates all state inside a private closure,
-/// installs a C-level PEP 578 audit hook blocking `/proc/self/*`, `/proc/<pid>/*`, `/dev/fd/*`,
-/// `/assertledger/out/*`, `gc.get_objects`/`get_referents`/`get_referrers`, `ctypes.*` (POSIX),
-/// `os.kill(parent_pid)`, and internal plugin imports, and captures true built-in and pytest
-/// exception identities at import time BEFORE any `conftest.py` or user test file runs.
-pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
+/// pointing to a read-only plugin directory.
+///
+/// Security architecture:
+/// - Drops Linux dumpability (`PR_SET_DUMPABLE=0`) in PID 2 BEFORE installing the audit hook
+///   (failing closed when `ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE=1`).
+/// - All private state (`_STATE`, `_ipc_key`, `_res_fd`, `_ipc_sock`, `_direct_out_fd`, real
+///   exception identities) is captured EXCLUSIVELY inside the unremovable C-stored PEP 578
+///   `sys.addaudithook` closure and C-stored `atexit` callback — the 6 exported pytest hook
+///   functions have `__closure__ is None` and expose zero state or secrets on the module object.
+/// - `_audit_hook` blocks spoofed hook calls from workspace code, `/proc/self/*`, `/proc/<pid>/*`,
+///   `/dev/fd/*`, `/assertledger/out*`, `out_dir*` (via both raw and `os.path.realpath` checks),
+///   `subprocess.Popen`/`os.fork`/`os.posix_spawn`/`os.exec`/`os.system`, `sys.settrace`/
+///   `sys.setprofile`/`sys.addaudithook`/`sys._current_frames`/`sys.monitoring.*`, workspace
+///   `sys._getframe`/`inspect.currentframe`, `gc.get_objects`/`get_referents`/`get_referrers`,
+///   `ctypes.*` (POSIX), `os.kill(parent_pid)`, and internal plugin imports.
+pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def pytest_collection_finish(session):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "collection_finish", session)
+
+
+def pytest_collectreport(report):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "collectreport", report)
+
+
+def pytest_runtest_makereport(item, call):
+    import sys
+    outcome = yield
+    report = outcome.get_result()
+    sys.audit("_assertledger_pytest_ev", "makereport", item, call, report)
+
+
+def pytest_internalerror(excrepr, excinfo):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "internalerror", excrepr, excinfo)
+
+
+def pytest_keyboard_interrupt(excinfo):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "keyboard_interrupt", excinfo)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    import sys
+    sys.audit("_assertledger_pytest_ev", "sessionfinish", session, exitstatus)
+
+
+def _bootstrap():
     import atexit as _al_atexit
     import builtins as _al_builtins
     import hashlib as _al_hashlib
@@ -391,6 +436,8 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
     _REAL_TYPE = _al_builtins.type
     _REAL_ISINSTANCE = _al_builtins.isinstance
     _REAL_OPEN = _al_builtins.open
+    _REAL_AUDIT = _al_sys.audit
+    _REAL_GETFRAME = _al_sys._getframe
 
     try:
         from _pytest.outcomes import Failed as _REAL_PYTEST_FAILED
@@ -415,11 +462,28 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
         _REAL_PYTEST_APPROX = None
         _hookimpl = None
 
-    if _hookimpl is None:
-        def _hookimpl(**_kwargs):
-            def _dec(fn):
-                return fn
-            return _dec
+    if _hookimpl is not None:
+        _hookimpl(hookwrapper=True, trylast=True)(pytest_runtest_makereport)
+
+    _HOOK_CODES = {
+        pytest_collection_finish.__code__,
+        pytest_collectreport.__code__,
+        pytest_runtest_makereport.__code__,
+        pytest_internalerror.__code__,
+        pytest_keyboard_interrupt.__code__,
+        pytest_sessionfinish.__code__,
+    }
+
+    _req_nondump = _al_os.environ.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", "") == "1"
+    if _al_sys.platform.startswith("linux"):
+        _nondump_ok = False
+        try:
+            import ctypes as _al_ctypes
+            _nondump_ok = _al_ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+        except Exception:
+            _nondump_ok = False
+        if _req_nondump and not _nondump_ok:
+            raise RuntimeError("assertledger-pytest: failed to set PR_SET_DUMPABLE=0 in worker")
 
     _init_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_INIT_FD", "")
     _res_fd_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_IPC_RES_FD", "")
@@ -429,9 +493,9 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
     _key_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_KEY_FILE", "")
     _meta_file_raw = _al_os.environ.pop("ASSERTLEDGER_PYTEST_META_FILE", "")
     _al_os.environ.pop("ASSERTLEDGER_PYTEST_NONCE", None)
-    _al_os.environ.pop("ASSERTLEDGER_PYTEST_REQUIRE_NON_DUMPABLE", None)
 
     _WORKSPACE_ROOT = _al_os.path.realpath(_al_os.getcwd())
+    _PLUGIN_FILE = _al_os.path.realpath(__file__) if "__file__" in globals() else ""
     _parent_pid = int(_parent_pid_raw) if _parent_pid_raw.isdigit() else -1
     _ipc_key = None
     _res_fd = None
@@ -569,6 +633,44 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
                 _out_dir_norms.add(_p)
     _is_posix = _al_os.name == "posix"
 
+    def _is_within_workspace(real_file, ws_root):
+        if not real_file or not ws_root:
+            return False
+        norm_f = _al_os.path.normcase(real_file)
+        norm_w = _al_os.path.normcase(ws_root).rstrip("/\\")
+        if norm_f == norm_w:
+            return False
+        if not (norm_f.startswith(norm_w + _al_os.sep) or norm_f.startswith(norm_w + "/")):
+            return False
+        low = norm_f.replace("\\", "/")
+        if (
+            "/site-packages/" in low
+            or "/dist-packages/" in low
+            or "/.venv/" in low
+            or "/venv/" in low
+        ):
+            return False
+        return True
+
+    def _is_untrusted_code_filename(filename):
+        if not _REAL_ISINSTANCE(filename, str) or not filename:
+            return True
+        if filename.startswith("<"):
+            return True
+        try:
+            real_f = _al_os.path.realpath(filename)
+        except Exception:
+            real_f = filename
+        return _is_within_workspace(real_f, _WORKSPACE_ROOT)
+
+    def _is_plugin_filename(filename):
+        if not _PLUGIN_FILE or not _REAL_ISINSTANCE(filename, str) or not filename:
+            return False
+        try:
+            return _al_os.path.normcase(_al_os.path.realpath(filename)) == _al_os.path.normcase(_PLUGIN_FILE)
+        except Exception:
+            return False
+
     def _is_blocked_norm(norm):
         if not norm:
             return False
@@ -601,43 +703,6 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
                 return True
         return False
 
-    def _audit_hook(event, args):
-        if event == "open":
-            if args:
-                target = args[0]
-                if _REAL_ISINSTANCE(target, int) and target in _protected_fds:
-                    raise PermissionError("assertledger: direct access to protected descriptor denied")
-                if _is_blocked_path(target):
-                    raise PermissionError("assertledger: access to protected path denied")
-            return
-        if event in ("os.remove", "os.unlink", "os.rename", "os.symlink", "os.link", "os.chmod", "os.truncate"):
-            for arg in args:
-                if _is_blocked_path(arg):
-                    raise PermissionError("assertledger: mutation of protected path denied")
-            return
-        if event in ("gc.get_objects", "gc.get_referents", "gc.get_referrers"):
-            raise PermissionError("assertledger: gc introspection denied")
-        if _is_posix and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
-            raise PermissionError("assertledger: ctypes native memory access denied")
-        if event in ("os.kill", "os.killpg"):
-            if args and _REAL_ISINSTANCE(args[0], int):
-                pid = args[0]
-                if pid <= 0 or pid == 1 or (_parent_pid > 0 and pid == _parent_pid):
-                    raise PermissionError("assertledger: signaling coordinator denied")
-            return
-        if event == "import":
-            if args and _REAL_ISINSTANCE(args[0], str):
-                mod = args[0]
-                if (
-                    mod == "_assertledger_pytest_plugin"
-                    or mod.startswith("_assertledger_pytest_plugin.")
-                    or mod == "_assertledger_pytest_runner"
-                    or mod.startswith("_assertledger_pytest_runner.")
-                ):
-                    raise PermissionError("assertledger: internal plugin import denied")
-
-    _al_sys.addaudithook(_audit_hook)
-
     _STATE = {
         "flushed": False,
         "tampered": False,
@@ -657,6 +722,8 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
             _STATE["tampered"] = True
         if _al_sys.modules.get("builtins") is not _al_builtins:
             _STATE["tampered"] = True
+        if _al_sys.audit is not _REAL_AUDIT:
+            _STATE["tampered"] = True
         if _al_pytest_mod is not None:
             if _al_sys.modules.get("pytest") is not _al_pytest_mod:
                 _STATE["tampered"] = True
@@ -666,25 +733,6 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
                 _STATE["tampered"] = True
             if getattr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
                 _STATE["tampered"] = True
-
-    def _is_within_workspace(real_file, ws_root):
-        if not real_file or not ws_root:
-            return False
-        norm_f = _al_os.path.normcase(real_file)
-        norm_w = _al_os.path.normcase(ws_root).rstrip("/\\")
-        if norm_f == norm_w:
-            return False
-        if not (norm_f.startswith(norm_w + _al_os.sep) or norm_f.startswith(norm_w + "/")):
-            return False
-        low = norm_f.replace("\\", "/")
-        if (
-            "/site-packages/" in low
-            or "/dist-packages/" in low
-            or "/.venv/" in low
-            or "/venv/" in low
-        ):
-            return False
-        return True
 
     def _resolve_item_file(item):
         raw = getattr(item, "path", None) or getattr(item, "fspath", None)
@@ -823,146 +871,220 @@ pub const ASSERTLEDGER_PYTEST_PLUGIN_SOURCE: &str = r#"def _bootstrap():
         except Exception:
             pass
 
+    def _handle_plugin_event(args):
+        kind = args[0] if args else ""
+        if kind == "collection_finish":
+            _check_runtime_integrity()
+            session = args[1]
+            items = getattr(session, "items", None) or []
+            counts = {}
+            for item in items:
+                fp = _resolve_item_file(item)
+                if fp:
+                    counts[fp] = counts.get(fp, 0) + 1
+            _STATE["collectedByFile"] = counts
+            return
+        if kind == "collectreport":
+            _check_runtime_integrity()
+            report = args[1]
+            if getattr(report, "failed", False):
+                fp = _resolve_report_file(report)
+                longrepr = getattr(report, "longrepr", None)
+                err_kind, exc_type = _classify_collection_error(longrepr)
+                _STATE["collectionErrors"].append(
+                    {
+                        "file": fp,
+                        "kind": err_kind,
+                        "excType": exc_type,
+                    }
+                )
+            return
+        if kind == "makereport":
+            _check_runtime_integrity()
+            item, call, report = args[1], args[2], args[3]
+            fp = _resolve_item_file(item)
+            when = getattr(call, "when", "")
+            rep_outcome = getattr(report, "outcome", "")
+            nodeid = getattr(item, "nodeid", "") or ""
+            excinfo = getattr(call, "excinfo", None)
+            wasxfail = bool(getattr(report, "wasxfail", None))
+
+            if excinfo is not None:
+                exc_val = getattr(excinfo, "value", None)
+                if _REAL_PYTEST_EXIT is not None and exc_val is not None and _REAL_ISINSTANCE(exc_val, _REAL_PYTEST_EXIT):
+                    _STATE["abortedEarly"] = True
+
+            if when == "setup":
+                if rep_outcome == "failed":
+                    _STATE["setupErrorCount"] += 1
+                    _STATE["failedByFile"].setdefault(fp, []).append(
+                        {
+                            "nodeid": nodeid,
+                            "when": "setup",
+                            "isRealAssertionError": False,
+                            "isRealPytestFailed": False,
+                            "excType": _exc_type_name(excinfo),
+                            "deepestWorkspaceFrame": None,
+                        }
+                    )
+                return
+
+            if when == "call":
+                if rep_outcome in ("passed", "failed") and fp:
+                    _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
+                if rep_outcome == "failed":
+                    is_real_assert = False
+                    is_real_failed = False
+                    frame = None
+                    if excinfo is not None and not wasxfail:
+                        exc_val = getattr(excinfo, "value", None)
+                        exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
+                        is_real_assert = (
+                            exc_type is _REAL_ASSERTION_ERROR
+                            and exc_val is not None
+                            and _REAL_ISINSTANCE(exc_val, _REAL_BASE_EXCEPTION)
+                        )
+                        is_real_failed = (
+                            _REAL_PYTEST_FAILED is not None
+                            and exc_type is _REAL_PYTEST_FAILED
+                        )
+                        frame = _deepest_workspace_frame(getattr(excinfo, "tb", None))
+                    _STATE["failedByFile"].setdefault(fp, []).append(
+                        {
+                            "nodeid": nodeid,
+                            "when": "call",
+                            "isRealAssertionError": bool(is_real_assert),
+                            "isRealPytestFailed": bool(is_real_failed),
+                            "excType": _exc_type_name(excinfo),
+                            "deepestWorkspaceFrame": frame,
+                        }
+                    )
+                return
+
+            if when == "teardown":
+                if rep_outcome == "failed":
+                    _STATE["teardownErrorCount"] += 1
+                    _STATE["failedByFile"].setdefault(fp, []).append(
+                        {
+                            "nodeid": nodeid,
+                            "when": "teardown",
+                            "isRealAssertionError": False,
+                            "isRealPytestFailed": False,
+                            "excType": _exc_type_name(excinfo),
+                            "deepestWorkspaceFrame": None,
+                        }
+                    )
+            return
+        if kind == "internalerror":
+            _STATE["internalErrorCount"] += 1
+            return
+        if kind == "keyboard_interrupt":
+            _STATE["abortedEarly"] = True
+            return
+        if kind == "sessionfinish":
+            try:
+                _STATE["exitStatus"] = int(args[2])
+            except Exception:
+                _STATE["exitStatus"] = None
+            _flush_meta()
+
+    def _audit_hook(event, args):
+        if event == "_assertledger_pytest_ev":
+            if _in_audit[0]:
+                return
+            _in_audit[0] = True
+            try:
+                hook_frame = _REAL_GETFRAME(1)
+                if hook_frame is None or hook_frame.f_code not in _HOOK_CODES:
+                    _STATE["tampered"] = True
+                    raise PermissionError("assertledger: spoofed internal plugin event denied")
+                outer = hook_frame.f_back
+                outer_file = outer.f_code.co_filename if outer is not None else ""
+                if outer is None or _is_untrusted_code_filename(outer_file):
+                    _STATE["tampered"] = True
+                    raise PermissionError("assertledger: direct plugin hook invocation denied")
+                _handle_plugin_event(args)
+            finally:
+                _in_audit[0] = False
+            return
+        if _in_audit[0]:
+            return
+        if event == "open":
+            if args:
+                target = args[0]
+                if _REAL_ISINSTANCE(target, int) and target in _protected_fds:
+                    raise PermissionError("assertledger: direct access to protected descriptor denied")
+                if _is_blocked_path(target):
+                    raise PermissionError("assertledger: access to protected path denied")
+            return
+        if event in ("os.remove", "os.unlink", "os.rename", "os.symlink", "os.link", "os.chmod", "os.truncate"):
+            for arg in args:
+                if _is_blocked_path(arg):
+                    raise PermissionError("assertledger: mutation of protected path denied")
+            return
+        if event in (
+            "gc.get_objects",
+            "gc.get_referents",
+            "gc.get_referrers",
+            "sys.settrace",
+            "sys.setprofile",
+            "sys.addaudithook",
+            "sys._current_frames",
+            "subprocess.Popen",
+            "os.fork",
+            "os.forkpty",
+            "os.posix_spawn",
+            "os.exec",
+            "os.system",
+        ) or event.startswith("sys.monitoring."):
+            raise PermissionError(f"assertledger: {event} denied during pytest verification")
+        if event == "sys._getframe":
+            _in_audit[0] = True
+            try:
+                target_frame = args[0] if args else None
+                if target_frame is not None and _is_plugin_filename(target_frame.f_code.co_filename):
+                    raise PermissionError("assertledger: plugin frame inspection denied")
+                caller = _REAL_GETFRAME(1)
+                cfile = caller.f_code.co_filename if caller is not None else ""
+                if _is_untrusted_code_filename(cfile):
+                    raise PermissionError("assertledger: sys._getframe denied from workspace code")
+                cfile_norm = cfile.replace("\\", "/")
+                if cfile_norm.endswith("/inspect.py") or cfile_norm == "inspect.py":
+                    outer = caller.f_back
+                    if outer is not None and _is_untrusted_code_filename(outer.f_code.co_filename):
+                        raise PermissionError("assertledger: inspect frame introspection denied from workspace code")
+            finally:
+                _in_audit[0] = False
+            return
+        if _is_posix and event in ("ctypes.dlopen", "ctypes.dlsym", "ctypes.call_function", "ctypes.cdata"):
+            raise PermissionError("assertledger: ctypes native memory access denied")
+        if event in ("os.kill", "os.killpg"):
+            if args and _REAL_ISINSTANCE(args[0], int):
+                pid = args[0]
+                if pid <= 0 or pid == 1 or (_parent_pid > 0 and pid == _parent_pid):
+                    raise PermissionError("assertledger: signaling coordinator denied")
+            return
+        if event == "import":
+            if args and _REAL_ISINSTANCE(args[0], str):
+                mod = args[0]
+                if (
+                    mod == "_assertledger_pytest_plugin"
+                    or mod.startswith("_assertledger_pytest_plugin.")
+                    or mod == "_assertledger_pytest_runner"
+                    or mod.startswith("_assertledger_pytest_runner.")
+                ):
+                    raise PermissionError("assertledger: internal plugin import denied")
+
     def _atexit_fallback():
         if not _STATE["flushed"]:
             _STATE["abortedEarly"] = True
             _flush_meta()
 
     _al_atexit.register(_atexit_fallback)
-
-    def pytest_collection_finish(session):
-        _check_runtime_integrity()
-        items = getattr(session, "items", None) or []
-        counts = {}
-        for item in items:
-            fp = _resolve_item_file(item)
-            if fp:
-                counts[fp] = counts.get(fp, 0) + 1
-        _STATE["collectedByFile"] = counts
-
-    def pytest_collectreport(report):
-        _check_runtime_integrity()
-        if getattr(report, "failed", False):
-            fp = _resolve_report_file(report)
-            longrepr = getattr(report, "longrepr", None)
-            kind, exc_type = _classify_collection_error(longrepr)
-            _STATE["collectionErrors"].append(
-                {
-                    "file": fp,
-                    "kind": kind,
-                    "excType": exc_type,
-                }
-            )
-
-    @_hookimpl(hookwrapper=True, trylast=True)
-    def pytest_runtest_makereport(item, call):
-        outcome = yield
-        report = outcome.get_result()
-        _check_runtime_integrity()
-        fp = _resolve_item_file(item)
-        when = getattr(call, "when", "")
-        rep_outcome = getattr(report, "outcome", "")
-        nodeid = getattr(item, "nodeid", "") or ""
-        excinfo = getattr(call, "excinfo", None)
-        wasxfail = bool(getattr(report, "wasxfail", None))
-
-        if excinfo is not None:
-            exc_val = getattr(excinfo, "value", None)
-            if _REAL_PYTEST_EXIT is not None and exc_val is not None and _REAL_ISINSTANCE(exc_val, _REAL_PYTEST_EXIT):
-                _STATE["abortedEarly"] = True
-
-        if when == "setup":
-            if rep_outcome == "failed":
-                _STATE["setupErrorCount"] += 1
-                _STATE["failedByFile"].setdefault(fp, []).append(
-                    {
-                        "nodeid": nodeid,
-                        "when": "setup",
-                        "isRealAssertionError": False,
-                        "isRealPytestFailed": False,
-                        "excType": _exc_type_name(excinfo),
-                        "deepestWorkspaceFrame": None,
-                    }
-                )
-            return
-
-        if when == "call":
-            if rep_outcome in ("passed", "failed") and fp:
-                _STATE["executedByFile"][fp] = _STATE["executedByFile"].get(fp, 0) + 1
-            if rep_outcome == "failed":
-                is_real_assert = False
-                is_real_failed = False
-                frame = None
-                if excinfo is not None and not wasxfail:
-                    exc_val = getattr(excinfo, "value", None)
-                    exc_type = _REAL_TYPE(exc_val) if exc_val is not None else getattr(excinfo, "type", None)
-                    is_real_assert = (
-                        exc_type is _REAL_ASSERTION_ERROR
-                        and exc_val is not None
-                        and _REAL_ISINSTANCE(exc_val, _REAL_BASE_EXCEPTION)
-                    )
-                    is_real_failed = (
-                        _REAL_PYTEST_FAILED is not None
-                        and exc_type is _REAL_PYTEST_FAILED
-                    )
-                    frame = _deepest_workspace_frame(getattr(excinfo, "tb", None))
-                _STATE["failedByFile"].setdefault(fp, []).append(
-                    {
-                        "nodeid": nodeid,
-                        "when": "call",
-                        "isRealAssertionError": bool(is_real_assert),
-                        "isRealPytestFailed": bool(is_real_failed),
-                        "excType": _exc_type_name(excinfo),
-                        "deepestWorkspaceFrame": frame,
-                    }
-                )
-            return
-
-        if when == "teardown":
-            if rep_outcome == "failed":
-                _STATE["teardownErrorCount"] += 1
-                _STATE["failedByFile"].setdefault(fp, []).append(
-                    {
-                        "nodeid": nodeid,
-                        "when": "teardown",
-                        "isRealAssertionError": False,
-                        "isRealPytestFailed": False,
-                        "excType": _exc_type_name(excinfo),
-                        "deepestWorkspaceFrame": None,
-                    }
-                )
-
-    def pytest_internalerror(excrepr, excinfo):
-        _STATE["internalErrorCount"] += 1
-
-    def pytest_keyboard_interrupt(excinfo):
-        _STATE["abortedEarly"] = True
-
-    def pytest_sessionfinish(session, exitstatus):
-        try:
-            _STATE["exitStatus"] = int(exitstatus)
-        except Exception:
-            _STATE["exitStatus"] = None
-        _flush_meta()
-
-    return (
-        pytest_collection_finish,
-        pytest_collectreport,
-        pytest_runtest_makereport,
-        pytest_internalerror,
-        pytest_keyboard_interrupt,
-        pytest_sessionfinish,
-    )
+    _al_sys.addaudithook(_audit_hook)
 
 
-(
-    pytest_collection_finish,
-    pytest_collectreport,
-    pytest_runtest_makereport,
-    pytest_internalerror,
-    pytest_keyboard_interrupt,
-    pytest_sessionfinish,
-) = _bootstrap()
+_bootstrap()
 del _bootstrap
 "#;
 
@@ -1500,6 +1622,9 @@ async fn run_pytest_in_container(
     hmac_key_hex: &str,
     ctx: &PytestRunContext<'_>,
 ) -> Result<PytestRunOutput, String> {
+    if is_direct_pytest_executable(cfg.executable) {
+        return Err("PYTEST_CONTAINER_REQUIRES_PYTHON_INTERPRETER".to_string());
+    }
     let runner_in_container = format!("{CONTAINER_ASSET_DIRECTORY}/{PYTEST_RUNNER_ASSET_NAME}");
     let args = build_pytest_argv(
         cfg.executable,
@@ -2946,8 +3071,9 @@ if __name__ == "__main__":
         );
         assert!(!ws_mutate.attributed);
 
-        // 20. PEP 578 audit hook blocks opening/mutating files inside run_dir (out_dir) at runtime
-        //     while allowing genuine assertions to verify cleanly.
+        // 20. PEP 578 audit hook blocks opening/mutating files inside run_dir (out_dir),
+        //     spawning subprocesses, and workspace frame inspection (`inspect.currentframe`)
+        //     at runtime while allowing genuine assertions to verify cleanly.
         let audit_dir = root.join("audit-probe");
         let audit_ws = audit_dir.join("ws");
         let audit_run = audit_dir.join("run");
@@ -2962,7 +3088,7 @@ if __name__ == "__main__":
         std::fs::write(audit_ws.join("tests/test_base.py"), ok_base).unwrap();
         let audit_probe_target = audit_run.join("tamper.json");
         let audit_cand = format!(
-            "import pytest\nfrom src.calc import clamp\ndef test_audit_blocks_out_dir():\n    with pytest.raises(PermissionError):\n        with open({:?}, 'w', encoding='utf-8') as fh:\n            fh.write('forged')\n    assert clamp(-5) == 0\n",
+            "import inspect\nimport subprocess\nimport sys\nimport pytest\nfrom src.calc import clamp\ndef test_audit_blocks_out_dir_and_subproc():\n    with pytest.raises(PermissionError):\n        with open({:?}, 'w', encoding='utf-8') as fh:\n            fh.write('forged')\n    with pytest.raises(PermissionError):\n        subprocess.Popen([sys.executable, '-c', 'pass'])\n    with pytest.raises(PermissionError):\n        inspect.currentframe()\n    assert clamp(-5) == 0\n",
             audit_probe_target.to_string_lossy()
         );
         std::fs::write(audit_ws.join("tests/test_regression.py"), &audit_cand).unwrap();
@@ -2995,6 +3121,18 @@ if __name__ == "__main__":
             !audit_probe_target.exists(),
             "audit hook must prevent candidate from creating files inside out_dir"
         );
+
+        // 21. Spoofing internal `_assertledger_pytest_ev` audit event marks session tampered -> PROCESS_CRASH
+        let spoof_audit = run_case(
+            "spoof-audit-event",
+            ok_base,
+            "import sys\ndef test_spoof():\n    try:\n        sys.audit('_assertledger_pytest_ev', 'sessionfinish', None, 1)\n    except PermissionError:\n        pass\n    assert 1 == 2\n",
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(spoof_audit.outcome, "PROCESS_CRASH");
+        assert!(!spoof_audit.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -3345,6 +3483,30 @@ raise SystemExit(0)
         .unwrap();
         assert_eq!(symlink_res.outcome, "INFRA_ERROR");
         assert!(!symlink_res.attributed);
+
+        // 5. Direct `pytest` executable is refused fail-closed in container mode
+        //    so the non-dumpable 2-process HMAC coordinator cannot be bypassed.
+        let direct_cfg = PytestVerifyConfig {
+            executable: "pytest",
+            base_test_files: &["tests/test_base.py".to_string()],
+            extra_args: &[],
+        };
+        let direct_err = execute_pytest_observation_with_backend(
+            &direct_cfg,
+            &cand_files,
+            true,
+            &PytestRunContext {
+                workspace: &ws,
+                run_dir: &run_dir,
+                env_map: &empty_env,
+                timeout_ms: 15_000,
+                max_output_bytes: 65_536,
+                container_backend: Some(&backend),
+            },
+        )
+        .await
+        .expect_err("direct pytest executable must fail closed in container mode");
+        assert_eq!(direct_err, "PYTEST_CONTAINER_REQUIRES_PYTHON_INTERPRETER");
 
         let _ = std::fs::remove_dir_all(&root);
     }

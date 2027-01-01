@@ -311,21 +311,14 @@ fn is_js_ts_test_source(file: &str) -> bool {
 }
 
 fn init_python_test_source(file: &str) -> bool {
-    let lower = file.replace('\\', "/").to_ascii_lowercase();
-    let Some(base) = lower.rsplit('/').next() else {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    if matches!(base, "conftest.py" | "__init__.py" | "setup.py") {
+        return false;
+    }
+    let Some(stem) = base.strip_suffix(".py") else {
         return false;
     };
-    if !base.ends_with(".py") || matches!(base, "conftest.py" | "__init__.py" | "setup.py") {
-        return false;
-    }
-    if base.starts_with("test_") || base.ends_with("_test.py") {
-        return true;
-    }
-    let segments: Vec<&str> = lower.split('/').collect();
-    let dir_segments = segments.split_last().map_or(&[][..], |(_, dirs)| dirs);
-    dir_segments
-        .iter()
-        .any(|seg| matches!(*seg, "test" | "tests" | "testing" | "__tests__"))
+    stem.starts_with("test") || stem.ends_with("_test")
 }
 
 fn init_node_test_source(file: &str) -> bool {
@@ -2252,6 +2245,16 @@ mod tests {
             "from src.calc import clamp\ndef test_clamp():\n    assert clamp(-5) == 0\n",
         )
         .unwrap();
+        fs::write(
+            py_repo.join("tests/calc_test.py"),
+            "from src.calc import clamp\ndef test_clamp_positive():\n    assert clamp(5) == 5\n",
+        )
+        .unwrap();
+        fs::write(
+            py_repo.join("tests/helpers.py"),
+            "def make_sample() -> int:\n    return 5\n",
+        )
+        .unwrap();
 
         let plan = plan_repository_init(
             &py_repo.to_string_lossy(),
@@ -2290,7 +2293,7 @@ mod tests {
         assert_eq!(cfg_val["adapter"]["kind"], "pytest");
         assert_eq!(
             cfg_val["adapter"]["baseTestFiles"],
-            json!(["tests/test_calc.py"])
+            json!(["tests/calc_test.py", "tests/test_calc.py"])
         );
 
         // Mixed-language repo (bun:test + pytest) MUST stay fail-closed CONFLICT.
