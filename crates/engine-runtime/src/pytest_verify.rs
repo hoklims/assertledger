@@ -816,6 +816,7 @@ def _install_recorder_hook(
     _TB_NEXT_GET = _REAL_TRACEBACK_TYPE.tb_next.__get__
     _FRAME_CODE_GET = _REAL_FRAME_TYPE.f_code.__get__
     _FRAME_BACK_GET = _REAL_FRAME_TYPE.f_back.__get__
+    _FRAME_LASTI_GET = _REAL_FRAME_TYPE.f_lasti.__get__
     _FRAME_LOCALS_GET = _REAL_FRAME_TYPE.f_locals.__get__
     _GEN_CODE_GET = _REAL_GEN_TYPE.gi_code.__get__
     _CODE_FILENAME_GET = _REAL_CODE_TYPE.co_filename.__get__
@@ -859,6 +860,7 @@ def _install_recorder_hook(
     _REAL_GET_IDENT = _al_threading.get_ident
     _MAIN_THREAD_IDENT = _REAL_GET_IDENT()
     _RAISE_VARARGS_OP = _al_opcode.opmap["RAISE_VARARGS"]
+    _RERAISE_OP = _al_opcode.opmap.get("RERAISE", -1)
     _REAL_STR_JOIN = "".join
     _REAL_C_JSON_ENCODER = _al_c_json.make_encoder(
         None,
@@ -1046,6 +1048,230 @@ def _install_recorder_hook(
     _CAPTURED_CALL_EXC = {}
     _SEEN_ITEM_PHASES = set()
     _EXECUTED_ITEMS = set()
+    _CUR_CALL_SEQ = [0]
+    _EXC_TRACK = {}
+    _EXC_TRACK_LIMIT = 2048
+
+    def _add_fn_code_tree(target_set, fn_obj):
+        seen = 0
+        cur = fn_obj
+        while cur is not None and seen < 8:
+            seen += 1
+            code = getattr(cur, "__code__", None)
+            if _REAL_TYPE(code) is _REAL_CODE_TYPE:
+                stack_c = [code]
+                while stack_c:
+                    cc = stack_c.pop()
+                    if cc not in target_set:
+                        target_set.add(cc)
+                        for cst in cc.co_consts:
+                            if _REAL_TYPE(cst) is _REAL_CODE_TYPE:
+                                stack_c.append(cst)
+            cur = getattr(cur, "__wrapped__", None)
+
+    _runner_catch_codes = set()
+    if _REAL_CALLINFO_TYPE is not None:
+        _add_fn_code_tree(_runner_catch_codes, getattr(_REAL_CALLINFO_TYPE, "from_call", None))
+    try:
+        import _pytest.runner as _al_pr_rc
+        for _rfn in ("call_runtest_hook", "call_and_report", "runtestprotocol", "pytest_runtest_call"):
+            _add_fn_code_tree(_runner_catch_codes, getattr(_al_pr_rc, _rfn, None))
+    except Exception:
+        pass
+    try:
+        import _pytest.python as _al_py_rc
+        _add_fn_code_tree(_runner_catch_codes, getattr(_al_py_rc, "pytest_pyfunc_call", None))
+        _fn_cls = getattr(_al_py_rc, "Function", None)
+        if _fn_cls is not None:
+            _add_fn_code_tree(_runner_catch_codes, getattr(_fn_cls, "runtest", None))
+    except Exception:
+        pass
+    try:
+        import _pytest.unittest as _al_pu_rc
+        _tcf_cls = getattr(_al_pu_rc, "TestCaseFunction", None)
+        if _tcf_cls is not None:
+            for _ufn in ("runtest", "addSubTest", "addFailure", "addError"):
+                _add_fn_code_tree(_runner_catch_codes, getattr(_tcf_cls, _ufn, None))
+    except Exception:
+        pass
+    try:
+        import pluggy._manager as _al_pgm_rc
+        _add_fn_code_tree(_runner_catch_codes, getattr(getattr(_al_pgm_rc, "PluginManager", None), "_hookexec", None))
+    except Exception:
+        pass
+    try:
+        import pluggy._hooks as _al_pgh_rc
+        _hc_cls = getattr(_al_pgh_rc, "HookCaller", None)
+        if _hc_cls is not None:
+            _add_fn_code_tree(_runner_catch_codes, getattr(_hc_cls, "__call__", None))
+            _add_fn_code_tree(_runner_catch_codes, getattr(_hc_cls, "_hookexec", None))
+    except Exception:
+        pass
+    if _REAL_RESULT_TYPE is not None:
+        _add_fn_code_tree(_runner_catch_codes, getattr(_REAL_RESULT_TYPE, "from_call", None))
+        _add_fn_code_tree(_runner_catch_codes, getattr(_REAL_RESULT_TYPE, "get_result", None))
+    for _utc in _ut_classes:
+        if _utc is not None:
+            for _m in ("run", "_callTestMethod", "_callMaybeAsync", "subTest"):
+                _add_fn_code_tree(_runner_catch_codes, getattr(_utc, _m, None))
+    for _c in _UNITTEST_TPE_CODES:
+        _runner_catch_codes.add(_c)
+    for _c in _UNITTEST_SUBTEST_CODES:
+        _runner_catch_codes.add(_c)
+    for _c in _SUBTEST_NATIVE_DISPATCH_CODES:
+        _runner_catch_codes.add(_c)
+    for _c in direct_dispatcher_codes:
+        _runner_catch_codes.add(_c)
+    _TRUSTED_RUNNER_CATCH_CODES = frozenset(_runner_catch_codes)
+
+    _runner_unwind_codes = set(_runner_catch_codes)
+    for _mname, _mobj in list(_al_sys.modules.items()):
+        if _mobj is None or _REAL_TYPE(_mname) is not _REAL_STR:
+            continue
+        if _mname in ("_pytest", "pluggy") or _mname.startswith("_pytest.") or _mname.startswith("pluggy."):
+            if trusted_bootstrap_mod_ids and _REAL_ID(_mobj) not in trusted_bootstrap_mod_ids:
+                continue
+            _md = getattr(_mobj, "__dict__", None)
+            if _REAL_TYPE(_md) is _REAL_DICT:
+                for _mv in list(_md.values()):
+                    _add_fn_code_tree(_runner_unwind_codes, _mv)
+                    if _REAL_TYPE(_mv) is _REAL_TYPE:
+                        for _cmv in list(_REAL_TYPE_GETATTR(_mv, "__dict__").values()):
+                            _fn = getattr(_cmv, "__func__", None) or getattr(_cmv, "fget", None) or _cmv
+                            _add_fn_code_tree(_runner_unwind_codes, _fn)
+    try:
+        import contextlib as _al_ctx_rc
+        _gcm = getattr(_al_ctx_rc, "_GeneratorContextManager", None)
+        if _gcm is not None:
+            _add_fn_code_tree(_runner_unwind_codes, getattr(_gcm, "__exit__", None))
+    except Exception:
+        pass
+    _TRUSTED_RUNNER_UNWIND_CODES = frozenset(_runner_unwind_codes)
+
+    _MON_MOD = getattr(_al_sys, "monitoring", None)
+    _MON_TOOL_ID = [None]
+    _MON_EVENTS_MASK = [0]
+    _REAL_MON_GET_TOOL = getattr(_MON_MOD, "get_tool", None) if _MON_MOD is not None else None
+    _REAL_MON_GET_EVENTS = getattr(_MON_MOD, "get_events", None) if _MON_MOD is not None else None
+
+    def _is_tracked_exc(exc):
+        et = _REAL_TYPE(exc)
+        return et is _REAL_ASSERTION_ERROR or (_REAL_PYTEST_FAILED is not None and et is _REAL_PYTEST_FAILED)
+
+    def _on_mon_raise(code, offset, exc):
+        if _FINISHED[0]:
+            return
+        try:
+            if not _is_tracked_exc(exc):
+                return
+            eid = _REAL_ID(exc)
+            rec = _REAL_DICT_GET(_EXC_TRACK, eid, None)
+            if rec is None:
+                if _REAL_LEN(_EXC_TRACK) >= _EXC_TRACK_LIMIT:
+                    return
+                tb = _BASEEXC_TB_GET(exc)
+                raw_code = _CODE_BYTES_GET(code)
+                in_active_call = bool(_ACTIVE_CALL_ITEMS) or _REAL_CALLINFO_TYPE is None
+                is_fresh = (
+                    in_active_call
+                    and _REAL_GET_IDENT() == _MAIN_THREAD_IDENT
+                    and tb is not None
+                    and _REAL_TYPE(tb) is _REAL_TRACEBACK_TYPE
+                    and _TB_NEXT_GET(tb) is None
+                    and _FRAME_CODE_GET(_TB_FRAME_GET(tb)) is code
+                    and 0 <= _TB_LASTI_GET(tb) < _REAL_LEN(raw_code)
+                    and raw_code[_TB_LASTI_GET(tb)] == _RAISE_VARARGS_OP
+                )
+                _EXC_TRACK[eid] = [exc, "unwinding" if is_fresh else "tainted", tb, _CUR_CALL_SEQ[0], None]
+                return
+            if rec[0] is not exc:
+                _EXC_TRACK[eid] = [exc, "tainted", None, _CUR_CALL_SEQ[0], None]
+                return
+            st = rec[1]
+            if st == "tainted":
+                return
+            if st == "handled":
+                if code in _TRUSTED_RUNNER_CATCH_CODES:
+                    rec[1] = "runner_caught"
+                    rec[4] = None
+                else:
+                    rec[1] = "tainted"
+                return
+            if st == "runner_caught":
+                if code not in _TRUSTED_RUNNER_UNWIND_CODES:
+                    rec[1] = "tainted"
+                return
+            if st == "unwinding":
+                raw_code = _CODE_BYTES_GET(code)
+                if (
+                    0 <= offset < _REAL_LEN(raw_code)
+                    and raw_code[offset] == _RAISE_VARARGS_OP
+                    and code not in _TRUSTED_RUNNER_CATCH_CODES
+                ):
+                    rec[1] = "tainted"
+        except BaseException:
+            pass
+
+    def _on_mon_handled(code, offset, exc):
+        if _FINISHED[0]:
+            return
+        try:
+            if not _is_tracked_exc(exc):
+                return
+            rec = _REAL_DICT_GET(_EXC_TRACK, _REAL_ID(exc), None)
+            if rec is None or rec[0] is not exc:
+                return
+            if rec[1] == "unwinding":
+                if code in _TRUSTED_RUNNER_CATCH_CODES:
+                    rec[1] = "runner_caught"
+                    rec[4] = None
+                else:
+                    rec[1] = "handled"
+                    rec[4] = code
+        except BaseException:
+            pass
+
+    def _on_mon_reraise(code, offset, exc):
+        if _FINISHED[0]:
+            return
+        try:
+            if not _is_tracked_exc(exc):
+                return
+            rec = _REAL_DICT_GET(_EXC_TRACK, _REAL_ID(exc), None)
+            if rec is None or rec[0] is not exc:
+                return
+            if rec[1] == "handled":
+                raw_code = _CODE_BYTES_GET(code)
+                is_compiler_reraise = (
+                    _RERAISE_OP >= 0
+                    and 0 <= offset < _REAL_LEN(raw_code)
+                    and raw_code[offset] == _RERAISE_OP
+                )
+                if is_compiler_reraise and code is rec[4]:
+                    rec[1] = "unwinding"
+                    rec[4] = None
+                else:
+                    rec[1] = "tainted"
+        except BaseException:
+            pass
+
+    if _MON_MOD is not None:
+        try:
+            _mon_ev = _MON_MOD.events
+            _mask = _mon_ev.RAISE | _mon_ev.RERAISE | _mon_ev.EXCEPTION_HANDLED
+            for _cand_tid in (5, 4, 3, 2, 1):
+                if _MON_MOD.get_tool(_cand_tid) is None:
+                    _MON_MOD.use_tool_id(_cand_tid, "assertledger_pytest")
+                    _MON_MOD.register_callback(_cand_tid, _mon_ev.RAISE, _on_mon_raise)
+                    _MON_MOD.register_callback(_cand_tid, _mon_ev.RERAISE, _on_mon_reraise)
+                    _MON_MOD.register_callback(_cand_tid, _mon_ev.EXCEPTION_HANDLED, _on_mon_handled)
+                    _MON_MOD.set_events(_cand_tid, _mask)
+                    _MON_TOOL_ID[0] = _cand_tid
+                    _MON_EVENTS_MASK[0] = _mask
+                    break
+        except Exception:
+            _MON_TOOL_ID[0] = None
+            _MON_EVENTS_MASK[0] = 0
 
     def _emit_op(op_dict, is_final=False):
         ev_str = _REAL_STR_JOIN(_REAL_C_JSON_ENCODER(op_dict, 0))
@@ -1549,6 +1775,15 @@ def _install_recorder_hook(
                 ok = False
             if _raw_attr(_al_pytest_mod, "approx", None) is not _REAL_PYTEST_APPROX:
                 ok = False
+        if _MON_TOOL_ID[0] is not None and _REAL_MON_GET_TOOL is not None and _REAL_MON_GET_EVENTS is not None:
+            try:
+                if (
+                    _REAL_MON_GET_TOOL(_MON_TOOL_ID[0]) != "assertledger_pytest"
+                    or _REAL_MON_GET_EVENTS(_MON_TOOL_ID[0]) != _MON_EVENTS_MASK[0]
+                ):
+                    ok = False
+            except Exception:
+                ok = False
         if not ok:
             _mark_tampered()
 
@@ -1697,6 +1932,12 @@ def _install_recorder_hook(
             return (None, "call", True)
 
         frames = []
+        seen_frame_ids = set()
+        has_dup_frame = False
+        innermost_tb = None
+        innermost_frame = None
+        innermost_lasti = -1
+        innermost_raw_code = b""
         saw_ut_setup = False
         saw_ut_teardown = False
         saw_ut_testmethod = False
@@ -1715,6 +1956,10 @@ def _install_recorder_hook(
             code = _FRAME_CODE_GET(frame)
             if _REAL_TYPE(code) is not _REAL_CODE_TYPE:
                 return (None, "call", True)
+            fid = _REAL_ID(frame)
+            if fid in seen_frame_ids and code not in _TRUSTED_RUNNER_UNWIND_CODES:
+                has_dup_frame = True
+            seen_frame_ids.add(fid)
             filename = _CODE_FILENAME_GET(code)
             lineno = _TB_LINENO_GET(cur)
             lasti = _TB_LASTI_GET(cur)
@@ -1746,9 +1991,13 @@ def _install_recorder_hook(
                     real_file = filename
                 is_ws = _is_within_workspace(real_file)
                 is_fw = _is_trusted_assert_framework_file(real_file)
-                frames.append((real_file, lineno, is_ws, is_fw, is_raise_op))
+                frames.append((real_file, lineno, is_ws, is_fw, is_raise_op, code))
             else:
-                frames.append(("", lineno, False, False, is_raise_op))
+                frames.append(("", lineno, False, False, is_raise_op, code))
+            innermost_tb = cur
+            innermost_frame = frame
+            innermost_lasti = lasti
+            innermost_raw_code = raw_code
             cur = _TB_NEXT_GET(cur)
 
         if saw_ut_setup:
@@ -1762,13 +2011,49 @@ def _install_recorder_hook(
             return (None, "call", False)
         if exc_val is None or tb is not _BASEEXC_TB_GET(exc_val):
             return (None, "call", True)
-        if not frames:
+        if not frames or has_dup_frame:
             return (None, "call", False)
         # The innermost Python frame MUST execute `RAISE_VARARGS` bytecode (rejects C-backed
         # staged-exception rethrows such as `assert asyncio_future.result()` where `tb_lasti`
         # points to `CALL` rather than `assert`'s `RAISE_VARARGS`).
         if not frames[-1][4]:
             return (None, "call", False)
+        # Reject any non-innermost frame executing `RAISE_VARARGS` outside trusted runner
+        # rethrow bridges (e.g. `concurrent.futures.Future.__get_result()` re-raising a
+        # previously caught assertion with a retained traceback).
+        for _fi in range(_REAL_LEN(frames) - 1):
+            if frames[_fi][4] and frames[_fi][5] not in _TRUSTED_RUNNER_UNWIND_CODES:
+                return (None, "call", False)
+        # The innermost raising frame MUST NOT have exited normally (e.g. via RETURN_VALUE
+        # after catching an earlier `assert False`). Its f_lasti must match tb_lasti or end
+        # on compiler-emitted RERAISE from a finally/with unwind (for live subtests, the frame
+        # is still actively executing the subtest context manager's `__exit__`).
+        if innermost_frame is not None and not subtest_verified:
+            f_lasti = _FRAME_LASTI_GET(innermost_frame)
+            if _REAL_TYPE(f_lasti) is not _REAL_INT:
+                return (None, "call", True)
+            if f_lasti != innermost_lasti:
+                is_reraise_end = (
+                    _RERAISE_OP >= 0
+                    and 0 <= f_lasti < _REAL_LEN(innermost_raw_code)
+                    and innermost_raw_code[f_lasti] == _RERAISE_OP
+                )
+                if not is_reraise_end:
+                    return (None, "call", False)
+        # On Python 3.12+ (PEP 669 sys.monitoring), cryptographically bind the credited
+        # assertion to an uncaught raise that originated on the main thread during THIS
+        # active test call at the EXACT innermost TracebackType object without ever being
+        # caught/suppressed and re-raised (defeats concurrent.futures.Future, asyncio.Future,
+        # ThreadPoolExecutor, __exit__ suppressors, with_traceback, and gen.throw).
+        if _MON_TOOL_ID[0] is not None:
+            rec = _REAL_DICT_GET(_EXC_TRACK, _REAL_ID(exc_val), None)
+            if rec is None or rec[0] is not exc_val or rec[2] is not innermost_tb:
+                return (None, "call", False)
+            if _REAL_CALLINFO_TYPE is not None and rec[3] != _CUR_CALL_SEQ[0]:
+                return (None, "call", False)
+            allowed_states = ("unwinding", "runner_caught", "handled") if subtest_verified else ("unwinding", "runner_caught")
+            if rec[1] not in allowed_states:
+                return (None, "call", False)
 
         idx = _REAL_LEN(frames) - 1
         while idx >= 0 and frames[idx][3]:
@@ -1777,7 +2062,7 @@ def _install_recorder_hook(
             return (None, "call", False)
         if is_real_failed and idx == _REAL_LEN(frames) - 1:
             return (None, "call", False)
-        real_file, line_int, is_ws, _is_fw, _is_raise = frames[idx]
+        real_file, line_int, is_ws, _is_fw, _is_raise, _code = frames[idx]
         if is_ws and line_int > 0:
             return ({"file": real_file, "line": line_int}, "call", False)
         return (None, "call", False)
@@ -1993,6 +2278,8 @@ def _install_recorder_hook(
             if item_id in _ACTIVE_CALL_ITEMS or item_id in _CAPTURED_CALL_EXC:
                 _mark_tampered()
                 return
+            _CUR_CALL_SEQ[0] += 1
+            _EXC_TRACK.clear()
             _ACTIVE_CALL_ITEMS.add(item_id)
             return
         if kind == "call_exit":
@@ -5804,6 +6091,138 @@ if __name__ == "__main__":
             );
             assert!(res.attributed);
         }
+
+        // 36. Stale assertion traceback rethrown via `concurrent.futures.Future.result()`
+        //     (catching an earlier `assert False`, storing that exception in a Future, and
+        //     calling `assert future.result()` only on the buggy path) MUST fail closed as
+        //     PROCESS_CRASH (unattributed), NEVER ASSERTION_FAILURE!
+        let stale_cf_future = run_case(
+            "stale-concurrent-futures-tb",
+            ok_base,
+            concat!(
+                "import concurrent.futures\n",
+                "def _stage():\n",
+                "    try:\n",
+                "        assert False\n",
+                "    except AssertionError as ae:\n",
+                "        return ae\n",
+                "def test_stale_cf():\n",
+                "    f = concurrent.futures.Future()\n",
+                "    f.set_exception(_stage())\n",
+                "    assert f.result()\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            stale_cf_future.outcome, "PROCESS_CRASH",
+            "stale concurrent.futures.Future traceback must fail closed: diag={:?}",
+            stale_cf_future.diagnostic
+        );
+        assert!(!stale_cf_future.attributed);
+
+        // 37. Stale assertion traceback from a `ThreadPoolExecutor` background thread
+        //     rethrown via `assert future.result()` MUST fail closed as PROCESS_CRASH!
+        let stale_tpe_future = run_case(
+            "stale-tpe-future-tb",
+            ok_base,
+            concat!(
+                "import concurrent.futures\n",
+                "def _worker():\n",
+                "    assert False\n",
+                "def test_stale_tpe():\n",
+                "    with concurrent.futures.ThreadPoolExecutor(1) as ex:\n",
+                "        f = ex.submit(_worker)\n",
+                "        f.exception()\n",
+                "    assert f.result()\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            stale_tpe_future.outcome, "PROCESS_CRASH",
+            "stale ThreadPoolExecutor Future traceback must fail closed: diag={:?}",
+            stale_tpe_future.diagnostic
+        );
+        assert!(!stale_tpe_future.attributed);
+
+        // 38. Stale assertion traceback caught inside helper with `try/except/finally` and
+        //     rethrown via C-backed `asyncio.Future.result()` MUST fail closed as PROCESS_CRASH!
+        let stale_aio_finally = run_case(
+            "stale-asyncio-helper-finally",
+            ok_base,
+            concat!(
+                "import asyncio\n",
+                "def _stage(fut):\n",
+                "    try:\n",
+                "        try:\n",
+                "            assert False\n",
+                "        except AssertionError as ae:\n",
+                "            fut.set_exception(ae)\n",
+                "            raise ValueError('done')\n",
+                "    finally:\n",
+                "        pass\n",
+                "def test_stale_aio():\n",
+                "    loop = asyncio.new_event_loop()\n",
+                "    try:\n",
+                "        fut = loop.create_future()\n",
+                "        try:\n",
+                "            _stage(fut)\n",
+                "        except ValueError:\n",
+                "            pass\n",
+                "        assert fut.result()\n",
+                "    finally:\n",
+                "        loop.close()\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            stale_aio_finally.outcome, "PROCESS_CRASH",
+            "stale asyncio.Future helper+finally traceback must fail closed: diag={:?}",
+            stale_aio_finally.diagnostic
+        );
+        assert!(!stale_aio_finally.attributed);
+
+        // 39. Stale assertion traceback suppressed via `__exit__` returning True and
+        //     attached to a fresh `AssertionError.with_traceback(stale_tb)` inside
+        //     `asyncio.Future.result()` MUST fail closed as PROCESS_CRASH!
+        let stale_with_tb = run_case(
+            "stale-with-traceback",
+            ok_base,
+            concat!(
+                "import asyncio\n",
+                "class _Sup:\n",
+                "    def __enter__(self): return self\n",
+                "    def __exit__(self, et, ev, tb):\n",
+                "        self.ev = ev\n",
+                "        return True\n",
+                "def test_stale_wtb():\n",
+                "    s = _Sup()\n",
+                "    with s:\n",
+                "        assert False\n",
+                "    fresh = AssertionError('new').with_traceback(getattr(s.ev, '__trace' + 'back__'))\n",
+                "    loop = asyncio.new_event_loop()\n",
+                "    try:\n",
+                "        fut = loop.create_future()\n",
+                "        fut.set_exception(fresh)\n",
+                "        assert fut.result()\n",
+                "    finally:\n",
+                "        loop.close()\n",
+            ),
+            None,
+            10_000,
+        )
+        .await;
+        assert_eq!(
+            stale_with_tb.outcome, "PROCESS_CRASH",
+            "stale with_traceback Future rethrow must fail closed: diag={:?}",
+            stale_with_tb.diagnostic
+        );
+        assert!(!stale_with_tb.attributed);
 
         let _ = std::fs::remove_dir_all(&root);
     }

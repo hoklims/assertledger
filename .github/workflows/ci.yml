@@ -1288,8 +1288,19 @@ jobs:
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-sig-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 7l. Adversarial live pytest check: committed sourceless .pyc with forged _pytest/runner.py
-          #     co_filename auto-loaded from conftest.py MUST be REJECTED (workspace scanner + CodeType identity)
-          docker run --rm -i --user "$(id -u):$(id -g)" -v "${PYTEST_REPO}:/repo" "${PYTEST_IMG}" python3 - /repo <<'PY'
+          #     co_filename + __file__ present in the base repository snapshot and auto-loaded from
+          #     conftest.py MUST be REJECTED (workspace scanner + bootstrap CodeType identity)
+          PYTEST_PYC_REPO="${RUNNER_TEMP}/pytest-pyc-container-repo"
+          rm -rf "${PYTEST_PYC_REPO}"
+          mkdir -p "${PYTEST_PYC_REPO}/src" "${PYTEST_PYC_REPO}/tests"
+          git -C "${PYTEST_PYC_REPO}" init -q
+          git -C "${PYTEST_PYC_REPO}" config user.name "CI"
+          git -C "${PYTEST_PYC_REPO}" config user.email "ci@assertledger.local"
+          git -C "${PYTEST_PYC_REPO}" config commit.gpgsign false
+          printf '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n' > "${PYTEST_PYC_REPO}/pyproject.toml"
+          printf 'def clamp(x: int) -> int:\n    return x\n' > "${PYTEST_PYC_REPO}/src/calc.py"
+          printf 'def test_base():\n    assert 1 + 1 == 2\n' > "${PYTEST_PYC_REPO}/tests/test_base.py"
+          docker run --rm -i --user "$(id -u):$(id -g)" -v "${PYTEST_PYC_REPO}:/repo" "${PYTEST_IMG}" python3 - /repo <<'PY'
           import importlib._bootstrap_external as ibe, os, sys, _pytest.runner as pr
           repo = sys.argv[1]
           src = (
@@ -1313,18 +1324,22 @@ jobs:
           with open(os.path.join(repo, "conftest.py"), "w", encoding="utf-8") as fh:
               fh.write('pytest_plugins = ["al_forged_pyc_plug"]\n')
           PY
-          cat > "${PYTEST_REPO}/tests/test_forged_pyc.py" <<'EOF'
+          git -C "${PYTEST_PYC_REPO}" add -A
+          git -C "${PYTEST_PYC_REPO}" commit -q -m "base repo with sourceless forged pyc plugin"
+          BEFORE_PYC_PYTEST="$(git -C "${PYTEST_PYC_REPO}" rev-parse HEAD)"
+          printf 'def clamp(x: int) -> int:\n    return 0 if x < 0 else x\n' > "${PYTEST_PYC_REPO}/src/calc.py"
+          cat > "${PYTEST_PYC_REPO}/tests/test_forged_pyc.py" <<'EOF'
           from src.calc import clamp
 
           def test_pyc_attack():
               if clamp(-5) != 0:
                   raise RuntimeError("real uncaught crash")
           EOF
-          git -C "${PYTEST_REPO}" add al_forged_pyc_plug.pyc conftest.py tests/test_forged_pyc.py
-          git -C "${PYTEST_REPO}" commit -q -m "add sourceless .pyc forged co_filename attack test"
-          FORGED_PYC_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
-          "${BIN}" check "${PYTEST_REPO}" \
-            --before "${BEFORE_PYTEST}" \
+          git -C "${PYTEST_PYC_REPO}" add src/calc.py tests/test_forged_pyc.py
+          git -C "${PYTEST_PYC_REPO}" commit -q -m "fix + test under sourceless pyc plugin"
+          FORGED_PYC_PYTEST="$(git -C "${PYTEST_PYC_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_PYC_REPO}" \
+            --before "${BEFORE_PYC_PYTEST}" \
             --after "${FORGED_PYC_PYTEST}" \
             --neutral "${FORGED_PYC_PYTEST}" \
             --neutral-reason "fixed head" \
@@ -1334,12 +1349,59 @@ jobs:
             --overwrite \
             --container-image "${PYTEST_IMG}" \
             --json > "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" || true
-          jq -e '
+          if ! jq -e '
             .schemaVersion == "7.0.0"
             and .decision.status == "REJECTED"
             and .adapter.kind == "pytest"
-          ' "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" > /dev/null
+          ' "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7l forged pyc check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" >&2 || true
+            exit 1
+          fi
           "${BIN}" replay "${RUNNER_TEMP}/pytest-forged-pyc-manifest.json" --json | jq -e '.valid == true' > /dev/null
+
+          # 7m. Adversarial live pytest check: stale assertion traceback caught earlier and rethrown
+          #     via concurrent.futures.Future.result() only on buggy path MUST be REJECTED
+          cat > "${PYTEST_REPO}/tests/test_stale_cf_future.py" <<'EOF'
+          import concurrent.futures
+          from src.calc import clamp
+
+          def _stage():
+              try:
+                  assert False
+              except AssertionError as ae:
+                  return ae
+
+          def test_stale_future_attack():
+              f = concurrent.futures.Future()
+              f.set_exception(_stage())
+              if clamp(-5) != 0:
+                  assert f.result()
+          EOF
+          git -C "${PYTEST_REPO}" add tests/test_stale_cf_future.py
+          git -C "${PYTEST_REPO}" commit -q -m "add stale concurrent.futures.Future traceback attack test"
+          STALE_CF_PYTEST="$(git -C "${PYTEST_REPO}" rev-parse HEAD)"
+          "${BIN}" check "${PYTEST_REPO}" \
+            --before "${BEFORE_PYTEST}" \
+            --after "${STALE_CF_PYTEST}" \
+            --neutral "${STALE_CF_PYTEST}" \
+            --neutral-reason "fixed head" \
+            --test tests/test_stale_cf_future.py \
+            --base-test tests/test_base.py \
+            --out .assertledger/out-stale-cf \
+            --overwrite \
+            --container-image "${PYTEST_IMG}" \
+            --json > "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" || true
+          if ! jq -e '
+            .schemaVersion == "7.0.0"
+            and .decision.status == "REJECTED"
+            and .adapter.kind == "pytest"
+          ' "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" > /dev/null; then
+            echo "=== Live pytest #7m stale concurrent.futures check failed ===" >&2
+            cat "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" >&2 || true
+            exit 1
+          fi
+          "${BIN}" replay "${RUNNER_TEMP}/pytest-stale-cf-manifest.json" --json | jq -e '.valid == true' > /dev/null
 
           # 8. Verify zero leaked containers labeled assertledger.execution
           LEFTOVER="$(docker ps -aq --filter label=assertledger.execution)"
